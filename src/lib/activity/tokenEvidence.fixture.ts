@@ -1,6 +1,7 @@
 import { zonedDays } from "./method";
+import { utcDate, type CodexUsageReading } from "./codexOutside";
 import { ActivityStore } from "./store";
-import { commitUsage, HOUR } from "./tokenStore";
+import { commitUsage, DAY, HOUR } from "./tokenStore";
 import { accountKey, type TokenCounts, type UsageRecord } from "./tokenUsage";
 
 /*
@@ -138,4 +139,29 @@ export function markTokenBackfill(file: string, pendingBytes: number): void {
   } finally {
     store.close();
   }
+}
+
+/** The provider's daily totals beside `counted`, this host's own per UTC day:
+    past the threshold on most days, inside it yesterday, below the count three
+    days ago, and one day not sent. Today always qualifies, also in the first UTC
+    hours, when no local turn of the day exists yet. */
+export function evidenceCodexTotals(now: number, counted: ReadonlyMap<string, number>): Array<{ startDate: string; tokens: number }> {
+  return Array.from({ length: 30 }, (_, back) => {
+    const startDate = utcDate(now - back * DAY), local = counted.get(startDate) ?? 0;
+    const share = back === 0 ? 1.4 : back === 1 ? 1.05 : back === 3 ? 0.76 : back % 2 === 0 ? 1.7 : 1.6;
+    return { startDate, tokens: Math.round(local * share) + (back === 0 ? 2_000_000 : 0) };
+  }).filter((_, back) => back !== 20);
+}
+
+/** Two accounts for the uncertain frame. Main was read just now, runs 5 % over
+    the count on every day, today included, and its login has no name; Spare was
+    last read before yesterday ended and shows that day, with Main's tokens in doubt. */
+export function evidenceUncertainReadings(now: number, counted: ReadonlyMap<string, number>): CodexUsageReading[] {
+  const midnight = Math.floor(now / DAY) * DAY;
+  return [
+    { key: accountKey("codex", "default"), name: "Codex · Main", login: null, since: null, readAt: now, stamp: 1,
+      days: new Map(Array.from({ length: 30 }, (_, back) => utcDate(now - back * DAY)).map(date => [date, Math.round((counted.get(date) ?? 0) * 1.05)])) },
+    { key: accountKey("codex", "spare"), name: "Codex · Spare", login: "spare", since: null, readAt: midnight - 60_000, stamp: 1,
+      days: new Map([[utcDate(midnight - DAY), 3_000_000]]) },
+  ];
 }

@@ -188,14 +188,14 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
   try {
     let raw = await request.json();
     if (raw?.issueReport !== undefined) {
-      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId");
+      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId and issueReportRecommend");
       const target = await withPrototypeState(() => publicationTarget(request, undefined, world));
       if (target.taskId !== null || !target.seat) throw new PrototypeError("only the designated seat asks for issue-report approval", 403);
       const result = await resolveIssueReportDigest(raw.issueReport);
       if (result.kind === "ambiguous") return NextResponse.json({ error: "issueReport is ambiguous; pass more characters", code: "short_id_ambiguous", field: "issueReport", candidates: result.candidates }, { status: 409 });
       const preview = result.kind === "match" ? readIssueReportPreview(result.value) : null;
       if (!preview) throw new PrototypeError("issue-report preview not found", 404);
-      raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en") };
+      raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en", raw.issueReportRecommend) };
     }
     const input = parsePrototypeInput(raw);
     const { caller, stage, taskId, seat } = await withPrototypeState(() => publicationTarget(request,input.taskId,world));
@@ -207,8 +207,13 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
       critic = gate.pass;
     }
     const round = await publishPrototype(input,taskId,stage?.source ?? { conversationId: caller.conversationId },seat,critic);
-    await postPrototypeReviewToTelegram(round);
+    const post = await postPrototypeReviewToTelegram(round);
+    // A replay can return a stored post. Keep delivery metadata and diagnostics out of the seat's receipt.
+    const telegramPost = taskId === null && post && ["pending", "sent", "failed", "uncertain"].includes(post.state)
+      ? { state: post.state, reason: typeof post.reason === "string" ? safeTelegramPost(post)?.reason : undefined }
+      : undefined;
     return NextResponse.json({ reviewId: round.id, taskId, project: round.project, title: round.title, variants: round.variants.length,
+      telegramPost,
       ...(round.critic ? { critic: { stageId: round.critic.stageId, attempt: round.critic.attempt, outcome: round.critic.outcome } } : {}),
       ...(round.questions ? { questions: round.questions.length } : {}),
       frames: round.variants.reduce((n,v) => n + v.frames.length,0), videos: round.variants.reduce((n,v) => n + v.videos.length,0) });

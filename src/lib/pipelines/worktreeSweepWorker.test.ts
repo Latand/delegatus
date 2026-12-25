@@ -13,6 +13,8 @@ import { spawnSync } from "node:child_process";
 import { backgroundCommand, MAINTENANCE_UNIT_PREFIX } from "../maintenance/backgroundPriority";
 import { reconcileAutomaticDiskCleaner } from "../cleaner/diskController";
 import { passState, resetPassLedgerForTests } from "../maintenance/passLedger";
+import { captureProcessIdentity, type ProcessIdentity } from "../processIdentity";
+import { signalFixtureIdentity } from "../testing/fixtureProcess";
 
 const roots: string[] = [];
 const workers: WorktreeSweepWorker[] = [];
@@ -849,15 +851,21 @@ function tempTraversal(onWalk: string, extra = "") {
   return { ...controlled, names };
 }
 
-test.skipIf(process.platform !== "linux")("a helper grown past its yield mark finishes its temp traversal, which keeps no cursor to resume from", async () => {
+test.skipIf(process.platform !== "linux")("a helper grown past its yield mark pauses its temp traversal, and a fresh helper goes on from there", async () => {
   const { root, state, worker, names } = tempTraversal(`globalThis.__grown = true`,
     `const rss = process.memoryUsage.rss.bind(process.memoryUsage);
     spyOn(process.memoryUsage, "rss").mockImplementation(() => globalThis.__grown ? ${SWEEP_YIELD_RSS_BYTES} : rss());`);
   await inState(state, async () => {
-    const report = await worker.temp(sweepPreviewEnv);
+    const deferred = await worker.temp(sweepPreviewEnv).catch((error: unknown) => error);
+    expect(deferred).toBeInstanceOf(SweepWalkDeferred);
+    expect((deferred as SweepWalkDeferred).reason).toBe("memory");
     expect(fs.existsSync(path.join(root, "entered"))).toBeTrue();
+    expect(names.every(name => fs.existsSync(name))).toBeTrue();
+    const report = await worker.temp(sweepPreviewEnv);
     expect(report?.paused).toBeUndefined();
     expect(report?.removed.map(row => row.path).sort()).toEqual(names);
+    // The grown helper left after its reply; another process finished the pass.
+    expect(fs.readFileSync(path.join(root, "starts"), "utf8").trim().split("\n")).toHaveLength(2);
   });
 }, 60_000);
 
@@ -922,7 +930,8 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
     try { return fs.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.[0]; }
     catch { return undefined; }
   };
-  let guardian: number | undefined, suspendedHelper: number | undefined;
+  // Job-control signals reach the reported guardian and helper only while each is the recorded process.
+  let guardian: ProcessIdentity | undefined, suspendedHelper: ProcessIdentity | undefined;
   try {
     await waitForFile(path.join(first.root, starting ? "helper" : "owner-ready"));
     const held = JSON.parse(fs.readFileSync(path.join(first.root, "helper"), "utf8"));
@@ -932,10 +941,10 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
       return fs.existsSync(file) ? fs.readFileSync(file, "utf8").trim().split("\n").map(Number) : [];
     };
     expect(walkPids(first.root)).toEqual(starting ? [] : [held.pid]);
-    guardian = held.guardian as number;
-    process.kill(guardian, "SIGSTOP");
-    suspendedHelper = held.pid as number;
-    process.kill(suspendedHelper, "SIGSTOP");
+    guardian = captureProcessIdentity(held.guardian as number);
+    expect(signalFixtureIdentity(guardian, "SIGSTOP")).toBe(true);
+    suspendedHelper = captureProcessIdentity(held.pid as number);
+    expect(signalFixtureIdentity(suspendedHelper, "SIGSTOP")).toBe(true);
     predecessor.kill("SIGKILL");
     await predecessor.exited;
     const successor = launch(second, false);
@@ -944,9 +953,9 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
     expect(fs.existsSync(path.join(second.root, "starts"))).toBeFalse();
     expect(walkPids(second.root)).toEqual([]);
     fs.writeFileSync(path.join(first.root, "continue-start"), "continue");
-    process.kill(suspendedHelper, "SIGCONT");
+    signalFixtureIdentity(suspendedHelper, "SIGCONT");
     suspendedHelper = undefined;
-    process.kill(guardian, "SIGCONT");
+    signalFixtureIdentity(guardian, "SIGCONT");
     guardian = undefined;
     const until = Date.now() + 6_000;
     while (procState(held.pid) && procState(held.pid) !== "Z" && Date.now() < until) await Bun.sleep(20);
@@ -957,8 +966,8 @@ for (const starting of [false, true]) test.skipIf(process.platform !== "linux")(
     expect(walkPids(second.root)).toEqual(starts);
   } finally {
     fs.writeFileSync(path.join(first.root, "continue-start"), "continue");
-    if (suspendedHelper !== undefined) process.kill(suspendedHelper, "SIGCONT");
-    if (guardian !== undefined) process.kill(guardian, "SIGCONT");
+    if (suspendedHelper !== undefined) signalFixtureIdentity(suspendedHelper, "SIGCONT");
+    if (guardian !== undefined) signalFixtureIdentity(guardian, "SIGCONT");
     if (predecessor.exitCode === null && predecessor.signalCode === null) predecessor.kill();
     await predecessor.exited;
   }
@@ -990,7 +999,7 @@ test.skipIf(process.platform !== "linux")("one install runs one sweep worker: a 
   }
 }, 60_000);
 
-const HOUR = 60 * 60_000;
+const MINUTE = 60_000, HOUR = 60 * MINUTE;
 /** A fresh state directory and in-memory ledger for one back-off scenario. */
 async function backoffState(scenario: (state: string) => Promise<void>) {
   const state = fs.mkdtempSync(path.join(os.tmpdir(), "sweep-backoff-")); roots.push(state);
@@ -1002,27 +1011,27 @@ async function backoffState(scenario: (state: string) => Promise<void>) {
   }
 }
 
-test("a scheduled sweep that removed nothing and failed waits 1 h, then 4 h, and a removal resets it", () => backoffState(async state => {
+test("a scheduled sweep that removed nothing and failed waits minutes, longer each time, and a removal resets it", () => backoffState(async state => {
   let at = Date.UTC(2026, 10, 30, 14), runs = 0;
   let tick: { removed: number; errors: number } = { removed: 0, errors: 7 };
   const sweep = () => scheduledSweep("attempt-temp", async () => { runs++; return tick; }, {
     tally: report => report, waiting: () => ({ removed: -1, errors: 0 }), now: () => at, ownsRelease: () => true });
   await sweep();
-  for (const offset of [60_000, HOUR - 1]) { at = Date.UTC(2026, 10, 30, 14) + offset; expect((await sweep()).removed).toBe(-1); }
+  for (const offset of [60_000, 5 * MINUTE - 1]) { at = Date.UTC(2026, 10, 30, 14) + offset; expect((await sweep()).removed).toBe(-1); }
   expect(runs).toBe(1);
-  at = Date.UTC(2026, 10, 30, 15);
+  at = Date.UTC(2026, 10, 30, 14, 5);
   await sweep();
   expect(runs).toBe(2);
-  expect(passState("attempt-temp")).toMatchObject({ failures: 2, notBefore: at + 4 * HOUR, last: { removed: 0, errors: 7 } });
+  expect(passState("attempt-temp")).toMatchObject({ failures: 2, notBefore: at + 10 * MINUTE, last: { removed: 0, errors: 7 } });
   // A restarted Viewer reads the same wait from the state directory.
   const child = Bun.spawn([process.execPath, "-e", `
     import { scheduledSweep } from ${JSON.stringify(path.join(import.meta.dir, "worktreeSweepWorker.ts"))};
     let ran = false;
-    await scheduledSweep("attempt-temp", async () => { ran = true; return null; }, { tally: () => null, waiting: () => null, now: () => ${at + 4 * HOUR - 1} });
+    await scheduledSweep("attempt-temp", async () => { ran = true; return null; }, { tally: () => null, waiting: () => null, now: () => ${at + 10 * MINUTE - 1} });
     console.log(ran);
   `], { env: { ...process.env, LLV_STATE_DIR: state }, stdout: "pipe", stderr: "pipe" });
   expect((await new Response(child.stdout).text()).trim()).toBe("false");
-  at += 4 * HOUR; tick = { removed: 2, errors: 1 };
+  at += 10 * MINUTE; tick = { removed: 2, errors: 1 };
   await sweep();
   expect(passState("attempt-temp")).toMatchObject({ failures: 0, notBefore: null, last: { removed: 2, errors: 1 } });
 }));
@@ -1038,11 +1047,40 @@ test("caps and crashes back off, deferrals and a lost release do not", () => bac
   await run(new Error("worktree sweep worker stopped"));
   expect(passState("temp").last).toBeNull();
   await run(new SweepMemoryCapExceeded("temp sweep", 900 * 1024 ** 2, 768 * 1024 ** 2));
-  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + HOUR, last: { outcome: "memory-cap" } });
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + 10 * MINUTE, last: { outcome: "memory-cap" } });
   await run(new SweepTimeCapExceeded("worktree sweep exceeded 1 ms"), true, "worktrees");
   expect(passState("worktrees").last).toMatchObject({ outcome: "time-cap", removed: 0, errors: 1 });
   await run(new Error("boom"), true, "temporary-data");
   expect(passState("temporary-data").last).toMatchObject({ outcome: "failed" });
+}));
+
+test("an error thrown by another bundled copy of the sweep errors is classified the same", () => backoffState(async () => {
+  // The production server bundles sweepWalkAdmission once per Next layer and
+  // keeps one worker on globalThis, so the class that threw is often not the
+  // class a catch compares against. A query specifier loads a second copy.
+  const specifier: string = "./sweepWalkAdmission.ts?bundled-copy";
+  const copy = await import(specifier) as typeof import("./sweepWalkAdmission");
+  expect(copy.SweepWalkDeferred).not.toBe(SweepWalkDeferred);
+  expect(new copy.SweepWalkDeferred("memory")).toBeInstanceOf(SweepWalkDeferred);
+  expect(new SweepWalkDeferred("memory")).toBeInstanceOf(copy.SweepWalkDeferred);
+  expect(new copy.SweepMemoryCapExceeded("temp sweep", 1, 1)).toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(new copy.SweepTimeCapExceeded("late")).toBeInstanceOf(SweepTimeCapExceeded);
+  expect(new copy.SweepWalkDeferred("memory")).not.toBeInstanceOf(SweepMemoryCapExceeded);
+  expect(new Error("cleanup walk deferred (memory)")).not.toBeInstanceOf(SweepWalkDeferred);
+  const at = Date.UTC(2026, 11, 16, 16);
+  const run = (error: unknown, kind: "temp" | "worktrees", now = at) => scheduledSweep(kind,
+    () => Promise.reject(error), { tally: () => null, waiting: () => null, now: () => now, ownsRelease: () => true }).catch(() => null);
+  // A memory deferral from the other copy is a deferral, not a failed pass.
+  await run(new copy.SweepWalkDeferred("memory"), "worktrees");
+  expect(passState("worktrees")).toMatchObject({ last: null, failures: 0, notBefore: null, waiting: { reason: "memory" } });
+  // An RSS cap from the other copy is a memory cap, and repeated caps wait one interval, never a day.
+  await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp");
+  expect(passState("temp")).toMatchObject({ failures: 1, notBefore: at + 10 * MINUTE, last: { outcome: "memory-cap" } });
+  for (let failure = 2; failure <= 5; failure++) {
+    const now = at + (failure - 1) * 10 * MINUTE;
+    await run(new copy.SweepMemoryCapExceeded("temp sweep", 833 * 1024 ** 2, 768 * 1024 ** 2), "temp", now);
+    expect(passState("temp")).toMatchObject({ failures: failure, notBefore: now + 10 * MINUTE });
+  }
 }));
 
 test("a long-running Viewer's deadline reaches a young helper as the same window", async () => {

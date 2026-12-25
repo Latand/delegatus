@@ -28,13 +28,16 @@ export type CleanerSweepResult = CleanerSlice & { next: string | null; more: boo
   /** Fingerprint of the bounded evidence frontier left for the next slice. */
   progress?: string;
   deferred?: number;
+  /** Roots this scratch page removed; in dry-run mode, would have removed. */
+  removed?: number;
   /** Running processes could not be read, so no removal can be proven. */
   ownersUnreadable?: true;
   /** How long the sweep worker held this slice, set by its parent. */
   walkMs?: number };
 
-/** Without a complete inventory of who holds what, the pass removes nothing. */
+/** The process inventory could not read every owner. */
 export class ProcessOwnersUnreadable extends Error {}
+export const OWNERS_UNREADABLE_HOLD = "process owners unreadable; items they may hold are kept";
 
 function productionScan(directories: readonly string[]) {
   if (retentionUnderTest()) throw new Error("disk cleaner tests must supply a private process scan");
@@ -81,41 +84,37 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
 } = {}): Promise<CleanerSweepResult> {
   const empty = { kept: [], errors: 0, next: null, more: false };
   const pass = readDiskCleanerPass();
-  let unreadable: ProcessOwnersUnreadable | undefined;
-  const allowed = () => !unreadable && diskCleanerAllowed(request.id, pass ?? undefined);
+  let unreadable: string | undefined;
+  const allowed = () => diskCleanerAllowed(request.id, pass ?? undefined);
   if (!pass?.project.trim() || !allowed()) return empty;
   const { mode } = pass;
   const read = ports.scan ?? productionScan;
-  // The first unreadable owner ends the slice: every later candidate would be
-  // walked in full only to fail the same proof.
+  // An unreadable owner holds the item it was asked about, and every later
+  // item is asked again with a fresh inventory: one process that cannot be
+  // read no longer ends the pass, and nothing it may hold is removed.
   const scan: AttemptTempSweepOptions["scan"] = directories => {
     try { return read(directories); }
     catch (error) {
-      if (error instanceof ProcessOwnersUnreadable) {
-        if (!unreadable) console.error("[disk cleaner] pass stopped", error.message);
-        unreadable = error;
-      }
-      throw error;
+      if (!(error instanceof ProcessOwnersUnreadable)) throw error;
+      if (!unreadable) console.error("[disk cleaner] owner unreadable; holding its items", error.message);
+      unreadable ??= error.message;
+      return { ownNamespace: null, processes: [], unverified: true };
     }
   };
   const errorDetails: CleanerErrorDetail[] = [];
   const onError = (path: string, reason: string) => { errorDetails.push({ path, reason }); };
-  const stopped = (reason: string, kept: CleanerHold[], errors: number): CleanerSweepResult =>
-    ({ ...empty, kept, errors: Math.max(1, errors), errorDetails: errors ? errorDetails : [{ reason }], ownersUnreadable: true });
-  try { scan([statePath("scratch")]); }
-  catch (error) {
-    if (error instanceof ProcessOwnersUnreadable) return stopped(error.message, [], 0);
-    throw error;
+  const unreadableHold = (): CleanerHold[] => unreadable ? [{ path: statePath("scratch"), bytes: 0, reason: `${OWNERS_UNREADABLE_HOLD} (${unreadable})` }] : [];
+  if (request.class === "owners") {
+    scan([statePath("scratch")]);
+    return { ...empty, kept: unreadableHold() };
   }
-  if (request.class === "owners") return empty;
   const journal = cleanerJournal(request.id, request.class);
   if (request.class === "evidence") {
     const report = await runTemporaryDataSweep({ scan, now: ports.now, containerReferences: ports.containerReferences,
       cleaner: { id: request.id, allowed, journal, onError, processClear: (original, target) => attemptProcessReferencesClear(original, target, scan([original, target])) } },
       { ...process.env, LLV_TEMP_SWEEP: mode }, Date.now() + attemptTempRemaining(8000));
-    if (unreadable) return stopped(unreadable.message, report?.keptRows ?? [], report?.errors ?? 0);
-    return report ? { ...empty, kept: report.keptRows, errors: report.errors, ...(errorDetails.length ? { errorDetails } : {}),
-      more: report.more, progress: report.progress, deferred: report.deferred } : empty;
+    return report ? { ...empty, kept: [...unreadableHold(), ...report.keptRows], errors: report.errors, ...(errorDetails.length ? { errorDetails } : {}),
+      more: report.more, progress: report.progress, deferred: report.deferred } : { ...empty, kept: unreadableHold() };
   }
   const store = new AttemptTempStore();
   try {
@@ -143,7 +142,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
         attemptTempAuthority(owner, inventory, ports.now ?? Date.now, 0, "scratch"),
       ]);
       const checkouts = [...new Set([...(attempt.checkouts ?? []), ...(scratch.checkouts ?? [])])];
-      return { ...attempt, ...(checkouts.length ? { checkouts } : {}),
+      return { ...attempt, missingCheckouts: scratch.missingCheckouts, ...(checkouts.length ? { checkouts } : {}),
         isCurrent: () => attempt.isCurrent() && scratch.isCurrent() };
     };
     const inUse = scratchRootUseCheck();
@@ -160,7 +159,6 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
         directories: [...selected.keys()],
         current: owner => refusal(owner) === null,
         refusal,
-        next: () => !unreadable,
         watches: [diskCleanerStateFile(), statePath("viewer-release.json"), statePath("scratch"), attemptTempConfigParent()]
           .filter(file => fs.existsSync(file)),
       },
@@ -169,7 +167,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     for (const row of report?.outcomes ?? []) {
       if (row.disposition !== "removed") kept.push({ path: row.directory, bytes: row.bytes, reason: row.reason });
     }
-    if (unreadable) return stopped(unreadable.message, kept, report?.errors ?? 0);
+    kept.unshift(...unreadableHold());
     // A slice can run out of budget before reaching its last item. Resume
     // after the last visited target; a single difficult root cannot starve
     // the page because its own owner already had a bounded inspection.
@@ -178,6 +176,7 @@ export async function runCleanerSweep(request: CleanerSweepRequest, ports: {
     // Skipping to the end here would repeatedly starve its fifteen neighbours.
     const last = untouched ? page[Math.max(0, page.findIndex(row => row.directory === untouched.directory) - 1)] : page.at(-1);
     const more = !!untouched || page.length === 16;
-    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more };
+    return { kept, errors: report?.errors ?? 0, ...(errorDetails.length ? { errorDetails } : {}), next: more ? last?.directory ?? null : null, more,
+      removed: report?.removed ?? 0 };
   } finally { store.close(); }
 }

@@ -217,6 +217,7 @@ export interface ConversationMessage {
   path: string;
   conversationId?: string | null;
   clientMessageId?: string | null;
+  operationId?: string;
   reservedDeliveryId?: string | null;
   /** In-process fence checked after waits before a fresh local reservation. */
   admissionGuard?: DeliveryAdmissionGuard;
@@ -348,6 +349,7 @@ export async function deliverConversationMessage(message: ConversationMessage, o
           path: recovered.path,
           conversationId: recovered.conversationId,
           clientMessageId: message.clientMessageId,
+          ...(message.operationId ? { operationId: message.operationId } : {}),
           // Our admitted successor changes the receipt and host identity. Seat
           // authority still applies when reserving its original-key message.
           admissionGuard: recovered.admissionGuard ?? (recovered.spawned ? recoveryAuthorityGuard : admissionGuard),

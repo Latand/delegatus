@@ -66,7 +66,7 @@ function pipeline(change: { state?: string; attemptState?: string; conversationI
   const record = change.record ? {
     id: "p-stage:build:1:1", seq: 1, requestedAt: "2026-10-05T10:00:00.000Z", actor: { kind: "operator" }, mode: "fork",
     from: { ...seat, conversationId: "conversation_stage", launchId: null, sessionId: "session-stage", agentPath: file.path },
-    to: { ...seat, model: "opus", accountPinned: false },
+    to: { ...seat, model: "claude-opus-5-6", accountPinned: false },
     phase: "requested",
     ...change.record,
   } : null;
@@ -207,7 +207,7 @@ for (const edit of ["model", "effort", "account", "speed"] as const) {
         await act(async () => { (document.querySelector('[data-runtime-sheet-account="acct-b"]') as HTMLButtonElement).click(); });
         await settle();
       } else {
-        await choose(edit === "model" ? "GPT-6.1-Sol" : edit === "effort" ? "xhigh" : "Standard");
+        await choose(edit === "model" ? "GPT-6.1-Sol" : edit === "effort" ? "Extra High" : "Standard");
       }
       expect(writes()).toHaveLength(1);
       expect(writes()[0]!.body).toMatchObject({ applyNow: true, serviceTier: edit === "speed" ? "standard" : "ultrafast" });
@@ -243,11 +243,11 @@ test("a model chosen on a running stage continues the attempt on it through the 
   await publish(pipeline());
   answerPatch = () => json({ ok: true, pipeline: pipeline({ record: {} }) });
   const { host, root } = await openSheet();
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
 
-  expect(writes()).toEqual([{ url: "/api/pipelines/p-stage", method: "PATCH", body: { action: "override-stage", stageId: "build", applyNow: true, expectedAttempt: 1, expectedConversationId: "conversation_stage", engine: "claude", model: "opus", effort: "high", serviceTier: null } }]);
+  expect(writes()).toEqual([{ url: "/api/pipelines/p-stage", method: "PATCH", body: { action: "override-stage", stageId: "build", applyNow: true, expectedAttempt: 1, expectedConversationId: "conversation_stage", engine: "claude", model: "claude-opus-5-6", effort: "high", serviceTier: null } }]);
   expect(calls.some((call) => call.url === "/api/conversation-host")).toBe(false);
-  expect(pill(host).textContent).toContain("Opus 5.5");
+  expect(pill(host).textContent).toContain("Opus 5.6");
   expect(pill(host).getAttribute("aria-busy")).toBe("true");
   expect(host.querySelector("[data-runtime-switch-pending]")).not.toBeNull();
 
@@ -262,10 +262,10 @@ test("a switch that rolled back says so by display names and returns the face to
   await publish(pipeline());
   answerPatch = () => json({ ok: true, pipeline: pipeline({ record: {} }) });
   const { host, root } = await openSheet();
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
   await publish(pipeline({ record: { phase: "rolled-back", outcome: "runtime switch failed; continued on previous runtime" } }));
 
-  const words = "Switch to Opus 5.5 did not complete. The stage continues on Fable. The new runtime could not continue the attempt.";
+  const words = "Switch to Opus 5.6 did not complete. The stage continues on Fable. The new runtime could not continue the attempt.";
   expect(host.querySelector("[data-runtime-pill-error]")?.textContent).toBe(words);
   expect(pill(host).getAttribute("title")).toBe(words);
   expect(accountLine()).toBe(words);
@@ -276,7 +276,7 @@ test("a switch that rolled back says so by display names and returns the face to
   setLocale("uk");
   await publish(pipeline({ record: { phase: "failed", outcome: "stage stopped by kill during runtime switch" } }));
   expect(host.querySelector("[data-runtime-pill-error]")?.textContent)
-    .toBe("Перехід на Opus 5.5 не вдався. Агент зупинився на Fable. Етап зупинили під час переходу.");
+    .toBe("Перехід на Opus 5.6 не вдався. Агент зупинився на Fable. Етап зупинили під час переходу.");
   await act(async () => root.unmount());
 });
 
@@ -302,11 +302,11 @@ test("a switch refused before the turn was cut says the stage stays, and only a 
   await publish(pipeline());
   answerPatch = () => json({ ok: true, pipeline: pipeline({ record: {} }) });
   const { host, root } = await openSheet();
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
   const shown = () => host.querySelector("[data-runtime-pill-error]")?.textContent;
 
   await publish(pipeline({ record: { phase: "failed", outcome: "target engine is unavailable; stage stays on its runtime" } }));
-  expect(shown()).toBe("Did not switch to Opus 5.5. The stage stays on Fable. The selected engine is unavailable.");
+  expect(shown()).toBe("Did not switch to Opus 5.6. The stage stays on Fable. The selected engine is unavailable.");
   expect(shown()).not.toContain("stopped");
   await act(async () => root.unmount());
 
@@ -316,23 +316,23 @@ test("a switch refused before the turn was cut says the stage stays, and only a 
     return switchFailureText((key, params) => translate(locale, key, params), stageRunOf(file, record)!, { account: (id) => id, effort: (tier) => tier });
   };
   expect(words("uk", { record: { phase: "failed", outcome: "runtime switch was not started: another delivery is pending" } }))
-    .toBe("Перехід на Opus 5.5 не відбувся. Етап лишається на Fable. Попередній хід ще завершується.");
+    .toBe("Перехід на Opus 5.6 не відбувся. Етап лишається на Fable. Попередній хід ще завершується.");
   expect(words("uk", { record: { phase: "failed", outcome: "target account is no longer allowed; stage stays on its runtime" } }))
-    .toBe("Перехід на Opus 5.5 не відбувся. Етап лишається на Fable. Цей акаунт більше не дозволений для проєкту.");
+    .toBe("Перехід на Opus 5.6 не відбувся. Етап лишається на Fable. Цей акаунт більше не дозволений для проєкту.");
   expect(words("en", { record: { phase: "failed", outcome: "could not stop the running agent: host busy" } }))
-    .toBe("Did not switch to Opus 5.5. The stage stays on Fable. The running agent could not be stopped.");
+    .toBe("Did not switch to Opus 5.6. The stage stays on Fable. The running agent could not be stopped.");
   expect(words("en", { state: "needs_decision", attemptState: "needs_decision", record: { phase: "cutting", outcome: "runtime switch stop remains unconfirmed: host busy" } }))
-    .toBe("Switch to Opus 5.5 is waiting for your decision. The agent has not been confirmed stopped yet.");
+    .toBe("Switch to Opus 5.6 is waiting for your decision. The agent has not been confirmed stopped yet.");
   expect(words("uk", { state: "needs_decision", attemptState: "needs_decision", record: { phase: "cutting", outcome: "runtime switch stop remains unconfirmed: host busy" } }))
-    .toBe("Перехід на Opus 5.5 чекає на ваше рішення. Ще немає підтвердження, що агента зупинено.");
+    .toBe("Перехід на Opus 5.6 чекає на ваше рішення. Ще немає підтвердження, що агента зупинено.");
   expect(words("en", { state: "needs_decision", attemptState: "needs_decision", record: { phase: "switching", outcome: "runtime switch rollback refused: source account is no longer allowed" } }))
-    .toBe("Switch to Opus 5.5 is waiting for your decision. The previous account is no longer allowed for this project.");
+    .toBe("Switch to Opus 5.6 is waiting for your decision. The previous account is no longer allowed for this project.");
   expect(words("en", { state: "needs_decision", attemptState: "needs_decision", record: { phase: "failed", outcome: "stage stopped by kill during runtime switch" } }))
-    .toBe("Switch to Opus 5.5 failed. The agent stopped on Fable. The stage was stopped during the switch.");
+    .toBe("Switch to Opus 5.6 failed. The agent stopped on Fable. The stage was stopped during the switch.");
   expect(words("en", { record: { phase: "rolled-back", outcome: "provider said something of its own" } }))
-    .toBe("Switch to Opus 5.5 did not complete. The stage continues on Fable.");
+    .toBe("Switch to Opus 5.6 did not complete. The stage continues on Fable.");
   expect(words("uk", { record: { phase: "rolled-back", outcome: "target account is no longer allowed on this project; the stage stays on its runtime" } }))
-    .toBe("Перехід на Opus 5.5 не завершився. Етап продовжує на Fable. Цей акаунт більше не дозволений для проєкту.");
+    .toBe("Перехід на Opus 5.6 не завершився. Етап продовжує на Fable. Цей акаунт більше не дозволений для проєкту.");
 });
 
 test("the sheet of a running stage says the change applies now, in both languages", async () => {
@@ -360,7 +360,7 @@ test("a refusal from the pipeline is the pill's error in words, and the face sta
   await publish(pipeline());
   answerPatch = () => json({ error: "another runtime switch is in progress", code: "RUNTIME_SWITCH_IN_PROGRESS" }, 409);
   const { host, root } = await openSheet();
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
 
   expect(host.querySelector("[data-runtime-pill-error]")?.textContent).toBe("A model or account change is already under way.");
   expect(pill(host).textContent).toContain("Fable");
@@ -371,7 +371,7 @@ test("a refusal from the pipeline is the pill's error in words, and the face sta
 test("a switch that was over before the page opened is shown without being announced again", async () => {
   await publish(pipeline({ record: { phase: "rolled-back", outcome: "runtime switch failed; continued on previous runtime" } }));
   const { host, root } = await openSheet();
-  expect(host.querySelector("[data-runtime-pill-error]")?.textContent).toContain("Switch to Opus 5.5 did not complete.");
+  expect(host.querySelector("[data-runtime-pill-error]")?.textContent).toContain("Switch to Opus 5.6 did not complete.");
   expect(host.querySelector(".border-l-danger")).toBeNull();
   await act(async () => root.unmount());
 });
@@ -381,10 +381,10 @@ test("a conversation that is no longer the stage's agent keeps its own reconfigu
   const { root } = await openSheet();
   expect(document.querySelector("[data-runtime-sheet-header]")!.textContent).toContain("Applies to your next message");
   expect(document.querySelector('[data-runtime-sheet-account="acct-a"]')?.textContent).toContain("next message");
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
 
   expect(writes()).toEqual([]);
-  expect(calls.find((call) => call.url === "/api/conversation-host")?.body).toMatchObject({ action: "reconfigure", model: "opus" });
+  expect(calls.find((call) => call.url === "/api/conversation-host")?.body).toMatchObject({ action: "reconfigure", model: "claude-opus-5-6" });
   await act(async () => root.unmount());
 });
 
@@ -409,10 +409,10 @@ function settled(status: "applied" | "failed", reason?: string): RuntimeSession 
 test("a parked stage keeps the conversation's own reconfigure, and its failure is the pill's error", async () => {
   await publish(pipeline({ state: "needs_decision", attemptState: "needs_decision" }));
   const { host, root } = await openSheet();
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
   expect(writes()).toEqual([]);
-  expect(calls.find((call) => call.url === "/api/conversation-host")?.body).toMatchObject({ action: "reconfigure", model: "opus" });
-  expect(pill(host).textContent).toContain("Opus 5.5");
+  expect(calls.find((call) => call.url === "/api/conversation-host")?.body).toMatchObject({ action: "reconfigure", model: "claude-opus-5-6" });
+  expect(pill(host).textContent).toContain("Opus 5.6");
 
   await act(async () => {
     root.render(<><TaskToastHost /><RuntimePill file={file} surface="structured" runtimeSession={settled("failed", "The provider refused the model")} /></>);
@@ -429,7 +429,7 @@ test("a parked stage keeps the conversation's own reconfigure, and its failure i
 test("a parked stage's reconfigure that applied is announced like any conversation's", async () => {
   await publish(pipeline({ state: "needs_decision", attemptState: "needs_decision" }));
   const { host, root } = await openSheet();
-  await choose("Opus 5.5");
+  await choose("Opus 5.6");
   await act(async () => {
     root.render(<><TaskToastHost /><RuntimePill file={file} surface="structured" runtimeSession={settled("applied")} /></>);
     await new Promise((r) => setTimeout(r, 5));
@@ -437,7 +437,7 @@ test("a parked stage's reconfigure that applied is announced like any conversati
   await settle();
   expect(host.textContent).toContain("Conversation settings applied");
   expect(host.querySelector("[data-runtime-pill-error]")).toBeNull();
-  expect(pill(host).textContent).toContain("Opus 5.5");
+  expect(pill(host).textContent).toContain("Opus 5.6");
   expect(pill(host).getAttribute("aria-busy")).toBeNull();
   await act(async () => root.unmount());
 });
@@ -454,7 +454,7 @@ for (const launchModel of [null, "gpt-6-luna"] as const) {
     answerPatch = () => json({ ok: true, pipeline: lane });
     const { root } = await openSheet(codexFile);
     try {
-      await choose("xhigh");
+      await choose("Extra High");
       expect(writes()).toHaveLength(1);
       const body = writes()[0]!.body!;
       expect(body).toMatchObject({ action: "override-stage", stageId: "build", applyNow: true, engine: "codex", effort: "xhigh" });

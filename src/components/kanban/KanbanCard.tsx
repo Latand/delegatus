@@ -17,7 +17,7 @@ import { workLinkUrl, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { EngineMark } from "@/components/EngineMark";
 import { cleanTitle, fmtAge } from "@/components/utils";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
-import { latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
 import { PipelineBlock, PipelineCreationBlock } from "@/components/pipelines/PipelineBlock";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { conversationDraftLane, DraftStartButton, DraftStartNote } from "@/components/pipelines/DraftStageControls";
@@ -44,9 +44,11 @@ import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/TaskSummaryPanel";
 import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText";
 import { CardDrafts } from "./KanbanDrafts";
+import { TaskReadNotice } from "./FullRecordReader";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
-import { cardAnswers, cardState, laneState, type CardState } from "./cardState";
+import { cardAnswers, cardCheckLane, cardState, laneState, type CardState } from "./cardState";
 import { laneAnswerItems, stopLinkAnswers, type LaneAnswerItem } from "./laneAnswerMenu";
 import { CardStateLine, PriorityMark } from "./CardStateLine";
 import { TaskSpendMarks } from "./TaskSpend";
@@ -119,7 +121,8 @@ function selectedStages(pipeline: Pipeline, readerKeys: readonly string[], draft
   const selected = new Set<string>(drafts.filter((draft) => draft.pipelineId === pipeline.id).map((draft) => draft.stageId));
   for (const run of pipeline.runs) {
     const attempt = latestAttempt(pipeline, run.stageId);
-    const identity = attempt?.conversationId ?? attempt?.agentPath;
+    const target = attemptConversation(pipeline, run.stageId, attempt);
+    const identity = target?.conversationId ?? target?.agentPath;
     if (identity && open.has(identity)) selected.add(run.stageId);
   }
   return selected;
@@ -489,7 +492,10 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const dismissable = card.reasons.length > 0 || (!card.needsYou && card.cleared.length > 0);
   /* Who has the card now (§5): the state line, the dot and «Answer» read it. */
   const state = cardState(card, nowMs / 1000);
+  const checkLane = cardCheckLane(state);
   const answers = collapsed && cardAnswers(state) && props.onAnswerCard ? props.onAnswerCard : null;
+  /* A stage's question is answered in the lane's own form, which the open card shows (#5088). */
+  const askedHere = state?.subject.kind === "lane" && state.subject.lane.answer === "question";
   /* What is happening now, never a status, at the foot of the open card: who
      is working, and how many conversations it holds or that nothing is on it.
      Why it needs the operator, and who cleared it, the state line and the
@@ -512,6 +518,14 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const editingDetails = editing?.field === "details";
   const detailsShown = detailsOpen || editingDetails;
+  /* The board summary leaves `details` out (docs/design/board-cold-load-summary.md):
+     an opened card reads its full record, and until it arrives the row says
+     it is loading and takes no edit, so a save can never start from an empty
+     draft. */
+  const partialRefs = Boolean(card.task?.omitted?.recorded);
+  const fullTask = useTaskRecord(card.task?.id, !collapsed && Boolean(card.task?.omitted));
+  const detailsOmitted = Boolean(card.task?.omitted?.details);
+  const readingDetails = detailsOpen && detailsOmitted;
   /* A completed lane whose merge still moves or stopped on the operator is
      not folded with the finished ones (#2187 §6). */
   const folds = (summary: KanbanPipeline) => ENDED_PIPELINE_STATES.has(summary.pipeline.state) && !laneMergeUnsettled(summary.pipeline);
@@ -539,7 +553,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       key={summary.pipeline.id}
       summary={summary}
       density="task"
+      checksInHeader={checkLane === summary.pipeline.id}
       nowMs={nowMs}
+      ports={props.pipelinePorts}
       taskTitle={card.titlePending ? null : card.title}
       taskId={card.task?.id ?? null}
       selected={selectedStages(summary.pipeline, readerKeys, openDrafts)}
@@ -736,9 +752,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             type="button"
             className="btn card-answer"
             data-card-answer={state.subject.kind}
-            aria-haspopup={state.subject.kind === "lane" ? "menu" : undefined}
+            aria-haspopup={state.subject.kind === "lane" && !askedHere ? "menu" : undefined}
             aria-label={t("cardState.answerAria", { title })}
-            onClick={(event) => answers(card, state, event.currentTarget)}
+            onClick={(event) => (askedHere ? props.onToggleCollapsed(card.id) : answers(card, state, event.currentTarget))}
           >
             {t("cardState.answer")}
           </button>
@@ -810,7 +826,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {/* The agent's context, folded away: one row while closed, the whole text
           scrolling inside itself while open, and nothing at all when the task
           has no details (#1834). */}
-      {!collapsed && (card.details || editingDetails) ? (
+      {!collapsed && (card.details || editingDetails || detailsOmitted) ? (
         <div className="details" data-details={card.id}>
           <button
             type="button"
@@ -823,6 +839,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             {detailsShown ? <ChevronDown /> : <ChevronRight />}
             <span>{t("kanban.details")}</span>
           </button>
+          {editingDetails && detailsOmitted ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
           {editingDetails ? (
             <CardInlineText
               field="details"
@@ -831,6 +848,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
               onCommit={() => props.onCommitEdit(card.id)}
               onCancel={() => props.onCancelEdit(card.id)}
             />
+          ) : readingDetails ? (
+            <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
           ) : detailsShown ? (
             <button
               type="button"
@@ -883,6 +902,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {chronology.length ? (
         <TaskChronology
           entries={chronology}
+          checkLane={checkLane}
           pipelines={card.pipelines.map((summary) => summary.pipeline)}
           nowMs={nowMs}
           onOpen={props.onOpenAttempt}
@@ -941,10 +961,11 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
 
       {/* Attempts and review rounds are the timeline's; the section keeps the
           helper conversations and those this board did not load (§2.3). */}
-      {!collapsed && (card.past.some((row) => row.kind === "helper") || card.notLoadedRefs.length) ? (
+      {!collapsed && partialRefs && !readingDetails ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
+      {!collapsed && (card.past.some((row) => row.kind === "helper") || (!partialRefs && card.notLoadedRefs.length)) ? (
         <PastAttempts
           rows={card.past.filter((row) => row.kind === "helper")}
-          elsewhere={card.notLoadedRefs}
+          elsewhere={partialRefs ? [] : card.notLoadedRefs}
           names={new Map(card.pipelines.map((summary) => [summary.pipeline.id, stageNames(t, summary.pipeline)] as const))}
           nowMs={nowMs}
           onOpen={props.onOpenAttempt}

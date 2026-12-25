@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import path from "node:path";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import { ALWAYS_IN_SCOPE, executedPathGroups, executedPaths, platformScope, workflowEntries } from "./ci-platform-scope";
@@ -78,10 +78,13 @@ export function plan(mode: Mode, changedFiles: readonly string[], env: PlanEnvir
   const touched = new Set(env.privacySelfTests);
   if (changedFiles.some(file => ["scripts/gate-cache.ts", "scripts/local-gate.fixture.ts", "scripts/gateTest.fixture.ts", "scripts/publicationHook.fixture.ts"].includes(file))) {
     for (const test of env.tests) if (checkpointTest.test(test)
-      || /^scripts\/(?:local-gate(?:\.(?:receipts|hooks|publication|transport(?:\.[^.]+)?|git|lint|native|binding|runtime|execution|groups|invalidation)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
+      || /^scripts\/(?:local-gate(?:\.(?:receipts|hooks|publication|(?:transport|lint|binding|native)(?:\.[^.]+)?|git|runtime|execution|groups|invalidation)|-tests(?:\.[^.]+)?)?|eslint-changes|gate-cache)\.test\.ts$/.test(test)) touched.add(test);
   }
   if (changedFiles.some(file => ["scripts/owned-runner.integration.fixture.ts", "scripts/owned-runner.cleanup.ts"].includes(file))) {
     for (const test of env.tests) if (/^scripts\/owned-runner(?:\.[^.]+)+\.test\.ts$/.test(test)) touched.add(test);
+  }
+  if (changedFiles.includes("scripts/local-gate.binding.fixture.ts")) {
+    for (const test of env.tests) if (/^scripts\/local-gate\.binding(?:\.[^.]+)?\.test\.ts$/.test(test)) touched.add(test);
   }
   if (changedFiles.includes("scripts/compiler-admission.fixture.ts")) {
     for (const test of env.tests) if (/^scripts\/compiler-admission(?:\.[^.]+)?\.test\.ts$/.test(test)) touched.add(test);
@@ -176,7 +179,9 @@ export function discover(root: string, base: string, files: readonly string[], m
   }
   const platform = Bun.YAML.parse(closures.platformText ?? readFileSync(path.join(root, platformWorkflow), "utf8")) as Workflow;
   const bun = Bun.YAML.parse(closures.runtimeText ?? readFileSync(path.join(root, runtimeWorkflow), "utf8")) as Workflow;
-  const runtimeEntries = workflowEntries(jobSource(bun.jobs["bun-runtime"]!));
+  // The hosted runtime verdict is split between a job that needs no build and
+  // the build job; the local gate runs the tests of both.
+  const runtimeEntries = workflowEntries(["runtime-controls", "bun-runtime"].flatMap(name => bun.jobs[name] ? [jobSource(bun.jobs[name])] : []).join("\n"));
   const runtimeChanged = files.some(file => file === "Dockerfile" || file.startsWith("src/runtime-host/") || file.startsWith("bin/"));
   return {
     base, existing, tests, privacySelfTests,
@@ -230,13 +235,30 @@ export function batchTests(files: readonly string[], exists: (file: string) => b
   return rawTestCandidates(files).filter(file => (browser || !isBrowserTest(file)) && exists(file));
 }
 
-function readGit(root: string, args: string[]): string {
-  const result = spawnSync("git", ["--no-replace-objects", ...args], { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+/** The environment of a Git call that reads the tree being committed. */
+export const stagedReadEnv = (index: string | undefined): NodeJS.ProcessEnv => index ? { ...process.env, GIT_INDEX_FILE: index } : process.env;
+/** write-tree locks the index it reads and can store its cache tree there.
+ * The index Git named for a commit stays Git's: read a private copy. */
+function stagedTree(root: string, index: string | undefined): string {
+  if (!index) return git(root, ["write-tree"]);
+  // A commit can always write here; the caller's TMPDIR may be gone.
+  const directory = cacheDirectory(root, "commit-index");
+  mkdirSync(directory, { recursive: true });
+  const scratch = mkdtempSync(path.join(directory, "read-"));
+  try {
+    const copy = path.join(scratch, "index");
+    // Git reads a missing index as an empty one.
+    if (existsSync(index)) copyFileSync(index, copy);
+    return readGit(root, ["write-tree"], stagedReadEnv(copy)).trimEnd();
+  } finally { rmSync(scratch, { recursive: true, force: true }); }
+}
+function readGit(root: string, args: string[], env = process.env): string {
+  const result = spawnSync("git", ["--no-replace-objects", ...args], { cwd: root, env, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(`git ${args[0]} failed: ${result.stderr?.trim() || result.error?.message || result.status}`);
   return result.stdout;
 }
 const git = (root: string, args: string[]) => readGit(root, args).trimEnd();
-const pathsFrom = (root: string, args: string[]) => readGit(root, args).split("\0").filter(Boolean);
+const pathsFrom = (root: string, args: string[], env = process.env) => readGit(root, args, env).split("\0").filter(Boolean);
 
 export interface TreeTestEntry {
   mode: string;
@@ -308,7 +330,7 @@ export function pinnedBunVersion(dockerfile: string): string {
 
 const types = (): Step => ({ name: "types", command: ["bunx", "tsc", "--noEmit"], capped: true });
 export type ReviewedSubject = { number: number; base: string; head: string };
-type Operation = { profile: Mode; publishedTree?: string } |
+type Operation = { profile: Mode; publishedTree?: string; /** The index Git named for the commit. */ commitIndex?: string } |
   { profile: "batch"; base: string; subject?: string; browser?: boolean; detectorBrowser?: boolean; reviewed?: readonly ReviewedSubject[] };
 
 const VERSION = 1;
@@ -524,8 +546,9 @@ function gateChanges(root: string, operation: Operation) {
   const publishedTree = operation.profile !== "batch" && operation.publishedTree;
   const base = batch ? commitAt(root, batch.base) : profile === "pre-commit" ? preCommitComparisonBase(root)
     : publishedTree ? commitAt(root, publishedTree) : git(root, ["merge-base", subject, "origin/main"]);
-  const tree = profile === "pre-commit" ? git(root, ["write-tree"]) : git(root, ["rev-parse", `${subject}^{tree}`]);
-  const diff = (args: string[]) => pathsFrom(root, ["diff", "--name-only", "-z", ...args, "--"]);
+  const commitIndex = operation.profile === "pre-commit" ? operation.commitIndex : undefined;
+  const tree = profile === "pre-commit" ? stagedTree(root, commitIndex) : git(root, ["rev-parse", `${subject}^{tree}`]);
+  const diff = (args: string[]) => pathsFrom(root, ["diff", "--name-only", "-z", ...args, "--"], stagedReadEnv(commitIndex));
   const dirty = batch || profile === "pre-commit" ? [] : [...new Set([
     ...diff([]), ...diff(["--cached"]), ...pathsFrom(root, ["ls-files", "--others", "--exclude-standard", "-z"]),
   ])];
@@ -558,7 +581,8 @@ export function gatePlan(root: string, operation: Operation, env: NodeJS.Process
   const trustPolicy = fingerprint([profile, ...[".githooks/pre-push", ".githooks/pre-commit", "scripts/local-gate-capabilities.json",
     "scripts/privacy-publication-gate.ts", "scripts/privacy-known-value-fingerprints.json"].map(file => fileFingerprint(path.join(root, file)))]);
   const paths = batch ? [...files.filter(file => batchSource.test(file)), ...rawTestCandidates(files)] : files;
-  const existing = new Set(paths.filter(file => {
+  // Every pre-commit path is in the staged tree, whatever the checkout holds.
+  const existing = new Set(profile === "pre-commit" ? paths : paths.filter(file => {
     const absolute = path.join(root, file);
     return batch ? existsSync(absolute) && statSync(absolute, { throwIfNoEntry: false })?.isFile() : existsSync(absolute);
   }));

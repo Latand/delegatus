@@ -10,7 +10,9 @@ import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 
 const prefix = "cloud-deadline:";
 export const deadlineChild = (name: string) => process.env.LLV_CLOUD_DEADLINE_CHILD === name;
-export const deadlineReport = (event: string) => console.log(prefix + event);
+/** Each event carries the child's own monotonic time: on a loaded machine the
+ * parent can read "armed" late, which would shorten the interval it measures. */
+export const deadlineReport = (event: string) => console.log(`${prefix}${event}@${performance.now()}`);
 
 /** The parent alone releases the acknowledgement, after measuring its hold. */
 export function heldCloudAcknowledgement() {
@@ -36,6 +38,7 @@ export async function superviseCloudDeadline(file: string, name: string, expired
   }));
   let output = "", buffered = "";
   const events = new Map<string, number>();
+  const childTimes = new Map<string, number>();
   const listeners = new Set<() => void>();
   const changed = () => { for (const notify of listeners) notify(); };
   const collect = (chunk: Buffer) => { output = (output + String(chunk)).slice(-16000); };
@@ -43,7 +46,11 @@ export async function superviseCloudDeadline(file: string, name: string, expired
   child.stdout!.on("data", (chunk: Buffer) => {
     collect(chunk); buffered += String(chunk);
     const lines = buffered.split("\n"); buffered = lines.pop()!;
-    for (const line of lines) if (line.startsWith(prefix)) events.set(line.slice(prefix.length), performance.now());
+    for (const line of lines) if (line.startsWith(prefix)) {
+      const [event, at] = line.slice(prefix.length).split("@");
+      events.set(event!, performance.now());
+      childTimes.set(event!, Number(at));
+    }
     changed();
   });
   let exited = false, code: number | null = null, launchError: Error | undefined;
@@ -74,7 +81,7 @@ export async function superviseCloudDeadline(file: string, name: string, expired
     // fixed post-release slice can expire while legitimate work still has time.
     const remaining = Math.max(0, budgetMs - (performance.now() - armed));
     await wait(() => events.has("done"), remaining + 5_000, "real deadline did not settle the submission");
-    if (expired && events.get("done")! - armed < budgetMs - 200) throw new Error(`submission expired before its stage budget\n${output}`);
+    if (expired && !(childTimes.get("done")! - childTimes.get("armed")! >= budgetMs - 200)) throw new Error(`submission expired before its stage budget\n${output}`);
     await wait(() => exited, 20_000, "deadline child did not exit after settlement");
     if (code !== 0) throw new Error(`deadline child failed (${code})\n${output}`);
   } finally {

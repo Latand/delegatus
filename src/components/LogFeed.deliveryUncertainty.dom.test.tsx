@@ -821,7 +821,7 @@ test.each(["queued", "failed", "network"])("late %s send callback cannot reverse
     expect(readOutbox(file.conversationId!)[0]?.state).toBe("delivered");
     expect(readOutbox(file.conversationId!)[0]?.settledAt).toBe(Date.parse(delivered.at));
     // 97aa4ac7c: delivered bubbles retain their text without a status label.
-    expect(mounted.host.querySelector("[data-outbox-entry]")?.textContent).toBe(captured.text!);
+    expect(mounted.host.querySelector("[data-outbox-entry] .tl-own-body > span")?.textContent).toBe(captured.text!);
     expect(Boolean(mounted.host.querySelector("[data-outbox-failure], [data-outbox-check]"))).toBe(false);
     expect(mounted.host.querySelector("[data-outbox-entry]")?.textContent).not.toContain("unknown");
     expect(sends).toHaveLength(1);

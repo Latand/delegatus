@@ -256,7 +256,7 @@ export async function incomingSync(grant: Grant, input: unknown): Promise<{ stat
   await linkStoreStep("seat-capability", () => recordSeatMessages(`grant:${grant.id}`, wire.sm !== undefined));
   const messageMoved = agreed && wire.sm !== undefined ? await linkStoreStep("seat-messages", () => {
     const messageLink = linkedPeer("grant", grant.id);
-    return messageLink ? acceptSeatMessages(messageLink, wire.sm as import("./seatMessages").SeatMessagePart) : 0;
+    return messageLink ? acceptSeatMessages(messageLink, wire.sm as import("./seatMessages").SeatMessagePart, wire.smAuthors) : 0;
   }) : 0;
   let agentAck: string | null | undefined;
   if (agreed && pushAgents !== undefined) {

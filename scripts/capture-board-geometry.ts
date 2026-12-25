@@ -107,8 +107,16 @@
  * and dark. It requires a chart for every account, the dashed spans each state
  * names, the readout whole on the first screen, the dialog inside the
  * viewport, no "No history yet" text, 4.5:1 contrast on the readout and the
- * legend keys drawn with the chart's dashes (estimated and even pace dashed,
- * remaining solid). The phone's projects sheet carries only the resources
+ * legend keys drawn as the chart draws its lines (estimated dashed, even pace
+ * and remaining solid). Accounts H (Claude) and I (Codex) carry the 5-hour
+ * windows of their week (docs/design/limits-chart-5h-windows.md): the case
+ * requires the window, no-data and hit marks the fixture names, the grid
+ * legend keys without overlap, 3:1 on the hit mark and the hatch, the popover
+ * over the hit window naming the hit (and, for I, the refusal and the early end)
+ * inside the dialog, uncovered, clear of the readout and at 4.5:1, then focus
+ * on the running window, ArrowLeft to the stretch before it and an Escape that
+ * closes only the popover. Every other account draws no grid, and Account G
+ * shows the no-window note. The phone's projects sheet carries only the resources
  * footer, so no chart opens there; the phone's accounts screen opens each
  * account's chart, and `src/components/mobile/issue1671Evidence.browser.test.tsx`
  * ("account burndown chart on the phone") covers it.
@@ -163,7 +171,13 @@
  * uk and en. It measures overflow, cut text, chart text, the range control and
  * its fields, the optional extras, the kinds and target sizes, and times the
  * Time tab's read and render over 366 days. With ACTIVITY_RENDER_DIR set, the
- * frames are copied there.
+ * frames are copied there. A fake `codex` answers the usage read for the signed-in
+ * Codex account and a second, signed-out one stands beside it, so the frames
+ * carry the Codex estimate (§4 rule 12) with days shown, days folded, today
+ * not final and an unread account; `codex-outside` frames it with the fold open.
+ * `codex-outside-uncertain` answers the page with the same report over readings
+ * no fresh server can hold: yesterday read before it ended, a login that cannot
+ * be named, and a Today that is below the threshold and not final.
  *
  * With BOARD_CAPTURE_CASE=lightbox it walks the full-screen image viewer
  * through one conversation's 26 invented pictures (#2144): inbox attachments,
@@ -269,6 +283,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { OPEN_LINKED_SETTINGS_EVENT } from "../src/components/links/openLinkedSettings";
 import { ENGINE_MODELS } from "../src/lib/agent/models";
 import { translate } from "../src/lib/i18n";
+import { isLimitsGridAccount, LIMITS_GRID_EXPECT, limitsGridWeekly } from "../src/components/burndownGridFixture";
 import { ANTIGRAVITY_INSTALL_COMMAND } from "../src/lib/onboarding/agentInstallCommands";
 import { clampSeatHeight, SEAT_HEIGHT_VERSION, SEAT_MIN_HEIGHT, SEAT_STORAGE_KEY, seatMaxHeight } from "../src/components/kanban/kanbanSeatStore";
 import { SEAT_TRANSCRIPT_FLOOR_PX } from "../src/lib/composerScroll";
@@ -448,6 +463,7 @@ function buildEnvironment(port: number): NodeJS.ProcessEnv {
     LLV_CLAUDE_HOME: path.join(HOME, ".claude"),
     LLV_CODEX_HOME: path.join(HOME, ".codex"),
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     NEXT_TELEMETRY_DISABLED: "1",
     PORT: String(port),
@@ -6068,7 +6084,7 @@ async function resourcesMain(): Promise<void> {
 /* BOARD_CAPTURE_CASE=limits-chart: the burndown chart of any account           */
 /* ------------------------------------------------------------------------- */
 
-type LimitsChartState = "fresh" | "partial" | "stale" | "fresh-5h" | "none" | "reset" | "no-5h";
+type LimitsChartState = "fresh" | "partial" | "stale" | "fresh-5h" | "none" | "reset" | "no-5h" | "grid" | "grid-event";
 
 interface LimitsChartAccount {
   engine: "claude" | "codex";
@@ -6092,6 +6108,11 @@ const LIMITS_CHART_ACCOUNTS: LimitsChartAccount[] = [
   { engine: "codex", id: "codex-e", label: "Account E", state: "none", active: false, usedPercent: null, estimated: 1, known: 0, readAgo: null },
   { engine: "codex", id: "codex-f", label: "Account F", state: "reset", active: false, usedPercent: 88, estimated: 1, known: 0, readAgo: 2 * 86_400 },
   { engine: "codex", id: "codex-g", label: "Account G", state: "no-5h", active: false, usedPercent: 18, estimated: 0, known: 1, readAgo: 300 },
+  /* The 5-hour grid on the week (docs/design/limits-chart-5h-windows.md): a reading hit, idle
+     stretches and a span with no readings; a provider refusal, both sources, an early reset, readings
+     with no reset moment and a weekly hit on the curve. */
+  { engine: "claude", id: "claude-h", label: "Account H", state: "grid", active: false, usedPercent: 60, estimated: 1, known: 2, readAgo: 120 },
+  { engine: "codex", id: "codex-i", label: "Account I", state: "grid-event", active: false, usedPercent: 100, estimated: 0, known: 1, readAgo: 120 },
 ];
 
 const LIMITS_CHART_WEEK = 7 * 86_400;
@@ -6147,7 +6168,7 @@ function limitsChartHistory(engine: "claude" | "codex", accountId: string) {
   };
   const unreported = (windowSeconds: number) => ({ windowStart: null, resetsAt: null, windowSeconds, samples: [], windowUnreported: true });
   const left = 100 - (account.usedPercent ?? 0);
-  const weekly = (() => {
+  const weekly = isLimitsGridAccount(account.id) ? limitsGridWeekly(account.id, now) : (() => {
     switch (account.state) {
       case "partial": return series(LIMITS_CHART_WEEK, 3 * 86_400, (ws) => [...dense(ws + 8 * 3600, ws + 86_400, 96, 80), ...dense(now - 86_400, now, 70, left)]);
       case "stale": return series(LIMITS_CHART_WEEK, 3 * 86_400, (ws) => dense(ws, now - 6 * 3600, 100, left));
@@ -6156,15 +6177,107 @@ function limitsChartHistory(engine: "claude" | "codex", accountId: string) {
       default: return series(LIMITS_CHART_WEEK, 2 * 86_400, (ws) => dense(ws, now, 100, left));
     }
   })();
+  // Every account outside the grid cases reported no 5-hour window this week: the chart says so in one line.
+  const weeklyWithGrid = isLimitsGridAccount(account.id) ? weekly : { ...weekly, fiveHour: null };
   const session = account.state === "no-5h" || account.state === "partial" || account.state === "stale" || account.state === "reset"
     ? unreported(5 * 3600)
     : account.state === "none"
       ? series(5 * 3600, 3600, () => [], { windowStart: null, resetsAt: null, lastReading: null })
       : series(5 * 3600, 2 * 3600, (ws) => dense(ws, now, 100, 60));
   const payload = { claude: null as unknown, codex: null as unknown, claudeAccountId: null as string | null, codexAccountId: null as string | null, historySince: new Date((now - 8 * 86_400) * 1000).toISOString() };
-  if (engine === "claude") { payload.claude = { session, weekly }; payload.claudeAccountId = accountId; }
-  else { payload.codex = { session, weekly }; payload.codexAccountId = accountId; }
+  if (engine === "claude") { payload.claude = { session, weekly: weeklyWithGrid }; payload.claudeAccountId = accountId; }
+  else { payload.codex = { session, weekly: weeklyWithGrid }; payload.codexAccountId = accountId; }
   return payload;
+}
+
+/** The 5-hour grid as the open chart draws it: marks, legend, and the window popover when one is open. */
+function readLimitsGrid() {
+  const parse = (value: string) => {
+    const m = value.match(/rgba?\(([^)]+)\)/);
+    if (!m) return null;
+    const [r, g, b, a] = m[1]!.split(/[ ,/]+/).filter(Boolean).map(Number);
+    return { r: r!, g: g!, b: b!, a: a ?? 1 };
+  };
+  const lum = (c: { r: number; g: number; b: number }) => {
+    const f = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+  };
+  const ratio = (fg: { r: number; g: number; b: number } | null, bg: { r: number; g: number; b: number } | null) => {
+    if (!fg || !bg) return null;
+    const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+    return Math.round(((hi! + 0.05) / (lo! + 0.05)) * 100) / 100;
+  };
+  const opaqueBackground = (start: Element | null) => {
+    for (let node: Element | null = start; node; node = node.parentElement) {
+      const c = parse(getComputedStyle(node).backgroundColor);
+      if (c && c.a >= 0.99) return c;
+    }
+    return null;
+  };
+  const textRects = (element: Element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    return [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5).map((r) => ({ x: r.x, y: r.y, w: r.width, h: r.height }));
+  };
+  const dialog = document.querySelector<HTMLElement>("[data-burndown-dialog]");
+  const chart = dialog?.querySelector('svg[role="img"]') ?? null;
+  const card = opaqueBackground(dialog ?? null);
+  const legendItems = [...(dialog?.querySelectorAll("[data-burndown-key]") ?? [])].map((key) => ({
+    kind: key.getAttribute("data-burndown-key"),
+    rects: key.parentElement ? textRects(key.parentElement) : [],
+  }));
+  const overlap = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) =>
+    a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5;
+  const legendOverlaps = legendItems.flatMap((item, i) => legendItems.slice(i + 1).flatMap((other) =>
+    item.rects.some((r) => other.rects.some((o) => overlap(r, o))) ? [`${item.kind}/${other.kind}`] : []));
+  const hitFill = chart?.querySelector("[data-burndown-hit]");
+  const hatchLine = chart?.querySelector("pattern line");
+  const popover = document.querySelector<HTMLElement>("[data-burndown-window-popover]");
+  const bubble = popover?.closest<HTMLElement>('[role="tooltip"]') ?? null;
+  const readout = dialog?.querySelector("[data-burndown-readout]");
+  let popoverReport: Record<string, unknown> | null = null;
+  if (popover && bubble) {
+    const lines = [...popover.querySelectorAll<HTMLElement>("[data-line]")];
+    const rects = lines.flatMap((line) => textRects(line));
+    // The bubble ignores the pointer; let it answer elementFromPoint while it is measured.
+    const before = bubble.style.pointerEvents;
+    bubble.style.pointerEvents = "auto";
+    const covered = rects.some((r) => { const hit = document.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2); return !hit || !bubble.contains(hit); });
+    bubble.style.pointerEvents = before;
+    const raised = opaqueBackground(bubble);
+    popoverReport = {
+      state: popover.getAttribute("data-state"),
+      lines: lines.map((line) => (line.textContent ?? "").trim()),
+      rects,
+      covered,
+      overReadout: readout ? rects.some((r) => textRects(readout).some((o) => overlap(r, o))) : false,
+      contrast: lines.map((line) => ratio(parse(getComputedStyle(line).color), raised)),
+      box: (() => { const b = bubble.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; })(),
+    };
+  }
+  const column = dialog?.querySelector<HTMLElement>("[data-burndown-column]")?.getBoundingClientRect();
+  const plot = dialog?.querySelector<HTMLElement>("[data-burndown-plot]")?.getBoundingClientRect();
+  return {
+    windows: chart?.querySelectorAll("[data-burndown-window]").length ?? 0,
+    noData: [...(chart?.querySelectorAll("[data-burndown-nodata]") ?? [])].map((node) => node.getAttribute("data-reason")),
+    hits: [...(chart?.querySelectorAll("[data-burndown-hit]") ?? [])].map((node) => node.getAttribute("data-source")),
+    keys: legendItems.map((item) => item.kind),
+    legendOverlaps,
+    hitContrast: hitFill ? ratio(parse(getComputedStyle(hitFill).fill), card) : null,
+    /* The hatch at the opacity it is drawn with. */
+    hatchContrast: hatchLine && card ? (() => {
+      const ink = parse(getComputedStyle(hatchLine).stroke);
+      const alpha = Number(getComputedStyle(hatchLine).opacity);
+      const mix = (a: number, b: number) => a * alpha + b * (1 - alpha);
+      return ink ? ratio({ r: mix(ink.r, card.r), g: mix(ink.g, card.g), b: mix(ink.b, card.b) }, card) : null;
+    })() : null,
+    note: dialog?.querySelector("[data-burndown-grid-note]")?.textContent ?? null,
+    plot: plot ? { x: plot.x, y: plot.y, w: plot.width, h: plot.height } : null,
+    column: column ? { x: column.x, w: column.width } : null,
+    dialog: (() => { const b = dialog?.getBoundingClientRect(); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : null; })(),
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    popover: popoverReport,
+  };
 }
 
 /** Contrast of a text range against the first opaque background above it, and
@@ -6224,6 +6337,71 @@ function readLimitsChart() {
   };
 }
 
+/** The 5-hour grid of one grid account: its marks and legend, the popover over the
+    hit window (status first, inside the dialog, uncovered, clear of the readout, 4.5:1), the arrow
+    keys and the Escape order. Frames `limits-chart-{tag}.png` (taken by the caller) and `…-hover.png`. */
+async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang: "en" | "uk", grid: ReturnType<typeof readLimitsGrid>,
+  must: (ok: boolean, message: string) => void): Promise<Record<string, unknown>> {
+  /* What the report keeps under the account's tag: each measured hover beside its frame. */
+  const evidence: Record<string, unknown> = {};
+  if (!isLimitsGridAccount(accountId)) return evidence;
+  const expected = LIMITS_GRID_EXPECT[accountId];
+  must(grid.windows === expected.windows, `${tag}: ${grid.windows} window marks, expected ${expected.windows}`);
+  must(JSON.stringify(grid.noData) === JSON.stringify(expected.noData), `${tag}: no-data spans ${JSON.stringify(grid.noData)}, expected ${JSON.stringify(expected.noData)}`);
+  must(JSON.stringify(grid.hits) === JSON.stringify(expected.hitSources), `${tag}: hit marks ${JSON.stringify(grid.hits)}, expected ${JSON.stringify(expected.hitSources)}`);
+  must(["window", "nodata", "hit"].every((kind) => grid.keys.includes(kind)), `${tag}: the legend keys ${JSON.stringify(grid.keys)}`);
+  must(grid.legendOverlaps.length === 0, `${tag}: legend items overlap: ${grid.legendOverlaps.join(", ")}`);
+  must(grid.hitContrast !== null && grid.hitContrast >= 3, `${tag}: the hit mark contrast ${grid.hitContrast}`);
+  must(grid.hatchContrast !== null && grid.hatchContrast >= 3, `${tag}: the hatch stroke contrast ${grid.hatchContrast}`);
+  must(grid.plot !== null && grid.plot.h >= 44, `${tag}: the plot is ${grid.plot?.h ?? "missing"} px high`);
+  /* Hover the centre of the hit window's column. */
+  const mark = page.locator('[data-burndown-dialog] svg[role="img"] [data-burndown-window]').nth(expected.hitWindow.index);
+  const box = await mark.boundingBox();
+  if (!box || !grid.plot) { must(false, `${tag}: the hit window has no box`); return evidence; }
+  await page.mouse.move(box.x + box.width / 2, grid.plot.y + grid.plot.h / 2);
+  await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
+  await page.waitForTimeout(120);
+  const hover = await page.evaluate(readLimitsGrid);
+  evidence.hover = { frame: `limits-chart-${tag}-hover.png`, ...hover };
+  const pop = hover.popover as { state: string; lines: string[]; rects: { x: number; y: number; w: number; h: number }[]; covered: boolean; overReadout: boolean; contrast: (number | null)[] } | null;
+  if (!pop) { must(false, `${tag}: hovering the hit window opened no popover`); return evidence; }
+  const stem = (key: Parameters<typeof translate>[1], params: Record<string, string>) =>
+    translate(lang, key, params).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
+  must(pop.state === "hit", `${tag}: the hovered popover is «${pop.state}»`);
+  must(pop.lines[0]!.includes(stem("burndown.grid.hit", { at: "\u0001" })), `${tag}: line 1 «${pop.lines[0]}» lacks the hit stem`);
+  must(pop.lines.includes(translate(lang, "burndown.grid.sourceProvider")) === expected.sources.includes("provider-event"), `${tag}: ${JSON.stringify(pop.lines)} does not match the sources ${JSON.stringify(expected.sources)}`);
+  if (expected.earlyEnd) must(pop.lines.includes(translate(lang, "burndown.grid.endedEarly")), `${tag}: ${JSON.stringify(pop.lines)} does not say the window ended early`);
+  must(pop.lines.length <= 4, `${tag}: the popover has ${pop.lines.length} lines`);
+  if (hover.dialog) {
+    const d = hover.dialog;
+    for (const r of pop.rects) {
+      must(r.x >= 0 && r.y >= 0 && r.x + r.w <= hover.viewport.w && r.y + r.h <= hover.viewport.h, `${tag}: a popover line at ${JSON.stringify(r)} leaves the viewport`);
+      must(r.x >= d.x - 1 && r.x + r.w <= d.x + d.w + 1 && r.y >= d.y - 1 && r.y + r.h <= d.y + d.h + 1, `${tag}: a popover line at ${JSON.stringify(r)} leaves the dialog`);
+    }
+  }
+  must(!pop.covered, `${tag}: something covers the popover`);
+  must(!pop.overReadout, `${tag}: the popover overlaps the readout`);
+  must(pop.contrast.every((c) => c !== null && c >= 4.5), `${tag}: popover line contrast ${JSON.stringify(pop.contrast)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-hover.png`) });
+  /* Keys: focus selects the running window, ArrowLeft moves to the stretch before it, Escape closes only the popover. */
+  await page.mouse.move(1, 1);
+  await page.waitForSelector("[data-burndown-window-popover]", { state: "detached", timeout: 2_000 }).catch(() => must(false, `${tag}: leaving the plot did not close the popover`));
+  await page.focus("[data-burndown-dialog] [data-burndown-plot]");
+  await page.waitForTimeout(80);
+  const focused = await page.evaluate(readLimitsGrid);
+  must((focused.popover as { state?: string } | null)?.state === "running", `${tag}: focus selects «${(focused.popover as { state?: string } | null)?.state}», not the running window`);
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(80);
+  const moved = await page.evaluate(readLimitsGrid);
+  must(moved.popover !== null && moved.column !== null && focused.column !== null && moved.column.x < focused.column.x, `${tag}: ArrowLeft did not move the selection left (${JSON.stringify(focused.column)} → ${JSON.stringify(moved.column)})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(80);
+  const escaped = await page.evaluate(readLimitsGrid);
+  must(escaped.popover === null && escaped.dialog !== null, `${tag}: the first Escape left popover=${escaped.popover !== null} dialog=${escaped.dialog !== null}`);
+  evidence.keys = { focused: focused.popover, moved: moved.popover, movedColumn: moved.column, escaped: escaped.popover === null };
+  return evidence;
+}
+
 async function limitsChartMain(): Promise<void> {
   seedHome();
   const failures: string[] = [];
@@ -6271,6 +6449,7 @@ async function limitsChartMain(): Promise<void> {
       for (const id of targets) {
         const account = LIMITS_CHART_ACCOUNTS.find((item) => item.id === id)!;
         const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}`;
+        const windowed = isLimitsGridAccount(id);
         const trigger = page.locator(`[data-footer-chart="${id}"]`);
         if (!(await trigger.count())) { must(false, `${tag}: no chart button for ${account.label}`); continue; }
         await trigger.scrollIntoViewIfNeeded();
@@ -6284,15 +6463,17 @@ async function limitsChartMain(): Promise<void> {
         must(!/No history yet|Історії ще немає/.test(open.text), `${tag}: the dialog says there is no history`);
         must(Boolean(open.readout), `${tag}: no readout`);
         /* The legend keys only the lines the chart draws: the remaining key needs a solid reading, the even-pace key a known window. */
-        must(account.known > 0 ? open.keys.actual !== null && open.keys.actual.dash === null : open.keys.actual === null, `${tag}: the remaining key reads ${JSON.stringify(open.keys.actual)} with ${account.known} solid runs`);
-        must(account.state === "none" ? open.keys.ideal === null : open.keys.ideal?.dash === "4 3", `${tag}: the even-pace key reads ${JSON.stringify(open.keys.ideal)}, not the chart's 4 3 dash`);
-        /* A dashed level is a line inside the plot: clear of the frame's top and bottom edge, never drawn on it. */
+        /* With windows on the chart the sentence below names the curve, and the hatch the dashes over it. */
+        if (windowed) must(open.keys.actual === null && open.keys.estimated === null, `${tag}: the legend keys the curve beside its windows: ${JSON.stringify(open.keys)}`);
+        else must(account.known > 0 ? open.keys.actual !== null && open.keys.actual.dash === null : open.keys.actual === null, `${tag}: the remaining key reads ${JSON.stringify(open.keys.actual)} with ${account.known} solid runs`);
+        must(account.state === "none" ? open.keys.ideal === null : open.keys.ideal !== null && open.keys.ideal.dash === null, `${tag}: the even-pace key reads ${JSON.stringify(open.keys.ideal)}, not the chart's solid hairline`);
+        /* 100% is the plot's top edge and 0% its bottom edge: a dashed span may touch either, and is whole there. */
         const levelGap = await page.evaluate(() => {
-          const frame = document.querySelector('[role="dialog"] svg[role="img"] rect')?.getBoundingClientRect();
-          const lines = [...document.querySelectorAll('[role="dialog"] svg[role="img"] [data-burndown-estimated]')].map((node) => node.getBoundingClientRect());
-          return frame && lines.length ? { top: Math.min(...lines.map((r) => r.top - frame.top)), bottom: Math.min(...lines.map((r) => frame.bottom - r.bottom)) } : null;
+          const plot = document.querySelector('[role="dialog"] svg[role="img"]')?.getBoundingClientRect();
+          const lines = [...document.querySelectorAll<SVGPathElement>('[role="dialog"] svg[role="img"] [data-burndown-estimated]')].map((node) => ({ box: node.getBBox(), half: Number.parseFloat(getComputedStyle(node).strokeWidth) / 2 }));
+          return plot && lines.length ? { top: Math.min(...lines.map(({ box, half }) => box.y - half)), bottom: Math.min(...lines.map(({ box, half }) => plot.height - box.y - box.height - half)) } : null;
         });
-        if (account.estimated > 0) must(levelGap !== null && levelGap.top >= 4 && levelGap.bottom >= 4, `${tag}: a dashed span sits on the plot frame ${JSON.stringify(levelGap)}`);
+        if (account.estimated > 0) must(levelGap !== null && levelGap.top >= -0.01 && levelGap.bottom >= -0.01, `${tag}: a dashed span is cut by the plot's edge ${JSON.stringify(levelGap)}`);
         /* The no-reading note keeps «100%» on the line of the word before it. */
         if (account.state === "none") {
           const glued = await page.evaluate(() => {
@@ -6311,7 +6492,7 @@ async function limitsChartMain(): Promise<void> {
           });
           must(glued, `${tag}: «100%» wraps onto a line of its own`);
         }
-        must(account.estimated === 0 ? open.keys.estimated === null : open.keys.estimated?.dash === "2 3" && open.keys.estimated.width >= 12, `${tag}: the estimated key reads ${JSON.stringify(open.keys.estimated)} with ${account.estimated} dashed spans`);
+        if (!windowed) must(account.estimated === 0 ? open.keys.estimated === null : open.keys.estimated?.dash === "2 3" && open.keys.estimated.width >= 12, `${tag}: the estimated key reads ${JSON.stringify(open.keys.estimated)} with ${account.estimated} dashed spans`);
         must(!open.readoutCovered, `${tag}: another element covers the readout`);
         must(open.contrast !== null && open.contrast >= 4.5, `${tag}: readout contrast ${open.contrast}`);
         must(open.pageOverflowX <= 0, `${tag}: the page overflows sideways by ${open.pageOverflowX}px`);
@@ -6324,6 +6505,15 @@ async function limitsChartMain(): Promise<void> {
         const stem = translate(shot.lang, key, { pct: "\u0001", at: "\u0001" }).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
         must(Boolean(open.readout?.includes(stem)), `${tag}: the readout «${open.readout}» lacks «${stem}»`);
         await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}.png`) });
+        /* The grid is read on the weekly tab, where its note lives, before any tab switch below. */
+        const grid = await page.evaluate(readLimitsGrid);
+        let gridEvidence: Record<string, unknown> = {};
+        if (!windowed) {
+          must(grid.plot === null && grid.windows === 0, `${tag}: a grid is drawn for an account without one`);
+          if (account.state === "no-5h") must(grid.note === translate(shot.lang, "burndown.grid.unreported"), `${tag}: the no-window note reads «${grid.note}»`);
+        } else {
+          gridEvidence = await checkLimitsGrid(page, tag, account.id, shot.lang, grid, must);
+        }
         /* The tab a state names: the fresh 5h window draws, a plan with no 5h window says so. */
         if (account.state === "fresh-5h" || account.state === "no-5h") {
           await page.locator('[role="dialog"] [role="tab"]').nth(1).click();
@@ -6331,9 +6521,12 @@ async function limitsChartMain(): Promise<void> {
           const session = await page.evaluate(readLimitsChart);
           if (account.state === "fresh-5h") must(session.known === 1 && session.estimated === 0, `${tag}: the 5h tab draws ${session.known} solid and ${session.estimated} dashed spans`);
           else must(!session.hasChart && /5h|5 год/.test(session.text), `${tag}: the 5h tab does not name the missing window`);
+          /* The session tab draws no grid and carries no weekly note. */
+          const sessionGrid = await page.evaluate(readLimitsGrid);
+          must(sessionGrid.plot === null && sessionGrid.windows === 0 && sessionGrid.note === null, `${tag}: the 5h tab draws a grid or the weekly note (${JSON.stringify({ plot: sessionGrid.plot, windows: sessionGrid.windows, note: sessionGrid.note })})`);
           await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-5h.png`) });
         }
-        report[tag] = open;
+        report[tag] = { ...open, grid, ...gridEvidence };
         await page.keyboard.press("Escape");
         await page.waitForSelector('[role="dialog"] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
       }
@@ -8886,7 +9079,7 @@ const TOKEN_SIZES: ReadonlyArray<{ width: number; height: number; phone: boolean
   { width: 1024, height: 768, phone: false },
   { width: 390, height: 844, phone: true },
 ];
-const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "empty-range", "loading", "error", "time-range", "nothing"] as const;
+const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "codex-outside", "codex-outside-uncertain", "empty-range", "loading", "error", "time-range", "nothing"] as const;
 type TokenState = typeof TOKEN_STATES[number];
 
 function readTokenFrame() {
@@ -8904,7 +9097,8 @@ function readTokenFrame() {
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = (node.textContent ?? "").trim();
     const parent = node.parentElement;
-    if (!text || !parent || parent.closest("svg, [aria-hidden=true], .sr-only, title, script, style") || !visible(parent)) continue;
+    /* A closed fold keeps its boxes for layout and draws none of them. */
+    if (!text || !parent || parent.closest("svg, [aria-hidden=true], .sr-only, title, script, style, details:not([open]) > :not(summary)") || !visible(parent)) continue;
     const range = document.createRange();
     range.selectNodeContents(node);
     const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0);
@@ -9031,6 +9225,9 @@ function readTokenFrame() {
     rowCosts: Array.from(document.querySelectorAll<HTMLElement>("[data-token-row-cost]")).map((el) => el.textContent ?? ""),
     rowCostByKey: Object.fromEntries(Array.from(document.querySelectorAll<HTMLElement>("[data-token-row]")).map((el) => [el.dataset.tokenRow ?? "", el.querySelector("[data-token-row-cost]")?.textContent ?? null])),
     uncounted: document.querySelector("[data-token-uncounted]")?.textContent ?? null,
+    outside: document.querySelector('[data-token-card="outside"]')?.textContent ?? null,
+    outsideDays: Array.from(document.querySelectorAll<HTMLElement>("[data-token-outside-day]")).filter(visible).map((el) => el.dataset.tokenOutsideDay ?? ""),
+    cloudLine: document.querySelector("[data-token-cloud]")?.textContent ?? null,
     cardText: document.querySelector('[data-token-card="main"]')?.textContent ?? "",
     by: document.querySelector("[data-token-by] [aria-selected=true]")?.getAttribute("data-activity-option") ?? null,
     chips: Array.from(document.querySelectorAll("[data-activity-scope-chip]")).map((chip) => chip.textContent ?? ""),
@@ -9062,9 +9259,10 @@ async function activityTokensMain(): Promise<void> {
   /* The Viewer control URL on a closed port: nothing this run starts can reach a live Viewer. */
   SERVER_EXTRA_ENV.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:9";
   process.env.LLV_STATE_DIR = STATE_DIR;
-  const { seedTokenEvidence, markTokenBackfill, evidenceRange, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
+  const { seedTokenEvidence, markTokenBackfill, evidenceCodexTotals, evidenceRange, evidenceUncertainReadings, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
   const { zonedDays } = await import("../src/lib/activity/method");
   const { exportLines, ledgerRowKey } = await import("../src/lib/activity/humanInput");
+  const { PRICE_TABLE_DATE } = await import("../src/lib/activity/tokenPrices");
   const activityDir = path.join(STATE_DIR, "activity");
   fs.mkdirSync(activityDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(activityDir, "settings.json"), JSON.stringify({ v: 1, tz: EVIDENCE_TZ, billable: [] }));
@@ -9073,6 +9271,31 @@ async function activityTokensMain(): Promise<void> {
   const seeded = seedTokenEvidence(store, now);
   const free = evidenceRange(now);
   const uncounted = evidenceUncountedRange(now);
+  /* A fake `codex` answers the signed-in account's totals (evidenceCodexTotals); one more
+     account is signed out, so it reads as not counted. */
+  process.env.LLV_CODEX_HOME = path.join(HOME, ".codex");
+  const { localCodexDays, utcDate } = await import("../src/lib/activity/codexOutside");
+  const { ActivityStore } = await import("../src/lib/activity/store");
+  const reader = ActivityStore.openReadOnly(store)!;
+  const counted = localCodexDays(reader.db, { from: utcDate(now - 29 * 86_400_000), to: utcDate(now) }).get("codex:default")!;
+  reader.close();
+  const buckets = evidenceCodexTotals(now, counted);
+  const fakeCodex = path.join(BASE, "codex-usage");
+  fs.writeFileSync(fakeCodex, `#!${CAPTURE_BUN}
+if (process.argv.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  const answer = message.method === "initialize" ? { result: {} }
+    : message.method === "account/usage/read" ? { result: { summary: {}, dailyUsageBuckets: ${JSON.stringify(buckets)} } }
+    : { error: { code: -32601, message: "not answered by this fixture" } };
+  process.stdout.write(JSON.stringify({ id: message.id, ...answer }) + "\\n");
+}).on("close", () => process.exit(0));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(HOME, ".codex/auth.json"), "{}", { mode: 0o600 });
+  const { createManagedCodexAccount } = await import("../src/lib/accounts/codex");
+  createManagedCodexAccount("Spare");
+  Object.assign(SERVER_EXTRA_ENV, { LLV_CODEX_BINARY: fakeCodex, LLV_ACCOUNT_QUOTA_DISABLED: "0" });
   /* Your input and agent runs for the Time tab over the free range and the year: a request ledger and one invented
      Claude conversation per workday over the last 200 days, the workstation's export covering all of them. */
   const history = zonedDays(now, 200, EVIDENCE_TZ);
@@ -9134,6 +9357,8 @@ async function activityTokensMain(): Promise<void> {
     "by-kind": "view=tokens&range=7d&stack=kind&list=model",
     coverage: "view=tokens&range=7d&stack=model&list=model",
     drawer: "view=tokens&range=7d&stack=model&list=model",
+    "codex-outside": "view=tokens&range=30d&stack=model&list=model",
+    "codex-outside-uncertain": "view=tokens&range=7d&stack=model&list=model",
     "by-account": "view=tokens&range=30d&stack=account&list=account",
     "empty-range": `view=tokens&from=${uncounted.from}&to=${uncounted.to}&stack=model&list=model`,
     loading: "view=tokens&range=7d&stack=model&list=model",
@@ -9156,10 +9381,15 @@ async function activityTokensMain(): Promise<void> {
     }
     const owner = mintSession(team, TEAM_MEMBERS[0]!.id, "claim", { surface: "desktop", browser: "chrome" }, now).value;
     const headers = { cookie: `llv_member=${owner}` };
-    const tokens = async (query: string) => (await (await fetch(`${baseUrl}/api/activity/tokens?${query}`, { headers })).json()) as { coverage: { countedFrom: number | null; complete: boolean }; member: { canChoose: boolean; members: unknown[] }; totals: Record<string, number> };
+    const tokens = async (query: string) => (await (await fetch(`${baseUrl}/api/activity/tokens?${query}`, { headers })).json()) as { coverage: { countedFrom: number | null; complete: boolean }; member: { canChoose: boolean; members: unknown[] }; totals: Record<string, number>; codexOutside: unknown };
     const first = await tokens("range=7d");
     must(first.coverage.countedFrom !== null && first.member.canChoose && first.member.members.length === 3, `the seeded store reads ${JSON.stringify({ coverage: first.coverage, member: first.member })}`);
     report.api = { totals7d: first.totals };
+    /* The read runs behind the answer and needs the host read once: every frame after this carries the estimate. */
+    let estimate: unknown = null;
+    for (const deadline = Date.now() + 420_000; !estimate && Date.now() < deadline; await Bun.sleep(2_000)) estimate = (await tokens("range=30d")).codexOutside;
+    must(estimate !== null, "the report offers no Codex estimate");
+    report.codexOutside = estimate;
 
     /* The Time tab's read over 366 days, five times, as the page asks it. */
     const { todayIn } = await import("../src/components/activity/pageParams");
@@ -9208,6 +9438,15 @@ async function activityTokensMain(): Promise<void> {
       /* Loading holds the tokens request open; the error answers it with a 500. */
       if (state === "loading") await page.route("**/api/activity/tokens**", () => new Promise(() => undefined));
       if (state === "error") await page.route("**/api/activity/tokens**", (route) => route.fulfill({ status: 500, contentType: "application/json", body: "{\"error\":\"fixture\"}" }));
+      if (state === "codex-outside-uncertain") {
+        const { activityTokensResponse } = await import("../src/lib/activity/tokenReport");
+        await page.route("**/api/activity/tokens**", async (route) => {
+          const query = new URL(route.request().url()).searchParams;
+          const body = await activityTokensResponse(query, { mode: "team", memberId: TEAM_MEMBERS[0]!.id, canChoose: true },
+            { now: () => now, file: () => store, projectNames: async () => new Map(), codexUsage: () => evidenceUncertainReadings(now, counted) });
+          await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
+        });
+      }
       await page.goto(`${baseUrl}/activity?${queries[state]}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
       await page.waitForSelector(state === "time-range" ? "[data-activity-layout], [data-activity-days]" : state === "nothing" ? "[data-token-none]" : state === "empty-range" ? "[data-token-uncounted]" : state === "loading" ? "[data-activity-skeleton]" : state === "error" ? "[role=alert]" : "[data-token-hero]", { timeout: 120_000 });
       if (state === "time-range") await page.waitForSelector("[data-activity-loaded]", { timeout: 120_000 });
@@ -9227,6 +9466,10 @@ async function activityTokensMain(): Promise<void> {
       if (state === "drawer") {
         await page.click("[data-activity-how]");
         await page.waitForSelector("[data-token-drawer-lines]", { timeout: 10_000 });
+      }
+      if (state === "codex-outside") {
+        await page.click('[data-token-card="outside"] summary', { timeout: 60_000 });
+        await page.waitForTimeout(200);
       }
       const firstReading = await page.evaluate(readTokenFrame);
       /* Every frame is full-page: the popovers, the drawer and the tooltips are fixed or anchored, and no text is left under the window's edge. */
@@ -9315,7 +9558,23 @@ async function activityTokensMain(): Promise<void> {
         must(reading.coverage === "lower" && (reading.hero ?? "").startsWith("≥"), `${name}: coverage ${reading.coverage}, figure ${reading.hero}`);
         must(reading.tooltip !== null && reading.tooltip.inside && /2[,.]1/.test(reading.tooltipText ?? ""), `${name}: the coverage popover ${JSON.stringify(reading.tooltip)} reads ${reading.tooltipText}`);
       }
-      if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes("2026-10-18"), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
+      if (state === "codex-outside") {
+        const label = lang === "uk" ? "Codex поза цією машиною (оцінка)" : "Codex outside this machine (estimate)";
+        must((reading.outside ?? "").includes(label) && (reading.outside ?? "").includes("Codex · Spare"), `${name}: the estimate reads ${reading.outside}`);
+        must(reading.outsideDays.length > 7 && reading.outsideDays[0] === new Date(now).toISOString().slice(0, 10), `${name}: with the fold open, days ${JSON.stringify(reading.outsideDays)}`);
+        must(!reading.outsideDays.includes(new Date(now - 86_400_000).toISOString().slice(0, 10)) && !reading.outsideDays.includes(new Date(now - 3 * 86_400_000).toISOString().slice(0, 10)), `${name}: a day inside the threshold or below the count is shown`);
+        must(/Codex Cloud/.test(reading.cloudLine ?? "") && !/not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: the cloud line reads ${reading.cloudLine}`);
+      }
+      if (state === "codex-outside") must((reading.outside ?? "").includes(lang === "uk" ? "1 день без підсумку акаунта" : "1 day has no account total"), `${name}: the day the provider did not send is not named: ${reading.outside}`);
+      if (state === "codex-outside-uncertain") {
+        const said = reading.outside ?? "";
+        const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
+        must(JSON.stringify(reading.outsideDays) === JSON.stringify([yesterday]), `${name}: days ${JSON.stringify(reading.outsideDays)}`);
+        for (const text of lang === "uk" ? ["· ще не остаточно", "Жодного дня понад поріг", "Ще не остаточно (сьогодні)", "вхід не визначено"]
+          : ["· not final yet", "No day above the threshold", "Not final yet (today)", "could not be matched to a login"]) must(said.includes(text), `${name}: «${text}» is not in ${said}`);
+      }
+      if (state === "project") must(reading.outside === null && /not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: a project view offers ${reading.outside} under ${reading.cloudLine}`);
+      if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes(PRICE_TABLE_DATE), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
       if (state === "time-range") {
         must(reading.timeChart || size.phone, `${name}: the Time tab draws no chart over the free range`);
         must(size.phone || !reading.cappedColumns.every((text) => text === "?"), `${name}: every column cap reads «?»: ${JSON.stringify(reading.cappedColumns)}`);

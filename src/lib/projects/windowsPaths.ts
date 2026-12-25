@@ -56,17 +56,18 @@ export function linuxPathFromWindows(input: string, wsl: WslPaths | null | undef
   return input;
 }
 
-/** A Windows place copied out of Explorer: a drive path with a separator
-    (`D:\projects`, `D:/projects`) or a `\\wsl$\…` / `\\wsl.localhost\…` share. */
-export function isWindowsPlace(query: string): boolean {
-  const trimmed = query.trim();
-  return /^[A-Za-z]:[\\/]/.test(trimmed) || /^\\\\(?:wsl\$|wsl\.localhost)\\/i.test(trimmed);
-}
-
 /** Whether a Linux path sits on a mounted Windows drive (`/mnt/d`, `/mnt/d/x`),
     where git and bun run much slower than in the WSL filesystem. Pure. */
 export function onWindowsDrive(directory: string, mountRoot: string): boolean {
   const value = directory.trim();
-  if (!value.startsWith(mountRoot)) return false;
-  return /^[a-z](?:\/|$)/.test(value.slice(mountRoot.length));
+  if (!value.startsWith("/")) return false;
+  const segments: string[] = [];
+  for (const segment of value.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") segments.pop();
+    else segments.push(segment);
+  }
+  const normalized = `/${segments.join("/")}`;
+  if (!normalized.startsWith(mountRoot)) return false;
+  return /^[a-z](?:\/|$)/.test(normalized.slice(mountRoot.length));
 }

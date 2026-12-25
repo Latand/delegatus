@@ -1,3 +1,4 @@
+import { attemptConversation } from "@/components/pipelines/pipelineModel";
 import type { ClearedNeed } from "@/components/attention/needReason";
 import type { DismissedBy } from "@/lib/attention/dismissalTypes";
 import { attemptAnswers, laneAnswers, stageResultLine } from "@/lib/pipelines/answers";
@@ -134,6 +135,7 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
       const kind = laneStopKind(pipeline)!.kind;
       const at = ms(attempt?.completedAt) ?? ms(attempt?.report?.at) ?? ms(attempt?.startedAt) ?? createdAt ?? 0;
       const detail = (attempt?.error ?? pipeline.stateDetail ?? "").replace(PUBLICATION_TAIL, "").trim();
+      const conversation = stop.stageId ? attemptConversation(pipeline, stop.stageId, attempt) : null;
       entries.push({
         key: `${id}:stop:${stop.stageId ?? "lane"}:${attempt?.n ?? 0}`,
         kind: "attempt-stopped",
@@ -144,7 +146,7 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
         stop: true,
         stopKind: kind,
         ...(detail ? { detail } : {}),
-        ...(attempt && (attempt.agentPath || attempt.conversationId) ? { conversation: { path: attempt.agentPath, conversationId: attempt.conversationId } } : {}),
+        ...(conversation ? { conversation: { path: conversation.agentPath, conversationId: conversation.conversationId } } : {}),
       });
     }
     for (const answer of pipeline.decisionAnswers ?? []) {
@@ -201,6 +203,8 @@ export function taskChronology(input: ChronologyInput): ChronologyEntry[] {
     else if (HOST_LOST.test(error)) entries.push({ ...base, key: row.key, kind: "attempt-lost", attempt: row.n });
     else if (row.state === "skipped") entries.push({ ...base, key: row.key, kind: "attempt-skipped", attempt: row.n });
     else if (row.state === "passed" && row.verdict !== "fail") entries.push({ ...base, key: row.key, kind: "attempt-passed", attempt: row.n });
+    /* An attempt that asked the operator and was answered (#5088) stopped on its question; it did not fail. */
+    else if (row.state === "needs_decision" && attempt?.verdict?.status === "needs_decision" && !attempt.decisionRequested) entries.push({ ...base, key: row.key, kind: "attempt-stopped", attempt: row.n, stopKind: "question" });
     else entries.push({ ...base, key: row.key, kind: "attempt-failed", attempt: row.n, count: findingCount(attempt) });
   }
 

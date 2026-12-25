@@ -64,7 +64,7 @@ function codexUsage(storage: CompanionStorage, id: string) {
 }
 const wire = (root: string) => fs.readFileSync(path.join(root, "wire"), "utf8").trim().split("\n").map(line => JSON.parse(line) as { method?: string; params?: Record<string, unknown> });
 
-test.each(["0.173.0", "0.174.0", "0.175.0", "0.177.1"])("the companion starts its voice session with Codex %s", async version => {
+test.each(["0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0", "0.179.0", "0.180.0"])("the companion starts its voice session with Codex %s", async version => {
   const f = fixture("sdp", undefined, { version });
   fs.writeFileSync(path.join(f.root, "sdp"), "ready");
   const { service } = sessions(f.root, f.provider);
@@ -621,18 +621,18 @@ test.if(process.platform === "linux")("the leased app-server ends when its Viewe
   const entry = path.join(f.root, "viewer.ts");
   fs.writeFileSync(entry, `import { CodexLiveProvider } from ${JSON.stringify(path.join(import.meta.dir, "codexProvider.ts"))};\nconst provider = new CodexLiveProvider({accounts:()=>[{id:"account-a",kind:"managed",authPresent:true,home:${JSON.stringify(f.root)}}],observations:()=>[],bindings:()=>[]});\nawait provider.create("","en","v=0","Fixture","fixture");\nawait Bun.write(${JSON.stringify(path.join(f.root,"viewer-ready"))},"ready");\nsetInterval(()=>{},1000);\n`);
   const viewer = spawn(process.execPath, [entry], { cwd: path.resolve(import.meta.dir, "../../.."), env: { ...process.env, LLV_STATE_DIR: path.join(f.root,"state"), LLV_CODEX_BINARY: f.binary, VOICE_STUB_ROOT: f.root }, stdio: "ignore" });
-  const viewerPid = viewer.pid!;
   try {
     await until(() => fs.existsSync(path.join(f.root, "viewer-ready")));
     const helperPid = Number(fs.readFileSync(path.join(f.root, "pid"), "utf8"));
     expect(gone(helperPid)).toBe(false);
-    process.kill(viewerPid, "SIGKILL");
+    // The stand-in is this test's own child: end it through its handle.
+    viewer.kill("SIGKILL");
     await until(() => gone(helperPid));
     await until(() => fs.readdirSync(path.join(f.root, "state/helpers")).filter(name => name.endsWith(".json")).length === 0);
     const records = fs.readdirSync(path.join(f.root, "state/helpers")).filter(name => name.endsWith(".json"));
     expect(records).toEqual([]);
   } finally {
-    if (!gone(viewerPid)) process.kill(viewerPid, "SIGKILL");
+    if (viewer.exitCode === null && viewer.signalCode === null) viewer.kill("SIGKILL");
     if (viewer.exitCode === null && viewer.signalCode === null) await new Promise(resolve => viewer.once("exit", resolve));
   }
 }, 15000);

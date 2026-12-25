@@ -1,6 +1,7 @@
+import { publicationChallengeFor } from "@/lib/pipelines/publicationGrant";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { briefWarningAnswer, briefWarnings } from "@/lib/pipelines/briefWarnings";
-import { assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { assertWorkspaceProject, assertWorkspaceReadProject, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
@@ -70,10 +71,14 @@ function pipelineControlAdmission(req: NextRequest): { actor: PauseResumeActor }
   }
 }
 
+function pipelineCallerProven(req: NextRequest) {
+  return Boolean(req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)) || directOperatorActivityAuthority(req).ok;
+}
+
 async function workspaceGET(
   req: NextRequest,
   ctx: { params: Promise<{ id: string }> },
-): Promise<NextResponse<{ ok: true; pipeline: Pipeline; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
+): Promise<NextResponse<{ ok: true; pipeline: Pipeline; publicationRetryChallenge?: string; revision: string; stageDigests: Record<string, string>; graphDigest: string } | ApiError>> {
   const { id } = await ctx.params;
   try {
     let pipeline = getPipeline(id);
@@ -93,9 +98,17 @@ async function workspaceGET(
     /* #1695 C7 and graph slice 1: the digests a guarded graph edit names as
        `expectedStageDigest` — a stage's for override-stage and set-edge, the
        whole plan's for add-stage, remove-stage and reorder-stage. */
-    assertWorkspaceReadProject(req, pipeline.project);
+    const { project } = pipeline;
+    assertWorkspaceReadProject(req, project);
     const warnings = briefWarnings(pipeline);
-    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
+    const retrySha = req.nextUrl.searchParams.get("publicationRetrySha") ?? undefined;
+    const publicationRetryChallenge = publicationChallengeFor(pipeline, () => {
+      const admission = pipelineControlAdmission(req);
+      if ("refusal" in admission || !pipelineCallerProven(req) || refuseAnonymous(teamActor(req))) return null;
+      assertWorkspaceProject(req, project);
+      return admission.actor;
+    }, retrySha);
+    return NextResponse.json({ ok: true, pipeline: publicProvisioningPipeline(pipeline), publicationRetryChallenge, ...(warnings.length ? { briefWarnings: warnings } : {}), revision: pipelineRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages) });
   } catch (error) {
     if (error instanceof WorkspaceRefusal) throw error;
     return NextResponse.json({ error: error instanceof Error ? error.message : "pipeline registry unreadable" }, { status: 500 });
@@ -130,7 +143,9 @@ async function workspacePATCH(
     if (!authority.ok) return NextResponse.json({ error: authority.error }, { status: authority.status });
   }
   try {
-    // publish needs its caller only to accept a head whose commit custody was refused.
+    // publish passes the admitted caller; the engine decides what it may accept.
+    // Admission alone names a capability-free local caller the operator, so the
+    // engine also learns whether that is proven: a held publication retry needs it.
     // An omitted capability proves no operator waiver. Capabilities were
     // authenticated above; a capability-free skip needs direct user authority.
     let skipActor = body.action === "skip-stage" && !req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER) && !directOperatorActivityAuthority(req).ok ? null : admission.actor;
@@ -144,11 +159,12 @@ async function workspacePATCH(
       if (isSeat) skipActor = { ...skipActor, role: "orchestrator", designatedSeat: true };
     }
     const actor = body.action === "skip-stage" ? skipActor
-      : body.action === "resolve-decision" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
+      : body.action === "resolve-decision" || body.action === "retry-stage" || body.action === "continue-review" || body.action === "accept-head" || body.action === "override-stage"
       || body.action === "publish"
       ? admission.actor
       : undefined;
-    const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined);
+    const callerProven = pipelineCallerProven(req);
+    const result = await patchPipeline(id, body, undefined, actor, undefined, human.kind === "member" ? human.memberId : undefined, callerProven);
     if (!result.pipeline) return NextResponse.json({
       error: result.error ?? "could not update pipeline",
       /* A malformed guard names its field without a code: each travels on its own. */

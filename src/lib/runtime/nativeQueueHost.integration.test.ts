@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test } from "bun:test";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CodexAppServerHost } from "./codexAppServerHost";
+import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { FileRuntimeEventStore } from "./eventStore";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
@@ -23,6 +24,13 @@ import type { Pipeline, PipelineStage, PipelineStageAttempt } from "@/lib/pipeli
 import { gateCheckTool } from "./gateCheckTool";
 import { cpuOwnerIdentity } from "./signalSandboxContext";
 import { custodyClock, physical } from "../recordedChecks/wire";
+
+/* The real interpreter refuses `app-server --disable` for a feature it does
+   not report, so its launches read its own inventory, never the preload's
+   fake one (codexSpawnPolicyTestFixtures.ts). */
+let restoreFeatureReader = () => {};
+beforeEach(() => { restoreFeatureReader = setCodexFeatureReaderForTest(undefined); });
+afterEach(() => restoreFeatureReader());
 
 const binary = process.env.NATIVE_CODEX_QUEUE_TEST_BINARY;
 
@@ -342,7 +350,7 @@ plugins = false
       await until(async () => (await host!.health()).activeTurnRef === null);
       const version = (await host.health()).protocolVersion;
       const structured = dynamicRequests[0]?.supportedResultFormat === "structuredContent";
-      if (version === "0.174.0" || version === "0.175.0" || version === "0.177.1") expect(structured).toBe(true);
+      if (version === "0.175.0" || version === "0.177.1" || version === "0.178.0" || version === "0.179.0" || version === "0.180.0") expect(structured).toBe(true);
       if (version === "0.172.0" || version === "0.173.0") expect(structured).toBe(false);
       expect(dynamicRequests.map(request => request.supportedResultFormat)).toEqual(Array(2).fill(structured ? "structuredContent" : undefined));
       const replies = options.eventStore.load(threadId).flatMap(event =>

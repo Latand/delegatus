@@ -8,6 +8,7 @@ import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import type { NextRequest } from "next/server";
 import fs from "node:fs";
 
+import type { AccountAdmissionCommit } from "@/lib/agent/spawnCommand";
 import { ACCOUNT_MUTATION_WAIT_MS, ACCOUNT_STORE_BUSY_MESSAGE, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import {
   ENGINE_NOT_CONNECTED,
@@ -47,7 +48,8 @@ import { captureSeatAuthCredentialBaselineAsync } from "@/lib/accounts/seatAuthC
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
-import { automaticReplacementHold } from "./seatTurnFence";
+import { saveSeatText } from "./seatText";
+import { recoveredReplacementHold } from "./seatTurnFence";
 import { SEAT_LAUNCH_STRANDED_REASON, SEAT_LAUNCH_UNADMITTED_REASON, type SeatTransitionBlocker } from "./seatRecords";
 export type { SeatTransitionBlocker } from "./seatRecords";
 import { captureSeatQuotaBeforeReplacement, defaultSeatQuotaRecoveryPorts, prepareSeatReplacementCapacityCheck } from "@/lib/monitor/seatQuotaRecovery";
@@ -172,7 +174,7 @@ export interface SeatLaunchAdmission {
   assertReservation?(): void;
   /** Slow evidence collection runs before the spawn lease; only the returned
       commit runs inside its revalidated account admission guard. */
-  prepareAccount?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccount?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
   /** Automatic rotation's fresh turn fence. Checked before handoff work and
    * after reconciliation, immediately before admitting a replacement. */
   replacementHold?(phase?: "activation"): SeatCommandResult | null | Promise<SeatCommandResult | null>;
@@ -398,7 +400,7 @@ async function deliverMandateInProcess(input: { conversationId: string; path: st
 }
 
 export const productionSeatCommandDependencies: SeatCommandDependencies = {
-  automaticReplacementHold: (conversationId) => automaticReplacementHold(conversationId, { registry: agentRegistry }),
+  automaticReplacementHold: (conversationId) => recoveredReplacementHold(conversationId, agentRegistry),
   spawn: postSpawnInProcess,
   deliver: deliverMandateInProcess,
   conversationTarget: (conversationId) => {
@@ -1337,7 +1339,7 @@ async function runOrchestratorSeatRequest(
      could never be delivered and never stopped being pending. Measured here,
      before either begin, so no durable intent can exist for a mandate that
      cannot be delivered. */
-  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams);
+  const preflight = mandatePreflight(mandate, existingConversationId ? "existing" : "spawn", rawBody.roleParams, project);
   /* A retry of this key's own intent replays the bytes its first attempt
      admitted, which a later release's upgrade can push past the bound; it is
      reconciled and finished, never stranded. Begin enforces the refusal under
@@ -1422,7 +1424,7 @@ async function runOrchestratorSeatRequest(
       project,
       mandate,
       ...seatWorkspaceInput(adopted),
-      roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
+      roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
       clientRequestId,
       mode: "existing",
       conversationId: target.conversationId,
@@ -1525,6 +1527,7 @@ async function runOrchestratorSeatRequest(
     engine: rawBody.engine,
     model: rawBody.model,
     effort: rawBody.effort,
+    project,
   });
   if (!resolvedRuntime.ok || !resolvedRuntime.value) {
     return { status: 400, body: { error: resolvedRuntime.ok ? "orchestrator runtime is unavailable" : resolvedRuntime.error, admission: "refused" } };
@@ -1552,7 +1555,7 @@ async function runOrchestratorSeatRequest(
     project,
     mandate,
     ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
-    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults()),
+    roleTable: legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
@@ -1662,7 +1665,15 @@ async function runOrchestratorSeatRequest(
     workspace: begun.seat.workspace && { ...begun.seat.workspace, ...(seatWorkspaceFromMessage(begun.seat) ? { fromMessage: true as const } : {}) }, prepareAccount: async (accountId) => {
     const commitCaller = await admission?.prepareAccount?.(accountId);
     const commitBaseline = await prepareOrchestratorSeatAuthCredentialBaseline(project, clientRequestId, begun.seat.seatEpoch, launchEngine, accountId);
-    return () => { commitCaller?.(); commitBaseline(); };
+    let baselineCommitted = false;
+    /* The spawn admission repeats this guard around the reservation. The
+       caller's guard runs every time; the baseline is one store write. */
+    return (pass) => {
+      commitCaller?.(pass);
+      if (baselineCommitted || pass?.guardOnly) return;
+      commitBaseline();
+      baselineCommitted = true;
+    };
   } };
   const autonomousSpawn = admission?.autonomous || begun.seat.triggeredBy?.kind === "agent";
   let spawned = await dependencies.spawn(spawnBody, autonomousSpawn, spawnAdmission);
@@ -1799,8 +1810,6 @@ function readablePredecessor(
   }
   return null;
 }
-
-const HANDOFF_NOTES_CAP = 2_000;
 
 /**
  * THE shared entry point for `POST /api/orchestrator/rotate` (#1402).
@@ -1955,9 +1964,12 @@ function rotationTrigger(actor: ViewerActor): OrchestratorSeatTrigger {
  * rotated a dozen times designates exactly as cheaply as one that never has.
  *
  * Context pressure only produces a recommendation (`./health`). The seat tick
- * automatically calls this path after an authentication failure, selecting
- * another allowed account, and at the project's context threshold when
- * auto-rotation is enabled. Other rotations are explicitly requested.
+ * automatically calls this path after a Codex authentication failure,
+ * selecting another allowed account, and at the project's context threshold
+ * when auto-rotation is enabled. A Claude seat never changes account by
+ * itself: the operator's answer to a decision form calls this path with the
+ * account they chose (`src/lib/accounts/claudeAccountDecisionForms.ts`).
+ * Other rotations are explicitly requested.
  */
 export function executeOrchestratorRotation(
   rawBody: Record<string, unknown>,
@@ -2058,7 +2070,7 @@ async function runOrchestratorRotation(
      they are not: the handover named that stillborn link anyway, and the
      successor's one instruction was to read a transcript that does not exist. */
   const readable = readablePredecessor(project, incumbent, dependencies);
-  const notes = text(rawBody.handoffNotes).slice(0, HANDOFF_NOTES_CAP);
+  const notes = typeof rawBody.handoffNotes === "string" ? rawBody.handoffNotes : "";
   const handoff: HandoffParts = {
     header: [
       isLegatusProject(project)
@@ -2074,6 +2086,12 @@ async function runOrchestratorRotation(
           `No conversation in this seat's lineage holds readable turns — the seat you are replacing has none, and neither does any predecessor on record. There is no handover transcript to read: reconstruct state from the board maintenance report and from the notes in this mandate, and do not go looking for the predecessor's transcript file.`,
         ]),
     ],
+    compactHeader: [
+      `You replace ${incumbent.conversationId} for ${project}. Its manager authority is revoked.`,
+      readable
+        ? `Read the last available predecessor before acting via ${predecessorReadCall(readable.conversationId)}. Follow cursors with fresh keys. Never open the transcript file.`
+        : "No predecessor has readable turns. Reconstruct state from the board and these notes.",
+    ],
     tasks: isLegatusProject(project) ? "Resume the installation agenda with the current project seats." : HANDOFF_BOARD_REPORT_POINTER,
     notes: notes || null,
   };
@@ -2088,9 +2106,8 @@ async function runOrchestratorRotation(
   const promptVersion = !legatus && (!requested || core === ORCHESTRATOR_SYSTEM_PROMPT)
     ? ORCHESTRATOR_PROMPT_VERSION
     : null;
-  /* Awaited ONLY when there is something to summarize. A rotation with nothing
-     to compact must reach its durable `begin` with no await point, which is
-     what serializes it against a concurrent designation for the same project. */
+  // Inline rotations without history still compose synchronously. Both
+  // summarization and file publication precede the incumbent epoch fence.
   const composition = composeRotationMandate({
     project,
     clientRequestId,
@@ -2102,6 +2119,10 @@ async function runOrchestratorRotation(
     autonomousAdmissionHeld: admission?.autonomous || triggeredBy?.kind === "agent" ? () => !!activeDrain() : undefined,
   }, dependencies);
   const composed = composition instanceof Promise ? await composition : composition;
+  if (composed.kind === "composed" && composed.handoff?.notesTruncatedTo != null) {
+    // Publish before the seat intent, then recheck the epoch after this await.
+    await saveSeatText(project, notes);
+  }
   const rotatedFrom = {
     conversationId: incumbent.conversationId,
     path: predecessor?.path ?? incumbent.path,
@@ -2290,8 +2311,9 @@ function renderRotationMandate(
   reason: string | null,
 ): RotationMandate {
   const overhead = launchOverheadBytes("spawn", input.roleParams);
-  const roles = loadRoleDefinitionsOrDefaults();
+  const roles = loadRoleDefinitionsOrDefaults(input.project);
   const composed = composeSuccessorMandate({
+    project: input.project,
     core,
     history,
     handoff: input.handoff,

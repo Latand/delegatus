@@ -50,7 +50,7 @@ mock.module("@/hooks/useLogTail", () => ({
   }),
 }));
 
-const { MobileFocusView, BUMP_MS } = await import("./MobileFocusView");
+const { MobileFocusView, ChatBarTitle, BUMP_MS } = await import("./MobileFocusView");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 import type { MobileNav, MobileNavHost } from "./mobileNav";
@@ -263,6 +263,57 @@ test("the bar carries the title on one line and a meta line under it, with `stag
   expect(mark?.getAttribute("data-mobile2-engine")).toBe("claude");
   expect(mark!.getAttribute("aria-hidden")).toBe("true");
   expect(dom.document.querySelector("[data-mobile2-chat-title]")?.textContent).not.toContain("Claude");
+});
+
+test("a cloud agent wears only the cloud glyph, on the meta line, and the header keeps a local agent's lines", async () => {
+  const long = {
+    title: "Rebuild the board status projection and every surface that reads it, on the phone and on the desktop",
+    model: "claude-sonnet-with-a-very-long-preview-model-name",
+  };
+  const local = entry({ path: "/long.jsonl", conversationId: "conv-long", activity: "live", mtime: 9_000, ...long });
+  const cloud = entry({
+    path: "cloud:p1:implement:1", conversationId: "conv-cloud", activity: "live", mtime: 9_000, ...long,
+    cloudAttempt: { pipelineId: "p1", stageId: "implement", attempt: 1, runtime: "claude-cloud", accountId: null, taskUrl: null },
+  } as unknown as FileEntry);
+  const header = () => dom.document.querySelector("[data-mobile2-chat-title]") as unknown as HTMLElement;
+  const lines = async (file: FileEntry) => {
+    dom.document.body.replaceChildren();
+    const nav = createMobileNav(browser().host);
+    detach?.();
+    detach = nav.attach();
+    mount(nav, [file], file.path);
+    await settle();
+    return header().children.length;
+  };
+  try {
+    for (const lang of ["en", "uk"] as const) {
+      setLocale(lang);
+      const name = translate(lang, "kanban.identity.inCloud");
+      const localLines = await lines(local);
+      expect(header().querySelector("[data-cloud-label]")).toBeNull();
+      expect(await lines(cloud)).toBe(localLines);
+      const glyph = header().querySelector("[data-cloud-label]") as unknown as HTMLElement;
+      expect(glyph.textContent).toBe("");
+      expect(glyph.querySelector("svg")).not.toBeNull();
+      expect([glyph.getAttribute("role"), glyph.getAttribute("aria-label"), glyph.getAttribute("title")]).toEqual(["img", name, name]);
+      /* Beside the run that wraps and truncates, on its row, and it never gives width away. */
+      const run = header().querySelector("[data-mobile2-chat-state]")!.parentElement as unknown as HTMLElement;
+      expect(glyph.parentElement === run.parentElement).toBe(true);
+      expect(glyph.className).toContain("shrink-0");
+      /* The model gives up the glyph's width, so the stage does not wrap away sooner than a local agent's. */
+      expect(header().querySelector("[data-mobile2-chat-identity]")!.className).toContain("min-w-[calc(14px_-_0.5rem_+_6.5ch)]");
+
+      /* A line that takes the meta line's place keeps the glyph beside it. */
+      const host = dom.document.createElement("div");
+      dom.document.body.appendChild(host);
+      const root = createRoot(host as unknown as Element);
+      roots.push(root);
+      flushSync(() => root.render(<ChatBarTitle file={cloud} offline={false} stage={null} bump={null} taskChange="Another task" />));
+      const change = host.querySelector("[data-mobile2-chat-task-change]")!;
+      expect(change.parentElement!.querySelector("[data-cloud-label]")?.getAttribute("aria-label")).toBe(name);
+      expect(change.parentElement!.parentElement!.hasAttribute("data-mobile2-chat-title")).toBe(true);
+    }
+  } finally { setLocale("en"); }
 });
 
 /* #1795: the phone had no card header to carry the account badge, so nothing
@@ -792,8 +843,8 @@ for (const locale of ["en", "uk"] as const) {
     setLocale(locale);
     try {
       const row = await openSeatMenu("legatus:install-1");
-      /* The composer asks what to do in Legatus («що зробити в Легат?»), never in the raw project key. */
-      expect(composerPlaceholder()).toBe(translate(locale, "composer.placeholderOrchestrator", { project: translate(locale, "legatus.title") }));
+      /* The composer asks what Legatus should do, never what to do «in» it or in the raw project key. */
+      expect(composerPlaceholder()).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
       expect(dom.document.querySelector('[data-mobile2-sheet="menu"] h2')!.textContent).toBe(translate(locale, "legatus.title"));
       expect(row.textContent).toBe(locale === "uk" ? "Місце Легата" : "Legatus seat");
       expect(row.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");

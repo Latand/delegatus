@@ -8,7 +8,8 @@ import { messageTextAttachmentFromText, type MessageTextAttachment } from "@/lib
 import { memo, useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
-import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Layers, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
+import { BookOpen } from "lucide-react";
+import { ArrowRight, ArrowUpToLine, Check, ChevronRight, Loader2, Play, RotateCw, Trash2, X } from "@/components/icons";
 import { ContextToggle } from "./ContextToggle";
 import { isLaunchPlaceholderPath, isSettledLaunchPlaceholder } from "./launchHistoryModel";
 import { turnReading, useContextMode } from "./composerContextMode";
@@ -24,7 +25,7 @@ import type { RuntimeAdmissionLookup } from "@/hooks/useRuntime";
 import { useComposer } from "@/hooks/useComposer";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useCodexRealtime } from "@/hooks/useCodexRealtime";
-import { interruptRuntime, useRuntimeSelector, type CommandResult, type RuntimeSessionView } from "@/hooks/useRuntime";
+import { interruptFoundTurnMoved, interruptRuntime, useRuntimeSelector, type CommandResult, type RuntimeSessionView } from "@/hooks/useRuntime";
 import { parseSelectedContextRef, stripTaskReferenceLines, taskReferencePrelude, taskReferencesFromText, withSelectedTasks, type SelectedContextRef } from "@/lib/selection/selectedContext";
 import { composerSelectedContext } from "@/lib/selection/viewerSelectedContext";
 import { useComposerBox } from "@/hooks/useComposerBox";
@@ -58,7 +59,10 @@ import { useNativeQueue, type NativeQueueMutation } from "@/hooks/useNativeQueue
 import { documentHidden } from "@/lib/client/hiddenTraffic";
 
 import { DormantView } from "./conversation/DormantView";
-import { ComposerBar, composerSlotKind, RECEIPTS_FIRST_ROW_CLOSING, type ComposerSlotKind } from "./ComposerBar";
+import { ComposerBar, RECEIPTS_FIRST_ROW_CLOSING, type SendMenuAction } from "./ComposerBar";
+import { turnIsRunning } from "./turnDuration";
+import { publishPhoneVoiceSlot } from "./voiceCompanion/phoneVoiceStore";
+import { canMessageWithoutPane } from "./agentCapabilities";
 import { AgentControlStatus, AgentInterruptButton, AgentMoreMenu, useAgentControlActionsWith } from "./AgentControlStrip";
 import { AttachTerminalDialog } from "./AttachTerminalDialog";
 import { publishComposerStepsSlot } from "./conversation/composerStepsSlot";
@@ -86,6 +90,7 @@ import {
   receiptHasAbsorbingOutcome,
   receiptEvidenceOrder,
   type ObservedRuntimeReceipt,
+  type OperationReadAnswer,
   type OperationReconciliation,
   readOperationShared,
   readOutbox,
@@ -103,8 +108,11 @@ import {
 import { failureReasonKey, UNCONFIRMED_RECEIPT_PREFIX } from "./conversation/messageRow";
 import { publishMessageRowRecovery } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
+import { publishUnconfirmedDeliveries, useUnconfirmedDeliveriesPainted, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
+import { UnconfirmedCounter } from "./conversation/UnconfirmedCounter";
 import {
   ComposerAdmissionTimeoutError,
+  COMPOSER_DISCARD_RETRY_DELAYS_MS,
   composerAdmissionTiming,
   reconcileComposerReceipt,
   withComposerAdmissionDeadline,
@@ -131,7 +139,9 @@ import {
   isRetryableReceipt,
   type DeliveryAttemptGroup,
   messageReceiptForAssistantTurn,
+  readAcknowledgedDeliveries,
   readDismissedReceipts,
+  rememberAcknowledgedDeliveries,
   visibleStandaloneReceipts,
   withDismissedReceipts,
   writeDismissedReceipts,
@@ -147,6 +157,7 @@ import {
   rememberBridgeAcknowledgement,
 } from "@/lib/bridge/pendingAcknowledgements";
 
+import { usePublishedTalk } from "./voice/conversationTalk";
 import { VoiceFloatButton } from "./voice/VoiceFloatButton";
 import { isCachedDesignatedManagerConversation, isDesignatedManagerConversation } from "./voice/managerIdentity";
 import { viewerContextPrelude } from "./voice/viewerContextPrelude";
@@ -433,6 +444,7 @@ export function mergeRuntimeReceipts(
 }
 
 const NO_DISMISSED: ReadonlySet<string> = new Set();
+const NO_DISCARD_FAILURES: ReadonlyMap<string, string> = new Map();
 
 const INGRESS_STOP_COPY: Record<IngressStopReason, MessageKey> = {
   "command-invalid": "composer.ingressStop.command-invalid",
@@ -462,6 +474,8 @@ export function RuntimeComposerReceipts({
   receipts,
   actionsDisabled = false,
   dismissed = NO_DISMISSED,
+  acknowledged = NO_DISMISSED,
+  discardFailures = NO_DISCARD_FAILURES,
   nowMs,
   session = null,
   onRetry,
@@ -477,12 +491,21 @@ export function RuntimeComposerReceipts({
   onOpenChange,
   onRegionChange,
   onFirstRowSpace,
+  feedConversation = null,
 }: {
   receipts: RuntimeReceipt[];
   actionsDisabled?: boolean;
   /** Operation ids the user dismissed (issue #264 rule 3): settled problems in
       this set stay hidden; a still-moving attempt always renders. */
   dismissed?: ReadonlySet<string>;
+  /** Operations whose unconfirmed delivery the recipient seat or the
+      installation owner acknowledged, as the settlement record answered. While
+      their fate stays unknown they are owed no decision here, so they leave
+      the list and the chip's count. */
+  acknowledged?: ReadonlySet<string>;
+  /** Operations whose Discard did not take after its retries, with the
+      sentence the row shows in place of its usual detail. */
+  discardFailures?: ReadonlyMap<string, string>;
   /** Clock the delivery waits are measured against (issue #1213). Production
       omits it and the row ticks itself; a test pins the instant. */
   nowMs?: number;
@@ -525,6 +548,11 @@ export function RuntimeComposerReceipts({
       edge of its first row including that row's controls, so the composer can
       keep that much of its region for it; null when the list is closed. */
   onFirstRowSpace?: (px: number | null) => void;
+  /** The conversation whose feed paints its unconfirmed messages (variant 1,
+      2026-12-19): each message whose delivery nobody could confirm is drawn
+      in the feed with the bubble's indicator and its own menu, and leaves
+      this list. Absent, or while no feed paints them, they stay here. */
+  feedConversation?: string | null;
 }) {
   const { t } = useLocale();
   const isMobile = useIsMobile();
@@ -537,8 +565,18 @@ export function RuntimeComposerReceipts({
   const [detailsOpen, setDetailsOpen] = useState(false);
   // Current original-operation evidence must survive text-based history folding.
   // Repeated snapshots share one row; a different operation cannot resolve it.
-  const currentReceipts = mergeRuntimeReceipts(receipts, []).filter((receipt) => !runtimeReceiptIsAutomaticRetirement(receipt));
-  const unknownReceipts = currentReceipts.filter(receiptHasUnknownFate);
+  const currentReceipts = mergeRuntimeReceipts(receipts, []).filter((receipt) => !runtimeReceiptIsAutomaticRetirement(receipt)
+    && !(acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt)));
+  const allUnknownReceipts = currentReceipts.filter(receiptHasUnknownFate);
+  /* The messages the feed paints (see `feedConversation`): every unknown-fate
+     message with words to show. They are published whether or not a feed is
+     painting, and leave this list only while one is. */
+  const feedCandidates = feedConversation
+    ? allUnknownReceipts.filter((receipt) => isMessageReceipt(receipt) && Boolean(receipt.text))
+    : [];
+  const feedPainted = useUnconfirmedDeliveriesPainted(feedConversation);
+  const onFeed = feedPainted ? feedCandidates : [];
+  const unknownReceipts = onFeed.length ? allUnknownReceipts.filter((receipt) => !onFeed.includes(receipt)) : allUnknownReceipts;
   const ordinaryReceipts = currentReceipts.filter((receipt) => !receiptHasUnknownFate(receipt));
   const attemptGroups = [
     ...deliveryAttemptGroups(ordinaryReceipts, dismissed),
@@ -620,14 +658,58 @@ export function RuntimeComposerReceipts({
      actually known, which is the whole truth available. A retained
      attachment copy with a known operation offers Re-check (#1647).
      Unconfirmed local admission replays its retained envelope explicitly. */
+  const uncertainControlsOffered = (receipt: RuntimeReceipt) =>
+    (!receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX) || localRecoveryKeys.has(receipt.idempotencyKey)) && isRetryableReceipt(receipt);
   const uncertainControls = (receipt: RuntimeReceipt) => (
-    (!receipt.operationId.startsWith(UNCONFIRMED_RECEIPT_PREFIX) || localRecoveryKeys.has(receipt.idempotencyKey)) && isRetryableReceipt(receipt) ? <>
+    uncertainControlsOffered(receipt) ? <>
       {alternateRetry(receipt)
         ? <button type="button" data-receipt-uncertain-retry disabled={actionsDisabled} className={`${uncertainButtonClass} hover:border-accent/45`} onClick={() => onRetry(receipt, "uncertain")}>{t("runtime.receipt.retry")}</button>
         : <button type="button" disabled={actionsDisabled} className={`${uncertainButtonClass} hover:border-accent/45`} onClick={() => onRecheck?.(receipt)}>{t("composer.payloadRecheck")}</button>}
       {onDiscard ? <button type="button" data-receipt-discard disabled={actionsDisabled || handoverActive(receipt)} title={handoverActive(receipt) ? t("composer.deliveryDiscardHandover") : undefined} className={`${uncertainButtonClass} hover:text-danger`} onClick={() => onDiscard(receipt)}>{t("runtime.receipt.discard")}</button> : null}
     </> : null
   );
+
+  /* The same controls under the same rules for the messages the feed paints:
+     Retry where the list offers Retry (its server check under the original
+     key comes first), Re-check where it offers Re-check, Discard held while
+     a hand-over runs. The feed calls forwarders that read the latest
+     handlers, so a published row never acts on a stale receipt. */
+  const feedHandlers = useRef(new Map<string, { retry: () => void; discard: () => void }>());
+  const feedItems: UnconfirmedDelivery[] = feedCandidates.map((receipt) => {
+    const id = receipt.operationId;
+    const offered = uncertainControlsOffered(receipt);
+    const handover = handoverActive(receipt);
+    const retry = alternateRetry(receipt);
+    return {
+      operationId: id,
+      key: receipt.idempotencyKey,
+      text: receipt.text!,
+      at: receipt.admittedAt ?? receipt.at,
+      status: unknownStatusText(receipt),
+      retry: offered ? {
+        label: t(retry ? "runtime.receipt.retry" : "composer.payloadRecheck"),
+        kind: retry ? "retry" as const : "check" as const,
+        disabled: actionsDisabled,
+        run: () => feedHandlers.current.get(id)?.retry(),
+      } : null,
+      discard: offered && onDiscard ? {
+        disabled: actionsDisabled || handover,
+        reason: handover ? t("composer.deliveryDiscardHandover") : null,
+        run: () => feedHandlers.current.get(id)?.discard(),
+      } : null,
+      failure: discardFailures.get(id) ?? null,
+    };
+  });
+  useLayoutEffect(() => {
+    feedHandlers.current = new Map(feedCandidates.map((receipt) => [receipt.operationId, {
+      retry: () => (alternateRetry(receipt) ? onRetry(receipt, "uncertain") : onRecheck?.(receipt)),
+      discard: () => onDiscard?.(receipt),
+    }]));
+  });
+  useEffect(() => {
+    if (feedConversation) publishUnconfirmedDeliveries(feedConversation, feedItems);
+  });
+  useEffect(() => () => { if (feedConversation) publishUnconfirmedDeliveries(feedConversation, []); }, [feedConversation]);
   /* A cause with its own wording is said once: an earlier attempt refused for
      it is in the row's counter, and its line would be the chip's line again. */
   const supersededStatusLabels = (attempts: RuntimeReceipt[]): string[] => {
@@ -695,7 +777,8 @@ export function RuntimeComposerReceipts({
       status={unknownStatusText(receipt)}
       statusShown={chipNamesState || notice?.current.operationId !== receipt.operationId}
       actionsFirst={chipNamesState}
-      detail={unknownDetail(receipt)}
+      detail={discardFailures.get(receipt.operationId) ?? unknownDetail(receipt)}
+      detailFailed={discardFailures.has(receipt.operationId)}
       pending={!receiptIsTerminal(receipt.status)}
     >
       {uncertainControls(receipt)}
@@ -1120,15 +1203,13 @@ export function RuntimeComposerReceipts({
           if (!detailsOpen && isMobile) phoneFocus.current = "enter";
           setDetailsOpen((open) => !open);
         }}
-        className={`inline-flex shrink-0 items-center gap-1 rounded-control border px-2 text-label font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 max-sm:min-h-11 sm:h-7 ${
-          noticeUnknown ? "border-warning/45 bg-warning-soft text-warning" : "border-danger/45 bg-danger-soft text-danger"
-        }`}
+        title={t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}
+        className="fld-word"
       >
-        <CircleAlert className="h-3.5 w-3.5 shrink-0" aria-hidden />
-        {/* In a narrow composer row the count alone; the button's name keeps the words. */}
-        <span className="whitespace-nowrap tabular-nums @max-[36rem]:hidden">{t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}</span>
-        <span aria-hidden className="hidden tabular-nums @max-[36rem]:inline">{decisionCount}</span>
-        <ChevronRight className={`h-3 w-3 shrink-0 transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-90" : "-rotate-90"}`} aria-hidden />
+        <CircleAlert aria-hidden />
+        <span className="sr-only">{t(chipUnconfirmed ? "runtime.receipt.chipUnconfirmed" : "runtime.receipt.chip", { count: decisionCount })}</span>
+        <span aria-hidden className="tabular-nums">{decisionCount}</span>
+        <ChevronRight className={`transition-transform duration-150 motion-reduce:transition-none ${detailsOpen ? "rotate-90" : "-rotate-90"}`} aria-hidden />
       </button>
       {behindChip ? statusRegion : null}
     </>,
@@ -1753,13 +1834,6 @@ function readSent(id: string): SentEntry[] {
   }
 }
 
-/** Conversations that accept a message without a live pane: root sessions
-    reopen through resume; subagents relay through their root conversation. */
-function canMessageWithoutPane(file: FileEntry): boolean {
-  if (file.root === "claude-projects") return file.kind === "session" || file.kind === "subagent";
-  return file.root === "codex-sessions";
-}
-
 /* The retained store also holds the panel's own unanswered controls, which are
    not hand-offs and have no words to give back: a control names an entry the
    journal still holds, and pressing it again is its own recovery. Only an `add`
@@ -2031,20 +2105,6 @@ export interface ConversationComposerProps {
   taskChipsFor?: string;
 }
 
-/** An element's rendered height, live; 0 while it renders nothing. The
-    observer reports the element once as soon as it observes it, and a height
-    read for another element is never this one's. */
-function useMeasuredHeight(node: HTMLElement | null): number {
-  const [measured, setMeasured] = useState<{ node: HTMLElement | null; height: number }>({ node: null, height: 0 });
-  useEffect(() => {
-    if (!node || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => setMeasured({ node, height: Math.round(node.getBoundingClientRect().height) }));
-    observer.observe(node);
-    return () => observer.disconnect();
-  }, [node]);
-  return measured.node === node ? measured.height : 0;
-}
-
 /** What a request carries about the board (2026-10-11): a reference only when
     it names something — the tasks attached by a card's button (#2420), or the
     card a generation admitted before then replays under its original key. The
@@ -2264,19 +2324,20 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* And the box itself: the conversation this composer is laid out in. The
      form's budget is a share of it and the field's ceiling is what is left
      inside that share, so both read the same element (#1629). */
-  const { ref: composerBoxRef, height: composerBoxHeight, budget: composerBoxBudget } = useComposerBox(viewActive);
+  const { ref: composerBoxRef, height: composerBoxHeight, budget: composerBoxBudget, column: composerBoxColumn, rows: composerBoxRows } = useComposerBox(viewActive);
   /* HOW MANY SURFACES THE ACCESSORY REGION HOLDS. Two of them are known here;
      the delivery lists are derived far below, out of state this render has not
      reached yet, so the count is published from the render that draws them and
      read here on the next one. A count that arrives one commit later costs the
      field one re-layout — a count guessed here would cost a control. */
   const [accessorySurfaces, setAccessorySurfaces] = useState(0);
-  /* WHAT THIS COMPOSER'S OWN ROW HOLDS (operator, 2026-10-11): nothing is
-     drawn above the input field. The undelivered chip and the own-message
-     navigator sit in the desktop's bottom row and, on the phone, in one row
-     inside the box above the field. The chip is this composer's; the navigator
-     is the feed's, drawn into the place published here. The list behind the
-     chip opens above the field, and the phone's row makes way for it. */
+  /* WHAT THIS COMPOSER'S OWN ROW HOLDS (docs/design/conversation-rewrite, "The
+     field"): on the desktop the undelivered chip, the unconfirmed count and
+     the own-message steps stand in the row of tools; on the phone in one row
+     over the field, which folds away while the operator writes. The chip is
+     this composer's; the steps are the feed's, drawn into the place published
+     here. The list behind the chip opens above the field, and the phone's row
+     makes way for it. */
   const [receiptChipSlot, setReceiptChipSlot] = useState<HTMLElement | null>(null);
   const [receiptsOpen, setReceiptsOpen] = useState(false);
   const [receiptsFirstRowSpace, setReceiptsFirstRowSpace] = useState<number | null>(null);
@@ -2284,10 +2345,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      surface until they say otherwise. */
   const [receiptsDrawn, setReceiptsDrawn] = useState(true);
   const publishStepsSlot = useCallback((node: HTMLElement | null) => (node ? publishComposerStepsSlot(cardId, node) : undefined), [cardId]);
-  const [statusLine, setStatusLine] = useState<HTMLElement | null>(null);
-  /* The phone's row is inside the box with the field, so the field gives up
-     its height and the 6 px gap above it, whenever it shows anything. */
-  const statusLineHeight = useMeasuredHeight(statusLine);
   /* Column reshuffles can remount the composer mid-typing; the draft lives in
      sessionStorage so the text survives the remount. */
   const composer = useComposer({
@@ -2304,6 +2361,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       else sessionStorage.removeItem(draftKey(cardId));
     },
     submit: (overrideText) => submitDraft(overrideText),
+    dictationScope: draftKey(cardId),
     imageCapability: structuredSession ? structuredImageCapability ?? null : null,
     /* #1224: this composer delivers a general file by writing it to the
        conversation's inbox and naming its path, so it takes any file. */
@@ -2321,10 +2379,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     accessorySurfaces,
     boxHeight: composerBoxHeight,
     boxBudget: composerBoxBudget,
-    innerRows: statusLineHeight ? statusLineHeight + 6 : 0,
-    /* The phone's box grows by the staged pictures' row (the form's maxHeight
-       below), so the draft keeps its height and the transcript gives it up. */
-    stripGrowsBox: true,
+    boxColumn: composerBoxColumn,
+    boxRows: composerBoxRows,
     viewActive,
   });
   /* Pulls the bridge inbox once, at the start of a turn, and only for the voice
@@ -2341,7 +2397,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const [reconcilingSend, setReconcilingSend] = useState(() =>
     typeof window !== "undefined" && readPendingDeliveries(cardId).some((entry) => entry.reconciling));
   const contextEngine = structuredSession?.session.sessionKey?.engine ?? file.engine;
-  const contextOffered = contextEngine === "codex" && (caps.surface === "structured" || caps.surface === "dead");
+  const agentHosted = caps.surface === "structured" || caps.surface === "dead";
+  const contextOffered = contextEngine === "codex" && agentHosted;
+  /* Claude has neither: the same places say so, instead of standing empty. */
+  const claudeHosted = contextEngine === "claude" && agentHosted;
   const contextSupported = Boolean(structuredSession?.session.capabilities?.inject);
   const contextMachine = useContextMode({
     cardId,
@@ -2356,6 +2415,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const attachmentDraftHydrated = useRef(false);
   const attachmentDraftOwner = useRef<string | null>(null);
   const isMobile = useIsMobile(viewActive);
+  /* Talking to the agent starts from ⋯; the call's own button is in the row only while it runs. */
+  const callActive = voiceEnabled && ["connecting", "live", "stopping"].includes(voice.phase);
+  const talk = claudeHosted
+    ? { label: t("voice.talk"), reason: t("voice.talkClaude"), start: () => undefined }
+    : voiceEnabled && !callActive ? { label: t("voice.talk"), start: () => void voice.start() } : null;
+  usePublishedTalk(cardId, talk);
   /* The runtime's own connection, for the phone's Queue slot (§4.2): while the
      bus is off this reads inert, so nothing changes on the landing-disabled
      path. */
@@ -2530,6 +2595,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      rule 3). Persisted per conversation identity and adopted across id
      rotations alongside the draft. */
   const [dismissedReceiptIds, setDismissedReceiptIds] = useState<string[]>([]);
+  /* Operations whose unconfirmed delivery the settlement record reports as
+     acknowledged by the recipient seat or the installation owner, as this tab
+     has read them back (`applyOperationRead`). */
+  const [acknowledgedDeliveryIds, setAcknowledgedDeliveryIds] = useState<string[]>(() =>
+    typeof window !== "undefined" ? readAcknowledgedDeliveries(cardId) : []);
+  /* Discards that did not take after their retries, by operation: the row
+     keeps its controls and says so in place of its usual sentence. */
+  const [discardFailures, setDiscardFailures] = useState<ReadonlyMap<string, string>>(() => new Map());
   /* One idempotency key per message draft: reused verbatim on a retry (never a
      second send) and re-minted after a successful delivery. Passed to the send
      so the runtime host can round-trip it once the structured plane is on; the
@@ -2629,8 +2702,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      composer mounted with no feed behind it is the only status surface there
      is, and must keep speaking for every one of them. */
   const rowOwnedKeys = useRenderedMessageRows(cardId);
+  const interruptibleTurn = structuredSession?.session.conversationId === cardId
+    && structuredSession.session.turn === "running" && caps.controls.stop.state === "enabled"
+    && !agentActions.stopBusy && !isRetiredRecipient && !slotBusy
+    ? structuredSession.session.activeTurnId ?? structuredSession.session.liveTurn?.turnId ?? null : null;
   const rowRecovery = useRef<{
     check?: (key: string) => void;
+    interruptQueue?: (turn: string) => Promise<void>;
     retryOperation?: (key: string) => void;
     discard?: (key: string) => void;
     editContext?: (key: string) => void;
@@ -2638,11 +2716,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   }>({});
   useEffect(() => publishMessageRowRecovery(cardId, {
     check: (key) => rowRecovery.current.check?.(key),
+    interruptQueue: interruptibleTurn ? async () => rowRecovery.current.interruptQueue?.(interruptibleTurn) : undefined,
     retryOperation: (key) => rowRecovery.current.retryOperation?.(key),
     discard: (key) => rowRecovery.current.discard?.(key),
     editContext: (key) => rowRecovery.current.editContext?.(key),
     takeBack: (key) => rowRecovery.current.takeBack?.(key),
-  }), [cardId]);
+  }), [cardId, interruptibleTurn]);
   const displayedRuntimeReceiptsRef = useRef(displayedRuntimeReceipts);
   useLayoutEffect(() => {
     displayedRuntimeReceiptsRef.current = displayedRuntimeReceipts;
@@ -2690,7 +2769,22 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      composer in the tab (`readOperationShared`), and each share is released,
      and the request aborted, on unmount, on hide and when the composer goes
      inactive. */
-  const applyOperationRead = (item: OperationReconciliation, answer: RuntimeReceipt) => {
+  /* The settlement record acknowledges these operations: their stored rows of
+     unknown fate go, and the receipts the tail and the queue still carry for
+     them stop counting while their fate stays unknown. */
+  const acknowledgeDeliveries = (operationIds: readonly string[]) => {
+    if (!operationIds.length) return;
+    setAcknowledgedDeliveryIds(rememberAcknowledgedDeliveries(cardId, operationIds));
+    const acknowledged = new Set(operationIds);
+    const settled = (receipt: RuntimeReceipt) => acknowledged.has(receipt.operationId) && receiptHasUnknownFate(receipt);
+    const stored = readRecoveryReceipts(cardId);
+    if (stored.some(settled)) writeRecoveryReceipts(cardId, stored.filter((receipt) => !settled(receipt)));
+    setImmediateRuntimeReceipts((current) => current.some(settled) ? current.filter((receipt) => !settled(receipt)) : current);
+    setDiscardFailures((current) => [...acknowledged].some((operationId) => current.has(operationId))
+      ? new Map([...current].filter(([operationId]) => !acknowledged.has(operationId))) : current);
+  };
+  const applyOperationRead = (item: OperationReconciliation, read: OperationReadAnswer) => {
+    const { acknowledgedAt, ...answer } = read;
     /* The operation id is the identity here: `readOperationShared` only answers
        for the id it read. A record projected from a compacted operation may
        carry an empty key or conversation, which is absence, not a mismatch. */
@@ -2711,6 +2805,14 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     if ((answer.conversationId && answer.conversationId !== cardId)
       || (answer.idempotencyKey && answer.idempotencyKey !== item.idempotencyKey
         && !retryLeafAnswer && !canonicalRetryAnswer)) return;
+    /* An arrival or a discard is its own settlement and is kept as one; an
+       acknowledgement settles an operation whose fate stays unknown, and a
+       known outcome that follows it is still taken below. */
+    if (acknowledgedAt && !receiptHasAbsorbingOutcome(answer) && answer.operationId === item.operationId) {
+      acknowledgeDeliveries([item.operationId]);
+      if (receiptHasUnknownFate(answer)) return;
+    }
+    if (!receiptIsTerminal(answer.status)) return;
     const original = canonicalRetryAnswer
       ? { ...item.original, conversationId: cardId, operationId: item.operationId, idempotencyKey: retryRow!.id }
       : { ...item.original, conversationId: cardId };
@@ -2761,6 +2863,10 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runtimeReceipts, cardId]);
   const liveTailRef = useRef(runtimeReceipts);
+  const acknowledgedDeliveryIdsRef = useRef(acknowledgedDeliveryIds);
+  useLayoutEffect(() => {
+    acknowledgedDeliveryIdsRef.current = acknowledgedDeliveryIds;
+  });
   const applyOperationReadRef = useRef(applyOperationRead);
   useLayoutEffect(() => {
     liveTailRef.current = runtimeReceipts;
@@ -2786,9 +2892,17 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     const pass = () => {
       if (stopped || documentHidden()) return;
       const now = nowMs();
+      /* An acknowledged operation whose fate stays unknown is owed nothing
+         more; its record is not read again for this tab, whether a receipt,
+         a stored row, the queue or a retained copy holds it. The list is
+         read from storage on each pass, so a remount keeps it. The queue
+         entry itself stays: its bubble is the message, whose delivery is
+         still unconfirmed. */
+      const acknowledged = new Set([...readAcknowledgedDeliveries(cardId), ...acknowledgedDeliveryIdsRef.current]);
       for (const item of operationsToReconcile(readOutbox(cardId), displayedRuntimeReceiptsRef.current, liveTailRef.current,
-        (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now)) readOperationBackRef.current(item);
+        (operationId) => !held.has(operationId) && operationReadDue(operationId, now), now, acknowledged)) readOperationBackRef.current(item);
       for (const item of payloadOperationReads.current) {
+        if (acknowledged.has(item.operationId) && receiptHasUnknownFate(item.original)) continue;
         if (!held.has(item.operationId) && operationReadDue(item.operationId, now)) void readOperationBackRef.current(item);
       }
     };
@@ -2925,10 +3039,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const admissionReads = useRef(new Map<string, { controller: AbortController; result: Promise<RuntimeAdmissionLookup> }>());
   const admissionReadTimes = useRef(new Map<string, number>());
   const admissionRows = useRef(payloadRows);
-  const admissionReadActive = useRef(operationReadsActive);
+  // A negative answer before hydration would skip recording the refusal
+  // on a saved attachment and leave the original attempt permanently locked.
+  const admissionActive = operationReadsActive && payloadHydrated;
+  const admissionReadActive = useRef(admissionActive);
   useLayoutEffect(() => {
     admissionRows.current = payloadRows;
-    admissionReadActive.current = operationReadsActive;
+    admissionReadActive.current = admissionActive;
   });
   const applyAdmissionAnswer = async (key: string, answer: RuntimeAdmissionLookup, current: () => boolean) => {
     if (!current()) return answer;
@@ -2964,11 +3081,18 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         if (!recorded?.refusal || recorded.operationId) return { outcome: "unknown" } as const;
       }
       if (!current()) return { outcome: "unknown" } as const;
+      // A receipt can land while the refusal is being persisted.
+      const latest = readOutbox(cardId).find(candidate => candidate.id === key);
+      if (latest?.state === "delivered" || latest?.operationId || latest?.deliveryReceipt
+        || latest?.dispatchedAt !== entry?.dispatchedAt) return { outcome: "unknown" } as const;
       receiptReconciliations.current.get(key)?.abort();
       receiptReconciliations.current.delete(key);
       setReconcilingSend(receiptReconciliations.current.size > 0);
       unconfirmedKeys.current.delete(key);
       updateOutbox(cardId, key, { state: "failed", deliveryReceipt: undefined, deliveryUncertain: undefined,
+        // A proven pre-admission refusal belongs to the local failure UI.
+        dispatchedAt: undefined,
+        ...(row?.envelope ? { originalOperationOnly: undefined } : {}),
         settledAt: nowMs(), error: notExecutedText(t, answer) });
       persistPendingDeliveries(pendingDeliveries.current.map(pending => pending.key === key ? releasePendingReconciliation(pending) : pending));
       setImmediateRuntimeReceipts(receipts => receipts.filter(candidate => candidate.operationId !== unconfirmedReceiptOperationId(key)));
@@ -3029,7 +3153,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   const applyAdmissionAnswerRef = useRef(applyAdmissionAnswer);
   useLayoutEffect(() => { applyAdmissionAnswerRef.current = applyAdmissionAnswer; });
   const readAdmissionBack = (key: string, force = false): Promise<RuntimeAdmissionLookup> => {
-    if (!admissionReadActive.current || documentHidden()) return Promise.resolve({ outcome: "unknown" });
+    // A fast refusal must be recorded against the sealed attempt. Hydration
+    // triggers another pass once its saved copy is available.
+    if (!payloadHydrated || !admissionReadActive.current || documentHidden()) return Promise.resolve({ outcome: "unknown" });
     const held = admissionReads.current;
     const existing = held.get(key);
     if (existing) return existing.result;
@@ -3070,7 +3196,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       held.clear();
       admissionReadTimes.current.clear();
     };
-    if (!operationReadsActive) { releaseAll(); return; }
+    if (!admissionActive) { releaseAll(); return; }
     const pass = () => {
       if (documentHidden()) return;
       for (const key of unresolvedAdmissionKeysRef.current()) void readAdmissionBackRef.current(key);
@@ -3080,7 +3206,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     pass();
     const timer = setInterval(pass, admissionTiming.admissionObservationIntervalMs ?? OPERATION_RECONCILE_GRACE_MS);
     return () => { clearInterval(timer); document.removeEventListener("visibilitychange", onVisibility); releaseAll(); };
-  }, [cardId, operationReadsActive, admissionTiming.admissionObservationIntervalMs]);
+  }, [cardId, admissionActive, admissionTiming.admissionObservationIntervalMs]);
   useEffect(() => {
     if (!operationReadsActive) return;
     for (const key of unresolvedAdmissionKeysRef.current()) void readAdmissionBackRef.current(key);
@@ -3094,15 +3220,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* The undelivered list is a surface of the region only while it is open:
      at rest it is the chip in the composer's own row. */
   const receiptsInRegion = displayedRuntimeReceipts.length > 0 && receiptsDrawn;
-  /* The desktop's staged tray is a surface of the same box, under the
-     controls. The phone's strip is not counted here: its box grows by the
-     strip's row instead (`MOBILE_STAGED_STRIP_PX`), so neither the strip nor
-     the draft is squeezed (2026-12-01: a 1 px sliver of three staged
-     screenshots, and then a five-line draft cut to two lines). */
-  const attachmentsStaged = attachments.attachments.length > 0 && !isMobile;
   const renderedAccessorySurfaces = (callPanelDocked ? 1 : 0) + (queuePanelRendered ? 1 : 0)
-    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0)
-    + (attachmentsStaged ? 1 : 0);
+    + (sent.length || echoedReceipts.length ? 1 : 0) + (hasPayloadRecovery || receiptsInRegion ? 1 : 0);
   useEffect(() => {
     setAccessorySurfaces(renderedAccessorySurfaces);
   }, [renderedAccessorySurfaces]);
@@ -3228,6 +3347,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     setSent(readSent(cardId));
     setImmediateRuntimeReceipts(readRecoveryReceipts(cardId));
     setDismissedReceiptIds(readDismissedReceipts(cardId));
+    setAcknowledgedDeliveryIds(readAcknowledgedDeliveries(cardId));
+    setDiscardFailures(new Map());
     for (const controller of receiptReconciliations.current.values()) controller.abort();
     receiptReconciliations.current.clear();
     const restoredPending = readPendingDeliveries(cardId);
@@ -3236,8 +3357,15 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        ownership before late receipts can settle text typed after remount. */
     outboxKeys.current = new Set(readOutbox(cardId).map((entry) => entry.id));
     for (const entry of restoredPending) {
-      if (entry.payloadComplete === false) updateOutbox(cardId, entry.key, { originalOperationOnly: true,
-        ...(readOutbox(cardId).find(item => item.id === entry.key)?.state === "delivering" ? { deliveryUncertain: true as const } : {}) });
+      if (entry.payloadComplete !== false) continue;
+      const row = readOutbox(cardId).find(item => item.id === entry.key);
+      // The session copy omits IndexedDB bytes even for unsent pictures.
+      // Keep the original queue position and one-use claim across remounts.
+      if (row?.state === "queued" && row.dispatchedAt === undefined && !row.deliveryReceipt && !row.operationId
+        && !entry.operationId && !entry.reconciling && entry.payloadConversationId === cardId
+        && composerSubmissionPayloads.hasUnconsumedAttempt({ conversationId: cardId, key: entry.key })) continue;
+      updateOutbox(cardId, entry.key, { originalOperationOnly: true,
+        ...(row?.state === "delivering" && !row.deliveryReceipt && !row.acceptedHeld ? { deliveryUncertain: true as const } : {}) });
     }
     setReplayGenerationAvailable(restoredPending.some((entry) => entry.payloadComplete !== false));
     runtimeSendSnapshots.current = new Map();
@@ -3314,8 +3442,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       const queued = readOutbox(cardId).find(entry => entry.id === row.ref.key);
       if (queued) {
         outboxKeys.current.add(row.ref.key);
-        // Keep reload's original-operation fence until an explicit safe retry.
-        updateOutbox(cardId, row.ref.key, { needsReattach: undefined });
+        // Only a restored, refused envelope can re-enable the bubble's retry.
+        // The dispatcher still claims the original durable attempt on click.
+        const retryable = row.retry === "resend" && row.envelope && row.refusal && !row.operationId
+          && queued.state === "failed" && !queued.deliveryUncertain && !queued.operationId && !queued.deliveryReceipt;
+        updateOutbox(cardId, row.ref.key, { needsReattach: undefined,
+          ...(retryable ? { originalOperationOnly: undefined } : {}) });
       }
     }
     persistPendingDeliveries(next);
@@ -3475,7 +3607,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
   /* Receipt-state progression for the outbox bubble (round-1 P1#4). The durable
      receipt stream is authoritative for a bubble's state: a `delivering` bubble
      advances to `delivered` when its delivery receipt lands (so it never sits
-     "delivering" forever and blocks the serial dispatcher), and a bubble
+     "delivering" forever), and a bubble
      prematurely marked `failed` by a possibly-accepted 5xx recovers to
      `delivering` once a receipt PROVES admission (queued/delivering) — the
      message was admitted after all. A `delivered` bubble is terminal-good and is
@@ -3726,6 +3858,13 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
        the reference: chips added after Send belong to the next message. */
     const chipsAtSubmit = options?.idleParallelFallback?.chips ?? (chipProject && !preserveDraft ? readTaskChips(chipProject) : []);
     const submittedContext = withSelectedTasks(composerSelectedContext(), taskChipRefs(chipsAtSubmit));
+    const turnAtSubmit = (): Pick<OutboxEntry, "intoTurn"> => {
+      const turn = structuredSession?.session.turn;
+      const runs = turn && turn !== "unknown" ? turn !== "idle" : turnIsRunning(file);
+      if (runs) return file.lastTurn?.endedAt === null ? { intoTurn: file.lastTurn.startedAt } : {};
+      /* An earlier message on its way will start a turn this one may wait for. */
+      return readOutbox(cardId).some((entry) => entry.state === "queued" || entry.state === "delivering") ? {} : { intoTurn: null };
+    };
     /**
      * The row, at the instant the operator pressed Send.
      *
@@ -3733,7 +3872,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
      * its final conversational position and its final form. A submission that
      * has durable preparation to do — attachment bytes to retain, an envelope
      * to seal, a wire claim to take — reserves its row `preparing`, which the
-     * serial dispatcher skips, so nothing reaches the wire before its envelope
+     * serial dispatcher waits behind, so nothing reaches the wire before its envelope
      * is durable and the one-wire-claim fence is exactly as it was. Before
      * this, such a message had no row at all until every one of those phases
      * had finished, which is precisely the wait the operator called slow.
@@ -3769,6 +3908,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           },
         } : {}),
         ...(preparing ? { preparing: true as const } : {}),
+        ...turnAtSubmit(),
         at: nowMs(),
         /* Submission watermark (finding 2): the echoes of this exact text that
            already exist, so a pre-existing identical message never retires this
@@ -3864,11 +4004,21 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         if (!await composerSubmissionPayloads.beginAttempt(ref)) throw new Error("Original attempt is already owned");
         if (bridge?.ackToken) rememberBridgeAcknowledgement(clientMessageId, bridge.ackToken);
         await refreshPayloads();
-        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) return;
         /* Durable: the row stops being held back and the dispatcher may take
            it. Nothing about the row itself changes — it has been in its final
            form, in its final position, since Send. */
         updateOutbox(cardId, clientMessageId, { preparing: undefined });
+        if (payloadOwner.current !== cardId && !options?.idleParallelFallback) {
+          if (!preserveDraft) {
+            // The queue already owns the sealed submission. Draft storage
+            // failure must not withdraw it after the dispatcher can claim it.
+            try {
+              forgetDraftFiles(cardId, requestedFiles.map(file => file.id));
+              settleStoredParallelDraft(cardId, requestedText, requestedImages, chipsAtSubmit, chipProject);
+            } catch { /* The saved draft may remain visible. */ }
+          }
+          return;
+        }
         if (payloadOwner.current !== cardId && options?.idleParallelFallback) {
           // The original composer is gone. Dispatch its sealed normal-message
           // envelope once; its outbox/receipt remains with that conversation.
@@ -3990,11 +4140,24 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     if (rejectRetiredSend(outboxId)) return;
     const originalKey = deliveryAttemptKey(idempotencyKey.current, retry?.clientMessageId);
     const knownPayload = payloadRows.find(row => row.ref.key === originalKey);
+    /* The queued row itself says how many pictures and files the message has.
+       This mount's memory and its payload rows may know nothing of them: the
+       composer that prepared the row can have been remounted, or another mount
+       of the same conversation can take the row from the shared queue. Reading
+       only those sent the words alone under the message's own key and left the
+       pictures on a bubble that would never be delivered (incident 2026-12-19). */
+    const queuedRow = outboxId ? readOutbox(cardId).find((entry) => entry.id === outboxId) : undefined;
+    const recordedImages = queuedRow?.images ?? 0;
+    const recordedFiles = queuedRow?.files ?? 0;
     let durable: RestoredComposerSubmission | null = null;
-    if (knownPayload || (outboxId && ((outboxImages.current.get(outboxId)?.length ?? 0) + (outboxFiles.current.get(outboxId)?.length ?? 0) > 0))) {
+    if (knownPayload || recordedImages + recordedFiles > 0
+      || (outboxId && ((outboxImages.current.get(outboxId)?.length ?? 0) + (outboxFiles.current.get(outboxId)?.length ?? 0) > 0))) {
       try {
         durable = await composerSubmissionPayloads.restore(knownPayload?.ref ?? { conversationId: cardId, key: originalKey });
         if (!durable?.envelope) throw new Error("Original envelope unavailable");
+        if (durable.submission.images.length < recordedImages || durable.submission.files.length < recordedFiles) {
+          throw new Error("Original attachments unavailable");
+        }
       } catch {
         if (outboxId) updateOutbox(cardId, outboxId, { state: "failed", originalOperationOnly: true, error: t("composer.payloadCorrupt") });
         setStatus({ kind: "err", text: t("composer.payloadCorrupt") });
@@ -4902,18 +5065,58 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     }
     setBusy(true);
     setStatus(null);
+    const operationId = receipt.operationId;
+    const markFailed = (text: string | null) => setDiscardFailures((current) => {
+      if (text === null ? !current.has(operationId) : current.get(operationId) === text) return current;
+      const next = new Map(current);
+      if (text === null) next.delete(operationId);
+      else next.set(operationId, text);
+      return next;
+    });
+    markFailed(null);
+    /* A refusal the server could not record (a busy delivery writer, an
+       unreachable host) is repeated after a short wait: a repeated discard
+       converges on the one the journal already holds. One that still fails,
+       or any other refusal, stays on the row as its own sentence beside the
+       Discard that can be pressed again, never only in a passing status. */
+    const delays = admissionTiming.discardRetryDelaysMs ?? COMPOSER_DISCARD_RETRY_DELAYS_MS;
+    /* The composer can switch conversations while a discard waits. Its
+       answer then belongs to the conversation that asked: a taken discard is
+       stored there only, and a refusal neither retries nor marks the
+       conversation now shown. */
+    const epoch = legacyResponseEpoch.current;
+    const origin = cardId;
     try {
-      const response = await fetch(`/api/runtime/operations/${encodeURIComponent(receipt.operationId)}`, { method: "DELETE" });
-      const body = (await response.json().catch(() => ({}))) as { operationId?: string; receipt?: RuntimeReceipt; error?: string };
-      const accepted = body.receipt && rememberRuntimeReceipt(body.receipt, receipt, false, body.operationId);
-      if (!response.ok || !accepted) {
-        setStatus({ kind: "err", text: t(response.status === 409
-          ? "composer.deliveryDiscardBusy" : "composer.deliveryDiscardFailed") });
-        return;
+      for (let attempt = 0; ; attempt += 1) {
+        let failure: string;
+        let retryable: boolean;
+        try {
+          const response = await fetch(`/api/runtime/operations/${encodeURIComponent(operationId)}`, { method: "DELETE" });
+          const body = (await response.json().catch(() => ({}))) as { operationId?: string; receipt?: RuntimeReceipt; error?: string };
+          const accepted = body.receipt && rememberRuntimeReceipt(body.receipt, receipt, false, body.operationId);
+          if (response.ok && accepted) {
+            if (body.receipt?.reason === "delivery-discarded") {
+              if (epoch.active) dismissReceipts([operationId]);
+              else writeDismissedReceipts(origin, withDismissedReceipts(readDismissedReceipts(origin), [operationId]));
+            }
+            return;
+          }
+          if (!epoch.active) return;
+          failure = t(response.status === 409 ? "composer.deliveryDiscardBusy" : "composer.deliveryDiscardFailed");
+          retryable = response.status === 503 || response.status === 502 || response.status === 504;
+        } catch {
+          if (!epoch.active) return;
+          failure = t("common.serverUnavailable");
+          retryable = true;
+        }
+        if (!retryable || attempt >= delays.length) {
+          markFailed(failure);
+          setStatus({ kind: "err", text: failure });
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, delays[attempt]));
+        if (!epoch.active) return;
       }
-      if (body.receipt?.reason === "delivery-discarded") dismissReceipts([receipt.operationId]);
-    } catch {
-      setStatus({ kind: "err", text: t("common.serverUnavailable") });
     } finally {
       setBusy(false);
     }
@@ -4929,6 +5132,11 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
    * runtime and reconciles the same key. Nothing here sends a message.
    */
   rowRecovery.current = {
+    /* Only the turn the operator saw: the request names it, and the server
+       refuses it once another turn runs, so a successor is never stopped. */
+    interruptQueue: async (turn) => {
+      if (interruptibleTurn === turn && !effectiveSendBlockedReason) await stopTurn(turn);
+    },
     takeBack: (key) => {
       const entry = readOutbox(cardId).find((candidate) => candidate.id === key);
       if (!entry || entry.deliveryUncertain) return;
@@ -5679,53 +5887,28 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       ? t("composer.resolvingAria")
       : t("composer.spawnAria");
 
-  /* ── The phone's send slot (mobile v2 §2 rule 8, §4.2) ──────────────────────
-     The one inline control under the field. It replaced two rows the operator
-     photographed above the keyboard: the live-tail pill and the «working …»
-     status bar. Its kind is decided from the SAME state authority every other
-     phone surface reads (`chatState`), so the slot and the bar's meta line can
-     never disagree about what the conversation is doing. Desktop passes no slot
-     and keeps its plain send. */
+  /* What the conversation is doing, from the same authority every other phone
+     surface reads (`chatState`), so the field and the bar's meta line can
+     never disagree about it. */
   const phoneState = chatState(file);
-  const composerHasDraft = composer.hasText || attachments.images.length > 0 || attachments.files.length > 0;
-  const slotKind = composerSlotKind({
-    offline: runtimeOffline && !contextOffline,
-    working: phoneState === "working",
-    hasDraft: composerHasDraft,
-  });
 
-  /* Stop, from the composer instead of a strip the phone no longer shows. It
-     routes exactly where this composer's own send does — the structured host
-     it already resolved, or the legacy conversation-host action. */
-  const stopTurn = async () => {
-    if (slotBusy) return;
+  /* The interrupt a waiting message asks for: it routes exactly where this
+     composer's own send does, and only while the turn it was aimed at runs. */
+  const stopTurn = async (turn: string) => {
+    if (slotBusy || !structuredSession) return;
     setSlotBusy(true);
     setStatus(null);
     try {
-      const result = structuredSession
-        ? await interruptRuntime(structuredSession.session.conversationId, mintIdempotencyKey())
-        : await fetch("/api/conversation-host", {
-            method: "POST",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ action: "interrupt", path: file.path }),
-          }).then(async (response) => {
-            const body = (await response.json().catch(() => ({}))) as { ok?: boolean; error?: string };
-            return { ok: response.ok && body.ok === true, error: body.error };
-          });
-      if (!result.ok) setStatus({ kind: "err", text: result.error ?? t("composer.failedInterrupt") });
+      const result = await interruptRuntime(structuredSession.session.conversationId, mintIdempotencyKey(), turn);
+      /* The turn ended on its own first: the waiting message goes next, and
+         there is nothing to report. */
+      if (interruptFoundTurnMoved(result)) return;
+      if (!result.ok) setStatus({ kind: "err", text: t("composer.failedInterrupt") });
     } catch {
       setStatus({ kind: "err", text: t("common.serverUnavailable") });
     } finally {
       setSlotBusy(false);
     }
-  };
-
-  const SLOT: Record<ComposerSlotKind, { label: string; text?: string; onAct?: () => void }> = {
-    /* `send` keeps the bar's own idle label — the surface decides whether this
-       composer sends to an agent or launches one. */
-    send: { label: spawnMode ? t("composer.launchAgent") : t("composer.sendToAgent") },
-    stop: { label: t("mobile2.composer.stop"), onAct: () => void stopTurn() },
-    queue: { label: t("mobile2.composer.queueAria"), text: t("mobile2.composer.queue") },
   };
 
   /* The placeholder says what happens to what is typed, in the same words the
@@ -5950,50 +6133,165 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       {pendingDeliveries.current.filter(incompleteNoticeShown).map(incompleteNotice)}
     </section>
   ) : null;
-  /* THE COMPOSER'S OWN ROW (operator, 2026-10-11, the second round's variant
-     2). On the desktop it is the bottom row's right end: the undelivered chip,
-     the own-message navigator and «⋯ More actions»; Stop is its own button
-     beside Send while the agent works. The strip that held the agent's
-     controls above the composer is gone wherever a composer is on screen; its
-     attribute stays on the group that holds the same controls, so the
-     capability a surface resolved is still readable off the page. The phone
-     keeps its controls where they are (the send slot, the conversation's ⋯)
-     and gets one row above the field. */
+  /* THE OTHER WAYS TO SEND: under the desktop's «⋯», after the agent's own
+     actions, and in the phone's «Next message» sheet. */
+  const deliveryActions: SendMenuAction[] = [
+    ...(contextOffered
+      ? [{
+        id: "context-auto",
+        label: t("composer.context.auto"),
+        description: t("composer.context.autoHint"),
+        checked: contextMachine.snapshot.autoEnabled,
+        onSelect: () => contextMachine.controller.setAuto(!contextMachine.snapshot.autoEnabled),
+      } as const]
+      : []),
+    ...(claudeHosted && !isMobile
+      ? [{ id: "context", label: t("composer.context.only"), description: t("composer.context.claude"), disabled: true, onSelect: () => undefined } as const]
+      : []),
+    ...(seatProject
+      ? [{
+        id: "ask-in-parallel",
+        label: t("composer.askInParallel"),
+        description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
+        disabled: busy || voiceSending || sendBlocked,
+        onSelect: askInParallel,
+      } as const]
+      : []),
+    ...(nativeQueueEnabled
+      ? [{
+        id: "native-queue",
+        label: t("queue.queueMessage"),
+        description: t("queue.queueMessageHint"),
+        disabled: busy || voiceSending || sendBlocked,
+        onSelect: queueForCodex,
+      } as const]
+      : []),
+    /* #1560. Offered only on an OBSERVED capability, and labelled for what
+       the thread is doing right now: the same control means "join the
+       running turn" and "store for the next request" depending on the turn
+       axis, and one label for both would be untrue half the time. Unlike
+       steer, it is NOT disabled while idle — idle injection is a supported
+       outcome, just a different one. */
+    ...(structuredSession?.session.capabilities?.inject
+      ? [{
+        id: "inject",
+        label: t("inject.action"),
+        description: structuredSession.session.turn === "running"
+          ? t("inject.hintActive")
+          : t("inject.hintIdle"),
+        disabled: busy || voiceSending || sendBlocked || attachments.images.length > 0,
+        onSelect: injectContext,
+      } as const]
+      : []),
+    ...(structuredSession?.session.capabilities?.steer || steerByInterrupt
+      ? [{
+        id: "steer",
+        label: steerByInterrupt ? t("queue.interruptResendMessage") : t("queue.steerMessage"),
+        description: steerByInterrupt ? t("queue.interruptResendHint") : t("queue.steerHint"),
+        /* Refused BEFORE anything is admitted: a steer with nothing running
+           is not a steer, and a durable operation that fails later reads to
+           the operator as a message lost rather than never accepted. */
+        disabled: busy || voiceSending || sendBlocked || structuredSession?.session.turn !== "running",
+        onSelect: steerRunningTurn,
+      } as const]
+      : []),
+    ...(canQuickAck
+      ? [{
+        id: "quick-ack",
+        label: t("composer.quickAckLabel"),
+        description: t("composer.quickAck"),
+        disabled: quickAckDisabled,
+        tone: "ok" as const,
+        /* Queue-first like every other submission (finding 5): the ack
+           enqueues behind any active delivery, renders immediately, is
+           cancellable, joins history, and dispatches once — while the
+           operator's typed draft and staged tiles stay put. */
+        onSelect: () => queueSubmit(t("composer.quickAck"), { preserveDraft: true }),
+      }]
+      : []),
+  ];
+  /* On the phone the context mode is chosen where the next message is set up. */
+  const contextToggle = claudeHosted ? {
+    on: false,
+    auto: false,
+    disabledReason: t("composer.context.claude"),
+    onPress: () => setStatus({ kind: "info", text: t("composer.context.claude") }),
+  } : contextOffered ? {
+    on: contextShown,
+    auto: contextMachine.snapshot.followsAgent,
+    /* A mode already on screen can always be left. */
+    disabledReason: contextShown || contextSupported
+      ? undefined
+      : structuredSession ? t("inject.unsupported") : t("composer.context.noHost"),
+    onPress: () => {
+      if (contextShown || contextSupported) contextMachine.controller.press();
+      else setStatus({ kind: "info", text: structuredSession ? t("inject.unsupported") : t("composer.context.noHost") });
+    },
+  } : null;
+  const delivery: SendMenuAction[] = isMobile ? [
+    ...(contextToggle ? [{
+      id: "context",
+      label: t("composer.context.only"),
+      description: contextToggle.disabledReason ?? t("composer.context.onlyHint"),
+      checked: contextToggle.on,
+      disabled: contextToggle.disabledReason !== undefined,
+      onSelect: contextToggle.onPress,
+    }] : []),
+    ...deliveryActions,
+  ] : deliveryActions;
+  /* THE COMPOSER'S OWN ROW. The strip that held the agent's controls above the
+     composer is gone wherever a composer is on screen; its attribute stays on
+     the group that holds the same controls, so the capability a surface
+     resolved is still readable off the page. */
   const agentControlsShown = !agentActions.empty;
-  const stopControl = isMobile ? undefined : <AgentInterruptButton actions={agentActions} working={phoneState === "working"} />;
+  /* The desktop's Stop also follows the structured host itself: a turn it runs
+     can still be interrupted while the board's scanner has yet to see it. The
+     phone's stays on `chatState`, so it never disagrees with its bar. */
+  const working = phoneState === "working" || (!isMobile && structuredSession?.session.turn === "running");
+  const stopControl = <AgentInterruptButton actions={agentActions} working={working && !(isMobile && runtimeOffline)} />;
+  /* The phone has the agent's actions in the conversation's own ⋯ and the ways
+     to send in the model's sheet; with no model to choose they get a menu. */
+  const moreMenu = <AgentMoreMenu actions={isMobile ? null : agentActions} talk={isMobile ? null : talk} delivery={delivery} />;
   const rowControls = isMobile ? undefined : (
     <span
-      className="flex min-w-0 items-center gap-1"
+      className="fld-side"
       {...(agentControlsShown ? { "data-agent-control-strip": "", "data-strip-surface": caps.surface, "data-strip-layout": "composer" } : {})}
     >
       <span ref={setReceiptChipSlot} data-receipts-chip-slot="" className="contents" />
+      <UnconfirmedCounter cardId={cardId} />
       <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
-      {agentControlsShown ? <AgentMoreMenu actions={agentActions} /> : null}
+      {moreMenu}
     </span>
   );
-  const phoneStatusLine = isMobile ? (
-    <div
-      ref={setStatusLine}
-      data-composer-status-line=""
-      hidden={receiptsOpen}
-      className="flex min-h-11 min-w-0 items-center gap-1"
-    >
+  const over = isMobile ? {
+    hidden: receiptsOpen,
+    voice: <>
+      <span ref={publishPhoneVoiceSlot} data-phone-voice-place="" data-speech-scope={file.path} className="contents" />
       <span ref={setReceiptChipSlot} data-receipts-chip-slot="" className="contents" />
-      <span className="ml-auto flex min-w-0 shrink-0">
-        <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
-      </span>
-    </div>
-  ) : undefined;
+    </>,
+    side: <>
+      <UnconfirmedCounter cardId={cardId} />
+      <span ref={publishStepsSlot} data-composer-steps-slot="" className="contents" />
+    </>,
+  } : undefined;
   const composerBar = (
     <ComposerBar
       rowControls={rowControls}
       stopControl={stopControl}
-      statusLine={phoneStatusLine}
+      over={over}
+      footnote={<AgentControlStatus status={agentActions.status} />}
       /* The recovery row states a retained message's actual diagnostic, so the
-         generic timeout line is not repeated beside it. Without that row the
-         line is the only instruction and stays. */
-      composer={{ ...composer, status: payloadDiagnostics && composer.status && ([t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed")].includes(composer.status.text)
-        || displayedRuntimeReceipts.some(receipt => receipt.reason === composer.status!.text)) ? null : composer.status }}
+         generic timeout line is not repeated beside it; a message whose own
+         bubble reads unconfirmed or failed also carries the lookup's answer.
+         A lookup answer for a message with no feed row stays here: it is the
+         only place it is said. */
+      composer={{ ...composer, status: composer.status && (
+        (payloadDiagnostics && [t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed")].includes(composer.status.text))
+        || (outbox.some(item => rowOwnedKeys.has(item.id) && (item.deliveryUncertain || item.state === "failed"))
+          && [t("composer.admissionTimedOut"), t("composer.deliveryUnconfirmed"), t("composer.admissionLookupUnknown"),
+            t("composer.admissionLookupRunning"), t("composer.admissionLookupNotExecuted")].includes(composer.status.text))
+        || (payloadDiagnostics && displayedRuntimeReceipts.some(receipt => receipt.reason === composer.status!.text))
+      ) ? null : composer.status }}
       placeholder={contextShown && !(isMobile && phonePlaceholder) ? t("composer.context.placeholder") : placeholder ?? (isMobile && phonePlaceholder
         ? phonePlaceholder
         : unresolvedOwnership
@@ -6003,20 +6301,19 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             : isLaunchPlaceholderPath(file.path) && !isSettledLaunchPlaceholder(file)
               ? t("composer.placeholderSpawn")
               : t("composer.placeholderSend"))}
-      sendSlot={isMobile ? { kind: slotKind, busy: slotBusy, ...SLOT[slotKind] } : null}
+      queue={isMobile && runtimeOffline && !contextOffline ? { text: t("mobile2.composer.queue"), label: t("mobile2.composer.queueAria") } : null}
       textareaAriaLabel={t("composer.textAria")}
       imageAriaLabel={t("composer.addAttachments")}
       sendLabelIdle={contextShown ? t("composer.context.send") : spawnMode ? t("composer.launchAgent") : t("composer.sendToAgent")}
-      sendIcon={contextShown ? Layers : undefined}
+      sendWord={spawnMode && !contextShown ? undefined : t("common.send")}
+      sendIcon={contextShown ? BookOpen : undefined}
       mode={contextShown ? "context" : undefined}
       sendLabelRecording={t("composer.stopAndSend")}
       sendTitleRecording={t("composer.stopAndSendTitle")}
-      sendIdleClassName={contextShown ? "border-info bg-info hover:opacity-90" : "border-accent bg-accent hover:opacity-90"}
-      sendMenuLabel={t("composer.sendMenuTitle")}
       /* ArrowUp/ArrowDown in an empty composer walk what is queued and what
          was already sent, newest first (issue #561). */
       history={composerHistory}
-      voiceControl={voiceEnabled ? (
+      voiceControl={callActive ? (
         <>
           <VoiceConversationButton
             phase={voice.phase}
@@ -6104,78 +6401,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
          Enter keeps its meaning; this is the second submission beside it. */
       onAlternateSubmit={nativeQueueEnabled ? queueForCodex : undefined}
       onParallelSubmit={seatProject ? askInParallel : undefined}
-      sendMenuActions={[
-        ...(contextOffered
-          ? [{
-            id: "context-auto",
-            label: t("composer.context.auto"),
-            description: t("composer.context.autoHint"),
-            checked: contextMachine.snapshot.autoEnabled,
-            onSelect: () => contextMachine.controller.setAuto(!contextMachine.snapshot.autoEnabled),
-          } as const]
-          : []),
-        ...(seatProject
-          ? [{
-            id: "ask-in-parallel",
-            label: t("composer.askInParallel"),
-            description: t(seatKey(seatProject, seatParallelBusy === false ? "composer.parallelIdleHint" : "composer.askInParallelHint")),
-            disabled: busy || voiceSending || sendBlocked,
-            onSelect: askInParallel,
-          } as const]
-          : []),
-        ...(nativeQueueEnabled
-          ? [{
-            id: "native-queue",
-            label: t("queue.queueMessage"),
-            description: t("queue.queueMessageHint"),
-            disabled: busy || voiceSending || sendBlocked,
-            onSelect: queueForCodex,
-          } as const]
-          : []),
-        /* #1560. Offered only on an OBSERVED capability, and labelled for what
-           the thread is doing right now: the same control means "join the
-           running turn" and "store for the next request" depending on the turn
-           axis, and one label for both would be untrue half the time. Unlike
-           steer, it is NOT disabled while idle — idle injection is a supported
-           outcome, just a different one. */
-        ...(structuredSession?.session.capabilities?.inject
-          ? [{
-            id: "inject",
-            label: t("inject.action"),
-            description: structuredSession.session.turn === "running"
-              ? t("inject.hintActive")
-              : t("inject.hintIdle"),
-            disabled: busy || voiceSending || sendBlocked || attachments.images.length > 0,
-            onSelect: injectContext,
-          } as const]
-          : []),
-        ...(structuredSession?.session.capabilities?.steer || steerByInterrupt
-          ? [{
-            id: "steer",
-            label: steerByInterrupt ? t("queue.interruptResendMessage") : t("queue.steerMessage"),
-            description: steerByInterrupt ? t("queue.interruptResendHint") : t("queue.steerHint"),
-            /* Refused BEFORE anything is admitted: a steer with nothing running
-               is not a steer, and a durable operation that fails later reads to
-               the operator as a message lost rather than never accepted. */
-            disabled: busy || voiceSending || sendBlocked || structuredSession?.session.turn !== "running",
-            onSelect: steerRunningTurn,
-          } as const]
-          : []),
-        ...(canQuickAck
-          ? [{
-            id: "quick-ack",
-            label: t("composer.quickAckLabel"),
-            description: t("composer.quickAck"),
-            disabled: quickAckDisabled,
-            tone: "ok" as const,
-            /* Queue-first like every other submission (finding 5): the ack
-               enqueues behind any active delivery, renders immediately, is
-               cancellable, joins history, and dispatches once — while the
-               operator's typed draft and staged tiles stay put. */
-            onSelect: () => queueSubmit(t("composer.quickAck"), { preserveDraft: true }),
-          }]
-          : []),
-      ]}
       showImage={!deadHostBlocksSend}
       /* A dead structured surface can still recover TEXT while its image
          pipeline waits for the host to recover (finding 4): the picker stays
@@ -6184,6 +6409,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       imageDisabled={structuredImagesDisabled}
       imageDisabledReason={structuredImagesReason}
       sendPayloadAvailable={replayGenerationAvailable}
+      sendBlockOnMessage={reconcilingSend && !deadHostBlocksSend && !contextBlocked && !contextOffline
+        && outbox.some(item => rowOwnedKeys.has(item.id) && (item.deliveryUncertain || item.state === "delivering"))}
       sendDisabledReason={deadHostBlocksSend
         ? t("deadHost.sendBlocked")
         : contextBlocked
@@ -6216,6 +6443,8 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
               }}
               actionsDisabled={busy || voiceSending || deadHostBlocksSend || Boolean(retiredOrchestrator)}
               dismissed={dismissedReceipts}
+              acknowledged={new Set(acknowledgedDeliveryIds)}
+              discardFailures={discardFailures}
               session={structuredSession
                 ? { host: structuredSession.session.host, turn: structuredSession.session.turn }
                 : null}
@@ -6225,48 +6454,31 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
               onDismiss={dismissReceipts}
               onDiscard={(receipt) => void discardRuntimeReceipt(receipt)}
               chipMount={receiptChipSlot}
+              feedConversation={cardId}
               onOpenChange={setReceiptsOpen}
               onRegionChange={setReceiptsDrawn}
               onFirstRowSpace={setReceiptsFirstRowSpace}
             />
           : undefined
       }</> : undefined}
-      leftSlot={
-        /* The compact model/reasoning pill (issue #390): lives in the quiet
-           bottom row, left of the image picker, on exactly the surfaces the
-           capability matrix keeps the runtime control visible. The Context
-           toggle sits beside it where the conversation offers one. */
-        caps.controls.runtime.state === "hidden" && !contextOffered ? null : <>
-          {caps.controls.runtime.state !== "hidden" ? (
-            <RuntimePill
-              file={file}
-              surface={caps.surface}
-              runtimeSettings={structuredSession?.session.capabilities?.runtimeSettings ?? null}
-              runtimeSession={structuredSession?.session ?? null}
-            />
-          ) : null}
-          {contextOffered ? (
-            <ContextToggle
-              on={contextShown}
-              auto={contextMachine.snapshot.followsAgent}
-              /* A mode already on screen can always be left. */
-              disabledReason={contextShown || contextSupported
-                ? undefined
-                : structuredSession ? t("inject.unsupported") : t("composer.context.noHost")}
-              onPress={() => {
-                if (contextShown || contextSupported) contextMachine.controller.press();
-                else setStatus({ kind: "info", text: structuredSession ? t("inject.unsupported") : t("composer.context.noHost") });
-              }}
-            />
-          ) : null}
-        </>
-      }
+      leftSlot={caps.controls.runtime.state !== "hidden" ? <>
+        <RuntimePill
+          file={file}
+          surface={caps.surface}
+          runtimeSettings={structuredSession?.session.capabilities?.runtimeSettings ?? null}
+          runtimeSession={structuredSession?.session ?? null}
+          delivery={delivery}
+        />
+        {contextToggle && !isMobile ? <ContextToggle {...contextToggle} /> : null}
+      </> : isMobile ? moreMenu
+        : contextToggle ? <ContextToggle {...contextToggle} /> : null}
     />
   );
 
   const body = (
     <form
       ref={composerBoxRef}
+      data-composer-box=""
       onSubmit={handleSubmit}
       /* Typing and IME composition hold an automatic mode flip back, so the
          field never changes meaning under a word being written. */
@@ -6277,15 +6489,12 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
       data-testid={isMobile ? "bounded-mobile-composer" : undefined}
       /* ONE BOX, ONE CONTRACT (#1629).
 
-         THE BOX. Both surfaces budget against the conversation they are in. On
-         the phone the conversation IS the viewport, so the share is written in
-         `dvh`. On the desktop the conversation is a card of whatever height the
-         board gave it — a child pane is 680 px against a 1080 px screen — and a
-         budget taken from the screen there left a 680 px conversation 44 px of
-         transcript. So the card's budget is a share of the CARD: at most 40% of
-         it, so the transcript keeps 60% (operator, 2026-10-11). Once the box is
-         measured, `useComposerBox` takes the rows beside the composer off that
-         share as well, and the field's ceiling is what is left inside it.
+         THE BOX. Both surfaces budget against the conversation they are in,
+         measured by `useComposerBox`: the transcript keeps 60% of what it
+         shares with the composer (operator, 2026-10-11), and the rows between
+         them come off the composer's share. While the operator writes on the
+         phone the keyboard has taken half the screen, so there the feed keeps
+         a few whole lines instead (`phoneField`).
 
          WHAT YIELDS INSIDE THE BOX, and in this order. The accessory region
          above the input holds every surface that is not the input itself — the
@@ -6309,17 +6518,9 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
          operator types can never be what removes a control they have to reach.
          Where the box's own height is not definite the percentage cannot
          resolve, and each surface's own ceiling is the bound, as before. */
-      className={`flex shrink-0 flex-col gap-1.5 border-t border-border bg-card px-2.5 overflow-x-clip overflow-y-auto overscroll-y-contain ${
-        isMobile
-          ? "max-h-[min(38dvh,20rem)] py-1.5"
-          : "max-h-[40%] py-2"
-      }`}
-      /* The measured bound (2026-10-11): what the transcript's floor leaves
-         this form beside the rows that never yield. The class is the bound
-         until the box is measured. */
-      style={composerBoxBudget === null
-        ? (composer.stripRoom ? { maxHeight: `calc(min(38dvh, 20rem) + ${composer.stripRoom}px)` } : undefined)
-        : { maxHeight: isMobile ? `calc(min(${composerBoxBudget}px, 38dvh, 20rem) + ${composer.stripRoom}px)` : composerBoxBudget }}
+      className="fld-form"
+      data-phone={isMobile || undefined}
+      style={{ maxHeight: isMobile ? composer.phoneField.budget : composerBoxBudget ?? undefined }}
       aria-label={composerAriaLabel}
     >
       {/* Unmounts exactly when the textarea does (a key-churn remount, an
@@ -6366,7 +6567,6 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
             pipComposerSlot,
           )
         : composerBar}
-      {isMobile ? null : <AgentControlStatus status={agentActions.status} />}
       {agentActions.attachOpen ? <AttachTerminalDialog file={file} onClose={agentActions.closeAttach} /> : null}
     </form>
   );

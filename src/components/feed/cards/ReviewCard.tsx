@@ -52,7 +52,7 @@ export function ReviewCard({ item }: { item: ReviewCardItem }) {
      so a picture the card shows twice opens at the copy that was clicked. */
   const [, ...starts] = mdImageStarts(reviewTexts(item));
   return (
-    <div className="my-3 ml-9 overflow-hidden rounded-surface border border-codex/20 bg-card">
+    <div className="overflow-hidden rounded-surface border border-codex/20 bg-card">
       <div className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2">
         {/* The last ad-hoc engine glyph in the feed: the Viewer's one mark now
             (#1743). The cut strokes take the tile's own fill, so the prompt

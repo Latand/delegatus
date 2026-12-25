@@ -1,7 +1,7 @@
 "use client";
 
 import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
-import { ScrollText } from "lucide-react";
+import { Cloud, ScrollText } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { taskRelationsByPath } from "@/components/tasks/taskRelations";
@@ -17,12 +17,14 @@ import { projectDisplayName } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
-import { conversationFrameRole, seatRole, seatTitleKey } from "@/lib/roleFrames";
+import { conversationFrameRole, seatTitleKey } from "@/lib/roleFrames";
+import { seatKey as seatWordKey } from "@/lib/seatWords";
 import type { BoardTask } from "@/lib/tasks/types";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
 
 import { BranchPane } from "@/components/BranchPane";
+import { useCloudRead } from "@/hooks/cloudReadStatus";
 import { DraftAgentPane } from "@/components/DraftAgentPane";
 import { dropLegacyWorkflowDrafts } from "@/components/workflows/workflowModel";
 import { RoundDeck } from "@/components/flows/RoundDeck";
@@ -338,13 +340,15 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   /* Presence: the phone reports the pinned pane as the sole visible transcript
      (a deck/draft carries no transcript path, so focus is null there). */
   useEffect(() => {
-    const focusedPath = activeFile ? activeFile.path : null;
+    /* Presence names transcripts of this machine; a cloud conversation is none. */
+    const shownPath = activeFile && !activeFile.cloudAttempt ? activeFile.path : null;
+    const focusedPath = shownPath;
     const boardOrder = layout.nodes.map((node) => node.file.path);
     viewBus.reportSlice({
       mode: "mobile-focus",
       focusedPath,
       selectedPaths: selectionInOrder(boardOrder, board.selection, { includeUnordered: true }),
-      visiblePaths: activeFile ? [activeFile.path] : [],
+      visiblePaths: shownPath ? [shownPath] : [],
       camera: null,
     });
   }, [activeFile, layout, board.selection]);
@@ -619,9 +623,6 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
   const displayName = projectDisplayName(project, projectName);
-  /* Where the seat's composer asks what to do: the project, or on Legatus's
-     own seat its name («Легат»), as the desktop seat's composer has it. */
-  const seatPlaceName = seatRole(project) === "legatus" ? t(seatTitleKey(project)) : displayName;
   /* The role frame: the seat's conversation is the orchestrator (Legatus on
      Legatus's own seat), a stage attempt wears its stage's role, a review
      deck is a review. */
@@ -741,7 +742,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
        decisions wait (variant 3 of docs/design/operator-decision-forms.md):
        it opens the sheet with «Рішення» and «Звіти». */
     <div key={activeNode.file.path} data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch /> : null}
+      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch project={project} /> : null}
       <ConversationRoleScope value={frameRole}>
         <BranchPane
           file={activeNode.file}
@@ -749,7 +750,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           isRoot={activeNode.isRoot}
           showFavorite
           chromeInMenu
-          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: seatPlaceName }) } : {})}
+          {...(holdsSeat ? { composerPlaceholder: t(seatWordKey(project, "composer.placeholderOrchestrator"), { project: displayName }) } : {})}
           onClose={() => onClose(activeNode.file.path)}
           relatedTasks={relatedTasksByPath.get(activeNode.file.path)}
           onOpenTask={openPipelineTask}
@@ -924,8 +925,12 @@ const BAR_META_STATE = "min-w-0 max-w-[calc(100%-0.625rem)] truncate";
  * of the model) and takes what is left up to its own width. The model ends in
  * an ellipsis inside that; a line without the floor wraps the whole group out of
  * sight, so a model is never a single letter or a sliver.
+ *
+ * Beside a cloud glyph the floor drops by the 1rem the glyph and its gap take
+ * from the line, so the line wraps where a local agent's does and the model
+ * alone pays for the glyph.
  */
-function ChatIdentity({ file, working = false }: { file: FileEntry; working?: boolean }) {
+function ChatIdentity({ file, working = false, besideGlyph = false }: { file: FileEntry; working?: boolean; besideGlyph?: boolean }) {
   const { t } = useLocale();
   const badge = engineBadge(file);
   const modelName = conversationModelLabel(file);
@@ -935,7 +940,7 @@ function ChatIdentity({ file, working = false }: { file: FileEntry; working?: bo
   /* The cell ends in an ellipsis when the line has no room, so its title carries the full text, then the effort's own word. */
   const tier = effortTitle(file);
   return (
-    <span data-mobile2-chat-identity className="flex min-w-[calc(14px_+_0.5rem_+_6.5ch)] max-w-max grow basis-0 items-center gap-1">
+    <span data-mobile2-chat-identity className={`flex ${besideGlyph ? "min-w-[calc(14px_-_0.5rem_+_6.5ch)]" : "min-w-[calc(14px_+_0.5rem_+_6.5ch)]"} max-w-max grow basis-0 items-center gap-1`}>
       <span aria-hidden className="shrink-0 text-muted">·</span>
       <ChatEngineMark file={file} working={working} />
       <span data-mobile2-chat-model className="min-w-0 truncate" title={tier ? `${model} — ${tier}` : model}>{model}</span>
@@ -963,14 +968,15 @@ function ChatIdentity({ file, working = false }: { file: FileEntry; working?: bo
  */
 function ChatAccountTag({ file }: { file: FileEntry }) {
   const { t } = useLocale();
-  const account = file.spawn?.accountId ?? accountIdFromPath(file.path);
+  const account = file.cloudAttempt ? file.cloudAttempt.accountId : file.spawn?.accountId ?? accountIdFromPath(file.path);
   /* #1846: a pick waiting for the next message is named here too, in the frame the sheet names it, so
      the conversation says where the next message goes with the sheet closed. */
   const runtime = useRuntimeSessionForConversation(file.conversationId, file.path);
-  const { next } = useIntendedAccount(conversationIdentity(file), account, runtime?.session.pendingReconfigure?.accountId);
+  const { next } = useIntendedAccount(conversationIdentity(file), account ?? "default", runtime?.session.pendingReconfigure?.accountId);
   /* Named by label, as the sheet's rows and the board name the same account. */
   const nameOf = useAccountName(file.engine === "codex" ? "codex" : "claude");
-  const moving = next !== account;
+  if (!account) return null;
+  const moving = next !== account && !file.cloudAttempt;
   if (!moving) {
     return (
       <span data-mobile2-chat-account className="max-w-[45%] shrink-0 truncate text-label font-medium leading-tight text-muted" title={nameOf(account)}>
@@ -1016,11 +1022,29 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
   /** The seat is hosted and idle with no form open: its finished turn reads «waiting», quietly. */
   seatWaiting?: boolean }) {
   const { t } = useLocale();
-  const bits = chatStateBits(t, file, { offline, decisionWaiting, seatWaiting });
+  /* A cloud attempt's last step is known to its read; while that read is late nothing on the bar pulses. */
+  const cloud = file.cloudAttempt ?? null;
+  const read = useCloudRead(cloud ? file.path : null);
+  const bits = chatStateBits(t, cloud && read?.lastStepAt ? { ...file, mtime: read.lastStepAt / 1000 } : file, { offline, decisionWaiting, seatWaiting });
+  const working = bits.key === "working" && !read?.stale;
   /* While the server is being reconnected (#2071 D7) the quiet reconnecting
      line takes the meta line's place: the state it would show is the state
      from before the outage. */
   const reach = useServerReach();
+  /* The one thing a cloud agent wears that a local one does not: the glyph,
+     on the second line. It stands outside the run that wraps and truncates, so
+     the text beside it can neither push it off nor cut it. */
+  const cloudMark = cloud ? (
+    <span role="img" aria-label={t("kanban.identity.inCloud")} title={t("kanban.identity.inCloud")} data-cloud-label="" className="inline-flex shrink-0 text-secondary">
+      <Cloud className="h-3 w-3" aria-hidden />
+    </span>
+  ) : null;
+  /* The line that takes the meta line's place, when one does. */
+  const notice = reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
+    <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
+      {t("mobile2.chat.otherTask", { title: taskChange })}
+    </span>
+  ) : null;
   return (
     <span
       data-mobile2-chat-title
@@ -1034,18 +1058,14 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
         </span>
         {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
-      {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
-        <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
-          {t("mobile2.chat.otherTask", { title: taskChange })}
-        </span>
-      ) : (
+      {notice ? (cloudMark ? <span className="flex min-w-0 items-center gap-1">{notice}{cloudMark}</span> : notice) : (
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${bits.key === "working" ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${working ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
           <span data-mobile2-chat-state title={bits.phrase} className={`${BAR_META_STATE} ${CHAT_TONE_TEXT[bits.tone]}`}>{bits.phrase}</span>
           {offline ? null : (
             <>
-              <ChatIdentity file={file} working={bits.key === "working"} />
+              <ChatIdentity file={file} working={working} besideGlyph={cloud !== null} />
               {stage?.current ? (
                 <span className="flex shrink-0 items-center gap-1">
                   <span aria-hidden className="text-muted">·</span>
@@ -1055,6 +1075,7 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
             </>
           )}
         </span>
+        {cloudMark}
         {/* The pending self-wake (#165). Its standing contract is that it shows
             on EVERY surface, the phone included, because a conversation that
             reads as idle is actually sleeping until a known time — and the

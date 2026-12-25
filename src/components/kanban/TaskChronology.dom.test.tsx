@@ -118,3 +118,57 @@ test("the link opens the fold over its target, brings it to the middle, focuses 
     expect(review.classList.contains("landed")).toBe(false);
   } finally { dom.HTMLElement.prototype.scrollIntoView = original; }
 });
+
+test("only the merge detail already on the card is shortened, keeping both stop menus", () => {
+  const host = document.createElement("div");
+  document.body.append(host);
+  mounted = createRoot(host);
+  const stops = PIPELINES.map(({ id }) => ({
+    kind: "merge-stopped" as const, key: id, atMs: T0, pipelineId: id, stageId: null, attempt: null, stop: true as const,
+    mergeReason: `the PR is a draft: waiting for check-${id}`,
+  }));
+  const show = (checkLane?: string) => flushSync(() => mounted!.render(
+    <TaskChronology entries={stops} pipelines={PIPELINES} checkLane={checkLane} nowMs={T0}
+      onOpen={() => undefined} onStopMenu={() => undefined} />,
+  ));
+  show("a");
+  expect(entry(host, "a")!.textContent).not.toContain("check-a");
+  expect(entry(host, "a")!.textContent).toContain("merge stopped");
+  expect(entry(host, "b")!.textContent).toContain("check-b");
+  expect(host.querySelectorAll("[data-chronology-stop-menu]")).toHaveLength(2);
+  show();
+  expect(entry(host, "a")!.textContent).toContain("check-a");
+});
+
+test("a stopped lane's Details opens its whole diagnostic from the board summary, on the phone and the desktop, with no read", async () => {
+  const { boardSummary } = await import("@/lib/boardSummary");
+  const diagnostic = `committing the passed stage: ${"log ".repeat(160)}fatal: index.lock exists`;
+  const stopped = {
+    id: "stopped", task: "Stopped lane", taskIds: ["t"], project: "p", state: "needs_decision", stateDetail: diagnostic, createdAt: at(0), closedAt: null,
+    cursor: { stageId: "build", input: null, state: "needs_decision", activatedBy: null },
+    stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "build", next: null, onFail: null }],
+    runs: [{ stageId: "build", attempts: [run(1, 1, 5, { state: "failed", error: diagnostic, verdict: null })] }],
+  } as unknown as Pipeline;
+  // The lanes as the board summary carries them: what a card draws before any lane is read in full.
+  const lanes = boardSummary({ now: T0 + 200 * 60_000, files: [], flows: [], tasks: [], pipelines: [stopped] }).pipelines;
+  const entries = taskChronology({ taskCreatedAt: at(-1), pipelines: lanes, past: [], cleared: [], seatConversationIds: [] });
+  const realFetch = globalThis.fetch;
+  let requests = 0;
+  globalThis.fetch = (async () => { requests += 1; return new Response(null, { status: 404 }); }) as unknown as typeof fetch;
+  try {
+    for (const phone of [true, false]) {
+      const host = document.createElement("div");
+      document.body.append(host);
+      const root = createRoot(host);
+      flushSync(() => root.render(<TaskChronology entries={entries} pipelines={lanes} nowMs={T0 + 200 * 60_000} onOpen={() => undefined} phone={phone} />));
+      const detail = host.querySelector<HTMLElement>("[data-chronology-detail]")!;
+      flushSync(() => detail.querySelector("summary")!.click());
+      await settle();
+      const shown = detail.querySelector("p")!.textContent!;
+      expect({ phone, length: shown.length, end: shown.slice(-24) }).toEqual({ phone, length: diagnostic.length, end: "fatal: index.lock exists" });
+      expect(shown).toBe(diagnostic);
+      flushSync(() => root.unmount());
+    }
+    expect(requests).toBe(0);
+  } finally { globalThis.fetch = realFetch; }
+});

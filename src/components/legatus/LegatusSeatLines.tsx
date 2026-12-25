@@ -10,12 +10,16 @@ import { createResourcesLoader } from "@/components/ResourcesFooter";
 import { useLocale, type MessageKey } from "@/lib/i18n";
 import type { ResourcesSystem } from "@/lib/types";
 
+import { ANSWER_WINDOW_DAYS, LEGATUS_LOG_LIMIT, useLegatusAutonomy, type AnswerLog, type SwitchReading } from "./legatusAutonomyRead";
+
 /*
  * The lines under the Legatus seat's header (docs/design/legatus/build-plan.md,
  * slice 4, with the operator's changes of 2026-12-01): the next wake and its
  * interval in one line, CPU and RAM meters against the 75–85 % band Legatus keeps the
- * machines in, and «How far Legatus decides alone», closed. The question
- * count is not repeated here: the column's «Needs you N» says it once.
+ * machines in, and «How far Legatus decides alone», closed, which names the
+ * installation switch's mode (`LegatusAutonomy`; its readers are in
+ * `legatusAutonomyRead.ts`). The question count is not repeated here: the
+ * column's «Needs you N» says it once.
  */
 
 /** The machines' target load: the operator's band of 2026-12-01, 75–85 %. */
@@ -121,24 +125,87 @@ export function LegatusLoad({ system, lead = null }: { system: ResourcesSystem |
   );
 }
 
-/** «How far Legatus decides alone», closed. */
-export function LegatusAutonomy() {
+const SWITCH_WORD: Record<SwitchReading, MessageKey> = {
+  on: "legatus.autonomy.mode.on",
+  off: "legatus.autonomy.mode.off",
+  unread: "legatus.autonomy.mode.unread",
+};
+
+/** The count of answers and how far it reaches; the answers themselves are in «Answered for you» below. */
+function LegatusAnswers({ answers }: { answers: AnswerLog | null }) {
   const { t } = useLocale();
+  if (answers === null) return <p data-legatus-answers-state="reading" className="m-0">{t("legatus.autonomy.answers.reading")}</p>;
+  /* The log is the owner's: a caller it refuses sees nothing of it. */
+  if (answers.state === "hidden") return null;
+  if (answers.state === "unread") return <p data-legatus-answers-state="unread" className="m-0">{t("legatus.autonomy.answers.unread")}</p>;
+  const count = answers.atLeast
+    ? t("legatus.autonomy.answers.atLeast", { count: answers.count, limit: LEGATUS_LOG_LIMIT, days: ANSWER_WINDOW_DAYS })
+    : answers.count === 0
+      ? t("legatus.autonomy.answers.none", { days: ANSWER_WINDOW_DAYS })
+      : t("legatus.autonomy.answers.count", { count: answers.count, days: ANSWER_WINDOW_DAYS });
   return (
-    <details data-legatus-autonomy="" className="group min-w-0">
+    <>
+      <p data-legatus-answers-count={answers.count} className="m-0 font-semibold text-secondary">{count}</p>
+      <p className="m-0">{t("legatus.autonomy.answers.basis")}</p>
+    </>
+  );
+}
+
+/**
+ * «How far Legatus decides alone». The summary names the mode the installation
+ * switch is in; the body says what that means now (switch off, on with a seat,
+ * on with no seat running), what stays with the operator and how many answers
+ * Legatus has given; the answers themselves are listed in «Answered for you»
+ * under it. It is closed on arrival in every state: its summary already names
+ * the mode, so with no seat the two facts stand together («Legatus is not
+ * running» and «… · on») beside «Start Legatus», and an open body would push
+ * the first waiting form out of the not-started placeholder's fixed height.
+ */
+export function LegatusAutonomy({ seat }: { seat: boolean }) {
+  const { t } = useLocale();
+  const [open, setOpen] = useState(false);
+  const { mode, policy, answers } = useLegatusAutonomy(open);
+  const path = `${t("headerMenu.settings")} → ${t("settings.section.roles")}`;
+  const switchName = t("settings.legatus.label");
+  return (
+    <details
+      data-legatus-autonomy={mode ?? "reading"}
+      data-legatus-autonomy-seat={seat ? "running" : "none"}
+      open={open}
+      onToggle={(event) => setOpen(event.currentTarget.open)}
+      className="group min-w-0"
+    >
       <summary className="flex min-h-6 cursor-pointer list-none items-center gap-1 text-ui font-semibold text-secondary hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11 [&::-webkit-details-marker]:hidden">
         <ChevronRight className="h-4 w-4 shrink-0 transition-transform group-open:rotate-90" aria-hidden />
-        {t("legatus.autonomy.summary")}
+        {mode === null ? t("legatus.autonomy.summary") : t("legatus.autonomy.summaryMode", { mode: t(SWITCH_WORD[mode]) })}
       </summary>
-      <p className="m-0 pb-1 pl-5 text-ui text-muted">{t("legatus.autonomy.body")}</p>
+      <div className="m-0 flex flex-col gap-1.5 pb-1 pl-5 text-ui text-muted">
+        {mode === "on" ? (
+          <>
+            <p data-legatus-autonomy-line={seat ? "on" : "on-no-seat"} className="m-0">
+              {seat ? t("legatus.autonomy.on", { log: t("decisions.answeredTab") }) : t("legatus.autonomy.onNoSeat")}
+            </p>
+            <p data-legatus-autonomy-line="stays" className="m-0">{t("legatus.autonomy.stays")}</p>
+            {policy === "on" ? <p data-legatus-autonomy-line="reports-on" className="m-0">{t("legatus.autonomy.reports.on")}</p> : null}
+            {policy === "unread" ? <p data-legatus-autonomy-line="reports-unread" className="m-0">{t("legatus.autonomy.reports.unread")}</p> : null}
+          </>
+        ) : mode === "off" ? (
+          <p data-legatus-autonomy-line="off" className="m-0">{t("legatus.autonomy.off", { switch: switchName, path })}</p>
+        ) : mode === "unread" ? (
+          <p data-legatus-autonomy-line="unread" className="m-0">{t("legatus.autonomy.unread", { switch: switchName, path })}</p>
+        ) : (
+          <p data-legatus-autonomy-line="reading" className="m-0">{t("legatus.autonomy.reading")}</p>
+        )}
+        <LegatusAnswers answers={answers} />
+      </div>
     </details>
   );
 }
 
 /**
  * The section under the Legatus seat's head, one inset and one gap: on the
- * desktop it opens with the next wake; then the machine's load and the closed
- * autonomy disclosure. An open incident takes its own section above it
+ * desktop it opens with the next wake; then the machine's load and the autonomy
+ * disclosure, closed while a seat runs. An open incident takes its own section above it
  * (`LegatusIncident`).
  */
 export function LegatusSeatLines({ project, now, initialSystem, tick = true, framed = true }: {
@@ -156,7 +223,7 @@ export function LegatusSeatLines({ project, now, initialSystem, tick = true, fra
   return (
     <div data-legatus-lines="" className={`flex shrink-0 flex-col gap-1.5 border-border ${framed ? "border-b px-3 py-1.5" : "border-t pt-2"}`}>
       <LegatusLoad system={initialSystem === undefined ? measured : initialSystem} lead={tick ? <LegatusTickLine project={project} now={now} /> : null} />
-      <LegatusAutonomy />
+      <LegatusAutonomy seat />
     </div>
   );
 }

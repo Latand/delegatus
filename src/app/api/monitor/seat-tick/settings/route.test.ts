@@ -63,7 +63,7 @@ const { readStateCollectionRevision, readStateCollectionRows } = await import("@
 const { writeSeatTickState } = await import("@/lib/monitor/seatTickState");
 const { emptySeatTickState } = await import("@/lib/monitor/types");
 import type { SeatTickSettingsAnswer } from "@/lib/monitor/seatTickSettingsAnswer";
-import type { SeatTickRunRecord } from "@/lib/monitor/types";
+import type { SeatTickProjectState, SeatTickRunRecord } from "@/lib/monitor/types";
 
 const PROJECT = "viewer";
 /** A 43-character capability is the only shape the resolver is asked about. */
@@ -597,6 +597,45 @@ test("the actual state is the tick's own record and the journal, with the dispat
   expect(JSON.stringify(body)).not.toContain("DISPATCH-TOKEN-SENTINEL");
 });
 
+test("only the matching queued operation has a confirmation window on the panel, switch and compact seat poll", async () => {
+  const { seatTickSettingsAnswer } = await import("@/lib/monitor/seatTickSettingsAnswer");
+  const { DEFAULT_SEAT_TICK_POLICY } = await import("@/lib/monitor/seatTick");
+  const preparedAt = "2026-09-18T09:00:00.000Z";
+  setSystemTime(new Date("2026-09-18T09:00:27.000Z"));
+  const queued = record(preparedAt, "wake", "queued");
+  const wake = {
+    clientMessageId: queued.delivery!.clientMessageId, conversationId: SEAT_CONVERSATION, seatEpoch: 7,
+    operationId: "operation-sentinel", preparedAt, dispatch: { token: "dispatch-sentinel", state: "returned" as const },
+    commit: { proposal: false, reasons: ["interval" as const], fingerprint: "fp", eventsThrough: 3, children: [] },
+  };
+  const row = { ...emptySeatTickState(), seatEpoch: 7, lastCheckAt: preparedAt, outstandingWake: wake };
+  writeSeatTickState(PROJECT, row);
+  appendSeatTickRecord(queued);
+  const actor = { kind: "gateway" as const, conversationId: null, project: null, seatEpoch: null };
+  const compact = seatTickSettingsAnswer(PROJECT, false, actor, { summary: true, skipJournal: true });
+  expect(compact.lastRun).toBeNull();
+  expect(compact.lastDelivery).toBeNull();
+  for (const value of [compact, await (await get(`?project=${PROJECT}`)).json(), await (await get(`?project=${PROJECT}&view=summary`)).json()]) {
+    expect(value.state.outstandingWake).toEqual({ preparedAt, dispatch: "returned", confirmingUntil: "2026-09-18T09:05:00.000Z" });
+    expect(JSON.stringify(value)).not.toContain("sentinel");
+    expect(JSON.stringify(value)).not.toContain(wake.clientMessageId);
+  }
+  const deadline = (state: SeatTickProjectState = row, records = [queued], policy: typeof DEFAULT_SEAT_TICK_POLICY | null = DEFAULT_SEAT_TICK_POLICY) =>
+    seatTickSettingsAnswer(PROJECT, false, actor, { summary: true, readState: () => state, records: () => records, policy: () => policy })
+      .state?.outstandingWake?.confirmingUntil;
+  expect(deadline(row, [])).toBeUndefined();
+  expect(deadline(row, [{ ...queued, delivery: { clientMessageId: "other", outcome: "queued" } }])).toBeUndefined();
+  expect(deadline(row, [queued, record(preparedAt, "uncertain", "uncertain")])).toBeUndefined();
+  expect(deadline(row, [record(preparedAt, "uncertain", "uncertain"), queued])).toBeUndefined();
+  expect(deadline(row, [record(preparedAt, "wake", "failed")])).toBeUndefined();
+  expect(deadline({ ...row, outstandingWake: { ...wake, dispatch: { ...wake.dispatch, uncertain: true } } })).toBeUndefined();
+  expect(deadline(row, [queued], null)).toBeUndefined();
+  expect(deadline(row, [queued], { ...DEFAULT_SEAT_TICK_POLICY, checkIntervalMs: 60_000 })).toBe("2026-09-18T09:01:00.000Z");
+  expect(deadline({ ...row, wakeDecidedSince: "2026-09-18T08:46:00.000Z" })).toBe("2026-09-18T09:01:00.000Z");
+  setSystemTime(new Date("2026-09-18T09:05:00.000Z"));
+  expect(deadline()).toBeUndefined();
+});
+
 test("the answer agrees with the seat_tick_settings tool over the same record", async () => {
   writeSeatTickSettings(PROJECT, {
     project: PROJECT,
@@ -930,6 +969,44 @@ test("the operator browser edits lines with no known author and removes seat not
   expect(readSeatTickSettings(PROJECT, settingsFile).instructionLines).toEqual([afterEdit[0]!, afterEdit[1]!]);
 });
 
+
+test("the operator browser strikes orders out, alone or with other changes, and a refused change ends none", async () => {
+  setSystemTime(new Date("2026-10-01T12:00:00.000Z"));
+  setCallerConversationResolverForTests(() => null);
+  writeSeatTickSettings(PROJECT, { ...readSeatTickSettings(PROJECT, settingsFile), monitorPrompt: "Fixture note." }, settingsFile);
+  const { Database } = await import("bun:sqlite");
+  const { statePath } = await import("@/lib/configDir");
+  const { recordChatDecision } = await import("@/lib/decisions/chatDecision");
+  const { recordOrder } = await import("@/lib/decisions/orders");
+  const at = "2026-10-01T11:00:00.000Z";
+  (await import("@/lib/state/sqliteStateStore")).initializeStateCollections(statePath("state.sqlite"), []);
+  const db = new Database(statePath("state.sqlite"));
+  const ids = ["one", "two", "three", "foreign"].map(name => {
+    const project = name === "foreign" ? "another-project" : PROJECT;
+    const { decisionId } = recordChatDecision(db, { project, conversationId: SEAT_CONVERSATION, answeredBy: "operator", question: `Order ${name}?`, decision: `Keep ${name}`,
+      message: { messageRef: `op-${name}`, clientMessageId: name, at, quote: `Keep ${name}`, voice: false } }, at);
+    return recordOrder(db, { decisionId, givenBy: "operator", recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
+      terms: { scope: "project", project, taskId: null, term: "changed", until: null, about: null } }).order!.id;
+  });
+  db.close();
+  const listed = async () => ((await (await get(`?project=${PROJECT}`)).json()) as { orders: { items: Array<{ id: string; quote?: string }> } }).orders.items;
+  expect((await listed()).map(order => order.id).sort()).toEqual(ids.slice(0, 3).sort());
+  expect((await listed()).map(order => order.quote)).toContain("Keep one");
+
+  setCallerConversationResolverForTests(() => SEAT_CONVERSATION);
+  expect((await put({ project: PROJECT, strikeOrders: [ids[0]] }, { ...browser, [VIEWER_SPAWN_CAPABILITY_HEADER]: CAPABILITY })).status).toBe(403);
+  setCallerConversationResolverForTests(() => null);
+  expect((await put({ project: PROJECT, strikeOrders: "all" })).status).toBe(400);
+  expect((await put({ project: PROJECT, strikeOrders: [ids[1], ids[3]] })).status).toBe(409);
+  // Quieting the wakes without a reason is refused, and the order beside it stays.
+  expect((await put({ project: PROJECT, enabled: false, strikeOrders: [ids[0]] })).status).toBe(400);
+  expect(await listed()).toHaveLength(3);
+
+  expect((await put({ project: PROJECT, strikeOrders: [ids[0]] })).status).toBe(200);
+  expect((await put({ project: PROJECT, reason: "Wait for the release.", enabled: false, strikeOrders: [ids[1]] })).status).toBe(200);
+  expect((await listed()).map(order => order.id)).toEqual([ids[2]!]);
+  expect(readSeatTickSettings(PROJECT, settingsFile)).toMatchObject({ enabled: false, reason: "Wait for the release.", monitorPrompt: "Fixture note." });
+});
 
 test("the closed switch reads persisted state without any panel computation or episode history", async () => {
   setSystemTime(new Date("2026-11-12T10:00:00Z"));

@@ -307,6 +307,7 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
       import { defaultPipelinePorts, retirePipelineStageAgent } from "@/lib/pipelines/engine";
       import { readIdleStop, terminalIdleStopKey } from "@/lib/pipelines/stageControlCustody";
       import { tickPipelinesController } from "@/lib/pipelines/controllerPass";
+      import { settlePipelineStopReadLanes } from "@/lib/pipelines/controllerStopRead";
       import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
       import { loadPipelines } from "@/lib/pipelines/store";
       const { registryFile, entryKey, target, idle, dispatched, processIdentity, detail, at, changed } = JSON.parse(process.env.LLV_PARKED_REFUSAL_RESTART_FIXTURE);
@@ -326,7 +327,18 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
         : { status: "queued", originAuthenticated: true };
       let freshOperation, ownerChanged = false, active = false, delivery = false, injectedOutput = false;
       let now = Date.parse("2030-01-02T00:00:00Z");
-      const tickController = async () => { now += 31_000; await tickPipelinesController([], ports); };
+      let schedulerReturned;
+      const tickController = async () => {
+        now += 31_000;
+        schedulerReturned = Promise.withResolvers();
+        try { await tickPipelinesController([], ports); }
+        finally {
+          // A slow stop continues after the scheduler returns. Finish that
+          // lane before reading its receipt or changing the next observation.
+          schedulerReturned.resolve();
+          await settlePipelineStopReadLanes();
+        }
+      };
       const readReceipt = operationId => {
         receiptReads++;
         assert.ok(operationId === dispatched || operationId === freshOperation);
@@ -345,7 +357,9 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
           let stopNow = 0;
           return retirePipelineStageAgent(target, { ...options, budgetMs: 10, now: () => stopNow,
             client: { readSession: async () => {
-              if (changed === "late native output" && !injectedOutput) {
+              // The replacement session must fail ownership first. Inject
+              // new output only while admitting the original writer.
+              if (changed === "late native output" && !ownerChanged && !injectedOutput) {
                 injectedOutput = true;
                 fs.appendFileSync(target.agentPath, JSON.stringify({ type: "event_msg",
                   timestamp: new Date(Date.parse(at) + 10_000).toISOString(),
@@ -366,6 +380,8 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
               assert.equal(request.providerRecovery.launchId, target.launchId);
               assert.deepEqual(request.onlyIfIdle, { revision: idle.revision, writerClaim: idle.writerClaim });
               freshOperation = request.operationId;
+              // Exercise the detached path even on an unloaded runner.
+              if (changed === "late no-effect receipt") await schedulerReturned.promise;
               stopNow = 10;
               return { status: 202, body: { ok: true, operationId: freshOperation, receipt: { status: "queued" } } };
             } });
@@ -403,8 +419,10 @@ test.each(["original", "replacement generation", "foreign waiter", "changed laun
         await tickThree();
         assert.equal(effects, 0);
         delivery = false;
+        assert.equal(injectedOutput, false);
         await tickThree();
         if (changed === "late native output") {
+          assert.equal(injectedOutput, true);
           assert.equal(effects, 0);
           assert.equal(freshOperation, undefined);
           const retryable = await readIdleStop(terminalIdleStopKey(target));
@@ -486,7 +504,9 @@ test.each([
     f.h.durableTurns.clear();
     f.h.setConversationActive(true);
     f.advance(1_000);
-    expect((await patchPipeline(initial.id, { action: "pause", reason: "Maintenance" }, f.h.ports)).pipeline?.state).toBe("paused");
+    const paused = (await patchPipeline(initial.id, { action: "pause", reason: "Maintenance" }, f.h.ports)).pipeline!;
+    expect(paused).toMatchObject({ state: "paused", stateDetail: "paused by operator; host stopped" });
+    expect(latest().suspension).toMatchObject({ reason: "pause", detail: "pipeline paused", stoppedAt: f.h.ports.now() });
     f.h.setConversationActive(false);
     f.advance(1_000);
     expect((await patchPipeline(initial.id, { action: "resume" }, f.h.ports)).pipeline?.state).toBe("running");

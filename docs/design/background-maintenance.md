@@ -71,7 +71,7 @@ priority class.
 
 | Process | Memory | Time |
 | --- | --- | --- |
-| Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep; cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
+| Sweep worker | replaced after a reply at or above 320 MiB RSS, yields at 640 MiB and is ended above 768 MiB | per request: 10 s readings, 60 s attempt, cleaner and evidence slices, 45 min worktree slice or temp sweep (a worktree slice selects checks for 30 s and a temp turn walks for 2 min); cleaner pass: 20 min of walking across its resumptions, queue waits excluded |
 | File scanner | ended above 3 GiB (see "File scanner cap" below) | 5 min per scan |
 | Account-migration inventory | ended above 1.5 GiB, restarted after 15 min | a poll past 30 min restarts it |
 | Account catalog and reaper | separate workers, each ended above 1.5 GiB and restarted after 15 min | a poll past 30 min restarts its worker |
@@ -88,9 +88,8 @@ at 16 MiB of kept reads.
 
 Walks are deferred while the machine is short of memory: less than the smaller
 of a quarter of RAM and 8 GiB available, or memory PSI at `some avg10 >= 10` or
-`full avg10 >= 5`. A walk already running yields at its next safe boundary. The
-temp sweep keeps no cursor, so it yields to the machine's pressure alone; what it
-removed before the pause stays recorded, and it runs again within a minute.
+`full avg10 >= 5`. A walk already running yields at its next safe boundary, to
+the machine's pressure and to its own helper's growth.
 
 ## File scanner cap
 
@@ -129,14 +128,32 @@ callers share the wait, including requests queued before the failure. Polls
 can still read the last validated snapshot. Reader cancellation and a changed
 file that withholds publication leave the failure count alone.
 
-A cleanup pass that removed nothing and produced errors, or was ended by a crash, a
-memory cap, a time cap or unreadable process owners, waits 1 h, then 4 h, 16 h,
-and once a day from then on. A pass that removed something or ended cleanly
-resets the wait. Deferrals and a release handover leave it unchanged. The wait
+A cleanup pass that removed nothing and produced errors, or was ended by a crash,
+waits 5 min, then 10, 20, and 30 min from then on. A pass ended by its
+memory cap, its time cap or a kill signal waits ten minutes however often it
+repeats. The next attempt resumes at the saved cursor or position. No scheduled
+cleanup job switches itself off for longer than half an hour: on 2026-12-22 eight
+failures held the worktree sweep off for a day while the disk filled. A longer
+wait an older Viewer saved is shortened on load. The account-migration
+inventory frees no space and keeps 1 h, 4 h, 16 h and a day; the disk cleaner,
+which runs only below its free-space trigger, waits one hour. A pass that removed something or
+ended cleanly resets the wait. Deferrals and a release handover leave it
+unchanged: a worktree walk deferred for memory records waiting, keeps its slice report
+and cursor, and continues 30 seconds later. The sweep errors carry a brand that
+`instanceof` checks, because the Viewer bundles the module once per layer; on
+2026-12-16 a deferral thrown by one copy was recorded by another as a failed
+pass and held the worktree sweep for a day. The wait
 is stored per job in `state/maintenance/<job>.json`, with the volumes as the
 failed pass left them, so a restarted Viewer keeps it. The disk cleaner's wait
 covers its project and mode, and switching the cleaner back on in Settings clears
 it.
+
+Each record names the machine that wrote it as a digest of `/etc/machine-id`
+and the host name. A record from another machine, or one written before
+records named their machine, keeps its last result for display. It imposes no
+failures and no wait. When the state directory moved to a new machine on
+2026-12-17, the worktree sweep's 20 failures and its day-long wait from the old
+machine kept it from running there.
 
 A volume that turns critical after the failed pass ends a cleanup wait
 immediately. After 15 minutes, a new pressure episode following recovery or
@@ -151,11 +168,224 @@ a bounded fingerprint of pending evidence pages and scratch cursors. Repeated
 unchanged work waits up to an hour. A moving cursor, a changed retained root
 or worsening pressure keeps cleanup eligible.
 
+Four scratch pages in a row that remove nothing pause the walk at its saved
+cursor. The pass stays open and goes on there 15 minutes later, across
+restarts, without repeating its owners, releases or evidence; its walking time
+still counts against the one time cap. A pass open for an hour ends at its next
+pause with one report, and the next pass asks every class again and takes the
+cursor over. A removal starts the count again. A critical volume never pauses the
+walk and ends a pause at once. Free space that came back during a pause ends the
+pass with its report. The guards of a removal do not depend on any of this: at
+four pages of 16 roots per quarter hour, 3,000 roots are all judged within half
+a day.
+
+## The alarm
+
+The project seat learns that a cleanup pass does not do its work through its
+own tick, as a `disk-cleaner:alarm:` signal (`src/lib/maintenance/cleanupAlarm.ts`).
+There is no panel for it. One alarm per cause:
+
+- a pass has not finished in its expected time: 2 h for the worktree sweep, the
+  temp sweep and release retention, 1 h for the minute jobs. The pass record
+  keeps `openedAt` from a pass's first slice to its end, through every pause,
+  failure and restart;
+- three attempts in a row failed;
+- a job that runs hourly ended nothing for four hours;
+- the disk has been under its warning line for an hour and no pass freed
+  anything in that time (two hours at most). The minute pass over small
+  temporary files does not count as freeing.
+
+The text names the pass, why its last attempt ended, its next attempt, the free
+space, the largest consumers and what the worktree sweep keeps by reason. A
+standing cause is told once per episode: a pass keeps one episode from its
+start, whatever the text says by then. Everything is derived from the pass
+records and the newest volume reading, so an alarm ends when the pass finishes
+or the disk recovers, and nothing has to clear it. Passes that are switched off
+raise none, and for half an hour after a start interrupted passes get their
+turn first.
+
+The passes belong to the installation. The seat of the project that is
+Delegatus itself is told, and where no such seat was ever held, every seat is.
+
+## Protected paths and the migration hold
+
+Every automatic deletion pass consults one protected-path list
+(`src/lib/maintenance/protectedPaths.ts`): the disk cleaner's three classes
+(releases, evidence, attempt scratch), the temp sweep, the attempt-scratch
+sweep and its evidence copies, evidence retention, the worktree sweep,
+release retention and the storage pass. A candidate at or under a listed path is never deleted,
+and neither is a candidate that holds a listed path inside it. Each pass
+records such a candidate as `skipped-protected` with the entry and its
+reason, and leaves an interrupted removal's quarantine where it is or puts
+it back. The shared removal helpers (`removeTreeViaTrash`, `finishTreeTrash`
+and the gated release trash) refuse a protected path as a last fence.
+
+The list is `state/maintenance/protected-paths.json` plus built-in defaults:
+
+```json
+{ "migrationHold": true,
+  "paths": [{ "path": "/absolute/path", "reason": "why it stays" }] }
+```
+
+`paths` holds absolute paths or path prefixes (`~/` and `$HOME/` expand).
+Each entry stays protected whatever the hold says, so evidence another
+project or a migration names is added here by a seat or Legatus without a
+code change. An edit applies to the next check, including within a pass.
+
+`migrationHold` adds the interim defaults while a host migration is not
+reconciled: `state/evidence`, `$HOME/handoff` and `$HOME/Projects/private`.
+A missing file or a missing flag counts as on, so an install deploys with the
+hold; only `"migrationHold": false` returns evidence to its age-based
+retention. A test run against its own sandbox state is the one exception:
+there a missing file holds nothing, and each test writes the list it needs.
+A file that cannot be read or parsed holds every candidate of every pass,
+with the reason naming the file.
+
+The evidence class deleted another project's required migration evidence on
+2026-12-18. An open-task reference check only covered this project's open
+tasks, and the evidence sat one directory below the candidate the class
+removed.
+
+### Deletion plans
+
+Each pass computes its candidate list without deleting anything, then writes
+that list to `state/maintenance/deletion-plans/<pass>.ndjson` (fsynced)
+before its first removal (`src/lib/maintenance/deletionPlan.ts`). A line names the pass,
+a run id, the mode, the planned paths and the protected candidates with
+the entry and reason that hold them. A removal of a path that is not at or
+under a planned path is refused, and the protected list is read again at
+the removal edge. A dry run writes the same line with mode `dry-run`. A pass
+whose plan cannot be written deletes nothing. Each report names its run in
+`plan`. A ledger above 4 MiB moves to `<pass>.ndjson.1`.
+
+| Pass | Ledger | Its list |
+| --- | --- | --- |
+| Temp sweep | `temp-sweep` | every owned, detached and stray candidate of the pass, and each interrupted removal it replays |
+| Attempt scratch, and the cleaner's scratch class | `attempt-temp` | the due page, the selection, or each root as the pressure inventory reaches it |
+| Evidence retention, the cleaner's evidence class, attempt evidence copies | `evidence-retention` | the due evidence page or the due copies |
+| Worktree sweep | `worktree-sweep` | the checkouts of each slice, before any is removed or trimmed |
+| Release retention, and the cleaner's release class | `release-retention` | the releases found, and each interrupted removal it replays |
+| Storage pass (backups, legacy evidence, package caches) | `storage-retention` | the expired entries, before any is moved aside |
+
+The disk cleaner keeps its per-pass journal (`state/disk-cleaner/<pass>.ndjson`)
+as before: an intent line before each removal and the outcome after it. Its
+pass record counts protected skips per class in `skippedProtected`.
+
 ## Process owners
 
 The disk cleaner reads the process inventory before each slice. When it cannot
-read every process that may hold a candidate, the pass stops there: no further
-candidate is walked, and the back-off applies.
+read every process that may hold a candidate, every item that needs a complete
+inventory is kept with the reason `process owners unreadable; items they may
+hold are kept` and the pass goes on to the next root. Items whose removal needs
+no process proof are still handled.
+
+## Bounded working sets
+
+- The temp sweep keeps nothing between trees. A tree's walk counts each hard
+  link it meets and measures a file as freed only when every one of its links
+  lies in that tree, so no other tree has to be read to know what a removal
+  frees. The sweep used to read every retained checkout first to learn its
+  links; on 2026-12-22 that set reached 810 MB on 290 checkouts, and 23 passes
+  in a row ended at the cap before they looked at a single candidate.
+- A temp pass runs in turns of two minutes and yields when its helper grows. It
+  appends each decided tree to `state/maintenance/temp-progress.jsonl`, and the
+  next turn, in a fresh helper if need be, goes on after them. A tree whose
+  inspection ended two helpers is left for the next pass. The file belongs to
+  one pass and one set of limits, is dropped after six hours, and holds only
+  what was decided: every removal is proved again.
+- A worktree slice reads the lanes written since the last slice, and takes the
+  archived lanes' facts from `state/worktree-sweep-archive.json`, which carries
+  the archive revision it was read at and is read again when that does not
+  match. Reading the whole archive for each slice took 65 s and left the helper
+  above its recycle mark, so every slice began cold.
+  A dry run on 2026-12-22 over a copy of that installation's ledgers and 300
+  synthetic checkouts of one repository ended in 246 s and six slices, each in
+  a fresh helper, with a peak of 613 MiB. It would have removed the 140
+  finished, clean and published ones and kept the 50 open or paused, 70
+  unpublished, 20 changed, 15 in use and 5 protected ones. The pass before
+  this change took 18.5 h and 35 slices for 290 checkouts.
+- The repeatable record is three
+  installation-sized cases. Each runs every pass in its own process, as the
+  helpers do, and asserts that process's peak RSS stays below the 768 MiB cap:
+  - `src/lib/tempSweep.test.ts` sweeps 300 retained checkouts hard-linked to
+    one package store and 40 expired exports, eight removals a slice.
+  - `src/lib/pipelines/worktreeSweep.test.ts` sweeps 120 merged lanes beside
+    60 open ones and replaces the helper above 320 MiB, as production does.
+  - `src/lib/maintenance/storageRetention.test.ts` covers 2,000 Bun cache
+    entries and 51,000 evidence files on a clock that runs in real time.
+  Each child reads its peak from its own `VmHWM`, because getrusage keeps the
+  forking test runner's peak across exec. On the remote test runner they
+  peaked at 116 MB, 122 MB and 115 MB, in 5 slices, 13 slices and 32 passes.
+- The helper reads lanes and board tasks as retention facts. The temp sweep,
+  the minute attempt-temp request, the disk cleaner's scratch and evidence
+  slices and the storage pass ask only which lanes are open, where they work,
+  whether a checkout was established, what a brief names and which tasks are
+  open. Loading everything whole cost 285 MiB for 437 lanes and 480 MiB for
+  8,935 tasks on the production install moved on 2026-12-17. The cost reached
+  the cap within two seconds, so the temp sweep failed twelve times in a row.
+  `laneRetentionFacts` (`src/lib/pipelines/store.ts`) has SQLite extract
+  those fields from each row. `loadOpenTasksForRetention`
+  (`src/lib/tasks/store.ts`) decodes only rows whose status is not `done`.
+  On a copy of that state, they grew by 45 MiB and 87 MiB. Both full loads
+  together grew by 765 MiB. The temp sweep reads lanes and the registry
+  protection snapshot again only after their store changes, instead of
+  reading the registry for every candidate.
+  `src/lib/pipelines/laneRetentionFacts.test.ts` writes a production-sized
+  fixture and measures both reads in their own processes. It also proves the
+  facts match the full records.
+- Release retention ignores a release's own `node_modules` and `.next` when
+  they hold only rebuildable contents, package images included, or are links.
+  Git metadata inside them still keeps the release. Package images had kept
+  every release as uncommitted, so retention removed nothing in 915 passes.
+- The dependency store removes a `preserved-*` directory a day after it was
+  set aside, when it holds only a real `node_modules` directory or nothing.
+- The daily tool-cache request runs `uv cache prune`, which removes only
+  entries nothing uses, under the same checkpoint rules as the Docker request.
+
+## Storage no other pass owns
+
+`src/lib/maintenance/storageRetention.ts` runs on the same maintenance request
+once a day, and again within the hour while a backlog remains. It owns four
+classes, each with one bound:
+
+| Class | Location | Bound |
+| --- | --- | --- |
+| Backup copies | top level of `state/backups`, outside the managed `sqlite` rotation and `engine-memory` | newest 2 per kind kept; older copies go after 7 days |
+| Legacy evidence | `~/.local/share/delegatus-private-evidence`, `~/.local/share/delegatus-evidence`, `~/.local/state/legatus-evidence` | an entry goes once nothing under it changed for 14 days |
+| Bun cache | `BUN_INSTALL_CACHE_DIR`, else `~/.bun/install/cache` | an entry goes after 14 days with no install reading or writing it |
+| npm cache | `_cacache` under the npm cache directory | cleared once it holds more than 2 GiB |
+
+A backup's kind is its name up to the first part that carries a digit, so
+`agent-registry-before-<sha>-<time>.sqlite` copies form one kind.
+
+Open work holds an entry (`src/lib/maintenance/storageReferences.ts`). An open
+board task holds it when a path the task writes lies at or under the entry,
+whether written absolute, as `~/…`, `$HOME/…` or `${HOME}/…`, or through a
+link. It also holds it when the task names the entry's own name of eight or
+more characters as a whole word. A lane that is not both closed and settled
+holds an entry named after its id, an entry at, under or around its worktree,
+and an entry its task, specification, input context or stage briefs name the
+same way. A board or lane read that fails holds everything.
+
+The pass moves at most 64 expired entries aside, takes one process inventory
+after the move, restores every entry a process still uses, and removes the
+rest. The inventory must read every process of this user, except the user
+manager, its key agents, and a login session's own SSH server. That server is
+recognised by its lineage: `sshd: <user>` (or `sshd-session: <user>@<tty>`)
+in this user's session scope, whose parent is the root-owned
+`sshd: <user> [priv]` that leads the same session. Any other unreadable process
+restores every moved entry. Such a pass records the state `deferred`, counts an
+error, adds the restored entries to the temporary-data pass's deferrals and
+comes back within the hour.
+
+Removal yields between entries and checks the pass deadline before each entry
+and inside its tree. An entry the pass did not reach goes back under its own
+name. A tree the deadline cut keeps its remainder under the trash prefix, and
+the next pass removes it after a fresh inventory. Either way the pass is
+`partial` and continues within the hour. Each walk is bounded by entries and
+time and keeps only a directory stack. Measuring a Bun cache entry puts back
+its access time, so a dry run does not refresh it. Every pass writes what it
+freed, or would free in dry-run mode, to `state/storage-retention.json`.
 
 An archived pipeline owns its checkout under the same settlement rule as a live
 one. A compact archive row records whether its close, teardown and delivery had

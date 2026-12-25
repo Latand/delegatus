@@ -2,7 +2,7 @@ import { hasActiveGateSandbox, recordGateSandbox, releaseGateSandbox } from "./g
 import { gateTaskDiagnostics } from "./gate-tasks";
 import { spawn, spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, statSync, symlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, closeSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync } from "node:fs";
 import path from "node:path";
 import { decodeXML } from "entities";
 import { SaxesParser } from "saxes";
@@ -11,6 +11,7 @@ import { cacheDirectory, checkInputEnvironment, environmentFingerprint, fileFing
 import { decisiveRefusal } from "../src/lib/pipelines/publication";
 import { registrationFingerprints } from "./test-registration-evidence";
 import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
+import { OWNED_PROCESS_REPORT } from "../src/lib/testing/ownedProcessReport";
 import { ownedTestCleanupRefusal, singleTestLine } from "./touched-test-output";
 import { claimDescendantTestSlots, DESCENDANT_TEST_ROOT_ENV, DESCENDANT_TEST_SLOTS_ENV, effectiveTestRunnerCap, TEST_RUNNER_CAP_ENV, TEST_RUNNER_PROTOCOL, testRunnerCap, TestRunnerSlots } from "./gate-test-slots";
 
@@ -67,6 +68,10 @@ const MIN_PHASE_BUDGET_MS = 15 * 60_000;
 const COMPARISON_BUDGET_MS = 40 * 60_000;
 const FILE_BUDGET_MS = 5 * 60 * 1000;
 const BASELINE_FILE_WORKERS = 3;
+/** Every base sample needs a checkout of its own. A comparison started by hand
+ * in a stage holds one at a time beside the stage's worktree; a publication
+ * step, whose TMPDIR is its own, may hold one per worker. */
+const stageComparison = (env: NodeJS.ProcessEnv) => /[\\/]llv-(?:read-only-)?stage-[A-Za-z0-9]{6}[\\/]tmp[\\/]?$/.test(env.TMPDIR ?? "");
 const NESTED_FILE_WORKERS = 2;
 
 /** Expand larger selections gradually. Head, baseline and confirmations
@@ -75,9 +80,13 @@ export function comparisonPhaseBudgetMs(fileCount: number): number {
   return Math.min(COMPARISON_BUDGET_MS, MIN_PHASE_BUDGET_MS + Math.ceil(Math.max(0, fileCount - 30) / 4) * 60_000);
 }
 
-const nestedComparisonFile = (file: string): boolean => {
+export const nestedComparisonFile = (file: string): boolean => {
   const relative = file.split(path.sep).join("/");
   if (relative === "scripts/verify-native-codex-runtime.test.ts") return true;
+  // These controller fixtures start another Bun test process for real
+  // restarts or per-scenario isolation. Reserve its slot before the parent
+  // starts spending the test's wall-clock budget.
+  if (/^src\/lib\/pipelines\/engine\.(?:claudeLimit|fencedMessage|launchLease|mechanicalRecovery(?:\.(?:authority|launch))?|recovery|rolePrivacy|rolePrivacyEffects(?:\.part\d+)?|routing|spawnSilence|terminalBudget)\.test\.ts$/.test(relative)) return true;
   return /^scripts\/(?:local-gate(?:-tests)?(?:\.|$)|cloud-checks\.|gate-slot\.|owned-runner\.|compiler-admission\.|check-worker-broker\.|merge-batch\.|privacy-)/.test(relative)
     || /^src\/lib\/pipelines\/(?:git|parkedPublication|publicationRecovery|stageAttemptPush|stageCommitRepair|stagePublicationRepair)\./.test(relative)
     || relative === "src/lib/git/agentHistoryGuard.test.ts";
@@ -532,6 +541,8 @@ export function parseReport(xml: string, output: string, file: string, root: str
     const parent = ancestors.at(-1);
     if (name === "testsuites" && parent === undefined) totals = attributes;
     else if (name === "testsuite" && (parent === "testsuites" || parent === "testsuite")) { /* Bun nests describe suites. */ }
+    else if (name === "properties" && parent === "testsuite") { /* Bun adds environment metadata in hosted JUnit reports. */ }
+    else if (name === "property" && parent === "properties") { /* Property values do not affect assertion identity or totals. */ }
     else if (name === "testcase" && (parent === "testsuite" || parent === "testsuites")) testcase = { attributes, body: "" };
     else if (testcase && parent === "testcase" && ["failure", "error", "skipped"].includes(name) && !testcase.outcome) {
       testcase.outcome = name;
@@ -722,7 +733,7 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
     if (process.platform === "linux") env.LLV_TEST_STARTUP_HOME = env.HOME;
     // The outer heavy gate retains its shared machine admission. Synthetic
     // stage tickets created inside a test belong only to that test's sandbox.
-    env.LLV_GATE_LOCK_DIR = path.join(privateRoot, "cpu-gate");
+    env.LLV_GATE_LOCK_DIR = path.resolve(privateRoot, "cpu-gate");
     mkdirSync(env.LLV_GATE_LOCK_DIR, { recursive: true });
     env.PATH = fileRunnerPath(env);
     env.NO_COLOR = "1"; env.FORCE_COLOR = "0";
@@ -854,6 +865,10 @@ async function runFiles(root: string, files: readonly string[], sandbox: string,
       const cause = error instanceof Error ? error.message : String(error);
       if (cleanupFailure) {
         options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${cleanupFailure}`));
+        // The refusal carries PIDs only. Name what they were, while the log
+        // of the run that owned them still exists.
+        const named = new Set(normalizePaths(`${runner}\n${output}`, workingRoot).split("\n").filter(line => line.startsWith(OWNED_PROCESS_REPORT)));
+        for (const line of [...named].slice(0, 20)) options.log(singleTestLine(`touched-tests: ${label}: ${file}: ${line}`));
         throw new Error(`${label}: ${singleTestLine(file)}: owned cleanup refused\nNEW ${singleTestLine(file)}: <ownership error> ${singleTestLine(cleanupFailure)}`);
       }
       failures.push({ file, suite: "", kind: "error", name: `${RUNNER_ERROR}runner did not finish (${result.signalCode ?? exitCode}): ${normalizePaths(cause, workingRoot)}`
@@ -1065,7 +1080,9 @@ function serviceCleanupIdentity(root: string, isolated: NodeJS.ProcessEnv): stri
 const HEAD_FILE_LIMITS = { entries: 8192, bytes: 256 * 1024 * 1024 };
 export const headFileCache = (root: string) => new GateCache<TestRun>(cacheDirectory(root, "head-files"), isGreenHeadFile, 24 * 60 * 60_000, HEAD_FILE_LIMITS);
 
-export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: { env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets } = {}) {
+export async function touchedTests(root: string, baseRef: string, selected: readonly string[], options: {
+  env?: NodeJS.ProcessEnv; log?: (line: string) => void; budgets?: TestBudgets; requireComplete?: boolean;
+} = {}) {
   const started = performance.now();
   const request = options.env ?? process.env;
   const runnerCap = effectiveTestRunnerCap(request);
@@ -1097,6 +1114,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     for (const file of files) if (file.startsWith("../") || path.isAbsolute(file) || !/\.test\.[cm]?[jt]sx?$/.test(file) || file.includes(".browser.test.") || !statSync(path.join(root, file)).isFile()) throw new Error(`missing or invalid test path: ${file}`);
     const budgets = options.budgets ?? { fileMs: FILE_BUDGET_MS, runMs: comparisonPhaseBudgetMs(files.length) };
     const runOptions = { now, budgets, comparisonDeadline, log, slots, runnerCap, workers: Math.min(runnerCap, BASELINE_FILE_WORKERS) };
+    const baseWorkers = stageComparison(request) ? 1 : BASELINE_FILE_WORKERS;
     // Let each side of a pair use at least one slot when the cap permits overlap.
     const pairedOptions = { ...runOptions, workers: Math.max(1, Math.min(runnerCap - 1, BASELINE_FILE_WORKERS)) };
     // A single file already gets whole-step reuse after passing; partial
@@ -1104,7 +1122,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     const cleanupIdentity = files.length > 1 ? serviceCleanupIdentity(root, env) : undefined;
     const checkpointEnvironment = cleanupIdentity ? headCheckpointEnvironment(root, sandbox, inherited) : undefined;
     const inputs = checkpointEnvironment ? gateInputSnapshot(root, base,
-      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }], checkpointEnvironment.env) : undefined;
+      [{ name: "touched tests", command: ["bun", "scripts/local-gate-tests.ts", "--base", base, ...files] }],
+      checkpointEnvironment.env, { reuseFileDigests: true }) : undefined;
     const initial = inputs?.snapshot();
     const headCache = initial ? headFileCache(root) : undefined;
     // A green file already ran to completion under its individual limit.
@@ -1195,6 +1214,10 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       // A detached clone retains Git metadata without changing the pushing
       // repository's worktrees/refs. Both initial and retry samples use it.
       execute(["git", "clone", "--quiet", "--shared", "--no-checkout", "--", root, target]);
+      // The workflow pins the merge base before cloning, so this check proves
+      // the shared clone received its object before we add the sample ref.
+      execute(["git", "cat-file", "-e", `${base}^{commit}`], target);
+      execute(["git", "update-ref", "refs/heads/pipeline-test-base", base], target);
       execute(["git", "-c", "core.hooksPath=/dev/null", "checkout", "--quiet", "--detach", base], target);
       execute(["git", "config", "remote.origin.url", remote], target);
       const baseGraph = dependencyGraph(target);
@@ -1235,10 +1258,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
         installed = sourceDependencies;
       }
     } catch { log("touched-tests: baseline reuse disabled: tool inputs could not be fingerprinted"); }
-    const verifyBaselineDependencies = () => {
+    // The sample has been read: its checkout goes now, so a comparison holds
+    // one per running base worker however many files and rounds it samples.
+    const finishBaselineSample = (_file: string, target: string) => {
       if (baselineDependenciesShared && (!installed || installedFingerprint(root) !== installed)) {
         throw new Error("baseline dependency tree changed during a sample; comparison refused");
       }
+      try { rmSync(path.dirname(target), { recursive: true, force: true }); }
+      catch { /* a sealed directory goes with the comparison's sandbox */ }
     };
     const environment = environmentFingerprint(inherited);
     const context = [9, base, remote, Bun.version, process.platform, process.arch, fileFingerprint(process.execPath), graph.fingerprint, installed, tools, environment, budgets.fileMs, runnerCap];
@@ -1273,8 +1300,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
     let baselineDeadline: BudgetExhausted | undefined;
     try {
       if (freshFiles.length) fresh = await runFiles(root, freshFiles, sandbox, inherited, "baseline", {
-        ...runOptions, allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
-        afterFile: verifyBaselineDependencies, onFile: recordBaseline,
+        ...runOptions, workers: Math.min(runOptions.workers, baseWorkers), allowIncomplete: true, rootForFile: file => prepareBaseline(Infinity, file),
+        afterFile: finishBaselineSample, onFile: recordBaseline,
       });
     } catch (error) {
       if (!(error instanceof BudgetExhausted)) throw error;
@@ -1300,8 +1327,8 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       for (const file of repeatBase) cache.remove(cacheKey(file));
       const sides = await Promise.allSettled([
         runFiles(root, repeatFiles, sandbox, inherited, "head file retry", retryOptions),
-        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions,
-          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: verifyBaselineDependencies }),
+        runFiles(root, repeatBase, sandbox, inherited, "baseline file retry", { ...retryOptions, workers: Math.min(retryOptions.workers, baseWorkers),
+          rootForFile: file => prepareBaseline(retryDeadline, file), afterFile: finishBaselineSample }),
       ]);
       const read = (side: PromiseSettledResult<TestRun>) => {
         if (side.status === "fulfilled") return side.value;
@@ -1344,7 +1371,7 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       try {
         return await runFiles(root, retryFiles, sandbox, inherited,
           `${side} rerun`, { ...pairedOptions, confirmationDeadline: deadline,
-            ...(side === "base" ? { rootForFile: file => prepareBaseline(deadline, file), afterFile: verifyBaselineDependencies } : {}) });
+            ...(side === "base" ? { workers: Math.min(pairedOptions.workers, baseWorkers), rootForFile: file => prepareBaseline(deadline, file), afterFile: finishBaselineSample } : {}) });
       } finally { if (side === "head") verifySourceInputs(); }
     });
     verifySourceInputs();
@@ -1372,6 +1399,14 @@ export async function touchedTests(root: string, baseRef: string, selected: read
       throw new Error(comparison.baseProblems.map(site => `baseline: ${singleTestLine(site.file)}: incomplete runner has no matching incomplete head evidence: ${singleTestLine(diagnosticName(site))}`).join("\n"));
     }
     if (cutoff && !comparison.introduced.length) throw cutoff;
+    if (options.requireComplete && !comparison.introduced.length) {
+      const missingHead = files.filter(file => !head.completed.includes(file));
+      const missingBase = oldFiles.filter(file => !baseline.completed.includes(file));
+      if (missingHead.length || missingBase.length) {
+        const missing = [...missingHead.map(file => `head: ${file}`), ...missingBase.map(file => `base: ${file}`)];
+        throw new Error(`Incomplete test coverage: ${missing.map(singleTestLine).join(", ")}`);
+      }
+    }
     log(`touched-tests: ${comparison.introduced.length} new failures, ${comparison.preexisting.length} pre-existing failures, ${comparison.fixed.length} fixed, ${comparison.absent.length} removed/skipped, ${comparison.flaky.length} flaky`);
     return comparison;
   } finally {

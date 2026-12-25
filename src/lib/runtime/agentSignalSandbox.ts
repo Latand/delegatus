@@ -6,13 +6,14 @@ import os from "node:os";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams, type SpawnOptions, type SpawnOptionsWithoutStdio } from "node:child_process";
-import { processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessTree } from "@/lib/processGroup";
 import { redactBounded } from "@/lib/monitor/redact";
 import type { AgentMemoryCell } from "./agentMemory";
 import { STDERR_READ_BYTES, startupStderrText, withoutUnterminatedSecret } from "./startupStderr";
 import { bindHostExitWriter } from "./hostExit";
 import { spawnNativeWaitOwner } from "./nativeWaitOwner";
-import { beforeStructuredSetupExecOffLoop, retainStructuredSetupProcessOffLoop } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupExecAckWithheld, retainStructuredSetupProcessOffLoop, structuredSetupCustodyActive, structuredSetupWaiter } from "./structuredSetupCustody";
 
 export interface AgentSignalDomain {
   policyVersion: 1;
@@ -43,6 +44,7 @@ type SignalDomainHandle = { pid?: number };
 const domains = new WeakMap<SignalDomainHandle, AgentSignalDomain>();
 const pendingReceipts = new WeakMap<SignalDomainHandle, string>();
 const boundaryOff = new WeakMap<SignalDomainHandle, SignalBoundaryOff>();
+const reapedGuardedFallbacks = new WeakSet<SignalDomainHandle>();
 const pause = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 let fixtureHeadlessSpawn: typeof spawn | null = null;
 /** Test preload supplies a transport for protocol fixtures; native
@@ -98,6 +100,10 @@ export function signalBoundaryOff(child: SignalDomainHandle): SignalBoundaryOff 
   return off ? { ...off } : undefined;
 }
 
+export function guardedFallbackCleanupVerified(child: SignalDomainHandle): boolean {
+  return reapedGuardedFallbacks.has(child);
+}
+
 /** Carries a launch's boundary status to a transport or a reconnected handle. */
 export function recordSignalBoundaryOff(child: SignalDomainHandle, value: SignalBoundaryOff | string, launch?: string, platform: NodeJS.Platform = process.platform): void {
   const reason = (typeof value === "string" ? value : value.reason).slice(0, BOUNDARY_REASON_MAX_CHARS) || "the boundary could not be established";
@@ -107,9 +113,17 @@ export function recordSignalBoundaryOff(child: SignalDomainHandle, value: Signal
 
 /** Only the platform's own limit is information; any other cause stays a warning everywhere. */
 function reportBoundaryOff(launch: string, reason: string, platform: NodeJS.Platform): void {
-  const message = `[signal-sandbox] ${launch} launch runs without the agent signal boundary: ${reason}`;
-  if (reason === platformBoundaryReason(platform) && platformLimitSeverity(platform) === "info") platformLimitDiagnostic(message, platform);
+  const message = boundaryOffMessage(launch, reason);
+  if (expectedPlatformLimit(reason, platform)) platformLimitDiagnostic(message, platform);
   else console.warn(message);
+}
+
+function boundaryOffMessage(launch: string, reason: string): string {
+  return `[signal-sandbox] ${launch} launch runs without the agent signal boundary: ${reason}`;
+}
+
+function expectedPlatformLimit(reason: string, platform: NodeJS.Platform): boolean {
+  return reason === platformBoundaryReason(platform) && platformLimitSeverity(platform) === "info";
 }
 
 /** The reason a platform without Linux namespaces gives for running without the boundary. */
@@ -318,10 +332,13 @@ export function spawnHeadlessSignalSandbox(command: string, args: string[], opti
   const prepared = prepareLaunch(routedOptions.env, routedOptions.env, bridged);
   if ("off" in prepared) {
     // No launcher runs to print the fallback, so a run's own stderr file gets
-    // the line here, before the engine's first byte.
+    // the line here, before the engine's first byte. The platform's own limit
+    // reads there as the Viewer logs it; any other cause keeps the alarm.
     const stderr = Array.isArray(options.stdio) ? options.stdio[2] : undefined;
     if (typeof stderr === "number") {
-      try { fs.writeSync(stderr, `agent signal sandbox: boundary off, running unprotected: ${prepared.off}\n`); }
+      const line = expectedPlatformLimit(prepared.off, process.platform) ? boundaryOffMessage("headless", prepared.off)
+        : `agent signal sandbox: boundary off, running unprotected: ${prepared.off}`;
+      try { fs.writeSync(stderr, `${line}\n`); }
       catch { /* The Viewer log below still names the launch. */ }
     }
     const child = start(launch.command, launch.args, routedOptions);
@@ -474,6 +491,22 @@ function cacheSignalTooling(parent: string, files: ReadonlyMap<string, Buffer>):
   return directory;
 }
 
+/** The fallback receipt means namespace setup has returned and the launcher
+ * is waiting at its final exec gate. Capture the exact live tree before any
+ * signal. A later census of a dead launcher cannot see reparented children. */
+function guardedFallbackTree(child: ChildProcess, launcher: ProcessIdentity) {
+  const waiter = (child as ChildProcess & { [structuredSetupWaiter]?: ProcessIdentity })[structuredSetupWaiter];
+  const roots = waiter ? [waiter, launcher] : [launcher];
+  const live = () => roots.every(root => root.startIdentity && root.bootEpoch && processIdentityStatus(root) === "alive");
+  try {
+    if (!live()) return;
+    const tree = captureProcessTree((waiter ?? launcher).pid);
+    if (tree.unresolved.length || !live()
+      || waiter && !tree.identities.some(identity => sameRecordedProcessIdentity(identity, launcher))) return;
+    return { roots, identities: [...roots, ...tree.identities] };
+  } catch { /* Cleanup still runs when the tree cannot be verified. */ }
+}
+
 /** The resource wrapper remains outside the namespace. An injected spawn is
  * the host tests' protocol seam; production callers always use this adapter. */
 export async function spawnSignalSandbox(command: string, args: string[], options: SpawnOptions,
@@ -486,7 +519,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
     // Main's launch path: the engine under its memory and CPU wrapper only.
     const child = start(launch.command, launch.args, routedOptions);
     await (child as ChildProcess & { spawnReady?: Promise<void> }).spawnReady;
-    await retainStructuredSetupProcessOffLoop(child.pid);
+    await retainStructuredSetupProcessOffLoop(child.pid, scope);
     recordSignalBoundaryOff(child, prepared.off, "managed");
     return child;
   }
@@ -499,6 +532,8 @@ export async function spawnSignalSandbox(command: string, args: string[], option
   const child = bridged ? start(launch.command, launch.args, { ...routedOptions, env })
     : start("python3", [launcher, "--receipt", receipt, ...(scope ? ["--scope", scope] : []), "--", command, ...args], { ...routedOptions, env });
   let stderr = "", failure: Error | undefined, closed = false;
+  let guardedFallback: ProcessIdentity | undefined;
+  let execAckAttempted = false;
   // The head of the output keeps a secret's opening marker with its payload;
   // a clipped tail could start inside one and defeat redaction.
   const diagnostic = (chunk: unknown) => { if (stderr.length < STDERR_READ_BYTES) stderr = (stderr + String(chunk)).slice(0, STDERR_READ_BYTES); };
@@ -517,11 +552,16 @@ export async function spawnSignalSandbox(command: string, args: string[], option
       if (fs.existsSync(receipt)) {
         const parsed = readReceipt(receipt);
         if ("off" in parsed) {
-          await retainStructuredSetupProcessOffLoop(child.pid);
+          if (assertCurrent && parsed.execAck && child.pid && structuredSetupCustodyActive()) {
+            guardedFallback = captureProcessIdentity(child.pid);
+          }
+          await retainStructuredSetupProcessOffLoop(child.pid, scope);
           recordSignalBoundaryOff(child, parsed.off, "managed");
           if (assertCurrent) {
             if (!parsed.execAck) throw new Error("agent signal sandbox unavailable: fallback exec acknowledgement is unavailable");
             assertCurrent();
+            // A failed file write can still leave an acknowledgement visible.
+            execAckAttempted = true;
             fs.writeFileSync(path.join(directory, "exec.json"), "true", { mode: 0o600 });
             // The launcher removes its scratch after consuming the approval.
           } else {
@@ -533,7 +573,7 @@ export async function spawnSignalSandbox(command: string, args: string[], option
         const domain = parsed.domain;
         if (parsed.handle !== child.pid || domain.directory !== directory || !agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         domains.set(child, domain);
-        await retainStructuredSetupProcessOffLoop(domain.native.pid);
+        await retainStructuredSetupProcessOffLoop(domain.native.pid, scope);
         if (!agentSignalDomainAlive(domain)) throw new Error("agent signal sandbox unavailable: launch identity could not be verified");
         if (env.LLV_HOST_EXIT_RECEIPTS === "1") bindHostExitWriter(directory, domain.native, domain.monitor);
         assertCurrent?.();
@@ -554,10 +594,20 @@ export async function spawnSignalSandbox(command: string, args: string[], option
   } catch (error) {
     // This handle was created here. Its monitor binds Bubblewrap's lifetime;
     // no lookup by process name or port is used on a partial setup failure.
+    const tree = !closed && guardedFallback && !execAckAttempted ? guardedFallbackTree(child, guardedFallback) : undefined;
     if (!closed && child.pid) {
-      const closed = new Promise<void>(resolve => child.once("close", () => resolve()));
+      const reaped = new Promise<void>(resolve => child.once("close", () => resolve()));
+      let timer: ReturnType<typeof setTimeout> | undefined;
       child.kill("SIGKILL");
-      await Promise.race([closed, pause(3_000).then(() => { throw new Error("agent signal sandbox setup cleanup did not settle"); })]);
+      try {
+        await Promise.race([reaped, new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => reject(new Error("agent signal sandbox setup cleanup did not settle", { cause: error })), 3_000);
+        })]);
+      } finally { if (timer) clearTimeout(timer); }
+    }
+    if (tree?.identities.every(identity => processIdentityStatus(identity) === "dead")) {
+      reapedGuardedFallbacks.add(child);
+      recordStructuredSetupExecAckWithheld(tree.roots);
     }
     fs.rmSync(directory, { recursive: true, force: true });
     throw error;

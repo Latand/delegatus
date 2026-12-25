@@ -3,6 +3,8 @@ import path from "node:path";
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { head, root, daemonCompiler, installCompiler, until, fixture, stopFixtureProcess } from "./compiler-admission.fixture";
+import { captureProcessIdentity } from "../src/lib/processIdentity";
+import { signalFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 
 test("a private compiler installation can be removed after copying a read-only store", () => {
  const directory=path.join(root,"removable-compiler");
@@ -93,10 +95,11 @@ for (const interrupted of [false,true]) for (const explicit of [false,true]) tes
    assert.equal(fs.existsSync(path.join(child,"configured")),false);
    assert.equal(worker.out(),"");
    if(interrupted) {
-     const pid=JSON.parse(f.rows()[1].owner).pid as number;
-     process.kill(pid,"SIGSTOP");
-     await until(()=>/^State:\s+T/m.test(fs.readFileSync(`/proc/${pid}/status`,"utf8")),"queued test did not stop");
-     process.kill(pid,"SIGCONT");
+     // The queued owner is recorded once; both job-control signals need that identity alive.
+     const queued=captureProcessIdentity(JSON.parse(f.rows()[1].owner).pid as number);
+     assert.equal(signalFixtureIdentity(queued,"SIGSTOP"),true);
+     await until(()=>/^State:\s+T/m.test(fs.readFileSync(`/proc/${queued.pid}/status`,"utf8")),"queued test did not stop");
+     assert.equal(signalFixtureIdentity(queued,"SIGCONT"),true);
    }
    await stopFixtureProcess(holder.child);
    assert.equal(await worker.exited,0,worker.out()+worker.err());

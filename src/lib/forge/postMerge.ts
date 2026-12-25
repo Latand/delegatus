@@ -24,6 +24,7 @@ export class PostMergeReadDeferred extends Error {
 export interface PostMergePorts {
   now: () => number;
   loadPipelines: () => readonly Pipeline[];
+  selectPipelines?: (kind: "recovery") => Promise<readonly Pipeline[]>;
   mutate: (id: string, change: (lane: Pipeline) => boolean) => Promise<boolean>;
   read: (lane: Pipeline, ref: string) => Promise<CommitChecks>;
   create: (request: CreatePipelineRequest, receipt: { key: string; digest: string }, lineage: RefreshLineage, source: Pipeline) => Promise<{ id?: string }>;
@@ -98,7 +99,7 @@ const recoveryHost = globalThis as typeof globalThis & { __llvPostMergeLanes?: M
 export async function sweepPostMerge(ports: PostMergePorts): Promise<void> {
   const owners = recoveryHost.__llvPostMergeLanes ??= new Map();
   const work: Promise<void>[] = [];
-  for (const source of ports.loadPipelines()) {
+  for (const source of ports.selectPipelines ? await ports.selectPipelines("recovery") : ports.loadPipelines()) {
     const merge = source.merge;
     if (merge?.state !== "merged" || merge.by !== "auto-merge" || !merge.postMergeWatch || merge.recovery?.resolvedAt || merge.postMergeVerifiedAt || (source.baseBranch && source.baseBranch !== "main")) continue;
     const owner = JSON.stringify([merge.repository, merge.prNumber]);

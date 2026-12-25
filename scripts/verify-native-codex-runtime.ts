@@ -20,6 +20,7 @@ export const engineFiles = [
   "src/lib/runtime/codexSocketTransport.native.test.ts",
   "src/lib/agent/processCleanupPolicy.native.test.ts",
   "src/lib/agent/operatorQuestionPolicy.native.test.ts",
+  "src/lib/agent/codexApprovalReviewer.native.test.ts",
   "src/lib/runtime/nativeCodexQueue.test.ts",
   "src/lib/runtime/codexHistoryReader.test.ts",
   "src/lib/runtime/nativeQueueCompaction.integration.test.ts",
@@ -39,6 +40,7 @@ export const files = [
   "src/lib/runtime/codexSocketTransport.native.test.ts",
   "src/lib/agent/processCleanupPolicy.native.test.ts",
   "src/lib/agent/operatorQuestionPolicy.native.test.ts",
+  "src/lib/agent/codexApprovalReviewer.native.test.ts",
   "src/lib/runtime/nativeCodexQueue.test.ts",
   "src/lib/runtime/codexHistoryReader.test.ts",
   "src/lib/runtime/nativeQueueRuntime.test.ts",
@@ -150,10 +152,62 @@ export function nativeBatches(selection?: Selection): string[][] {
   return [files, ...singles.map(file => [file])];
 }
 
+/* Seconds each file took on a hosted runner (run 50031723729, Codex 0.178.0).
+   Files absent here took about a second. The weights only balance shards: a
+   stale value moves a file between shards and never drops one. */
+const measuredSeconds: Record<string, number> = {
+  "src/lib/runtime/claudeStreamBrokerHost.test.ts": 77,
+  "src/lib/runtime/nativeQueueHost.integration.test.ts": 46,
+  "src/lib/runtime/codexAppServerHost.test.ts": 43,
+  "src/lib/runtime/codexAppServerHost.mcpRecovery.test.ts": 35,
+  "src/lib/runtime/structuredDelivery.integration.test.ts": 27,
+  "src/runtime-host/nativeQueueCompaction.test.ts": 20,
+  "src/lib/runtime/codexSteerDelivery.integration.test.ts": 19,
+  "src/lib/runtime/codexAppServerHost.callbacks.test.ts": 17,
+  "scripts/gate-completion.native.test.ts": 16,
+  "src/lib/runtime/codexSocketTransport.native.test.ts": 13,
+  "src/components/ConversationComposer.reconciliationExpiry.dom.test.tsx": 10,
+  "src/lib/runtime/codexAppServerHost.injectResponses.test.ts": 6,
+  "src/lib/runtime/deliveryLongTurn.native.test.ts": 5,
+};
+
+/** One hosted shard of the selected files: heaviest first onto the lightest
+    shard, ties to the lowest shard and then by path, so every shard derives
+    the same plan and together they run each selected file exactly once. */
+export function nativeShard(selected: readonly string[], index: number, count: number): string[] {
+  if (!Number.isInteger(count) || count < 1 || !Number.isInteger(index) || index < 0 || index >= count) {
+    throw new Error(`Invalid native shard ${index + 1}/${count}`);
+  }
+  const weight = (file: string) => measuredSeconds[file] ?? 1;
+  const unique = [...new Set(selected)].sort((a, b) => weight(b) - weight(a) || (a < b ? -1 : 1));
+  const shards = Array.from({ length: count }, () => ({ load: 0, files: new Set<string>() }));
+  for (const file of unique) {
+    const target = shards.reduce((best, shard) => shard.load < best.load ? shard : best);
+    target.load += weight(file);
+    target.files.add(file);
+  }
+  // Keep the selection's own order within the shard.
+  return count === 1 ? [...selected] : selected.filter((file, at) => shards[index]!.files.has(file) && selected.indexOf(file) === at);
+}
+
+/** `[--shard <k>/<n>]` may follow the other arguments. */
+export function parseNativeArguments(args: readonly string[]): { binary: string | undefined; selection: string | undefined; shard: { index: number; count: number } } {
+  const at = args.indexOf("--shard");
+  let shard = { index: 0, count: 1 };
+  let rest = [...args];
+  if (at >= 0) {
+    const match = /^([1-9]\d*)\/([1-9]\d*)$/.exec(args[at + 1] ?? "");
+    if (!match || Number(match[1]) > Number(match[2])) throw new Error("--shard takes <k>/<n> with 1 <= k <= n");
+    shard = { index: Number(match[1]) - 1, count: Number(match[2]) };
+    rest = [...args.slice(0, at), ...args.slice(at + 2)];
+  }
+  const sharedOnly = rest[0] === "--shared-only" && rest[1] === undefined;
+  return { binary: sharedOnly ? undefined : rest[0], selection: sharedOnly ? "--shared-only" : rest[1], shard };
+}
+
 if (import.meta.main) {
-  const sharedOnly = process.argv[2] === "--shared-only" && process.argv[3] === undefined;
-  const binary = sharedOnly ? undefined : process.argv[2];
-  const selection = sharedOnly ? "--shared-only" : process.argv[3];
+  const { binary, selection, shard } = parseNativeArguments(process.argv.slice(2));
+  const sharedOnly = selection === "--shared-only" && binary === undefined;
   if (selection !== undefined && !(SELECTIONS as readonly string[]).includes(selection)) throw new Error(`Only ${SELECTIONS.join(", ")} are supported as a selection`);
   if (!sharedOnly && (!binary || !isAbsolute(binary) || !existsSync(binary))) throw new Error("Pass an absolute Codex fixture executable");
   const roots = mkdtempSync(join(tmpdir(), "n-"));
@@ -180,15 +234,17 @@ if (import.meta.main) {
   }
   const batches = nativeBatches(selection as Selection | undefined);
   for (const file of batches.flat()) if (!existsSync(file)) throw new Error(`Missing named native runtime check: ${file}`);
+  const selected = nativeShard(batches.flat(), shard.index, shard.count);
+  if (shard.count > 1) console.log(`native shard ${shard.index + 1}/${shard.count}: ${selected.length} of ${batches.flat().length} files`);
   if (sharedOnly && process.env.LLV_GATE_COMPARE_BASE) {
     // The local publication judges the shared contracts against the same base
     // as touched tests. Hosted verification retains its absolute verdict, and
     // engine-specific checks retain their explicit executable fixtures.
     const { touchedTests } = await import("./local-gate-tests");
-    const result = await touchedTests(process.cwd(), process.env.LLV_GATE_COMPARE_BASE, batches.flat(), { env });
+    const result = await touchedTests(process.cwd(), process.env.LLV_GATE_COMPARE_BASE, selected, { env });
     process.exit(result.introduced.length ? 1 : 0);
   }
-  for (const file of batches.flat()) {
+  for (const file of selected) {
     const fileRoot = mkdtempSync(join(roots, "file-"));
     const fileEnv = { ...env };
     for (const key of ISOLATED_ROOT_KEYS) {

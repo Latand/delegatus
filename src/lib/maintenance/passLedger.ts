@@ -4,7 +4,9 @@
  * One small file per job, written by the one process that runs the job, so a
  * restarted Viewer keeps the back-off and the System panel can read the result.
  */
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { statePath } from "@/lib/configDir";
@@ -39,13 +41,35 @@ export type PassState = {
   disk?: DiskBaseline;
   /** Why the job's latest attempt did not run, kept by the running process. */
   waiting?: { reason: PassWaiting; at: string };
+  /** The machine that wrote the record (`passLedgerHost`). */
+  host?: string;
+  /** When the pass now under way began. It stands through every slice, pause
+   * and failed attempt until that pass finishes. */
+  openedAt?: string;
+  /** The last pass that ran to its end, and the last one that removed something. */
+  doneAt?: string;
+  removedAt?: string;
 };
 export type PassWaiting = "memory" | "busy";
 
-/** 1 h, then 4 h, then 16 h, then once a day. */
+/** The scheduled passes that free disk space. Their wait is counted in minutes:
+ * on 2026-12-22 the worktree sweep's eight failures had switched it off for a
+ * day on a disk that was filling. The disk cleaner runs only while space is
+ * short and bounds its own wait at an hour (`maxWaitMs`). */
+const CLEANUP_KINDS: ReadonlySet<MaintenancePassKind> = new Set(["attempt-temp", "worktrees", "temp", "temporary-data", "release-retention"]);
+/** 5, 10, 20, then every 30 minutes. */
+export const CLEANUP_BACKOFF_STEPS_MS = [5 * 60_000, 10 * 60_000, 20 * 60_000, 30 * 60_000] as const;
+/** The other jobs: 1 h, then 4 h, then 16 h, then once a day. */
 export const BACKOFF_STEPS_MS = [3_600_000, 4 * 3_600_000, 16 * 3_600_000, 24 * 3_600_000] as const;
+/** A cleanup pass ended at its memory or time cap bounds its own working set
+ * and resumes from its cursor; its wait never grows. */
+export const CAPPED_RETRY_MS = 10 * 60_000;
 
 const SCAN_STEPS_MS = [30_000, 60_000, 120_000, 240_000, 480_000, 600_000] as const;
+
+function backoffSteps(kind: MaintenancePassKind): readonly number[] {
+  return kind === "file-scan" ? SCAN_STEPS_MS : CLEANUP_KINDS.has(kind) ? CLEANUP_BACKOFF_STEPS_MS : BACKOFF_STEPS_MS;
+}
 
 export function passBacksOff(result: Pick<PassResult, "outcome" | "removed" | "errors">): boolean {
   return result.removed === 0 && (result.errors > 0 || result.outcome !== "done");
@@ -53,7 +77,22 @@ export function passBacksOff(result: Pick<PassResult, "outcome" | "removed" | "e
 
 const empty = (): PassState => ({ last: null, failures: 0, notBefore: null });
 const shared = globalThis as typeof globalThis & { __delegatusPassLedger?: Map<string, PassState>;
-  __delegatusDiskObservation?: DiskBaseline };
+  __delegatusDiskObservation?: DiskBaseline; __delegatusPassLedgerHost?: string };
+
+/** The machine a ledger record belongs to: a digest of `/etc/machine-id` and
+ * the host name, so the record names no machine. A state directory copied to
+ * another machine carries its ledgers with it; on 2026-12-18 the worktree
+ * sweep's 20 failures and 24-hour wait from the old machine kept it from ever
+ * running on the new one. A record from another machine, or one written
+ * before records named their machine, keeps its last result for display but
+ * imposes no failures and no wait. */
+export function passLedgerHost(): string {
+  if (shared.__delegatusPassLedgerHost) return shared.__delegatusPassLedgerHost;
+  let machine = "";
+  try { machine = fs.readFileSync("/etc/machine-id", "utf8").trim(); }
+  catch { /* No machine id (macOS, a minimal container): the host name names it. */ }
+  return shared.__delegatusPassLedgerHost = createHash("sha256").update(`${machine}\0${os.hostname()}`).digest("hex").slice(0, 32);
+}
 const cache = () => shared.__delegatusPassLedger ??= new Map();
 const ledgerFile = (kind: MaintenancePassKind) => statePath("maintenance", `${kind}.json`);
 
@@ -79,12 +118,21 @@ function decode(kind: MaintenancePassKind, raw: string): PassState {
     if (valid && scanCap(kind, last.outcome)) {
       return { ...empty(), last: last as PassResult, notBefore: capRetryAt(last as PassResult) };
     }
+    // Failures and their wait belong to the machine whose passes failed.
+    if (value.host !== passLedgerHost()) return { ...empty(), last: valid ? last as PassResult : null };
+    // A wait saved by an older Viewer grew up to a day; it ends within the longest wait of today.
+    const longest = valid ? Date.parse(last.at!) + backoffSteps(kind).at(-1)! : Number.POSITIVE_INFINITY;
+    const time = (at: unknown): at is string => typeof at === "string" && Number.isFinite(Date.parse(at));
     return {
       last: valid ? last as PassResult : null,
       failures: Number.isSafeInteger(value.failures) && value.failures! >= 0 ? value.failures! : 0,
-      notBefore: Number.isFinite(value.notBefore) ? value.notBefore! : null,
+      notBefore: Number.isFinite(value.notBefore) ? Math.min(value.notBefore!, longest) : null,
+      ...(time(value.openedAt) ? { openedAt: value.openedAt } : {}),
+      ...(time(value.doneAt) ? { doneAt: value.doneAt } : {}),
+      ...(time(value.removedAt) ? { removedAt: value.removedAt } : {}),
       ...(typeof value.scope === "string" ? { scope: value.scope } : {}),
       ...(validDiskBaseline(value.disk) ? { disk: value.disk } : {}),
+      host: value.host,
     };
   } catch { return empty(); }
 }
@@ -113,8 +161,9 @@ export async function readPassState(kind: MaintenancePassKind): Promise<PassStat
   } catch { return own ?? empty(); }
 }
 
-function store(kind: MaintenancePassKind, state: PassState): void {
+function store(kind: MaintenancePassKind, input: PassState): void {
   const file = ledgerFile(kind);
+  const state = { ...input, host: passLedgerHost() };
   cache().set(file, state);
   try {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -134,10 +183,11 @@ export function noteDiskObservation(disk: DiskBaseline): void {
 }
 
 /** `backoff: false` records a job that has nothing to remove, such as a scan.
- * `persist: false` keeps a frequent record in memory only. A record is
- * advisory: failing to write one never fails the job it describes. */
+ * `persist: false` keeps a frequent record in memory only. `maxWaitMs` bounds
+ * a failed pass's wait for a job that runs only while it is needed. A record
+ * is advisory: failing to write one never fails the job it describes. */
 export function recordPass(kind: MaintenancePassKind, result: PassResult, options: {
-  scope?: string; backoff?: boolean; persist?: boolean; disk?: DiskBaseline;
+  scope?: string; backoff?: boolean; persist?: boolean; disk?: DiskBaseline; maxWaitMs?: number;
 } = {}): void {
   try {
     const previous = passState(kind);
@@ -145,20 +195,34 @@ export function recordPass(kind: MaintenancePassKind, result: PassResult, option
     const failed = options.backoff !== false && !capped && passBacksOff(result);
     const sameScope = previous.scope === options.scope;
     const failures = failed ? (sameScope ? previous.failures : 0) + 1 : 0;
-    const steps = kind === "file-scan" ? SCAN_STEPS_MS : BACKOFF_STEPS_MS;
+    const steps = backoffSteps(kind);
     const disk = failed && kind !== "file-scan" ? options.disk ?? shared.__delegatusDiskObservation : undefined;
+    const atCap = result.outcome === "memory-cap" || result.outcome === "time-cap" || result.termination !== undefined;
     const state: PassState = {
       last: result, failures,
-      notBefore: failed ? Date.parse(result.at) + steps[Math.min(failures, steps.length) - 1]!
+      notBefore: failed ? Date.parse(result.at) + Math.min(options.maxWaitMs ?? Number.POSITIVE_INFINITY,
+        atCap ? CAPPED_RETRY_MS : steps[Math.min(failures, steps.length) - 1]!)
         : capped && options.backoff !== false ? capRetryAt(result) : null,
       ...(options.scope === undefined ? {} : { scope: options.scope }),
       ...(disk ? { disk } : {}),
+      ...(result.outcome === "done" ? { doneAt: result.at } : {
+        ...(previous.openedAt ? { openedAt: previous.openedAt } : {}), ...(previous.doneAt ? { doneAt: previous.doneAt } : {}) }),
+      ...(result.removed > 0 ? { removedAt: result.at } : previous.removedAt ? { removedAt: previous.removedAt } : {}),
     };
     if (options.persist === false) cache().set(ledgerFile(kind), state);
     else store(kind, state);
   } catch (error) {
     console.error("[maintenance] pass record refused", error instanceof Error ? error.message : String(error));
   }
+}
+
+/** A pass began. One already under way keeps its start, so its age says how
+ * long the job has gone without finishing. */
+export function recordPassOpened(kind: MaintenancePassKind, at: string): void {
+  try {
+    const state = passState(kind);
+    if (!state.openedAt) store(kind, { ...state, openedAt: at });
+  } catch (error) { console.error("[maintenance] pass start not recorded", error instanceof Error ? error.message : String(error)); }
 }
 
 /** The job was deferred before it could run; its last result stands. */
@@ -186,7 +250,9 @@ export function backoffUntil(kind: MaintenancePassKind, now = Date.now(), scope?
 /** An explicit operator action runs the job on its next beat. */
 export function clearBackoff(kind: MaintenancePassKind): void {
   const state = passState(kind);
-  if (state.failures || state.notBefore !== null) store(kind, { last: state.last, failures: 0, notBefore: null });
+  if (!state.failures && state.notBefore === null) return;
+  const { openedAt, doneAt, removedAt } = state;
+  store(kind, { last: state.last, failures: 0, notBefore: null, ...(openedAt ? { openedAt } : {}), ...(doneAt ? { doneAt } : {}), ...(removedAt ? { removedAt } : {}) });
 }
 
 export function resetPassLedgerForTests(): void {

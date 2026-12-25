@@ -12,7 +12,7 @@ import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 
 import { provisioningStripe, tryProvisioningLock, type ProvisioningGrant } from "./provisionCheckoutCustody";
 import { readWorktreeProvenance } from "./worktreeProvenance";
-import { appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
+import { setPublicationRoleMemoryWaitMsForTests, appendGitConfigOverride, commitPipelineStage, currentPipelineRemoteBranchHead, isPublicationPreparationInvocation, mapReplayPatchLocation, pipelinePublicationHookEnv, pipelineWorktreeChanges, pipelineWorktreeStamp, provisionPipelineWorktree, provisionPipelineWorktreeAsync, realProvisionExec, resolveDeliveryRemote, resolvePipelineBaseAsync, publishPipelineBranch, reconcilePipelinePublication, reconcilePipelineStageHead, resetPipelineStage, resolvePipelineBase, synchronizePipelineRetryHead, verifyProvisioningCheckoutReceipt, type ProvisionCheckoutCustody } from "./git";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import type { Pipeline } from "./types";
 import { createPipelineWithDelivery, findPipelineRecord, savePipelines, takeoverPipelineDelivery, withPipelineMutation } from "./store";
@@ -21,9 +21,10 @@ import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { shortId } from "@/lib/shortIds";
 import { PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationPushBudgetMs } from "./gateBudget";
 import { recoverablePublication } from "./publicationHistory";
+import * as roleStore from "@/lib/memory/roleStore";
 import { admissionLockWait } from "../../../scripts/cpu-admission-lock";
 import { PUBLICATION_TRANSPORT_MS, installedPrivacyAdmission, publicationCheckBinding, writePublicationCheckReceipt, type PublicationPrivacySlot } from "../git/publicationCheckReceipt";
-import { gateAdmissionInterpreter } from "../runtime/gateAdmissionLauncher";
+import * as admission from "../runtime/gateAdmissionLauncher";
 import { PUBLICATION_LAUNCH_PROOF_ENV, publicationLaunchDigest } from "../runtime/cpuAdmission";
 
 test("compiled publication preparation recognizes only the resolved canonical entry invocation", () => {
@@ -38,14 +39,15 @@ test("compiled publication preparation recognizes only the resolved canonical en
   expect(isPublicationPreparationInvocation("bun", [...prepare, "unexpected"], cwd)).toBe(false);
 });
 
-test("un-pinned publication workers share machine Bun, uv and Go caches after HOME isolation", () => {
-  const machine: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", GOPATH: "/machine/go" };
+test("un-pinned publication workers share machine package caches after HOME isolation", () => {
+  const machine: NodeJS.ProcessEnv = { NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", LOCALAPPDATA: "/machine/local", GOPATH: "/machine/go" };
   const first = pipelinePublicationHookEnv(machine), second = pipelinePublicationHookEnv(machine);
   expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
-    GOMODCACHE: "/machine/go/pkg/mod" });
+    PIP_CACHE_DIR: process.platform === "win32" ? path.join("/machine/local", "pip", "Cache") : "/machine/cache/pip",
+    GOMODCACHE: "/machine/go/pkg/mod", GOTOOLCHAIN: "auto" });
   expect(second).toEqual(first);
-  const explicit = pipelinePublicationHookEnv({ ...machine, BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go" });
-  expect(explicit).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go" });
+  const overrides = { BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", PIP_CACHE_DIR: "/shared/pip", GOMODCACHE: "/shared/go", GOCACHE: "/shared/build", GOTOOLCHAIN: "local" };
+  expect(pipelinePublicationHookEnv({ ...machine, ...overrides })).toMatchObject(overrides);
 });
 
 test("canonical hook selection appends after scoped App credential configuration", () => {
@@ -2059,6 +2061,29 @@ test.each([
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
+test("read-only settlement stages new and changed reports alongside staged and unstaged deletions", async () => {
+  const box = await isolatedIdentityRepo();
+  try {
+    const reports = path.join(box.repo, "reports");
+    fs.mkdirSync(reports);
+    for (const file of ["edited", "removed", "staged"]) fs.writeFileSync(path.join(reports, file), "old\n");
+    await box.run("add", "reports");
+    await box.run("-c", "user.name=Fixture", "-c", ["user.email=noreply", "example.invalid"].join("@"), "commit", "-m", "seed reports");
+    const subject = pipeline();
+    subject.worktreeDir = box.repo;
+    subject.lastPassedCommit = await box.run("rev-parse", "HEAD");
+    await box.run("rm", "reports/staged");
+    fs.unlinkSync(path.join(reports, "removed"));
+    fs.writeFileSync(path.join(reports, "edited"), "updated\n");
+    fs.writeFileSync(path.join(reports, "new"), "new report\n");
+
+    expect(await commitPipelineStage(subject, "audit", false, box.exec, ["reports"])).toMatchObject({ ok: true });
+    expect(await box.run("ls-tree", "-r", "--name-only", "HEAD", "reports")).toBe("reports/edited\nreports/new");
+    expect(await box.run("show", "HEAD:reports/edited")).toBe("updated");
+    expect(await box.run("show", "HEAD:reports/new")).toBe("new report");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test("a declared output directory leaves ignored descendants alone", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-output-directory-"));
   try {
@@ -2244,6 +2269,39 @@ test("a real dirty worktree reports its uncommitted paths and keeps every one of
   }
 });
 
+test("a worktree stamp holds while nothing moves and changes with a commit, an edit, a new file and a rename", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-pipeline-stamp-"));
+  try {
+    await git(root, "init", "--initial-branch=main");
+    await git(root, "config", "user.email", "pipeline-test@example.com");
+    await git(root, "config", "user.name", "Pipeline Test");
+    await git(root, "config", "commit.gpgSign", "false");
+    for (const name of ["edited.txt", "renamed.txt"]) fs.writeFileSync(path.join(root, name), `${name}\n`);
+    await git(root, "add", "-A");
+    await git(root, "commit", "-m", "base");
+    const stamp = () => pipelineWorktreeStamp({ worktreeDir: root }, realExec);
+    const seen = [await stamp()];
+    const step = async (change: () => unknown) => {
+      await change();
+      const next = await stamp();
+      expect(next).toMatch(/^[0-9a-f]{64}$/);
+      expect(seen).not.toContain(next);
+      expect(await stamp()).toBe(next);
+      seen.push(next);
+    };
+    await step(() => fs.writeFileSync(path.join(root, "edited.txt"), "first\n"));
+    // The status line stays the same here: only the file's own content moved.
+    await step(() => fs.writeFileSync(path.join(root, "edited.txt"), "second edit\n"));
+    await step(() => fs.writeFileSync(path.join(root, "untracked.txt"), "new\n"));
+    await step(() => git(root, "mv", "renamed.txt", "moved.txt"));
+    await step(async () => { await git(root, "add", "-A"); await git(root, "commit", "-m", "next"); });
+
+    expect(await pipelineWorktreeStamp({ worktreeDir: path.join(root, "absent") }, realExec)).toBeNull();
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("worktree change reporting truncates long lists and surfaces an unreadable worktree", async () => {
   const many: ExecPort = () => ({
     code: 0,
@@ -2375,6 +2433,96 @@ test("publication excludes the remote base and lane tips and admits a forge comm
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });
 
+/** A lane based on a side branch merges main, which carries a forge squash
+    commit: its committer is the forge's own noreply mailbox on one parent. */
+async function sideBranchLaneMergingMain(box: Awaited<ReturnType<typeof publishSandbox>>) {
+  const cwd = box.subject.worktreeDir;
+  await git(box.repo, "push", "origin", "main:refs/heads/pipeline/side");
+  box.subject.baseBranch = "pipeline/side";
+  savePipelines([box.subject]);
+  expect(await realExec("git", ["commit", "--allow-empty", "-m", "squash merge on main"], box.repo, {
+    GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: fixtureNoreply,
+    GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+  })).toMatchObject({ code: 0 });
+  const squash = await git(box.repo, "rev-parse", "HEAD");
+  await git(box.repo, "push", "origin", "main");
+  expect(await realExec("git", ["merge", "--no-ff", "-m", "merge main", squash], cwd, controllerCommitIdentityEnv()))
+    .toMatchObject({ code: 0 });
+  return squash;
+}
+
+test.each(["merged tip", "main moved on"] as const)("a side-branch lane that merges main publishes past a forge squash commit (%s)", async layout => {
+  const box = await publishSandbox();
+  try {
+    const squash = await sideBranchLaneMergingMain(box);
+    if (layout === "main moved on") {
+      // The remote's default branch moved on from another clone, so its tip
+      // is not in the lane's object database until publication fetches it.
+      const other = path.join(box.root, "other");
+      await git(box.root, "clone", "-q", box.origin, other);
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "later squash on main"], other, {
+        GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: fixtureNoreply,
+        GIT_COMMITTER_NAME: "Forge", GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@"),
+      })).toMatchObject({ code: 0 });
+      const later = await git(other, "rev-parse", "HEAD");
+      await git(other, "push", "origin", "main");
+      expect((await realExec("git", ["cat-file", "-e", `${later}^{commit}`], box.subject.worktreeDir)).code).not.toBe(0);
+    }
+    const accepted = await box.commit("lane.txt", "lane work\n");
+    expect(await git(box.subject.worktreeDir, "merge-base", "--is-ancestor", squash, accepted)).toBe("");
+    const calls: string[] = [];
+    const recorded: ExecPort = (command, args, cwd, env, options) => {
+      calls.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, recorded, { acceptedSha: accepted }))
+      .toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(await box.originHead()).toBe(accepted);
+    expect(calls.filter(call => call.includes("ls-remote --symref"))).toHaveLength(1);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
+test.each(["personal author", "forge single parent", "default branch unreadable"] as const)(
+  "a side-branch lane that merges main still has its own commits checked (%s)", async kind => {
+    const box = await publishSandbox();
+    try {
+      const squash = await sideBranchLaneMergingMain(box);
+      const personal = ["person", "example.invalid"].join("@");
+      const identity: Partial<NodeJS.ProcessEnv> = kind === "personal author" ? { GIT_AUTHOR_EMAIL: personal }
+        : kind === "forge single parent" ? { GIT_COMMITTER_EMAIL: ["noreply", "github.com"].join("@") } : {};
+      expect(await realExec("git", ["commit", "--allow-empty", "-m", "lane work"], box.subject.worktreeDir,
+        { ...controllerCommitIdentityEnv(), ...identity })).toMatchObject({ code: 0 });
+      const accepted = await git(box.subject.worktreeDir, "rev-parse", "HEAD");
+      // A default branch that cannot be read leaves its commits in the range.
+      const routed: ExecPort = async (command, args, cwd, env, options) =>
+        kind === "default branch unreadable" && command === "git" && args[0] === "ls-remote" && args[1] === "--symref"
+          ? { code: 128, stdout: "", stderr: "remote unavailable" }
+          : realExec(command, args, cwd, env, options);
+      const refused = kind === "default branch unreadable" ? squash : accepted;
+      const field = kind === "personal author" ? "author" : "committer";
+      const result = await publishPipelineBranch(box.subject, routed, { acceptedSha: accepted });
+      expect(result).toMatchObject({ ok: false, error: expect.stringContaining(`${shortId(refused)} ${field} identity`) });
+      expect(JSON.stringify(result)).not.toContain(personal);
+      expect(await box.originHead()).toBe("");
+    } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+  });
+
+test("a lane on the default branch reads no default-branch tip at publication", async () => {
+  const box = await publishSandbox();
+  try {
+    const accepted = await box.commit("lane.txt", "lane work\n");
+    const calls: string[] = [];
+    const recorded: ExecPort = (command, args, cwd, env, options) => {
+      calls.push([command, ...args].join(" "));
+      return realExec(command, args, cwd, env, options);
+    };
+    expect(await publishPipelineBranch(box.subject, recorded, { acceptedSha: accepted }))
+      .toMatchObject({ ok: true, remote: "published", sha: accepted });
+    expect(calls.filter(call => call.includes(" ls-remote ")).every(call => call.startsWith("git ls-remote --heads "))).toBe(true);
+    expect(calls.filter(call => call.includes("--symref"))).toEqual([]);
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test.each(["stale fork base", "missing fork base"] as const)("fork publication proves inherited identity history from the verified PR base (%s)", async forkState => {
   const box = await publishSandbox();
   try {
@@ -2474,6 +2622,11 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
   const inheritedReceipt = process.env.LLV_GATE_PUBLICATION_RECEIPT;
   const inheritedBun = process.env.LLV_GATE_BUN;
   const containerRuntime = "/usr/local/bin/bun-container";
+  // The simulated image has bun-container. The host running this test
+  // only needs its own Bun for other interpreter lookups.
+  const resolve = admission.resolveGateAdmissionBun;
+  const resolver = spyOn(admission, "resolveGateAdmissionBun").mockImplementation((requested, searchPath) =>
+    requested === containerRuntime ? containerRuntime : resolve(requested, searchPath));
   try {
     delete process.env.CI;
     process.env.LLV_GATE_LOCK_DIR = path.join(box.root, "locks");
@@ -2481,7 +2634,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: capability, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: capability === 3 ? 1 : 0, publicationRunnerRoute: 1 }));
     fs.writeFileSync(path.join(box.subject.worktreeDir, "package.json"), "{}\n");
     fs.writeFileSync(path.join(box.subject.worktreeDir, "bun.lock"), "{}\n");
     const head = await box.commit("change.txt", "accepted work\n");
@@ -2502,7 +2655,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
         expect(installs).toEqual([runtime]);
         preparations.push(command);
         if (capability === 3 && process.platform === "linux") {
-          expect(gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
+          expect(admission.gateAdmissionInterpreter(env?.LLV_GATE_BUN)).toBeNull();
           expect(fs.readFileSync(env!.LLV_GATE_BUN!, "utf8")).toContain(`exec '${containerRuntime}'`);
         }
         if (acquireSlot) {
@@ -2535,6 +2688,7 @@ test.each([1, 3] as const)("capability %i uses its own publication path and land
     expect(pushes).toEqual([(capability === 3 ? PUBLICATION_TRANSPORT_HOOK_MS : PUBLICATION_TRANSPORT_MS) + PUBLICATION_PACK_MARGIN_MS]);
     expect(await box.originHead()).toBe(head);
   } finally {
+    resolver.mockRestore();
     watcher?.close();
     owner?.release();
     for (const [name, value] of Object.entries({ CI, LLV_GATE_LOCK_DIR, LLV_CPU_WAIT_ROOTS })) {
@@ -2564,7 +2718,7 @@ test.skipIf(process.platform !== "linux")("the Viewer records the publication pr
     const scripts = path.join(box.subject.worktreeDir, "scripts");
     fs.mkdirSync(scripts);
     fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
-    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1 }));
+    fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1, publicationRunnerRoute: 1 }));
     const head = await box.commit("change.txt", "accepted work\n");
     const barrier = path.join(lockDir, "release");
     const observed: { pid?: number; rows?: { identity: string; operation: string; proof: string }[]; operation?: string; proof?: string } = {};
@@ -2604,6 +2758,45 @@ test.skipIf(process.platform !== "linux")("the Viewer records the publication pr
     fs.rmSync(box.root, { recursive: true, force: true });
   }
 }, 60_000);
+
+for (const viewerPool of ["unset", "absolute"] as const) {
+  test.skipIf(process.platform !== "linux")(`publication commands keep the gate pool their exec environment supplies: Viewer pool ${viewerPool}`, async () => {
+    const box = await publishSandbox();
+    const portPool = fs.mkdtempSync(path.join(os.tmpdir(), "llv-publication-port-pool-"));
+    const viewerLocks = path.join(box.root, "viewer-locks");
+    const inheritedLock = process.env.LLV_GATE_LOCK_DIR;
+    const seen: Array<{ step: string; pool: string | undefined }> = [];
+    try {
+      if (viewerPool === "unset") delete process.env.LLV_GATE_LOCK_DIR;
+      else process.env.LLV_GATE_LOCK_DIR = viewerLocks;
+      const scripts = path.join(box.subject.worktreeDir, "scripts");
+      fs.mkdirSync(scripts);
+      fs.writeFileSync(path.join(scripts, "local-gate.ts"), "// publication gate fixture\n");
+      fs.writeFileSync(path.join(scripts, "local-gate-capabilities.json"), JSON.stringify({ publicationPrepare: 1, publicationCheckpoints: 1, publicationRunnerRoute: 1 }));
+      const head = await box.commit("change.txt", "accepted work\n");
+      // Like a test harness or a host adapter, this port resolves each
+      // command's environment from its own base and lays the overrides on top.
+      const base: NodeJS.ProcessEnv = { ...process.env, LLV_GATE_LOCK_DIR: portPool };
+      const exec: ExecPort = async (command, args, cwd, env, options) => {
+        const resolved = { ...base, ...env };
+        if (args[0] === "scripts/local-gate.ts" && args[2] === "--publication-prepare") {
+          seen.push({ step: "prepare", pool: resolved.LLV_GATE_LOCK_DIR });
+          writePublicationCheckReceipt(resolved.LLV_GATE_PUBLICATION_RECEIPT!, publicationCheckBinding(resolved), "a".repeat(64), {}, 1, 1);
+          return { code: 0, stdout: "", stderr: "" };
+        }
+        if (command === "git" && args[0] === "push") seen.push({ step: "push", pool: resolved.LLV_GATE_LOCK_DIR });
+        return realExec(command, args, cwd, resolved, options);
+      };
+      expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head })).toMatchObject({ ok: true, sha: head });
+      expect(seen).toEqual([{ step: "prepare", pool: portPool }, { step: "push", pool: portPool }]);
+    } finally {
+      if (inheritedLock === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+      else process.env.LLV_GATE_LOCK_DIR = inheritedLock;
+      fs.rmSync(portPool, { recursive: true, force: true });
+      fs.rmSync(box.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+}
 
 test.skipIf(process.platform !== "linux")("capability 3 scopes a cold shared dependency install under in-image Bun", async () => {
   const { setCpuPortsForTests } = await import("@/lib/runtime/cpuPlacement");
@@ -2789,6 +2982,10 @@ test.each([
   { refused: false, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
   { refused: true, capabilities: { publicationPrepare: 0, publicationCheckpoints: 0 } },
   { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationQueueResume: 1 } },
+  // A gate from before the test machine route (remote-gate-runner.md §8.16)
+  // would run its tests here; the Viewer's own gate routes them.
+  { refused: false, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: 1 } },
+  { refused: true, capabilities: { publicationPrepare: 3, publicationCheckpoints: 1, publicationCpuAdmission: 1, publicationQueueResume: 1, publicationQueueRegistration: 1, publicationPrivacyAdmission: 1 } },
 ])("a historical candidate uses canonical preparation ($capabilities, refusal=$refused)", async ({ refused, capabilities }) => {
   const box = await publishSandbox();
   try {
@@ -3052,8 +3249,74 @@ store.leaveLessons({ request: ${JSON.stringify(request)}, source: { ...${JSON.st
     expect(result.ok).toBe(false);
     expect(JSON.stringify(result)).toContain("role memory could not be read");
     expect(JSON.stringify(result)).not.toContain("empty or missing input");
+    // A damaged store is no transient refusal: nothing retries it automatically.
+    expect(result).not.toHaveProperty("outcome");
+    expect(recoverablePublication(result as never)).toBe(false);
     expect((await box.originHead())).toBe("");
   } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+}, 60_000);
+
+/* Reading the learned rules takes the state database's write lock without a
+   busy timeout, so any other state writer refused it at once and the lane
+   parked for a person. Another connection's open write transaction is that
+   writer here. It is held only around each read, as a short writer would be,
+   so the publication's own pipeline writes are not what it measures. */
+function busyRoleMemory(refusals: number) {
+  const realRead = roleStore.lessonPublicationEnv;
+  // Opens the role memory store first, so the held lock is the only refusal.
+  realRead();
+  let refused = 0;
+  const read = spyOn(roleStore, "lessonPublicationEnv").mockImplementation(() => {
+    if (refused >= refusals) return realRead();
+    const holder = new Database(path.join(publicationState, "state.sqlite"));
+    holder.exec("BEGIN IMMEDIATE");
+    try { return realRead(); } catch (error) { refused++; throw error; }
+    finally { holder.exec("ROLLBACK"); holder.close(); }
+  });
+  return { refused: () => refused, restore: () => read.mockRestore() };
+}
+
+test("publication waits for a role memory store another writer holds briefly, then pushes", async () => {
+  const box = await publishSandbox();
+  const busy = busyRoleMemory(3);
+  setPublicationRoleMemoryWaitMsForTests(20_000);
+  try {
+    const head = await box.commit("accepted.txt", "accepted\n");
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: head });
+    expect(busy.refused()).toBe(3);
+    expect(result).toMatchObject({ ok: true, remote: "published", sha: head });
+    expect(await box.originHead()).toBe(head);
+  } finally {
+    busy.restore();
+    setPublicationRoleMemoryWaitMsForTests(undefined);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a role memory store still busy past the wait is a retryable push that did not land, and the retry pushes", async () => {
+  const box = await publishSandbox();
+  const busy = busyRoleMemory(Number.POSITIVE_INFINITY);
+  setPublicationRoleMemoryWaitMsForTests(300);
+  try {
+    const head = await box.commit("accepted.txt", "accepted\n");
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: head });
+    expect(busy.refused()).toBeGreaterThan(1);
+    expect(result).toMatchObject({ ok: false, outcome: "not-landed",
+      failure: { step: "reading role memory for the publication privacy gate", code: 75, roleMemoryBusy: true } });
+    expect(result.ok ? "" : result.error).toContain("role memory could not be read");
+    expect(result.ok ? "" : result.error).toEndWith("cause: store-busy");
+    expect(recoverablePublication(result as never)).toBe(true);
+    expect(await box.originHead()).toBe("");
+
+    busy.restore();
+    expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: head }))
+      .toMatchObject({ ok: true, remote: "published", sha: head });
+    expect(await box.originHead()).toBe(head);
+  } finally {
+    busy.restore();
+    setPublicationRoleMemoryWaitMsForTests(undefined);
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
 }, 60_000);
 
 test.each(["update", "revert"])("stage reconciliation retains accepted history followed by a builder %s", async (operation) => {
@@ -4193,6 +4456,22 @@ test("post-push settlement contention stays recoverable in the same live Viewer"
   }
 });
 
+test("the Viewer refuses publication with a relative gate lock directory before running commands", async () => {
+  const box = await publishSandbox();
+  const previous = process.env.LLV_GATE_LOCK_DIR;
+  try {
+    const head = await box.commit("stage.txt", "stage work\n");
+    process.env.LLV_GATE_LOCK_DIR = "locks";
+    const exec: ExecPort = () => { throw new Error("publication launched a command"); };
+    expect(await publishPipelineBranch(box.subject, exec, { acceptedSha: head }))
+      .toEqual({ ok: false, error: "LLV_GATE_LOCK_DIR must be an absolute path" });
+  } finally {
+    if (previous === undefined) delete process.env.LLV_GATE_LOCK_DIR;
+    else process.env.LLV_GATE_LOCK_DIR = previous;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
 test("the publication's dependency install and its push run without the Viewer's own settings", async () => {
   const box = (await publishSandbox());
   // What the live Viewer carries: its language parked five lanes on 2026-10-04.
@@ -4274,7 +4553,7 @@ test("publishPipelineBranch refuses a dirty worktree and preserves the uncommitt
 
     expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: passed })).toEqual({
       ok: false,
-      error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying review",
+      error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying",
     });
     expect((await git(box.subject.worktreeDir, "status", "--porcelain"))).toBe("?? in-progress.txt");
     expect(fs.readFileSync(path.join(box.subject.worktreeDir, "in-progress.txt"), "utf8")).toBe("unfinished\n");

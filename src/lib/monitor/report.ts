@@ -1,3 +1,4 @@
+import { seatTextLink } from "@/lib/orchestrator/seatText";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
 import { autonomyMandate, type AutonomySetting } from "./autonomy";
@@ -149,9 +150,26 @@ const SEAT_TICK_MESSAGE_LIMIT = 4_000;
  * newline below is the break the single join supplied, and the `trimStart` and
  * `trimEnd` are between them the one `trim` that join's result was given.
  */
-function boundedSeatTickMessage(dynamic: readonly string[], reserved: readonly string[], extra = 0): string {
+function boundedSeatTickMessage(dynamic: readonly string[], reserved: readonly string[], extra = 0,
+  messages?: { start: number; items: readonly SeatTickItem[] }): string {
   const tail = `\n${redactMonitorText(reserved.join("\n")).trimEnd()}`;
   const budget = Math.max(SEAT_TICK_MESSAGE_LIMIT + extra - tail.length, 0);
+  if (messages?.items.length) {
+    // agendaWake places one contiguous message page after priority signals.
+    // Reserve its first whole bullet even when standing instructions leave
+    // less room. Further messages stay pending until a whole bullet fits.
+    const { start, items } = messages;
+    let head = redactMonitorText(dynamic.slice(0, start).join("\n")).trimStart();
+    for (const [index, item] of items.entries()) {
+      const line = renderedSeatTickBullet(item);
+      if (index && head.length + 1 + line.length > budget) return head + tail;
+      head += "\n" + line;
+    }
+    const rest = redactMonitorText(dynamic.slice(start + items.length).join("\n"));
+    const left = budget - head.length - 1;
+    if (left <= 0) return head + tail;
+    return head + "\n" + (rest.length <= left ? rest : rest.slice(0, left - 1).trimEnd() + "…") + tail;
+  }
   const head = redactMonitorText(dynamic.join("\n")).trimStart();
   if (budget === 0) return tail.trimStart();
   return head.length <= budget ? `${head}${tail}` : `${head.slice(0, budget - 1).trimEnd()}…${tail}`;
@@ -183,6 +201,14 @@ export function seatTickBullet(item: SeatTickItem): string {
   const bullet = `- [${item.kind}] ${item.id} — ${item.label}`;
   /* A settled child's own last words (#1881), attached by the controller. */
   return item.finalMessage ? `${bullet}\n  final message: ${item.finalMessage}` : bullet;
+}
+
+/** Redact the quoted body before attaching the trusted absolute file path.
+ * Delivery and credit must agree on both lines, including on replay. */
+export function renderedSeatTickBullet(item: SeatTickItem): string {
+  const line = redactMonitorText(item.manifestLine ?? seatTickBullet(item));
+  const file = item.legatusMessage?.fullTextPath;
+  return file ? line + seatTextLink(file) : line;
 }
 
 function seatTickItemSummary(item: SeatTickItem, limit: number): SeatTickItem {
@@ -318,6 +344,8 @@ export function seatTickWakeMessage(input: {
   operatorInstructions?: string | null;
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
+  /** The operator's orders; like the instructions, never cut. */
+  orders?: readonly string[];
   taskPage?: import("./types").SeatTickTaskPage;
   lanePage?: import("./types").SeatTickLanePage;
   formPage?: import("./types").SeatTickFormPage;
@@ -336,7 +364,7 @@ export function seatTickWakeMessage(input: {
   machine?: string;
 }, reservedAgendaItem?: SeatTickItem): string {
   const added = [...(input.taskPage?.lines.length ? ["", ...input.taskPage.lines] : []), ...(input.lanePage?.lines.length ? ["", ...input.lanePage.lines] : []), ...(input.formPage?.lines.length ? ["", ...input.formPage.lines] : [])];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = input.seatOwnedLanes?.length ? [
     `Seat tick — ${input.project}; ${input.reasons.map(reason => reason.kind).join(", ")}.`,
   ] : [
@@ -356,6 +384,10 @@ export function seatTickWakeMessage(input: {
   const issues = input.issues?.length ? ["", "Open issues:", ...input.issues.map(issue => `- #${issue.number}${proposalObservation(issue, input.snapshotAt)} ${issue.title} [${issue.labels.join(", ")}]`)] : [];
   // Owed agenda items take space before the optional proposal page. Cached
   // observation labels must never crowd a terminal outcome out of its wake.
+  const messages = {
+    start: lines.length + 2 + input.items.findIndex(item => item.legatusMessage),
+    items: input.items.filter(item => item.legatusMessage),
+  };
   lines.push("", "Items:", ...input.items.map(item => input.compactCatchUpManifest
     ? item.manifestLine ?? `- ${item.kind[0]} ${item.id} ${item.occurredAt ?? "time-unavailable"}`
     : seatTickBullet(item)));
@@ -412,7 +444,7 @@ export function seatTickWakeMessage(input: {
       compactRules ? turboMandate(input.turbo, input.now ?? Date.now(), input.turboUnchanged, undefined, true) : turbo,
       (compactRoster && input.snapshotAt ? ["", `Snapshot at ${input.snapshotAt}. Re-read if delayed.`] : snapshotSection(input.snapshotAt, !!input.workers)),
       (input.reportLines && input.reportLines.length > 0 ? ["", compactLedger ? "Reports:" : "Bridge reports:", ...input.reportLines.map((line) => `- ${line}`)] : []),
-      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview }),
+      seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
       (compactRoster && input.monitorPrompt
       ? ["", autonomyNote || input.monitorPromptUnchanged
         ? "Standing monitor note: seat_tick_settings verbose:true."
@@ -459,11 +491,11 @@ export function seatTickWakeMessage(input: {
       const tail = compact ? reservation(true, compactRules) : reserved;
       const roster = seatOwnedLaneSection(input.seatOwnedLanes, input.now ?? Date.now(),
         SEAT_TICK_MESSAGE_LIMIT + extra - redactMonitorText(tail.join("\n")).trimEnd().length - headBudget - 2, compact);
-      if (roster) return boundedSeatTickMessage(lines, [...roster, ...tail], extra);
+      if (roster) return boundedSeatTickMessage(lines, [...roster, ...tail], extra, messages);
     }
     throw new Error("seat-owned lane roster and first detail exceed wake budget after compaction");
   }
-  return boundedSeatTickMessage(lines, reserved, extra);
+  return boundedSeatTickMessage(lines, reserved, extra, messages);
 }
 
 /** A retry must make agenda progress even while a large report ledger stays
@@ -601,6 +633,8 @@ export function seatTickProposalMessage(input: {
   operatorInstructions?: string | null;
   instructionLines?: SeatTickInstructionLine[];
   instructionReview?: string;
+  /** The operator's orders; like the instructions, never cut. */
+  orders?: readonly string[];
   formPage?: import("./types").SeatTickFormPage;
   /** The project's own monitor prompt (#1280), or nothing. The proposal slot is
       a scheduler-fired wake like any other, so a note about what this project's
@@ -615,7 +649,7 @@ export function seatTickProposalMessage(input: {
   mandateCarriesContract?: boolean;
 }): string {
   const added = input.formPage?.lines.length ? ["", ...input.formPage.lines] : [];
-  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0);
+  const extra = (added.length ? redactMonitorText(added.join("\n")).length + 1 : 0) + (input.instructionReview ? input.instructionReview.length + 2 : 0) + (input.orders?.length ? redactMonitorText(input.orders.join("\n")).length + 2 : 0);
   const lines = [
     `Seat tick — ${input.project}. No lane is open and no board task is waiting, and the proposal slot is due.`,
     "",
@@ -640,7 +674,7 @@ export function seatTickProposalMessage(input: {
     "Rank by what actually matters now: what is blocking, what is cheap and finishes something, what has been waiting longest.",
     `Put this exact line at the foot of the card so the next tick recognizes it: ${MONITOR_REF_PREFIX} ${seatTickProposalRef(input.slot)}`,
     "Open no GitHub issue and start no pipeline from this — the operator moves a card to assigned when they want it, and the next tick starts it.",
-    ...seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview }),
+    ...seatTickInstructionSections({ reason: input.operatorInstructions ?? null, instructionLines: input.instructionLines, instructionReview: input.instructionReview, orders: input.orders }),
     ...seatTickPromptSection(input.monitorPrompt, input.monitorPromptUnchanged === true, SEAT_TICK_PROMPT_PREVIEW_LIMIT, !!input.workers),
     ...workerSection(input.workers),
     ...seatTickContractLines(input.mandateCarriesContract === true),

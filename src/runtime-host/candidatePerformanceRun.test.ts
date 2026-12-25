@@ -65,7 +65,22 @@ test.skipIf(process.env.LLV_CANDIDATE_PERFORMANCE_FULL !== "1")("the candidate g
 }, 600_000);
 
 test("an induced slow candidate is refused and keeps duration observations as warnings", async () => {
-  const { code, report } = await runGate(["--scale", "0.1", "--induce-slow-ms", "600"]);
+  const { code, report, stdout } = await runGate(
+    ["--scale", "0.1", "--induce-slow-ms", "600"], { LLV_CANDIDATE_PERFORMANCE_PROGRESS: "1" },
+  );
+  const lines = stdout.split("\n");
+  const census = lines.indexOf("[candidate performance] phase pre-upgrade delivery census");
+  const startup = lines.indexOf("[candidate performance] phase start runtime host");
+  expect(census).toBeGreaterThan(0);
+  expect(startup).toBeGreaterThan(census);
+  const prefix = "[candidate performance] partial load ";
+  const checkpoint = lines[census + 1]!;
+  expect(checkpoint).toStartWith(prefix);
+  const load = JSON.parse(checkpoint.slice(prefix.length)) as { partial: boolean; samples: number };
+  expect(load.partial).toBe(true);
+  expect(report.load).toBeDefined();
+  expect(report.load).not.toHaveProperty("partial");
+  expect(report.load!.samples).toBeGreaterThan(load.samples);
   expect(code).toBe(1);
   expect(report.ok).toBe(false);
   expect(report.inducedDelayMs).toBe(600);

@@ -284,6 +284,34 @@ test("an original answer racing recovery admission settles even after that recov
   expect(next.sent[0]!.clientMessageId).not.toStartWith("seat-response-");
 });
 
+for (const answered of [false, true]) test(`a queued wake lands beside a fresh worker ask without a spurious dispatch refusal (answered=${answered})`, async () => {
+  const wake = outstandingWake({ preparedAt: new Date(NOW - 5 * MINUTE).toISOString(), dispatch: { state: "returned", token: "queued" } });
+  const rig = harness({ state: { ...OVERDUE, outstandingWake: wake } });
+  const sources = rig.deps.sources!;
+  sources.wakeState = async pending => pending.clientMessageId === wake.clientMessageId ? "landed" : "absent";
+  sources.workerAsks = async () => [{ id: "build", key: "build:decision", label: "Resolve a failed build", sinceMs: NOW - MINUTE }];
+  sources.wakeResponse = async row => {
+    expect(row.clientMessageId).toBe(wake.clientMessageId);
+    return { answered };
+  };
+  const result = await runSeatTickCheck(PROJECT, rig.deps);
+  expect(rig.journal.some(record => record.verdict === "landed")).toBe(true);
+  expect(rig.deps.readState!(PROJECT).outstandingWake).toBeNull();
+  if (!answered) {
+    expect(result).toMatchObject({ verdict: "refused", delivery: null });
+    expect(rig.sent).toHaveLength(0);
+    expect(rig.deps.readState!(PROJECT).wakeResponse?.clientMessageId).toBe(wake.clientMessageId);
+    sources.now = () => NOW + 5 * MINUTE;
+    sources.wakeResponse = async () => ({ answered: true });
+    await runSeatTickCheck(PROJECT, rig.deps);
+  }
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.deps.readState!(PROJECT).lastWakeReasons).toContain("worker-ask");
+  const sentKey = rig.sent[0]!.clientMessageId;
+  expect(sentKey).toBeString();
+  expect(sentKey).toBe(rig.deps.readState!(PROJECT).wakeResponse?.clientMessageId);
+});
+
 test("an authoritative seat quota obligation withholds ordinary agenda delivery", async () => {
   const rig = harness({ pipelines: OPEN_LANE });
   let checked = 0;
@@ -334,6 +362,45 @@ test("a stall on the twelfth of twelve running children is reported within two s
   /* Each check has one seat probe and the unchanged eight-child window. */
   for (const rig of [first, second, third]) expect(rig.liveness).toHaveLength(9);
 });
+
+test("a cold transcript recheck leaves room for all twenty ready outcomes", async () => {
+  const { gatherSeatTickInput } = await import("./seatTickSources");
+  const fixture = childFixture("ready-reserve");
+  fixture.seed({ lastWakeAt: ago(fixture, 1) });
+  const rig = childRig(fixture);
+  const gather = () => gatherSeatTickInput(fixture.project, fixture.row(), DEFAULT_SEAT_TICK_POLICY, rig.deps.sources!);
+  const accounting = new SeatTickAccounting(`${fixture.stateFile}.sqlite`, fixture.project);
+  const spawnChild = (transcript: "rooted" | "missing") =>
+    fixture.spawn({ title: "finished worker", turn: "terminal", terminalAt: ago(fixture, 5), transcript });
+  const ready = Array.from({ length: 20 }, () => spawnChild("rooted"));
+  await gather();
+  // One readable transcript and nineteen rechecks use 39 rows. The last
+  // child needs a second read just as the ready page needs its first row.
+  const cold = [spawnChild("rooted"), ...Array.from({ length: 20 }, () => spawnChild("missing"))];
+  await gather();
+  await gather();
+  const children = accounting.page("child", 41).filter(row => row.kind === "child");
+  const ordered = [...cold, ...ready].map(({ id }) => children.find(c => c.input.conversationId === id)!);
+  accounting.rotateCold(ordered);
+  const deferred = ordered[cold.length - 1]!;
+  const ticket = accounting.pollPage(cold.length).at(-1)!;
+  const projected: string[] = [];
+  const pageChildren = fixture.registry.pageSeatChildren.bind(fixture.registry);
+  fixture.registry.pageSeatChildren = (...args) => {
+    const page = pageChildren(...args);
+    projected.push(...(page?.keys ?? []));
+    return page;
+  };
+  const result = await gather();
+  expect(result.childrenUnavailable).toBeNull();
+  expect(result.children.map(child => child.conversationId).sort()).toEqual(ready.map(child => child.id).sort());
+  expect(projected.length).toBeLessThanOrEqual(60);
+  expect(accounting.pollPage(1)[0]?.key).toBe(ticket.key);
+  projected.length = 0;
+  await gather();
+  expect(projected.slice(0, 2)).toEqual([deferred.rowKey, deferred.rowKey]);
+  expect(accounting.get(ticket.key)).toBeNull();
+}, 30_000);
 
 /* A registry without an indexed lineage projection reads the seat and names
    the children as unindexed; the check does not fail (#1465). */
@@ -993,7 +1060,7 @@ test("a retired attempt is asked after on every check and taken back the moment 
   await runSeatTickCheck(PROJECT, taken.deps);
   const revocation = taken.journal.find((line) => line.verdict === "revoked")!;
   expect(revocation).toMatchObject({ seatEpoch: 7, delivery: { clientMessageId: entry.wake.clientMessageId, outcome: "withdrawn" } });
-  expect(taken.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(taken.deps.readState!(PROJECT).retiredWakes).toEqual([]);
 
   /* A holder that cannot answer at all proves nothing either way, so the
      obligation stands and the next check asks again. */
@@ -1053,7 +1120,7 @@ test("a retired attempt the holder affirms it never kept is released unsent, nev
   const released = rig.journal.find((line) => line.verdict === "revoked")!;
   expect(released).toMatchObject({ seatEpoch: 7, delivery: { clientMessageId: entry.wake.clientMessageId, outcome: "unsent" } });
   expect(released.detail).toContain("never re-dispatched");
-  expect(rig.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(rig.deps.readState!(PROJECT).retiredWakes).toEqual([]);
   /* One wake left this check, and it was not the retired payload. */
   expect(rig.sent).toHaveLength(1);
   expect(rig.sent[0]!.clientMessageId).not.toBe(entry.wake.clientMessageId);
@@ -1096,6 +1163,68 @@ test("a retired attempt outliving the wake interval is carded once, under its ow
   expect(rig.cards[0]!.card.detail).toContain("never re-sent");
   expect(rig.cards[0]!.card.detail).toContain("no longer holds back this project's wakes");
   expect(rig.written.at(-1)!.retiredWakes).toEqual([entry]);
+});
+
+/** Twenty attempts retired `days` ago, each answered only by a slow read. */
+function slowRetirements(days: number, wakeState: "unknown" | "retained" = "unknown") {
+  const seat = { conversationId: SUCCESSOR, seatEpoch: 8, path: null };
+  const at = (n: number) => new Date(NOW - days * 24 * 60 * MINUTE - (20 - n) * MINUTE).toISOString();
+  const entries = Array.from({ length: 20 }, (_, n) => ({ ...retiredEntry({ clientMessageId: `retired-${n}`, preparedAt: at(n) }), retiredAt: at(n) }));
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "slow-retired-")), "state.json");
+  writeSeatTickState(PROJECT, { ...emptySeatTickState(), ...OVERDUE, seatEpoch: 8, retiredWakes: entries }, stateFile);
+  const asked: string[] = [];
+  /* A fresh controller per check, so nothing about the rotation is remembered in a process. */
+  const check = async (minutes: number, readMs = 5_000) => {
+    const rig = harness({ seat, pipelines: OPEN_LANE, stateFile, now: NOW + minutes * MINUTE, wakeState, withdrawal: "too-late" });
+    let clock = 0, next = 0;
+    const timers = new Map<number, { at: number; run: () => void }>();
+    Object.assign(rig.deps, { workBudgetMs: 75_000, workClock: () => clock, workScheduler: {
+      setTimeout: (run: () => void, delay: number) => { timers.set(++next, { at: clock + delay, run }); return next; },
+      clearTimeout: (id: number) => { timers.delete(id); },
+    } });
+    const answer = rig.deps.sources!.wakeState;
+    rig.deps.sources!.wakeState = async wake => {
+      asked.push(wake.clientMessageId);
+      clock += readMs;
+      for (const [id, timer] of timers) if (timer.at <= clock) { timers.delete(id); timer.run(); }
+      return answer(wake);
+    };
+    const record = await runSeatTickCheck(PROJECT, rig.deps);
+    return { rig, record, clock };
+  };
+  return { asked, check, row: () => readSeatTickState(PROJECT, stateFile) };
+}
+
+test("twenty old retired wakes with slow evidence reads neither stop the interval wake nor starve one another", async () => {
+  const f = slowRetirements(2);
+  const first = await f.check(0);
+  expect(first.record).toMatchObject({ verdict: "wake", delivery: { outcome: "delivered" } });
+  expect(first.rig.sent).toHaveLength(1);
+  expect(first.clock).toBeLessThanOrEqual(20_000);
+  for (let pass = 1; pass < 10; pass++) expect((await f.check(pass * 5)).record?.verdict).not.toBe("error");
+  expect(new Set(f.asked).size).toBe(20);
+  // Silence ended none of them.
+  expect(f.row().retiredWakes).toHaveLength(20);
+});
+
+test("a retired wake whose read outlasts its share gives way to the next one", async () => {
+  const f = slowRetirements(2);
+  for (let pass = 0; pass < 4; pass++) expect((await f.check(pass * 5, 40_000)).record?.verdict).not.toBe("error");
+  expect(f.asked).toEqual(["retired-0", "retired-1", "retired-2", "retired-3"]);
+  expect(f.row().retiredWakes).toHaveLength(20);
+});
+
+test("a retired wake past the retention age is released on that rule in the journal, unless its holder still has it", async () => {
+  const f = slowRetirements(8);
+  const lines: SeatTickRunRecord[] = [];
+  for (let pass = 0; pass < 10; pass++) lines.push(...(await f.check(pass * 5)).rig.journal);
+  expect(f.row().retiredWakes).toEqual([]);
+  const released = lines.filter(line => line.delivery?.outcome === "retention-expired");
+  expect(released).toHaveLength(20);
+  expect(released.every(line => line.verdict === "retired" && line.detail!.includes("whether it arrived stays unknown"))).toBe(true);
+  const held = slowRetirements(8, "retained");
+  await held.check(0);
+  expect(held.row().retiredWakes).toHaveLength(20);
 });
 
 /* The bound. A row that has reached it refuses to retire another attempt and
@@ -1268,7 +1397,7 @@ test("the retired release on affirmed absence turns on the transport call, never
     });
     await runSeatTickCheck(PROJECT, rig.deps);
     const unsent = rig.journal.find((line) => line.delivery?.clientMessageId === entry.wake.clientMessageId && line.delivery.outcome === "unsent");
-    expect([name, rig.written.at(-1)!.retiredWakes.length]).toEqual([name, released ? 0 : 1]);
+    expect([name, rig.deps.readState!(PROJECT).retiredWakes.length]).toEqual([name, released ? 0 : 1]);
     expect([name, unsent !== undefined]).toEqual([name, released]);
     /* Released or kept, the payload never goes out again under any key. */
     expect(rig.sent).toEqual([]);
@@ -1294,7 +1423,7 @@ test("a retired attempt the holder proves it never delivered is ended, and one i
   const line = ended.journal.find((entry) => entry.delivery?.clientMessageId === dropped.wake.clientMessageId)!;
   expect(line).toMatchObject({ verdict: "dropped", seatEpoch: 7, delivery: { outcome: "dropped" } });
   expect(line.detail).toContain("remain owed");
-  expect(ended.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(ended.deps.readState!(PROJECT).retiredWakes).toEqual([]);
   expect(ended.written.at(-1)!.eventsThrough).toBe(12);
   expect(ended.written.at(-1)!.lastWakeAt).toBe(RECENT.lastWakeAt);
   expect(ended.sent).toEqual([]);
@@ -1887,7 +2016,7 @@ test("a wake retired on its age is taken back out of the queue that still holds 
   const revocation = taken.journal.find((line) => line.verdict === "revoked")!;
   expect(revocation).toMatchObject({ delivery: { clientMessageId: aged.wake.clientMessageId, outcome: "withdrawn" } });
   expect(revocation.detail).toContain("retired unresolved on its age bound was taken out of the queue holding it");
-  expect(taken.written.at(-1)!.retiredWakes).toEqual([]);
+  expect(taken.deps.readState!(PROJECT).retiredWakes).toEqual([]);
   /* And it is never sent again under its own key, whatever the holder answered. */
   expect(taken.sent.map((message) => message.clientMessageId)).not.toContain(aged.wake.clientMessageId);
 

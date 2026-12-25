@@ -12,8 +12,13 @@ import { internalServiceHeaders } from "@/lib/agent/callerClaims";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { readSpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
-import { executeSpawnRequest, type SpawnCommandDependencies } from "@/lib/agent/spawnCommand";
+import { executeSpawnRequest, fenceSpawnAdmissionRejection, type SpawnCommandDependencies } from "@/lib/agent/spawnCommand";
+import { AccountAdmissionChangedError } from "@/lib/accounts/accountMutation";
 import { resolveSpawnLineage } from "@/lib/agent/spawnParent";
+import { classifySpawnResponse } from "@/components/draftSpawn";
+import { soloBrowserSession } from "@/lib/agent/operatorSession";
+import { executeOrchestratorSeatRequest } from "@/lib/orchestrator/seatCommand";
+import { orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { projectForCwd } from "@/lib/scanner/describe";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -778,6 +783,250 @@ test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "au
     const recovered = await tools.spawn_agent!.recover(binding, { legacy: false, args: field === "prompt" ? { ...args, prompt: "different" } : args });
     const reason = field === "requester proof" || field === "historical parent" ? "owner" : field;
     expect(recovered).toMatchObject({ outcome: "unknown", ids: {}, reason: expect.stringContaining(reason), facts: { nextAction: "correct-request" } });
+  } finally {
+    registry.close();
+  }
+});
+
+/* An MCP launch the route refuses for a changed account before it reserves
+   anything has no receipt. The refusal writes the request-bound fence, so
+   recovery proves non-execution instead of answering unknown for ever; a live
+   admission still reads unknown, and the original request arriving late after
+   the fence reserves nothing. */
+function accountChangeHarness(name: string) {
+  const cwd = fs.mkdtempSync(path.join(sandbox, `${name}-`));
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const state = { accountChanged: true, dispatches: 0, launches: 0 };
+  // Holds the next admission just before it reserves, while the claim is live.
+  let gate: { reached: () => void; released: Promise<void> } | null = null;
+  const dependencies: SpawnCommandDependencies = {
+    ...spawnDependencies(registry, cwd),
+    spawnStructuredConversation: async () => {
+      state.launches += 1;
+      throw new Error("the refused launch must not reach structured launch");
+    },
+    prepareAccountAdmission: async () => {
+      const current = gate;
+      gate = null;
+      if (current) {
+        current.reached();
+        await current.released;
+      }
+      return () => {};
+    },
+    assertAccountAdmission: () => {
+      if (state.accountChanged) throw new AccountAdmissionChangedError();
+    },
+  };
+  const dispatched: { body: string; headers: Headers }[] = [];
+  const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: async request => {
+    if (new URL(request.url).pathname !== "/api/spawn") return new Response(null, { status: 404 });
+    state.dispatches += 1;
+    dispatched.push({ body: await request.clone().text(), headers: new Headers(request.headers) });
+    return executeSpawnRequest(new NextRequest(request), dependencies);
+  } });
+  const previousControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  process.env.LLV_VIEWER_CONTROL_URL = viewer.url.origin;
+  const requester = registry.ensureConversation("codex", path.join(cwd, "requester.jsonl"), null);
+  const parent = registry.ensureConversation("codex", path.join(cwd, "parent.jsonl"), null);
+  const domain: ViewerMcpDomainDependencies = {
+    ...domainDependencies(registry),
+    attentionAuthority: () => ({ kind: "root", conversationId: requester.id }),
+    recoveryPredecessors: () => [],
+  };
+  const live = service(registry, new MemoryMcpReceiptStore(), productionViewerControlDependencies(), domain);
+  const args = {
+    clientRequestId: `${name}-request`, engine: "codex", cwd, prompt: "Inspect the export result",
+    title: "Export result review", notifyLauncher: false, parentConversationId: parent.id,
+  };
+  const downstreamKey = "mcp_spawn_" + crypto.createHash("sha256").update(args.clientRequestId).digest("hex");
+  return {
+    registry, dependencies, state, dispatched, live, args, downstreamKey,
+    hold: () => {
+      let reached!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>(resolve => { reached = resolve; });
+      gate = { reached, released: new Promise<void>(resolve => { release = resolve; }) };
+      return { entered, release };
+    },
+    close: () => {
+      viewer.stop(true);
+      if (previousControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+      else process.env.LLV_VIEWER_CONTROL_URL = previousControlUrl;
+      registry.close();
+    },
+  };
+}
+
+test("an MCP launch refused for a changed account before its receipt recovers as not executed, resend safe", async () => {
+  const harness = accountChangeHarness("account-changed");
+  try {
+    const notExecuted = {
+      ok: false, code: "not_executed", retryable: true,
+      details: { outcome: "not-executed", evidence: "spawn-admission-fence", nextAction: "new-request-permitted" },
+    };
+    expect(await harness.live.callTool("spawn_agent", harness.args)).toMatchObject({ ...notExecuted, replayed: false });
+    expect(harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)).toBeNull();
+    expect(readSpawnAdmissionFence(harness.downstreamKey)).toMatchObject({
+      status: 409, error: expect.stringContaining("The account changed while preparing the launch"),
+    });
+    for (const recoveryOnly of [true, false]) {
+      expect(await harness.live.callTool("spawn_agent", { ...harness.args, recoveryOnly })).toMatchObject({ ...notExecuted, replayed: true });
+    }
+    expect(harness.state).toEqual({ accountChanged: true, dispatches: 1, launches: 0 });
+
+    // The account settles; a new request is admitted under its own key.
+    harness.state.accountChanged = false;
+    const resent = await harness.live.callTool("spawn_agent", { ...harness.args, clientRequestId: "account-changed-resend" });
+    expect(resent).toMatchObject({ ok: true, replayed: false });
+    expect(harness.state.dispatches).toBe(2);
+    expect(harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)).toBeNull();
+  } finally {
+    harness.close();
+  }
+});
+
+test("a live in-flight MCP launch admission still recovers as unknown and writes no fence", async () => {
+  const harness = accountChangeHarness("account-in-flight");
+  try {
+    const admission = harness.hold();
+    const original = harness.live.callTool("spawn_agent", harness.args);
+    await admission.entered;
+    const lookup = await harness.live.callTool("spawn_agent", { ...harness.args, recoveryOnly: true });
+    expect(lookup).toMatchObject({ ok: false, code: "outcome_unknown", details: { outcome: "unknown", nextAction: "original-key-lookup" } });
+    expect(readSpawnAdmissionFence(harness.downstreamKey)).toBeNull();
+    expect(harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)).toBeNull();
+
+    // The admission was still live: it may reserve and launch after the lookup.
+    harness.state.accountChanged = false;
+    admission.release();
+    expect(await original).toMatchObject({ ok: true, replayed: false });
+    expect(harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)).not.toBeNull();
+    expect(readSpawnAdmissionFence(harness.downstreamKey)).toBeNull();
+    expect(harness.state.dispatches).toBe(1);
+  } finally {
+    harness.close();
+  }
+});
+
+test("the account-change fence refuses a late reservation, and a reservation that won first keeps the key", async () => {
+  const harness = accountChangeHarness("account-late-receipt");
+  try {
+    expect(await harness.live.callTool("spawn_agent", harness.args)).toMatchObject({ ok: false, code: "not_executed" });
+    const original = harness.dispatched[0]!;
+    // The original request delivered again after the fence, with the account settled.
+    harness.state.accountChanged = false;
+    const late = await executeSpawnRequest(new NextRequest("http://127.0.0.1:8898/api/spawn", {
+      method: "POST", headers: original.headers, body: original.body,
+    }), harness.dependencies);
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ code: "spawn_admission_refused" });
+    expect(harness.registry.spawnReceiptForClientAttempt(harness.downstreamKey)).toBeNull();
+    expect(harness.state.launches).toBe(0);
+
+    // The other order: a receipt that holds the key first is never fenced.
+    harness.state.accountChanged = false;
+    const admitted = { ...harness.args, clientRequestId: "account-late-receipt-admitted" };
+    expect(await harness.live.callTool("spawn_agent", admitted)).toMatchObject({ ok: true });
+    const admittedKey = "mcp_spawn_" + crypto.createHash("sha256").update(admitted.clientRequestId).digest("hex");
+    const admittedBody = JSON.parse(harness.dispatched[1]!.body) as Record<string, unknown>;
+    expect(admittedBody.clientAttemptId).toBe(admittedKey);
+    expect(await fenceSpawnAdmissionRejection(admittedBody, 409, "late account refusal", { registry: () => harness.registry }))
+      .toMatchObject({ kind: "existing-receipt" });
+    expect(readSpawnAdmissionFence(admittedKey)).toBeNull();
+  } finally {
+    harness.close();
+  }
+});
+
+test.each([undefined, "builder"])("a launch refused for a broken .git answers not executed with the repair, and a retry after it launches (role=%p)", async (role) => {
+  const harness = accountChangeHarness(`broken-git-${role ?? "plain"}`);
+  try {
+    harness.state.accountChanged = false;
+    const args = { ...harness.args, ...(role ? { role } : {}) };
+    const gitDir = path.join(args.cwd, ".git");
+    fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+    fs.writeFileSync(path.join(gitDir, "refs", "heads", "main"), "a".repeat(40));
+    const refused = await harness.live.callTool("spawn_agent", args);
+    expect(refused).toMatchObject({
+      ok: false, code: "not_executed", retryable: true, replayed: false,
+      details: { outcome: "not-executed", evidence: "spawn-admission-fence", nextAction: "new-request-permitted" },
+    });
+    expect(JSON.stringify(refused)).toContain(`mv '${gitDir}' '${args.cwd}.git-backup'`);
+    expect(JSON.stringify(refused)).not.toContain("execution remains possible");
+    expect(harness.registry.readOnlySnapshot().receipts).toEqual({});
+    expect(await harness.live.callTool("spawn_agent", { ...args, recoveryOnly: true })).toMatchObject({ code: "not_executed", replayed: true });
+    expect(harness.state).toMatchObject({ dispatches: 1, launches: 0 });
+
+    // The refused request arriving late reserves nothing, even once repaired.
+    fs.rmSync(path.join(gitDir, "refs", "heads", "main"));
+    const late = await executeSpawnRequest(new NextRequest("http://127.0.0.1:8898/api/spawn", {
+      method: "POST", headers: harness.dispatched[0]!.headers, body: harness.dispatched[0]!.body,
+    }), harness.dependencies);
+    expect(late.status).toBe(422);
+    expect(harness.registry.readOnlySnapshot().receipts).toEqual({});
+
+    // The folder now holds an unfinished .git, which a new request launches in.
+    expect(await harness.live.callTool("spawn_agent", { ...args, clientRequestId: `broken-git-retry-${role ?? "plain"}` }))
+      .toMatchObject({ ok: true, replayed: false });
+    expect(Object.keys(harness.registry.readOnlySnapshot().receipts)).toHaveLength(1);
+  } finally {
+    harness.close();
+  }
+});
+
+test("a caller that replays its own attempt key keeps the key after a broken .git refusal", async () => {
+  const cwd = fs.mkdtempSync(path.join(sandbox, "broken-git-replay-"));
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  try {
+    fs.writeFileSync(path.join(cwd, ".git"), "gitdir: /nonexistent/worktrees/gone\n");
+    const body = { engine: "codex", cwd, prompt: "Inspect the export result", title: "Export result review", clientAttemptId: "broken_git_direct_replay" };
+    const refused = await executeSpawnRequest(routeRequest("/api/spawn", body), spawnDependencies(registry, cwd));
+    expect(refused.status).toBe(422);
+    const answer = await refused.json();
+    expect(answer.error).toContain(cwd);
+    // The new-agent card keeps its draft and offers the launch again.
+    expect(classifySpawnResponse(refused.status, refused.ok, answer)).toEqual({ kind: "failed-preflight", message: answer.error });
+    expect(readSpawnAdmissionFence(body.clientAttemptId)).toBeNull();
+    fs.rmSync(path.join(cwd, ".git"));
+    expect((await executeSpawnRequest(routeRequest("/api/spawn", body), spawnDependencies(registry, cwd))).status).toBe(202);
+  } finally {
+    registry.close();
+  }
+});
+
+test("a seat launches in a folder with an unfinished .git, and a broken one is refused as not started", async () => {
+  const cwd = fs.mkdtempSync(path.join(sandbox, "seat-git-"));
+  const registry = new AgentRegistry(path.join(sandbox, "seat-git-registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const designate = (project: string, clientRequestId: string) => executeOrchestratorSeatRequest(
+    { project, mandate: "Run the board.", clientRequestId, engine: "claude", model: "opus", cwd },
+    {
+      resolveProject: name => ({ project: name, displayName: name }),
+      spawn: async body => {
+        const response = await executeSpawnRequest(new NextRequest("http://127.0.0.1/api/spawn", {
+          method: "POST", headers: { origin: "http://127.0.0.1", host: "127.0.0.1", "sec-fetch-site": "same-origin",
+            cookie: `llv_operator=${soloBrowserSession()}`, "content-type": "application/json" }, body: JSON.stringify(body),
+        }), spawnDependencies(registry, cwd));
+        return { status: response.status, body: await response.json() };
+      },
+      deliver: async () => ({ ok: true, outcome: "delivered" }), conversationTarget: () => null,
+      summarizeHandoffs: async () => ({ kind: "fallback", reason: "unavailable" }),
+      launchSettlement: () => ({ kind: "unknown" }), stampRegistryIdentity: () => {},
+      runtimeIdentity: () => ({ engine: "claude", model: "opus" }), resolvedConversation: () => null,
+      now: () => "2026-12-24T09:00:00.000Z",
+    });
+  try {
+    const ref = path.join(cwd, ".git", "refs", "heads", "main");
+    fs.mkdirSync(path.dirname(ref), { recursive: true });
+    fs.writeFileSync(ref, "a".repeat(40));
+    expect(await designate("broken-git", "seat_broken_git"))
+      .toMatchObject({ status: 422, body: { admission: "refused", error: expect.stringContaining(`mv '${path.join(cwd, ".git")}'`) } });
+    expect(registry.readOnlySnapshot().receipts).toEqual({});
+
+    fs.rmSync(ref);
+    expect((await designate("unfinished-git", "seat_unfinished_git")).status).toBe(202);
+    expect(orchestratorSeatFor("unfinished-git").active?.conversationId)
+      .toBe(registry.spawnReceiptForClientAttempt("seat_unfinished_git")!.conversationId);
   } finally {
     registry.close();
   }

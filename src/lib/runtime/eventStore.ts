@@ -1,5 +1,5 @@
 import { recordNativeTiming } from "./attemptTiming";
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { validCodexRequestReceipt } from "./codexRequestReceipt";
 import fs from "node:fs";
@@ -23,6 +23,24 @@ export interface RuntimeEventStore {
   ledgerPath?(threadId: string): string;
   /** Drop any cached copy/tail for this thread so the next read reloads from disk. */
   invalidate?(threadId: string): void;
+  /**
+   * Optional. Reads the ledger as `load` does, keeps no parsed copy of it, and
+   * pins what was read: its complete bytes by digest, and the append tail those
+   * bytes imply. Until `unpin`, an append refuses a file that no longer starts
+   * with the pinned bytes, and never creates a ledger that was pinned with
+   * records. A caller that must bound a wait by this is not charged a second
+   * read of a long history.
+   */
+  loadPinned?(threadId: string): RuntimeEvent[];
+  /** Write a bounded discovery suffix under one prefix check and one fsync. */
+  appendPinnedBatch?(threadId: string, events: readonly RuntimeEvent[]): void;
+  /**
+   * Optional, with `loadPinned`. Throws unless the file is exactly the pinned
+   * bytes followed by the records this store appended since, byte for byte.
+   */
+  verifyPinned?(threadId: string): void;
+  /** Optional, with `loadPinned`. Ends the pin; the append tail stays. */
+  unpin?(threadId: string): void;
 }
 
 export interface RuntimeEventCursorRecoveryDiagnostic {
@@ -207,6 +225,21 @@ function validEvent(value: unknown): value is RuntimeEvent {
     default:
       return false;
   }
+}
+
+/**
+ * Streamed text and usage snapshots are not worth a disk sync each. The write
+ * reaches the kernel either way, so a process crash loses nothing. A power loss
+ * can drop such records only from the end of the file, after the last synced
+ * record, because the next synced record carries every earlier byte of the file
+ * with it. The completed item repeats the streamed text and is synced, a usage
+ * snapshot is superseded by the next one, and a registry cursor ahead of the
+ * shortened ledger resumes from the ledger ({@link reconcileRuntimeEventCursor}).
+ * A delta that carries a silence receipt is evidence of its own and stays synced,
+ * as does every turn, item, attention, status, voice and queue record.
+ */
+function requiresDiskSync(event: RuntimeEvent): boolean {
+  return event.kind === "delta" ? event.codexSilence !== undefined : event.kind !== "limits";
 }
 
 /** Bytes per backwards step while looking for a record boundary. This bounds
@@ -822,6 +855,103 @@ export async function readRuntimeEventPage(threadId: string, position: RuntimeEv
   } finally { await handle.close(); }
 }
 
+/** What `loadPinned` fixed: the ledger's bytes, then only this store's own appends. */
+type LedgerPin = {
+  /** Sequence of the last pinned record; zero when the ledger held none. */
+  tailSeq: number;
+  /** Sequence of the last pinned or appended record. */
+  lastSeq: number;
+  prefixBytes: number;
+  prefixDigest: string;
+  /** Digest of the first and last bytes of the prefix: what an append reads back between full proofs. */
+  prefixProbe: string;
+  appendedBytes: number;
+  /** Running digest of the lines appended since the pin; never finalized, only copied. */
+  appended: Hash;
+};
+
+/** The durable tail this store owns for a ledger, under the file identity it was recorded at. */
+type LedgerTail = {
+  lastSeq: number;
+  bytes: number;
+  identity: LedgerIdentity;
+  /**
+   * The identity was taken so soon after the file was last modified that a
+   * same-size rewrite could share its timestamps, so it does not prove the
+   * bytes before it unchanged. Only meaningful while the ledger is pinned.
+   */
+  racy?: boolean;
+  /**
+   * This store's own pinned append recorded the identity, starting from a prefix
+   * that was proven. A later append then reads back the prefix's probe and the
+   * size instead of digesting the whole prefix again; the digest is taken when
+   * the pin is settled, and by any append that finds the identity changed.
+   */
+  own?: boolean;
+};
+
+/** A file modified this recently may share its timestamps with a later rewrite. */
+const PINNED_RACY_MS = 100;
+const DIGEST_CHUNK_BYTES = 1024 * 1024;
+const PROBE_BYTES = 64 * 1024;
+/* The pin detects a ledger another writer rewrote or extended, not a forged one: it hashes
+   the whole prefix at the pin and again at the settle, and a startup reads a ledger that can
+   hold hundreds of megabytes on the shared event loop. SHA-1 does that in a third of
+   the time SHA-256 takes here, and collision resistance protects nothing in this proof. */
+const pinHash = () => createHash("sha1");
+
+/** The ranges an append reads back from a prefix: its first and its last bytes. */
+function probeRanges(length: number): Array<[number, number]> {
+  if (length <= 0) return [];
+  const probe = Math.min(PROBE_BYTES, length);
+  return length <= 2 * probe ? [[0, length]] : [[0, probe], [length - probe, probe]];
+}
+
+function probeOfBytes(bytes: Buffer): string {
+  return probeRanges(bytes.length).map(([start, length]) => pinHash().update(bytes.subarray(start, start + length)).digest("hex")).join(":");
+}
+
+function probeOfFile(fd: number, length: number): string | null {
+  const digests: string[] = [];
+  for (const [start, size] of probeRanges(length)) {
+    const digest = digestRange(fd, start, size);
+    if (digest === null) return null;
+    digests.push(digest);
+  }
+  return digests.join(":");
+}
+
+/** Digest of `length` bytes from `start`, or null when the file ends sooner. */
+function digestRange(fd: number, start: number, length: number): string | null {
+  const hash = pinHash();
+  const chunk = Buffer.allocUnsafe(Math.max(1, Math.min(length, DIGEST_CHUNK_BYTES)));
+  for (let done = 0; done < length;) {
+    const read = fs.readSync(fd, chunk, 0, Math.min(chunk.length, length - done), start + done);
+    if (read === 0) return null;
+    hash.update(chunk.subarray(0, read));
+    done += read;
+  }
+  return hash.digest("hex");
+}
+
+const pinnedRecordsLost = (pin: LedgerPin) => new Error(`runtime event ledger lost the records pinned through sequence ${pin.tailSeq}`);
+const pinnedForeignRecords = () => new Error("runtime event ledger holds records this host did not append since it was pinned");
+
+/** The records of a ledger file's text; a torn final record ends them. */
+function parseLedgerContents(contents: string): RuntimeEvent[] {
+  const events: RuntimeEvent[] = [];
+  const lines = contents.split("\n");
+  const hasTerminatingNewline = contents.endsWith("\n");
+  for (const [index, line] of lines.entries()) {
+    if (!line && index === lines.length - 1 && hasTerminatingNewline) continue;
+    if (!line) throw new Error("runtime event ledger contains an empty record");
+    const parsed = parseLedgerEvent(line, index === lines.length - 1 && !hasTerminatingNewline, events.at(-1)?.seq);
+    if (!parsed) break;
+    events.push(parsed);
+  }
+  return events;
+}
+
 export class FileRuntimeEventStore implements RuntimeEventStore {
   /* The structured host claim makes this store the single writer of its
      ledger, so the durable tail (last sequence and byte length) is owned in
@@ -830,7 +960,9 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
      starving snapshot and concurrent admission for the length of a turn. */
   private readonly timingGaps = new Set<string>();
   private timingOverflow = false;
-  private readonly tails = new Map<string, { lastSeq: number; bytes: number; identity: LedgerIdentity }>();
+  private readonly tails = new Map<string, LedgerTail>();
+  /** Ledgers fixed by `loadPinned`, until `unpin`. */
+  private readonly pins = new Map<string, LedgerPin>();
 
   constructor(private readonly directory = statePath("structured-host-events")) {}
 
@@ -841,6 +973,89 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
   invalidate(threadId: string): void {
     this.tails.delete(threadId);
     forgetLedger(this.filename(threadId));
+  }
+
+  /* Reads the file once, as bytes: the digest that fixes them is taken from the
+     same buffer the records are parsed from, so no second pass over a long
+     history is needed to prove it unchanged. The parsed records are returned and
+     never cached. The append tail is kept under the file's stat identity, unless
+     the file was modified so recently that a rewrite could share its timestamps. */
+  loadPinned(threadId: string): RuntimeEvent[] {
+    this.pins.delete(threadId);
+    this.tails.delete(threadId);
+    const filename = this.filename(threadId);
+    forgetLedger(filename);
+    const emptyPin = (): LedgerPin => ({ tailSeq: 0, lastSeq: 0, prefixBytes: 0, prefixDigest: pinHash().digest("hex"),
+      prefixProbe: "", appendedBytes: 0, appended: pinHash() });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let identity: LedgerIdentity;
+      let bytes: Buffer;
+      let observedAt: number;
+      try {
+        const before = ledgerIdentity(fs.statSync(filename));
+        bytes = fs.readFileSync(filename);
+        identity = ledgerIdentity(fs.statSync(filename));
+        observedAt = Date.now();
+        // A writer touched the file while it was read: read it again.
+        if (!sameLedgerIdentity(before, identity)) continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        this.pins.set(threadId, emptyPin());
+        return [];
+      }
+      const events = parseLedgerContents(bytes.toString("utf8"));
+      const tailSeq = events.at(-1)?.seq ?? 0;
+      this.pins.set(threadId, { ...emptyPin(), tailSeq, lastSeq: tailSeq, prefixBytes: bytes.length,
+        prefixDigest: pinHash().update(bytes).digest("hex"), prefixProbe: probeOfBytes(bytes) });
+      const terminated = bytes.length > 0 && bytes[bytes.length - 1] === 0x0a;
+      // An unterminated final record is repaired by the first append's replay.
+      if (terminated && observedAt - identity.mtimeMs >= PINNED_RACY_MS) {
+        this.tails.set(threadId, { lastSeq: tailSeq, bytes: bytes.length, identity, racy: false });
+      }
+      return events;
+    }
+    throw new Error("runtime event ledger kept changing while it was pinned");
+  }
+
+  verifyPinned(threadId: string): void {
+    const pin = this.pins.get(threadId);
+    if (!pin) return;
+    const expected = pin.prefixBytes + pin.appendedBytes;
+    let fd: number;
+    try { fd = fs.openSync(this.filename(threadId), "r"); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT" && expected === 0) return;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") throw pinnedRecordsLost(pin);
+      throw error;
+    }
+    try {
+      const stats = fs.fstatSync(fd);
+      if (stats.size < expected) throw pinnedRecordsLost(pin);
+      if (stats.size > expected) throw pinnedForeignRecords();
+      // What this store appended is small and always read back.
+      if (pin.appendedBytes > 0 && digestRange(fd, pin.prefixBytes, pin.appendedBytes) !== pin.appended.copy().digest("hex")) {
+        throw pinnedForeignRecords();
+      }
+      // The pinned bytes are proven by an unchanged stat identity that was taken
+      // long enough after the file's last change to tell a rewrite apart, and
+      // otherwise by their digest. An identity recorded right after an append
+      // proves nothing about a rewrite in the same clock tick.
+      const tail = this.tails.get(threadId);
+      const identity = ledgerIdentity(stats);
+      const unchanged = tail !== undefined && !tail.racy && tail.bytes === expected && sameLedgerIdentity(tail.identity, identity);
+      if (!unchanged) {
+        if (digestRange(fd, 0, pin.prefixBytes) !== pin.prefixDigest) throw pinnedRecordsLost(pin);
+        // The proven tail stays for the notifications that follow, trusted once
+        // the file has been quiet for longer than a timestamp can collide.
+        if (tail && tail.bytes === expected && sameLedgerIdentity(tail.identity, identity)) tail.racy = Date.now() - identity.mtimeMs < PINNED_RACY_MS;
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
+  unpin(threadId: string): void {
+    this.pins.delete(threadId);
   }
 
   load(threadId: string): RuntimeEvent[] {
@@ -863,16 +1078,7 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
     }
-    const events: RuntimeEvent[] = [];
-    const lines = contents.split("\n");
-    const hasTerminatingNewline = contents.endsWith("\n");
-    for (const [index, line] of lines.entries()) {
-      if (!line && index === lines.length - 1 && hasTerminatingNewline) continue;
-      if (!line) throw new Error("runtime event ledger contains an empty record");
-      const parsed = parseLedgerEvent(line, index === lines.length - 1 && !hasTerminatingNewline, events.at(-1)?.seq);
-      if (!parsed) break;
-      events.push(parsed);
-    }
+    const events = parseLedgerContents(contents);
     try {
       const after = ledgerIdentity(fs.statSync(filename));
       if (sameLedgerIdentity(identity, after)) rememberLedger(filename, after, events);
@@ -941,28 +1147,60 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     }
   }
 
-  append(threadId: string, event: RuntimeEvent): void {
-    if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
-    fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+  /** A recovery writer can reuse a validated scan under the session operation lock. */
+  append(threadId: string, event: RuntimeEvent, verifiedTail?: { identity: string; lastSeq: number }): void {
+    this.appendRecords(threadId, [event], verifiedTail);
+  }
+
+  appendPinnedBatch(threadId: string, events: readonly RuntimeEvent[]): void {
+    if (!this.pins.has(threadId)) throw new Error("runtime event ledger is no longer pinned");
+    if (events.length) this.appendRecords(threadId, events);
+  }
+
+  private appendRecords(threadId: string, events: readonly RuntimeEvent[], verifiedTail?: { identity: string; lastSeq: number }): void {
+    for (const event of events) if (!validEvent(event)) throw new Error("runtime event ledger append event is invalid");
+    const pin = this.pins.get(threadId);
     const filename = this.filename(threadId);
-    const fd = fs.openSync(filename, "a+", 0o600);
+    // A ledger pinned with records, or one a recovery writer scanned, must still exist at open time.
+    const required = verifiedTail !== undefined || pin && pin.prefixBytes + pin.appendedBytes > 0;
+    if (!required) fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
+    let fd: number;
+    try { fd = fs.openSync(filename, required ? fs.constants.O_RDWR | fs.constants.O_APPEND : "a+", 0o600); }
+    catch (error) {
+      if (pin && required && (error as NodeJS.ErrnoException).code === "ENOENT") throw pinnedRecordsLost(pin);
+      throw error;
+    }
     try {
       const beforeStat = fs.fstatSync(fd);
-      if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
       let beforeIdentity = ledgerIdentity(beforeStat);
       let tail = this.tails.get(threadId);
-      if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity)) {
-        tail = this.reconcileTail(threadId, filename, fd);
+      if (verifiedTail) {
+        if (ledgerIdentityStamp(beforeIdentity) !== verifiedTail.identity) throw new Error("runtime event ledger changed before recovery append");
+        const trailingByte = Buffer.alloc(1);
+        if (!beforeStat.size || fs.readSync(fd, trailingByte, 0, 1, beforeStat.size - 1) !== 1 || trailingByte[0] !== 0x0a) {
+          throw new Error("runtime event ledger has a partial recovery tail");
+        }
+        tail = { lastSeq: verifiedTail.lastSeq, bytes: beforeStat.size, identity: beforeIdentity };
+      }
+      if (!tail || !sameLedgerIdentity(tail.identity, beforeIdentity) || pin && tail.racy && !this.ownTailHolds(fd, pin, tail, beforeStat)) {
+        tail = pin ? this.reconcilePinnedTail(threadId, filename, fd, pin) : this.reconcileTail(threadId, filename, fd);
         beforeIdentity = tail.identity;
       }
-      if (tail.lastSeq > 0 && event.seq !== tail.lastSeq + 1) {
-        throw new Error(`runtime event ledger sequence gap after ${tail.lastSeq}`);
+      let lastSeq = tail.lastSeq;
+      let lines = "";
+      for (const event of events) {
+        if (lastSeq > 0 && event.seq !== lastSeq + 1) throw new Error(`runtime event ledger sequence gap after ${lastSeq}`);
+        lines += `${JSON.stringify(event)}\n`;
+        lastSeq = event.seq;
       }
-      const line = `${JSON.stringify(event)}\n`;
-      fs.writeSync(fd, line);
-      fs.fsyncSync(fd);
-      if ((event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") && event.accountingAt) {
-        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${fs.fstatSync(fd).dev}:${fs.fstatSync(fd).ino}`); this.timingGaps.delete(threadId); }
+      if ((beforeStat.mode & 0o777) !== 0o600) fs.fchmodSync(fd, 0o600);
+      const written = fs.writeSync(fd, lines);
+      if (written !== Buffer.byteLength(lines)) throw new Error("runtime event ledger short write");
+      if (events.some(requiresDiskSync)) fs.fsyncSync(fd);
+      if (pin) { pin.appended.update(lines); pin.appendedBytes += written; pin.lastSeq = lastSeq; }
+      for (const event of events) {
+        if (!(event.kind === "turn-started" || event.kind === "turn-ended" || event.kind === "item") || !event.accountingAt) continue;
+        try { recordNativeTiming(this.directory, threadId, event, this.timingOverflow || this.timingGaps.has(threadId), `${beforeStat.dev}:${beforeStat.ino}`); this.timingGaps.delete(threadId); }
         catch {
           if (this.timingGaps.size < 128) this.timingGaps.add(threadId); else this.timingOverflow = true;
           console.warn("[accounting] native timing observation unavailable");
@@ -970,14 +1208,15 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
       }
       const current = fs.fstatSync(fd);
       const nextIdentity = ledgerIdentity(current);
-      const nextTail = { lastSeq: event.seq, bytes: current.size, identity: nextIdentity };
+      // The write itself cannot certify the prefix against a concurrent rewrite.
+      const nextTail: LedgerTail = { lastSeq, bytes: current.size, identity: nextIdentity, racy: !!pin, own: !!pin };
       this.tails.set(threadId, nextTail);
       const cached = ledgerCache().get(filename);
       if (cached && sameLedgerIdentity(cached.identity, beforeIdentity) && (cached.events.at(-1)?.seq ?? 0) === tail.lastSeq) {
         /* The cache owns its array and hands out copies, so an append extends
            it in place. Copying it twice per append made every streamed delta
            of a cached ledger cost O(ledger). */
-        cached.events.push(event);
+        for (const event of events) cached.events.push(event);
         rememberLedger(filename, nextIdentity, cached.events, true);
       } else {
         forgetLedger(filename);
@@ -1016,6 +1255,46 @@ export class FileRuntimeEventStore implements RuntimeEventStore {
     this.tails.set(threadId, tail);
     rememberLedger(filename, identity, events);
     return tail;
+  }
+
+  /* A pinned ledger whose file no longer matches the tail this store owns is
+     proven from bytes before anything is written to it: the pinned prefix must
+     hash to what was read, this store's own lines must still follow it, and
+     nothing else may. A shortened, replaced or foreign-extended file is refused
+     whatever its last sequence says. Only a torn final record of the pinned
+     bytes is repaired, and the repaired file becomes the pinned prefix. */
+  private reconcilePinnedTail(threadId: string, filename: string, fd: number, pin: LedgerPin): LedgerTail {
+    const stats = fs.fstatSync(fd);
+    const expected = pin.prefixBytes + pin.appendedBytes;
+    if (stats.size < expected || digestRange(fd, 0, pin.prefixBytes) !== pin.prefixDigest) throw pinnedRecordsLost(pin);
+    if (stats.size > expected
+      || pin.appendedBytes > 0 && digestRange(fd, pin.prefixBytes, pin.appendedBytes) !== pin.appended.copy().digest("hex")) {
+      throw pinnedForeignRecords();
+    }
+    const last = Buffer.allocUnsafe(1);
+    const terminated = stats.size === 0 || fs.readSync(fd, last, 0, 1, stats.size - 1) === 1 && last[0] === 0x0a;
+    if (!terminated) {
+      const repaired = this.reconcileTail(threadId, filename, fd);
+      forgetLedger(filename);
+      const size = fs.fstatSync(fd).size;
+      pin.prefixBytes = size;
+      pin.prefixDigest = digestRange(fd, 0, size) ?? pin.prefixDigest;
+      pin.prefixProbe = probeOfFile(fd, size) ?? pin.prefixProbe;
+      pin.lastSeq = repaired.lastSeq;
+      return repaired;
+    }
+    const tail: LedgerTail = { lastSeq: pin.lastSeq, bytes: stats.size, identity: ledgerIdentity(stats), racy: Date.now() - stats.mtimeMs < PINNED_RACY_MS };
+    this.tails.set(threadId, tail);
+    return tail;
+  }
+
+  /* An append that follows this store's own append finds the identity it left, but
+     a rewrite within the same clock tick shares it. The size must still match and
+     the first and last bytes of the prefix must still read back as pinned; the
+     digest of everything between waits for the settle proof, so a startup that
+     writes many times digests a long ledger twice, not once per write. */
+  private ownTailHolds(fd: number, pin: LedgerPin, tail: LedgerTail, stats: fs.Stats): boolean {
+    return tail.own === true && stats.size === pin.prefixBytes + pin.appendedBytes && probeOfFile(fd, pin.prefixBytes) === pin.prefixProbe;
   }
 
   private filename(threadId: string): string {

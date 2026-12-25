@@ -150,6 +150,13 @@ test("stable cache charges UTF-16, evicts before admission and skips oversized o
   writer.mutate(file => {
     file.conversations[conversation]!.generations.at(-1)!.launchProfile.title = "force a new reader";
   }, false);
+  /* The published reader replays what its journal still names; a journal
+     that no longer reaches its view takes a new reader. */
+  const journal = new Database(data.filename);
+  try {
+    const last = journal.query<{ seq: number }, []>("SELECT MAX(seq) AS seq FROM registry_changes").get()!.seq;
+    journal.query("DELETE FROM registry_changes WHERE seq < ?").run(last);
+  } finally { journal.close(); }
   const next = (await store.prepareReadOnlySnapshot()).file;
   const secondReader = internal.preparedReader;
   expect(firstReader).not.toBe(secondReader);
@@ -423,4 +430,80 @@ test("the archive sweep advances after confirmation and opens a new range after 
   expect(await store.withWriter(() => store.finishStartupFallbackSweep(second))).toEqual({ acquired: true, value: true });
   expect(store.startupFallbackSweep("journal-a")!.keys).toEqual([]);
   expect(store.startupFallbackSweep("journal-b")!.keys).toHaveLength(10);
+});
+
+test("pending delivery indexes keep the prepared view across a peer settlement and include legacy reservations", async () => {
+  const data = buildRegistryPerformanceDataset(directory(), scaledRegistryPerformanceShape(0.01));
+  const db = new Database(data.filename);
+  const id = data.pendingDeliveryIds[0]!;
+  try {
+    db.query("UPDATE registry_rows SET value_json=json_remove(value_json,'$.state') WHERE collection='heldDeliveries' AND row_key=?").run(id);
+    const store = new SqliteAgentRegistryStore(data.filename, {
+      initialSnapshot: () => { throw new Error("already imported"); }, normalize: normalizeRegistry,
+    });
+    stores.push(store);
+    const before = (await store.prepareReadOnlySnapshot()).file;
+    const operationId = before.heldDeliveries[id]!.command.operationId;
+    const reservations = (file: RegistryFile) => registryHotKeysMatching(file, "heldDeliveries", "state", ["assigned", "held", "delivery-uncertain"]);
+    const owners = (file: RegistryFile) => registryHotKeysMatching(file, "deliveryOperationOwners", "custodyState", "pending");
+    expect(reservations(before)).toContain(id);
+    expect(owners(before)).toContain(operationId);
+    db.transaction(() => {
+      db.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.state','delivered') WHERE collection='heldDeliveries' AND row_key=?").run(id);
+      db.query("UPDATE registry_rows SET value_json=json_set(value_json,'$.terminalState','delivered') WHERE collection='deliveryOperationOwners' AND row_key=?").run(operationId);
+    })();
+    expect(reservations(before)).toContain(id);
+    expect(owners(before)).toContain(operationId);
+    const after = (await store.prepareReadOnlySnapshot()).file;
+    expect(reservations(after)).not.toContain(id);
+    expect(owners(after)).not.toContain(operationId);
+    expect(reservations(after)).toContain(data.uncertainDeliveryIds[0]!);
+  } finally { db.close(); }
+});
+
+test("each replayed owner and delivery change leaves the view a whole load gives", () => {
+  const dataset = buildRegistryPerformanceDataset(directory(), scaledRegistryPerformanceShape(0.02));
+  const open = () => {
+    const store = new SqliteAgentRegistryStore(dataset.filename, {
+      initialSnapshot: () => { throw new Error("fixture already imported"); }, normalize: normalizeRegistry,
+    });
+    stores.push(store);
+    return store;
+  };
+  const reader = open(), peer = open();
+  const initial = reader.snapshot().file;
+  const [early, late] = [dataset.coldOperationIds[1]!, dataset.coldOperationIds[5]!];
+  const owners = { early: structuredClone(initial.deliveryOperationOwners[early]!), late: structuredClone(initial.deliveryOperationOwners[late]!) };
+  const total = Object.keys(initial.deliveryOperationOwners).length;
+  const steps: Array<[string, () => void, number]> = [
+    ["the later archived delivery loses its stored owner", () => peer.mutate(file => { delete file.deliveryOperationOwners[late]; }, false), 0],
+    ["an earlier one loses its own, which the archive places first", () => peer.mutate(file => { delete file.deliveryOperationOwners[early]; }, false), 0],
+    ["an unrelated owner settles", () => peer.mutate(file => { file.deliveryOperationOwners[dataset.coldOperationIds[7]!]!.terminalReason = "settled again"; }, false), 0],
+    ["the later owner is stored again", () => peer.mutate(file => { file.deliveryOperationOwners[late] = owners.late; }, false), 0],
+    ["the ownerless delivery returns to the hot rows", () => peer.mutate(file => { file.heldDeliveries[owners.early.deliveryId]!.contentDigest = "changed-digest"; }, false), 0],
+    ["and is archived again", () => { expect(peer.archiveInactive(10_000)).toBeGreaterThan(0); }, 0],
+    ["a send is accepted", () => peer.mutate(file => {
+      const command = { ...owners.late.command, operationId: "accepted-operation" };
+      file.heldDeliveries["accepted-delivery"] = { ...structuredClone(initial.heldDeliveries[owners.late.deliveryId]!), id: "accepted-delivery", command };
+      file.deliveryOperationOwners["accepted-operation"] = { ...owners.late, deliveryId: "accepted-delivery", command };
+    }, false), 1],
+    ["its owner and an archived one leave together", () => peer.mutate(file => {
+      delete file.heldDeliveries["accepted-delivery"];
+      delete file.deliveryOperationOwners["accepted-operation"];
+      delete file.deliveryOperationOwners[late];
+    }, false), 0],
+    ["both owners are stored again", () => peer.mutate(file => {
+      file.deliveryOperationOwners[early] = owners.early;
+      file.deliveryOperationOwners[late] = owners.late;
+    }, false), 0],
+  ];
+  for (const [step, change, added] of steps) {
+    change();
+    const view = reader.snapshot().file;
+    const whole = (reader as unknown as { loadSnapshot(cache: boolean): { file: RegistryFile } }).loadSnapshot(false).file;
+    expect(`${step}: ${JSON.stringify(view)}`).toBe(`${step}: ${JSON.stringify(whole)}`);
+    expect(Object.keys(view.deliveryOperationOwners)).toHaveLength(total + added);
+    expect(view.deliveryOperationOwners[early]?.deliveryId).toBe(owners.early.deliveryId);
+    expect(view.deliveryOperationOwners[late]?.deliveryId).toBe(owners.late.deliveryId);
+  }
 });

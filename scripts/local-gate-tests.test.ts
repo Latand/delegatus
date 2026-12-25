@@ -81,6 +81,13 @@ test("complete JUnit assertions match by registration while retaining failure di
   expect(observedJUnitFailures(report("Error", "before timeout", 9).replace("</testsuites>", ""), "example.test.ts", "/checkout", "full")).toHaveLength(1);
 });
 
+test("hosted Bun JUnit properties are metadata and preserve complete assertion totals", () => {
+  const report = '<testsuites tests="1" failures="0"><testsuite name="hosted" tests="1"><properties><property name="bunVersion" value="1.4.0"/><property name="githubActions" value="true"/></properties><testcase classname="suite" name="hosted case" file="example.test.ts" /></testsuite></testsuites>';
+  const parsed = parseReport(report, "", "example.test.ts", "/checkout");
+  expect(parsed.passed.map(site => site.name)).toEqual(["hosted case"]);
+  expect(parsed.failures).toEqual([]);
+});
+
 test("runner abort identity retains status and diagnostic values while ignoring passing-case timings", () => {
   expect(runnerAbortIdentity("✓ prior passing test [130ms]\nError: inherited invariant", 2))
     .toBe(runnerAbortIdentity("✓ prior passing test [40ms]\nError: inherited invariant", 2));
@@ -790,6 +797,17 @@ processTest("between-test errors match across private roots without hiding a cha
   expect(compareTests(old, run("GHIJKL", "different")).introduced).toHaveLength(1);
 });
 
+test("controller restart and isolated launch cases share a nested runner reservation", () => {
+  const files = ["mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
+    "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3",
+    "claudeLimit", "recovery", "rolePrivacy", "routing", "spawnSilence", "terminalBudget"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(files, 4)).toBe(1);
+  const mixed = [...files, "src/lib/pipelines/engine.providerSignals.test.ts"];
+  expect(comparisonFileWorkers(mixed, 4)).toBe(2);
+  expect(comparisonFileWorkers(mixed, 4, true)).toBe(1);
+});
+
 test("gate harness selections limit nested workers while ordinary head and baseline files retain their parallelism", () => {
   const regular = Array.from({ length: 12 }, (_, n) => "src/example" + n + ".test.ts");
   const nested = ["scripts/local-gate-tests.baseline.test.ts", "scripts/local-gate.binding.test.ts", "scripts/privacy-commit-input.test.ts"];
@@ -802,6 +820,10 @@ test("gate harness selections limit nested workers while ordinary head and basel
   expect(comparisonFileWorkers(regular, 8)).toBe(8);
   expect(comparisonFileWorkers(regular, 3)).toBe(3);
   expect(comparisonFileWorkers(nested, 8)).toBe(2);
+  const launches = ["claudeLimit", "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3", "routing", "terminalBudget"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(launches, 4)).toBe(1);
+  expect(comparisonFileWorkers([...launches, "src/lib/pipelines/engine.ports.part2.test.ts"], 4)).toBe(2);
   expect(comparisonFileWorkers(publication, 8)).toBe(2);
   expect(comparisonFileWorkers([...publication, regular[0]!], 8)).toBe(3);
   expect(comparisonFileWorkers([...nested, regular[0]!], 8)).toBe(3);

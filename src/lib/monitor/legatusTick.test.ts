@@ -6,6 +6,7 @@ import { onLegatusRelayChange } from "@/lib/orchestrator/seatChannelSignal";
 import { deliverHeldStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
+import { spawnSync } from "node:child_process";
 import { NextRequest } from "next/server";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
@@ -15,7 +16,7 @@ import { POST as messagePOST } from "@/app/api/orchestrator/message/route";
 import { GET as settingsGET, PUT as settingsPUT } from "@/app/api/monitor/seat-tick/settings/route";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
-import { productionDomainDependencies, viewerMcpBindings, type ViewerControlDependencies } from "@/lib/mcp/bindings";
+import { productionDomainDependencies, viewerMcpBindings, viewerMcpRecoverableTools, type ViewerControlDependencies } from "@/lib/mcp/bindings";
 import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
 import type { PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { createMcpToolService, MemoryMcpReceiptStore } from "@/lib/mcp/server";
@@ -23,12 +24,26 @@ import { withWorkspaceMcpFence } from "@/lib/mcp/workspaceFence";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { findPrototypeRound, mutatePrototypeRound, publishPrototype } from "@/lib/prototypeReview/store";
 import { questions } from "@/lib/prototypeReview/questionnaire.fixture";
+import { cloneLegatusAnswers } from "@/lib/decisions/decisions.fixture";
+import { legatusLogPage } from "@/lib/decisions/legatusLog";
+import { recordChatDecision } from "@/lib/decisions/chatDecision";
+import { orderBound } from "@/lib/decisions/orderBlock";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { recordOrder } from "@/lib/decisions/orders";
+import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
+import { operatorDecisions } from "@/lib/prototypeReview/read";
+import { dismissAttention } from "@/lib/attention/dismissals";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
 import { withNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
 import { clearSeatRoundsForTests } from "@/lib/prototypeReview/seatRounds";
 import { readSeatTickSettings, defaultSeatTickSettings } from "./seatTickSettings";
-import { acknowledgeSeatAgenda, agendaVersionFor, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { acknowledgeSeatAgenda, agendaVersionFor, legatusAgendaItem, legatusMessageReceipt, pendingSeatAgenda, seatAgendaAuthorized, queueCapacityIncident, queueLegatusMessage, reconcileLegatusFormAgenda, SeatAgendaRefusal } from "./seatAgenda";
+import { seatTickWakePayload } from "./report";
+import { seatTickWakeCommitPlan } from "./seatTick";
+import { requeueWaitingLegatusFormsSql, retireSupersededLegatusFormsSql } from "./seatAgendaSchema";
+import { seatTickStatePath } from "./seatTickState";
 import { teamStore, resetTeamStoreForTests } from "@/lib/team/store";
 import { createWorkspace } from "@/lib/team/workspaces";
 import { memberWorkspacePrincipal } from "@/lib/team/workspacePrincipal";
@@ -37,7 +52,9 @@ import { proxy } from "@/proxy";
 import { GET as nativeMediaGET } from "@/app/api/prototype-reviews/media/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import { POST as formReadPOST } from "@/app/api/prototype-reviews/read/route";
-import { decisionsPOST } from "@/lib/prototypeReview/http";
+import { decisionsPOST, publishPOST } from "@/lib/prototypeReview/http";
+import { prototypeWorld } from "@/lib/prototypeReview/world";
+import { LEGATUS_REMOTE_SEAT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { prototypeDelivery } from "@/lib/prototypeReview/decision";
 import { prototypeReviewReplica } from "@/lib/prototypeReview/model";
 import { settlePrototypeDeliveriesForTests } from "@/lib/prototypeReview/deliveryWorker";
@@ -74,11 +91,13 @@ async function isolated(run: (project: string) => Promise<void>) {
     saveTasks([]);
     clearSeatRoundsForTests();
     const db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    try { db.exec("DELETE FROM seat_agenda"); }
+    try { db.exec("DELETE FROM seat_agenda; DELETE FROM legatus_agenda_reconciliation"); }
     finally { db.close(); }
+    updateOperatorSettings({ legatus: { enabled: true, changedBy: { kind: "operator" } } }, AT);
     await run(project);
   }
   finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy: { kind: "operator" } } }, AT);
     resetTeamStoreForTests();
     setCallerConversationResolverForTests(null);
     if (settingsFile === undefined) delete process.env.LLV_SEAT_TICK_SETTINGS_FILE;
@@ -359,6 +378,203 @@ test("a tick-owned urgent send is refused at dispatch when its project grant is 
   }
 }));
 
+const longMessage = "Review 🧭 first.\r\n".padEnd(2_991, "ї") + " end here";
+
+function checkLinkedMessage(text: string) {
+  expect(text).toContain("Review 🧭 first.");
+  const file = /^full text: (.+)$/m.exec(text)?.[1];
+  expect(path.dirname(file!)).toBe(path.join(process.env.LLV_STATE_DIR!, "seat-text"));
+  expect(fs.readFileSync(file!)).toEqual(Buffer.from(longMessage));
+  return file!;
+}
+
+test("a 3000-character ordinary message survives agenda delivery and acknowledgement", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const bindings = viewerMcpBindings(undefined, { post: async (target, body) => {
+    const response = await messagePOST(request(target, "POST", body));
+    expect(response.status).toBe(202);
+    return response.json();
+  } }, { ...productionDomainDependencies,
+    callerAttribution: () => ({ kind: "agent", conversationId: LEGATUS, role: "legatus" }),
+    attentionAuthority: () => ({ kind: "worker", conversationId: LEGATUS, role: "legatus" }),
+  });
+  const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
+  expect(longMessage.length).toBe(3_000);
+  const result = await service.callTool("send_message_to_orchestrator",
+    { clientRequestId: "ordinary-long", project: DESTINATION, text: longMessage });
+  expect(result).toMatchObject({ ok: true, state: "queued" });
+  const rig = withAgenda(harness({ seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } }));
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  const file = checkLinkedMessage(rig.sent[0]!.text);
+  // The next check reconciles landed credits before reading its agenda.
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
+  const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
+    workspaceProject: () => DESTINATION,
+    callerAttribution: () => ({ kind: "agent", conversationId: destinationWorker, role: "orchestrator" }),
+  }), new MemoryMcpReceiptStore());
+  expect(await reader.callTool("get_orchestrator", { project: DESTINATION, seatTextPath: file }))
+    .toMatchObject({ ok: true, text: longMessage, nextByteOffset: null });
+}));
+
+test("a failed file write leaves no agenda item and the original key can retry", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  const { seatTextPath } = await import("@/lib/orchestrator/seatText");
+  const { legatusMessageDigest } = await import("./seatAgenda");
+  const input = { conversationId: LEGATUS, project: DESTINATION, clientMessageId: "blocked-file", text: "z".repeat(1_201), urgent: false };
+  const file = seatTextPath(DESTINATION, legatusMessageDigest(input));
+  fs.mkdirSync(file, { recursive: true });
+  try {
+    await expect(queueLegatusMessage(input)).rejects.toThrow();
+    expect(pendingSeatAgenda(DESTINATION, 10)).toHaveLength(0);
+  } finally { fs.rmdirSync(file); }
+  expect((await queueLegatusMessage(input)).state).toBe("queued");
+  expect(fs.readFileSync(file, "utf8")).toBe(input.text);
+}));
+
+test("a redacted inline message still links the original and a conflicting replay cannot replace it", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const location = path.join(process.env.LLV_STATE_DIR!, "private", "note");
+  const text = `Read ${location} before deciding.`;
+  const input = { conversationId: LEGATUS, project: DESTINATION, clientMessageId: "redacted-message", text, urgent: false };
+  const queued = await queueLegatusMessage(input);
+  expect(await queueLegatusMessage(input)).toEqual(queued);
+  await expect(queueLegatusMessage({ ...input, text: text + " changed" })).rejects.toThrow(SeatAgendaRefusal);
+  const rig = withAgenda(harness({ seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } }));
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  const wake = rig.sent[0]!.text;
+  expect(wake).not.toContain(location);
+  expect(fs.readFileSync(/^full text: (.+)$/m.exec(wake)![1]!, "utf8")).toBe(text);
+  await runSeatTickCheck(DESTINATION, rig.deps);
+  expect(legatusMessageReceipt(queued.operationId)?.state).toBe("delivered");
+}));
+
+test("only the current seat can page its project’s linked text, including across a rename", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  const body = "opening" + "🧭".repeat(4_000) + "\r\nend";
+  const { saveSeatText } = await import("@/lib/orchestrator/seatText");
+  const predecessor = "agenda-before-text-rename";
+  const file = await saveSeatText(predecessor, body);
+  const outside = await saveSeatText(project, body);
+  let caller = destinationWorker;
+  const reader = createMcpToolService(viewerMcpBindings(undefined, undefined, { ...productionDomainDependencies,
+    workspaceProject: () => DESTINATION,
+    callerAttribution: () => ({ kind: "agent", conversationId: caller, role: "orchestrator" }),
+  }), new MemoryMcpReceiptStore());
+  const read = (seatTextPath: string, byteOffset = 0) => reader.callTool("get_orchestrator",
+    { project: DESTINATION, seatTextPath, byteOffset, clientRequestId: "seat-text-page" });
+  const denied = { ok: false, code: "seat_text_unavailable" };
+  expect(await read(file)).toMatchObject(denied);
+  expect(persistProjectAliases([{ source: predecessor, target: DESTINATION, displayName: "Destination" }])).toBe(true);
+  const page = await read(file);
+  if (!page.ok) throw new Error(page.error);
+  expect(page.nextByteOffset).toBe(8_191);
+  const rest = await read(file, Number(page.nextByteOffset));
+  if (!rest.ok) throw new Error(rest.error);
+  expect(rest.nextByteOffset).toBeNull();
+  expect(String(page.text) + rest.text).toBe(body);
+  expect(await read(file, 8_192)).toMatchObject(denied);
+  expect(await read(outside)).toMatchObject(denied);
+  expect(await read(file + "/../" + path.basename(file))).toMatchObject(denied);
+  expect(await read(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"))).toMatchObject(denied);
+  caller = "conversation_restricted_reader";
+  expect(await read(file)).toMatchObject(denied);
+  caller = destinationWorker;
+  fs.unlinkSync(file);
+  expect(await read(file)).toMatchObject(denied);
+  if (process.platform !== "win32") {
+    fs.symlinkSync(outside, file);
+    expect(await read(file)).toMatchObject(denied);
+  }
+}));
+
+test("the urgent relay persists the same complete original and rejects a different tail under its key", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  await agentRegistry().prepareRecoveryIndexes();
+  const writes: string[] = [];
+  setConversationHostDependenciesForTests({ enqueueStructuredMessage: async message => {
+    message.admissionGuard?.();
+    writes.push(message.text);
+    return { ok: true, structured: true, target: destinationWorker, outcome: "held", operationId: message.operationId! };
+  } });
+  try {
+    const send = (text: string) => messagePOST(request("/api/orchestrator/message", "POST",
+      { project: DESTINATION, urgent: true, clientMessageId: "urgent-long", text }));
+    expect((await send(longMessage)).status).toBe(202);
+    expect(writes).toHaveLength(1);
+    const file = checkLinkedMessage(writes[0]!);
+    expect((await send(longMessage + "changed")).status).toBe(409);
+    expect(writes).toHaveLength(1);
+    expect(fs.readFileSync(file)).toEqual(Buffer.from(longMessage));
+  } finally { setConversationHostDependenciesForTests(null); }
+}));
+
+test("the same 1100-character message fits alone and stays intact behind four earlier items", () => isolated(async project => {
+  designate(project, LEGATUS);
+  designate(DESTINATION, destinationWorker);
+  const body = "Fifth message ".padEnd(1_095, "ї") + " end ";
+  const messages = [...Array.from({ length: 4 }, (_, i) => `Earlier ${i} `.padEnd(700, "x")), body];
+  for (const [index, text] of messages.entries()) {
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: `order-${index}`, text, urgent: false });
+  }
+  const items = pendingSeatAgenda(DESTINATION, 5).map(entry => ({
+    kind: "agenda" as const, id: entry.id, itemVersion: agendaVersionFor(entry), ...legatusAgendaItem(entry),
+  }));
+  const last = items[4]!;
+  const wake = { kind: "wake" as const, project: DESTINATION, items, signals: [], deferred: 0,
+    gaps: [], skippedChildren: { stale: 0, unreadable: 0, unchanged: 0 },
+    reasons: [{ kind: "legatus-message" as const, detail: "queued" }], mandateCarriesContract: true };
+  const crowded = seatTickWakePayload(wake);
+  for (const earlier of messages.slice(0, 4)) expect(crowded.text).toContain(earlier);
+  expect(crowded.text).not.toContain("Fifth message");
+  const commit = seatTickWakeCommitPlan(wake, { fingerprint: "order", eventsThrough: 0, frozenText: crowded.text });
+  expect(commit?.itemsShown).toEqual(items.slice(0, 4).map(item => item.itemVersion));
+  const next = seatTickWakePayload({ ...wake, items: [last] });
+  expect(next.text).toContain(JSON.stringify(body));
+  expect(next.text).not.toContain("full text: ");
+}));
+
+test("crowded wakes defer complete messages without showing an uncredited fragment", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const seat = designate(DESTINATION, destinationWorker);
+  const bodies = Array.from({ length: 5 }, (_, i) => `item-${i} `.padEnd(1_100, "x"));
+  for (const [index, text] of bodies.entries()) {
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: `crowded-${index}`, text, urgent: false });
+  }
+  const options: Parameters<typeof harness>[0] = { seat, turn: "idle", now: NOW + 65 * MINUTE,
+    settings: defaultSeatTickSettings(DESTINATION),
+    delivery: { ok: true, target: "structured", outcome: "delivered", structured: true } };
+  const rig = withAgenda(harness(options));
+  const delivered: string[] = [];
+  for (let i = 0; i < bodies.length && delivered.length < bodies.length; i++) {
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    const wake = rig.sent[i]!.text;
+    expect(wake).not.toContain("full text: ");
+    for (const body of bodies) {
+      if (!wake.includes(body.slice(0, 7))) continue;
+      expect(wake).toContain(body);
+      delivered.push(body);
+    }
+    // Reconcile on a check before the next ordinary wake is due.
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    expect(rig.sent).toHaveLength(i + 1);
+    expect(pendingSeatAgenda(DESTINATION, 10).map(item => item.text)).toEqual(bodies.slice(delivered.length));
+    options.now! += 65 * MINUTE;
+  }
+  expect(rig.sent.length).toBeGreaterThan(1);
+  expect(delivered).toEqual(bodies);
+}));
+
 test("ordinary messages and existing urgent agenda receipts keep their tick wake", () => isolated(async project => {
   designate(project, LEGATUS);
   const destination = designate(DESTINATION, destinationWorker);
@@ -397,6 +613,109 @@ test("ordinary messages and existing urgent agenda receipts keep their tick wake
   await runSeatTickCheck(DESTINATION, rig.deps);
   expect(rig.sent).toHaveLength(2);
   expect(rig.sent[1]!.text).toContain("Review the approved plan.");
+}));
+
+test("an old restriction and a fresh order hold on urgent wakes: whole when new, changed or compacted, else one line", () => isolated(async project => {
+  const { LLV_ROLE_MEMORY: memory } = process.env;
+  process.env.LLV_ROLE_MEMORY = "off"; // No learning, no curator pass and no selection takes part.
+  const database = path.join(process.env.LLV_STATE_DIR!, "state.sqlite");
+  const transcript = path.join(process.env.LLV_STATE_DIR!, `orders-seat-${fixtureSequence}.jsonl`);
+  fs.writeFileSync(transcript, "");
+  designate(project, LEGATUS);
+  const options: Parameters<typeof harness>[0] = { seat: designate(DESTINATION, destinationWorker), turn: "busy", seatActivity: { lifecycle: "running" },
+    now: NOW + 65 * MINUTE, settings: { ...defaultSeatTickSettings(DESTINATION), reason: "Read the incoming chat.",
+      instructionLines: [{ text: "Read the incoming chat.", author: { kind: "gateway", conversationId: null, project: null, seatEpoch: null }, at: AT }] }, stateFile: path.join(process.env.LLV_STATE_DIR!, `orders-${fixtureSequence}.json`) };
+  let sequence = 0;
+  const give = (words: string, minutesAgo: number, of = DESTINATION, until: string | null = null) => {
+    const at = new Date(options.now! - minutesAgo * MINUTE).toISOString();
+    using db = new Database(database);
+    db.transaction(() => {
+      const withinBound = orderBound(db, of, options.now!, ids => ids, () => true);
+      const { decisionId } = recordChatDecision(db, { project: of, conversationId: destinationWorker, answeredBy: "operator", question: words, decision: words,
+        message: { messageRef: `orders-${fixtureSequence}-${++sequence}`, clientMessageId: "fixture", at, quote: words, voice: false } }, at);
+      recordOrder(db, { decisionId, givenBy: "operator", recordedAt: at, ends: [], endedNotes: [], reaches: () => true,
+        terms: { scope: "project", project: of, taskId: null, term: until ? "date" : "changed", until, about: null } });
+      withinBound();
+    })();
+  };
+  let readable = true, rig!: ReturnType<typeof harness>;
+  const seatRig = () => {
+    rig = withAgenda(harness(options));
+    rig.deps.sources!.operatorOrders = of => { if (!readable) throw new Error("fixture database is busy"); return readOrdersInForce(of, options.now!); };
+    rig.deps.sources!.seatCompaction = () => compactionMark(transcript);
+  };
+  const urgentWake = async (text: string) => {
+    options.now! += 5 * MINUTE;
+    options.wakeState = undefined;
+    options.delivery = { ok: true, target: "structured", outcome: "queued", structured: true, operationId: `fixture-${++sequence}` };
+    await queueLegatusMessage({ conversationId: LEGATUS, project: DESTINATION, clientMessageId: `urgent-orders-${fixtureSequence}-${sequence}`, text, urgent: true });
+    const before = rig.sent.length;
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    expect(rig.sent).toHaveLength(before + 1);
+    options.wakeState = "landed";
+    await runSeatTickCheck(DESTINATION, rig.deps);
+    const sent = rig.sent.at(-1)!.text;
+    expect(sent).toContain(text);
+    // The operator's instructions for every wake reach this one too.
+    expect(sent).toContain("Operator instructions for every wake:\nRead the incoming chat.");
+    return sent;
+  };
+  const start = async () => await learnedRulesForLaunchProfile({ learnedRules: { project: DESTINATION, roleId: "orchestrator" } }) ?? "";
+  const old = "Never delete customer backups.", fresh = "Answer in short sentences.";
+  try {
+    setSystemTime(new Date(options.now!));
+    give(old, 9 * 24 * 60);
+    give("Work through the weekend.", 8 * 24 * 60, DESTINATION, new Date(options.now! - 60 * MINUTE).toISOString());
+    give("Never call the other customer.", 60, "agenda-outside");
+    // Fill the list to its bound; the last one is refused.
+    expect(() => { for (let n = 1; n <= 40; n += 1) give(`Send report ${n} on Monday ${"with every number it rests on ".repeat(8)}`, 30); }).toThrow("6000 characters");
+    seatRig();
+    const holds = (text: string) => { for (const words of [old, "Send report 1 on Monday"]) expect(text).toContain(words); for (const gone of ["weekend", "other customer"]) expect(text).not.toContain(gone); };
+    holds(await start());
+    const first = await urgentWake("Review the release hold.");
+    holds(first);
+    const count = readOrdersInForce(DESTINATION, options.now!).length;
+    expect(first.match(/^- o_/gmu)).toHaveLength(count);
+    const line = `Orders in force: ${count}, list `;
+    expect(first).toContain(line);
+
+    // Shown already: the number and the version alone.
+    const second = await urgentWake("Look at the queue.");
+    expect(second).toContain(line);
+    expect(second).not.toContain(old);
+    const version = (text: string) => /in force: \d+, list ([0-9a-f]{8})/u.exec(text)![1];
+    expect(version(second)).toBe(version(first));
+
+    // The chat was compacted, so the list is said again.
+    fs.appendFileSync(transcript, `${JSON.stringify({ type: "system", subtype: "compact_boundary", compactMetadata: { trigger: "manual" } })}\n`);
+    holds(await urgentWake("Look at the queue again."));
+    expect(await urgentWake("Look at it once more.")).not.toContain(old);
+
+    // Unreadable: the wake says so, and the next one tells no less than before.
+    readable = false;
+    const blind = await urgentWake("Check the deploy.");
+    expect(blind).toContain("The operator's orders could not be read.");
+    readable = true;
+
+    // One order struck out and one given a minute ago: another version, whole.
+    { using db = new Database(database);
+      db.query("UPDATE operator_decisions SET order_struck_at = ? WHERE question LIKE 'Send report 2 %' OR question LIKE 'Send report 3 %'").run(new Date(options.now!).toISOString()); }
+    give(fresh, 1);
+    const changed = await urgentWake("Start the next task.");
+    for (const words of [old, fresh]) expect(changed).toContain(words);
+    expect(changed).not.toContain("Send report 2 ");
+    expect(version(changed)).not.toBe(version(first));
+
+    // Another seat starts with the list and is shown it by its own first wake.
+    destinationWorker = `${destinationWorker}_next`;
+    options.seat = designate(DESTINATION, destinationWorker);
+    seatRig();
+    setSystemTime(new Date(options.now!));
+    for (const text of [await start(), await urgentWake("Take over.")]) for (const words of [old, fresh]) expect(text).toContain(words);
+  } finally {
+    setSystemTime();
+    if (memory === undefined) delete process.env.LLV_ROLE_MEMORY; else process.env.LLV_ROLE_MEMORY = memory;
+  }
 }));
 
 test("an urgent Legatus message queues while a delivered wake still owes its response", () => isolated(async project => {
@@ -453,14 +772,20 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   const { seat: legatusSeat, revoke } = memberSeat(project);
   designate(DESTINATION, destinationWorker);
   designate("agenda-outside", "conversation_agenda_outside");
-  {
-    using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    const insert = db.query("INSERT INTO seat_agenda(id, kind, target, source_project, ref, text) VALUES (?, 'legatus-question', '', ?, ?, '')");
-    insert.run("allowed-form", DESTINATION, "allowed-form");
-    insert.run("outside-form", "agenda-outside", "outside-form");
-  }
-
-  expect(pendingSeatAgenda(project, 10).map(row => row.ref)).toEqual(["allowed-form"]);
+  const publish = (target: string) => publishPrototype({ clientRequestId: target, title: "Choose a layout", questions },
+    null, { conversationId: destinationWorker }, target);
+  const outside = await publish("agenda-outside");
+  const dismissed = await publish(DESTINATION);
+  const [selected] = pendingSeatAgenda(project, 1);
+  expect(selected?.ref).toBe(dismissed.id);
+  await dismissAttention({ kind: "prototype", taskId: null, reviewId: dismissed.id }, { kind: "operator", surface: "desktop" });
+  expect(seatAgendaAuthorized(project, LEGATUS, [agendaVersionFor(selected!)])).toBe(false);
+  const reserved = await publishPrototype({ clientRequestId: "operator-choice", title: "Operator choice", questions },
+    null, { conversationId: destinationWorker }, DESTINATION);
+  mutatePrototypeRound(null, reserved.id, round => { round.questions![0]!.skippable = false; });
+  const allowed = await publishPrototype({ clientRequestId: "next-layout", title: "Choose the next layout", questions },
+    null, { conversationId: destinationWorker }, DESTINATION);
+  expect(pendingSeatAgenda(project, 1).map(row => row.ref)).toEqual([allowed.id]);
   const stateFile = path.join(process.env.LLV_STATE_DIR!, "member-legatus-state.json");
   writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: legatusSeat.seatEpoch }, stateFile);
   const options: Parameters<typeof harness>[0] = { seat: legatusSeat, stateFile, turn: "idle", now: NOW + MINUTE,
@@ -472,6 +797,9 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   expect(rig.sent).toHaveLength(1);
   expect(rig.sent[0]!.text).toContain(DESTINATION);
   expect(rig.sent[0]!.text).not.toContain("agenda-outside");
+  expect(rig.sent[0]!.text).toContain(allowed.id);
+  expect(rig.sent[0]!.text).not.toContain(dismissed.id);
+  expect(rig.sent[0]!.text).not.toContain(reserved.id);
   await runSeatTickCheck(project, rig.deps);
   expect(rig.sent).toHaveLength(1);
 
@@ -515,8 +843,9 @@ test("a member-scoped Legatus sees and relays only projects in that member's rea
   await expect(board(DESTINATION)).resolves.toMatchObject({ ok: false, code: "workspace_forbidden" });
   await expect(relay(DESTINATION, "revoked-relay")).resolves.toMatchObject({ ok: false, code: "workspace_forbidden" });
   using receipts = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-  expect(receipts.query<{ id: string; pending: number }, []>("SELECT id, pending FROM seat_agenda WHERE target = '' ORDER BY id").all())
-    .toEqual([{ id: "allowed-form", pending: 0 }, { id: "outside-form", pending: 1 }]);
+  const pending = receipts.query<{ pending: number }, [string]>("SELECT pending FROM seat_agenda WHERE ref = ?");
+  expect(pending.get(allowed.id)?.pending).toBe(0);
+  expect(pending.get(outside.id)?.pending).toBe(1);
   expect(receipts.query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM seat_agenda WHERE target = 'agenda-outside' AND kind = 'legatus-message' AND sender = ?").get(LEGATUS)?.count).toBe(0);
 }));
 
@@ -789,6 +1118,137 @@ test("Legatus reads a reachable form by id, including media, and loses both the 
   expect((await image()).status).toBe(403);
 }));
 
+test("Legatus reads its own taskless form before and after the operator answers, with the route and the tool in agreement", () => isolated(async project => {
+  designate(project, LEGATUS);
+  let caller = LEGATUS;
+  setCallerConversationResolverForTests(() => caller);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: caller, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const viaTool = (reviewId: string, clientRequestId?: string) => runAsMcpHttpCaller({ capability: "a".repeat(43) }, () =>
+    service.callTool("read_prototype_review", { reviewId, ...(clientRequestId ? { clientRequestId } : {}) }));
+  const viaRoute = async (reviewId: string) => {
+    const response = await formReadPOST(request("/api/prototype-reviews/read", "POST", { reviewId }));
+    return { status: response.status, body: await response.json() };
+  };
+  const readable = async (reviewId: string) => {
+    const [tool, route] = [await viaTool(reviewId), await viaRoute(reviewId)];
+    expect(route.status).toBe(200);
+    expect(tool).toMatchObject({ ok: true, ...route.body });
+    return route.body as { taskId: null; waitingReviewId: string | null; rounds: PrototypeRoundRead[] };
+  };
+  const refused = async (reviewId: string) => {
+    const [tool, route] = [await viaTool(reviewId), await viaRoute(reviewId)];
+    expect(route.status).toBe(403);
+    expect(tool.ok).toBe(false);
+    return { tool, route };
+  };
+
+  // The publication route itself stores the identity the read is matched against.
+  const world = { ...prototypeWorld, caller: () => ({ conversationId: caller, project }), stage: () => null, orchestrator: () => LEGATUS };
+  const published = await publishPOST(request("/api/prototype-reviews", "POST", { title: "Choose a window", clientRequestId: "own-form", questions }), world);
+  expect(published.status).toBe(200);
+  const own = (await published.json()).reviewId as string;
+  expect(findPrototypeRound(null, own)).toMatchObject({ project, taskId: null, source: { conversationId: LEGATUS } });
+  expect(await readable(own)).toMatchObject({ taskId: null, waitingReviewId: own, rounds: [{ id: own, questions }] });
+  expect(await viaTool(own, "own-replay")).toMatchObject({ ok: true, replayed: false });
+
+  const form = (key: string, source: string | null, target = project, submitted = questions, taskId: string | null = null) =>
+    publishPrototype({ title: key, clientRequestId: key, questions: submitted }, taskId, { conversationId: source }, target);
+  const operatorOnly = await form("Operator approval", LEGATUS, project, questions.map((question, index) => index ? question : { ...question, skippable: false }));
+  expect(await readable(operatorOnly.id)).toMatchObject({ waitingReviewId: operatorOnly.id });
+
+  saveTasks([{ id: "agenda-task", project, text: "Choose next steps", status: "inbox", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT }]);
+  const native = await form("Native association", LEGATUS);
+  mutatePrototypeRound(null, native.id, held => { held.nativeAssociation = {} as NonNullable<typeof held.nativeAssociation>; });
+  const foreign = [
+    await form("Neighbour in the agenda project", "conversation_agenda_neighbour"),
+    await form("No recorded publisher", null),
+    await form("Agenda project of another installation", LEGATUS, "legatus:another-installation"),
+    await form("Bound to a task", LEGATUS, project, questions, "agenda-task"),
+    native,
+  ];
+  for (const round of foreign) {
+    const { tool, route } = await refused(round.id);
+    expect(tool).toMatchObject({ code: "workspace_forbidden", error: route.body.error, details: { status: 403 } });
+  }
+
+  const operator = { kind: "operator" as const };
+  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } }, AT)).toBeTruthy();
+  const send = spyOn(prototypeDelivery, "send").mockResolvedValue({ state: "sent" });
+  try {
+    // Its own question waits on the operator: readable, and never a wake for Legatus.
+    expect(pendingSeatAgenda(project, 10).map(entry => entry.ref)).not.toContain(own);
+    expect(await readable(own)).toMatchObject({ waitingReviewId: own });
+    expect(await runAsMcpHttpCaller({ capability: "a".repeat(43) }, () => service.callTool("legatus_decide",
+      { reviewId: own, clientRequestId: "own-decision", skip: true }))).toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    expect(findPrototypeRound(null, own)?.decision).toBeUndefined();
+
+    const team = teamStore();
+    const owner = { id: "workspace-owner-fixture", name: "Owner", role: "owner" as const, status: "active" as const,
+      color: "teal" as const, telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null };
+    if (!team.member(owner.id)) team.insertMember(owner);
+    const answers = questions.map(question => ({ questionId: question.id, options: [0] }));
+    const answered = await decisionsPOST(new NextRequest("http://localhost/api/projects/decisions", { method: "POST",
+      headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${mintSession(team, owner.id, "passkey", { surface: "desktop", browser: "other" }).value}` },
+      body: JSON.stringify({ project, reviewId: own, chosen: [], comment: "", answers }) }));
+    expect(answered.status).toBe(200);
+    await settlePrototypeDeliveriesForTests();
+    expect(await readable(own)).toMatchObject({ taskId: null, waitingReviewId: null, rounds: [{ id: own, decision: { answers } }] });
+
+    // An ordinary seat, then the publisher once a successor holds the seat, then that successor.
+    caller = destinationWorker;
+    designate(DESTINATION, destinationWorker);
+    await refused(own);
+    caller = LEGATUS;
+    await readable(own);
+    const successor = `conversation_own_form_successor_${fixtureSequence}`;
+    designate(project, successor);
+    await refused(own);
+    expect(await viaTool(own, "own-replay")).toMatchObject({ ok: false });
+    caller = successor;
+    await refused(own);
+  } finally {
+    updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
+    await settlePrototypeDeliveriesForTests();
+    send.mockRestore();
+  }
+}));
+
+test("a member-bound Legatus gains no reach from having published an agenda form", () => isolated(async project => {
+  memberSeat(project);
+  const dependencies = { ...productionDomainDependencies, attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), dependencies), new MemoryMcpReceiptStore()), dependencies);
+  const own = await publishPrototype({ title: "Choose a window", clientRequestId: "member-own-form", questions }, null, { conversationId: LEGATUS }, project);
+  expect(await runAsMcpHttpCaller({ capability: "a".repeat(43) }, () => service.callTool("read_prototype_review", { reviewId: own.id })))
+    .toMatchObject({ ok: false, code: "workspace_forbidden" });
+  expect((await formReadPOST(request("/api/prototype-reviews/read", "POST", { reviewId: own.id }))).status).toBe(403);
+}));
+
+test("a Legatus send to another machine is refused with the local-seat route at the tool, the fence and the HTTP route", () => isolated(async project => {
+  designate(DESTINATION, destinationWorker);
+  const posts: string[] = [];
+  const dependencies = { ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "worker" as const, conversationId: LEGATUS, role: null }),
+    callerAttribution: () => ({ kind: "agent" as const, conversationId: LEGATUS, role: "legatus" as const }) };
+  const service = withWorkspaceMcpFence(createMcpToolService(viewerMcpBindings(undefined, { post: async target => {
+    posts.push(target);
+    throw new Error("Unexpected dispatch");
+  } }, dependencies), new MemoryMcpReceiptStore(), undefined, { recovery: viewerMcpRecoverableTools(dependencies) }), dependencies);
+  const body = { project: DESTINATION, machine: "Other", text: "Hold the release window." };
+  const send = (urgent: boolean, key: string) => service.callTool("send_message_to_orchestrator", { ...body, urgent, clientRequestId: key });
+  const refusal = { code: "orchestrator_relay_refused", error: LEGATUS_REMOTE_SEAT_REFUSAL.message };
+  designate(project, LEGATUS);
+  for (const urgent of [false, true]) expect(await send(urgent, `installation-${urgent}`)).toMatchObject({ ok: false, ...refusal });
+  LEGATUS = `conversation_legatus_member_bound_${fixtureSequence}`;
+  memberSeat(project);
+  for (const urgent of [false, true]) expect(await send(urgent, `member-${urgent}`)).toMatchObject({ ok: false, ...refusal });
+  const direct = await messagePOST(request("/api/orchestrator/message", "POST", { ...body, clientMessageId: "remote-direct" }));
+  expect(direct.status).toBe(400);
+  expect(await direct.json()).toMatchObject({ ...refusal, admission: "refused" });
+  expect(posts).toEqual([]);
+  expect(pendingSeatAgenda(DESTINATION, 10)).toEqual([]);
+}));
+
 test("native form media authorizes one file through the team perimeter and rechecks the seat and membership", () => isolated(async project => {
   const { grant, revoke } = memberSeat(project);
   const png = Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(256 * 1024)]);
@@ -986,18 +1446,17 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     saveTasks(loadTasks().map(row => row.id === "closed-form" ? { ...row, status: "done", doneAt: AT } : row));
     const ownerFirst = await form("Operator answers first");
 
+    expect((await switchTo(false)).status).toBe(200);
     expect(await run(round.id, "off")).toMatchObject({ ok: false, code: "legatus_decision_refused", error: expect.stringContaining("off") });
     expect(findPrototypeRound(null, round.id)?.decision).toBeUndefined();
     expect(await log()).toEqual({ decisions: [], nextBefore: null });
-    const oldWake = pendingSeatAgenda(project, 20).map(agendaVersionFor);
-    await acknowledgeSeatAgenda(project, oldWake);
     expect(pendingSeatAgenda(project, 20)).toEqual([]);
     expect((await switchTo(true)).status).toBe(200);
     await reconcileLegatusFormAgenda();
-    await acknowledgeSeatAgenda(project, oldWake);
     const waiting = pendingSeatAgenda(project, 20).map(row => row.ref);
     expect(waiting).toContain(round.id);
     expect(waiting).toContain(taskRound.id);
+    expect(waiting).not.toContain(foreign.id);
     expect(waiting).not.toContain(native.id);
     expect(waiting).not.toContain(closed.id);
 
@@ -1030,7 +1489,7 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     expect(await log()).toEqual({ decisions: [], nextBefore: null });
 
     using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
-    db.exec(`CREATE TRIGGER refuse_legatus_log_fixture BEFORE INSERT ON legatus_decision_log
+    db.exec(`CREATE TRIGGER refuse_legatus_log_fixture BEFORE INSERT ON operator_decision_revisions
       BEGIN SELECT RAISE(ABORT, 'fixture log write refused'); END`);
     try {
       expect(await run(round.id, "log-rollback")).toMatchObject({ ok: false });
@@ -1038,6 +1497,8 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
       expect(await log()).toEqual({ decisions: [], nextBefore: null });
     } finally { db.exec("DROP TRIGGER refuse_legatus_log_fixture"); }
 
+    const seatForm = await runAsMcpHttpCaller({}, () => service.callTool("read_prototype_review", { reviewId: round.id }));
+    expect(seatForm).toMatchObject({ ok: true, taskId: null, waitingReviewId: round.id, rounds: [{ id: round.id, questions }] });
     expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true });
     expect(await run(round.id, "legatus-seat-form")).toMatchObject({ ok: true, replayed: true });
     expect(await run(round.id, "legatus-already-decided")).toMatchObject({ ok: false, error: expect.stringContaining("already decided") });
@@ -1074,12 +1535,9 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
     expect((await decisionsPOST(browser("/api/projects/decisions", "POST", { ...answer, reviewId: round.id }))).status).toBe(200);
     expect(findPrototypeRound(null, round.id)?.decision?.decidedBy).toEqual({ kind: "member", memberId: ownerId });
     expect((await log()).decisions.map((row: { decidedBy: unknown }) => row.decidedBy)).toEqual([author, author]);
-    db.query(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
-      INSERT INTO legatus_decision_log
-      SELECT 'pr_' || printf('%032d', i), ?, project, task_id, subject, author, answers, questions
-      FROM n, legatus_decision_log WHERE review_id = ?`).run(AT, round.id);
+    cloneLegatusAnswers(db, 2_000, { at: AT, project: destination, conversationId: LEGATUS });
     expect(await run((await form("Trim oldest decisions")).id, "trim-log")).toMatchObject({ ok: true });
-    expect(db.query<{ total: number }, []>("SELECT COUNT(*) AS total FROM legatus_decision_log").get()).toEqual({ total: 2000 });
+    expect(legatusLogPage(db, AT, undefined, 5_000)).toHaveLength(2_000);
     expect((await switchTo(false)).status).toBe(200);
     expect(await run((await form("Switch off again")).id, "after-off")).toMatchObject({ ok: false, error: expect.stringContaining("off") });
     setSystemTime(new Date(Date.parse(AT) + 91 * 24 * 60 * 60 * 1000));
@@ -1093,47 +1551,223 @@ test("the install opt-in activates waiting forms and Legatus writes and delivers
   }
 }));
 
-test("a successor receives waiting forms acknowledged by its predecessor, with settled forms retired", () => isolated(async project => {
+test("rotation preserves delivered episodes and delivers unacknowledged and new forms once", () => isolated(async project => {
   const firstSeat = designate(project, LEGATUS);
   const form = (title: string) => publishPrototype({ clientRequestId: title, title, questions }, null, { conversationId: WORKER }, DESTINATION);
-  const waiting = await form("Waiting at succession");
-  const settled = await form("Settled before succession");
-  const operator = { kind: "operator" as const };
-  expect(updateOperatorSettings({ legatus: { enabled: true, changedBy: operator } }, AT)).toBeTruthy();
-  try {
-    await reconcileLegatusFormAgenda();
-    const first = pendingSeatAgenda(project, 20);
-    expect(first.map(row => row.ref).sort()).toEqual([waiting.id, settled.id].sort());
-    await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
-    mutatePrototypeRound(null, settled.id, round => {
-      round.decision = { chosen: [], comment: "", at: AT, decidedBy: operator,
-        delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "settled-fixture", text: "Operator decision" } };
-    });
-    await reconcileLegatusFormAgenda();
-    expect(pendingSeatAgenda(project, 20)).toEqual([]);
-
-    const successor = designate(project, "conversation_legatus_successor_forms");
-    expect(successor.seatEpoch).toBeGreaterThan(firstSeat.seatEpoch);
-    await reconcileLegatusFormAgenda();
-    expect(pendingSeatAgenda(project, 20).map(row => row.ref)).toEqual([waiting.id]);
-    const rig = withAgenda(harness({ seat: successor, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
-      stateFile: path.join(process.env.LLV_STATE_DIR!, "legatus-successor-tick.json"),
-      delivery: { ok: true, target: "structured", outcome: "queued", structured: true, operationId: "fixture-successor-wake" } }));
-    const wake = await runSeatTickCheck(project, rig.deps);
-    expect(wake?.reasons).toEqual(["legatus-question"]);
-    expect(rig.sent[0]?.conversationId).toBe(successor.conversationId);
-    expect(rig.sent[0]!.text).toContain(waiting.id);
-    expect(rig.sent[0]!.text).not.toContain(settled.id);
-    await acknowledgeSeatAgenda(project, first.map(agendaVersionFor));
-    const next = pendingSeatAgenda(project, 20);
-    expect(next.map(row => row.ref)).toEqual([waiting.id]);
-    expect(next[0]!.id).not.toBe(first.find(row => row.ref === waiting.id)!.id);
-    await acknowledgeSeatAgenda(project, next.map(agendaVersionFor));
-    await reconcileLegatusFormAgenda();
-    expect(pendingSeatAgenda(project, 20)).toEqual([]);
-  } finally {
-    updateOperatorSettings({ legatus: { enabled: false, changedBy: operator } }, AT);
+  const shown = await form("Already shown");
+  const settled = await form("Closed before rotation");
+  const taskId = "legacy-reopened-task";
+  saveTasks([{ id: taskId, project: DESTINATION, status: "inbox", placement: "unplaced", text: "Reopen the waiting form",
+    assignments: [], createdAt: AT, updatedAt: AT }]);
+  const reopened = await publishPrototype({ clientRequestId: "reopen", title: "Reopened question", questions }, taskId,
+    { conversationId: WORKER });
+  using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  const legacyReconcile = db.transaction((seat: ReturnType<typeof designate>) => {
+    const generation = JSON.stringify([AT, seat.conversationId, seat.seatEpoch]);
+    db.query(requeueWaitingLegatusFormsSql).run(generation);
+    db.query(retireSupersededLegatusFormsSql).run(generation);
+    db.query(`INSERT INTO legatus_agenda_reconciliation(singleton, generation) VALUES (1, ?)
+      ON CONFLICT(singleton) DO UPDATE SET generation = excluded.generation`).run(generation);
+    return generation;
+  });
+  legacyReconcile(firstSeat);
+  const first = pendingSeatAgenda(project, 20);
+  expect(new Set(first.map(row => row.ref))).toEqual(new Set([shown.id, settled.id, reopened.id]));
+  const versions = first.map(agendaVersionFor);
+  const stateFile = seatTickStatePath();
+  writeSeatTickState(project, { ...emptySeatTickState(), seatEpoch: firstSeat.seatEpoch }, stateFile);
+  const firstRig = withAgenda(harness({ seat: firstSeat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project), stateFile }));
+  expect((await runSeatTickCheck(project, firstRig.deps))?.delivery?.outcome).toBe("delivered");
+  expect(readSeatTickState(project, stateFile).itemsShown).toEqual(expect.arrayContaining(versions));
+  await runSeatTickCheck(project, firstRig.deps);
+  expect(seatAgendaAuthorized(project, LEGATUS, versions)).toBe(false);
+  mutatePrototypeRound(null, settled.id, round => {
+    round.decision = { chosen: [], comment: "", at: AT, decidedBy: { kind: "operator" },
+      delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "settled-fixture", text: "Operator decision" } };
+  });
+  const queued = await form("Published before rotation");
+  const task = loadTasks().find(row => row.id === taskId)!;
+  const doneAt = new Date(Date.parse(reopened.createdAt) + MINUTE).toISOString();
+  saveTasks([{ ...task, status: "done", doneAt }]);
+  saveTasks([{ ...task, updatedAt: doneAt }]);
+  const legacySuccessor = designate(project, "conversation_legatus_legacy_successor");
+  const legacyGeneration = legacyReconcile(legacySuccessor);
+  const legacyPending = db.query<{ pending: number }, [string]>("SELECT pending FROM seat_agenda WHERE id = ?");
+  for (const id of [shown.id, queued.id, reopened.id]) {
+    expect(legacyPending.get(`legatus-question:${id}:${legacyGeneration}`)?.pending).toBe(1);
   }
+  // The retired trigger row alone is ambiguous: this form has never been sent.
+  expect(legacyPending.get(`legatus-question:${queued.id}`)?.pending).toBe(0);
+  const successor = designate(project, "conversation_legatus_successor_forms");
+  expect(successor.seatEpoch).toBeGreaterThan(legacySuccessor.seatEpoch);
+  const fresh = await form("Published after rotation");
+  await reconcileLegatusFormAgenda();
+  expect(legacyPending.get(`legatus-question:${shown.id}:${legacyGeneration}`)?.pending).toBe(0);
+  expect(new Set(pendingSeatAgenda(project, 20).map(row => row.ref))).toEqual(new Set([queued.id, reopened.id, fresh.id]));
+  const rig = withAgenda(harness({ seat: successor, now: NOW + 2 * MINUTE, settings: defaultSeatTickSettings(project), stateFile }));
+  const wake = await runSeatTickCheck(project, rig.deps);
+  expect(wake?.reasons).toEqual(["legatus-question"]);
+  expect(rig.sent[0]?.conversationId).toBe(successor.conversationId);
+  for (const id of [queued.id, reopened.id, fresh.id]) expect(rig.sent[0]!.text).toContain(id);
+  for (const id of [shown.id, settled.id]) expect(rig.sent[0]!.text).not.toContain(id);
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  await reconcileLegatusFormAgenda();
+  expect(pendingSeatAgenda(project, 20)).toEqual([]);
+  // Three forms still wait. A further rotation lists none of them again.
+  const third = designate(project, "conversation_legatus_third_forms");
+  await reconcileLegatusFormAgenda();
+  const thirdRig = withAgenda(harness({ seat: third, now: NOW + 3 * MINUTE, settings: defaultSeatTickSettings(project), stateFile }));
+  await runSeatTickCheck(project, thirdRig.deps);
+  expect(thirdRig.sent).toHaveLength(0);
+}));
+
+const decideByOperator = (reviewId: string) => mutatePrototypeRound(null, reviewId, round => {
+  round.decision = { chosen: [], comment: "", at: AT, decidedBy: { kind: "operator" },
+    delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: `decided-${reviewId}`, text: "Operator decision" } };
+});
+const hideForm = (reviewId: string) => dismissAttention({ kind: "prototype", taskId: null, reviewId }, { kind: "operator", surface: "desktop" });
+
+test("closed, hidden and replaced forms wake nobody and a form that starts waiting is listed once", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  const form = (title: string, taskId: string | null = null) => publishPrototype({ clientRequestId: title, title, questions },
+    taskId, { conversationId: WORKER }, taskId ? undefined : DESTINATION);
+  const closed = await form("Closed question");
+  const hidden = await form("Hidden question");
+  saveTasks([{ id: "replaced-form", project: DESTINATION, status: "inbox", placement: "unplaced", text: "Choose the layout",
+    assignments: [], createdAt: AT, updatedAt: AT }]);
+  const replaced = await form("First wording", "replaced-form");
+  await reconcileLegatusFormAgenda();
+  expect(new Set(pendingSeatAgenda(project, 20).map(row => row.ref))).toEqual(new Set([closed.id, hidden.id, replaced.id]));
+
+  decideByOperator(closed.id);
+  await hideForm(hidden.id);
+  const replacement = await form("Second wording", "replaced-form");
+  mutatePrototypeRound("replaced-form", replacement.id, round => {
+    round.decision = { chosen: [], comment: "", at: AT, decidedBy: { kind: "operator" },
+      delivery: { state: "no-orchestrator", conversationId: null, clientMessageId: "decided-replacement", text: "Operator decision" } };
+  });
+  const options: Parameters<typeof harness>[0] = { seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "closed-forms-tick.json") };
+  const rig = withAgenda(harness(options));
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(0);
+
+  const fresh = await form("New question");
+  options.now! += MINUTE;
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(1);
+  expect(rig.sent[0]!.text.split(fresh.id)).toHaveLength(2);
+  for (const id of [closed.id, hidden.id, replaced.id, replacement.id]) expect(rig.sent[0]!.text).not.toContain(id);
+  for (let check = 0; check < 2; check++) {
+    options.now! += MINUTE;
+    await runSeatTickCheck(project, rig.deps);
+  }
+  expect(rig.sent).toHaveLength(1);
+}));
+
+for (const remaining of [true, false]) {
+  test(`a form dropped between selection and delivery costs no wake credit when ${remaining ? "another form still waits" : "it was the only form"}`, () => isolated(async project => {
+    const seat = designate(project, LEGATUS);
+    const form = (title: string) => publishPrototype({ clientRequestId: title, title, questions }, null, { conversationId: WORKER }, DESTINATION);
+    // A round id derives from its request key, and a dismissal outlives one case.
+    const dropped = await form(`Dropped question ${remaining}`);
+    const kept = remaining ? await form("Kept question") : null;
+    await reconcileLegatusFormAgenda();
+    const versions = new Map(pendingSeatAgenda(project, 20).map(entry => [entry.ref, agendaVersionFor(entry)]));
+    expect(versions.has(dropped.id)).toBe(true);
+    const stateFile = path.join(process.env.LLV_STATE_DIR!, `dropped-form-${remaining}.json`);
+    const options: Parameters<typeof harness>[0] = { seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project), stateFile };
+    const rig = withAgenda(harness(options));
+    let drops = 0;
+    rig.deps.ownsTraffic = async () => { if (!drops++) await hideForm(dropped.id); return true; };
+    await runSeatTickCheck(project, rig.deps);
+    expect(drops).toBeGreaterThan(0);
+    expect(rig.sent).toHaveLength(0);
+    const refused = readSeatTickState(project, stateFile);
+    expect(refused.lastWakeAt ?? null).toBeNull();
+    expect(refused.itemsShown ?? []).toEqual([]);
+
+    const late = kept ?? await form("Later question");
+    options.wakeState = "absent";
+    options.now! += 5 * MINUTE;
+    await runSeatTickCheck(project, rig.deps);
+    if (!rig.sent.length) { options.now! += 5 * MINUTE; await runSeatTickCheck(project, rig.deps); }
+    expect(rig.sent).toHaveLength(1);
+    expect(rig.sent[0]!.text).toContain(late.id);
+    expect(rig.sent[0]!.text).not.toContain(dropped.id);
+    const landed = readSeatTickState(project, stateFile);
+    const credited = [...(landed.itemsShown ?? []), ...(landed.outstandingWake?.commit.itemsShown ?? [])];
+    expect(credited).not.toContain(versions.get(dropped.id)!);
+    if (kept) expect(credited).toContain(versions.get(kept.id)!);
+  }));
+}
+
+test("the Legatus agenda filters stored variants before its bounded live checks and resumes past refusals", () => isolated(async project => {
+  designate(project, LEGATUS);
+  const template = await publishPrototype({ title: "Agenda fixture", clientRequestId: "agenda-template", questions }, null,
+    { conversationId: WORKER }, DESTINATION);
+  await acknowledgeSeatAgenda(project, pendingSeatAgenda(project, 1).map(agendaVersionFor));
+  using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
+  db.query(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 112)
+    INSERT INTO state_rows(collection, row_key, value_json, row_order, row_revision, controller_active)
+    SELECT collection, 'pr_' || printf('%032d', i),
+      CASE WHEN i <= 80 THEN json_set(value_json, '$.id', 'pr_' || printf('%032d', i),
+        '$.variants', json('[{"number":1,"name":"Variant","description":"Example","frames":[],"videos":[]}]'))
+      ELSE json_set(value_json, '$.id', 'pr_' || printf('%032d', i), '$.source.conversationId', ?1) END,
+      row_order + i, row_revision, controller_active
+    FROM n, state_rows WHERE collection = 'seat-decisions' AND row_key = ?2 ORDER BY i`).run(LEGATUS, template.id);
+  const fresh = await publishPrototype({ title: "New question", clientRequestId: "fresh-after-refusals", questions }, null,
+    { conversationId: WORKER }, DESTINATION);
+  expect(pendingSeatAgenda(project, 6)).toEqual([]);
+  const selected = pendingSeatAgenda(project, 6);
+  expect(selected.map(row => row.ref)).toEqual([fresh.id]);
+  expect(pendingSeatAgenda(project, 6).map(row => row.ref)).toEqual([fresh.id]);
+  const restarted = spawnSync(process.execPath, ["-e", `
+    import { pendingSeatAgenda } from "./src/lib/monitor/seatAgenda";
+    const read = () => pendingSeatAgenda(${JSON.stringify(project)}, 6).map(row => row.ref);
+    console.log(JSON.stringify([read(), read()]));
+  `], { env: { ...process.env }, encoding: "utf8", timeout: 10_000 });
+  expect(restarted.status, restarted.stderr).toBe(0);
+  expect(JSON.parse(restarted.stdout)).toEqual([[], [fresh.id]]);
+  await acknowledgeSeatAgenda(project, selected.map(agendaVersionFor));
+  expect(pendingSeatAgenda(project, 6)).toEqual([]);
+  expect(db.query<{ count: number }, []>("SELECT count(*) AS count FROM seat_agenda WHERE pending = 1").get()?.count).toBe(112);
+}));
+
+test("a taskless question published by a Legatus seat waits for the operator through a rotation without a wake", () => isolated(async project => {
+  const seat = designate(project, LEGATUS);
+  let caller = LEGATUS;
+  const service = createMcpToolService(viewerMcpBindings(undefined, formRouteControl(), {
+    ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "worker", conversationId: caller, role: "legatus" }),
+  }), new MemoryMcpReceiptStore());
+  const asked: string[] = [];
+  for (const target of [project, DESTINATION]) {
+    const round = await publishPrototype({ clientRequestId: target, title: "Operator choice", questions }, null, { conversationId: LEGATUS }, target);
+    expect(await service.callTool("legatus_decide", { reviewId: round.id, skip: true, clientRequestId: target }))
+      .toMatchObject({ ok: false, code: "legatus_decision_refused" });
+    asked.push(round.id);
+    expect(operatorDecisions(target).decisions.map(item => item.id)).toContain(round.id);
+    expect(findPrototypeRound(null, round.id)?.decision).toBeUndefined();
+  }
+  await reconcileLegatusFormAgenda();
+  expect(pendingSeatAgenda(project, 1)).toEqual([]);
+  const rig = withAgenda(harness({ seat, now: NOW + MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "operator-question-tick.json") }));
+  await runSeatTickCheck(project, rig.deps);
+  expect(rig.sent).toHaveLength(0);
+
+  const successor = designate(project, "conversation_legatus_operator_question_successor");
+  caller = successor.conversationId;
+  await reconcileLegatusFormAgenda();
+  const next = withAgenda(harness({ seat: successor, now: NOW + 2 * MINUTE, settings: defaultSeatTickSettings(project),
+    stateFile: path.join(process.env.LLV_STATE_DIR!, "operator-question-successor-tick.json") }));
+  await runSeatTickCheck(project, next.deps);
+  expect(next.sent).toHaveLength(0);
+  expect(await service.callTool("legatus_decide", { reviewId: asked[1]!, skip: true, clientRequestId: "successor" }))
+    .toMatchObject({ ok: false, code: "legatus_decision_refused" });
+  expect(operatorDecisions(DESTINATION).decisions.map(item => item.id)).toContain(asked[1]!);
 }));
 
 test("only the Legatus seat runs the capacity check, including a tick with no model wake due", () => isolated(async project => {

@@ -112,14 +112,40 @@ export function codexDeniedFeatures(features: readonly CodexFeature[]): string[]
     .map((feature) => feature.name)])];
 }
 
-export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal = false): string[] {
+/** The reviewer this launch names to Codex, or null when it names none.
+ * With no reviewer configured, Codex 0.180.0 gives `on-request` approvals under
+ * `workspace-write` to its own automatic reviewer. A launch that allows
+ * sub-agents and may ask for approval names the reviewer of the account's own
+ * config.toml, and a person when that file names none or cannot be read. The
+ * value is always explicit: a trusted project's `.codex/config.toml` would
+ * otherwise replace the account's choice. A launch that denies sub-agents
+ * always names a person. `approvalPolicy` is the policy the launch passes to
+ * Codex; without one Codex decides from configuration and may ask. */
+export function codexApprovalReviewer(codexHome: string | undefined, allowSubagents = false, approvalPolicy?: string | null): string | null {
+  if (!allowSubagents) return "user";
+  if (approvalPolicy === "never") return null;
+  try {
+    const file = path.join(codexHome ?? path.join(os.homedir(), ".codex"), "config.toml");
+    const configured = (Bun.TOML.parse(fs.readFileSync(file, "utf8")) as { approvals_reviewer?: unknown }).approvals_reviewer;
+    return typeof configured === "string" ? configured : "user";
+  } catch { return "user"; }
+}
+
+export function codexReviewerArgs(reviewer: string | null): string[] {
+  return reviewer === null ? [] : ["-c", `approvals_reviewer=${JSON.stringify(reviewer)}`];
+}
+
+/** `terminal` carries the account home of an interactive launch and the
+ * approval policy on its command line, if any. */
+export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal?: { codexHome: string; approvalPolicy?: string | null }): string[] {
   const features = !allowSubagents || terminal ? readCodexFeatures(binary, env) : [];
   const isolation = terminal && features.some((feature) => feature.name === "daemon_auto_start") ? ["--no-daemon"] : [];
-  if (allowSubagents) return [...isolation, "-c", "agents.enabled=true"];
+  if (allowSubagents) return [...isolation, "-c", "agents.enabled=true",
+    ...(terminal ? codexReviewerArgs(codexApprovalReviewer(terminal.codexHome, true, terminal.approvalPolicy)) : [])];
   // Older supported interpreters reject --disable for a feature they do not
   // know. Their reported inventory still determines every emitted CLI flag.
   const reported = new Set(features.map((feature) => feature.name));
-  return [...isolation, "-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"',
+  return [...isolation, "-c", "agents.enabled=false", ...codexReviewerArgs("user"),
     ...codexDeniedAliases(features).flatMap((alias) => ["-c", `features.${alias}=false`]),
     ...codexDeniedFeatures(features).filter((name) => reported.has(name))
     .flatMap((feature) => ["--disable", feature])];
@@ -142,4 +168,68 @@ export async function codexNativeMemoryEnabled(codexHome: string | undefined, al
   try { config = Bun.TOML.parse(await fs.promises.readFile(path.join(codexHome, "config.toml"), "utf8")) as typeof config; }
   catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
   return !engineMemoryOff({ cleanMemory }) && config.features?.memories !== false && config.memories?.use_memories !== false;
+}
+
+/** The Video Understanding app (`video_understanding.get_metadata` and
+ * `video_understanding.video_view` in `codex_apps`). Codex serves it through
+ * the `apps` feature, which a single-agent launch otherwise disables with every
+ * other unreviewed feature. */
+export const CODEX_VIDEO_APP_CONNECTOR = "connector_openai_video_tool";
+/** Models whose sessions get that one app: GPT-6.3 Astra reads video natively. */
+export const CODEX_VIDEO_APP_MODELS: ReadonlySet<string> = new Set(["gpt-6.3-astra"]);
+
+export function codexVideoAppModel(model: string | null | undefined): boolean {
+  return typeof model === "string" && CODEX_VIDEO_APP_MODELS.has(model);
+}
+
+/**
+ * Turning `apps` on would also expose every connector the account has
+ * installed (mail, repositories, documents). These settings keep the rest of
+ * the policy: every app is disabled by default, destructive and open-world
+ * tools stay off, and only the Video Understanding connector is enabled.
+ * `app/list` on Codex 0.178.0 reports exactly one enabled app under them.
+ * The thread config restates them because its `features` table replaces the
+ * app-server's (codexHeadlessConfig.ts), so the launch flags alone leave
+ * `codex_apps` out of the thread.
+ */
+export function codexVideoAppThreadConfig(): { features: Record<string, boolean>; apps: Record<string, Record<string, boolean>> } {
+  return {
+    features: { apps: true, connectors: true },
+    apps: {
+      _default: { enabled: false, destructive_enabled: false, open_world_enabled: false },
+      [CODEX_VIDEO_APP_CONNECTOR]: { enabled: true },
+    },
+  };
+}
+
+/** The same settings as app-server launch overrides. */
+export function codexVideoAppArgs(): string[] {
+  const { features, apps } = codexVideoAppThreadConfig();
+  return [
+    ...Object.entries(features).map(([name, value]) => `features.${name}=${value}`),
+    ...Object.entries(apps).flatMap(([app, fields]) => Object.entries(fields).map(([field, value]) => `apps.${app}.${field}=${value}`)),
+  ].flatMap((setting) => ["-c", setting]);
+}
+
+/* Feature keys other launch code and its tests read as `-c features.<key>`;
+   every supported interpreter accepts them through `-c`. */
+const CODEX_CONFIG_FEATURE_KEYS: ReadonlySet<string> = new Set(["multi_agent", "multi_agent_v2", "plugins", "memories", "apps", "connectors"]);
+
+/**
+ * Splits an app-server launch's feature settings. Codex 0.178.0's app-server
+ * validates `-c` against its config schema and exits on a feature the
+ * inventory lists but the schema lacks (`chatgpt_account_switching`, `pets`
+ * and eighteen others), which 0.177.1 accepted. `app-server --disable <name>`
+ * takes any name the interpreter reports, on every supported version. So a
+ * reported feature turned off goes to `--disable`; aliases, the config keys
+ * above and enabled values stay `-c features.<name>=<value>`.
+ */
+export function codexAppServerFeatureArgs(settings: Readonly<Record<string, boolean>>, reported: readonly CodexFeature[]): { config: string[]; disable: string[] } {
+  const names = new Set(reported.map((feature) => feature.name));
+  const config: string[] = [], disable: string[] = [];
+  for (const [name, enabled] of Object.entries(settings)) {
+    if (!enabled && names.has(name) && !CODEX_CONFIG_FEATURE_KEYS.has(name)) disable.push("--disable", name);
+    else config.push("-c", `features.${name}=${enabled}`);
+  }
+  return { config, disable };
 }

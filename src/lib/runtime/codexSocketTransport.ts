@@ -10,11 +10,11 @@ import type WebSocket from "ws";
 import { procBackend } from "@/lib/proc";
 import { redactBounded } from "@/lib/monitor/redact";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
-import { beforeStructuredSetupExecOffLoop, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive } from "./structuredSetupCustody";
+import { beforeStructuredSetupExecOffLoop, recordStructuredSetupStartWithheld, retainStructuredSetupWaiterOffLoop, structuredSetupCustodyActive, structuredSetupWaiter } from "./structuredSetupCustody";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
 import type { ProcessIdentity, StructuredSetupCleanupEvidence } from "@/lib/agent/registry";
 import { startupStderrText } from "./startupStderr";
-import { bindSignalDomain, nativeProcessId, normalizeSignalBoundaryOff, recordSignalBoundaryOff, signalAgentDomain, signalBoundaryOff, signalDomain, type AgentSignalDomain, type SignalBoundaryOff } from "./agentSignalSandbox";
+import { bindSignalDomain, guardedFallbackCleanupVerified, nativeProcessId, normalizeSignalBoundaryOff, recordSignalBoundaryOff, signalAgentDomain, signalBoundaryOff, signalDomain, type AgentSignalDomain, type SignalBoundaryOff } from "./agentSignalSandbox";
 
 // Keep socket initialization behind the vacuum worker dispatch in the Bun bundle.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -328,6 +328,7 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       // Bun exposes read-only stream properties. The memory-cell adapter needs
       // stream handles, while the native process itself keeps no Viewer pipes.
       return launchHandle = new Proxy(child, { get(target, key) {
+        if (key === structuredSetupWaiter) return launchWaiter;
         if (key === "spawnReady") return supervisionReady;
         if (key === "pid") return supervisedProcess?.pid ?? target.pid;
         if (key === "kill") return (signal: NodeJS.Signals = "SIGTERM") => {
@@ -431,7 +432,8 @@ export class CodexSocketTransport extends EventEmitter implements CodexTransport
       // orphan children before structuredSpawn gets to inspect the root. Take
       // the available snapshot first so detached descendants remain addressable
       // after the process-group signal kills or reparents their root.
-      if (launchFailure && engineExecPermitted && !signalDomain(child)) {
+      // A guarded fallback may already have captured and reaped this tree.
+      if (launchFailure && engineExecPermitted && !signalDomain(child) && !guardedFallbackCleanupVerified(child)) {
         setupCleanupEvidence = pid && identity && procBackend.processIdentity(pid) === identity
           ? captureCodexSocketSetupCleanupEvidence(pid)
           : { cleanupIncomplete: true, cleanupTreeUnverified: true };

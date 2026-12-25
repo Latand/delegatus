@@ -1,6 +1,6 @@
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { turboActive } from "./turbo";
-import { seatTickCheckErrorAlarm, seatTickDeliveryAlarm, type SeatTickCheckErrorAlarm, type SeatTickDeliveryAlarm } from "./seatTickWatchdog";
+import { SEAT_TICK_DELIVERY_ALARM_MS, seatTickCheckErrorAlarm, seatTickDeliveryAlarm, type SeatTickCheckErrorAlarm, type SeatTickDeliveryAlarm } from "./seatTickWatchdog";
 import { curationAnswer, readCurationPanel, type CurationAnswer } from "@/lib/memory/curation/answer";
 import { autonomyActive, proactiveActive, type AutonomySetting } from "./autonomy";
 import { viewerOwnProjectKeys } from "./seatTickSources";
@@ -9,8 +9,8 @@ import { RELEASE_DEFAULTS, type ReleaseSetting } from "@/lib/release/settings";
 import { agentRegistry } from "@/lib/agent/registry";
 import { orchestratorSeatForCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { contextWindowPolicyFor } from "@/lib/orchestrator/contextPolicy";
-import { AUTO_ROTATE_DEFAULT_PERCENT } from "./seatTickSettings";
-import { autoRotationRetryAt, type AutoRotationAttempt } from "./seatAutoRotation";
+import { AUTO_ROTATE_DEFAULT_AGE_HOURS, AUTO_ROTATE_DEFAULT_PERCENT, AUTO_ROTATE_MAX_AGE_HOURS, autoRotateMaxAgeHours } from "./seatTickSettings";
+import { autoRotationCompactionClamp, autoRotationRetryAt, type AutoRotationAttempt, type SeatAutoRotationState } from "./seatAutoRotation";
 import { boardMaintenanceAnswer, type BoardMaintenanceAnswer } from "@/lib/boardMaintenance/answer";
 import { operatorLocale, operatorTimeZone } from "@/lib/operator/settings";
 import { SEAT_TICK_INTERVAL_ELIGIBILITY, seatTickSettingsCardText } from "./cards";
@@ -67,11 +67,16 @@ export interface SeatTickActualState {
   lastWakeAt: string | null;
   lastWakeReasons: SeatTickWakeReasonKind[];
   /**
-   * A wake the delivery layer accepted and nothing has landed. `dispatch` is
+   * A prepared wake the tick has yet to settle. `dispatch` is
    * the admission state only — never the token, which is a durable credential
    * for the one controller allowed inside transport.
    */
-  outstandingWake: { preparedAt: string | null; dispatch: "active" | "refused" | "returned" | null } | null;
+  outstandingWake: {
+    preparedAt: string | null;
+    dispatch: "active" | "refused" | "returned" | null;
+    /** The host queued this attempt. Expect reconciliation by the next check. */
+    confirmingUntil?: string;
+  } | null;
   /** Reason kinds whose wakes have changed nothing often enough for the retry
       guard to hold them back, with the run each has reached. */
   retryGuard: Array<{ kind: SeatTickWakeReasonKind; wakes: number }>;
@@ -99,8 +104,16 @@ export interface SeatTickSettingsAnswer {
   autonomy?: { active: boolean; until: string | null; startedAt: string | null; episode: AutonomySetting | null; proactive?: { enabled: boolean } };
   /** Added by the settings route (docs/design/turbo-mode.md §2.1). */
   turbo?: import("./turboRuntime").TurboAnswer;
+  /** Added by the settings route for the panel: the operator's orders in force
+      (docs/design/operator-decisions-table.md §3.9). Null items could not be read. */
+  orders?: { items: import("@/lib/decisions/orderTypes").OrderView[] | null };
   release?: Partial<ReleaseSetting> & typeof RELEASE_DEFAULTS & { available: boolean; status: ReleaseStatus };
   autoRotate?: { enabled: boolean; thresholdPercent: number; defaultPercent: number; minPercent: number; maxPercent: number;
+    /** Hours after which the seat conversation rotates at an idle moment; 0 is off.
+        Optional because an answer from an older server lacks these fields. */
+    maxAgeHours?: number; defaultAgeHours?: number; maxAgeLimit?: number;
+    /** Claude compacts this seat below the threshold, so the trigger sits under its compaction point. */
+    compaction?: { compactAtTokens: number; rotateAtTokens: number } | null;
     windowKnown: boolean | null; lastAttempt: (AutoRotationAttempt & { nextAttemptAt: string }) | null;
     setBy: SeatTickSettingsActor | null; updatedAt: string | null; why: string | null };
   /** Panel-only; omitted from the closed switch reading. */
@@ -210,7 +223,31 @@ function recorded(row: SeatTickProjectState): boolean {
     || row.accounting !== undefined;
 }
 
-function actualState(row: SeatTickProjectState, retryGuardWakes: number, now: number): SeatTickActualState {
+/** The host can queue a wake even for an idle seat. Allow one check for its
+    receipt, up to the existing alarm. Match the initial attempt here so the
+    compact seat poll can omit the journal and both identifiers. */
+function confirmationDeadline(
+  row: SeatTickProjectState, records: readonly SeatTickRunRecord[], checkIntervalMs: number | undefined, now: number,
+): string | undefined {
+  const wake = row.outstandingWake;
+  if (!checkIntervalMs || !wake?.preparedAt || wake.preparationTimeUnknown || !wake.operationId || wake.recovery) return;
+  const dispatch = wake.dispatch;
+  if (dispatch?.state !== "returned" || dispatch.uncertain || dispatch.reason || dispatch.legacy) return;
+  const latest = records.at(-1);
+  if (wake.seatEpoch !== row.seatEpoch || latest?.seatEpoch !== wake.seatEpoch || latest.at !== wake.preparedAt
+    || (latest.verdict !== "wake" && latest.verdict !== "proactive") || latest.delivery?.clientMessageId !== wake.clientMessageId
+    || (latest.delivery.outcome !== "queued" && latest.delivery.outcome !== "delivering")) return;
+  // Reconciliation can record an uncertain result before the same check
+  // appends its initial "queued" outcome.
+  if (records.some(entry => entry.at === wake.preparedAt && entry.delivery?.clientMessageId === wake.clientMessageId
+    && entry.verdict === "uncertain")) return;
+  const start = Date.parse(wake.preparedAt);
+  const alarmAt = Date.parse(row.wakeDecidedSince ?? wake.preparedAt) + SEAT_TICK_DELIVERY_ALARM_MS;
+  const until = Math.min(start + checkIntervalMs, alarmAt);
+  return start <= now && now < until ? new Date(until).toISOString() : undefined;
+}
+
+function actualState(row: SeatTickProjectState, retryGuardWakes: number, now: number, confirmingUntil?: string): SeatTickActualState {
   const guarded = Object.entries(row.wakesWithoutChange ?? {})
     .flatMap(([kind, wakes]) => (kind !== "interval" && typeof wakes === "number" && wakes >= retryGuardWakes
       ? [{ kind: kind as SeatTickWakeReasonKind, wakes }]
@@ -228,7 +265,7 @@ function actualState(row: SeatTickProjectState, retryGuardWakes: number, now: nu
     lastWakeAt: row.lastWakeAt,
     lastWakeReasons: [...(row.lastWakeReasons ?? [])],
     outstandingWake: row.outstandingWake
-      ? { preparedAt: row.outstandingWake.preparedAt ?? null, dispatch: row.outstandingWake.dispatch?.state ?? null }
+      ? { preparedAt: row.outstandingWake.preparedAt ?? null, dispatch: row.outstandingWake.dispatch?.state ?? null, confirmingUntil }
       : null,
     retryGuard: guarded,
     sourceGap: gap,
@@ -259,17 +296,7 @@ export function seatTickSettingsAnswer(
   const checkIntervalMinutes = policy ? Math.max(1, Math.round(policy.checkIntervalMs / 60_000)) : null;
   const retryGuardWakes = policy?.retryGuard ?? 2;
 
-  let autoAttempt: AutoRotationAttempt | undefined;
-  let state: SeatTickActualState | null = null;
-  let stateError: string | null = null;
-  try {
-    const row = (ports.readState ?? peekSeatTickState)(project);
-    autoAttempt = row.autoRotation?.lastAttempt;
-    state = recorded(row) ? actualState(row, retryGuardWakes, now) : null;
-  } catch (error) {
-    stateError = error instanceof Error ? error.message : "the tick's record could not be read";
-  }
-
+  let own: SeatTickRunRecord[] = [];
   let lastRun: SeatTickLastRun | null = null;
   let lastDelivery: { at: string; outcome: string } | null = null;
   let journalError: string | null = null;
@@ -277,9 +304,10 @@ export function seatTickSettingsAnswer(
   if (ports.skipJournal) {
     journalError = "the tick's journal was not read for this answer";
     const tail = ports.records ? ports.records(SKIP_JOURNAL_ALARM_RECORDS) : readSeatTickAlarmRecords(SKIP_JOURNAL_ALARM_RECORDS, undefined, project);
-    checkErrorAlarm = seatTickCheckErrorAlarm(tail.filter((entry) => entry.project === project));
+    own = tail.filter((entry) => entry.project === project);
+    checkErrorAlarm = seatTickCheckErrorAlarm(own);
   } else try {
-    const own = (ports.records ? ports.records(SEAT_TICK_RUN_HISTORY) : readSeatTickRecords(SEAT_TICK_RUN_HISTORY, undefined, project)).filter((entry) => entry.project === project);
+    own = (ports.records ? ports.records(SEAT_TICK_RUN_HISTORY) : readSeatTickRecords(SEAT_TICK_RUN_HISTORY, undefined, project)).filter((entry) => entry.project === project);
     checkErrorAlarm = seatTickCheckErrorAlarm(own);
     const record = own.at(-1) ?? null;
     lastRun = record
@@ -295,6 +323,19 @@ export function seatTickSettingsAnswer(
     lastDelivery = sent?.delivery ? { at: sent.at, outcome: sent.delivery.outcome } : null;
   } catch (error) {
     journalError = error instanceof Error ? error.message : "the tick's journal could not be read";
+  }
+
+  let autoAttempt: AutoRotationAttempt | undefined;
+  let autoState: SeatAutoRotationState | undefined;
+  let state: SeatTickActualState | null = null;
+  let stateError: string | null = null;
+  try {
+    const row = (ports.readState ?? peekSeatTickState)(project);
+    autoAttempt = row.autoRotation?.lastAttempt;
+    autoState = row.autoRotation;
+    state = recorded(row) ? actualState(row, retryGuardWakes, now, confirmationDeadline(row, own, policy?.checkIntervalMs, now)) : null;
+  } catch (error) {
+    stateError = error instanceof Error ? error.message : "the tick's record could not be read";
   }
 
   if (ports.summary) {
@@ -322,13 +363,18 @@ export function seatTickSettingsAnswer(
   }
   const active = orchestratorSeatForCurrentProject(project).active;
   const conversation = active?.conversationId ? agentRegistry().conversation(active.conversationId as never) : null;
+  const seatEngine = conversation?.engine ?? active?.engine ?? null;
+  const seatModel = conversation?.generations.at(-1)?.launchProfile?.model ?? active?.model ?? null;
+  const thresholdPercent = settings.autoRotate?.thresholdPercent ?? AUTO_ROTATE_DEFAULT_PERCENT;
   return {
     ...(checkErrorAlarm ? { checkErrorAlarm } : {}),
     autonomy: { active: autonomyActive(settings.autonomy, now), until: settings.autonomy?.until ?? null, startedAt: settings.autonomy?.startedAt ?? null, episode: effective.autonomy ?? null, proactive: { enabled: effective.enabled && proactiveActive(effective.autonomy, now) } },
     release: { ...RELEASE_DEFAULTS, ...settings.release, available: viewerOwnProjectKeys().includes(project), status: releaseStatus(project) },
-    autoRotate: { enabled: settings.autoRotate?.enabled ?? false, thresholdPercent: settings.autoRotate?.thresholdPercent ?? AUTO_ROTATE_DEFAULT_PERCENT,
+    autoRotate: { enabled: settings.autoRotate?.enabled ?? false, thresholdPercent,
       defaultPercent: AUTO_ROTATE_DEFAULT_PERCENT, minPercent: 50, maxPercent: 90,
-      windowKnown: active ? contextWindowPolicyFor(conversation?.engine ?? active.engine ?? null, conversation?.generations.at(-1)?.launchProfile?.model ?? active.model ?? null) !== null : null,
+      maxAgeHours: autoRotateMaxAgeHours(settings.autoRotate), defaultAgeHours: AUTO_ROTATE_DEFAULT_AGE_HOURS, maxAgeLimit: AUTO_ROTATE_MAX_AGE_HOURS,
+      compaction: active ? autoRotationCompactionClamp(autoState, seatEngine, seatModel, thresholdPercent) : null,
+      windowKnown: active ? contextWindowPolicyFor(seatEngine, seatModel) !== null : null,
       lastAttempt: autoAttempt?.state === "failed" ? { ...autoAttempt, nextAttemptAt: autoRotationRetryAt(autoAttempt) } : null,
       setBy: settings.autoRotate?.setBy ?? null, updatedAt: settings.autoRotate?.updatedAt ?? null, why: settings.autoRotate?.why ?? null },
     curation: (ports.curation ?? curationAnswer)(project, effective, now),
@@ -394,6 +440,16 @@ export async function seatTickSettingsAnswerCooperatively(
   const { now, settings, curation } = await readCurationPanel(project, readSettings(project), readSettings,
     { budget: 5000, wakeIntervalMs: SEAT_TICK_WAKE_INTERVAL_MS, signal, now: ports.now });
   return seatTickSettingsAnswer(project, changed, actor, { ...ports, now: () => now, settings: () => settings, curation: () => curation });
+}
+
+/** Where Claude compacts the project's current seat, when that moves the rotation trigger under the threshold. */
+export function autoRotationCompactionAnswer(project: string, thresholdPercent: number): { compaction?: { compactAtTokens: number; rotateAtTokens: number } } {
+  const active = orchestratorSeatForCurrentProject(project).active;
+  if (!active) return {};
+  const conversation = active.conversationId ? agentRegistry().conversation(active.conversationId as never) : null;
+  const clamp = autoRotationCompactionClamp(peekSeatTickState(project).autoRotation, conversation?.engine ?? active.engine ?? null,
+    conversation?.generations.at(-1)?.launchProfile?.model ?? active.model ?? null, thresholdPercent);
+  return clamp ? { compaction: clamp } : {};
 }
 
 /** Compact tool reads include a failure only; successful attempts stay in the journal. */

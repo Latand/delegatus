@@ -27,6 +27,9 @@ export type DictationRetireReason = typeof DICTATION_RETIRE_REASONS[number];
 /** Retirements kept per session, in order; later ones are counted in `reconnects` only. */
 export const DICTATION_RETIRE_LIMIT = 16;
 
+export const DICTATION_IDENTITY_BRANCHES = ["token-range", "endpoint-marker", "unstable-commit"] as const;
+export type DictationIdentityBranch = typeof DICTATION_IDENTITY_BRANCHES[number];
+
 /** Numeric counters and closed vocabularies only. No audio, text, key or raw error. */
 export interface DictationTrace {
   id: string;
@@ -50,6 +53,7 @@ export interface DictationTrace {
   reconnects: number;
   /** Why each live connection was retired, in order, up to DICTATION_RETIRE_LIMIT. */
   retireReasons: DictationRetireReason[];
+  identityRecoveries: { branch: DictationIdentityBranch; baseSample: number }[];
   /** The last numeric `error_code` a provider error frame carried; null when none did. */
   providerErrorCode: number | null;
   closeCode: number | null;
@@ -64,7 +68,7 @@ export function newDictationTrace(): DictationTrace {
   return { id: crypto.randomUUID(), revision: 0, startedAt: Date.now(), stoppedAt: null, endedAt: null,
     path: "pending", provider: "pending", tokenMs: null, connectMs: null, sampleRate: 0,
     capturedSamples: 0, sentSamples: 0, bufferedSamples: 0, peakBufferedSamples: 0,
-    finalSegments: 0, commits: 0, replayedFinals: 0, reconnects: 0, retireReasons: [], providerErrorCode: null, closeCode: null, closeReason: "none",
+    finalSegments: 0, commits: 0, replayedFinals: 0, reconnects: 0, retireReasons: [], identityRecoveries: [], providerErrorCode: null, closeCode: null, closeReason: "none",
     tokenOutcome: "pending", connectOutcome: "unused", drainOutcome: "unused", batchOutcome: "unused", outcome: "recording" };
 }
 const STORAGE_KEY = "delegatus.dictation.diagnostics";

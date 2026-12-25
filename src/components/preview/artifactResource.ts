@@ -20,17 +20,46 @@ export interface ArtifactMeta {
   baseDir?: string;
 }
 
+/** Why a file is not shown. The server's answer names it by code; a bare
+    status is what pdf.js leaves of that answer. */
 export type ArtifactFailure =
   | "missing"
+  | "deleted"
+  | "removed"
   | "denied"
+  | "link"
+  | "workspace"
+  | "signIn"
   | "unsupported"
+  | "mismatch"
   | "oversized"
   | "changed"
+  | "commitGone"
+  | "busy"
   | "aborted"
   | "error";
 
-export function artifactContentUrl(path: string, options: { download?: boolean } = {}): string {
-  const query = new URLSearchParams({ path: stripLineSuffix(path) });
+/** Asking again can answer differently. */
+export const RETRYABLE: ReadonlySet<ArtifactFailure> = new Set(["missing", "changed", "busy", "aborted", "error"]);
+
+/** The task a file is read for: a workspace member reads a file outside their
+    projects because that task shows it, or because `from`, a document the task
+    shows, links to it. The operator's reads ignore it. */
+export interface FileGrant {
+  taskId: string;
+  from?: string | null;
+}
+
+function withGrant(query: URLSearchParams, grant: FileGrant | null | undefined): URLSearchParams {
+  if (grant?.taskId) {
+    query.set("taskId", grant.taskId);
+    if (grant.from) query.set("from", stripLineSuffix(grant.from));
+  }
+  return query;
+}
+
+export function artifactContentUrl(path: string, options: { download?: boolean; grant?: FileGrant | null } = {}): string {
+  const query = withGrant(new URLSearchParams({ path: stripLineSuffix(path) }), options.grant);
   if (options.download) query.set("download", "1");
   return `/api/artifact?${query.toString()}`;
 }
@@ -40,8 +69,8 @@ export function withDownload(url: string): string {
   return `${url}${url.includes("?") ? "&" : "?"}download=1`;
 }
 
-export function artifactMetaUrl(path: string): string {
-  const query = new URLSearchParams({ path: stripLineSuffix(path), mode: "meta" });
+export function artifactMetaUrl(path: string, grant?: FileGrant | null): string {
+  const query = withGrant(new URLSearchParams({ path: stripLineSuffix(path), mode: "meta" }), grant);
   return `/api/artifact?${query.toString()}`;
 }
 
@@ -52,6 +81,27 @@ export function failureFromStatus(status: number): ArtifactFailure {
   if (status === 413) return "oversized";
   if (status === 412) return "changed";
   return "error";
+}
+
+const FAILURE_BY_CODE: Record<string, ArtifactFailure> = {
+  "access-denied": "denied",
+  symlink: "link",
+  workspace_forbidden: "workspace",
+  member_required: "signIn",
+  unsupported: "unsupported",
+  "mime-mismatch": "mismatch",
+  "too-large": "oversized",
+  changed: "changed",
+  head_unknown: "commitGone",
+  "not-listed": "deleted",
+  busy: "busy",
+  aborted: "aborted",
+};
+
+/** The reason a refusal carries: its code where the server gave one, else its status. */
+export async function failureOf(response: Response): Promise<ArtifactFailure> {
+  const body = (await response.json().catch(() => null)) as { code?: unknown } | null;
+  return (typeof body?.code === "string" && FAILURE_BY_CODE[body.code]) || failureFromStatus(response.status);
 }
 
 /** The display basename of a linked path — never the full path (titles must

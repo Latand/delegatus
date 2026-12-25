@@ -1,5 +1,10 @@
 # Every operator decision as a clickable form in the orchestrator conversation
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Operator amendment, 2026-10-12: forms without a task carry 1–7 questions;
 forms attached to a task carry 3–7. Native ask tools remain disabled. Chat
 and reports point to the form without repeating its questions. This governs

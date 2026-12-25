@@ -32,6 +32,8 @@ work identically for live and deleted checkouts:
    repo is the path prefix before the first `worktrees`/`.worktrees` segment;
    specialized `.claude`/`.codex` containers are left to #2/#4. The
    first container wins, so a worktree-of-a-worktree groups under the outermost repo.
+   `worktreeFromSharedCheckout` follows it: the checkouts `scripts/stage-checkout.ts`
+   lends, at `<repo>/.git/delegatus-checkouts/<name>`.
 4. `worktreeFromCodexPath` — Codex worktrees at `~/.codex/worktrees/<hash>/<Repo>`
 
 Only then the **disk-dependent** resolvers, as fallbacks:
@@ -103,6 +105,7 @@ It copies current inputs, shares installed dependencies, isolates state and
 removes the export after that command and its owned descendants finish. Reuse
 this procedure for repeated builds and focused checks; leave retained evidence
 in `LLV_EVIDENCE_DIR` and avoid accumulating a new full checkout per retry.
+A direct `next build` or `bun run build` gets the production Viewer build environment; every other command, including a build inside `bash -c`, gets `NODE_ENV=test`.
 
 When the stage brief calls for standalone full types, run
 `bun scripts/local-gate.ts check-step types` from the candidate checkout.
@@ -169,7 +172,8 @@ failed check or failed cleanup keeps the refusal decisive. Comparator budget
 exhaustion retains green file checkpoints for automatic retries, and a
 privacy report containing only `configuration_error` retries as an interruption
 when changed paths are known and exclude `scripts/privacy-*` and
-`scripts/generate-privacy-*`. A refused
+`scripts/generate-privacy-*`. Role memory that another state writer keeps busy
+through the publisher's 30-second wait also retries as an interruption. A refused
 publication of an unchanged head retries
 after 1, 5 and 15 minutes, then parks with the cause on its first line. A push
 interrupted by a signal or a stopped Viewer before it reached the remote is
@@ -204,6 +208,30 @@ campaign that measures this machine's gates must set it; `isolatedEnvironment`
 sets it for every isolated check. Decisions are logged to
 `~/.cache/delegatus-gate/runner-decisions.log` under the passwd home.
 
+With a `"dgRun": {"project": "<prefix>"}` key in that file, the publication
+hook's `types`, `eslint`, `touched tests`, `Linux tests`, `Linux backend` and
+`audit retry tests` steps run on the test machine through `dg-run`
+(`scripts/dg-run-step.ts`, §8.15) and never fall back here.
+The privacy scan of the SSH client runs on the capture first, and its refusal
+sends nothing. Each launch passes dg-run an explicit `--queue-timeout` sized
+from the runner's reported queue depth (10 to 90 minutes) and a `--timeout`
+from what is left of the publication deadline. The queue wait is credited to
+the CPU wait ledgers like a CPU admission wait, so it never shortens the run.
+Without a remote verdict a step ends with `gate-runner: no
+verdict: <kind>: <cause>` and exit 75, the kind being
+`remote-runner-queue-timeout`, `remote-runner-deadline` or
+`remote-runner-unavailable`; a tracked path dg-run leaves out that the check
+could read is one. The runtime steps (verdict tests, the Viewer build and its
+four consumers) and the native Codex steps go there too: the job installs the
+pinned Bun and the Codex version into its cache, and the build hands its
+output to its consumers through their shared project's cache (§8.16). Only
+privacy, whitespace, install and supply-chain steps stay here, for the local
+state `STEP_PLACES` in `scripts/local-gate.ts` names for each. The pre-commit
+eslint takes the same route. With `"remoteOnly": true` the SSH client ends a
+command the runner takes but cannot run with exit 75, never a local run. A lane
+whose `scripts/local-gate-capabilities.json` lacks `publicationRunnerRoute`
+publishes through the Viewer's own gate, so its old gate never runs here.
+
 # Two ways to do real damage here (both happened, 2026-07-24)
 
 ## Never run this repo's suites against the operator's live state
@@ -229,17 +257,24 @@ variable the project's instruction files name". Here that is `LLV_STATE_DIR`:
 besides HOME, XDG_CONFIG_HOME and TMPDIR, isolate `LLV_STATE_DIR` for every
 test run.
 
-Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR` and `GOMODCACHE` when
+Keep the stage's `BUN_INSTALL_CACHE_DIR`, `UV_CACHE_DIR`, `PIP_CACHE_DIR`, `GOMODCACHE`,
+`GOCACHE` and `GOTOOLCHAIN` when
 isolating HOME or the XDG directories. Use the shared package caches in place and leave
 uv at its default link mode. Never copy a cache into scratch. A check that
-needs a clean cache can explicitly set its own cache directory under TMPDIR and record that
-choice in its report. If a check modifies installed files, use
+needs a clean cache can set an empty cache under the check directory, remove it
+when the check and its subprocesses finish, and record the choice in its report.
+If a check modifies installed files, use
 `UV_LINK_MODE=copy` for that environment only. A restricted stage that needs
-to install can explicitly select a cache under TMPDIR.
+to install can select a writable cache under the check directory.
 
-Reuse one scratch copy of large state across probes. Use a Git worktree for
-repository probes, or hardlink files that each probe only reads. Delete each
-probe directory as soon as its run and subprocesses finish.
+Never copy the repository into scratch. `bun scripts/stage-checkout.ts <commit>`
+prints a clean checkout shared by every stage on the machine, for reading and
+running only; `--edit <commit>` prints a private one, removed when the stage ends.
+Start a dg-run job with `bun scripts/stage-checkout.ts --job [<commit>] -- dg-run
+[options] -- <command>`: it freezes the working tree (or the commit) as hard links
+to the shared checkout and removes that source when the job ends. No `-C`.
+Reuse one scratch copy of large state across probes, or hardlink files that each
+probe only reads. Delete each probe directory as soon as its run finishes.
 
 ## This repository is public — publication surfaces carry no identities
 
@@ -305,10 +340,12 @@ after.
 **Both halves run on every PR into main and nightly on main**, under the pin
 read from the Dockerfile. CI dispatch also runs both unless
 `native_queue_campaign` is enabled. The stable `runtime-gate` context waits
-for `bun-runtime` and native Codex on the newest reviewed pin for ordinary PRs.
-For `batch/*` PRs into main, nightly runs, main pushes and dispatches without
-that campaign, it waits for `bun-runtime` and the full three-version native
-Codex window. Locally they run
+for `runtime-controls` (the checks that need no build, including the host
+rehearsal), `bun-runtime` (one Viewer build, then its package, README and serve
+checks at once) and three native Codex shards on the newest reviewed pin for
+ordinary PRs. For `batch/*` PRs into main, nightly runs, main pushes and
+dispatches without that campaign, the native shards cover the full
+three-version window. Locally they run
 when `Dockerfile`, `src/runtime-host/**` or `bin/**` changes. After this workflow lands, the seat
 adds `runtime-gate` to main branch protection; older PRs need a new push or reopen.
 `scripts/verify-viewer-runtime.ts` loads every compiled
@@ -417,6 +454,13 @@ an issue adds a case to it:
 The committed `evidence/**/*.json` files are the record and stay, including the
 ones whose driver is gone. Do not name a new file after your issue number; a
 driver whose only caller is the issue that wrote it is dead the day it merges.
+
+A frame reaches a public pull request only when a driver recorded taking it
+from a fixture (`docs/design/pull-request-frames.md`). Keep `LLV_EVIDENCE_DIR`
+set while a driver runs, list its files unchanged, launch browsers through the
+harness's `caseChromium`, and pass `outsideData: true` to
+`serveEvidenceFixture` when a case fills the fixture from a file outside the
+repository. New drivers are listed in `scripts/capture-drivers.json`.
 
 A visual critic frames product screens through the kanban board driver
 (`src/components/kanban/kanbanBoard.browser.test.tsx`), the conversation-window

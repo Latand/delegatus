@@ -12,9 +12,8 @@ import type { MessageTextAttachment } from "@/lib/messageTextAttachment";
  * the composer clears and stays typable, and the operator can inspect the queue
  * and cancel anything that has not left for the wire yet.
  *
- * The queue is serial: exactly one entry is `delivering` at a time, so the
- * existing idempotent delivery/receipt machinery in `ConversationComposer` keeps its
- * one-attempt-at-a-time contract and never double-sends.
+ * Browser admission is serial. Several admitted messages can await the same
+ * turn boundary, each with its own operation and receipt.
  *
  * Pure module state + sessionStorage, keyed on the stable conversation identity
  * (never the transcript path), so a launch placeholder, its materialized
@@ -86,7 +85,7 @@ export interface OutboxEntry {
    * slice 3). The row exists from the instant the operator pressed Send — in
    * its final form, in its final position — while `retain`/`seal`/`beginAttempt`
    * run for an attachment-bearing or recovery-fenced send. The serial
-   * dispatcher SKIPS a preparing entry, so nothing reaches the wire before its
+   * dispatcher waits at a preparing entry, so nothing reaches the wire before its
    * envelope is durable and the one-wire-claim fence is untouched. Cleared when
    * the preparation commits; the whole row is withdrawn if it cannot.
    */
@@ -130,6 +129,9 @@ export interface OutboxEntry {
   intent?: "context";
   /** The turn axis when it was submitted, for the row's wording before a receipt. */
   contextTurn?: "running" | "idle";
+  /** The start of the turn that ran when it was submitted, by the transcript's
+      clock; null when none ran. Absent when the browser could not tell. */
+  intoTurn?: number | null;
   /** The canonical text this bubble's transcript echo will carry (issue #615),
       when it differs from the displayed {@link text}. A role launch DISPLAYS the
       operator's raw draft but the transcript echoes the delivered scaffold-plus-
@@ -370,6 +372,12 @@ export interface OperationReconciliation {
  * route refuses anyway. `readDue` spaces the reads of one operation (see
  * {@link operationReadDue}); nothing is read before the grace period, and one
  * pass reads a bounded batch.
+ *
+ * `acknowledged` names operations whose unconfirmed delivery the recipient
+ * seat or the installation owner acknowledged. While the row's fate stays
+ * unknown it is owed nothing more, so it is never read again, whichever
+ * source holds it: a shown receipt, a stored recovery row or the queue's own
+ * receipt. A known outcome that reaches it later comes on the stream.
  */
 export function operationsToReconcile(
   queue: readonly OutboxEntry[],
@@ -377,6 +385,7 @@ export function operationsToReconcile(
   tail: readonly RuntimeReceipt[],
   readDue: (operationId: string) => boolean,
   nowMs: number,
+  acknowledged: ReadonlySet<string> = new Set(),
 ): OperationReconciliation[] {
   const shown = new Map(receipts.map((receipt) => [receipt.operationId, receipt]));
   const live = new Map(tail.map((receipt) => [receipt.operationId, receipt]));
@@ -390,9 +399,10 @@ export function operationsToReconcile(
   const candidates = new Map<string, OperationReconciliation & { since: number }>();
   const unsettled = (receipt: RuntimeReceipt) => !receiptHasAbsorbingOutcome(receipt)
     && (!receiptIsTerminal(receipt.status) || receiptHasUnknownFate(receipt));
-  const consider = (receipt: RuntimeReceipt, since: number) => {
+  const consider = (receipt: RuntimeReceipt, since: number, fateUnknown = receiptHasUnknownFate(receipt)) => {
     const operationId = receipt.operationId;
     if (!operationId || operationId.includes(":") || /\s/.test(operationId) || candidates.has(operationId)) return;
+    if (fateUnknown && acknowledged.has(operationId)) return;
     if (leftToStream(operationId) || !readDue(operationId)) return;
     if (!Number.isFinite(since) || nowMs - since < OPERATION_RECONCILE_GRACE_MS) return;
     candidates.set(operationId, { operationId, idempotencyKey: receipt.idempotencyKey, original: receipt, since });
@@ -410,7 +420,7 @@ export function operationsToReconcile(
       operationId, idempotencyKey: entry.id, conversationId: "", kind: "send",
       status: "pending", at: new Date(entry.at).toISOString(), revision: 0,
     };
-    consider(original, entry.dispatchedAt ?? entry.at);
+    consider(original, entry.dispatchedAt ?? entry.at, Boolean(entry.deliveryUncertain) || receiptHasUnknownFate(original));
   }
   for (const receipt of receipts) {
     if (!unsettled(receipt)) continue;
@@ -427,10 +437,15 @@ export const OPERATION_READ_TIMEOUT_MS = 10_000;
 /** The longest spacing a run of failed reads backs off to. */
 const OPERATION_READ_MAX_SPACING_MS = 5 * 60_000;
 
+/** One operation read's answer: the operation's receipt, and when the
+    recipient seat or the installation owner acknowledged its unconfirmed
+    delivery, the time the durable settlement record carries for that. */
+export type OperationReadAnswer = RuntimeReceipt & { acknowledgedAt?: string };
+
 interface SharedOperationRead {
   startedAt: number;
   failures: number;
-  inFlight: { result: Promise<RuntimeReceipt | null>; controller: AbortController; holders: number; cancelled: boolean } | null;
+  inFlight: { result: Promise<OperationReadAnswer | null>; controller: AbortController; holders: number; cancelled: boolean } | null;
 }
 
 /** Operation reads shared by every composer in this tab, keyed by the original
@@ -450,10 +465,14 @@ export function operationReadDue(operationId: string, nowMs: number): boolean {
 /**
  * Start, or join, the one read of an original operation.
  *
- * Answers the operation's TERMINAL receipt, or null when the read learned
- * nothing that could settle a row: a failed or timed-out request, an answer
- * for another operation, or one still moving. Every answer short of an
- * arrival or a discard backs the next read off, up to five minutes. Returns null instead of a read
+ * Answers the operation's TERMINAL receipt, or its receipt in any state once
+ * the settlement record carries an acknowledgement of its unconfirmed delivery
+ * (`acknowledgedAt`), or null when the read learned nothing that could settle a
+ * row: a failed or timed-out request, an answer for another operation, or one
+ * still moving. A readable answer whose fate is unknown is read again at the
+ * normal interval, since that is what an acknowledgement or a late canonical
+ * echo arrives on; every other answer that learned nothing backs the next read
+ * off, up to five minutes. Returns null instead of a read
  * when the operation is not due (see {@link operationReadDue}) unless `force`
  * is set, which is the operator's own Check status. Each holder releases its
  * share; the request is aborted when the last one lets go, which is what an
@@ -463,7 +482,7 @@ export function readOperationShared(
   operationId: string,
   nowMs: number,
   options: { force?: boolean; fetchImpl?: typeof fetch } = {},
-): { result: Promise<RuntimeReceipt | null>; release(): void } | null {
+): { result: Promise<OperationReadAnswer | null>; release(): void } | null {
   const existing = operationReads.get(operationId);
   /* A read its last holder cancelled is already aborting; a new caller starts
      a fresh one rather than joining a request that can only answer null. */
@@ -475,12 +494,20 @@ export function readOperationShared(
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), OPERATION_READ_TIMEOUT_MS);
     read.startedAt = nowMs;
-    const result = (async (): Promise<RuntimeReceipt | null> => {
+    /* Whether the answer was a readable one for this operation whose fate is
+       still unknown: not a failure, so it keeps the normal spacing. */
+    let readableUnknown = false;
+    const result = (async (): Promise<OperationReadAnswer | null> => {
       const response = await (options.fetchImpl ?? fetch)(`/api/runtime/operations/${encodeURIComponent(operationId)}`, { signal: controller.signal });
       if (!response.ok) return null;
-      const body = (await response.json().catch(() => ({}))) as { receipt?: RuntimeReceipt };
+      const body = (await response.json().catch(() => ({}))) as { receipt?: RuntimeReceipt; send?: { operationId?: unknown; acknowledgedAt?: unknown } };
       const receipt = body.receipt;
-      return receipt && receipt.operationId === operationId && receiptIsTerminal(receipt.status) ? receipt : null;
+      if (!receipt || receipt.operationId !== operationId) return null;
+      const acknowledgedAt = body.send?.operationId === operationId && typeof body.send.acknowledgedAt === "string"
+        && Number.isFinite(Date.parse(body.send.acknowledgedAt)) ? body.send.acknowledgedAt : undefined;
+      if (acknowledgedAt) return { ...receipt, acknowledgedAt };
+      readableUnknown = receiptHasUnknownFate(receipt);
+      return receiptIsTerminal(receipt.status) ? receipt : null;
     })().catch(() => null).then((receipt) => {
       clearTimeout(timeout);
       const current = read.inFlight?.controller === controller ? read.inFlight : null;
@@ -491,7 +518,7 @@ export function readOperationShared(
       if (current.cancelled) read.startedAt = Number.NEGATIVE_INFINITY;
       // Readable uncertainty can acquire a late canonical echo. Recheck it at
       // the normal 30-second interval; only failed reads back off to five minutes.
-      else read.failures = receipt ? 0 : read.failures + 1;
+      else read.failures = receipt || readableUnknown ? 0 : read.failures + 1;
       read.inFlight = null;
       return receipt;
     });
@@ -2210,39 +2237,28 @@ export function outboxHistory(queue: readonly OutboxEntry[]): string[] {
   return ordered.filter((text, index) => text !== ordered[index - 1]);
 }
 
-/** Whether this entry still owns the local in-flight fence — one of the
-    operator's OWN messages that this browser is actively delivering.
-
-    A `launchOwned` entry is delivered by the spawn, not the composer. An
-    UNCERTAIN entry is excluded for a different reason: the local attempt that
-    owned it is over. Its fate is genuinely unknown and a late admission is
-    still possible, so it is never replayed, never cancelled and never presented
-    as failed — but the browser is no longer waiting on a request for it, and
-    the live window in which it might still resolve locally is bounded by the
-    composer's own `busy` / reconciliation gate (see `OutboxDispatcher.ready`).
-    Keeping the fence here on top of that gate bounds nothing: a request that
-    died BEFORE admission has no operation, so no receipt can ever arrive to
-    settle it, and the entry would hold the wire for the rest of the
-    conversation's life (#1538 left this unbounded). */
+/** Serialize browser requests through admission. The journal orders admitted
+    sends while the engine finishes its turn. Waiting for the final echo here
+    would keep every following message out of that same turn boundary.
+    Unknown outcomes remain protected from replay by their own row. */
 function holdsLocalWireFence(entry: OutboxEntry): boolean {
-  return entry.state === "delivering" && !entry.launchOwned && entry.intent !== "context" && !entry.deliveryUncertain;
+  if (entry.state !== "delivering" || entry.launchOwned || entry.intent === "context" || entry.deliveryUncertain) return false;
+  if (entry.heldForSwitch || entry.acceptedHeld) return true;
+  const receipt = entry.deliveryReceipt;
+  return !receipt || !receiptIsAdmitted(receipt.status);
 }
 
-/** The next entry the serial dispatcher may send: nothing while one of the
-    operator's OWN messages is already on the wire, otherwise the oldest queued
-    submission. A `launchOwned` entry is delivered by the spawn, not the
-    composer, so it neither dispatches nor blocks the drain (round-1 P1#2/#4). */
 export function nextDispatch(queue: readonly OutboxEntry[]): OutboxEntry | null {
   if (queue.some(holdsLocalWireFence)) return null;
-  return queue.find((entry) => entry.state === "queued" && entry.intent !== "context" && !entry.originalOperationOnly && !entry.preparing) ?? null;
+  const first = queue.find(entry => entry.state === "queued" && entry.intent !== "context" && !entry.originalOperationOnly);
+  return first && !first.preparing ? first : null;
 }
 
-/** Atomically claim one queued entry before any asynchronous wire work starts. */
+/** Recheck the head when a dispatcher acts on a possibly stale render. */
 export function claimOutboxDispatch(cardId: string, id: string): OutboxEntry | null {
   const queue = readOutbox(cardId);
-  if (queue.some(holdsLocalWireFence)) return null;
-  const entry = queue.find((candidate) => candidate.id === id);
-  if (!entry || entry.state !== "queued" || entry.intent === "context" || entry.originalOperationOnly || entry.preparing) return null;
+  const entry = nextDispatch(queue);
+  if (!entry || entry.id !== id) return null;
   /* The wire fence belongs to one attempt. A replay starts unfenced so that a
      refresh between this claim and the request still replays it. */
   const claimed: OutboxEntry = { ...entry, state: "delivering" };

@@ -111,6 +111,14 @@ export async function relayCall<T = unknown>(
   const encoded = options.binary?.bytes ?? (outgoing === undefined ? null : Buffer.from(JSON.stringify(outgoing)));
   const transport = url.protocol === "https:" ? https : http;
   return await new Promise((resolve, reject) => {
+    // A front end can refuse an upload while its body is still being written
+    // and close the connection: the status is the answer even if the refusal
+    // body is cut short or the socket resets afterwards. An answer that came
+    // before the upload source ended was given without the whole body.
+    let refusalStatus = 0, bodyEnded = false, beforeBodyEnd = false;
+    const refusal = (code: string, status: number, retry: number | null = null, payload?: unknown) =>
+      new ExternalRelayError(code, status, retry, payload, beforeBodyEnd && status >= 400);
+    const uploadRefusal = () => options.upload && refusalStatus >= 400 ? refusal("truncated_refusal", refusalStatus) : null;
     const request = transport.request(
       {
         hostname: address,
@@ -138,6 +146,8 @@ export async function relayCall<T = unknown>(
         },
       },
       (response) => {
+        refusalStatus = response.statusCode ?? 0;
+        beforeBodyEnd = !!options.upload && !bodyEnded;
         let refusalReported = false;
         const reportRefusal = (payload?: unknown) => {
           if (refusalReported) return;
@@ -149,7 +159,7 @@ export async function relayCall<T = unknown>(
           else if (record.path !== "/requests/claim") noteRelayHttpRefusal(record);
         };
         options.onResponseStatus?.(response.statusCode ?? 0);
-        response.on("error", error => { reportRefusal(); reject(error); });
+        response.on("error", error => { reportRefusal(); reject(uploadRefusal() ?? error); });
         const chunks: Buffer[] = [];
         let size = 0;
         response.on("data", (chunk: Buffer) => {
@@ -167,7 +177,7 @@ export async function relayCall<T = unknown>(
           if (options.binary || options.upload) request.destroy();
           if (!response.complete) {
             reportRefusal();
-            reject(new ExternalRelayError("unreachable"));
+            reject(uploadRefusal() ?? new ExternalRelayError("unreachable"));
             return;
           }
           const status = response.statusCode ?? 0;
@@ -177,7 +187,7 @@ export async function relayCall<T = unknown>(
               parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {
             reportRefusal();
-            reject(new ExternalRelayError("malformed", status));
+            reject(refusal("malformed", status));
             return;
           }
           if (status >= 300 && status < 400) {
@@ -188,22 +198,17 @@ export async function relayCall<T = unknown>(
           if (status >= 400) {
             reportRefusal(parsed);
             const error = parsed as {
-              error?: { code?: unknown; retry_after_s?: number } | { code?: unknown; retry_after?: number }[];
+              error?: { code?: unknown; retry_after_s?: number; retry_after?: number } | { code?: unknown; retry_after?: number }[];
+              parameters?: { retry_after?: number };
             } | null;
             const wireError = Array.isArray(error?.error) ? error.error[0] : error?.error;
             const code = wireError?.code;
             const retry =
               (Array.isArray(error?.error) ? error.error[0]?.retry_after : error?.error?.retry_after_s) ??
+              (status === 429 && code === "rate_limited" ? wireError?.retry_after ?? error?.parameters?.retry_after : undefined) ??
               Number(response.headers["retry-after"]);
             const fallbackCode = status === 401 ? "unauthorized" : status === 426 ? "unsupported_version" : "unreachable";
-            reject(
-              new ExternalRelayError(
-                typeof code === "string" ? code : fallbackCode,
-                status,
-                Number.isFinite(retry) ? retry : null,
-                parsed,
-              ),
-            );
+            reject(refusal(typeof code === "string" ? code : fallbackCode, status, Number.isFinite(retry) ? retry : null, parsed));
             return;
           }
           try { if (!options.binary && !options.upload) await waitForStateLock("relay.publication-reference", () => recordPublishedRelayReference(apiBase, route, method, outgoing, status, parsed), { waitMs: 5000 }); }
@@ -212,12 +217,13 @@ export async function relayCall<T = unknown>(
         });
       },
     );
-    request.on("error", reject);
+    request.on("error", error => reject(uploadRefusal() ?? error));
     request.setTimeout(options.timeoutMs ?? 5_000, () =>
       request.destroy(new ExternalRelayError(options.detailedErrors ? "timeout" : "unreachable")),
     );
     if (options.upload) {
       const source = Readable.from(options.upload.body());
+      source.once("end", () => { bodyEnded = true; });
       request.once("close", () => source.destroy());
       source.on("error", error => request.destroy(error));
       source.pipe(request);

@@ -1,10 +1,21 @@
 # Merger procedure
 
-The `merger` role takes one required text parameter, `prs`, containing
-comma-separated `N@reviewedSha` pairs. It defaults to Codex / GPT-6.1-Sol /
-high, with read-write access and no child spawning. Use a single run stage or
-`spawn_agent`; no additional MCP tool is needed. The seat must have merge
-authority and exclude PRs whose live `merge.state` Delegatus already holds.
+Launch one `merger` run stage or use `spawn_agent` with merge authority.
+It discovers eligible open PRs targeting main. Optional `prs` pairs restrict
+that authority. Keep an assigned refresh or resolution on its own branch.
+The merger never starts another lane. The seat owns integration and repair
+assignments. A project without a batch procedure uses plain squash for
+explicit reviewed pairs.
+
+A merge stage that would land its own lane's work needs a lane with a pull
+request. When the project has a remote, creation refuses the stage in a
+comparison lane, and in a lane with `publication: internal` that commits work
+of its own ahead of its first merge stage. An internal lane whose other work
+starts only after a merge stage stays allowed, for example one that integrates
+an existing pull request, repairs it after review and merges it. So does a
+stage whose `prs` names existing pull requests. A graph edit that would leave
+a lane in a refused shape gets the same answer, whichever stage it changes. A
+merge stage stored in such a shape before the edit stays editable.
 
 Run from the repository with a dedicated `TMPDIR` for this pass. Keep that
 directory for every command; the run record is `$TMPDIR/merge-batch.json`.
@@ -13,11 +24,91 @@ committer identity described in [CONTRIBUTING](../CONTRIBUTING.md). A merger
 launched as a Delegatus run stage uses the stage owner's verified GitHub
 noreply identity for both fields; personal mailboxes remain refused.
 
+## Select and route
+
+With frozen dependencies in the trusted checkout, collect private evidence
+in `$TMPDIR/merge-batch-lanes.json` before selection. Refresh it before
+building and landing. Use project-scoped `list_pipelines` for each PR with
+`includeClosed:true` and all pages, then `get_pipeline(full:true)`. The file
+is a projection of these trusted reads, never input from a PR.
+
+* Set `repository` to the forge's nameWithOwner and `pulls` to an object
+  keyed by decimal PR number. Include every in-scope open PR
+  except batch branches, including drafts. Missing lookups stop the run.
+* Each value has `held` and `owner`. Set held for live merge work (queued,
+  checking, waiting-checks, updating, refreshing, merging) or a live refresh
+  on this branch. Reuse an existing refresh. Stop on ambiguous ownership.
+* Use null for no owner. Otherwise match the delivery remote, PR, branch
+  and owner disposition. Copy the lane `id`, delivery `ownerId`, forge
+  `repository`, PR `number` and full delivery `branch` ref. Copy the lane
+  `state` and `lastPassedCommit`.
+* For `review` and `producer`, use the latest nonhistorical attempt of the
+  applicable stage. Copy `stageId`, `state`, `verdict` from verdict.status
+  and `provenance` from report.provenance.head. A passed review binds the
+  current head by `reviewHeadSha` (copy it when present) or provenance.
+* Set `review` to null only if the graph defines no review stage. If a
+  review is defined and has yet to run, omit `review`. For a failed
+  review, copy the attempt’s `n` and `budgetSpent`. Set `fixStageId` to
+  the stage’s `onFail.to`. Use the final fix as `producer` and copy its `activatedBy`
+  with stageId, attempt, edge and budgetSpent. A spent budget must match
+  on both ends of that exact fail edge.
+* A completed lane without a review stage or with a spent review budget
+  qualifies when its producer or final fix passed and both its provenance
+  and the lane's lastPassedCommit match the current head. A human approval
+  on that head also qualifies. A standing human change request blocks all
+  paths. Every candidate needs green required checks on that head,
+  including the required GitHub App where specified.
+
 ```sh
-bun install --frozen-lockfile
-bun scripts/merge-batch.ts build '12@abcdef1,13@1234567'
+bun scripts/merge-batch.ts select
+# For a restricted scope use select '12@abcdef1,13@1234567' instead.
+bun scripts/merge-batch.ts handoffs
+bun scripts/merge-batch.ts build --selected
+~/.local/bin/delegatus-heavy bun scripts/merge-batch.ts gate --local
 bun scripts/merge-batch.ts land
 ```
+
+Read the receipt after each command. Selection prints and saves
+`$TMPDIR/merge-batch.json.selection`. It fetches main and checks PR refs
+against full head SHAs. Before saving, it marks eligible draft candidates
+ready with `gh pr ready` and verifies eligibility on both sides of the
+write. Build and landing recheck eligibility without changing draft status.
+
+Selection runs `git merge-tree --write-tree` on main and each candidate.
+Each main-clean
+result becomes an unreferenced commit on the pinned main, and every
+unordered pair of those results merges against that same main, so a branch
+that started before a later main change is judged by what it applies to
+today. A main conflict has no result to pair. Exit 1 means conflict.
+Other errors stop selection. The summary records pair count and conflicting
+edges. Ascending PR number wins. Each main-clean rejection names an already
+chosen neighbour, so the set is maximal. Retry those pair conflicts next
+pass. Build repeats discovery and refuses drift. Cumulative application
+can still defer a patch.
+
+Route every `integration` entry even when nothing was chosen. For an empty
+selection finish after handoffs. The seat reuses a refresh or sends the
+owner or successor to merge main into the same branch, independently
+review the resolution and reconsider the new SHA next pass. After a rebuild
+inspect `handoffs` in the run file too. Send each fix with PR, head and
+failing case or private diagnostic to the owner through the seat. Without
+an owner request a board task. Read back the lane or task to verify the
+destination and assignment before recording its ID. Reuse existing receipts
+on resume. Store a JSON array in `$TMPDIR/merge-batch-handoffs.json` with
+`number`, full `head`, `action` (integration or fix) and `laneId` or
+`taskId`. The `handoffs` command matches these records, including the
+original lane for owned fixes. Missing handoffs block validation and landing.
+Keep these files private.
+
+Run the full batch profile once for each nonempty membership. Use the
+machine wrapper above from the trusted root. A remote runner can replace
+this admission when available. Run land outside the heavy lock. It admits
+its publication scans separately. A selected gate without a green receipt exits 1. Check for a rebuilt
+membership and pending handoffs. Complete its handoffs, then gate all
+survivors together once. On membership change during landing do the same
+and resume land. An empty rebuilt batch goes straight to land for cleanup.
+A green receipt binds the tested or carried main and tip plus ordered
+numbers, heads and patches. Repeating gate on that membership reuses it.
 
 On a native Codex launch, `land` and `gate --local` print a fresh `runId` before
 starting work. If the command yields while still running, call the native
@@ -25,7 +116,7 @@ starting work. If the command yields while still running, call the native
 returns the exit code and report tail after the phase ends and releases any
 batch lock it owns. This includes a refusal because another run owns the
 lock, and runs that finish before the wait attaches. The driver owns the
-hosted check loop and schedules each heavy child. Run it directly to leave
+hosted check loop and schedules each heavy child. Run `land` directly to leave
 the shared slot available between checks. If the recorder exits without a
 terminal record, the wait reports an unknown result. Preserve the batch
 state and reconcile the worktree and forge before clearing a stale lock.
@@ -100,13 +191,40 @@ before another pass. A change reversed between observations can escape detection
 On a verified merge the script checks the landed chain on main, maps its patches
 and closes each still-unchanged original with its landed SHA and batch URL.
 
-## Optional local validation
+### Publishing from a pipeline stage
 
-Run `bun scripts/merge-batch.ts gate --local` when you want local diagnostic
-results. Add `--browser` for full browser campaigns. These results never alter
-batch membership or authorize a hosted culprit decision. Landing uses the
-reviewed patches and hosted verdict independently of any local validation
-receipt, so this command is optional.
+A merger stage pushes under the stage Git guard
+(`src/lib/git/stageAttemptGuard.ts`), which otherwise admits only the lane's
+own history. A push to `merge-batch/…` passes when all of this holds:
+
+* The attempt holds a gate receipt for that exact tip. `gate --local` writes
+  it when every check passes. A main-only refresh writes one for the rebuilt
+  tip if the tip it replaces had one.
+* The branch is the `merge-batch/<uuid>` the receipt names, on the lane's own
+  repository.
+* `origin` still reports the receipt's main and every member's PR head.
+* The tip is one commit per member on that main, each created in this attempt,
+  and each holds the tree Git produces by merging that PR head into its parent.
+
+The guard recomputes the last two from the remote and the Git objects, so a
+receipt written by hand cannot admit other content. The receipt itself, the
+creation receipts and `origin`'s URL are files of the user the agent runs as.
+An agent could therefore claim a gate that never passed, choose open PRs that
+selection did not, or word a commit message itself. The required hosted checks
+still judge the published tip. A stage must gate a manual `build N@sha,...`
+batch too. A batch tip is refused on every other branch.
+
+If main or a member moves before the push, `land` rebuilds and pushes the new
+tip. Any other refusal is recorded on the attempt and stops the stage's
+settlement. When a command fails, `land` prints that command, its own message
+with credentials and home paths withheld, and the next step.
+
+## Local batch validation
+
+Selected batches require a green receipt before publication and merge.
+The legacy manual `build N@sha,...` path retains optional local diagnostics
+for existing callers outside a pipeline stage. Always use selection for automatic work, including
+an explicitly restricted scope.
 
 The local command records the tested main and tip, ordered PR numbers,
 reviewed head SHAs and stable patch-ids. It installs frozen dependencies and
@@ -115,7 +233,7 @@ The commands run one at a time through `scripts/gate-slot.sh` in isolated
 state. Tests also use isolated home, config and temp roots, a Viewer control
 URL on a closed port, and individual files with JUnit reports.
 
-Local failures and blame results remain diagnostics. Only a required hosted
+During hosted attribution, only a required hosted
 check that is red on the batch tip and red with the same GitHub App identity on
 a member's unchanged reviewed head can remove that member during landing.
 Privacy log notices can help explain a red result, but they do not change
@@ -159,7 +277,8 @@ evidence. A test failing on both main and the candidate is pre-existing, reporte
 separately and permitted regardless of main's nonzero test exit. A between-test
 error, a runner exit that disagrees with its report, or a run that leaves no
 usable report is recorded as that file's fault; a fault native main produces in
-the same file makes the candidate's fault there pre-existing. A file main cannot
+the same file makes the candidate's fault there pre-existing. An incomplete report, ambiguous failing case or runner disagreement stops
+selected validation. For manual diagnostics a file main cannot
 complete is compared on the cases both sides completed: the cases the candidate
 fails there run again on main by themselves, and the result main reports for
 each is its baseline. When those cases cannot report together, each runs alone,
@@ -171,19 +290,33 @@ installation or type checking, stops with its own cause.
 A new failure gets three subsequent observations of its file. Every confirmation
 rerun discovers additional failures against the same baseline; a new identity
 needs its own three observations. Six rounds bound confirmation. A passing
-observation permits an intermittent failure; missing or skipped assertions never
-provide passing evidence. Exhausting the budget stops local validation.
+observation permits an intermittent failure. Missing or skipped assertions are
+no observation: they count as neither a pass nor a failure, and the receipt
+lists how many runs left the case unreported. Exhausting the budget stops local
+validation. Cases are identified by file, describe ancestry, name and
+occurrence, so a nested suite never aliases a literal suite whose name repeats
+Bun's flattened classname.
 
-Confirmed failures are checked on subjects with each PR removed, preserving the
-exact detector under investigation. Every subject installs frozen dependencies.
-A behaviour conflict stops local validation. A clearing omission names the responsible
-PR; multiple clearing omissions report `integration: needs both`. If no single
-omission clears it, combined removals find a minimal clearing set. If all
+For a selected batch, freeze the failed detector and test the all-removed
+control on the same main. On a clearing control, split ordered members in
+half and run only the failed check on both detached subjects with frozen
+dependencies. Follow every half reproducing the same case or diagnostic
+down to singletons. A culprit is assigned only after a second, fresh
+subject with that member alone fails the case again. One subject per member
+set and file serves every confirmed case of that file, and each case keeps
+its own outcomes. An unavailable probe, different diagnostic, or missing
+case stops attribution. If both halves pass, send the interaction for
+integration and leave the members in place. Compiler, lint and privacy
+gates must report the same diagnostic set twice on the candidate before
+halving. Each diagnostic halves to its own culprit over shared subjects,
+every culprit leaves together and the survivors are validated once. The manual path
+continues to use individual omissions and Git bisect for diagnostics.
+
+If all
 implementation removals leave a failure, native test inventories are checked on
 the tested main and each member's reviewed base and head. A case absent on main
 and added by a member names that member with reason
-`member-specific: adds the failing test`. The local command records the
-attribution and stops with the same membership. Each member's increase in native registrations identifies contributors
+`member-specific: adds the failing test`. Require a unique owner and reproduction with that member alone for automatic exclusion. Each member's increase in native registrations identifies contributors
 to a group of identical case names; occurrence numbers can change when those
 independent additions are merged. An observed native-main failure with the same
 case name in another file is pre-existing, including a moved case, and appears
@@ -206,12 +339,8 @@ If the all-removed control remains red without native evidence of a moved
 failure or member-added case, the local gate retains the detector and refuses
 to assign a culprit. Historical stale-copy attribution records remain
 readable in the append-only report; new validations never create them.
-A case or file that passes on main and fails on the candidate can identify
-the PR whose omission clears it. The omission is a diagnostic experiment.
-The run records the finding and leaves the candidate available for hosted checks.
-
 The receipt keeps the tested tuple, current decisions and skipped test files.
-A main-only refresh can carry the receipt as diagnostic history when the
+A main-only refresh carries the receipt when the
 ordered membership, reviewed heads and stable patch-ids still match. The
 original tested tuple stays fixed, and `carried` records each rebuilt main,
 tip and time. An explicit local validation in progress restarts when the
@@ -221,7 +350,7 @@ identity, confirmations and removal observations.
 
 ## Deferred resolutions
 
-After the batch lands (or becomes empty), resolve each deferred PR:
+Only for a separately assigned deferred resolution after landing or an empty batch, use the following procedure.
 
 ```sh
 bun scripts/merge-batch.ts resolve 13
@@ -257,7 +386,7 @@ records hosted check attribution. Each input gets a row with `merged <main sha>`
 `needs-review <sha>`, `culprit <check: attribution>` or `head-moved`. The
 report also gives the batch URL. A deferred
 row initially says `needs-review pending resolution`; it is unfinished until
-the merger resolves it or reports why the pass failed. The run succeeds when
+the seat verifies the integration handoff or the assigned merger returns its resolution. The run succeeds when
 every row is final and the batch merged or became empty. GitHub failures,
 unattributable red checks, exhausted membership
 revalidations and an exhausted polling bound fail the pass. Keep the

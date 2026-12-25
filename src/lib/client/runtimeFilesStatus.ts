@@ -1,8 +1,8 @@
-import type { RuntimeSession } from "@/components/runtime/runtimeModel";
+import { turnSettled, type RuntimeSession } from "@/components/runtime/runtimeModel";
 import type { RuntimeBusState, RuntimeFrame } from "@/hooks/runtimeBus";
 import type { FilesData } from "@/hooks/useFiles";
 import { catalogPositions, shareCatalogPositions } from "@/lib/accounts/identity";
-import { recordReplacedRows } from "@/lib/client/catalogOverlay";
+import { recordReplacedRows, sameCatalogIdentity } from "@/lib/client/catalogOverlay";
 import type { FileEntry } from "@/lib/types";
 
 type Status = Pick<RuntimeSession, "conversationId" | "sessionKey" | "artifactPath" | "turn" | "activeTurnId" | "settledTurnId">
@@ -79,7 +79,7 @@ export function createRuntimeFilesStatusProjection() {
       }
       if (!owned?.size) ownedSettlements.delete(session.conversationId);
     }
-    if (session.turn !== "idle" && !(session.settledTurnId && (!session.activeTurnId || session.activeTurnId === session.settledTurnId))) return;
+    if (session.turn !== "idle" && !turnSettled(session)) return;
     const status: Status = {
       conversationId: session.conversationId, sessionKey: session.sessionKey, artifactPath: session.artifactPath,
       turn: session.turn, activeTurnId: session.activeTurnId, settledTurnId: session.settledTurnId,
@@ -216,24 +216,51 @@ export function createRuntimeFilesStatusProjection() {
     return true;
   }
 
+  // The files client shares unchanged rows across catalog revisions. Only a
+  // stable layout can inherit the active projection and its expiry positions.
+  function catalogChanges(before: FileEntry[], after: FileEntry[]): Set<number> | undefined {
+    if (before.length !== after.length) return;
+    const changed = new Set<number>();
+    const layout = catalogPositions(before);
+    for (let i = 0; i < after.length; i++) {
+      const row = after[i]!;
+      if (before[i] === row) continue;
+      // A duplicate path can share a settlement with another generation.
+      if (!sameCatalogIdentity(before[i]!, row) || layout.byPath.get(row.path)?.length !== 1) return;
+      changed.add(i);
+    }
+    return changed;
+  }
+
   function project(data: FilesData, runtime: RuntimeBusState): FilesData {
     const now = Date.now();
     expire(now);
     updateRuntime(runtime);
-    const sameCatalog = activeFiles === data.files;
-    if (!sameCatalog) {
-      activeFiles = data.files;
-      expiries.clear();
-      nextExpiry = Infinity;
-    }
+    const source = activeFiles;
+    const sameCatalog = source === data.files;
     const cached = projected.get(data);
     if (sameCatalog && cached?.revision === revision) return cached.value;
-    const priorArray = arrays.get(data.files);
+    let priorArray = arrays.get(data.files);
+    let positions: Set<number> | undefined;
+    if (!sameCatalog) {
+      const active = source && arrays.get(source);
+      if (!priorArray && source && active?.revision === revision) {
+        positions = catalogChanges(source, data.files);
+        if (positions) {
+          shareCatalogPositions(source, data.files);
+          priorArray = active;
+        }
+      }
+      if (!positions) {
+        expiries.clear();
+        nextExpiry = Infinity;
+      }
+      activeFiles = data.files;
+    }
     let files = priorArray?.value ?? data.files;
     if (!sameCatalog || priorArray?.revision !== revision) {
       // All generations, including provisional rows and duplicate paths, share one catalog index.
       const layout = catalogPositions(data.files);
-      let positions: Set<number> | undefined;
       if (sameCatalog && priorArray?.revision === revision - 1 && changes) {
         positions = new Set(changes.expired);
         for (const id of changes.conversations) for (const i of layout.byConversation.get(id) ?? []) positions.add(i);
@@ -255,11 +282,14 @@ export function createRuntimeFilesStatusProjection() {
         }
       }
       const previous = files;
+      const previousSource = positions && source ? source : data.files;
       const replaced: number[] = [];
       let overlays = priorArray?.overlays ?? 0;
+      let refreshExpiry = false;
       for (const position of indices()) {
         const file = data.files[position]!;
         const row = projectRow(file, now);
+        if (expiries.get(position) === nextExpiry) refreshExpiry = true;
         if (row !== file && row.activity === "recent") {
           const deadline = (file.mtime + 900) * 1000;
           expiries.set(position, deadline);
@@ -267,14 +297,18 @@ export function createRuntimeFilesStatusProjection() {
         } else expiries.delete(position);
         if (previous[position] === row) continue;
         if (files === previous) files = previous.slice();
-        overlays += Number(row !== file) - Number(previous[position] !== file);
+        overlays += Number(row !== file) - Number(previous[position] !== previousSource[position]);
         files[position] = row;
         replaced.push(position);
+      }
+      if (refreshExpiry) {
+        nextExpiry = Infinity;
+        for (const deadline of expiries.values()) nextExpiry = Math.min(nextExpiry, deadline);
       }
       if (overlays === 0) files = data.files;
       shareCatalogPositions(data.files, files);
       /* Readers of the array this scope published before follow by position. */
-      if (sameCatalog && priorArray) recordReplacedRows(priorArray.value, files, replaced);
+      if ((sameCatalog || positions) && priorArray) recordReplacedRows(priorArray.value, files, replaced);
       arrays.set(data.files, { revision, value: files, overlays });
     }
     const result = cached?.value.files === files ? cached.value : files === data.files ? data : { ...data, files };

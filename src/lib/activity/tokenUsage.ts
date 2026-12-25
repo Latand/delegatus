@@ -22,6 +22,14 @@ export interface UsageRecord {
   cumulative?: CodexCounters;
   legacy?: boolean;
   baseline?: CodexCounters;
+  /** The counts are the conversation's running total for this model, so only
+      what exceeds the figure already counted is added. */
+  total?: boolean;
+}
+/** A Claude Cloud session's running totals, as its newest `result` reports them. */
+export interface CloudSessionUsage {
+  at: number;
+  models: Array<{ model: string; counts: TokenCounts }>;
 }
 export interface CodexCounters {
   total: number; input: number; cached: number; cacheWrite: number; output: number; reasoning: number;
@@ -39,6 +47,42 @@ export interface UsageAttribution {
 
 const object = (value: unknown): Record<string, unknown> | null => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 const text = (value: unknown): string | null => typeof value === "string" && value.length > 0 && value.length <= 200 ? value : null;
+
+/**
+ * The `modelUsage` of a `result` event, per model, in the Agent SDK's
+ * `ModelUsage` field names: cumulative for the session, thinking inside output,
+ * both cache write lifetimes inside `cacheCreationInputTokens`. An entry that
+ * lacks a required count, holds a broken one or holds only zeros is left out.
+ * A session does not say how many responses it made, so each model is one.
+ */
+export function cloudModelUsage(value: unknown): CloudSessionUsage["models"] {
+  const models = new Map<string, TokenCounts>();
+  for (const [key, entry] of Object.entries(object(value) ?? {})) {
+    const usage = object(entry);
+    // The context-window suffix names the same model at the same price.
+    const model = text(key.replace(/\[1m\]$/, ""));
+    if (!usage || !model) continue;
+    let bad = false;
+    const number = (field: string, optional = false): number => {
+      const found = usage[field];
+      if (optional && found === undefined) return 0;
+      if (typeof found !== "number" || !Number.isSafeInteger(found) || found < 0) { bad = true; return 0; }
+      return found;
+    };
+    const counts = emptyTokens();
+    counts.input = number("inputTokens");
+    counts.output = number("outputTokens");
+    counts.cacheRead = number("cacheReadInputTokens");
+    counts.cacheWrite = number("cacheCreationInputTokens");
+    counts.cacheWrite1h = Math.min(counts.cacheWrite, number("cacheCreationEphemeral1hInputTokens", true));
+    counts.reasoning = Math.min(counts.output, number("thinkingTokens", true));
+    if (bad || !tokenTotal(counts)) continue;
+    const held = models.get(model);
+    if (held) addTokens(held, counts);
+    else models.set(model, counts);
+  }
+  return [...models].map(([model, counts]) => ({ model, counts: { ...counts, requests: 1 } }));
+}
 
 /** Used only by the existing activity line reader; it never opens a file. */
 export class UsageLineReader {

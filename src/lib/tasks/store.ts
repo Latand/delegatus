@@ -52,7 +52,7 @@ import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
 import type { RecentCreate } from "./commands";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
+import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskCloudStart, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
 
 export const TASKS_FILE = statePath("tasks.json");
 
@@ -162,6 +162,12 @@ function isTaskStatusBy(value: unknown): value is TaskStatusBy {
 
 function isAssignmentState(value: unknown): value is AssignmentState {
   return value === "delivered" || value === "failed" || value === "spawning" || value === "handoff" || value === "linked";
+}
+
+function isTaskCloudStart(value: unknown): value is TaskCloudStart {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const start = value as Partial<TaskCloudStart>;
+  return typeof start.key === "string" && start.key.length > 0 && isTaskStatus(start.from);
 }
 
 function isTaskOrigin(value: unknown): value is TaskOrigin {
@@ -310,6 +316,7 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
   if (task.summary !== undefined && !isTaskSummary(task.summary)) delete task.summary;
   if (task.progress !== undefined && !isTaskProgress(task.progress)) delete task.progress;
   if (task.statusBy !== undefined && !isTaskStatusBy(task.statusBy)) delete task.statusBy;
+  if (task.cloudStarts !== undefined && !(Array.isArray(task.cloudStarts) && task.cloudStarts.every(isTaskCloudStart))) delete task.cloudStarts;
   // A rejected checklist must not survive the raw extension spread above.
   if (!steps) delete task.steps;
   const dueHistory = task.dueAt ? storedDueHistory(raw.dueHistory) : undefined;
@@ -780,6 +787,33 @@ function rememberTaskList(collection: SqliteStateCollection<TaskStateRow>, snaps
 export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<readonly BoardTask[]> {
   await taskCollection(filePath, "read")?.loadReadonlyAsync();
   return loadTasksForList(filePath);
+}
+
+const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
+
+/** The tasks that are not done, for the cleanup helper, which matches paths
+ * and names in them. The full list decodes every task ever written: about
+ * 480 MiB for 8,935 tasks on a production install, more than half the
+ * helper's 768 MiB cap. SQLite returns only the rows whose status is not
+ * `done` (a row it cannot classify is decoded and judged here), and the one
+ * cached answer is replaced when the collection, its file or the project
+ * aliases change. */
+export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return loadTasksForList(filePath).filter(task => task.status !== "done");
+  const aliasSnapshot = projectAliasSnapshot();
+  const key = JSON.stringify([databaseFileIdentity(collection.filename), collection.signature(), aliasSnapshot.aliases]);
+  const held = openTaskOwner.__delegatusOpenRetentionTasks;
+  if (held?.key === key) return held.tasks;
+  const canonical = projectAliasResolver(aliasSnapshot);
+  const tasks = collection.rowsWithFieldNot("t:", "status", "done").map(row => {
+    const task = coerceTask(row, canonical);
+    if (!task) throw new Error("invalid persisted task row");
+    return task;
+  });
+  const open = deepFreeze(reconcileOpenFindings(tasks).filter(task => task.status !== "done"));
+  openTaskOwner.__delegatusOpenRetentionTasks = { key, tasks: open };
+  return open;
 }
 
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {

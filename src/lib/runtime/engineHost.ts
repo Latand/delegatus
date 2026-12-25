@@ -134,7 +134,11 @@ export type RuntimeEvent =
     /** Canonical readback invalidated earlier retained items for this exact client. */
     evidenceRejectedFor?: string; seq: number }
   | { kind: "turn-started"; turnId: string; seq: number; accountingAt?: string }
-  | { kind: "delta"; turnId: string; text: string; seq: number; codexSilence?: import("./turnSilence").CodexSilenceReceipt }
+  | { kind: "delta"; turnId: string; text: string; seq: number;
+    /** The engine's text part this fragment belongs to: a Claude message id
+        with its content-block index, a Codex agent-message item id. The live
+        reducer cuts rows on it, where the transcript cuts them. */
+    partKey?: string; codexSilence?: import("./turnSilence").CodexSilenceReceipt }
   | { kind: "item"; accountingAt?: string; viewerMcp?: ViewerMcpObservation; turnId: string | null; item: unknown; phase: "started" | "completed"; voiceResponse?: RuntimeVoiceResponse | null;
     /** Native receipt, including buffered notifications excluded from accounting. */
     codexSilence?: import("./turnSilence").CodexSilenceReceipt;
@@ -275,6 +279,14 @@ export interface EngineHost {
       an operator's ordinary send while the turn runs, one input at a time.
       The receipt is `steered` when the running turn took it. */
   readonly acceptsInputDuringTurn?: boolean;
+  /** Why this host cannot take an agent's queued send while its turn runs,
+      when it would otherwise read input at a tool boundary: an engine version
+      nobody verified for that, a setting that turned it off, or unresolved
+      evidence of an earlier input. The delivery queue records it as the reason
+      the send is waiting for the turn to end, so a sender whose recipient
+      stays in one turn for hours reads why its message has not arrived. Null
+      or absent when nothing stops such input or the host has no reason to give. */
+  readonly midTurnInputUnavailable?: string | null;
   /** Drops idle payloads while the caller still owns this host and its
       conversation remains outside a realtime binding. */
   releaseIdleEventWindow?(canRelease: () => boolean): Promise<boolean>;

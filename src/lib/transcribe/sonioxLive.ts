@@ -106,6 +106,9 @@ export interface SonioxLiveUpdate {
   /** Why the frame failed: the provider's own error frame, a timestamp identity
       the client cannot trust, or a client size limit. Absent without an error. */
   errorKind?: SonioxFrameFailure;
+  identityBranch?: "endpoint-marker" | "token-range";
+  /** Last timed final of the ambiguous utterance, when its endpoint is in this frame. */
+  recoveryEndMs?: number;
   /** The provider's numeric `error_code`, when its error frame carried one. */
   errorCode?: number;
   /** The frame's `final_audio_proc_ms` (stream audio the provider has turned into
@@ -181,6 +184,7 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
   let finalSegments = 0;
   let finalIdentityValid = state.finalIdentityValid ?? !state.finalText;
   let stableCommit = true;
+  let collision = false;
   let frameFinalEndMs: number | undefined;
   /* Where the first non-final word of this frame begins; the silence seam never passes it. */
   let tailStartMs = Number.POSITIVE_INFINITY;
@@ -213,9 +217,13 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
       // A replayed boundary belongs to the old timed finals in this frame,
       // even if newer finals are already waiting in state.
       if (frameFinalEndMs !== undefined && committedThroughMs !== undefined && frameFinalEndMs <= committedThroughMs) continue;
+      if (collision) return { ...failed("Soniox token identity is ambiguous", "identity"), identityBranch: "token-range",
+        recoveryEndMs: finalIdentityValid ? finalThroughMs : undefined };
       // A standalone marker after an earlier commit has no identity tying it
       // to the pending subwords. It may replay the old endpoint: retain PCM.
-      if (finalText && committedThroughMs !== undefined && frameFinalEndMs === undefined) return failed("Soniox endpoint identity is ambiguous", "identity");
+      if (finalText && finalIdentityValid && committedThroughMs !== undefined && frameFinalEndMs === undefined) {
+        return { ...failed("Soniox endpoint identity is ambiguous", "identity"), identityBranch: "endpoint-marker" };
+      }
       commitSegment();
       continue;
     }
@@ -231,7 +239,7 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
       }
       // A shared timestamp range leaves token identity ambiguous. Recover the
       // uncommitted segment from PCM so distinct subwords retain all letters.
-      if (tokenIds.has(id)) return failed("Soniox token identity is ambiguous", "identity");
+      if (tokenIds.has(id)) collision = true;
       tokenIds.add(id);
       finalThroughMs = Math.max(finalThroughMs ?? 0, end);
     } else finalIdentityValid = false;
@@ -241,6 +249,7 @@ export function applySonioxFrame(state: SonioxLiveState, data: unknown): SonioxL
     finalText += token.text;
   }
 
+  if (collision) return { ...failed("Soniox token identity is ambiguous", "identity"), identityBranch: "token-range" };
   if (frame.finished === true && finalText.trim()) { finalSegments++; commitSegment(); }
   const language = transcriptionResult("", languages).language;
   const finalAudio = frame.final_audio_proc_ms;

@@ -1,5 +1,6 @@
 "use client";
 
+import { modelName } from "@/components/activity/tokenParts";
 import { EngineMark } from "@/components/EngineMark";
 import { ChevronRight, Crown, Mic } from "@/components/icons";
 import { Fragment, useLayoutEffect, useMemo, useRef } from "react";
@@ -218,7 +219,7 @@ export function ConversationRow({ row, quiet, now, onOpen, catalogPath }: {
               <span data-mobile2-engine={row.file.engine} className="inline-flex shrink-0">
                 <EngineMark engine={row.file.engine} size={16} working={state.key === "working"} />
               </span>
-              <span data-mobile2-model className="shrink-0">{fileModelLabel(row.file)}</span>
+              <span data-mobile2-model className="shrink-0">{row.file.engine === "codex" ? modelName(row.file.model, row.file.engine, t) : fileModelLabel(row.file)}</span>
             </>
           ) : null}
           {row.launchedAt === null || startedRepeatsStateAge(t, state, row.launchedAt, now) ? null : (

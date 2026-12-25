@@ -1,12 +1,13 @@
 "use client";
 
-import { ChevronRight, LoaderCircle, Send } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronRight, Send } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
 
 import { useAnchoredBox } from "@/components/feed/SpeakMenu";
 import { Z } from "@/components/layers";
 import { useModalLayer } from "@/components/modalLayer";
+import { ChatAvatar } from "@/components/telegram/ChatAvatar";
 import { AddChatForm, ERROR_KEYS, TokenForm } from "@/components/TelegramBot";
 import { useTelegramBot } from "@/hooks/useTelegramBot";
 import { useLocale, type TFunction } from "@/lib/i18n";
@@ -20,9 +21,10 @@ import { useLocale, type TFunction } from "@/lib/i18n";
  * holds the operator-only and allowlist checks.
  *
  * The opt-in stays explicit: a project that never chose reports to the log
- * only, and switching Telegram on writes nothing until a group is picked and
- * saved. Switching it off on a project that posts stores "Log only". The group
- * picker lists the chats the bot may post in, and a chat can be added by its
+ * only, and switching Telegram on writes nothing until a group is picked.
+ * Switching it off on a project that posts stores "Log only". The group
+ * picker lists the chats the bot may post in, each with its Telegram photo
+ * (`ChatAvatar`, read through the bot on the server), and a chat can be added by its
  * id or @username right there, for a post-only bot that never hears of the
  * groups it joins. The desktop opens it from a chip in the seat's own row, the
  * phone from a row in the seat sheet.
@@ -36,87 +38,212 @@ export type ProjectReportSettings = {
   reportNameSuggestion: string | null;
 };
 
-export type ProjectReportsRead = {
+/** What a write asks the server for; null is "Log only". */
+export type ReportOutcome = { chat: string; name: string; topicId?: number } | { link: string; name: string } | null;
+
+/** How one choice ended. `latest` is false once a later choice replaced it:
+    its answer then says nothing about what the section shows. */
+export type ReportSaveResult = { stored: boolean; latest: boolean };
+
+type ReportsView = {
   settings: ProjectReportSettings | null;
-  saving: boolean;
+  /** The latest choice while its answer is awaited, undefined when settled. */
+  wanted: ReportOutcome | undefined;
+  /** Why the latest choice was refused; empty without a reason of its own. */
   failed: string | null;
   notice: "topic_removed" | null;
-  /** Writes the choice; null stores "Log only". True once stored. `drawn`, when
-      the client can tell the result (Log only, a chat the bot already lists),
-      is shown at once and taken back on a refusal (audit B30, B42). */
-  save(outcome: { chat: string; name: string; topicId?: number } | { link: string; name: string } | null, drawn?: ProjectReportSettings): Promise<boolean>;
+};
+
+export type ProjectReportsRead = ReportsView & {
+  /** Stores the choice after any write already on its way. `drawn`, when the
+      client can tell the result (Log only, a chat the bot already lists), is
+      shown at once and taken back on a refusal (audit B30, B42). */
+  save(outcome: ReportOutcome, drawn?: ProjectReportSettings): Promise<ReportSaveResult>;
   /** Reads the stored choice again: the overview may have moved it. */
   reload(): void;
+  /** The section drew the refusal, so nothing keeps it once it closes. */
+  shown(): void;
+  /** Follows the choice through a slow add. The returned call ends it and says
+      whether another destination was chosen meanwhile, and the latest name. */
+  follow(): () => { moved: boolean; name: string | undefined };
 };
 
 function settingsOf(body: Partial<ProjectReportSettings>): ProjectReportSettings {
   return { reportTelegram: body.reportTelegram ?? null, reportChatTitle: body.reportChatTitle ?? null, reportNameSuggestion: body.reportNameSuggestion ?? null };
 }
 
+/** Where a choice sends reports, whatever its name; null is the log only. */
+function destinationOf(choice: ReportOutcome | ProjectReportSettings["reportTelegram"]): string | null {
+  return choice === null ? null : "link" in choice ? choice.link : choice.chat;
+}
+
+type PendingChoice = { outcome: ReportOutcome; drawn?: ProjectReportSettings; settle(result: ReportSaveResult): void };
+
+const EMPTY_VIEW: ReportsView = { settings: null, wanted: undefined, failed: null, notice: null };
+/* A link write asks Telegram on the server, 20 s per call; past this bound the
+   write counts as refused, so it cannot hold a later choice back for good. */
+const WRITE_TIMEOUT_MS = 60_000;
+
+/**
+ * The one writer of a project's report choice, shared by every surface that
+ * shows it (the chip, its popover, the phone's row and sheet). One write is on
+ * its way at a time and only the latest choice waits behind it, so the server
+ * stores them in the order they were made. It lives outside React: a choice
+ * made as its control closes is still sent, and the surface that stays or comes
+ * back shows it, with its refusal.
+ */
+class ProjectReportsWriter {
+  view: ReportsView = EMPTY_VIEW;
+  private stored: ProjectReportSettings | null = null;
+  private sending: PendingChoice | null = null;
+  private waiting: PendingChoice | null = null;
+  private failed: string | null = null;
+  private notice: ReportsView["notice"] = null;
+  /** A refusal no section has drawn yet. */
+  private unshown = false;
+  /** The newest read or write; an older read's answer is dropped. */
+  private turn = 0;
+  /** Choices that changed where reports go; a name edit is none. */
+  private moves = 0;
+  private readonly listeners = new Set<() => void>();
+
+  constructor(private readonly project: string) {}
+
+  readonly subscribe = (listener: () => void): (() => void) => {
+    this.listeners.add(listener);
+    if (!writers.has(this.project)) writers.set(this.project, this);
+    return () => {
+      this.listeners.delete(listener);
+      this.retire();
+    };
+  };
+
+  readonly reload = (): void => { void this.read(); };
+
+  readonly shown = (): void => { this.unshown = false; };
+
+  readonly follow = (): (() => { moved: boolean; name: string | undefined }) => {
+    const before = this.moves;
+    /* Subscribed, so a section that opens meanwhile finds this same writer. */
+    const release = this.subscribe(() => {});
+    return () => {
+      release();
+      return { moved: this.moves !== before, name: (this.view.wanted ?? this.view.settings?.reportTelegram)?.name };
+    };
+  };
+
+  readonly save = (outcome: ReportOutcome, drawn?: ProjectReportSettings): Promise<ReportSaveResult> => {
+    /* A section saves as it unmounts, after its last surface let this writer
+       go. The surface that comes back must find the writer that is sending. */
+    const held = writers.get(this.project);
+    if (held && held !== this) return held.save(outcome, drawn);
+    writers.set(this.project, this);
+    const latest = this.waiting ?? this.sending;
+    if (destinationOf(outcome) !== destinationOf(latest ? latest.outcome : this.stored?.reportTelegram ?? null)) this.moves += 1;
+    return new Promise((settle) => {
+      this.turn += 1;
+      this.waiting?.settle({ stored: false, latest: false });
+      this.waiting = { outcome, drawn, settle };
+      this.failed = null;
+      this.unshown = false;
+      this.notice = null;
+      if (this.sending) this.emit();
+      else void this.drain();
+    });
+  };
+
+  /** A read under a write could answer with the choice before it. The write's
+      own answer is newer, and a refusal reads again. */
+  private async read(): Promise<void> {
+    if (this.sending) return;
+    const mine = ++this.turn;
+    try {
+      const response = await fetch(`/api/projects/settings?project=${encodeURIComponent(this.project)}`, { cache: "no-store" });
+      if (!response.ok) return;
+      const settings = settingsOf(await response.json() as Partial<ProjectReportSettings>);
+      if (mine !== this.turn) return;
+      this.stored = settings;
+      this.emit();
+    } catch {
+      // The chip keeps its last face; the next open reads again.
+    }
+  }
+
+  private async drain(): Promise<void> {
+    let refused = false;
+    while (this.waiting) {
+      const choice = this.waiting;
+      this.sending = choice;
+      this.waiting = null;
+      this.emit();
+      let reason: string | null = null;
+      let notice: ReportsView["notice"] = null;
+      try {
+        const response = await fetch("/api/projects/settings", {
+          method: "PUT",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ project: this.project, reportTelegram: choice.outcome }),
+          signal: AbortSignal.timeout(WRITE_TIMEOUT_MS),
+        });
+        const body = await response.json().catch(() => ({})) as Partial<ProjectReportSettings> & { notice?: unknown; message?: unknown };
+        if (response.ok) {
+          this.stored = settingsOf(body);
+          notice = body.notice === "topic_removed" ? "topic_removed" : null;
+        } else {
+          reason = choice.outcome && "link" in choice.outcome && typeof body.message === "string" ? body.message : "";
+        }
+      } catch {
+        reason = "";
+      }
+      refused = reason !== null;
+      const latest = this.waiting === null;
+      if (latest) {
+        this.sending = null;
+        this.failed = reason;
+        this.unshown = refused;
+        this.notice = notice;
+        this.emit();
+      }
+      choice.settle({ stored: !refused, latest });
+    }
+    if (refused && this.listeners.size > 0) this.reload();
+    this.retire();
+  }
+
+  private emit(): void {
+    const latest = this.waiting ?? this.sending;
+    this.view = {
+      settings: this.waiting?.drawn ?? this.sending?.drawn ?? this.stored,
+      wanted: latest ? latest.outcome : undefined,
+      failed: this.failed,
+      notice: this.notice,
+    };
+    for (const listener of [...this.listeners]) listener();
+  }
+
+  /** Kept only while something shows it, a write is on its way or a refusal
+      waits to be shown. */
+  private retire(): void {
+    if (this.listeners.size === 0 && !this.sending && !this.unshown && writers.get(this.project) === this) writers.delete(this.project);
+  }
+}
+
+const writers = new Map<string, ProjectReportsWriter>();
+
+function writerOf(project: string): ProjectReportsWriter {
+  const held = writers.get(project);
+  if (held) return held;
+  const writer = new ProjectReportsWriter(project);
+  writers.set(project, writer);
+  return writer;
+}
+
 export function useProjectReports(project: string): ProjectReportsRead {
   /* Keyed by project, so a project switch never shows the previous one's. */
-  const [stored, setRead] = useState<{ project: string; settings: ProjectReportSettings } | null>(null);
-  /* Predicted choices still on their way; a refusal drops only its own. */
-  const [presses, setPresses] = useState<ReadonlyArray<{ id: number; project: string; settings: ProjectReportSettings }>>([]);
-  const pressCount = useRef(0);
-  const appliedPress = useRef(0);
-  const [saving, setSaving] = useState(false);
-  const [failed, setFailed] = useState<string | null>(null);
-  const [notice, setNotice] = useState<{ project: string; value: "topic_removed" | null } | null>(null);
-  const [generation, setGeneration] = useState(0);
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const response = await fetch(`/api/projects/settings?project=${encodeURIComponent(project)}`, { cache: "no-store" });
-        if (!response.ok || cancelled) return;
-        const settings = settingsOf(await response.json() as Partial<ProjectReportSettings>);
-        if (!cancelled) setRead({ project, settings });
-      } catch {
-        // The chip keeps its last face; the next open reads again.
-      }
-    })();
-    return () => { cancelled = true; };
-  }, [project, generation]);
-  const reload = useCallback(() => setGeneration((value) => value + 1), []);
-  const save = useCallback(async (outcome: { chat: string; name: string; topicId?: number } | { link: string; name: string } | null, drawn?: ProjectReportSettings) => {
-    const mine = ++pressCount.current;
-    if (drawn) setPresses((held) => [...held, { id: mine, project, settings: drawn }]);
-    else setSaving(true);
-    setFailed(null);
-    setNotice(null);
-    try {
-      const response = await fetch("/api/projects/settings", {
-        method: "PUT",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ project, reportTelegram: outcome }),
-      });
-      if (!response.ok) {
-        const body = await response.json().catch(() => ({})) as { message?: unknown };
-        throw new Error(outcome && "link" in outcome && typeof body.message === "string" ? body.message : "");
-      }
-      const body = await response.json().catch(() => ({})) as Partial<ProjectReportSettings> & { notice?: unknown };
-      const answered = settingsOf(body);
-      /* An answer older than one already taken never overwrites it. */
-      if (mine > appliedPress.current) {
-        appliedPress.current = mine;
-        setRead({ project, settings: answered });
-        setNotice({ project, value: body.notice === "topic_removed" ? "topic_removed" : null });
-      }
-      return true;
-    } catch (error) {
-      setFailed(error instanceof Error ? error.message : "");
-      return false;
-    } finally {
-      if (drawn) setPresses((held) => held.filter((press) => press.id !== mine));
-      else setSaving(false);
-    }
-  }, [project]);
-  const read = useMemo(() => {
-    const newest = presses.filter((press) => press.project === project).at(-1);
-    return newest ? { project, settings: newest.settings } : stored;
-  }, [stored, presses, project]);
-  return { settings: read?.project === project ? read.settings : null, saving, failed, notice: notice?.project === project ? notice.value : null, save, reload };
+  const writer = useMemo(() => writerOf(project), [project]);
+  const view = useSyncExternalStore(writer.subscribe, () => writer.view, () => EMPTY_VIEW);
+  useEffect(() => { writer.reload(); }, [writer]);
+  return useMemo(() => ({ ...view, save: writer.save, reload: writer.reload, shown: writer.shown, follow: writer.follow }), [view, writer]);
 }
 
 /** The chat the project posts to, or null for the log only. */
@@ -146,76 +273,126 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
   const phone = surface === "mobile";
   const settings = reports.settings;
   const stored = chosenChat(settings);
-  /* What the operator did here; until then the section shows what is stored. */
+  const wanted = reports.wanted;
+  /* A pasted link the server is still resolving: no chat to show yet, and the
+     destination every later edit starts from. */
+  const wantedLink = wanted && "link" in wanted ? wanted.link : null;
+  /* What the operator did here and has not sent; null shows what is stored or
+     on its way. */
   const [draftOn, setDraftOn] = useState<boolean | null>(null);
   const [picked, setPicked] = useState<string | null>(null);
   const [typedName, setTypedName] = useState<string | null>(null);
-  const [link, setLink] = useState("");
+  const [typedLink, setTypedLink] = useState<string | null>(null);
+  /* The link last refused stays in its field; only that field sends it again. */
+  const [refusedLink, setRefusedLink] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
 
   const status = bot.status;
   const connected = status?.connected === true;
   const postable = status?.chats.filter((chat) => chat.member && chat.postable && chat.alias) ?? [];
-  const on = draftOn ?? stored !== null;
+  const on = draftOn ?? (stored !== null || wantedLink !== null);
   /* The chosen chat when agents may not post in it now: it stays listed as
      chosen, so the section says where the Viewer addresses reports. */
   const refused = stored && status && !postable.some((chat) => chat.alias === stored) ? stored : null;
+  /* A write can add its chat to the bot on the server, and the section that
+     sent it may be closed by then, so whichever section shows the chat as
+     missing reads the bot's chats again. */
+  useEffect(() => {
+    if (refused) void bot.refresh();
+    // Once for each missing chat; the hook's own poll follows.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refused]);
   const pickedLive = picked !== null && postable.some((chat) => chat.alias === picked) ? picked : null;
   const choice = pickedLive ?? stored;
-  const storedName = settings?.reportTelegram?.name ?? "";
+  const link = typedLink ?? wantedLink ?? "";
+  const storedName = wanted?.name ?? settings?.reportTelegram?.name ?? "";
   const name = typedName ?? (storedName || settings?.reportNameSuggestion || "");
   const nameMissing = (choice !== null || link.trim() !== "") && name.trim() === "";
-  const dirty = link.trim() !== "" || (choice !== null && choice !== refused && (choice !== stored || name.trim() !== storedName));
-  const canSave = on && dirty && !nameMissing && !reports.saving;
   const title = (alias: string) => status?.chats.find((chat) => chat.alias === alias || chat.chatId === alias)?.title ?? alias;
 
-  const reset = () => { setDraftOn(null); setPicked(null); setTypedName(null); setLink(""); };
   const toggle = async () => {
     setSaved(false);
     if (!on) { setDraftOn(true); return; }
+    setDraftOn(null);
+    setPicked(null);
+    setTypedName(null);
+    setTypedLink(null);
     /* Off: a project that posts stores "Log only"; one that never chose, or
        already chose the log, keeps its record untouched. */
-    if (stored !== null) {
-      /* «Log only» shows at once; a refusal brings the stored chat back. */
-      reset();
-      setSaved(true);
-      if (!await reports.save(null, { ...settings!, reportTelegram: { chat: null }, reportChatTitle: null })) setSaved(false);
-      return;
-    }
-    reset();
+    if (stored === null && wantedLink === null) return;
+    /* «Log only» shows at once; a refusal brings the stored chat back. */
+    setSaved(true);
+    const result = await reports.save(null, { ...settings!, reportTelegram: { chat: null }, reportChatTitle: null });
+    if (result.latest && !result.stored) setSaved(false);
   };
-  const save = async () => {
-    if (!canSave || (choice === null && !link.trim())) return;
-    const outcome = link.trim() ? { link: link.trim(), name: name.trim() } : { chat: choice!, name: name.trim(), ...(choice === stored && settings?.reportTelegram?.topicId ? { topicId: settings.reportTelegram.topicId } : {}) };
-    if (!("link" in outcome)) {
-      /* A chat the bot already lists is stored without a Telegram request: it
-         shows at once, and a refusal puts the stored choice and the typed name back. */
-      const draft = { draftOn, picked, typedName };
-      reset();
-      setSaved(true);
-      if (!await reports.save(outcome, { ...settings!, reportTelegram: outcome, reportChatTitle: title(outcome.chat) })) {
-        setSaved(false);
-        setDraftOn(draft.draftOn);
-        setPicked(draft.picked ?? outcome.chat);
-        setTypedName(draft.typedName ?? outcome.name);
-      }
-      return;
+  /* Every edit is stored as it is made: a group when it is pressed, the name
+     and a pasted link on blur, on Enter and when the section closes. `pick` is
+     the group just pressed, which the render has not applied yet; `fromLink`
+     is the link field's own blur or Enter; `latestName` replaces the name a
+     closed section last drew. */
+  const save = async ({ pick, fromLink = false, latestName }: { pick?: string; fromLink?: boolean; latestName?: string } = {}) => {
+    const typed = typedLink?.trim() ?? "";
+    const pasted = pick !== undefined || (typed === refusedLink && !fromLink) ? "" : typed;
+    const chosen = pick ?? pickedLive;
+    const target = chosen ?? stored;
+    const named = (latestName ?? name).trim();
+    /* A later edit of the name keeps the link still being resolved. */
+    const destination = pasted || (chosen === null ? wantedLink ?? "" : "");
+    const moved = pasted !== "" || (chosen !== null && (chosen !== stored || wantedLink !== null));
+    const renamed = typedName !== null && named !== storedName;
+    if (!on || named === "" || !(moved || renamed)) return;
+    if (!destination && target === null) return;
+    const outcome: NonNullable<ReportOutcome> = destination ? { link: destination, name: named } : { chat: target!, name: named, ...(target === stored && settings?.reportTelegram?.topicId ? { topicId: settings.reportTelegram.topicId } : {}) };
+    const byLink = "link" in outcome;
+    setDraftOn(null);
+    setPicked(null);
+    setTypedName(null);
+    if (byLink) setTypedLink(null);
+    /* A chat the bot already lists is stored without a Telegram request, so it
+       shows at once; a pasted link shows once the server resolved it. */
+    setSaved(!byLink);
+    const result = await reports.save(outcome, byLink ? undefined : { ...settings!, reportTelegram: outcome, reportChatTitle: title(outcome.chat) });
+    if (!result.latest) return;
+    setSaved(result.stored);
+    if (result.stored) return;
+    /* The stored choice is back; the typed text returns to its field unless
+       something newer was typed there. */
+    setDraftOn((held) => held ?? true);
+    setTypedName((held) => held ?? outcome.name);
+    if (byLink) {
+      setTypedLink((held) => held ?? outcome.link);
+      setRefusedLink(outcome.link);
     }
-    if (await reports.save(outcome)) {
-      /* A pasted link can add the chat to the bot on the server; read the
-         bot's chats again so the new chat is not shown as one agents may not post in. */
-      if ("link" in outcome) await bot.refresh();
-      reset();
-      setSaved(true);
-    }
+  };
+  const pickChat = (value: string, latestName?: string) => { setPicked(value === stored ? null : value); setTypedLink(null); setSaved(false); void save({ pick: value, latestName }); };
+
+  /* A press outside, Escape or the sheet's × unmounts a focused field before
+     it blurs, so closing sends what is typed. */
+  const current = useRef({ save, pickChat });
+  useEffect(() => { current.current = { save, pickChat }; });
+  const closed = useRef(false);
+  useEffect(() => {
+    closed.current = false;
+    return () => { closed.current = true; void current.current.save(); };
+  }, []);
+
+  /* An added chat becomes the choice when Telegram answers, which can be after
+     this section closed. A destination chosen meanwhile is the later choice and
+     stays, and so does a name saved meanwhile. */
+  const addChat = async (chat: string, alias?: string) => {
+    const end = reports.follow();
+    const added = await bot.addChat(chat, alias);
+    const { moved, name: latestName } = end();
+    if (added !== null && !moved) current.current.pickChat(added, closed.current ? latestName : undefined);
+    return added;
   };
 
+  useEffect(() => { if (reports.failed !== null) reports.shown(); }, [reports]);
+  /* A refusal shows beside the list it came from. */
+  const failure = reports.failed !== null ? <p role="alert" className="text-ui font-semibold text-danger">{reports.failed || t("seatReports.failed")}</p> : null;
   const control = phone
     ? "h-11 rounded-control border bg-card px-2.5 text-body text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
     : "h-7 rounded-control border bg-card px-2 text-ui text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
-  const button = phone
-    ? "inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-control px-3 text-body font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
-    : "inline-flex h-7 items-center justify-center gap-1.5 self-start rounded-control px-3 text-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50";
 
   const radio = (value: string, disabled: boolean) => {
     const checked = choice === value;
@@ -225,14 +402,15 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
         type="button"
         role="radio"
         aria-checked={checked}
-        disabled={disabled || reports.saving}
+        disabled={disabled}
         data-seat-reports-chat={value}
-        onClick={() => { setPicked(value); setLink(""); setSaved(false); }}
+        onClick={() => pickChat(value)}
         className={`flex w-full min-w-0 items-center gap-2.5 rounded-control border px-2.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:cursor-not-allowed ${phone ? "min-h-11 py-2" : "min-h-8 py-1.5"} ${checked ? "border-accent/50 bg-accent-soft/50" : "border-border bg-card hover:bg-sunken"}`}
       >
         <span aria-hidden className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border-2 ${checked ? "border-accent" : "border-strong"}`}>
           {checked ? <span className="h-2 w-2 rounded-full bg-accent" /> : null}
         </span>
+        <ChatAvatar chat={value} name={title(value)} size={phone ? 32 : 28} />
         <span className="flex min-w-0 flex-1 flex-col">
           <span className={`truncate font-semibold text-primary ${phone ? "text-body" : "text-ui"}`}>{title(value)}{value === stored && settings?.reportTelegram?.topicId ? ` · ${t("telegram.reportTopic", { id: settings.reportTelegram.topicId })}` : ""}</span>
           <span className="truncate font-mono text-caption text-muted">{value}</span>
@@ -257,7 +435,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
           aria-checked={on}
           aria-label={t("seatReports.telegram")}
           data-seat-reports-switch={on ? "on" : "off"}
-          disabled={reports.saving || settings === null}
+          disabled={settings === null}
           onClick={() => void toggle()}
           /* The phone's hit area is 44 px around the tick sheet's own track. */
           className={`inline-flex shrink-0 items-center justify-center rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 ${phone ? "-mr-1 h-11 w-14" : "h-5 w-9"}`}
@@ -293,7 +471,9 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               {refused ? radio(refused, true) : null}
               {postable.map((chat) => radio(chat.alias!, false))}
             </div>
-            <input type="text" value={link} onChange={(event) => { setLink(event.target.value); setSaved(false); }}
+            {failure}
+            <input type="text" value={link} onChange={(event) => { setTypedLink(event.target.value); setSaved(false); }}
+              onBlur={() => void save({ fromLink: true })} onKeyDown={(event) => { if (event.key === "Enter") void save({ fromLink: true }); }}
               aria-label={t("telegram.reportLink")} placeholder={t("telegram.reportLink")}
               className={`${control} w-full min-w-0 border-border`} />
           </div>
@@ -303,7 +483,7 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               {t("telegram.bot.addTitle")}
             </summary>
             <div className="pt-1">
-              <AddChatForm state={bot} onAdded={(alias) => { setPicked(alias); setSaved(false); }} />
+              <AddChatForm state={{ ...bot, addChat }} />
             </div>
           </details>
           <label className="flex min-w-0 flex-col gap-1">
@@ -316,25 +496,17 @@ export function SeatReportsBody({ project, projectName, reports, surface }: {
               data-seat-reports-name=""
               aria-invalid={nameMissing}
               onChange={(event) => { setTypedName(event.target.value); setSaved(false); }}
+              onBlur={() => void save()}
+              onKeyDown={(event) => { if (event.key === "Enter") void save(); }}
               className={`${control} w-full ${nameMissing ? "border-danger" : "border-border"}`}
             />
             <span className={`text-caption leading-snug ${nameMissing ? "text-danger" : "text-muted"}`}>{t("onboarding.telegram.nameHint")}</span>
           </label>
           <p data-seat-reports-warning="" className="text-caption leading-snug text-warning">{t("onboarding.telegram.rule")}</p>
-          <button
-            type="button"
-            data-seat-reports-save=""
-            disabled={!canSave}
-            onClick={() => void save()}
-            className={`${button} min-w-0 border border-brand bg-brand text-on-brand shadow-1 active:opacity-90`}
-          >
-            {reports.saving ? <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden /> : null}
-            <span className="truncate">{t("seatReports.save")}</span>
-          </button>
         </>
       ) : null}
 
-      {reports.failed !== null ? <p role="alert" className="text-ui font-semibold text-danger">{reports.failed || t("seatReports.failed")}</p> : null}
+      {on && connected ? null : failure}
       {saved && reports.failed === null ? (
         <>
           <p data-seat-reports-saved="" className="text-ui font-semibold text-success">
@@ -439,7 +611,7 @@ function SeatReportsPopover({ anchorRef, project, projectName, reports, onClose 
       style={style}
       className={`fixed ${Z.popover} flex max-h-[80vh] w-[340px] max-w-[calc(100vw-16px)] flex-col overflow-y-auto rounded-surface border border-border bg-card shadow-2 outline-none`}
     >
-      <SeatReportsBody project={project} projectName={projectName} reports={reports} surface="desktop" />
+      <SeatReportsBody key={project} project={project} projectName={projectName} reports={reports} surface="desktop" />
     </div>,
     document.body,
   );

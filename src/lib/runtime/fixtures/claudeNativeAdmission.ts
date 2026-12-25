@@ -3,9 +3,11 @@ import { spawn } from "node:child_process";
 import { expect } from "bun:test";
 import { ClaudeStreamBrokerHost, FileClaudeDeliveryLedger } from "../claudeStreamBrokerHost";
 import { FileRuntimeEventStore } from "../eventStore";
+import type { ClaudeStreamBrokerHostOptions } from "../claudeStreamBrokerHost";
 const nativeUuid = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
 
-export async function admissionFixture(directory: string, sessionId: string, now?: () => number) {
+export async function admissionFixture(directory: string, sessionId: string, now?: () => number,
+  timing: Partial<ClaudeStreamBrokerHostOptions> = {}) {
   const ledgerDirectory = path.join(directory, "ledger");
   const store = new FileRuntimeEventStore(path.join(directory, "events"));
   const wire: Array<Record<string, unknown>> = [];
@@ -17,18 +19,25 @@ export async function admissionFixture(directory: string, sessionId: string, now
       const frame = JSON.parse(line);
       if (frame.type === "user") process.stdout.write(JSON.stringify({ ...frame, isReplay: true }) + "\\n");
       if (frame.type === "fixture-result") process.stdout.write(JSON.stringify(frame.result) + "\\n");
+      if (frame.type === "control_request" && frame.request.subtype === "initialize") {
+        process.stdout.write(JSON.stringify({ type: "stream_event", event: { type: "content_block_delta",
+          delta: { type: "text_delta", text: "fixture discovery" } } }) + "\\n");
+      }
       if (frame.type === "control_request") process.stdout.write(JSON.stringify({ type: "control_response",
-        response: { subtype: "success", request_id: frame.request_id, response: {} } }) + "\\n");
+        response: { subtype: "success", request_id: frame.request_id,
+          response: { mcpServers: [{ name: "viewer", status: "connected", tools: [{ name: "fixture" }] }] } } }) + "\\n");
     });`;
-  const open = async (adopt: boolean, change?: (ledger: FileClaudeDeliveryLedger) => void) => {
+  const open = async (adopt: boolean, change?: (ledger: FileClaudeDeliveryLedger) => void, discovery = false) => {
     const ledger = new FileClaudeDeliveryLedger(ledgerDirectory);
     change?.(ledger);
     const options: import("../claudeStreamBrokerHost").ClaudeStreamBrokerHostOptions = { cwd: directory, sessionId, nativeQueuedSend: true,
       deliveryLedger: ledger, eventStore: store, readTranscript: () => [],
+      ...(discovery ? { claudeConfigDir: directory, initialEventCursor: 0 } : {}),
       claudeProjectsDir: path.join(directory, "transcripts"),
       ...(now ? { turnSilence: { now } } : {}),
       env: { ...process.env, NODE_ENV: "test" },
       readAuthStatus: () => ({ loggedIn: true, authMethod: "claude.ai", subscriptionType: "max", version: "2.1.325" }),
+      ...timing,
       spawnProcess: (_command: string, _args: string[], options: import("node:child_process").SpawnOptionsWithoutStdio) => {
         const process = spawn(globalThis.process.execPath, ["-e", transport], { ...options, stdio: ["pipe", "pipe", "pipe"] });
         child = process;

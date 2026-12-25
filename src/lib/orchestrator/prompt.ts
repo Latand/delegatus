@@ -89,7 +89,7 @@ import { shortId } from "@/lib/shortIds";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS, WORKING_RULES_SHORT } from "@/lib/roles/defaults";
 import { configForVariant, VARIANT_PARAMS, variantParamLabel } from "@/lib/roles/paramConfig";
 import { ROLE_VARIANT_IDS, type RoleVariantId } from "@/lib/roles/types";
-import type { RegistryRoleDefinitions, RoleConfig, RoleDefinition } from "@/lib/roles/types";
+import type { ProjectRowNotes, RegistryRoleDefinitions, RoleConfig, RoleDefinition } from "@/lib/roles/types";
 import { renderTaskColorRule } from "@/lib/tasks/colorRule";
 
 /** Initial draft values. The operator may choose any engine, model, account, and
@@ -127,7 +127,11 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v76 delivers the final budget fix and files residual findings after merge.
 // v77 upgrades the shipped v75 composition rule and aligns terminal merge eligibility.
 // v78 distinguishes a passed final fix from the fixer's own failure path.
-export const ORCHESTRATOR_PROMPT_VERSION = 78;
+// v79 separates local evidence retention from checks on outgoing copies.
+// v80 delegates authorized batch discovery to the merger.
+// v81 drops the duty to point the operator's view: an agent's request never moves it.
+// v82 records decisions given in chat with record_operator_decision.
+export const ORCHESTRATOR_PROMPT_VERSION = 82;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -582,13 +586,24 @@ Do exactly what the operator asked, where they asked it; ${ORCHESTRATOR_LITERAL_
 export const ORCHESTRATOR_PROTOTYPE_DIRECTIVE = "Decisions. Every operator decision is a form: publish_prototype_review; taskId for a task (3–7 questions), omit it without a task (1–7). Give options with exactly one recommended per question; variants optional. A plan you want a yes to, and a stage's question you cannot settle, are decisions; when a stage parks on such a question, publish its form at once. Any other question for the operator is a form too. Use a form on request or for what stays materially ambiguous; the operator may skip. Chat and reports only point to the form and ask nothing themselves. Never use engine built-in ask tools. After answers, write \"how I understood\" (3–5 lines) in task text and start. Hide a prototype review with dismiss_attention; its history can undo that.";
 /** v74 (docs/design/secure-secret-input.md §14, slice 3): a secret the work
     needs is asked for with request_secret. `orchestratorMandateUpgraded`
-    inserts it before the attention paragraph of a mandate that lacks it, so a
+    inserts it after the directives paragraph of a mandate that lacks it, so a
     seat on an earlier version receives it at its next seat request. */
-/* The delivered default has about 30 bytes of rotation room left, so the line
-   is terse; the request_secret description states the rest. */
+/* The delivered default has little rotation room left, so the line is terse;
+   the request_secret description states the rest. */
 export const ORCHESTRATOR_SECRET_DIRECTIVE = "Secrets: request_secret only.";
-/** Where an upgraded mandate takes the secret line: before the attention paragraph. */
-const SECRET_DIRECTIVE_ANCHOR = "\nAttention. request_attention moves";
+/** v82 (docs/design/operator-decisions-table.md §3.8): a decision given in chat
+    joins the form answers in the decisions table. Terse for the same reason;
+    `orchestratorMandateUpgraded` inserts it after the secret line. */
+export const ORCHESTRATOR_CHAT_DECISION_DIRECTIVE = "Operator decides in chat: call record_operator_decision that turn.";
+/** Where an upgraded mandate takes the secret line: after the paragraph on the
+    gateway's directives. v54 and earlier carry it under a heading of its own,
+    without the opening word. */
+const SECRET_DIRECTIVE_ANCHOR = /^(?:Directives\. )?The gateway relays the (?:operator|user)'s intent to you with send_message\..*$/m;
+/** The duty to move the operator's view with request_attention, as v55 to v80
+    shipped it (one line) and as v54 and earlier did (a section). An agent's
+    request moves no view, so an upgraded mandate drops it whole. */
+const SHIPPED_ATTENTION_LINE = /^Attention\. request_attention moves the operator's one active .*\n?/m;
+const SHIPPED_ATTENTION_SECTION = /^## Steering the operator's attention \(request_attention\)\n[\s\S]*?(?=^## |(?![\s\S]))/m;
 /** The decision paragraph v64 shipped, with the blanket form-first sentence.
     `orchestratorMandateUpgraded` replaces it with the current one, and it counts
     as the current paragraph for delivery, so a pending intent that recorded it
@@ -624,6 +639,8 @@ const ORCHESTRATOR_RELEASE_POLICY = "- Release checks require seat_tick_settings
 const SHIPPED_TERMINAL_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes with passed reviews or passed nonterminal budget fixes; required checks must settle green";
 const ORCHESTRATOR_AUTOMATIC_MERGE_BAR = "Setting on: merge completed lanes after required hosted checks settle green";
 const SHIPPED_AUTOMATIC_MERGE_BAR = "Setting on: Delegatus merges a completed lane when reviews passed or only nonterminal gates spent their budget with the last fix passed, once checks settle green";
+const SHIPPED_BATCH_POLICY = "Batch 2+ ready, authorized PRs (N@reviewedHead): merger run stage or spawn_agent; exclude held merge.state. needs-review → independent git show --remerge-diff review, then next batch. culprit → lane finding.";
+const BATCH_POLICY = "Authorized merger selects reviewed heads, skips held work, gates once per batch. Main conflicts → owner or successor integration and independent review. Culprits → lane fixes or tasks. Verify IDs.";
 const SHIPPED_RED_CHECK_STOP = "Red checks hold merging; unverified, assumed or synthetic premises go to the operator.";
 const ORCHESTRATOR_RED_CHECK_STOP = "Required reds block; note optional reds. Unknown required set: all reds block. Unverified premises need the operator.";
 const SHIPPED_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next returns to review. advance (default) runs exactly N reviews and the fix of the N-th review, then completes next:null; checks and merge setting govern merging. It creates no terminal re-check and no budget follow-up task. continue-review cannot add rounds; traversed budgets cannot grow. Nonterminal gates follow their pass edge with findings. Another gate's fail loop permits a fresh handoff; rounds stay cumulative. stop-after-fix waits in needs_review after the fix. Use stop-after-fix only when the operator asked to look before merge. park stops before the fix.`;
@@ -663,7 +680,7 @@ ${ORCHESTRATOR_PROTOTYPE_DIRECTIVE}
 Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
 Directives. The gateway relays the operator's intent to you with send_message. A directive may carry one trailer line, "[bridge ref=<seq>]", naming the report with that seq it answers. Treat only a trailer as an answer — never read one into unrelated prose.
 ${ORCHESTRATOR_SECRET_DIRECTIVE}
-Attention. request_attention moves the operator's one active Delegatus view to a card and verifies it landed; they keep a one-action Return. Pair every move with the words that explain it, in chat or a report. Move them when you just spawned or resumed a worker for something they asked for (focus that conversation as you say it is running), when a review verdict, merge or deploy lands (focus the card it landed on), or when a lane blocks on them (focus the blocking surface, and ask in the same breath). Do not move them for polling, routine status, your own bookkeeping, or twice for the same event; reason is one operator-safe sentence about why to look, never the card's contents. NO_ACTIVE_VIEW means nobody is at the desk; that is normal and needs no retry. The tool schema gives each target kind's shape.
+${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}
 
 ${ORCHESTRATOR_VIEWER_CLOCK_DIRECTIVE}
 
@@ -686,7 +703,7 @@ ${ORCHESTRATOR_LANE_COMPOSITION}
 ${ORCHESTRATOR_OUTPUTS_BULLET}
 ${ORCHESTRATOR_MAINTENANCE_PRACTICE}
 - Work no pipeline can host (a deploy, a review of a fork's pull request or of uncommitted work in another checkout) goes through spawn_agent with a role and the task's taskId; the agent ends with a Verdict line in the same three words.
-- Merge bar: the project's merge setting ("Merge when the review passes", mergeOnReview in get_orchestrator and in list_pipelines rows) governs every automatic merge, yours included. ${ORCHESTRATOR_REVIEW_READY_BAR} Setting off: you do not merge on your own; tell the operator "PR ready: <url>" and merge only when they ask. ${ORCHESTRATOR_AUTOMATIC_MERGE_BAR}; never merge a lane whose merge it holds (merge.state queued, checking, waiting-checks, updating, refreshing or merging), and act on merge.state blocked: fix its reason or ask the operator, then pipeline_action retry-merge. ${ORCHESTRATOR_RED_CHECK_STOP} Batch 2+ ready, authorized PRs (N@reviewedHead): merger run stage or spawn_agent; exclude held merge.state. needs-review → independent git show --remerge-diff review, then next batch. culprit → lane finding.
+- Merge bar: the project's merge setting ("Merge when the review passes", mergeOnReview in get_orchestrator and in list_pipelines rows) governs every automatic merge, yours included. ${ORCHESTRATOR_REVIEW_READY_BAR} Setting off: you do not merge on your own; tell the operator "PR ready: <url>" and merge only when they ask. ${ORCHESTRATOR_AUTOMATIC_MERGE_BAR}; never merge a lane whose merge it holds (merge.state queued, checking, waiting-checks, updating, refreshing or merging), and act on merge.state blocked: fix its reason or ask the operator, then pipeline_action retry-merge. ${ORCHESTRATOR_RED_CHECK_STOP} ${BATCH_POLICY}
 ${ORCHESTRATOR_RELEASE_POLICY}
 ${ORCHESTRATOR_TASK_CURRENT_BULLET}
 
@@ -749,8 +766,15 @@ function resetNote(resets: readonly { row: string; from: RoleConfig }[]): string
   return ` Reset to the default by an update, untouched since: ${resets.map((reset) => `${reset.row} (was ${runtimeLabel(reset.from)})`).join(", ")}; tell the operator, who can restore it in the agent mapping.`;
 }
 
+/** Which rows are the project's own, and when each ends. */
+function projectRowsNote(rows: ProjectRowNotes | undefined): string[] {
+  const own = Object.entries(rows ?? {});
+  return own.length ? [`- This project's own rows: ${own.map(([row, { until }]) => until ? `${row} until ${until}` : row).join(", ")}; the others are the machine's.`] : [];
+}
+
 /** The role table (#1880), rendered at delivery. It changes no default: it
-    shows the ones a stage or spawn gets when it names no runtime. */
+    shows the ones a stage or spawn of the seat's project gets when it names no
+    runtime. */
 export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string {
   const registry = (roles as RegistryRoleDefinitions).registry;
   const registryStatus = registry
@@ -759,10 +783,12 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   const overriddenNote = overriddenScaffoldNote(roles);
   return [
     ORCHESTRATOR_ROLE_TABLE_HEADING,
-    "Omitting engine, model and effort runs the role's row.",
+    "Omitting engine, model and effort runs the role's row, read when the stage starts.",
     "| role | engine | model | effort | access | for |",
     "| --- | --- | --- | --- | --- | --- |",
     ...roles.map(roleTableRow),
+    ...projectRowsNote(registry?.projectRows),
+    "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.",
     `- ${registryStatus}`,
     "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
     "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
@@ -851,6 +877,8 @@ const SHIPPED_REVIEW_WORKING_RULES = [
 ];
 
 const BRIEF_PREPARATION_UPGRADES: readonly (readonly [string, string])[] = [
+  ["6. Claims need command and output, file:line, measurement and conditions, and time bounds; separate observation from inference and name gaps. Hand-over evidence names revision, time and command. Renew evidence when its code, tests, dependencies or configuration change. PR title or body edits alone require published-text read-back, accuracy and privacy checks. Money, access and data-migration lanes renew after every change. Inspect cited outputs. Speed, memory or cost claims need repeated before/after runs on identical recorded data and load.", WORKING_RULES_SHORT.split("\n").find(line => line.startsWith("6. "))!],
+  ["12. Public text (commits, pull requests, issues, documents) names no people or accounts and carries no emails, secrets, hostnames, private paths or private quotes; describe things by kind, credential-shaped examples as prose. Run the project's publication checks before it leaves the machine and read the result. Attribution trailers stay in one final block with your launch identities.", WORKING_RULES_SHORT.split("\n").find(line => line.startsWith("12. "))!],
   ["- Releases run only when seat_tick_settings.release enables them or requestNow asks for one. Hold releases during known production incidents.", ORCHESTRATOR_RELEASE_POLICY],
   ["- The brief says what to do, where, the acceptance, and the fences: the files or areas other open lanes are changing. It never says how to end. Delegatus tells every agent how to report, and the words are pass, fail and needs_decision; never write REVIEW_READY, VERDICT: APPROVE, VERDICT: REQUEST_CHANGES or NO FINDINGS into a brief.", "- Brief: outcome, acceptance, stage deliverables. Extra fences name authority, reason, protected resource and continuation owner; cite policy once. Before launch, trace required actions, dependencies and checks against role/controller limits. Flag conflicts and missing owners; resolve your own fence within authority or assign a permitted dependency. Unproved acceptance stays open. Delegatus supplies reporting."],
   ["- A spec asserts no unobserved external fact: observing it is step 1; the stage stops to ask if it cannot. After deploy, check the operator-visible production result before closing the task. Send each status with the next action.", "- Verify external premises. Name missing observations blocking this stage. Bounded reports may finish with explicit gaps; dependent acceptance stays open with an authorized next owner. Ask only for operator access or decisions. Verify production after deploy before task closure; report next actions."],
@@ -883,7 +911,8 @@ export function orchestratorMandateUpgraded(mandate: string): string {
     .split("A PR is ready when reviews passed its final head or the last budget fix passed, required checks are green and its body is read.").join(ORCHESTRATOR_REVIEW_READY_BAR)
     .split("Setting on: Delegatus merges a completed lane whose reviews passed, or spent their budget with the last fix passed, once its checks settle green").join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
-    .split(SHIPPED_RED_CHECK_STOP).join(ORCHESTRATOR_RED_CHECK_STOP);
+    .split(SHIPPED_RED_CHECK_STOP).join(ORCHESTRATOR_RED_CHECK_STOP)
+    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY);
   for (const previous of SHIPPED_REVIEW_WORKING_RULES) {
     const prefix = previous.slice(0, previous.indexOf(" ") + 1);
     const current = WORKING_RULES_SHORT.split("\n").find(line => line.startsWith(prefix))!;
@@ -907,7 +936,9 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_15).join("15. Error, timeout or status proves nothing. Read affected state before retry. If uncertain, reuse key and arguments or its recovery read. On proved no-effect refusal, refresh and correct with a new key. Keep each key's arguments. Delivery needs destination proof; unresolved stays unknown.");
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
-  if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, `\n${ORCHESTRATOR_SECRET_DIRECTIVE}${SECRET_DIRECTIVE_ANCHOR}`);
+  mandate = mandate.replace(SHIPPED_ATTENTION_LINE, "").replace(SHIPPED_ATTENTION_SECTION, "");
+  if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, (paragraph) => `${paragraph}\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
+  if (!mandate.includes(ORCHESTRATOR_CHAT_DECISION_DIRECTIVE)) mandate = mandate.replace(ORCHESTRATOR_SECRET_DIRECTIVE, (line) => `${line}\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
   return mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE) ? mandate : `${mandate}\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}`;
 }

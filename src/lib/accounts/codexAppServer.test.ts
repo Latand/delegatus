@@ -1,8 +1,10 @@
 import { SOURCE_STATES, chooseSource, sourceTurnsEnginesOff } from "@/lib/memory/fixtures/source";
-import { EventEmitter } from "node:events";
+import { spawn } from "node:child_process";
+import { EventEmitter, once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { expect, spyOn, test } from "bun:test";
 
@@ -170,14 +172,14 @@ test("an unsupported executable is refused before spawning an account app-server
     generateProtocolSchemas,
     signalProcess: signalFakeGroup,
     spawn: () => { spawned = true; return new FakeChild() as never; },
-  })).rejects.toThrow("CLI 0.999.0; Supported: 0.177.1, 0.175.0, 0.174.0; cause: not an additive extension of pin 0.177.1");
+  })).rejects.toThrow("CLI 0.999.0; Supported: 0.180.0, 0.179.0, 0.178.0; cause: not an additive extension of pin 0.180.0");
   await expect(CodexAppServerClient.start({
     home: "/fake/home",
     launchBinary: "/fixture/codex",
     readProtocolVersion: () => "0.150.0",
     signalProcess: signalFakeGroup,
     spawn: () => { spawned = true; return new FakeChild() as never; },
-  })).rejects.toThrow("CLI 0.150.0; Supported: 0.177.1, 0.175.0, 0.174.0; cause: no older pin");
+  })).rejects.toThrow("CLI 0.150.0; Supported: 0.180.0, 0.179.0, 0.178.0; cause: no older pin");
   expect(spawned).toBe(false);
 });
 
@@ -209,7 +211,7 @@ test("account-management app-server retains zero-MCP process isolation", async (
   client.close();
 });
 
-test.each(["0.154.0", "0.159.0", "0.162.1", "0.163.0", "0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0", "0.177.1"])("a voice caller can choose app-server arguments and send experimental requests (%s)", async version => {
+test.each(["0.154.0", "0.159.0", "0.162.1", "0.163.0", "0.164.0", "0.165.0", "0.166.0", "0.167.0", "0.168.0", "0.169.0", "0.170.0", "0.171.0", "0.172.0", "0.173.0", "0.174.0", "0.175.0", "0.177.1", "0.178.0", "0.179.0", "0.180.0"])("a voice caller can choose app-server arguments and send experimental requests (%s)", async version => {
   const child = new FakeChild();
   child.onWrite = message => { if (message.id) child.respond(requestId(message), {}); };
   let args: readonly string[] = [];
@@ -334,6 +336,52 @@ test("out-of-order responses stay attached to their request ids", async () => {
   await expect(limits).resolves.toEqual({ rateLimits: { primary: { usedPercent: 12, resetsAt: 42, windowDurationMins: null }, secondary: null, planType: null }, resetCredits: null });
   expect(child.writes.map((line) => JSON.parse(line)).find((message) => message.method === "account/rateLimits/read")).toEqual({ jsonrpc: "2.0", id: pending.limits, method: "account/rateLimits/read" });
   client.close();
+});
+
+test("the daily usage read asks account/usage/read alone, with no thread, and takes the provider's days", async () => {
+  const { child, start } = clientWith((fake, message) => {
+    if (message.method === "initialize") fake.respond(requestId(message), {});
+    if (message.method === "account/usage/read") fake.respond(requestId(message), { summary: { lifetimeTokens: 7 }, threadUsage: null,
+      dailyUsageBuckets: [{ startDate: "2026-12-21", tokens: 1_000 }, { startDate: "2026-12-22", tokens: 0 }, { startDate: "2026-12-21", tokens: 5 }] });
+  });
+  const client = await start({ protocolProfile: "quota", readProtocolVersion: () => "0.178.0" });
+  await expect(client.readDailyUsage()).resolves.toEqual(new Map([["2026-12-21", 1_005], ["2026-12-22", 0]]));
+  client.close();
+  const sent = child.writes.map((line) => JSON.parse(line) as { method: string; params?: unknown });
+  expect(sent.map((message) => message.method)).toEqual(["initialize", "initialized", "account/usage/read"]);
+  expect(sent.at(-1)).not.toHaveProperty("params");
+});
+
+test("an account total the provider does not send or sends broken is not read as zero days", async () => {
+  const answer = async (response: unknown) => {
+    const { start } = clientWith((fake, message) => {
+      if (message.method === "initialize") fake.respond(requestId(message), {});
+      if (message.method === "account/usage/read") fake.respond(requestId(message), response);
+    });
+    const client = await start({ readProtocolVersion: () => "0.178.0" });
+    try { return await client.readDailyUsage(); } finally { client.close(); }
+  };
+  await expect(answer({ summary: {}, dailyUsageBuckets: null })).resolves.toBeNull();
+  await expect(answer({ summary: {} })).resolves.toBeNull();
+  for (const response of [{}, { summary: {}, dailyUsageBuckets: {} }, { summary: {}, dailyUsageBuckets: [{ startDate: "21.12.2026", tokens: 1 }] },
+    { summary: {}, dailyUsageBuckets: [{ startDate: "2026-12-21", tokens: -1 }] }, { summary: {}, dailyUsageBuckets: [{ startDate: "2026-12-21" }] }]) {
+    await expect(answer(response)).rejects.toThrow("account/usage/read response");
+  }
+});
+
+test("rejects impossible calendar days", async () => {
+  const answer = async (startDate: string) => {
+    const { start } = clientWith((fake, message) => {
+      if (message.method === "initialize") fake.respond(requestId(message), {});
+      if (message.method === "account/usage/read") fake.respond(requestId(message), { summary: {}, dailyUsageBuckets: [{ startDate: "2026-11-30", tokens: 1 }, { startDate, tokens: 2 }] });
+    });
+    const client = await start({ readProtocolVersion: () => "0.178.0" });
+    try { return await client.readDailyUsage(); } finally { client.close(); }
+  };
+  for (const date of ["2026-11-31", "2026-11-32", "2026-02-29", "2026-13-01", "2026-00-10", "2026-11-00"]) {
+    await expect(answer(date)).rejects.toThrow("invalid daily bucket");
+  }
+  await expect(answer("2028-02-29")).resolves.toEqual(new Map([["2026-11-30", 1], ["2028-02-29", 2]]));
 });
 
 test("response ids require exact correlation while unknown and duplicate replies are quarantined", async () => {
@@ -881,3 +929,51 @@ test("migration client rechecks caller custody after protocol preparation before
   })).rejects.toThrow("launch owner changed");
   expect(spawned).toBe(false);
 });
+
+/** A killed process whose new parent has not reaped it yet is dead too. */
+const pidAlive = (pid: number) => {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return !/^[ZX]/.test(stat.slice(stat.lastIndexOf(")") + 2));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && fs.existsSync("/proc/self/stat")) return false;
+  }
+  try { process.kill(pid, 0); return true; } catch { return false; }
+};
+
+test("a process that opted in ends a wedged app-server group as it exits", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "app-server-reap-"));
+  const pidFile = path.join(root, "app-server.pid");
+  const appServer = JSON.stringify(fileURLToPath(new URL("./codexAppServer.ts", import.meta.url)));
+  // Ignores stdin EOF and SIGTERM, and never answers initialize.
+  const wedged = "process.on('SIGTERM', () => {}); process.stdin.resume(); process.stdin.on('end', () => {}); setInterval(() => {}, 60000);";
+  const owner = `
+    import { spawn } from "node:child_process";
+    import fs from "node:fs";
+    import { CodexAppServerClient, reapCodexAppServersOnExit } from ${appServer};
+    reapCodexAppServersOnExit();
+    void CodexAppServerClient.start({ home: ${JSON.stringify(root)}, launchBinary: "/fixture/codex", readProtocolVersion: () => "0.162.1",
+      requestTimeoutMs: 600000, protocolProfile: "quota",
+      spawn: () => {
+        const child = spawn(process.execPath, ["--eval", ${JSON.stringify(wedged)}], { detached: true, stdio: ["pipe", "pipe", "pipe"] });
+        fs.writeFileSync(${JSON.stringify(pidFile)}, String(child.pid));
+        // The client owns the child once this returns.
+        setTimeout(() => process.exit(75), 50);
+        return child;
+      } }).catch(() => {});
+    setInterval(() => {}, 60000);
+  `;
+  const child = spawn(process.execPath, ["--eval", owner], { stdio: ["ignore", "ignore", "inherit"] });
+  let pid = 0;
+  try {
+    expect((await once(child, "close"))[0]).toBe(75);
+    pid = Number(fs.readFileSync(pidFile, "utf8"));
+    const deadline = Date.now() + 10_000;
+    while (pidAlive(pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
+    expect(pidAlive(pid)).toBe(false);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+    if (pid && pidAlive(pid)) try { process.kill(-pid, "SIGKILL"); } catch { /* already gone */ }
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);

@@ -1,4 +1,5 @@
 import type { DurableObjectId } from "cloudflare:workers";
+import { downloadResponse } from "./download";
 import { countryCode, isInstallPing, isSiteEvent } from "./stats/metrics";
 import { type QueryResult, type Row } from "./stats/history";
 import { SESSION_SECONDS, type Snapshot, type StatsClient, type StatsSettings } from "./stats/store";
@@ -56,7 +57,7 @@ const worker = {
     if (pathname === "/stats" || pathname.startsWith("/stats/")) {
       return statsResponse(request, env).catch(() => statsReply(503));
     }
-    if (!pathname.startsWith("/api/")) return env.ASSETS.fetch(request);
+    if (!pathname.startsWith("/api/")) return await downloadResponse(request) ?? env.ASSETS.fetch(request);
     if (pathname !== "/api/event" && pathname !== "/api/ping") return reply(404, "Not found");
     if (request.method !== "POST") return reply(405, "Method not allowed", { Allow: "POST" });
 

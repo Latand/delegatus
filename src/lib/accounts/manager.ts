@@ -14,7 +14,8 @@ import { unavailableLimits } from "./contracts";
 import { afterAccountMutationAdmission, accountProbeSnapshot, accountProbeIdentity, AccountAdmissionChangedError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "./accountMutation";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, allowedAccountIdsForProject, fallbackAccountIdsForProject, projectAccountRefusalDetail, hiddenAccountsSelectionRefusal, type AccountProjectBinding } from "./projectBindings";
-import { selectProjectAccount } from "./projectSelection";
+import { automaticSeatAccountIds, selectProjectAccount } from "./projectSelection";
+import { inactiveAccountIds, InactiveAccountChoiceError, setAccountInactive } from "./inactiveAccounts";
 import { accountCreditGuardBlock } from "./creditPolicy";
 import { turboCreditExemptFor } from "./turboCreditExemption";
 import { refreshStaleExhaustion, type LiveLimitsDeps } from "./liveLimits";
@@ -160,7 +161,7 @@ export async function resolveHealthySpawnAccount(
   try {
     bindings = accountProjectBindings();
   } catch (error) {
-    if (named === null || !(error instanceof AccountProjectBindingsUnreadableError)) throw error;
+    if (ranking || named === null || !(error instanceof AccountProjectBindingsUnreadableError)) throw error;
     bindings = [];
     recordUnreadable = error;
   }
@@ -168,13 +169,19 @@ export async function resolveHealthySpawnAccount(
   const allowed = allowedAccountIds === null ? null : new Set(allowedAccountIds);
   const registry = agentRegistry();
   const routing = routedAccountId(engine) ?? undefined;
-  const claudeAccounts = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
+  const discovered = engine === "claude" ? await listClaudeAccountsAsync(allowed === null
     ? recordUnreadable && named ? new Set([named]) : undefined
     : new Set([...allowed, ...(named === null ? [] : [named])])) : [];
+  // The Claude health pass can choose a different account from the first
+  // capacity pick. Give both passes and tier discovery the same seat pool.
+  const codexAccounts = engine === "codex" ? listCodexAccounts() : [];
+  const listed = engine === "claude" ? discovered : codexAccounts;
+  const seatPool = ranking ? new Set(automaticSeatAccountIds({ project, engine, bindings, accounts: listed })) : null;
+  const claudeAccounts = seatPool ? discovered.filter(account => seatPool.has(account.id)) : discovered;
   const selectionInput = {
     project,
     engine,
-    accounts: engine === "claude" ? claudeAccounts : listCodexAccounts(),
+    accounts: listed,
     observations: registry.quotaObservations(engine),
     bindings,
     preferredId: routing ?? null,
@@ -188,7 +195,7 @@ export async function resolveHealthySpawnAccount(
      below reach for, and a fallback that skipped the rule would be the same
      defect one level down. */
   let appliedTier = engine === "codex" ? serviceTier?.id ?? null : null;
-  const tierAccounts = engine === "codex" ? listCodexAccounts() : [];
+  const tierAccounts = seatPool ? codexAccounts.filter(account => seatPool.has(account.id)) : codexAccounts;
   const candidates = named ? tierAccounts.filter(account => account.id === named)
     : tierAccounts.filter(account => allowed === null || allowed.has(account.id));
   const offers = serviceTier && engine === "codex" ? tierOffers(candidates, serviceTier.model, serviceTier.id) : null;
@@ -625,6 +632,7 @@ function selectAccountLocked(engine: "claude" | "codex", id: string, routing: Ro
         return codexAccount.loginPane !== null || managedCodexRuntime().peekLogin(codexAccount).attemptState === "pending";
       })();
   if (loginPending) throw new AccountLoginPendingError(engine, id);
+  if (inactiveAccountIds(engine).has(id)) throw new InactiveAccountChoiceError(engine, id);
   if (!account.authPresent) throw new AccountAuthenticationRequiredError(engine, id);
 
   const previousCatalogId = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
@@ -676,6 +684,15 @@ export async function selectAccount(engine: AccountEngineName, id: string, routi
     if (committed) return summary(engine, id);
   }
   throw new AccountAdmissionChangedError();
+}
+
+/** Hides an account from work («Сховати») or shows it again. The engine's
+    default — routed or catalogued — is refused: make another one default first. */
+export async function setEngineAccountInactive(engine: "claude" | "codex", id: string, inactive: boolean, routing: Pick<AgentRegistry, "engineRouting"> = agentRegistry()): Promise<void> {
+  await setAccountInactive(engine, id, inactive, () => [
+    routing.engineRouting(engine).activeAccountId ?? null,
+    engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId(),
+  ]);
 }
 
 /** Narrow boundary used by all launch paths. Filesystem account details remain behind it. */

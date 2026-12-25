@@ -11,9 +11,9 @@ import { prepareCloudEnvironment, readCloudEnvironmentBindings, setCloudEnvironm
 
 const old = process.env.LLV_STATE_DIR; const roots: string[] = [], cleanups: (() => void)[] = [];
 afterEach(() => { clearCloudEnvironmentDemands(); for (const cleanup of cleanups.splice(0)) cleanup(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); process.env.LLV_STATE_DIR = old; });
-function fixture(accountIds = ["account-a", "account-b"], projects = ["repo-fixture"]) {
+function fixture(accountIds = ["account-a", "account-b"], projects = ["repo-fixture"], options: Parameters<typeof stubCloudBackend>[0] = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-controller-")); roots.push(root); process.env.LLV_STATE_DIR = root;
-  const backend = stubCloudBackend(); cleanups.push(backend.stop);
+  const backend = stubCloudBackend(options); cleanups.push(backend.stop);
   const ports = cloudEnvironmentControllerPorts();
   let catalog = projects.map(project => ({ project, smt: 0, conversations: 1 }));
   ports.catalog = () => catalog;
@@ -276,3 +276,43 @@ test("with nothing due the controller stops reading bindings and writes nothing"
   for (let tick = 0; tick < 3; tick++) await controller.pass();
   expect(sessions).toEqual(["account-a", "account-b"]);
 });
+
+/** A nested lockfile is declared beside a ready version, its approval ends
+ * without success and that version cannot be read back in the same visit. */
+async function unreadableAfter(ending: "the window ended" | "the third try failed") {
+  const setupFiles: Record<string, string> = { ".bun-version": "1.4.0", "bun.lock": "" }, options: Parameters<typeof stubCloudBackend>[0] = { setupFiles };
+  const f = fixture(["account-a"], ["repo-fixture"], options), at = f.freeze(), controller = f.controller(), day = 25 * HOUR;
+  await controller.pass(); expect(bindings()).toEqual([["account-a", "main", "ready", 0]]);
+  setupFiles["web/bun.lock"] = "";
+  let last = day;
+  if (ending === "the window ended") { options.pending = true; at(day); await passes(controller, 3); last += 10 * MINUTE; }
+  else { options.missingConnector = true; for (const wait of [2000, 4000]) { at(last); await passes(controller, 3); last += wait; } }
+  const healthy = f.backend.dependencies.fetch; let polled = false;
+  f.backend.dependencies.fetch = async (url, init) => {
+    if (url.includes("/v1/environment-operations/")) polled = true;
+    return polled && url.endsWith("/v1/environment-configs/asenvcfg_account-a") ? Response.json({}, { status: 500 }) : healthy(url, init);
+  };
+  at(last); await passes(controller, 1); expect(polled).toBe(true);
+  expect(readCloudEnvironmentBindings("repo-fixture").bindings[0]).toMatchObject({ state: "unavailable", retryAt: f.start + last + 2000 });
+  f.sessions.length = 0;
+  return { f, controller, at, last, readable: () => { f.backend.dependencies.fetch = healthy; },
+    approvals: () => f.backend.calls.filter(call => call.path.endsWith("/approve/begin")).length };
+}
+for (const ending of ["the window ended", "the third try failed"] as const) {
+  test(`a ready version that could not be read back after ${ending} is published two seconds later without any demand`, async () => {
+    const { f, controller, at, last, readable, approvals } = await unreadableAfter(ending); readable();
+    at(last + 1999); await passes(controller, 3); expect(f.sessions).toEqual([]);
+    at(last + 2000); await passes(controller, 3); expect(f.sessions).toEqual(["account-a"]);
+    expect(readCloudEnvironmentBindings("repo-fixture").bindings[0]).toMatchObject({ state: "ready", environmentId: "asenvcfg_account-a", reason: expect.stringContaining("(web)") });
+    expect(approvals()).toBe(1);
+  });
+  test(`a ready version that stays unreadable after ${ending} has three tries, then only a demand`, async () => {
+    const { f, controller, at, last, approvals } = await unreadableAfter(ending);
+    for (let seconds = 1; seconds <= 60; seconds++) { at(last + seconds * 1000); await passes(controller, 1); }
+    // The reading that failed first was one of the three.
+    expect(f.sessions).toHaveLength(2);
+    expect(readCloudEnvironmentBindings("repo-fixture").bindings[0]).toMatchObject({ state: "unavailable", retries: 3, retryAt: f.start + last + 6000 + 15 * MINUTE });
+    for (const minutes of [16, 60, 600]) { at(last + minutes * MINUTE); await passes(controller, 6); }
+    expect(f.sessions).toHaveLength(2); expect(approvals()).toBe(1);
+  });
+}

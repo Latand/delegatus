@@ -5,6 +5,7 @@ import { activeClaudeAccountId, setActiveClaudeAccount } from "@/lib/accounts/cl
 import { activeCodexAccountId, codexAccountsMutationLocked, listCodexAccounts, setActiveCodexAccount, setCodexAccountLoginPane } from "@/lib/accounts/codex";
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
+import { reapCodexAppServersOnExit } from "@/lib/accounts/codexAppServer";
 import { agentRegistry, RegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyFromTranscript } from "@/lib/agent/sessionKey";
 import { yieldToRuntime } from "@/lib/cooperative";
@@ -42,6 +43,7 @@ import { RegisteredSuccessorProvider } from "./provider";
 import { QuotaController } from "./quotaController";
 import { safeProviderDiagnostic } from "./safeHistoryCopy";
 import { requestStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
+import { structuredStartupStatus } from "@/lib/runtime/startupStatus";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { statePath } from "@/lib/configDir";
 
@@ -74,7 +76,10 @@ export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result:
 
 const deliveryPort = createMigrationDeliveryPort();
 
-type QuotaPort = { tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred"> };
+type QuotaPort = {
+  tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred">;
+  unsettledForMs?(): number;
+};
 type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
 interface QuotaTickOwner {
   outcomes: (QuotaOutcome | null)[];
@@ -541,8 +546,24 @@ export function pollAccountMigrationInventory(
  * restarting or waiting for the transcript catalog. Request-driven passes
  * coalesce with this poll on the same quota owner. */
 export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
-  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS): () => void {
-  return pollAccountMigrationInventory({ poll: async () => { ownedQuotaTick(registry, quota, deadlineMs); } }, schedule);
+  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS,
+  onStuck: (unsettledMs: number) => void = endStuckQuotaWorker): () => void {
+  return pollAccountMigrationInventory({ poll: async () => {
+    const unsettled = quota.unsettledForMs?.() ?? 0;
+    if (unsettled >= QUOTA_STUCK_MS) onStuck(unsettled);
+    else ownedQuotaTick(registry, quota, deadlineMs);
+  } }, schedule);
+}
+
+/** Every read ends within its 20-second engine deadline unless something under
+ * it never answers. Such a read holds its engine or account for the life of
+ * the process, so the second poll that still finds it ends the worker. */
+export const QUOTA_STUCK_MS = 1.5 * ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
+
+/** The Viewer starts a fresh quota worker, which reads every account again. */
+function endStuckQuotaWorker(unsettledMs: number): void {
+  console.error("[account migration controller] quota read never settled; restarting the quota worker", { unsettledMs: Math.round(unsettledMs) });
+  process.exit(75);
 }
 
 /** A poll still running after this long ends the sidecar. */
@@ -718,10 +739,39 @@ function startAccountWorker(role: AccountWorkerRole): void {
   });
 }
 
+/**
+ * The quota sidecar alone: it observes every account's usage on its own
+ * cadence for the accounts panel, account selection and limits history.
+ * Observation never moves work between accounts (its evaluations carry no
+ * switch signature), so a Viewer that switched automatic account migration
+ * off still starts it. Without it, from 2026-12-15 only the one account the
+ * footer reads was ever sampled again.
+ */
+export function startAccountQuotaObserver(): void {
+  startAccountWorker("quota");
+}
+
+/** Only the Viewer knows the state of adoption. Keep the cold catalog walk
+ * out of its startup window, even across recoverable failures. A broken
+ * adoption must not disable inventory indefinitely. */
+export function scheduleInventoryAfterStartup(start: () => void,
+  schedule: (run: () => void, delay: number) => void = (run, delay) => setTimeout(run, delay).unref()): void {
+  const until = performance.now() + 180_000;
+  const check = () => {
+    const status = structuredStartupStatus();
+    const left = until - performance.now();
+    if (status && status.state !== "ready" && status.retryDisposition !== "stopped" && left > 0) {
+      schedule(check, Math.min(INITIAL_INVENTORY_DELAY_MS, left));
+    } else start();
+  };
+  check();
+}
+
 export async function startAccountMigrationController(): Promise<void> {
   await yieldToRuntime();
   const registry = agentRegistry();
   if (process.env.LLV_ACCOUNT_CONTROLLER_QUOTA_WORKER === "1") {
+    reapCodexAppServersOnExit();
     globalController.__llvAccountQuotaStopPolling ??= pollAccountQuota(registry, new QuotaController(registry));
     return;
   }
@@ -747,9 +797,9 @@ export async function startAccountMigrationController(): Promise<void> {
   void fastController.tick().catch((error) => {
     console.error("[account migration controller] initial durable reconciliation failed", error);
   });
-  startAccountWorker(registry.usesPagedInventory() ? "inventory" : "catalog");
+  startAccountWorker("catalog");
   if (registry.usesPagedInventory()) {
-    startAccountWorker("catalog");
+    scheduleInventoryAfterStartup(() => startAccountWorker("inventory"));
     startAccountWorker("reaper");
   }
   startAccountWorker("quota");

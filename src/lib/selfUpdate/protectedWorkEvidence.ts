@@ -2,9 +2,10 @@ import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { codexSocketPath } from "@/lib/runtime/codexSocketTransport";
 import { agentRegistry } from "@/lib/agent/registry";
 import { loadFlow } from "@/lib/flows/store";
+import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection";
 import { findPipelineRecord, loadPipelinesForList } from "@/lib/pipelines/store";
 import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
-import { restartCutEvidenceUnresolved } from "@/lib/runtime/restartCutHold";
+import { restartCutEvidenceUnresolved, restartCutRecognized } from "@/lib/runtime/restartCutHold";
 import { structuredStartupAxis } from "@/lib/runtime/startupStatus";
 import { readHostTurnRecord } from "@/lib/runtime/eventStore";
 import { interruptionObligationDirectory, recipientInterruptionEvidence, REVIEWER_CUT_RESOLUTION, STAGE_CUT_RESOLUTION,
@@ -19,10 +20,24 @@ type EvidencePorts = {
   flow?: typeof loadFlow;
   cuts(conversation: string): InterruptionObligation[];
   delivered(conversation: string, key: string): boolean;
+  /** Startup finished, adoption included, and nothing holds the row. */
   recognitionComplete(hostKey: string): boolean;
+  /** Startup asked the row for a cut and decided it; adoption may still run. */
+  recognized?(hostKey: string): boolean;
+  cutsFinal?: WorkEvidence["cutsFinal"];
   completed?(row: Readonly<WorkRow>): boolean;
   retained?(row: Readonly<WorkRow>): boolean;
 };
+
+/** The host ledger closed the captured turn as completed. Claude and Codex
+    hosts both keep one, named by the session in their host key. */
+export function hostTurnCompleted(row: Readonly<Pick<WorkRow, "hostKey" | "turnRef">>, directory?: string): boolean {
+  const engine = row.hostKey?.match(/^(claude|codex):/)?.[1];
+  if (!engine || !row.turnRef) return false;
+  const record = readHostTurnRecord(row.hostKey!.slice(engine.length + 1), { frames: false, directory });
+  return record.state === "read" && record.turn?.turnId === row.turnRef
+    && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
+}
 
 const durable: EvidencePorts = {
   hosts: () => agentRegistry().deploymentHostTurns(),
@@ -34,12 +49,7 @@ const durable: EvidencePorts = {
     const receipt = agentRegistry().deliveryAdmissionForKey(conversation, key);
     return receipt.outcome === "admitted" && receipt.state === "delivered";
   },
-  completed: row => {
-    if (!row.hostKey?.startsWith("claude:") || !row.turnRef) return false;
-    const record = readHostTurnRecord(row.hostKey.slice("claude:".length), { frames: false });
-    return record.state === "read" && record.turn?.turnId === row.turnRef
-      && record.turn.closed?.by === "turn-ended" && record.turn.closed.status === "completed";
-  },
+  completed: hostTurnCompleted,
   retained: row => {
     if (!row.hostKey || !row.process || row.claimEpoch === null) return false;
     const entry = agentRegistry().hostEntry(row.hostKey);
@@ -50,22 +60,51 @@ const durable: EvidencePorts = {
       && sameRecordedProcessIdentity(host.process, row.process);
   },
   recognitionComplete: key => structuredStartupAxis() === "ready" && !restartCutEvidenceUnresolved(key),
+  recognized: restartCutRecognized,
+  // A startup still running or failed can take another look at a decided row.
+  cutsFinal: () => !["pending", "failed"].includes(structuredStartupAxis() ?? ""),
 };
+
+function staleStageHost(host: CutIdentity, lane: Pipeline | null): boolean {
+  if (!lane || !host.stage) return false;
+  if (lane.state === "completed" || lane.state === "closed") return true;
+  const { stageId, attempt } = host.stage;
+  if (!stageId) return false;
+  const latest = latestOperationalStageAttempt(lane, stageId);
+  if (latest && attempt !== null && attempt < latest.n) return true;
+  // A membership can lack a round. Keep ambiguous hosts protected.
+  const bound = lane.runs.find(run => run.stageId === stageId)?.attempts.findLast(candidate =>
+    attempt !== null ? candidate.n === attempt : !!host.conversationId && candidate.conversationId === host.conversationId);
+  return !!bound && (bound !== latest || bound.verdict != null);
+}
 
 function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
   let identities: CutIdentity[] = [];
-  const errors: string[] = [];
+  const errors = new Set<string>();
   try { identities = ports.hosts(); }
-  catch { errors.push("Host cut inventory is unreadable"); }
+  catch { errors.add("Host cut inventory is unreadable"); }
   try {
+    const pipelines = ports.pipelines();
+    const lanes = new Map(pipelines.map(lane => [lane.id, lane]));
+    // Archived lanes are absent from the active list. Resolve only referenced ones.
+    identities = identities.filter(host => {
+      if (!host.stage) return true;
+      const id = host.stage.pipelineId;
+      try {
+        return !staleStageHost(host, lanes.get(id) ?? ports.pipeline(id));
+      } catch {
+        errors.add("Stage cut inventory is unreadable");
+        return true;
+      }
+    });
     const hosts = new Map(identities.filter(item => item.conversationId).map(item => [item.conversationId, item]));
-    for (const lane of ports.pipelines()) {
+    for (const lane of pipelines) {
       if (lane.state !== "running" || !lane.cursor) continue;
-      const run = lane.runs.find(run => run.stageId === lane.cursor!.stageId);
-      const attempt = run?.attempts.findLast(candidate => !candidate.historical);
-      if (!run || !attempt || attempt.paneId || attempt.executionRuntime === "cloud"
-        || !["running", "reviewing"].includes(attempt.state) || attempt.report) continue;
-      const stage = { pipelineId: lane.id, stageId: run.stageId, attempt: attempt.n };
+      const stageId = lane.cursor.stageId;
+      const attempt = latestOperationalStageAttempt(lane, stageId);
+      if (!attempt || attempt.paneId || attempt.executionRuntime === "cloud"
+        || !["running", "reviewing"].includes(attempt.state) || attempt.report || attempt.verdict != null) continue;
+      const stage = { pipelineId: lane.id, stageId, attempt: attempt.n };
       const host = attempt.conversationId ? hosts.get(attempt.conversationId) : undefined;
       if (host && (!host.stage || host.stage.pipelineId === stage.pipelineId && host.stage.stageId === stage.stageId
         && (host.stage.attempt === null || host.stage.attempt === stage.attempt))) {
@@ -77,9 +116,9 @@ function capture(ports: EvidencePorts): ReturnType<WorkEvidence["capture"]> {
           turnRef: null, watching: false, owner: "pipeline controller" });
       }
     }
-  } catch { errors.push("Stage cut inventory is unreadable"); }
+  } catch { errors.add("Stage cut inventory is unreadable"); }
   identities.sort((a, b) => JSON.stringify([a.conversationId, a.hostKey, a.stage]).localeCompare(JSON.stringify([b.conversationId, b.hostKey, b.stage])));
-  return { identities, ...(errors.length ? { inventoryError: errors.join(". ") } : {}) };
+  return { identities, ...(errors.size ? { inventoryError: [...errors].join(". ") } : {}) };
 }
 
 const recovered = (reason: string) => ({ state: "recovered" as const, reason, watching: false });
@@ -108,6 +147,18 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
     return { watching: false, reason: `Replacement attempt ${link.replacementAttempt} has no confirmed delivery` };
   }
   if (inWindow(attempt.report?.at)) return recovered("The interrupted attempt reported its outcome");
+  // A stage can recover without the restart link: its own verdict moved the
+  // lane on, or the controller started another attempt by another path.
+  if (attempt.verdict && inWindow(attempt.completedAt)) return recovered("The interrupted attempt settled its verdict");
+  const later = attempts?.find(candidate => candidate.n > attempt.n);
+  if (later) {
+    if (inWindow(later.report?.at) || later.launchId && delivered(later, `spawn_${later.launchId}`)) {
+      return recovered(`Fresh attempt ${later.n} received its turn`);
+    }
+    if (lane?.state !== "closed" && !["failed", "skipped", "needs_decision"].includes(later.state)) {
+      return { watching: false, reason: `Fresh attempt ${later.n} has no confirmed delivery` };
+    }
+  }
   for (const resume of [attempt.restoreContinuation, attempt.severedTurn]) {
     const at = resume && ("cutAt" in resume ? resume.cutAt : resume.sightedAt);
     if (inWindow(at) && delivered(attempt, resume?.clientMessageId)) return recovered("The stage continuation was delivered");
@@ -119,6 +170,7 @@ function stageOutcome(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: numbe
 }
 
 function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next: number, successor: boolean): WorkObservation {
+  const recognized = ports.recognized ?? ports.recognitionComplete;
   const stage = row.stage && stageOutcome(ports, row, cutAt, next);
   if (stage?.state) return stage;
   if (row.reviewer && row.reviewer.round !== null) {
@@ -149,11 +201,17 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
   if (matching.length > 1) return { watching: false, reason: "Multiple interruption records match this predecessor" };
   const cut = matching[0];
   if (!cut && successor && ports.retained?.(row)) return { state: "not_interrupted", reason: "The successor adopted the same live engine" };
-  if (!cut && !row.obligationId && !row.stage && (row.completedAtHandoff
-    || successor && row.hostKey && ports.recognitionComplete(row.hostKey) && ports.completed?.(row))) {
+  if (!cut && !row.stage && (row.completedAtHandoff
+    || successor && row.hostKey && recognized(row.hostKey) && ports.completed?.(row))) {
     return { state: "not_interrupted", reason: "The captured turn completed before release" };
   }
-  if (!cut && row.watching && successor && row.hostKey && ports.recognitionComplete(row.hostKey)) {
+  // Startup withdraws a release proposal once it decides the turn had already
+  // ended; a stage's withdrawn record leaves its outcome to the controller.
+  if (!cut && row.obligationId && !row.stage && !atCut.length && successor && row.hostKey
+    && recognized(row.hostKey)) {
+    return { state: "not_interrupted", reason: "Startup found the captured turn ended before the cut" };
+  }
+  if (!cut && row.watching && successor && row.hostKey && recognized(row.hostKey)) {
     return { state: "not_interrupted", reason: "Startup found no interruption for the predecessor" };
   }
   if (!cut) return stage ?? { reason: row.obligationId ? "The bound interruption record is unavailable"
@@ -183,5 +241,6 @@ function read(ports: EvidencePorts, row: Readonly<WorkRow>, cutAt: number, next:
 }
 
 export function checkoutWorkEvidence(ports = durable): WorkEvidence {
-  return { capture: () => capture(ports), read: (row, cutAt, next, successor) => read(ports, row, cutAt, next, successor) };
+  return { capture: () => capture(ports), read: (row, cutAt, next, successor) => read(ports, row, cutAt, next, successor),
+    cutsFinal: ports.cutsFinal };
 }
