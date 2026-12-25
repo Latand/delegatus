@@ -225,6 +225,16 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
   };
 
   return {
+    enableIntegration: () => {
+      Object.assign(ports, { startIntegration: async (expected: Pipeline) => {
+        const { admitIntegration } = await import("@/lib/pipelines/integration");
+        const { integrationStages } = await import("./autoRefresh");
+        const current = pipelines.get(expected.id)!;
+        const stages = integrationStages(expected).map(s => ({ ...s, effectiveRole: s.id === "integration-review" ? REVIEWER : BUILDER })) as Pipeline["stages"];
+        const error = admitIntegration(current, expected, stages, iso(clock));
+        return error ? { error } : { pipeline: structuredClone(current) };
+      } });
+    },
     creates,
     byKey,
     ports,
@@ -669,7 +679,34 @@ test.each([false, true])("a spent budget's final passed fix can enter the merge 
   expect(h.writes).toHaveLength(0);
 });
 
-test("a second base movement waits for the running refresh, then starts one successor", async () => {
+test("a second base movement during integration reuses the original delivery owner", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  h.enableIntegration();
+  await h.sweep();
+  const firstEpoch = h.pipeline("finished").delivery!.epoch;
+  h.setBase(MAIN_2);
+  await h.run(5 * 60_000);
+  expect(h.pipeline("finished").delivery!.epoch).toBe(firstEpoch);
+  completeIntegration(h, "finished", HEAD_B);
+  h.prs.get(11)!.head = HEAD_B;
+  await h.sweep();
+  await h.sweep();
+  expect(h.ports.loadPipelines()).toHaveLength(1);
+  expect(h.pipeline("finished").delivery).toMatchObject({ active: true, ownerId: "finished", epoch: firstEpoch + 1 });
+  expect(h.merge("finished")?.integration).toMatchObject({ outcomeId: "finished", desiredBase: MAIN_2, cycles: 2 });
+  const finalHead = "c".repeat(40);
+  completeIntegration(h, "finished", finalHead);
+  Object.assign(h.prs.get(11)!, openPr(11, { head: finalHead }));
+  await h.run(8 * MERGE_POLL_MS, () => h.merge("finished")?.state === "merged");
+  await h.sweep();
+  expect(h.merge("finished")).toMatchObject({ state: "merged", mergedHead: finalHead,
+    integration: { outcomeId: "finished", state: "landed", reviewedHead: finalHead, desiredBase: MAIN_2 } });
+  expect(h.merges().map(args => args.at(-1))).toEqual([finalHead]);
+  expect(h.ports.loadPipelines().map(p => p.id)).toEqual(["finished"]);
+  expect(h.creates).toHaveLength(0);
+});
+
+test("legacy refresh ports wait for the running refresh, then start one successor", async () => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   await h.sweep();
   h.setBase(MAIN_2);
@@ -1379,6 +1416,25 @@ test("an unresolved GitHub account blocks a base update without reserving or pus
   expect(plans).toHaveLength(1);
   expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: COMMIT_ACCOUNT_REFUSAL, updates: [] });
   expect([pushes.length, h.creates.length, h.merges().length]).toEqual([0, 0, 0]);
+});
+
+test("durable integration keeps the mechanical updater before requesting agent work", async () => {
+  const { h, plans, pushes } = behindQueue(1, { mergeBase: "0".repeat(40) });
+  h.enableIntegration();
+  await h.sweep();
+  expect(plans).toHaveLength(1);
+  expect(pushes).toHaveLength(1);
+  expect(h.creates).toEqual([]);
+  expect(h.merges()).toEqual([]);
+  expect(h.pipeline("queued-0").state).toBe("completed");
+  h.setMergeBase(MAIN_1);
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(plans).toHaveLength(1);
+  expect(pushes).toHaveLength(1);
+  expect(h.pipeline("queued-0").cursor?.stageId).toBe("integration-review");
+  expect(h.pipeline("queued-0").runs.find(run => run.stageId === "integration-resolve")?.attempts).toEqual([]);
+  expect(h.merge("queued-0")?.integration).toMatchObject({ integratedHead: pushes[0]!.commit, reviewedHead: null });
 });
 
 function unknownQueue(count = 1, options: { resume?: UpdateSnapshot; current?: boolean; slots?: number } = {}) {
@@ -3743,4 +3799,551 @@ test("automatic refresh carries the publication title separately from its local 
   const request = refreshRequest(p);
   expect(request.prTitle).toBe("Fix publication text");
   expect(request.task).toContain("Виправити публікацію");
+});
+
+
+test("durable integration keeps the original outcome when conflict work starts", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  h.enableIntegration();
+  await h.sweep();
+  expect(h.creates).toHaveLength(0);
+  expect(h.merge("finished")?.integration?.outcomeId).toBe("finished");
+});
+
+test("durable integration preserves a colliding feature stage and its graph", async () => {
+  const lane = finished();
+  lane.stages.find(stage => stage.id === "build")!.next = "integration-review";
+  lane.stages.find(stage => stage.id === "review")!.id = "integration-review";
+  lane.runs.find(run => run.stageId === "review")!.stageId = "integration-review";
+  const stages = structuredClone(lane.stages), runs = structuredClone(lane.runs);
+  const h = harness({ lanes: [lane], prs: [conflicting()] });
+  h.enableIntegration();
+  await h.sweep();
+  expect(h.creates).toHaveLength(0);
+  expect(h.pipeline("finished").stages).toEqual(stages);
+  expect(h.pipeline("finished").runs).toEqual(runs);
+});
+
+test("durable integration adopts an unstarted reservation without a successor", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  h.enableIntegration();
+  h.setCreateMode("throw");
+  await h.sweep();
+  h.setCreateMode("ok");
+  await h.sweep();
+  expect(h.creates).toHaveLength(0);
+  expect(h.ports.loadPipelines()).toHaveLength(1);
+});
+
+
+function completeIntegration(h: ReturnType<typeof harness>, id: string, head: string) {
+  const p = h.pipeline(id), i = p.merge!.integration!;
+  p.state = "completed"; p.cursor = null; p.closedAt = iso(T0); p.lastPassedCommit = head;
+  p.delivery!.active = false;
+  i.integratedHead = head; i.reviewedHead = head; i.state = "checking";
+  i.binding = { stageId: "integration-review", attempt: i.cycles, launchId: `launch-${i.cycles}`, conversationId: `conversation_${i.cycles}` };
+  p.merge!.chain.push(head); p.merge!.state = "queued"; p.merge!.head = null; p.merge!.nextReadAt = null;
+  delete p.merge!.refresh;
+  const run = p.runs.find(r => r.stageId === "integration-review")!;
+  run.attempts.push({ n: i.cycles, state: "passed", reviewHeadSha: head } as Pipeline["runs"][number]["attempts"][number]);
+}
+
+test("durable integration twenty base changes and duplicate events keep one outcome and feature history", async () => {
+  await mergeOwnerRestart("durable integration twenty base changes and duplicate events keep one outcome and feature history", async () => {
+    const h = harness({ lanes: [finished()], prs: [conflicting()] }); h.enableIntegration();
+    await h.sweep(); return h;
+  }, async h => {
+    h.enableIntegration();
+    const history = structuredClone(h.pipeline("finished").runs.filter(r => ["build", "review"].includes(r.stageId)));
+    const key = h.merge("finished")!.integration!.reservationKey;
+    const baselineRss = process.memoryUsage().rss;
+    let maxSweepCalls = 0, peakRss = baselineRss;
+    for (let n = 1; n <= 20; n++) {
+      const before = h.calls.length;
+      const head = n.toString(16).padStart(40, "0");
+      completeIntegration(h, "finished", head);
+      h.prs.get(11)!.head = head;
+      h.setBase((n + 100).toString(16).padStart(40, "0"));
+      h.advance(MERGE_POLL_MS);
+      await h.sweep(); await h.sweep();
+      expect(h.ports.loadPipelines()).toHaveLength(1);
+      expect(h.merge("finished")!.integration!.reservationKey).toBe(key);
+      expect(h.merge("finished")!.integration!.cycles).toBe(n + 1);
+      maxSweepCalls = Math.max(maxSweepCalls, h.calls.length - before);
+      peakRss = Math.max(peakRss, process.memoryUsage().rss);
+    }
+    expect(maxSweepCalls).toBeLessThanOrEqual(12);
+    console.info("integration work probe", JSON.stringify({ corpus: "one synthetic outcome, twenty bases, duplicate sweeps", samples: 20,
+      maxSweepCalls, baselineRss, peakRss, retainedBytes: JSON.stringify(h.pipeline("finished")).length }));
+    expect(h.creates).toHaveLength(0);
+    expect(h.pipeline("finished").runs.slice(0, history.length)).toEqual(history);
+  });
+});
+
+test("durable integration resolves two batch items sequentially and a clean item can pass", async () => {
+  const h = queuedRefreshes(undefined, 3); h.enableIntegration();
+  h.prs.get(13)!.mergeable = "MERGEABLE"; h.prs.get(13)!.mergeStateStatus = "CLEAN";
+  await h.sweep();
+  expect(h.pipeline("queued-0").state).toBe("provisioning");
+  expect(h.pipeline("queued-1").state).toBe("completed");
+  await h.run(8 * MERGE_POLL_MS, () => h.merges().length === 1);
+  expect(h.merges().map(args => args[2])).toEqual(["13"]);
+  completeIntegration(h, "queued-0", MAIN_2);
+  Object.assign(h.prs.get(11)!, { head: MAIN_2, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", checks: [{ name: "ci", status: "IN_PROGRESS" }] });
+  await h.run(4 * MERGE_POLL_MS, () => h.pipeline("queued-1").state === "provisioning");
+  expect(h.pipeline("queued-1").state).toBe("provisioning");
+  expect(h.merge("queued-1")!.integration!.batch.owner).toBe("queued-0");
+  expect(h.merge("queued-0")!.integration!.batch.cursor).toBeGreaterThanOrEqual(1);
+  expect(h.creates).toHaveLength(0);
+});
+
+test("durable integration waits for a named predecessor while an independent item lands", async () => {
+  const h = queuedRefreshes(undefined, 3); h.enableIntegration();
+  const predecessor = h.pipeline("queued-0");
+  predecessor.delivery!.target.branch = "refs/heads/predecessor";
+  h.prs.get(12)!.base = "predecessor";
+  for (const n of [12, 13]) { h.prs.get(n)!.mergeable = "MERGEABLE"; h.prs.get(n)!.mergeStateStatus = "CLEAN"; }
+  await h.run(12 * MERGE_POLL_MS, () => h.merges().length === 1);
+  expect(h.merges().map(args => args[2])).toEqual(["13"]);
+  expect(h.merge("queued-1")!.reason).toContain("predecessor PR #11");
+});
+
+test("durable integration retains historical feature review but withholds landing on an unreviewed integrated tree", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] }); h.enableIntegration();
+  await h.sweep();
+  completeIntegration(h, "finished", MAIN_2);
+  h.merge("finished")!.integration!.reviewedHead = null;
+  Object.assign(h.prs.get(11)!, { head: MAIN_2, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" });
+  await h.run(5 * MERGE_POLL_MS);
+  expect(h.merges()).toHaveLength(0);
+  expect(h.merge("finished")!.state).toBe("blocked");
+  expect(h.pipeline("finished").runs.find(r => r.stageId === "review")!.attempts[0]!.state).toBe("passed");
+});
+
+
+test("durable integration a transitive base contract change on a CLEAN PR requires review despite identical feature diff", async () => {
+  // The old boolean mock remains green after access() starts returning an
+  // object. Different files merge cleanly; only current-base ancestry reveals
+  // that the original review did not cover the changed contract.
+  const feature = (access: () => unknown) => Boolean(access());
+  expect(feature(() => false)).toBe(false);
+  expect(feature(() => ({ allowed: false }))).toBe(true);
+  const h = harness({ lanes: [finished()], prs: [openPr(11, { checks: [green("ci")] })], mergeBase: MAIN_1 });
+  h.enableIntegration(); h.setBase(MAIN_2);
+  await h.run(5 * MERGE_POLL_MS);
+  expect(h.creates).toHaveLength(0);
+  expect(h.pipeline("finished").state).toBe("provisioning");
+  expect(h.merge("finished")!.integration!.desiredBase).toBe(MAIN_2);
+  expect(h.merge("finished")!.integration!.reviewedHead).toBeNull();
+  expect(h.merges()).toHaveLength(0);
+});
+
+
+test("durable integration resumes a compatible batch after a real process restart", async () => {
+  await mergeOwnerRestart("durable integration resumes a compatible batch after a real process restart", async () => {
+    const h = queuedRefreshes(undefined, 2); h.enableIntegration();
+    await h.sweep();
+    h.pipeline("queued-0").state = "needs_decision";
+    h.merge("queued-0")!.integration!.state = "blocked";
+    return h;
+  }, async h => {
+    h.enableIntegration();
+    await h.run(5 * MERGE_POLL_MS, () => h.pipeline("queued-1").state === "provisioning");
+    expect(h.pipeline("queued-1").state).toBe("provisioning");
+    expect(h.merge("queued-0")!.integration!.batch.cursor).toBe(1);
+    expect(h.creates).toHaveLength(0);
+  });
+});
+
+test("durable integration reconciles a lost merge acknowledgement after restart without another write", async () => {
+  await mergeOwnerRestart("durable integration reconciles a lost merge acknowledgement after restart without another write", async () => {
+    const h = harness({ lanes: [finished()], prs: [conflicting()] }); h.enableIntegration();
+    await h.sweep(); completeIntegration(h, "finished", MAIN_2);
+    Object.assign(h.prs.get(11)!, { head: MAIN_2, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" });
+    const run = h.ports.run, write = h.ports.write;
+    let lost = false;
+    h.ports.run = async args => {
+      if (lost && args[0] === "pr" && args[1] === "view") throw new Error("readback unavailable");
+      return run(args);
+    };
+    h.ports.write = async (args, repo, admit?: () => void) => {
+      admit?.(); await write(args, repo); lost = true; throw new Error("merge acknowledgement lost");
+    };
+    await h.run(6 * MERGE_POLL_MS, () => lost);
+    expect(h.writes).toHaveLength(1);
+    expect(h.merge("finished")!.effectUncertain).toBe(true);
+    return h;
+  }, async h => {
+    h.enableIntegration();
+    await h.run(4 * MERGE_POLL_MS, () => h.merge("finished")!.state === "merged");
+    expect(h.merge("finished")!.state).toBe("merged");
+    expect(h.merge("finished")!.integration!.state).toBe("landed");
+    expect(h.writes).toHaveLength(0);
+    expect(h.creates).toHaveLength(0);
+  });
+});
+
+
+test.each(["main", "release"])("durable integration an unknown main landing fences target %s across scopes", async base => {
+  const h = queuedRefreshes(undefined, 2); h.enableIntegration();
+  h.prs.get(11)!.mergeStateStatus = "CLEAN"; h.prs.get(12)!.mergeStateStatus = "CLEAN";
+  await h.sweep();
+  Object.assign(h.merge("queued-0")!, { state: "blocked", effectUncertain: true, targetBranch: "main", nextReadAt: null });
+  h.pipeline("queued-1").project = "another-project-scope";
+  h.prs.get(12)!.base = base;
+  await h.run(6 * MERGE_POLL_MS);
+  expect(h.merges().map(args => args[2])).toEqual(base === "release" ? ["12"] : []);
+  expect(h.merge("queued-0")!.effectUncertain).toBe(true);
+});
+
+
+test("durable integration a matching persisted scope cannot land after its workspace grant is lost", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] }); h.enableIntegration();
+  await h.sweep(); completeIntegration(h, "finished", MAIN_2);
+  const p = h.pipeline("finished"); p.workspace = { memberId: "fixture-member", workspaceId: "missing-workspace" };
+  const { integrationScope } = await import("@/lib/pipelines/integration"); p.merge!.integration!.scope = integrationScope(p);
+  Object.assign(h.prs.get(11)!, { head: MAIN_2, mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" });
+  await h.run(6 * MERGE_POLL_MS);
+  expect(h.writes).toHaveLength(0);
+  expect(h.merge("finished")!.reason).toContain("workspace access denied");
+});
+
+
+test("durable integration recovers a newly outdated UNKNOWN head after its old checks time out", async () => {
+  const { h } = unknownQueue(1, { current: true });
+  h.enableIntegration();
+  Object.assign(h.ports, { updateBase: undefined });
+  h.prs.get(11)!.checks = [{ name: "ci", status: "IN_PROGRESS", conclusion: "" }];
+  await h.sweep();
+  expect(h.pipeline("queued-0").state).toBe("completed");
+  h.advance(MERGE_WAIT_LIMIT_MS);
+  h.setBase(MAIN_2);
+  await h.sweep();
+  expect(h.creates).toEqual([]);
+  expect(h.merges()).toEqual([]);
+  expect(h.pipeline("queued-0").cursor?.stageId).toBe("integration-resolve");
+  expect(h.merge("queued-0")?.integration).toMatchObject({ desiredBase: MAIN_2, reviewedHead: null });
+});
+
+test.each([false, true])("a base move during merge preparation requeues the reviewed outcome, retry=%s", async retry => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()], mergeBase: MAIN_1 });
+  h.enableIntegration();
+  await h.sweep();
+  completeIntegration(h, "finished", HEAD_B);
+  Object.assign(h.prs.get(11)!, openPr(11, { head: HEAD_B }));
+  const merge = h.merge("finished")!;
+  if (retry) merge.authorRetry = { repository: merge.repository, prNumber: 11, head: HEAD_B, attempt: merge.attempts };
+  let prepared = false;
+  Object.assign(h.ports.write, { prepare: async () => {
+    prepared = true;
+    h.setBase(MAIN_2);
+    return h.ports.write;
+  } });
+  await h.run(8 * MERGE_POLL_MS, () => prepared);
+  expect(prepared).toBe(true);
+  expect(h.writes).toEqual([]);
+  expect(h.merge("finished")!.state).toBe("queued");
+  expect(h.merge("finished")!.reason).toContain("base changed");
+  expect(h.merge("finished")!.effectUncertain).toBeUndefined();
+  await h.run(4 * MERGE_POLL_MS);
+  expect(h.merge("finished")!.integration).toMatchObject({ outcomeId: "finished", desiredBase: MAIN_2, cycles: 2 });
+  expect(h.writes).toEqual([]);
+});
+
+test("retained web flow update requires review after restart", async () => {
+  await mergeOwnerRestart("retained web flow update requires review after restart", async () => {
+    const h = harness({ lanes: [finished()], prs: [openPr(11)] });
+    await h.sweep();
+    const merge = h.merge("finished")!;
+    merge.updates.push({ requestedAt: iso(T0), head: null });
+    Object.assign(merge, { state: "updating", head: null, headSeenAt: null, nextReadAt: null });
+    h.prs.get(11)!.head = HEAD_B;
+    return h;
+  }, async h => {
+    h.enableIntegration();
+    h.commits.set(HEAD_B, { parents: [HEAD_A, MAIN_1], committer: "web-flow" });
+    await h.run(6 * MERGE_POLL_MS);
+    expect(h.writes).toEqual([]);
+    expect(h.pipeline("finished").cursor?.stageId).toBe("integration-review");
+    expect(h.merge("finished")!.integration).toMatchObject({ integratedHead: HEAD_B, reviewedHead: null });
+  });
+});
+
+async function storedIntegration(h: ReturnType<typeof harness>, failFirst = false) {
+  const { buildPipeline, savePipelines, loadPipelines, pipelineDeliveryLookup } = await import("@/lib/pipelines/store");
+  const { defaultPipelinePorts, startPipelineIntegration, patchPipeline } = await import("@/lib/pipelines/engine");
+  const { registerPipelineTick } = await import("@/lib/pipelines/controllerSignal");
+  const { setMergeOnReview } = await import("@/lib/projects/settings");
+  registerPipelineTick(async () => {});
+  const source = h.pipeline("finished");
+  const value = buildPipeline({ id: source.id, task: source.task, project: source.project, repoDir: source.repoDir,
+    stages: [{ id: "feature", kind: "run", prompt: "Feature", next: null, effectiveRole: { ...BUILDER, engine: "codex", access: "read-write" } }],
+    srcPath: null, srcConversationId: null, now: iso(T0), state: "draft", publication: "remote-branch" });
+  Object.assign(value, { state: "completed", cursor: null, closedAt: iso(T0), baseBranch: "main", baseRef: HEAD_A,
+    lastPassedCommit: HEAD_A, delivery: source.delivery, merge: source.merge });
+  setMergeOnReview(value.project, true, "operator", h.ports.setting().changedAt!);
+  savePipelines([value]);
+  const driver = defaultPipelinePorts();
+  driver.now = () => iso(h.now());
+  driver.roleLookup = id => ({ engine: "codex", model: null, effort: null, access: id === "reviewer" ? "read-only" : "read-write", promptScaffold: "Fixture role" });
+  let probes = 0;
+  driver.exec = async () => ++probes === 1 && failFirst
+    ? { code: 1, stdout: "", stderr: "temporary outage" }
+    : { code: 0, stdout: HEAD_A + "\trefs/heads/topic\n", stderr: "" };
+  h.ports.loadPipelines = loadPipelines;
+  h.ports.loadRefreshByKey = key => pipelineDeliveryLookup({ requestKey: key }) ?? null;
+  h.ports.mutate = async (id, change) => {
+    const rows = loadPipelines(), row = rows.find(p => p.id === id);
+    if (!row || !change(row)) return false;
+    savePipelines(rows);
+    return true;
+  };
+  Object.assign(h.ports, { startIntegration: (p: Pipeline, base?: string) => startPipelineIntegration(p, driver, base) });
+  return { current: () => loadPipelines()[0]!, probes: () => probes, savePipelines,
+    retry: () => patchPipeline(value.id, { action: "retry-merge" }, driver) };
+}
+
+test("retry after failed integration readback reuses the reservation through review and landing", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  const store = await storedIntegration(h, true);
+  await h.sweep();
+  const stopped = store.current();
+  expect(stopped.merge).toMatchObject({ state: "blocked", integration: { reviewedHead: null } });
+  const { key, digest } = stopped.merge!.refresh!;
+  h.advance(2 * MERGE_POLL_MS);
+  expect((await store.retry()).error).toBeUndefined();
+  await h.sweep();
+  const active = store.current();
+  expect(store.probes()).toBe(2);
+  expect(active).toMatchObject({ state: "provisioning", adoptedCreationRequests: [{ key, digest }],
+    merge: { integration: { reservationKey: key, cycles: 1, reviewedHead: null } } });
+  expect(h.merges()).toHaveLength(0);
+  await landStoredIntegration(h, store, key);
+});
+
+async function landStoredIntegration(h: ReturnType<typeof harness>, store: Awaited<ReturnType<typeof storedIntegration>>, key: string) {
+  const active = store.current();
+  h.add(active);
+  completeIntegration(h, active.id, HEAD_B);
+  active.merge!.reviewedHead = HEAD_B;
+  const review = active.stages.find(stage => stage.id === "integration-review")!;
+  Object.assign(active.runs.find(run => run.stageId === review.id)!.attempts[0]!, {
+    effectiveRole: review.effectiveRole, startedAt: iso(h.now()), completedAt: iso(h.now()), output: null,
+    error: null, verdict: { status: "pass" }, launchId: null, conversationId: null, sessionId: null, agentPath: null, paneId: null, flowId: null,
+  });
+  store.savePipelines([active]);
+  Object.assign(h.prs.get(11)!, openPr(11, { head: HEAD_B }));
+  await h.run(8 * MERGE_POLL_MS, () => store.current().merge?.state === "merged");
+  expect(store.current().merge).toMatchObject({ state: "merged", mergedHead: HEAD_B, integration: { state: "landed", reservationKey: key } });
+  expect(h.merges().map(args => args.at(-1))).toEqual([HEAD_B]);
+  expect(h.creates).toHaveLength(0);
+}
+
+test.each(["confirmed", "missing", "changed", "conflict"])("legacy integration recovers its forge branch across restart %s", async mode => {
+  await mergeOwnerRestart("legacy integration recovers its forge branch across restart " + mode, async () => {
+    const h = harness({ lanes: [finished()], prs: [{ ...conflicting(), base: "release/stable" }] });
+    h.setCreateMode("throw");
+    await h.sweep();
+    delete h.merge("finished")!.refresh!.baseBranch;
+    return h;
+  }, async h => {
+    const { key, digest } = h.merge("finished")!.refresh!;
+    if (mode === "missing") h.prs.get(11)!.base = "";
+    if (mode === "changed") h.setBase(MAIN_2);
+    if (mode === "conflict") h.merge("finished")!.targetBranch = "another-base";
+    const store = await storedIntegration(h);
+    await h.sweep();
+    if (mode !== "confirmed") {
+      expect(store.probes()).toBe(0);
+      expect(store.current().delivery!.active).toBe(false);
+      return;
+    }
+    expect(store.current()).toMatchObject({ state: "provisioning", adoptedCreationRequests: [{ key, digest }],
+      merge: { refresh: { key, digest, baseBranch: "release/stable" }, integration: { reservationKey: key } } });
+    expect(h.creates).toHaveLength(0);
+  });
+});
+
+test.each(["owner", "policy", "revision", "head", "branch", "fork", "base branch"])("retry after failed integration readback refuses a changed %s", async change => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  const store = await storedIntegration(h, true);
+  await h.sweep();
+  expect(store.current().merge?.state).toBe("blocked");
+  h.advance(2 * MERGE_POLL_MS);
+  expect((await store.retry()).error).toBeUndefined();
+  h.setBase(MAIN_2);
+  if (change === "head") h.prs.get(11)!.head = HEAD_B;
+  if (change === "branch") h.prs.get(11)!.branch = "renamed";
+  if (change === "base branch") h.prs.get(11)!.base = "other";
+  if (change === "fork") Object.assign(h.prs.get(11)!, { branch: "topic", fork: true });
+  if (change === "revision") h.setSetting({ changedAt: iso(h.now()) });
+  if (change === "policy") h.setSetting({ enabled: false });
+  if (change === "owner") {
+    const current = store.current();
+    current.delivery!.epoch++;
+    store.savePipelines([current]);
+  }
+  await h.sweep();
+  expect(store.current().delivery!.active).toBe(false);
+  expect(store.current().merge!.integration!.cycles).toBe(0);
+  expect(store.current().merge!.refresh!.base).toBe(MAIN_1);
+  expect(store.probes()).toBe(1);
+  expect(h.merges()).toHaveLength(0);
+});
+
+test.each(["denied", "granted", "revoked", "recorded", "policy", "replay", "replay-revoked"])("CLEAN base movement checks workspace and policy before updating: %s", async mode => {
+  const { teamStore, resetTeamStoreForTests } = await import("@/lib/team/store");
+  const { createWorkspace } = await import("@/lib/team/workspaces");
+  const { h, git, plans, pushes } = behindQueue(1, { mergeBase: MAIN_1, pr: { mergeStateStatus: "CLEAN" } });
+  h.enableIntegration();
+  h.setBase(MAIN_2);
+  const p = h.pipeline("queued-0");
+  const dir = fs.mkdtempSync(path.join(sandbox, "workspace-"));
+  process.env.LLV_STATE_DIR = dir;
+  resetTeamStoreForTests();
+  try {
+    const store = teamStore(), workspaceId = "w_" + "c".repeat(32);
+    const owner = { id: "m_owner", name: "Owner", role: "owner" as const, status: "active" as const, color: "teal" as const,
+      telegram: null, createdAt: iso(T0), createdBy: "claim", revokedAt: null };
+    store.insertMember(owner);
+    store.insertMember({ ...owner, id: "m_member", name: "Member", role: "member" });
+    createWorkspace(store, owner, { id: workspaceId, name: "Alpha", projects: [p.project] });
+    p.workspace = { workspaceId, memberId: "m_member" };
+    if (mode !== "denied") store.putWorkspaceMember(workspaceId, "m_member", "member", owner.id, iso(T0));
+    const revoke = () => store.removeWorkspaceMember(workspaceId, "m_member");
+    if (mode.startsWith("replay")) {
+      git.pushFailure = "unavailable";
+      await h.sweep();
+      expect(pushes.splice(0)).toHaveLength(1);
+      plans.length = 0;
+      h.advance(2 * MERGE_POLL_MS);
+      if (mode === "replay") revoke();
+    }
+    if (mode === "recorded") {
+      const mutate = h.ports.mutate;
+      h.ports.mutate = async (id, change) => {
+        const saved = await mutate(id, change);
+        if (saved && h.merge(id)?.state === "updating") revoke();
+        return saved;
+      };
+    }
+    if (mode.endsWith("revoked")) git.planned = revoke;
+    if (mode === "policy") git.planned = () => h.setSetting({ changedAt: iso(T0) });
+    await h.sweep();
+    expect(plans).toHaveLength(mode === "denied" || mode === "replay" ? 0 : 1);
+    expect(pushes).toHaveLength(mode === "granted" ? 1 : 0);
+    expect(h.prs.get(11)!.head).toBe(mode === "granted" ? pushes[0]!.commit : HEAD_A);
+    expect(h.merges()).toHaveLength(0);
+  } finally {
+    resetTeamStoreForTests();
+    process.env.LLV_STATE_DIR = sandbox;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a second conflicting base retains the first mechanical receipt through one reviewed landing", async () => {
+  const { h, git, pushes } = behindQueue(1, { mergeBase: "0".repeat(40) });
+  h.enableIntegration();
+  await h.sweep();
+  const tip = pushes[0]!.commit;
+  h.setBase(MAIN_2); h.setMergeBase(MAIN_1); git.conflict = true;
+  Object.assign(h.prs.get(11)!, { mergeStateStatus: "DIRTY", mergeable: "CONFLICTING" });
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.pipeline("queued-0")).toMatchObject({ baseRef: tip, cursor: { stageId: "integration-resolve" },
+    merge: { updates: [{ commit: tip, head: tip, base: MAIN_1 }], integration: { expectedRemoteHead: tip, desiredBase: MAIN_2 } } });
+  expect(h.merges()).toHaveLength(0);
+  completeIntegration(h, "queued-0", HEAD_B);
+  h.merge("queued-0")!.reviewedHead = HEAD_B;
+  Object.assign(h.prs.get(11)!, openPr(11, { head: HEAD_B, branch: "topic-0" }));
+  h.setMergeBase(MAIN_2);
+  await h.run(8 * MERGE_POLL_MS);
+  expect(h.merges().map(args => args.at(-1))).toEqual([HEAD_B]);
+  expect(h.merge("queued-0")!.state).toBe("merged");
+  expect(h.ports.loadPipelines()).toHaveLength(1);
+  expect(pushes).toHaveLength(1);
+});
+
+test("a stacked PR waits for the current predecessor and ignores its superseded history after landing", async () => {
+  const parent = finished(), child = finished();
+  child.id = "dependent"; child.delivery!.ownerId = child.id;
+  Object.assign(child.delivery!.target, { pr: 12, branch: "refs/heads/stack" });
+  const h = harness({ lanes: [parent, child], prs: [openPr(11, { branch: "topic" }), openPr(12, { base: "topic", branch: "stack" })] });
+  h.enableIntegration();
+  await h.sweep();
+  const next = structuredClone(h.pipeline(parent.id));
+  next.id = "replacement"; next.delivery!.ownerId = next.id; next.delivery!.epoch++;
+  next.merge!.state = "blocked";
+  h.add(next);
+  await h.run(4 * MERGE_POLL_MS);
+  expect(h.merge(parent.id)!.state).toBe("cancelled");
+  expect(h.merge(child.id)!.reason).toContain("predecessor PR #11");
+  expect(h.merges()).toHaveLength(0);
+  Object.assign(h.merge(next.id)!, { state: "merged", mergedHead: HEAD_A, mergedAt: iso(h.now()), by: "auto-merge" });
+  h.prs.get(11)!.state = "MERGED";
+  await h.run(8 * MERGE_POLL_MS);
+  expect(h.merge(child.id)!.state).toBe("merged");
+  expect(h.merges().map(args => args[2])).toEqual(["12"]);
+  expect(h.merge(parent.id)!.state).toBe("cancelled");
+});
+
+test.each(["moved", "expired", "both"])("unused integration retry recovers once across restart when %s", async mode => {
+  await mergeOwnerRestart("unused integration retry recovers once across restart when " + mode, async () => {
+    const h = harness({ lanes: [finished()], prs: [{ ...conflicting(), branch: "topic" }] });
+    const store = await storedIntegration(h, true);
+    await h.sweep();
+    expect(store.current().merge!.state).toBe("blocked");
+    expect(store.probes()).toBe(1);
+    return h;
+  }, async h => {
+    const store = await storedIntegration(h, true);
+    const original = store.current().merge!, prior = original.refresh!;
+    const base = mode === "expired" ? MAIN_1 : MAIN_2;
+    h.setBase(base);
+    h.advance(mode === "moved" ? MERGE_POLL_MS : 3_601_000);
+    expect((await store.retry()).error).toBeUndefined();
+    await h.sweep();
+    expect(store.probes()).toBe(1);
+    expect(store.current().merge).toMatchObject({ state: "blocked", refresh: prior, integration: { cycles: 0 } });
+    expect(store.current().adoptedCreationRequests ?? []).toEqual([]);
+    h.advance(MERGE_POLL_MS);
+    expect((await store.retry()).error).toBeUndefined();
+    await h.sweep();
+    const active = store.current(), reservation = active.merge!.refresh!, item = active.merge!.integration!;
+    expect(store.probes()).toBe(2);
+    expect(active).toMatchObject({ id: "finished", state: "provisioning", cursor: { stageId: "integration-resolve" },
+      merge: { integration: { cycles: 1, desiredBase: base, reservationKey: prior.key }, refresh: { base, head: HEAD_A } } });
+    expect(reservation.key === prior.key).toBe(base === MAIN_1);
+    expect(active.adoptedCreationRequests).toEqual([{ key: reservation.key, digest: reservation.digest }]);
+    expect(Date.parse(item.batch.deadline)).toBeGreaterThan(h.now());
+    expect(Date.parse(item.batch.deadline)).toBeLessThanOrEqual(h.now() + 3_600_000);
+    expect(h.merges()).toHaveLength(0);
+    await landStoredIntegration(h, store, prior.key);
+  });
+}, 60_000);
+
+test("expiry cannot release an unsettled peer's batch effect", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  const store = await storedIntegration(h, true);
+  await h.sweep();
+  const stopped = store.current(), peer = structuredClone(stopped);
+  peer.id = "peer";
+  peer.worktreeDir = stopped.worktreeDir.slice(0, -stopped.id.length) + peer.id;
+  peer.branch = stopped.branch.slice(0, -stopped.id.length) + peer.id;
+  peer.delivery!.ownerId = peer.id;
+  Object.assign(peer.delivery!.target, { branch: "refs/heads/peer", pr: 12 });
+  Object.assign(peer.merge!, { prNumber: 12, state: "merging", effectUncertain: true });
+  delete peer.merge!.refresh;
+  delete peer.merge!.integration;
+  const batch = stopped.merge!.integration!.batch;
+  batch.items.push(peer.id);
+  store.savePipelines([stopped, peer]);
+  h.advance(3_601_000);
+  h.prs.set(12, openPr(12, { branch: "peer" }));
+  expect((await store.retry()).error).toBeUndefined();
+  await h.sweep();
+  const current = h.ports.loadPipelines().find(p => p.id === stopped.id)!;
+  expect(current.delivery!.active).toBe(false);
+  expect(current.merge!.integration).toMatchObject({ cycles: 0, batch });
+  expect(h.merges()).toHaveLength(0);
 });

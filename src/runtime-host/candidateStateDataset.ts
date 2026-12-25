@@ -24,7 +24,7 @@ function sized<T extends object>(row: T, field: keyof T, bytes: number): T {
 
 export async function buildCandidateStateDataset(directory: string): Promise<StateHistoryCensus> {
   if (fs.existsSync(path.join(directory, "state.sqlite"))) throw new Error("generated state requires a fresh directory");
-  const { buildPipeline, PIPELINES_SCHEMA_VERSION } = await import("@/lib/pipelines/store");
+  const { buildPipeline, pipelineStateCollectionSeeds } = await import("@/lib/pipelines/store");
   const { initializeStateCollections } = await import("@/lib/state/sqliteStateStore");
   const pipelineRows = (count: number, bytes: number, largest: number, archived: boolean) => {
     const common = Math.floor((bytes - largest) / (count - 1));
@@ -69,8 +69,11 @@ export async function buildCandidateStateDataset(directory: string): Promise<Sta
   const seed = <T>(collection: string, migrationId: string, rows: T[], key: (row: T) => string, schemaVersion = 1) =>
     initializeStateCollections(filename, [{ collection, migrationId, schemaVersion, key, loadRecords: () => rows,
       controllerActive: () => collection === "pipelines" }]);
-  seed("pipelines", "pipelines-json-v1", hot, row => row.id, PIPELINES_SCHEMA_VERSION);
-  seed("pipelines_archive", "pipelines-archive-json-v1", archive, row => row.id, PIPELINES_SCHEMA_VERSION);
+  const [activeSeed, archiveSeed] = pipelineStateCollectionSeeds();
+  initializeStateCollections(filename, [
+    { ...activeSeed, loadRecords: () => hot, controllerActive: () => true },
+    { ...archiveSeed, loadRecords: () => archive },
+  ]);
   const tasksFile = path.join(directory, "tasks.json");
   fs.writeFileSync(tasksFile, JSON.stringify({ version: 1, tasks }));
   const { importLegacyTasks } = await import("@/lib/tasks/store");

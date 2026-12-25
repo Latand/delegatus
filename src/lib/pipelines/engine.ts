@@ -3,6 +3,9 @@ import { briefTextSnapshot, withBriefWarnings, type BriefTextSnapshot, type Brie
 import { DELIVERY_UNVERIFIED_AFTER_ACTUATION } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { declaredClassSchema, repeatReasonSchema, type RepeatReason } from "./accounting";
 import { settleClosedPipelineAttempts } from "./closeAttempts";
+import { integrationAuthorityRefusal } from "./integrationAuthority";
+import { INTEGRATION_SESSION_MS, admitIntegration, creationRequestDigest, integrationAttempt, integrationScope, integrationRequirementRevision, renewIntegrationDecision, INTEGRATION_STAGES, INTEGRATION_REPAIR_LIMIT } from "./integration";
+import { holdsRepositoryResolverCapacity, integrationStages, isRepositoryResolver, refreshReservation } from "@/lib/forge/autoRefresh";
 import { conversationWorkspacePrincipal, memberWorkspacePrincipal, requireMemberWorkspacePrincipal, workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { assertWorkspaceExecution } from "@/lib/team/workspaceExecution";
@@ -222,18 +225,18 @@ import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "@/lib/
 import { recordedAttemptReceipts, recordedHostHeld } from "@/lib/recordedChecks/store";
 import { recordedReportReceipts } from "@/lib/recordedChecks/reportGate";
 import { pipelineRecordRevalidator } from "./revalidation";
-import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
+import { findControllerPipeline, controllerAttemptWindow, controllerOtherTerminalHosts, controllerHostHasLiveWork, pipelineArtifactsDir, pipelineRevision, assignPipelineDelivery, createPipelineWithDelivery, completedComparisonPass, deliveryJournal, deliveryOwnerError, pipelineDeliveryLookup, pipelineIntegrationResolverCandidates, takeoverPipelineDelivery, controllerUnclaimedPublications, withDeliveryMutationAsync, buildPipeline, findPipelineRecord, isEffectiveRole, loadPipelines, loadPipelinesForList, loadPipelinesAsync, selectControllerPipelines as selectAllControllerPipelines, selectProvisioningSlice, controllerPipelineRowOrder, controllerPipelineVersion, controllerPipelineVersionNow, pendingCpuStageRevision, wakePipelineCpuStage, pipelineRecordReader, cloneControllerPipeline, pipelineGraphError, pipelineIdentity, pipelineTaskLinkError, PipelineStoreError, withPipelineControllerMutation as withAllPipelineControllerMutation, withPipelineMutation } from "./store";
 import { withPipelineRecordMutation } from "./store";
 import { admitQueuedPipelineCreations, queuePipelineCreation } from "./creationQueue";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
-import { mergeOnReviewEnabled } from "@/lib/projects/settings";
+import { mergeOnReviewEnabled, mergeOnReviewSetting } from "@/lib/projects/settings";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
 import { indexMergeSuccessors, mergeWithdrawalReason } from "./mergeSuccessor";
 import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
-import { cachedKindOf, canonicalRepository, indexMergeHolds, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
+import { cachedKindOf, canonicalRepository, indexMergeHolds, pipelineRepository, pipelineHasPullRequest, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
@@ -602,6 +605,8 @@ export interface PipelinePorts {
     turnId?: null;
     /** Recheck the cut after delivery preflight; the runtime also fences its idle revision. */
     continuationAllowed?: () => Promise<boolean>;
+    /** Execution authority is checked even when a continuation is queued. */
+    authorizeContinuation?: () => void;
     /** The delivery layer's refusal, retained by provider recovery when it parks. */
     onRefused?: (reason: string, admission?: "refused") => void;
     project?: string;
@@ -3327,7 +3332,10 @@ export function defaultPipelinePorts(
         origin: delegatusMessageOrigin("pipeline", input.project, input.cwd),
         ...(input.cohortAt ? { cohortAt: input.cohortAt } : {}),
       }, { ...(input.continuationAllowed ? { idleContinuationAllowed: input.continuationAllowed } : {}),
-        authorizeDispatch: () => assertProactiveTaskExecution(proactiveConversationTaskIds([input.conversationId]), undefined, () => proactiveConversationContext(input.conversationId)) });
+        authorizeDispatch: () => {
+          assertProactiveTaskExecution(proactiveConversationTaskIds([input.conversationId]), undefined, () => proactiveConversationContext(input.conversationId));
+          input.authorizeContinuation?.();
+        } });
       if (result?.ok !== true) {
         input.onRefused?.(result?.error ?? "structured delivery is disabled or the conversation uses a legacy host", result?.admission);
         if (result?.transportUncertain === true) input.onUncertain?.();
@@ -5026,6 +5034,7 @@ async function recoverProviderCut(
   ports: PipelinePorts, persist: () => void | Promise<void>,
 ): Promise<boolean> {
   if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return true;
+  if (await holdIntegrationExecution(pipeline, attempt, ports, persist)) return true;
   const now = ports.now();
   const time = unixMs(now);
   let wait = attempt.providerWait;
@@ -5206,6 +5215,7 @@ async function recoverProviderCut(
     scheduleProviderWake(ports, wait.resumeAt);
     return true;
   }
+  if (await holdRepositoryResolver(pipeline, ports, persist)) return true;
   if (target) {
     // A reseat request acknowledges intent; only a fresh host binds the target here.
     return await relaunchCutStage(pipeline, stage, attempt, condition, ports, persist, target);
@@ -5258,7 +5268,8 @@ async function recoverProviderCut(
       : newerExternalProviderPrompt(attempt, latest) ? "newer external stage activity was recorded"
       : latest.turn !== "terminal" ? `stage turn is ${latest.turn}`
       : latest.terminalProviderMessage?.ts !== cutTs ? "terminal provider record no longer matches the cut"
-      : stageAccountBlocked(pipeline, attempt, ports);
+      : stageAccountBlocked(pipeline, attempt, ports)
+        ?? integrationContinuationRefusal(pipeline, stage, attempt, ports);
     if (continuationRefusal !== null) {
       preflightRefusal = true;
       return false;
@@ -5273,6 +5284,10 @@ async function recoverProviderCut(
       clientMessageId: key, text: `This stage was cut by ${condition.label}. Continue the same stage from its current worktree, keeping uncommitted work, and report when complete.`,
       policy: "queue", continuationAllowed, onRefused: reason => { continuationRefusal ??= reason; },
       onUncertain: () => { deliveryUncertain = true; },
+      ...(pipeline.merge?.integration || pipeline.refreshOf ? { authorizeContinuation: () => {
+        const refusal = integrationContinuationRefusal(pipeline, stage, attempt, ports);
+        if (refusal) { preflightRefusal = true; continuationRefusal = refusal; throw new Error(refusal); }
+      } } : {}),
       project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir, ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
   } catch (error) {
     await waitForProviderTransport(pipeline, attempt, condition, `continuation transport failed: ${String(error)}`, ports, persist);
@@ -5435,6 +5450,7 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
     || codexCybersecurityRefusal(condition);
   const confirmProviderCut = async () => {
     if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return false;
+    if (await holdIntegrationExecution(pipeline, attempt, ports, persist) || await holdRepositoryResolver(pipeline, ports, persist)) return false;
     if (!providerLimit) return true;
     if (!attempt.paneId && attempt.conversationId && ports.conversationRegistered?.(attempt.conversationId) === false) {
       await park(pipeline, "provider account recovery cannot verify recorded host ownership; waiting for operator decision", attempt);
@@ -5443,6 +5459,7 @@ async function relaunchCutStage(pipeline: Pipeline, stage: PipelineStage, attemp
     }
     const activity = await providerCutActivity(pipeline, attempt, ports, persist);
     if (await operatorStopHoldsStageRecovery(pipeline, attempt, ports, persist)) return false;
+    if (await holdIntegrationExecution(pipeline, attempt, ports, persist) || await holdRepositoryResolver(pipeline, ports, persist)) return false;
     if (activity === "unchanged") return true;
     if (activity === "newer") {
       await park(pipeline, "provider account recovery cancelled after newer stage activity; waiting for operator decision", attempt);
@@ -5690,6 +5707,14 @@ async function newAttempt(pipeline: Pipeline, stage: PipelineStage, now: string,
   /* One hand launches one attempt; a relaunch the engine makes after it is the engine's. */
   if (pipeline.cursor) { delete pipeline.cursor.launchedBy; delete pipeline.cursor.repeatReason; }
   run.attempts.push(attempt);
+  integrationAttempt(pipeline);
+  if (stage.id === "integration-fix" && pipeline.merge?.integration) {
+    if (pipeline.merge.integration.repairs >= INTEGRATION_REPAIR_LIMIT) {
+      await park(pipeline, "integration repair budget exhausted", attempt);
+      return null;
+    }
+    pipeline.merge.integration.repairs++;
+  }
   return attempt;
 }
 
@@ -6080,6 +6105,22 @@ async function advancePipeline(
   const detail = successor.handoff && !successor.recheck ? FAIL_EDGE_BUDGET_SPENT_DETAIL : null;
   if (next === null) {
     await clearEngineTaskNote(pipeline);
+    if (pipeline.merge?.integration && stage.id === "integration-review") {
+      const integration = pipeline.merge.integration;
+      integrationAttempt(pipeline);
+      integration.integratedHead = pipeline.lastPassedCommit;
+      integration.reviewedHead = attempt?.state === "passed" ? pipeline.lastPassedCommit : null;
+      if (integration.reviewedHead) pipeline.merge.reviewedHead = integration.reviewedHead;
+      integration.publicationId = pipeline.delivery?.operation?.id ?? null;
+      integration.state = "checking";
+      pipeline.merge.chain = [...new Set([...pipeline.merge.chain, pipeline.lastPassedCommit])];
+      pipeline.merge.state = "queued";
+      pipeline.merge.head = null; pipeline.merge.headSeenAt = null; pipeline.merge.lastChecks = null;
+      pipeline.merge.nextReadAt = null;
+      pipeline.merge.updatedAt = ports.now();
+      // The old reservation is a historical adoption receipt in integration.
+      delete pipeline.merge.refresh;
+    }
     pipeline.cursor = null;
     pipeline.state = "completed";
     pipeline.stateDetail = detail;
@@ -9937,13 +9978,18 @@ async function continueRestoredClaudeStage(
       && (latestActive !== true || !!latestInterrupted)
       && (latest.turn !== "busy" || (latest.lastAgentOutputAt ?? 0) <= unixMs(recovery.cutAt) || idleTurnSilent(latest, ports))
       && (!latest.snapshot || stageTurnEvidenceCurrent(latest) === true)
-      && !stageAccountBlocked(pipeline, attempt, ports);
+      && !stageAccountBlocked(pipeline, attempt, ports)
+      && !integrationContinuationRefusal(pipeline, stage, attempt, ports);
   };
   let refusal = "continuation was refused";
   try {
     if (!await continuationAllowed()) return true;
     const accepted = await ports.resumeSeveredTurn({ conversationId, transcriptPath,
       clientMessageId: recovery.clientMessageId, text: restoreContinuationText(pipeline, attempt, recovery), policy: "queue", continuationAllowed,
+      ...(pipeline.merge?.integration || pipeline.refreshOf ? { authorizeContinuation: () => {
+        const reason = integrationContinuationRefusal(pipeline, stage, attempt, ports);
+        if (reason) throw new Error(reason);
+      } } : {}),
       onRefused: reason => { refusal = reason; }, project: pipeline.project, cwd: pipeline.worktreeDir ?? pipeline.repoDir,
       ...(attempt.startedAt ? { cohortAt: attempt.startedAt } : {}) });
     if (!current()) return true;
@@ -13434,6 +13480,61 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
   if (!startCloudStageJob(pipeline, stage, attempt, ports.cloudJobContext?.ports ?? ports, ports.cloudJobContext?.phaseDone)) ports.scheduleTick?.(1000);
 }
 
+function integrationExecutionRefusal(pipeline: Pipeline, ports: PipelinePorts, reconcilePublication = false): string | null {
+  return integrationAuthorityRefusal(pipeline, unixMs(ports.now()), reconcilePublication);
+}
+
+async function holdIntegrationExecution(pipeline: Pipeline, attempt: PipelineStageAttempt | null, ports: PipelinePorts,
+  persist: () => void | Promise<void>, reconcilePublication = false): Promise<boolean> {
+  const reason = integrationExecutionRefusal(pipeline, ports, reconcilePublication);
+  if (!reason) return false;
+  pipeline.merge!.integration!.state = "blocked";
+  await park(pipeline, reason, attempt);
+  await persist();
+  return true;
+}
+
+function repositoryResolverRefusal(pipeline: Pipeline): string | null {
+  if (!isRepositoryResolver(pipeline)) return null;
+  const repository = pipeline.delivery?.target.repository;
+  if (!repository) return "repository resolver delivery identity is unavailable";
+  return pipelineIntegrationResolverCandidates(repository).some(peer => peer.id !== pipeline.id && holdsRepositoryResolverCapacity(peer, false))
+    ? "waiting for repository resolver capacity held by another integration or legacy refresh" : null;
+}
+
+async function holdRepositoryResolver(pipeline: Pipeline, ports: PipelinePorts, persist: () => void | Promise<void>): Promise<boolean> {
+  const reason = repositoryResolverRefusal(pipeline);
+  if (!reason) return false;
+  if (!pipeline.delivery?.target.repository) await park(pipeline, reason);
+  else {
+    const changed = pipeline.stateDetail !== reason;
+    pipeline.stateDetail = reason;
+    ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
+    ports.scheduleTick?.(1_000);
+    if (!changed) return true;
+  }
+  await persist();
+  return true;
+}
+
+/** The delivery layer can actuate after its preflight awaits. Read the indexed
+ * current outcome again, while preserving the original attempt's identity. */
+function integrationContinuationRefusal(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt, ports: PipelinePorts): string | null {
+  if (!pipeline.merge?.integration && !pipeline.refreshOf) return null;
+  const live = findPipelineRecord(pipeline.id);
+  const current = live && currentAttempt(live, stage.id);
+  if (!live || !current || live.state !== "running" || live.closedAt || live.hiddenAt || live.cursor?.stageId !== stage.id
+    || live.controlGeneration !== pipeline.controlGeneration || current.n !== attempt.n || current.launchId !== attempt.launchId
+    || current.conversationId !== attempt.conversationId || current.report || current.verdict
+    || current.providerWait?.retryCancelled || attempt.providerWait && current.providerWait?.turnTs !== attempt.providerWait.turnTs
+    || live.delivery?.epoch !== pipeline.delivery?.epoch || live.delivery?.ownerId !== pipeline.delivery?.ownerId
+    || live.delivery?.target.repository !== pipeline.delivery?.target.repository || live.delivery?.target.branch !== pipeline.delivery?.target.branch
+    || !live.delivery?.active || live.delivery.disposition !== "owner"
+    || pipeline.merge?.integration && !live.merge?.integration) return "integration continuation no longer owns its outcome or attempt";
+  if (live.workspace && !workspacePrincipalAllows(live.workspace, live.project)) return "integration continuation workspace authority changed";
+  return integrationExecutionRefusal(live, ports) ?? repositoryResolverRefusal(live);
+}
+
 async function tickRunStage(
   pipeline: Pipeline,
   stage: PipelineStage,
@@ -13442,6 +13543,10 @@ async function tickRunStage(
   persist: () => void | Promise<void>,
   recoveryAccountingDeadline: number,
 ): Promise<void> {
+  if (isRepositoryResolver(pipeline) && pipeline.cursor?.state === "pending") {
+    if (await holdRepositoryResolver(pipeline, ports, persist)) return;
+    if (pipeline.stateDetail?.startsWith("waiting for repository resolver capacity")) pipeline.stateDetail = null;
+  }
   const canSpendRecoveryCheck = () => ports.monotonicNow() < recoveryAccountingDeadline;
   const prior = currentAttempt(pipeline, stage.id);
   const cursor = pipeline.cursor;
@@ -14192,6 +14297,7 @@ async function tickRunStage(
         // Refund only the acceptance whose durable effect never began. The
         // same cut/key still rechecks human input and idle ownership on send.
         delete wait.actionAt;
+        delete wait.continuationRequestedAt;
         wait.tries = Math.max(0, wait.tries - 1);
         if (attempt.providerRecoveryBudget) attempt.providerRecoveryBudget.tries = Math.max(0, attempt.providerRecoveryBudget.tries - 1);
         await persist();
@@ -14403,6 +14509,7 @@ async function tickPipeline(
     await park(pipeline, proactiveError);
     return performanceSpans.sync("controller.lane", () => controllerTickFingerprint(pipeline) !== before);
   }
+  if (await holdIntegrationExecution(pipeline, attempt, ports, persist, true)) return true;
   if (pipeline.state === "running") {
     const stage = currentStage(pipeline);
     if (!stage) await park(pipeline, "pipeline cursor points to an unknown stage");
@@ -14411,6 +14518,7 @@ async function tickPipeline(
     }
     else await tickReviewStage(pipeline);
   }
+  integrationAttempt(pipeline);
   const settledAttempt = pipeline.cursor && currentAttempt(pipeline, pipeline.cursor.stageId);
   if (proactiveError && pipeline.delivery?.operation?.state !== "running" && pipeline.state !== "closed" && (!settledAttempt
     || ["pending", "passed", "failed", "needs_decision", "skipped"].includes(settledAttempt.state))) await park(pipeline, proactiveError);
@@ -17541,6 +17649,7 @@ export async function recoverPipelineProviderTurn(id: string, ports?: PipelinePo
           await checkpoint();
         }
       }
+      if (await holdIntegrationExecution(pipeline, attempt, lanePorts, checkpoint)) return;
       await tickRunStage(pipeline, stage, [], lanePorts, checkpoint, Number.POSITIVE_INFINITY);
       await checkpoint();
     }, ports?.observeControllerLeaseHold, true), selected, new Map([[id, references]]));
@@ -18987,7 +19096,7 @@ async function admitPipelineFromRequest(
   if (options.creationRequest) {
     const replay = pipelineDeliveryLookup({ requestKey: options.creationRequest.key });
     if (replay) {
-      if (replay.creationRequest?.digest !== options.creationRequest.digest) return { error: "idempotency_conflict: creation arguments changed", status: 409 };
+      if (creationRequestDigest(replay, options.creationRequest.key) !== options.creationRequest.digest) return { error: "idempotency_conflict: creation arguments changed", status: 409 };
       const repositoryInitialization = await readRepositoryInitialization(replay.repoDir);
       return { pipeline: replay, ...(options.conversationSource ? { replayed: true } : {}), ...(repositoryInitialization ? { repositoryInitialization } : {}) };
     }
@@ -20620,6 +20729,121 @@ function graphEditBriefer(actor: PauseResumeActor | null, pipeline: Pipeline, po
   return sizingBriefer({ kind: "agent", conversationId: actor.conversationId }, pipeline.srcConversationId ?? null, ports);
 }
 
+/** Reopen the existing outcome through the same delivery CAS and stage engine.
+ * No creation request, user pipeline, alternate host or report channel is made. */
+export async function startPipelineIntegration(expected: Pipeline, ports: PipelinePorts = defaultPipelinePorts(), retryBase?: string): Promise<{ pipeline?: Pipeline; error?: string }> {
+  if (expected.workspace && !workspacePrincipalAllows(expected.workspace, expected.project)) return { error: "integration workspace access denied" };
+  const reservation = expected.merge?.refresh;
+  const source = reservation?.baseBranch;
+  if (!source || source.trim() !== source || pipelineBaseBranchError(source)
+    || source === expected.delivery?.target.branch.replace(/^refs\/heads\//, "")) return { error: "integration base branch is unconfirmed" };
+  // Build stages against the proposed tuple. Its replacement, receipt and
+  // owner claim commit together only after the remote and old tuple agree.
+  const proposal = retryBase ? structuredClone(expected) : expected;
+  if (retryBase) {
+    const merge = proposal.merge!, item = merge.integration;
+    if (!item || reservation.attempt >= merge.attempts || !/^[0-9a-f]{40}$/i.test(retryBase)
+      || item.desiredBase !== reservation.base || item.ownerEpoch !== expected.delivery?.epoch
+      || item.scope !== integrationScope(expected) || item.requirementRevision !== integrationRequirementRevision(expected)
+      || item.decisionRevision !== merge.policyChangedAt)
+      return { error: "integration retry reservation or authority changed" };
+    if (retryBase !== reservation.base) {
+      merge.refresh = refreshReservation(proposal, retryBase, item.expectedRemoteHead, unixMs(ports.now()), source);
+      item.desiredBase = retryBase;
+      item.integratedHead = null;
+    } else merge.refresh!.attempt = merge.attempts;
+  }
+  const normalized = normalizeStages(integrationStages(proposal), ports.roleLookup, undefined, 1, expected.project);
+  if (!normalized.stages) return { error: normalized.error ?? "integration stages could not be normalized" };
+  const remote = expected.delivery?.target;
+  if (!remote?.remote || !remote.branch) return { error: "integration needs an owned remote branch" };
+  const readback = await ports.exec("git", ["ls-remote", "--heads", remote.remote, remote.branch], expected.repoDir,
+    pipelineLiteralGitEnv(), { timeoutMs: 15_000 });
+  const remoteHead = readback.stdout.trim().split(/\s+/)[0];
+  if (readback.code !== 0 || remoteHead !== (expected.merge?.integration?.expectedRemoteHead ?? expected.merge?.refresh?.head))
+    return { error: "integration remote head changed or could not be reconciled" };
+  const result = await withDeliveryMutationAsync<{ pipeline?: Pipeline; error?: string }>(tx => {
+    const current = tx.get(expected.id);
+    if (!current?.merge?.refresh || !current.delivery) return { error: "integration outcome is unavailable" };
+    assertWorkspaceExecution(current.project);
+    assertProactivePipelineExecution(current);
+    if (current.workspace && !workspacePrincipalAllows(current.workspace, current.project)) return { error: "integration workspace access denied" };
+    const target = current.delivery.target;
+    if (target.remote !== remote.remote || target.branch !== remote.branch || target.repository !== remote.repository
+      || target.pr !== remote.pr || current.repoDir !== expected.repoDir || current.worktreeDir !== expected.worktreeDir
+      || current.merge.repository !== expected.merge?.repository || current.merge.prNumber !== expected.merge.prNumber
+      || (current.merge.integration?.expectedRemoteHead ?? current.merge.refresh.head) !== remoteHead)
+      return { error: "integration delivery target changed during remote confirmation" };
+    if (integrationScope(current) !== integrationScope(expected) || current.merge.refresh.key !== reservation.key
+      || current.merge.refresh.baseBranch !== source || current.merge.refresh.base !== reservation.base
+      || current.merge.refresh.head !== reservation.head
+      || current.merge.refresh.digest !== reservation.digest) return { error: "integration reservation or scope changed before admission" };
+    const setting = mergeOnReviewSetting(current.project);
+    if (!setting.enabled || setting.changedAt !== current.merge.policyChangedAt) return { error: "integration merge policy changed or was revoked" };
+    const receipt = tx.pipelineLookup({ requestKey: current.merge.refresh.key });
+    if (receipt && receipt.id !== current.id) {
+      if (creationRequestDigest(receipt, current.merge.refresh.key) !== current.merge.refresh.digest || receipt.refreshOf?.pipelineId !== current.id
+        || receipt.refreshOf.base !== current.merge.refresh.base) return { error: "legacy reservation receipt conflicts with integration ownership" };
+      return { pipeline: receipt };
+    }
+    if (retryBase) {
+      const merge = current.merge, item = merge.integration;
+      if (receipt || !item || item.binding || item.publicationId || item.reviewedHead || merge.effectUncertain
+        || merge.updates.some(update => update.head === null) || current.delivery.operation && current.delivery.operation.state !== "settled"
+        || merge.refresh!.pipelineId || merge.attempts !== expected.merge!.attempts || merge.refresh!.attempt !== reservation.attempt
+        || JSON.stringify(item) !== JSON.stringify(expected.merge!.integration))
+        return { error: "integration retry waits for the prior reservation or effect to settle" };
+      const replacement = proposal.merge!.refresh!;
+      if (replacement.key !== reservation.key && tx.pipelineLookup({ requestKey: replacement.key }))
+        return { error: "integration retry has an existing receipt for the new base" };
+      const now = unixMs(ports.now());
+      if (Date.parse(item.batch.deadline) <= now) {
+        for (const id of item.batch.items) {
+          if (id === current.id) continue;
+          const peer = tx.get(id);
+          if (peer && (holdsRepositoryResolverCapacity(peer) || peer.merge?.effectUncertain || peer.merge?.state === "merging"
+            || peer.merge?.updates.some(update => update.head === null)
+            || peer.delivery?.operation && peer.delivery.operation.state !== "settled"))
+            return { error: "integration retry waits for a live batch item" };
+        }
+        item.batch = { owner: current.id, items: [current.id], cursor: 0, deadline: new Date(now + INTEGRATION_SESSION_MS).toISOString() };
+      }
+      merge.refresh = replacement;
+      item.desiredBase = retryBase;
+      item.integratedHead = proposal.merge!.integration!.integratedHead;
+    }
+    const adoptedKey = current.merge.refresh.key, adoptedDigest = current.merge.refresh.digest;
+    const previousDigest = creationRequestDigest(current, adoptedKey);
+    if (previousDigest !== undefined && previousDigest !== adoptedDigest)
+      return { error: "integration reservation conflicts with an existing creation receipt" };
+    if (previousDigest === undefined) {
+      current.adoptedCreationRequests ??= current.adoptedCreationRequest ? [{ ...current.adoptedCreationRequest }] : [];
+      if (!current.adoptedCreationRequests.some(item => item.key === adoptedKey))
+        current.adoptedCreationRequests.push({ key: adoptedKey, digest: adoptedDigest });
+      current.adoptedCreationRequest = { key: adoptedKey, digest: adoptedDigest };
+    }
+    const owner = tx.pipelineLookup({ ...current.delivery.target, active: true });
+    const history = owner ?? tx.pipelineLookup(current.delivery.target);
+    if (owner && owner.id !== current.id || history && (history.id !== current.id || history.delivery?.epoch !== current.delivery.epoch))
+      return { error: "integration delivery has another owner; drain and reconcile it first" };
+    if (current.state !== "completed" && current.merge.integration
+      && current.merge.refresh.key === expected.merge?.refresh?.key && current.delivery.active
+      && current.merge.integration.scope === integrationScope(current)) return { pipeline: current };
+    if (tx.hasUnfinishedPipeline({ repository: current.delivery.target.repository, branch: current.delivery.target.branch,
+      ...(current.merge.prNumber ? { pullRequestRepository: current.merge.repository, prNumber: current.merge.prNumber,
+        pullRequestMatches: (candidate, repository, number) => pipelineHasPullRequest(candidate as Pipeline, repository, number),
+      } : {}),
+    })) return { error: "integration waits for unfinished branch or PR work" };
+    const refused = admitIntegration(current, proposal, normalized.stages!, ports.now());
+    if (refused) return { error: refused };
+    deliveryJournal(current, "claim", "integration resumed the original outcome at a new delivery epoch", null);
+    tx.put(current);
+    return { pipeline: current };
+  }, 32);
+  if (result.pipeline?.id === expected.id) requestPipelineTick();
+  return result;
+}
+
 export async function patchPipeline(
   id: string,
   req: PatchPipelineRequest,
@@ -20682,6 +20906,7 @@ async function applyPipelinePatch(
       // Keep the caller's revision guards over the original record. Authority
       // joins the accepted edit in its transaction, before any later launch.
       if (pipeline && principal) pipeline.workspace ??= principal;
+      if (pipeline && (req.action === "resolve-decision" || req.action === "retry-stage")) renewIntegrationDecision(pipeline, ports.now());
       await persist(records, withCommit);
     });
   }, observeHold);
@@ -23151,7 +23376,16 @@ function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipelin
   } else if (merge.state === "refreshing") {
     return { error: "refresh creation is still pending; retry after it settles", status: 409 };
   }
-  merge.state = "queued";
+  // An unstarted reservation has no integration review yet. Return it to
+  // admission, where the forge and delivery transaction recheck ownership.
+  const item = merge.integration;
+  if (item && merge.refresh && !merge.refresh.pipelineId && !item.reviewedHead && !item.binding
+    && !item.publicationId && !merge.effectUncertain) {
+    merge.state = "refreshing";
+    item.state = "queued";
+  } else {
+    merge.state = "queued";
+  }
   merge.attempts += 1;
   merge.reason = null;
   merge.blockedAt = null;
@@ -23765,6 +23999,16 @@ export async function reportStageCompletion(
     const rewriteOwner = pendingSummaryRewrite(pipeline, attempt);
     if (rewriteOwner && (normalized.verdict.status !== "pass" || normalized.verdict.findings?.length || !normalized.summary))
       return { error: "a summary rewrite requires pass, no findings and a non-empty summary; the accepted verdict is unchanged", status: 409, code: "STAGE_REPORT_SUMMARY_ONLY" };
+    const integration = pipeline.merge?.integration;
+    if (integration && INTEGRATION_STAGES.includes(stageId as typeof INTEGRATION_STAGES[number])) {
+      const policy = mergeOnReviewSetting(pipeline.project);
+      if (pipeline.workspace && !workspacePrincipalAllows(pipeline.workspace, pipeline.project)
+        || integration.scope !== integrationScope(pipeline) || integration.requirementRevision !== integrationRequirementRevision(pipeline)
+        || integration.ownerEpoch !== pipeline.delivery?.epoch || pipeline.delivery?.ownerId !== pipeline.id
+        || !policy.enabled || policy.changedAt !== integration.decisionRevision)
+        return { error: "integration report lost its delivery or policy authority", status: 409, code: "STAGE_REPORT_INTEGRATION_FENCED" };
+      integrationAttempt(pipeline);
+    }
     const prior = attempt.report ?? null;
     const turnStartedAt = await reportTurnStart(attempt, attempt.agentPath, ports);
     const report = newStageReport(pipeline, stageId, attempt, { ...normalized, turnStartedAt }, actor, ports.now());
