@@ -49,7 +49,8 @@ async function verify(root: string, tag: string) {
     const { classifyStatus } = await import(join(source, "src/lib/pipelines/worktreeSweep.ts")) as typeof import("../src/lib/pipelines/worktreeSweep");
     const status = () => git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching");
     const { ignored, changed } = classifyStatus(status(), true);
-    if (changed.length) throw new Error(`Build changed checkout files: ${changed.join(", ")}`);
+    const diagnostics: string[] = [];
+    if (changed.length) diagnostics.push(`Build changed checkout files: ${changed.join(", ")}`);
     if (!existsSync(".next/BUILD_ID")) throw new Error("Missing finished build (.next/BUILD_ID)");
 
     // Let the release itself record provenance for the finished outputs it
@@ -65,16 +66,17 @@ async function verify(root: string, tag: string) {
         return 0;
       }, checkout);
       const refusal = await prepareExistingRelease(candidate, checkout);
-      if (refusal === null) return;
-      // The release stops at the first refusal. Replay each ignored status
-      // row through that same rule, preserving real metadata and receipts.
-      const rejected: string[] = [];
-      for (const entry of ignored) {
-        const reason = await prepareExistingRelease(candidate, checkout, (args, cwd) =>
-          args[0] === "status" ? Promise.resolve({ code: 0, stdout: `!! ${entry}\0`, stderr: "" }) : runGit(args, cwd));
-        if (reason) rejected.push(entry);
+      if (refusal !== null) {
+        diagnostics.push(refusal);
+        // The release stops at the first refusal. Replay each ignored status
+        // row through that same rule, preserving real metadata and receipts.
+        for (const entry of ignored) {
+          const reason = await prepareExistingRelease(candidate, checkout, (args, cwd) =>
+            args[0] === "status" ? Promise.resolve({ code: 0, stdout: `!! ${entry}\0`, stderr: "" }) : runGit(args, cwd));
+          if (reason) diagnostics.push(`Rejected ignored path: ${entry}`);
+        }
       }
-      throw new Error([refusal, ...rejected.map(entry => `Rejected ignored path: ${entry}`)].join("\n"));
+      if (diagnostics.length) throw new Error(diagnostics.join("\n"));
     } finally {
       git("worktree", "remove", "--force", candidate);
     }

@@ -42,7 +42,7 @@ function fixture() {
     git("clone", "-q", "--depth=1", "--no-tags", pathToFileURL(origin).href, cwd);
     write("build/.next/BUILD_ID", "built");
   }
-  return { write, commit, clone, checkBuild, git };
+  return { cwd, write, commit, clone, checkBuild, git };
 }
 
 const afterEachCleanup: string[] = [];
@@ -53,7 +53,7 @@ afterEach(() => {
 const steps = "origin/src/lib/selfUpdate/steps.ts";
 
 test("a shallow checkout uses the tag's rule and dependency, naming every refused output", () => {
-  const { write, commit, clone, checkBuild, git } = fixture();
+  const { cwd, write, commit, clone, checkBuild, git } = fixture();
   write("origin/tsconfig.json", JSON.stringify({ compilerOptions: { paths: { "@/*": ["./src/*"] } } }));
   write("origin/src/lib/selfUpdate/git.ts", `
     export async function runGit(args, cwd) {
@@ -62,7 +62,11 @@ test("a shallow checkout uses the tag's rule and dependency, naming every refuse
   const sweep = "origin/src/lib/pipelines/worktreeSweep.ts";
   write(sweep, String.raw`
     export function classifyStatus(raw) {
-      return { ignored: raw.split("\0").filter(s => s.startsWith("!! ")).map(s => s.slice(3)), changed: [] };
+      const rows = raw.split("\0").filter(Boolean);
+      return {
+        ignored: rows.filter(row => row.startsWith("!! ")).map(row => row.slice(3)),
+        changed: rows.filter(row => !row.startsWith("!! ")).map(row => row.slice(3)),
+      };
     }`);
   write(steps, `
     import { classifyStatus } from "@/lib/pipelines/worktreeSweep";
@@ -80,13 +84,24 @@ test("a shallow checkout uses the tag's rule and dependency, naming every refuse
   const clean = checkBuild();
   expect(clean.status, clean.stderr).toBe(0);
   expect(git("-C", "build", "tag")).toBe("v2.10.0");
+  write("build/report.json", "{}");
+  const changed = checkBuild();
+  expect(changed.status).toBe(1);
+  expect(changed.stderr).toContain("Build changed checkout files: report.json");
+  expect(changed.stderr).not.toContain("Rejected ignored path:");
+  rmSync(join(cwd, "report.json"));
+
   for (const name of ["output one", "output two"]) write(`build/${name}/file`, "extra");
-  const refused = checkBuild();
-  expect(refused.status).toBe(1);
-  expect(refused.stderr).toContain("release refused");
-  expect(refused.stderr).toContain("Rejected ignored path: output one/");
-  expect(refused.stderr).toContain("Rejected ignored path: output two/");
-  expect(refused.stderr).not.toContain("Rejected ignored path: .next/");
+  for (const mixed of [false, true]) {
+    if (mixed) write("build/report.json", "{}");
+    const refused = checkBuild();
+    expect(refused.status).toBe(1);
+    expect(refused.stderr.includes("Build changed checkout files: report.json")).toBe(mixed);
+    expect(refused.stderr).toContain("release refused");
+    expect(refused.stderr).toContain("Rejected ignored path: output one/");
+    expect(refused.stderr).toContain("Rejected ignored path: output two/");
+    expect(refused.stderr).not.toContain("Rejected ignored path: .next/");
+  }
   expect(git("-C", "build", "worktree", "list", "--porcelain").match(/^worktree /gm)).toHaveLength(1);
 });
 
