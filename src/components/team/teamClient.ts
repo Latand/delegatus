@@ -2,8 +2,11 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 
-import { readerAnswer, readerAsked } from "@/lib/client/earlyReader";
-import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView } from "@/lib/team/contract";
+import { EARLY_READER_MAX_AGE_MS, EARLY_READER_PATIENCE_MS, EARLY_READER_URL, takeEarlyReader, type EarlyReader } from "@/lib/client/earlyReader";
+import { askReader } from "@/lib/client/readerEvidence";
+import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView, type WorkspacesView } from "@/lib/team/contract";
+
+import { openWorkspaces, readConfirmedWorkspaces, readWorkspacesAsked } from "./workspacesClient";
 
 /*
  * The browser's view of the team (sign-in-and-team §4.4): fetched once per
@@ -18,9 +21,11 @@ import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView
 type TeamClientState = {
   view: TeamView | null;
   signInRequired: boolean;
+  /** When the answer above was asked for (`readerEvidence.ts`). */
+  asked: number;
 };
 
-let state: TeamClientState = { view: null, signInRequired: false };
+let state: TeamClientState = { view: null, signInRequired: false, asked: 0 };
 let loading: Promise<void> | null = null;
 let fetchWrapped = false;
 const listeners = new Set<() => void>();
@@ -39,24 +44,78 @@ function subscribe(listener: () => void): () => void {
 export const subscribeTeamAuthority = subscribe;
 export const readTeamAuthority = () => state;
 
+/** Whether a 200 is an answer: solo, or a team that names its caller. */
+function usableTeamView(value: unknown): value is TeamView {
+  const view = value as Partial<TeamView> | null;
+  if (!view || typeof view !== "object") return false;
+  return view.mode === "solo"
+    || (view.mode === "team" && typeof view.me?.id === "string" && typeof view.me.role === "string" && Array.isArray(view.members));
+}
+
+/** Whether the two answers name one reader. */
+export function sameReader(view: TeamView, workspaces: WorkspacesView): boolean {
+  if (view.mode === "solo" || workspaces.mode === "solo") return view.mode === workspaces.mode;
+  return view.me?.id === workspaces.reader?.id && view.me?.role === workspaces.reader?.role;
+}
+
 export async function refreshTeamView(): Promise<void> {
   if (typeof fetch !== "function") return;
+  const asked = askReader();
   try {
-    const response = await readerAnswer("/api/team", () => fetch("/api/team", { cache: "no-store" }));
+    const response = await fetch(EARLY_READER_URL, { cache: "no-store" });
+    /* An answer that a later question already answered changes nothing. */
     if (response.status === 401) {
-      emit({ ...state, signInRequired: true });
+      if (asked > state.asked) emit({ ...state, signInRequired: true, asked });
       return;
     }
     if (!response.ok) return;
-    emit({ view: (await response.json()) as TeamView, signInRequired: false });
+    const view: unknown = await response.json();
+    if (asked > state.asked && usableTeamView(view)) emit({ view, signInRequired: false, asked });
   } catch {
     /* the next page load asks again */
   }
 }
 
-/* The document asked already (`earlyReader.ts`): its answer is taken as the
-   module loads, before React has drawn anything. */
-if (readerAsked("/api/team")) loading = refreshTeamView();
+/** How long the document's answer waits for its confirmation alone. */
+const OPENING_CONFIRMATION_MS = 500;
+
+function documentTeamView(text: string | null): TeamView | null {
+  try {
+    const view: unknown = text === null ? null : JSON.parse(text);
+    return usableTeamView(view) ? view : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The document's answer about the team, once the workspaces the application
+    asked for itself name the same reader; otherwise the application's own
+    question. That one also leaves when either of the two keeps the page
+    waiting, and the first usable answer wins. */
+async function openingTeamView(held: EarlyReader, confirmed: Promise<void>): Promise<void> {
+  let own: Promise<void> | undefined;
+  const ask = () => (own ??= refreshTeamView().then(() => { if (state.view) held.stop.abort(); }));
+  let timer = setTimeout(ask, Math.max(0, held.at + EARLY_READER_PATIENCE_MS - Date.now()));
+  const view = documentTeamView(await held.answer);
+  clearTimeout(timer);
+  if (!view) return ask();
+  timer = setTimeout(ask, OPENING_CONFIRMATION_MS);
+  await confirmed;
+  clearTimeout(timer);
+  const workspaces = readConfirmedWorkspaces();
+  const asked = readWorkspacesAsked();
+  if (!workspaces || !sameReader(view, workspaces) || Date.now() - held.at > EARLY_READER_MAX_AGE_MS) return ask();
+  if (asked > state.asked) emit({ view, signInRequired: false, asked });
+}
+
+/** On a page whose head asked for the team and fetched a saved board, ask who is
+    reading now. Runs as the module loads, before React has drawn anything;
+    tests open further pages. */
+export function openReader(): void {
+  const early = takeEarlyReader();
+  loading = early ? openingTeamView(early, openWorkspaces()) : null;
+}
+openReader();
 
 function ensureLoaded(): void {
   if (typeof window === "undefined") return;
@@ -105,5 +164,5 @@ export function useMeAsSender(): MessageSender | null {
 /** Tests only. */
 export function setTeamViewForTests(view: TeamView | null, signInRequired = false): void {
   loading = Promise.resolve();
-  emit({ view, signInRequired });
+  emit({ view, signInRequired, asked: askReader() });
 }

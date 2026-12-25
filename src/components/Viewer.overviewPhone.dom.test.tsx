@@ -555,7 +555,7 @@ test("a conversation's link to an older task reads its record and opens the task
     await act(async () => {
       setTeamViewForTests({ mode: "team", me: { id: "member-a", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
         members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
-      setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
+      setWorkspacesForTests({ mode: "team", reader: { id: "member-a", role: "member" }, canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
     });
     expect(readBoardAuthority()).not.toBe(reader);
     await until(() => !notice());

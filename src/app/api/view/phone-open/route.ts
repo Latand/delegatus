@@ -27,7 +27,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
     const report = validatePhoneOpen(await readBoundedJson(request, MAX_PHONE_OPEN_BYTES));
     if (requestSurface(request.headers.get("user-agent")) !== "phone") return NextResponse.json({ ok: true, recorded: false }, { headers });
     const owner = actor.kind === "operator" || existingTeamStore()?.member(actor.memberId)?.role === "owner";
-    return NextResponse.json({ ok: true, recorded: await log.record(report, owner) }, { headers });
+    await log.record(report, owner);
+    return NextResponse.json({ ok: true, recorded: true }, { headers });
   } catch (error) {
     if (!(error instanceof ViewValidationError)) return NextResponse.json({ error: "NOT_RECORDED" }, { status: 503, headers });
     return NextResponse.json({ error: error.code, message: error.message }, { status: error.status, headers });

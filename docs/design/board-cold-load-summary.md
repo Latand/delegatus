@@ -267,16 +267,18 @@ The build rebases over whichever lands first. With `git merge-tree --write-tree`
 
 ## A saved board is fetched, and its reader asked for, before the scripts
 
-A saved board is drawn only after `GET /api/team` and `GET /api/team/workspaces` have confirmed the reader. The application asked for them one after the other once its scripts had started, and it read the saved record, some 10 MB, from the browser's disk twice: once as its modules loaded, which was thrown away because nobody was confirmed yet, and once after the confirmation.
+A saved board is drawn only after the server has confirmed the reader. The application used to ask for that in two steps, `GET /api/team` and then `GET /api/team/workspaces`, once its scripts had started and drawn, and it read the saved record, some 10 MB, from the browser's disk twice: once as its modules loaded, which was thrown away because nobody was confirmed yet, and once after the confirmation.
 
-The page head now does all three at once on every visible open of `/`, while the scripts download (`src/lib/client/earlyReader.ts`, `EARLY_RECORD_BOOT_SCRIPT` in `src/lib/client/filesSnapshotStore.ts`). The application takes the answers and the record as its modules load. The catalog itself is still asked for by the application.
+On every visible open of `/` the page head now asks `/api/team` and reads the record while the scripts download (`src/lib/client/earlyReader.ts`, `EARLY_RECORD_BOOT_SCRIPT` in `src/lib/client/filesSnapshotStore.ts`). As its modules load, the application sends the one request that decides, `/api/team/workspaces`. The catalog itself is still asked for by the application.
 
-- **Who sees the record.** Nothing changed. It stays in the page's memory until the two answers name a reader, and `restoreFilesSnapshot` in `src/hooks/useFiles.ts` makes the same comparison as before: the record's owner and signature must equal the ones computed from the answers. A page that is signed out, another account, another role or another set of projects draws nothing of it. The first confirmed reader uses the opening read; any reader after that reads the disk again.
-- **Only a 200 is used.** After a refusal or a failure the application sends its own request, so a signed-out page learns that the way it always did.
-- **A request that hangs.** Two seconds after the document's request the application asks as well, and the first answer wins.
-- **Age.** An answer older than 10 s no longer says who is reading and is asked for again, and an unused record is let go after 10 s. Within that time a sign-out or a withdrawn access is noticed by the board's first list read, as in a page that was already open: a 401 or 403 clears the screen, the saved copy and the record in memory.
-- **No database yet, or a failed read.** The document undoes its open and the application reads, and creates the database, as before.
-- **Solo.** An installation without a team answers the second request with `mode: "solo"`: one small request more per open.
+- **Who sees the record.** Whoever that one answer names, and nobody before it. The answer carries the member (`reader`) beside the lists they read, so the two can never be about two people, and the application asked for it itself, after the scripts arrived. The record's owner and signature must equal the ones computed from it (`browserCreationAuthority`, `restoreFilesSnapshot` in `src/hooks/useFiles.ts`). The document's own answer is as old as the download of the scripts, so it never lets a board onto the screen: a person who signed out, another account or a withdrawn project in that time is seen first.
+- **What the document's answer is for.** It stands in for the application's `/api/team` when both name the same member with the same role, so the page needs no third request. When they differ, the older of the two is asked for again.
+- **A catalog that says otherwise.** Every catalog names the reader it was served to. One that names somebody else after the workspaces were asked for makes them count for nobody until they are asked again, a late answer included. Its rows stay on the screen: they are the newest the server said.
+- **Only a usable 200 is used.** A refusal, a failure, a body that is cut short, or one that names no reader is asked for again by the application. A bad later answer leaves the last good one standing.
+- **A request that hangs.** Two seconds after the document's request, or half a second after its answer while the workspaces are still out, the application asks `/api/team` as well, and the first usable answer wins.
+- **Age.** The document's answer is not used 10 s after its request, however late it arrived, and an unused record is let go after 10 s.
+- **The disk.** The document undoes its open when there is no database yet, and the application creates it as before. When the document's read fails the application reads at once; when it stays silent the application also reads after half a second, and the first record wins. The list waits for the disk 1.5 s at most, as before.
+- **Solo.** An installation without a team answers the same request with `mode: "solo"`: one small request more per open.
 
 ### Measured
 
@@ -308,7 +310,7 @@ The next single change is to take those derivations out of the first draw, by sa
 
 ## What a phone open really was
 
-The first card of a phone's board reports one row to `POST /api/view/phone-open`, once per page: `saved` (its rows came from the browser's saved board), `ms` (from the start of the navigation to the card's frame) and `hidden` (the page was in the background for a part of it). The server adds the time and `owner` (yes or no) and keeps the newest 500 rows in `phone-opens.jsonl` in the state directory, about 40 KB. No project, address, title, device or member is written, and nothing sends the file anywhere. An open that starts on a conversation or a task is not counted, and one abandoned before its first card leaves no row.
+The first card a person can see on a phone's board reports one row to `POST /api/view/phone-open`, once per page: `saved` (its rows came from the browser's saved board), `ms` (from the start of the navigation to the card's frame) and `hidden` (the page was in the background for a part of it). A card counts when its title stands inside the open column and the screen in that frame; one in another column, behind the timeline, under the fold or on a board taken down before the frame leaves the report to the next. The server adds the time and `owner` (yes or no) and keeps the newest 500 rows in `phone-opens.jsonl` in the state directory, about 40 KB. Opens that arrive while the file is being written share one write, so a burst loses none. No project, address, title, device or member is written, and nothing sends the file anywhere. An open that starts on a conversation or a task is not counted, and one abandoned before its first card leaves no row.
 
 To read it: `jq -s 'map(select(.owner and (.hidden | not))) | group_by(.saved) | map({saved: .[0].saved, opens: length, medianMs: (map(.ms) | sort | .[length / 2 | floor])})' phone-opens.jsonl`
 

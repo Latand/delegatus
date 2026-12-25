@@ -24,7 +24,6 @@ import { useIsMobile } from "@/hooks/useIsMobile";
 import { useViewPresence } from "@/hooks/useViewPresence";
 import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceBus";
 import { projectDisplayName, projectTitle } from "@/lib/displayNames";
-import { noteBoardRows } from "@/lib/client/phoneOpen";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
 import { syncOperatorLocale, useLocale } from "@/lib/i18n";
@@ -320,8 +319,6 @@ function ViewerApp() {
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
   const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
-  /* Ahead of the first card's frame, which reports where its rows came from. */
-  useLayoutEffect(() => { noteBoardRows(restored); }, [restored]);
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -1924,7 +1921,8 @@ function ViewerApp() {
   ) : null;
 
   const shell = (
-    <div className="flex h-full">
+    /* `data-saved-board`: the rows below are the browser's saved board (src/lib/client/phoneOpen.ts). */
+    <div className="flex h-full" data-saved-board={restored ? "" : undefined}>
       {isMobile ? null : shellNotices}
       {isMobile || railHidden ? null : (
         <ProjectRail onHide={toggleRail} files={files} projectCatalog={railCatalog} projectDisplayNames={projectDisplayNames} pipelines={pipelines} workflows={workflows} archivedProjects={archivedProjects} crownedProjects={crownedProjects} selected={project} now={clock} needsYouCounts={needsYouByProject} loaded={loaded} catalogFailures={catalogFailures} onSelect={selectProject} onToggleCrown={toggleCrown} onCreateProject={createProject} workspace={workspaceState} actions={projectRowActions} projectCwds={projectCwds} system={railSystem} />

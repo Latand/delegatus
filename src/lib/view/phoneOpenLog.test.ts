@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import type { PhoneOpenReport } from "./phoneOpen";
-import { createPhoneOpenLog, PHONE_OPEN_LIMIT, PHONE_OPEN_WINDOW_MS, PHONE_OPENS_KEPT } from "./phoneOpenLog";
+import { createPhoneOpenLog, PHONE_OPENS_KEPT } from "./phoneOpenLog";
 
 let dir = "";
 beforeEach(() => { dir = fs.mkdtempSync(path.join(os.tmpdir(), "phone-open-log-")); });
@@ -36,15 +36,26 @@ test("opens reported together are all kept, in order", async () => {
   expect(kept()).toEqual([1, 2, 3, 4]);
 });
 
-test("one window takes a limited number of rows, the next one takes more", async () => {
-  let now = PHONE_OPEN_WINDOW_MS;
-  const log = createPhoneOpenLog(file, () => now);
-  const first = await Promise.all(Array.from({ length: PHONE_OPEN_LIMIT + 1 }, (_, ms) => log.record(report(ms), true)));
-  expect(first.filter(Boolean)).toHaveLength(PHONE_OPEN_LIMIT);
-  expect(first.at(-1)).toBe(false);
-  now += PHONE_OPEN_WINDOW_MS;
-  expect(await log.record(report(99), true)).toBe(true);
-  expect(kept()).toHaveLength(PHONE_OPEN_LIMIT + 1);
+test("a burst loses no open: all 31 are kept, and of 501 exactly the newest 500, in a few writes", async () => {
+  for (const opens of [31, PHONE_OPENS_KEPT + 1]) {
+    fs.rmSync(path.dirname(file()), { recursive: true, force: true });
+    let reads = 0;
+    // One moment for all of them: nothing here waits for a minute to pass.
+    const log = createPhoneOpenLog(() => { reads += 1; return file(); }, () => 1_900_000_000_000);
+    await Promise.all(Array.from({ length: opens }, (_, ms) => log.record(report(ms), ms % 2 === 0)));
+    expect(kept()).toEqual(Array.from({ length: opens }, (_, ms) => ms).slice(-PHONE_OPENS_KEPT));
+    expect(reads).toBeLessThanOrEqual(2);
+  }
+});
+
+test("opens reported while the file is being written follow it, and each is told when it is there", async () => {
+  const log = createPhoneOpenLog(file);
+  const first = log.record(report(1), true).then(() => kept());
+  await Promise.resolve();
+  await Promise.resolve();
+  const later = [2, 3].map((ms) => log.record(report(ms), false).then(() => kept()));
+  expect((await first)[0]).toBe(1);
+  expect(await Promise.all(later)).toEqual([[1, 2, 3], [1, 2, 3]]);
 });
 
 test("a row that cannot be written fails alone", async () => {
@@ -52,6 +63,6 @@ test("a row that cannot be written fails alone", async () => {
   const log = createPhoneOpenLog(file);
   await expect(log.record(report(1), true)).rejects.toThrow();
   fs.rmdirSync(file());
-  expect(await log.record(report(2), true)).toBe(true);
+  await log.record(report(2), true);
   expect(kept()).toEqual([2]);
 });

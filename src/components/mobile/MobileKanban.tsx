@@ -1065,7 +1065,7 @@ export function MobileKanban(props: MobileKanbanProps) {
     if (smooth && typeof element.scrollTo === "function") element.scrollTo({ left, behavior: reducedMotion() ? "auto" : "smooth" });
     else element.scrollLeft = left;
   }, []);
-  /* Every commit until the first card is up; after that it returns at once. */
+  /* Every commit until a card is seen; after that it returns at once. */
   useEffect(() => { notePhoneBoard(boardRoot.current); });
   const revealedCreations = useRef(new Set<string>());
   const revealedMaterialized = useRef(new Set<string>());
