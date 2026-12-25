@@ -106,7 +106,7 @@ function Probe({ file }: { file: FileEntry }) {
   const feed = useRef<{ session: ReturnType<typeof createFeedSession>; scanner: ReturnType<typeof createToolCueScanner> } | null>(null);
   feed.current ??= { session: createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" }), scanner: createToolCueScanner(file.path) };
   if (!tail.loading) {
-    const items = feed.current.session.feed(tail.lines, tail.linesStart, true).items;
+    const items = feed.current.session.feed(tail.lines, tail.linesStart).items;
     for (const request of feed.current.scanner.scan(items, tail.linesStart + tail.lines.length)) cues.push(request.eventId);
   }
   return <output data-loading={String(tail.loading)} data-start={tail.linesStart}>{tail.lines.join("|")}</output>;

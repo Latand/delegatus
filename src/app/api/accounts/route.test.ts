@@ -224,6 +224,81 @@ test("accounts GET carries Antigravity's recorded sign-in beside Claude and Code
   expect(body.antigravity.accounts[0]).toMatchObject({ id: "default", auth: "unknown", plan: null, authPresent: false });
 });
 
+test.skipIf(process.platform === "win32")("accounts GET answers with the last CLI version while a new check is still running", async () => {
+  const { cliReport } = await import("@/lib/accounts/engineConnection");
+  const previous = { bin: process.env.LLV_ANTIGRAVITY_BIN, shims: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "cli-"));
+  const agy = path.join(dir, "agy");
+  const release = path.join(dir, "release");
+  const shown = async () => ((await (await GET()).json()) as { cliInstalls: { antigravity: { version: string | null } } }).cliInstalls.antigravity.version;
+  let checking: Promise<unknown> | undefined;
+  try {
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    fs.writeFileSync(agy, "#!/bin/sh\necho 'agy 1.5.17'\n", { mode: 0o755 });
+    await cliReport("antigravity", { fresh: true });
+    expect(await shown()).toBe("1.5.17");
+    fs.writeFileSync(agy, `#!/bin/sh\nwhile [ ! -e '${release}' ]; do sleep 0.02; done\necho 'agy 1.6.0'\n`, { mode: 0o755 });
+    let settled = false;
+    checking = cliReport("antigravity", { fresh: true }).then(() => { settled = true; });
+    expect(await shown()).toBe("1.5.17");
+    expect(settled).toBe(false);
+    fs.writeFileSync(release, "");
+    await checking;
+    expect(await shown()).toBe("1.6.0");
+  } finally {
+    fs.writeFileSync(release, "");
+    await checking;
+    for (const [name, value] of [["LLV_ANTIGRAVITY_BIN", previous.bin], ["LLV_DOCKER_NSENTER_SHIMS", previous.shims]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+});
+
+test.skipIf(process.platform === "win32")("accounts GET reads CLI presence and path from disk, whatever an expired check said", async () => {
+  const { CLI_PROBE_TTL_MS, cliDisplayPath, cliReport } = await import("@/lib/accounts/engineConnection");
+  const previous = { bin: process.env.LLV_ANTIGRAVITY_BIN, shims: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "cli-presence-"));
+  const agy = path.join(dir, "agy");
+  const moved = path.join(dir, "moved-agy");
+  const release = path.join(dir, "release");
+  const shown = async () => {
+    const body = await (await GET()).json() as { antigravity: { cli: string }; cliInstalls: { antigravity: { path: string | null; version: string | null } } };
+    return { cli: body.antigravity.cli, ...body.cliInstalls.antigravity };
+  };
+  const expiredCheck = () => cliReport("antigravity", { fresh: true, now: Date.now() - 3 * 60 * CLI_PROBE_TTL_MS });
+  try {
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+
+    /* The command appears after a check that found none. Its version check waits
+       on the release file, so an answer before that proves GET did not wait. */
+    expect((await expiredCheck()).presence).toBe("missing");
+    fs.writeFileSync(agy, `#!/bin/sh\nwhile [ ! -e '${release}' ]; do sleep 0.02; done\necho 'agy 1.5.17'\n`, { mode: 0o755 });
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(agy), version: null });
+    fs.writeFileSync(release, "");
+    await cliReport("antigravity");
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(agy), version: "1.5.17" });
+
+    /* A command found elsewhere does not take the old one's version. */
+    fs.writeFileSync(moved, "#!/bin/sh\necho 'agy 1.6.0'\n", { mode: 0o755 });
+    process.env.LLV_ANTIGRAVITY_BIN = moved;
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(moved), version: null });
+
+    /* The command disappears after a check that found it. */
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    expect(await expiredCheck()).toMatchObject({ presence: "found", version: "1.5.17" });
+    fs.rmSync(agy);
+    expect(await shown()).toEqual({ cli: "missing", path: null, version: null });
+  } finally {
+    fs.writeFileSync(release, "");
+    await cliReport("antigravity");
+    for (const [name, value] of [["LLV_ANTIGRAVITY_BIN", previous.bin], ["LLV_DOCKER_NSENTER_SHIMS", previous.shims]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+});
+
 test("retrying failed migrations requests one immediate reconciliation cycle", async () => {
   const registry = new AgentRegistry(path.join(SANDBOX, "retry-action-registry.json"));
   const conversation = registry.ensureConversation("codex", "/retry-now.jsonl", "source");
@@ -918,4 +993,25 @@ test("failed Codex login exposes a safe reason without provider error text", asy
   const body = await (await GET()).json();
   expect(body.codex.accounts.find((row: { id: string }) => row.id === account.id)).toMatchObject({ loginState: "failed", loginReason: "start-failed" });
   expect(JSON.stringify(body)).not.toContain("private-provider-detail");
+});
+
+test("the panel keeps the last percentage and chooses an account again after its reset", async () => {
+  const at = Date.UTC(2026, 11, 2, 3);
+  const clock = spyOn(Date, "now").mockReturnValue(at);
+  try {
+    const account = createManagedCodexAccount("Account A");
+    authenticateCodex(account);
+    setActiveCodexAccount(account.id);
+    const reset = at / 1000 + 60;
+    const observedAt = new Date(at).toISOString();
+    agentRegistry().setEngineRouting("codex", account.id);
+    agentRegistry().recordQuotaObservation({ engine: "codex", accountId: account.id, authenticated: true,
+      authCheckedAt: observedAt, observedAt, bootId: "fixture", provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly: { usedPercent: 100, resetsAt: reset }, plan: null, capturedAt: at / 1000 } });
+    clock.mockReturnValue(reset * 1000);
+    const { codex } = await (await GET()).json();
+    expect(codex.accounts.find((row: { id: string }) => row.id === account.id)).toMatchObject({
+      nextChosen: true, limits: { state: "stale", weekly: { usedPercent: 100 }, checkedAt: observedAt },
+    });
+  } finally { clock.mockRestore(); }
 });

@@ -125,3 +125,24 @@ test("monitor ticks and reads never enumerate the real cached store or its paylo
     monitor.stop(); cache.values = values; cache.entries = entries; cache[Symbol.iterator] = iterator; cache.clear();
   }
 });
+
+test("gap and history expose the uncharged heap estimate without adding overlapping external bytes", async () => {
+  const { createLoopHeapSignals } = await import("./loopHeapSignals");
+  let time = 0;
+  const lines: string[] = [];
+  const heapUsed = 2 ** 34;
+  const signals = createLoopHeapSignals(() => ({ heapUsed, heapTotal: heapUsed, rss: heapUsed, external: heapUsed, arrayBuffers: 0 }),
+    () => ({}), () => time);
+  const monitor = createViewerLoopMonitor(line => lines.push(line), () => time, createPerformanceSpans(() => time), signals);
+  try {
+    time += LOOP_MEMORY_RETENTION.intervalMs;
+    monitor.tick();
+    const sample = monitor.memorySamples().samples.at(-1)!;
+    const charged = sample.caches.reduce((n, row) => n + row.bytes, 0);
+    expect(sample.cacheCoverage.estimatedUnattributedHeapBytes).toBe(heapUsed - charged);
+    const gap = JSON.parse(lines.find(line => line.startsWith("[viewer loop-gap] "))!.slice("[viewer loop-gap] ".length));
+    expect(gap.cacheCoverage).toEqual(sample.cacheCoverage);
+    sample.cacheCoverage.chargedBytes = -1;
+    expect(monitor.memorySamples().samples.at(-1)?.cacheCoverage.chargedBytes).toBe(charged);
+  } finally { monitor.stop(); }
+});

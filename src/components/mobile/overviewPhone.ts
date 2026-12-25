@@ -1,3 +1,4 @@
+import { cloudConversationLane, isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -73,6 +74,8 @@ export function overviewScreenProject(screen: MobileScreen | null, lookup: Overv
   if (screen.kind === "task") return lookup.tasks.find((task) => task.id === screen.id)?.project ?? null;
   if (screen.kind === "pipeline") return lookup.pipelines.find((pipeline) => pipeline.id === screen.id)?.project ?? null;
   if (screen.kind === "chat") {
+    /* A cloud conversation is no file: its lane names the project, after a reload too. */
+    if (isCloudConversationPath(screen.id)) return cloudConversationLane(screen.id, lookup.pipelines)?.project ?? null;
     const file = lookup.files.find((entry) => entry.path === screen.id);
     return file ? projectKey(file) : lookup.conversationProjects?.get(screen.id) ?? null;
   }

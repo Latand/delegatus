@@ -15,6 +15,7 @@ import { assertWorkspaceProject, requestWorkspaceScope } from "@/lib/team/worksp
 import { hardenedRedact } from "@/lib/view/compactText";
 import { creationRequestDigest } from "./integration";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { gitMetadataState } from "@/lib/git/unfinishedRepository";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
 import { readMessagesPage, type MessagesPageCursor } from "@/lib/session/messagesPage";
 import { normalizeSessionLine } from "@/lib/session/reader";
@@ -164,9 +165,16 @@ async function sourceCapture(req: NextRequest, input: Pick<ConversationDraftRequ
     authorize(req, [project]);
     if (!project || canonicalProject(project) !== canonicalProject(bound.task.project)) refuse("SOURCE_PROJECT_MISMATCH", "working copy and task belong to different projects");
     const git = async (...args: string[]) => exec("git", args, repoDir);
+    // The folder may have no .git, or one whose init never finished. Either way
+    // the draft depends on it staying as it was.
+    const metadataStamp = () => {
+      const stat = fs.lstatSync(path.join(repoDir, ".git"), { throwIfNoEntry: false });
+      return hash(stat ? [stat.dev, stat.ino, stat.mtimeMs] : null);
+    };
+    const originalMetadata = needsInitialization ? metadataStamp() : null;
     const facts = async () => {
       if (needsInitialization) {
-        if (fs.existsSync(path.join(repoDir, ".git"))) refuse("SOURCE_CHANGED", "source changed; refresh the preview");
+        if (metadataStamp() !== originalMetadata || await gitMetadataState(path.join(repoDir, ".git")) === "may-hold-history") refuse("SOURCE_CHANGED", "source changed; refresh the preview");
         return { branch: "main", head: "", dirty: false };
       }
       const symbolicRef = await git("symbolic-ref", "--quiet", "HEAD");
@@ -209,7 +217,7 @@ async function sourceCapture(req: NextRequest, input: Pick<ConversationDraftRequ
           || !pinned.sameIdentity() || fs.realpathSync(bound.generation.path) !== canonicalPath
           || hash([stat.dev, stat.ino, stat.size, stat.mtimeMs]) !== hash(transcriptIdentity)
           || fs.realpathSync(cwd) !== realCwd || fs.realpathSync(needsInitialization ? repoDir : preflight.gitCommonDir) !== common
-          || needsInitialization && !allowInitialized && fs.existsSync(path.join(repoDir, ".git"))
+          || needsInitialization && !allowInitialized && metadataStamp() !== originalMetadata
           || hash(refStamp()) !== originalRefs
           || hash([identity(repoDir), identity(common)]) !== hash(repoIdentity)) refuse("SOURCE_CHANGED", "source changed; refresh the preview");
       } catch (error) {

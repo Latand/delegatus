@@ -193,6 +193,174 @@ function pingRequest(body: unknown) {
   const r = new Request("https://example.com/api/ping", { method: "POST", body: JSON.stringify(body), headers: { "CF-Connecting-IP": "192.0.2.1", Cookie: "ignored=yes" } });
   Object.defineProperty(r, "cf", { value: { country: "UA" } }); return r;
 }
+describe("app downloads", () => {
+  const releases = "https://github.com/Latand/delegatus/releases";
+  const mac = (version: string) => `${releases}/download/v${version}/Delegatus-${version}-mac.dmg`;
+  const deb = (version: string) => `${releases}/download/v${version}/delegatus_${version}_all.deb`;
+
+  const api = "https://api.github.com/repos/Latand/delegatus/releases/latest";
+
+  /* GitHub's API, its release links and the edge cache, in memory. */
+  function github(version: string, files: string[]) {
+    const state = { version, files, down: false, apiStatus: 200, cacheDown: false, calls: [] as Request[], during: null as (() => Promise<void>) | null };
+    const store = new Map<string, Response>();
+    const fetching = spyOn(globalThis, "fetch").mockImplementation((async (input: string, init?: RequestInit) => {
+      const request = new Request(input, init);
+      state.calls.push(request);
+      expect(init?.redirect).toBe("manual");
+      const during = state.during;
+      state.during = null;
+      await during?.();
+      if (state.down) throw new Error("GitHub unavailable");
+      if (request.url === api) {
+        const assets = state.files.filter(url => url.includes(`/v${state.version}/`)).flatMap(url => {
+          const name = url.slice(url.lastIndexOf("/") + 1);
+          return [{ name: `${name}.sha256`, state: "uploaded" }, { name, state: "uploaded" }];
+        });
+        return Response.json(state.apiStatus === 200 ? { tag_name: `v${state.version}`, assets } : { message: "refused" }, { status: state.apiStatus });
+      }
+      if (request.url === `${releases}/latest`) return new Response(null, { status: 302, headers: { Location: `${releases}/tag/v${state.version}` } });
+      return new Response(null, { status: state.files.some(url => request.url === `${url}.sha256`) ? 302 : 404 });
+    }) as typeof fetch);
+    const original = Object.getOwnPropertyDescriptor(globalThis, "caches");
+    Object.defineProperty(globalThis, "caches", { configurable: true, value: { open: async () => {
+      if (state.cacheDown) throw new Error("cache unavailable");
+      return {
+        match: async (key: string) => store.get(key)?.clone(),
+        put: async (key: string, response: Response) => { store.set(key, response); },
+      };
+    } } });
+    cleanups.push(() => {
+      fetching.mockRestore();
+      if (original) Object.defineProperty(globalThis, "caches", original);
+      else Reflect.deleteProperty(globalThis, "caches");
+    });
+    return state;
+  }
+
+  async function click(env: Env, kind: string) {
+    const response = await worker.fetch(new Request(`https://example.com/download/${kind}`), env);
+    expect(response.status).toBe(302);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    return response.headers.get("location");
+  }
+
+  test("both buttons get the newest release's file, asked for once in five minutes under a generic name", async () => {
+    const h = await harness();
+    const { env, assets } = h;
+    const hub = github("2.8.0", [mac("2.8.0"), deb("2.8.0"), mac("2.9.0"), deb("2.9.0")]);
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(await click(env, "deb")).toBe(deb("2.8.0"));
+    expect(hub.calls.map(call => [call.method, call.url])).toEqual([["GET", api], ["GET", api]]);
+    for (const call of hub.calls) expect([...call.headers]).toEqual([["user-agent", "release-redirect"]]);
+
+    hub.version = "2.9.0";
+    setSystemTime(fixed + 5 * 60_000 - 1);
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(hub.calls).toHaveLength(2);
+    setSystemTime(fixed + 5 * 60_000);
+    expect(await click(env, "mac")).toBe(mac("2.9.0"));
+    expect(await click(env, "deb")).toBe(deb("2.9.0"));
+    expect(assets).toEqual([]);
+    expect(h.storeCalls).toBe(0);
+  });
+
+  test.each([403, 429, 500])("when the API answers %i the release links decide, and no installer is requested", async (status) => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [mac("2.8.0")]);
+    hub.apiStatus = status;
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(await click(env, "deb")).toBe(releases);
+    // GitHub counts even a HEAD request for an installer as a download.
+    expect(hub.calls.map(call => [call.method, call.url])).toEqual([
+      ["GET", api], ["HEAD", `${releases}/latest`], ["HEAD", `${mac("2.8.0")}.sha256`],
+      ["GET", api], ["HEAD", `${releases}/latest`], ["HEAD", `${deb("2.8.0")}.sha256`],
+    ]);
+    for (const call of hub.calls) expect([...call.headers]).toEqual([["user-agent", "release-redirect"]]);
+  });
+
+  test("while GitHub is down the last good answer is served, and GitHub is asked again after a minute", async () => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [mac("2.8.0"), mac("2.9.0")]);
+    await click(env, "mac");
+    hub.version = "2.9.0";
+    hub.down = true;
+    setSystemTime(fixed + DAY);
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    const asked = hub.calls.length;
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(hub.calls).toHaveLength(asked);
+    hub.down = false;
+    setSystemTime(fixed + DAY + 60_000);
+    expect(await click(env, "mac")).toBe(mac("2.9.0"));
+  });
+
+  test("with GitHub down and no earlier answer the visitor gets the releases page, until GitHub answers", async () => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [mac("2.8.0"), deb("2.8.0")]);
+    hub.down = true;
+    expect(await click(env, "mac")).toBe(releases);
+    expect(await click(env, "deb")).toBe(releases);
+    hub.down = false;
+    setSystemTime(fixed + 60_000);
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(await click(env, "deb")).toBe(deb("2.8.0"));
+  });
+
+  test("a release without the file keeps the earlier file, or the releases page, and leaves the other button alone", async () => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [mac("2.8.0")]);
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(await click(env, "deb")).toBe(releases);
+    hub.version = "2.9.0";
+    hub.files.push(deb("2.9.0"));
+    setSystemTime(fixed + 5 * 60_000);
+    expect(await click(env, "mac")).toBe(mac("2.8.0"));
+    expect(await click(env, "deb")).toBe(deb("2.9.0"));
+  });
+
+  test.each([200, 403])("a tag that is no stable version is never turned into a link (API %i)", async (status) => {
+    const { env } = await harness();
+    github("2.9.0-rc.1", [mac("2.9.0-rc.1")]).apiStatus = status;
+    expect(await click(env, "mac")).toBe(releases);
+  });
+
+  test("a failed request does not replace the answer another visitor got meanwhile", async () => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [mac("2.8.0"), mac("2.9.0")]);
+    await click(env, "mac");
+    hub.version = "2.9.0";
+    setSystemTime(fixed + DAY);
+    hub.during = async () => {
+      expect(await click(env, "mac")).toBe(mac("2.9.0"));
+      hub.down = true;
+    };
+    expect(await click(env, "mac")).toBe(mac("2.9.0"));
+    setSystemTime(fixed + DAY + 5 * 60_000 - 1);
+    expect(await click(env, "mac")).toBe(mac("2.9.0"));
+  });
+
+  test("a failing cache is only a miss", async () => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [deb("2.8.0")]);
+    hub.cacheDown = true;
+    expect(await click(env, "deb")).toBe(deb("2.8.0"));
+    hub.down = true;
+    expect(await click(env, "deb")).toBe(releases);
+  });
+
+  test("only GET and HEAD are answered", async () => {
+    const { env } = await harness();
+    const hub = github("2.8.0", [mac("2.8.0")]);
+    const url = "https://example.com/download/mac";
+    const refused = await worker.fetch(new Request(url, { method: "POST" }), env);
+    expect(refused.status).toBe(405);
+    expect(refused.headers.get("allow")).toBe("GET, HEAD");
+    expect(hub.calls).toEqual([]);
+    expect((await worker.fetch(new Request(url, { method: "HEAD" }), env)).headers.get("location")).toBe(mac("2.8.0"));
+  });
+});
+
 describe("anonymous install ping", () => {
   for (const kind of ["checkout", "packaged", "docker"]) test(`strict ${kind} point with country and no IP`, async () => {
     const { env, pings } = await harness();
@@ -974,7 +1142,7 @@ describe("stats history import", () => {
   test("Wrangler config creates the SQLite object and declares no Access vars or analytics datasets", async () => {
     const cfg = await Bun.file(new URL("./wrangler.jsonc", import.meta.url)).json();
     expect(cfg.main).toBe("entry.ts");
-    expect(cfg.assets.run_worker_first).toEqual(["/api/*", "/stats", "/stats/*"]);
+    expect(cfg.assets.run_worker_first).toEqual(["/api/*", "/stats", "/stats/*", "/media/*", "/download/mac", "/download/deb"]);
     expect(cfg.vars).toEqual({ STATS_ORIGIN: "https://delegatus.org", STATS_RP_ID: "delegatus.org" });
     expect(cfg.durable_objects.bindings).toEqual([{ name: "STATS", class_name: "StatsStore" }]);
     expect(cfg.migrations).toEqual([{ tag: "v1", new_sqlite_classes: ["StatsStore"] }]);

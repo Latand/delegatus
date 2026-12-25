@@ -107,7 +107,7 @@ export function assertPipelineTurnAllowed(conversationId: string, registry?: Age
 
 function assertCurrentPipelineTurn(conversationId: string, registry?: AgentRegistry, dispatch?: PipelineDispatchContext): void {
   const owner = pipelineOwner(conversationId, registry);
-  if (owner?.attempt.suspension) {
+  if (owner?.pipeline.state === "paused" || owner?.attempt.suspension) {
     throw new StructuredSendRefusedError("pipeline attempt is suspended; its controller owns recovery");
   }
   // Host recovery alone starts no turn. The queued input is checked below when

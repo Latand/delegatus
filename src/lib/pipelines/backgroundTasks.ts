@@ -1,5 +1,6 @@
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import fs from "node:fs";
+import readline from "node:readline";
 
 import { claudeUserText } from "@/lib/claudeProtocolUser";
 import { numberValue, recordValue, stringValue } from "@/lib/scanner/json";
@@ -64,6 +65,9 @@ export type BackgroundTaskLedger = {
   /** Epoch ms of the newest delivered completion notification or stop: the
       moment the agent last heard that background work ended. */
   lastReportedAt: number | null;
+  /** Epoch ms of the newest notice that a task ran to its own end. A stop, a
+      kill or a restart's word that the work is over does not move it. */
+  lastFinishedAt?: number;
   wakeupClearedAt?: number;
 };
 
@@ -83,19 +87,20 @@ function recordTs(record: RecordLike): number {
     scan marker with this prefix that names no task. */
 const ORPHAN_SUMMARY_PREFIX = "__orphan_summary";
 
-function taskNotifications(text: string): Array<{ id: string; terminal: boolean }> {
+function taskNotifications(text: string): Array<{ id: string; terminal: boolean; finished: boolean }> {
   const trimmed = text.trim();
   if (!trimmed.startsWith("<task-notification")) return [];
-  const found: Array<{ id: string; terminal: boolean }> = [];
+  const found: Array<{ id: string; terminal: boolean; finished: boolean }> = [];
   for (const block of trimmed.matchAll(/<task-notification\b[^>]*>([\s\S]*?)<\/task-notification>/g)) {
     const body = block[1] ?? "";
     /* A Monitor's expiry is terminal for the watch even if the watched
        stream remains alive. Claude reports that notice without <status>. */
     const terminal = /<status>\s*(?:completed|failed|killed|stopped)\s*<\/status>/i.test(body)
       || /\[Monitor expired after\s+\d+(?:\.\d+)?\s*[smh]\b/i.test(body);
+    const finished = /<status>\s*(?:completed|failed)\s*<\/status>/i.test(body);
     for (const match of body.matchAll(/<task-id>\s*([^<\s]+)\s*<\/task-id>/g)) {
       const id = match[1]!;
-      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal });
+      if (!id.startsWith(ORPHAN_SUMMARY_PREFIX)) found.push({ id, terminal, finished });
     }
   }
   return found;
@@ -119,18 +124,63 @@ const KILLED_WORK_OPENING = "background work you started was still running (";
 const KILLED_WORK_CLOSINGS = ["). The restart ended your previous process", "). The restart stopped it with your previous process"];
 const WAKEUP_NAME = "a scheduled wakeup";
 
-function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): string {
+export function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kind">): string {
   return task.kind === "wakeup" ? WAKEUP_NAME : `${task.kind === "monitor" ? "monitor" : "background task"} ${task.id}`;
 }
 
 /** The sentence of a continuation that tells an agent which of its background
     work a restart ended, by the names {@link verifiedBackgroundWork} gives. The
     fold reads the same sentence back as that work's end. */
-export function killedBackgroundWorkNotice(names: readonly string[]): string {
+export function killedBackgroundWorkNotice(names: readonly string[], descriptions: readonly string[] = []): string {
   return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]},`
     + " so no completion notice will arrive. A background command was left running in place when nothing else held"
     + " its old scope: read its output file or log, check whether its process still runs, and re-run it only if it"
-    + " ended without a result. A monitor or a scheduled wakeup ended with the process.";
+    + " ended without a result. A monitor or a scheduled wakeup ended with the process."
+    + (descriptions.length > 0 ? ` What they were: ${descriptions.join("; ")}.` : "");
+}
+
+const MAX_DESCRIPTION_CHARS = 200;
+
+/** What the named background work was, one entry per task the transcript
+    explains: the description its tool call carried, or its command line where
+    it carried none. A task whose records cannot be found is left out; the
+    notice still names it. Read once, when a cut is reported. */
+export async function backgroundWorkDescriptions(transcriptPath: string, names: readonly string[]): Promise<string[]> {
+  const nameById = new Map(names.flatMap(name => {
+    const id = /^(?:background task|monitor) (\S+)$/.exec(name)?.[1];
+    return id ? [[id, name] as const] : [];
+  }));
+  const scan = async (needles: string[], visit: (record: RecordLike) => void) => {
+    const lines = readline.createInterface({ input: fs.createReadStream(transcriptPath, "utf8"), crlfDelay: Infinity });
+    try {
+      for await (const line of lines) {
+        if (!needles.some(needle => line.includes(needle))) continue;
+        try { visit(recordValue(JSON.parse(line)) ?? {}); } catch { /* A torn line explains nothing. */ }
+      }
+    } finally { lines.close(); }
+  };
+  if (nameById.size === 0) return [];
+  const nameByCall = new Map<string, string>();
+  const described = new Map<string, string>();
+  try {
+    // The result names the task and its call; the call, written earlier, describes it.
+    await scan([...nameById.keys()], record => {
+      const result = recordValue(record.toolUseResult);
+      const name = nameById.get(stringValue(result?.backgroundTaskId) ?? stringValue(result?.taskId) ?? "");
+      const call = stringValue(contentParts(record).find(part => part.type === "tool_result")?.tool_use_id);
+      if (name && call && !nameByCall.has(call)) nameByCall.set(call, name);
+    });
+    if (nameByCall.size > 0) await scan([...nameByCall.keys()], record => {
+      if (record.type !== "assistant") return;
+      for (const part of contentParts(record)) {
+        const name = nameByCall.get(stringValue(part.id) ?? "");
+        const input = recordValue(part.input);
+        const text = (stringValue(input?.description) ?? stringValue(input?.command) ?? "").replace(/\s+/g, " ").trim();
+        if (part.type === "tool_use" && name && text) described.set(name, text.slice(0, MAX_DESCRIPTION_CHARS));
+      }
+    });
+  } catch { return []; }
+  return names.flatMap(name => described.has(name) ? [`${name} was "${described.get(name)}"`] : []);
 }
 
 /** The work a prompt reports as ended by a restart: task ids, and whether the
@@ -172,8 +222,9 @@ function noTaskFoundId(text: string): string | null {
   return text.match(/\bNo task found with ID:\s*([^<\s]+)/i)?.[1] ?? null;
 }
 
-function end(ledger: BackgroundTaskLedger, id: string, ts: number): void {
+function end(ledger: BackgroundTaskLedger, id: string, ts: number, finished = false): void {
   delete ledger.running[id];
+  if (finished) ledger.lastFinishedAt = Math.max(ledger.lastFinishedAt ?? 0, ts);
   if (!ledger.ended.includes(id)) ledger.ended = [...ledger.ended, id].slice(-MAX_ENDED_IDS);
   ledger.lastReportedAt = Math.max(ledger.lastReportedAt ?? 0, ts) || null;
 }
@@ -206,7 +257,7 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
     if (attachment?.type !== "queued_command") return next;
     const prompt = stringValue(attachment.prompt) ?? "";
     for (const notice of taskNotifications(prompt)) {
-      if (notice.terminal) end(next, notice.id, ts);
+      if (notice.terminal) end(next, notice.id, ts, notice.finished);
     }
     const killed = killedBackgroundWork(prompt);
     for (const id of killed.ids) end(next, id, ts);
@@ -251,7 +302,7 @@ export function foldBackgroundTaskRecord(ledger: BackgroundTaskLedger, record: R
   }
   const text = claudeUserText(recordValue(record.message)?.content);
   for (const notice of taskNotifications(text)) {
-    if (notice.terminal) end(next, notice.id, ts);
+    if (notice.terminal) end(next, notice.id, ts, notice.finished);
   }
   const killed = killedBackgroundWork(text);
   for (const id of killed.ids) end(next, id, ts);

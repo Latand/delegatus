@@ -1,13 +1,15 @@
+import { isDeepStrictEqual } from "node:util";
 import { fsyncPath } from "./durableJson";
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
-import { operatorDecisionSchema, operatorDecisionSchemaNames } from "@/lib/decisions/schema";
+import { operatorDecisionColumnsCurrent, operatorDecisionSchema, operatorDecisionSchemaNames, upgradeOperatorDecisionTables } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { roleViewIndexes } from "@/lib/memory/roleViewQueries";
 import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema";
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
@@ -31,19 +33,28 @@ import { rememberRecordBytes } from "./registryRecords";
 import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
-import { installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
+import { forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
 import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
 import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, DatabaseReplacedError, openCurrentDatabase } from "./currentDatabase";
 import { collectionReadCache, rememberCollectionReadCache, type ReadCacheSlot } from "./collectionReadCache";
 import { FileTransactionBusyError } from "./fileTransaction";
+import { forgetStateStamps } from "./stateStamp";
 import { noteWriterAdmitted } from "./admissionWitness";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, StateDiskFullError, stateFreeBytes, STATE_DISK_FULL_FLOOR_BYTES } from "./diskFull";
 
 export const STATE_LEASE_MAX_AGE_MS = 15 * 60_000;
 export class StateSnapshotChangedError extends Error {
   constructor() { super("controller snapshot changed; reconcile on the next pass"); }
+}
+/** One projected fact set per row, valid for one database file, one decode
+ * authority and one collection revision. */
+export type OwnerProjection<R> = { identity: string | null; authority: string; revision: number; rows: Map<string, { order: number; value: R }> };
+type OwnerRow = { row_key: string; row_order: number; value_json: string };
+/** The projected facts in the collection's own order. */
+export function projectedOwners<R>(projection: OwnerProjection<R>): R[] {
+  return [...projection.rows].sort(([left, a], [right, b]) => a.order - b.order || (left < right ? -1 : left > right ? 1 : 0)).map(([, row]) => row.value);
 }
 export class StatePatchRowBudgetExceededError extends Error {
   constructor(limit: number, attempted: number, collection: string, operation: string, key?: string) {
@@ -327,9 +338,17 @@ export interface StateBoundedTransaction<T> {
   delete(key: string): void;
 }
 
+/** Compiled statements one connection keeps, least recently used out first.
+ * Bun's own limit is 20. Two collections written in turn (a synced task and
+ * its link cursor) use 35, so each write compiled its statements again, and an
+ * INSERT into `state_rows` compiles the whole trigger graph (29 ms measured on
+ * a busy machine). */
+const CACHED_STATEMENTS = 128;
+
 function sqliteDatabase(): typeof import("bun:sqlite").Database {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("SQLite state stores require the Bun runtime");
+  (sqlite.Database as unknown as { MAX_QUERY_CACHE_SIZE: number }).MAX_QUERY_CACHE_SIZE = CACHED_STATEMENTS;
   return sqlite.Database;
 }
 
@@ -979,11 +998,15 @@ function backfillRuleSnapshotHashes(db: Database): void {
 const pipelineMigrations = new Map([["pipelines", "pipelines-json-v1"], ["pipelines_archive", "pipelines-archive-json-v1"]]);
 
 /** Existing rows are authoritative even when this release needs to upgrade them. */
-function pipelineFormat(db: Database): number | null {
+function pipelineFormat(db: Database, allowIndependent = false): number | null {
   const markers = db.query<{ collection: string; schema_version: number; migration_id: string }, []>(
     "SELECT collection,schema_version,migration_id FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') ORDER BY collection",
   ).all();
   if (!markers.length) return null;
+  // The generic store can host a standalone v1 projection with a different
+  // migration identity. It never grants authority for a hot-state upgrade.
+  if (allowIndependent && markers.length === 1 && markers[0]!.schema_version === 1
+    && ![...pipelineMigrations.values()].includes(markers[0]!.migration_id)) return null;
   if (markers.length !== 2) throw new Error("pipeline format upgrade requires both retained collections");
   const version = markers[0]!.schema_version;
   if (markers[1]!.schema_version !== version) throw new Error("pipeline format upgrade refuses mixed collection versions");
@@ -992,6 +1015,20 @@ function pipelineFormat(db: Database): number | null {
     throw new Error("unsupported pipelines SQLite migration: unknown migration identity");
   }
   return version;
+}
+
+/** A strict rollback reader must reject six before opening a schema writer,
+ * even when a missing derived index would otherwise trigger repair. */
+function checkPipelineReader(filename: string, declaration: {
+  collection: string; schemaVersion: number; compatibleSchemaVersions?: readonly number[];
+}): void {
+  if (!pipelineMigrations.has(declaration.collection) || declaration.schemaVersion !== 5
+    || acceptsCollectionSchema(6, declaration) || !fs.existsSync(filename)) return;
+  const db = connectRawReadonlyDatabase(filename);
+  try {
+    if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='state_collections'").get()
+      && pipelineFormat(db) === 6) throw new Error(`unsupported ${declaration.collection} SQLite schema: 6`);
+  } finally { db.close(); }
 }
 
 export function hasRetainedPipelineState(filename: string): boolean {
@@ -1003,9 +1040,22 @@ export function hasRetainedPipelineState(filename: string): boolean {
 
 /** VACUUM reads a consistent snapshot including committed WAL pages. Keep the
  * first verified copy through retries, including a failed marker transaction. */
-function backupFormatFive(filename: string): void {
+function backupFormatFive(filename: string, db: Database): void {
+  // Serialize the partial file with SQLite's writer lock. A killed owner
+  // leaves at most one unpublished file which the next start can discard.
+  const acquire = !db.inTransaction;
+  if (acquire) db.exec("BEGIN IMMEDIATE");
+  try {
+    if (pipelineFormat(db) !== 5) throw new Error("pipeline format changed before backup");
+    verifyFormatFiveBackup(filename, db);
+  } finally {
+    if (acquire) db.exec("ROLLBACK");
+  }
+}
+
+function verifyFormatFiveBackup(filename: string, db: Database): void {
   const target = filename + ".pre-format-six";
-  const temporary = target + "." + crypto.randomUUID();
+  const temporary = target + ".partial";
   const existing = fs.existsSync(target);
   if (existing && !fs.lstatSync(target).isFile()) throw new Error("invalid pipeline format five backup");
   const copy = existing ? target : temporary;
@@ -1013,6 +1063,7 @@ function backupFormatFive(filename: string): void {
   assertSqliteInitializationAuthority(filename);
   assertStateStartupMutation(directory, "pipeline format six backup");
   try {
+    fs.rmSync(temporary, { force: true });
     if (!existing) {
       fs.closeSync(fs.openSync(temporary, "wx", 0o600));
       const source = connectRawReadonlyDatabase(filename);
@@ -1022,6 +1073,18 @@ function backupFormatFive(filename: string): void {
     try {
       if (backup.query<{ integrity_check: string }, []>("PRAGMA integrity_check").get()?.integrity_check !== "ok"
         || pipelineFormat(backup) !== 5) throw new Error("invalid pipeline format five backup");
+      // A structurally healthy file may be from another database or from
+      // before a later five-format write. Compare ordered raw rows in lockstep.
+      const sql = `SELECT collection,row_key,CAST(value_json AS BLOB) AS payload,row_order,row_revision,controller_active
+        FROM state_rows WHERE collection IN ('pipelines','pipelines_archive') ORDER BY collection,row_key`;
+      const original = db.prepare(sql), saved = backup.prepare(sql);
+      try {
+        const rows = saved.iterate();
+        for (const row of original.iterate()) {
+          if (!isDeepStrictEqual(row, rows.next().value)) throw new Error("pipeline format five backup differs from retained rows");
+        }
+        if (!rows.next().done) throw new Error("pipeline format five backup has extra rows");
+      } finally { original.finalize(); saved.finalize(); }
     } finally { backup.close(); }
     fsyncPath(copy);
     assertSqliteInitializationAuthority(filename);
@@ -1042,20 +1105,40 @@ function openRawDatabase(filename: string): Database {
         // Missing schema still follows the fenced initialization path below.
         const objects = db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')").all();
         const names = new Set(objects.map(row => row.name));
-        const format = names.has("state_collections") ? pipelineFormat(db) : null;
+        const format = names.has("state_collections") ? pipelineFormat(db, true) : null;
         const indexDefinition = db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type='index' AND name=?");
         const outdatedTaskList = Object.values(taskListIndex).filter(name => !taskListIndexCurrent(name, indexDefinition.get(name)?.sql));
         if (format === 6 && !names.has("pipeline_request_receipts")) {
           throw new Error("pipeline format six receipt index is missing; repair required");
         }
+        // Each expression index has its own atomic publication. If startup
+        // stops between builds, the next inventory resumes at the missing one.
+        const installRoleViews = (backedUp = false) => {
+          for (const [name, definition] of Object.entries(roleViewIndexes)) {
+            if (names.has(name) || !mayRunStateStartupMutation(path.dirname(filename))) continue;
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(path.dirname(filename), name);
+            if (format === 5 && !backedUp) {
+              backupFormatFive(filename, db);
+              backedUp = true;
+            }
+            db.exec("BEGIN IMMEDIATE");
+            db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON state_rows${definition}`);
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(path.dirname(filename), name);
+            db.exec("COMMIT");
+          }
+        };
         if ([...stateSchemaNames,
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
+          && (pipelineObservationIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (operatorDecisionSchemaNames.every(name => names.has(name)) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db))
+            || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
           && pipelineControllerReferenceIndexesCurrent(db)
           && (pipelineControllerReferencesCurrent(db) || !mayRunStateStartupMutation(path.dirname(filename)))
@@ -1065,17 +1148,17 @@ function openRawDatabase(filename: string): Database {
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
           && db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all().some(row => row.name === "change_floor")
-          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return;
+          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return installRoleViews();
         // The readiness check above is read-only. Any path below can mutate
         // the shared database, so an older or partial schema may only be
         // repaired by the release that currently owns SQLite writes.
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema");
-        if (format === 5) backupFormatFive(filename);
+        if (format === 5) backupFormatFive(filename, db);
         db.exec("PRAGMA journal_mode = WAL");
         db.exec("PRAGMA auto_vacuum = INCREMENTAL");
         db.exec("BEGIN IMMEDIATE");
-        if (names.has("state_collections") && pipelineFormat(db) !== format) throw new Error("pipeline format changed during schema installation");
+        if (names.has("state_collections") && pipelineFormat(db, true) !== format) throw new Error("pipeline format changed during schema installation");
         db.exec("DROP INDEX IF EXISTS state_rows_interruption_recipient_v2");
         db.exec("DROP INDEX IF EXISTS legatus_capacity_queue");
         if (names.has("state_rows")) installTaskTimes(db);
@@ -1085,6 +1168,7 @@ function openRawDatabase(filename: string): Database {
         // Replace the pre-episode form projection. Its old trigger would also
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
+        upgradeOperatorDecisionTables(db);
         for (const sql of stateSchema) db.exec(sql);
         backfillRolePanel(db, names);
         installTaskTimes(db);
@@ -1111,6 +1195,7 @@ function openRawDatabase(filename: string): Database {
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
         db.exec("COMMIT");
         secureDatabaseFiles(filename);
+        installRoleViews(true);
       } catch (error) {
         rollbackQuietly(db);
         throw classifyStateError(error, "state schema");
@@ -1177,8 +1262,10 @@ function withImmediateTransaction<T>(
       assertOperationLease();
       db.exec("COMMIT");
     };
-    if (withCommit) withCommit(commit, db.filename);
-    else commit();
+    try {
+      if (withCommit) withCommit(commit, db.filename);
+      else commit();
+    } finally { forgetStateStamps(); }
     if (after > before) noteStateCommit();
     return result;
   } catch (error) {
@@ -1273,7 +1360,7 @@ function upgradePipelineCollectionsToSix(db: Database, filename: string, seeds: 
     if (leases.some(lease => stateLeaseOwnerAlive({ pid: lease.owner_pid, startIdentity: lease.owner_start_identity }))) {
       throw new FileTransactionBusyError("pipeline format upgrade is waiting for a collection writer");
     }
-    backupFormatFive(filename);
+    backupFormatFive(filename, db);
     const names = ["pipeline_request_receipts", "pipeline_request_receipt_key", "pipeline_request_receipt_insert",
       "pipeline_request_receipt_update", "pipeline_request_receipt_delete", "pipeline_adopted_creation_request",
       "pipeline_integration_format", "pipeline_repository_resolver_capacity"];
@@ -1318,6 +1405,7 @@ export function initializeStateCollections(
     }
     return;
   }
+  for (const seed of seeds) checkPipelineReader(filename, seed);
   ensureFirstSqliteCutover(filename, seeds);
   const allowFencedExisting = !options.reimportExisting && stateCollectionsInitialized(filename, seeds);
   // Hooks and other readers may use committed collections while a newer
@@ -2211,6 +2299,23 @@ export function readStateCollectionRevisions(
   }
 }
 
+/** The revision of every collection but the `ignored` ones, as one signature.
+    A reader names what it never reads, so a collection added later counts.
+    Revision 0 is left out: the first read of an absent collection imports it
+    there, and both sides of that import show the same rows. */
+export function stateRevisionsOutside(filename: string, ignored: readonly string[]): string {
+  if (!fs.existsSync(filename)) return "";
+  try {
+    return sharedStateReadonlyDatabase(filename).query<{ collection: string; revision: number }, SQLQueryBindings[]>(`
+      SELECT collection, revision FROM state_collections
+      WHERE revision>0 AND collection NOT IN (${ignored.map(() => "?").join(", ")}) ORDER BY collection
+    `).all(...ignored).map(row => `${row.collection}:${row.revision}`).join();
+  } catch (error) {
+    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return "";
+    throw error;
+  }
+}
+
 /** Rows of one collection as one read snapshot answered them. */
 export interface StateCollectionSelection {
   revision: number;
@@ -2607,6 +2712,7 @@ export class SqliteStateCollection<T> {
   private readonly controllerCacheIdentity = crypto.randomUUID();
 
   constructor(readonly filename: string, private readonly options: SqliteStateCollectionOptions<T>) {
+    checkPipelineReader(filename, options);
     const readOnly = options.readOnlyOpen || !mayRunStateStartupMutation(path.dirname(filename));
     this.readDb = readOnly ? connectReadonlyDatabase(filename) : openDatabase(filename);
     try {
@@ -2779,6 +2885,11 @@ export class SqliteStateCollection<T> {
     return tail;
   }
 
+  pipelineAttemptCount(key: string): number {
+    return sharedStateReadonlyDatabase(this.filename).query<{ total: number }, [string]>(
+      "SELECT COUNT(*) AS total FROM pipeline_attempt_refs WHERE row_key=?").get(key)!.total;
+  }
+
   pipelineOtherTerminalHosts(key: string, selected: readonly number[]): boolean {
     return Boolean(sharedStateReadonlyDatabase(this.filename).query(`SELECT 1 FROM pipeline_attempt_refs WHERE row_key=? AND terminal=1 AND firstHost=1
       AND position NOT IN (SELECT value FROM json_each(?)) LIMIT 1`).get(key,JSON.stringify(selected)));
@@ -2787,6 +2898,13 @@ export class SqliteStateCollection<T> {
   pipelineCurrentReferences(key: string, stage: string): PipelineAttemptReference[] {
     return sharedStateReadonlyDatabase(this.filename).query<PipelineAttemptReference, [string, string]>(`SELECT * FROM pipeline_attempt_refs
       WHERE row_key=? AND stageId=? AND historical=0 ORDER BY position DESC LIMIT 1`).all(key,stage);
+  }
+
+  pipelineLaunchOwner(launchId: string): string | null {
+    const rows = sharedStateReadonlyDatabase(this.filename).query<{ row_key: string }, [string]>(
+      "SELECT row_key FROM pipeline_owner_refs WHERE kind IN ('launchId','archive:launchId') AND identity=? LIMIT 2",
+    ).all(launchId);
+    return rows.length === 1 ? rows[0]!.row_key : null;
   }
 
   pipelineOwnerExists(identities: readonly [string, string][], live: boolean): boolean {
@@ -2860,11 +2978,11 @@ export class SqliteStateCollection<T> {
     });
   }
 
-  async acknowledgePipelineTick(work: PipelineTickWork, cursor: number, dueAt: number): Promise<void> {
+  async acknowledgePipelineTick(work: PipelineTickWork, cursor: number, dueAt: number, parked = false): Promise<void> {
     await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
       db.query("UPDATE pipeline_tick_work SET attempt_cursor=? WHERE row_key=?").run(cursor, work.row_key);
-      db.query("UPDATE pipeline_tick_work SET dirty=0,due_at=? WHERE row_key=? AND generation=?")
-        .run(dueAt, work.row_key, work.generation);
+      db.query("UPDATE pipeline_tick_work SET dirty=0,due_at=?,parked=? WHERE row_key=? AND generation=?")
+        .run(dueAt, Number(parked), work.row_key, work.generation);
       db.query(`DELETE FROM pipeline_tick_work WHERE row_key=? AND generation=? AND NOT EXISTS
         (SELECT 1 FROM state_rows WHERE collection='pipelines' AND row_key=? AND controller_active=1)
         AND NOT EXISTS (SELECT 1 FROM pipeline_controller_work WHERE row_key=?)`)
@@ -2882,13 +3000,13 @@ export class SqliteStateCollection<T> {
   /** Shared with selectors and detached reconciliation, keyed by the SQLite
       row revision, file identity and decoder authority. Pipeline LRU: 64 rows;
       other collections: 512 rows. Each slot retains at most 16 MiB. */
-  private controllerRow(key: string, revision: number, db = sharedStateReadonlyDatabase(this.filename), identity = databaseFileIdentity(this.filename), authority = this.options.decodeAuthority?.()): T | null {
+  private controllerRow(key: string, revision: number, db = sharedStateReadonlyDatabase(this.filename), identity = databaseFileIdentity(this.filename), authority = this.options.decodeAuthority?.(), evidence?: number): T | null {
     const cacheKey = JSON.stringify([this.filename, this.options.collection, "controller-v1", this.options.readCacheKey ?? this.controllerCacheIdentity,
       identity, authority]);
-    const slot = collectionReadCache<Map<string, { revision: number; value: T | null; bytes: number }>>(cacheKey);
-    const cache = slot.value ?? new Map<string, { revision: number; value: T | null; bytes: number }>();
+    const slot = collectionReadCache<Map<string, { revision: number; evidence?: number; value: T | null; bytes: number }>>(cacheKey);
+    const cache = slot.value ?? new Map<string, { revision: number; evidence?: number; value: T | null; bytes: number }>();
     let held = cache.get(key);
-    if (held?.revision !== revision) {
+    if (held?.revision !== revision || held.evidence !== evidence) {
       const row = db.query<{ value_json: string; row_revision: number }, [string, string]>(
         "SELECT value_json,row_revision FROM state_rows WHERE collection=? AND row_key=?").get(this.options.collection, key);
       if (!row || row.row_revision !== revision) throw new StateSnapshotChangedError();
@@ -2899,7 +3017,7 @@ export class SqliteStateCollection<T> {
         for (const child of Object.values(item)) freeze(child);
       };
       performanceSpans.sync("pipeline.shared", () => freeze(value));
-      held = { revision, value, bytes: row.value_json.length * 2 };
+      held = { revision, evidence, value, bytes: row.value_json.length * 2 };
     }
     cache.delete(key); cache.set(key, held);
     let bytes = 0;
@@ -2911,6 +3029,51 @@ export class SqliteStateCollection<T> {
     }
     rememberCollectionReadCache(slot, cache, bytes);
     return held.value;
+  }
+
+  /** Load only the candidates of this phase. Close the snapshot before
+   * returning to the forge, even on a failed decode or a generation change. */
+  async forgeSelection(kind: ForgeSelection, deliveryOf: (row: T) => Parameters<typeof forgeSuccessors>[1] | undefined): Promise<T[]> {
+    if (this.options.collection !== "pipelines") throw new Error("forge selection requires pipelines");
+    // Empty phases need a single indexed seek on the existing connection.
+    if (!forgeSelectionPage(sharedStateReadonlyDatabase(this.filename), kind, Number.MIN_SAFE_INTEGER, "").length) return [];
+    const identity = databaseFileIdentity(this.filename), authority = this.options.decodeAuthority?.();
+    const db = connectReadonlyDatabase(this.filename);
+    try {
+      db.exec("BEGIN");
+      const records: T[] = [];
+      // Legacy writers can replace a payload without advancing row_revision.
+      const evidence = db.query<{ revision: number }, [string]>(
+        "SELECT revision FROM pipeline_evidence_rows WHERE collection='pipelines' AND row_key=?");
+      const seen = new Set<string>();
+      const owners = new Map<string, ReturnType<typeof forgeSelectionPage>[number]>();
+      const read = (row: ReturnType<typeof forgeSelectionPage>[number]) => {
+        if (seen.has(row.row_key)) return;
+        seen.add(row.row_key);
+        const value = this.controllerRow(row.row_key, row.row_revision, db, identity, authority, evidence.get(row.row_key)?.revision ?? 0);
+        if (value) records.push(value);
+        return value;
+      };
+      let order = Number.MIN_SAFE_INTEGER, key = "";
+      for (;;) {
+        const headers = forgeSelectionPage(db, kind, order, key);
+        await forEachCooperatively(headers, row => {
+          const value = read(row);
+          const delivery = kind === "admission" && value ? deliveryOf(value) : undefined;
+          if (delivery) for (const owner of forgeSuccessors(db, delivery)) owners.set(owner.row_key, owner);
+          order = row.row_order;
+          key = row.row_key;
+        }, { batchSize: 4, timeBudgetMs: 8 });
+        if (headers.length < 16) break;
+        await yieldToRuntime();
+      }
+      // Append only otherwise ineligible owners. Leave admission order intact.
+      await forEachCooperatively([...owners.values()], row => { read(row); }, { batchSize: 4, timeBudgetMs: 8 });
+      db.exec("COMMIT");
+      if (databaseFileIdentity(this.filename) !== identity || this.options.decodeAuthority?.() !== authority) throw new StateSnapshotChangedError();
+      return records;
+    } catch (error) { rollbackQuietly(db); throw error; }
+    finally { db.close(); }
   }
 
   /** A candidate projection reads only indexed work, preserving collection
@@ -3131,20 +3294,90 @@ export class SqliteStateCollection<T> {
   }
 
   /** A synchronous guard needs a fresh snapshot but only a few facts from each
-   * row. Stream one statement, never load the full history into the list cache.
-   * An opaque row may still own a checkout, so reject the entire projection. */
-  projectOwners<R>(project: (record: T) => R): R[] {
+   * row. One read transaction pins the rows, so a commit made meanwhile shows at
+   * the next read and never fails this one. With `prior`, only the rows changed
+   * since it are decoded. An opaque row may still own a checkout, so reject the
+   * entire projection. */
+  projectOwners<R>(project: (record: T) => R, prior?: OwnerProjection<R>): OwnerProjection<R> {
     const context = this.refreshReadCache();
-    const rows: R[] = [];
-    for (const row of this.readDb.query<{ value_json: string }, [string]>(
-      "SELECT value_json FROM state_rows WHERE collection=? ORDER BY row_order, row_key",
-    ).iterate(this.options.collection)) {
-      const record = this.decodeRow(row.value_json);
-      if (record === null) throw new Error("cannot verify ownership of an unreadable state row");
-      rows.push(project(record));
+    const authority = JSON.stringify(context.authority ?? null);
+    this.readDb.exec("BEGIN");
+    try {
+      const next = this.resumeProjection(this.readDb, context, authority, prior, project, true);
+      if (!next.complete) for (const row of this.readDb.query<OwnerRow, [string]>(
+        "SELECT row_key, row_order, value_json FROM state_rows WHERE collection=? ORDER BY row_order, row_key",
+      ).iterate(this.options.collection)) this.projectOwner(next.projection, row, project, true);
+      this.readDb.exec("COMMIT");
+      this.assertReadContext(context);
+      return next.projection;
+    } catch (error) { rollbackQuietly(this.readDb); throw error; }
+  }
+
+  /** `projectOwners` for a cold history of gigabytes: a first read is paged and
+   * yields between pages, and an unreadable archived row is skipped as every
+   * other archive reader skips it. The caller names what its facts depend on,
+   * so a persisted projection survives changes that cannot alter them. */
+  async projectOwnersPaged<R>(project: (record: T) => R, prior?: OwnerProjection<R>, authority = ""): Promise<OwnerProjection<R>> {
+    const db = connectReadonlyDatabase(this.filename);
+    const context = this.refreshReadCache();
+    try {
+      db.exec("BEGIN");
+      const next = this.resumeProjection(db, context, authority, prior, project, false);
+      let order = -1, key = "";
+      while (!next.complete) {
+        const rows = db.query<OwnerRow, [string, number, number, string]>(`
+          SELECT row_key, row_order, value_json FROM state_rows
+          WHERE collection = ? AND row_order >= ? AND (row_order > ? OR row_key > ?)
+          ORDER BY row_order, row_key LIMIT 16
+        `).all(this.options.collection, order, order, key);
+        for (const row of rows) {
+          order = row.row_order; key = row.row_key;
+          this.projectOwner(next.projection, row, project, false, db);
+        }
+        if (!rows.length) break;
+        await yieldToRuntime();
+      }
+      db.exec("COMMIT");
+      if (databaseFileIdentity(this.filename) !== context.identity) throw new StateSnapshotChangedError();
+      return next.projection;
+    } catch (error) { rollbackQuietly(db); throw error; }
+    finally { db.close(); }
+  }
+
+  private projectOwner<R>(projection: OwnerProjection<R>, row: OwnerRow, project: (record: T) => R, strict: boolean, db?: Database): void {
+    const record = this.decodeRow(row.value_json, db);
+    if (record === null) {
+      if (strict) throw new Error("cannot verify ownership of an unreadable state row");
+      projection.rows.delete(row.row_key);
+    } else projection.rows.set(row.row_key, { order: row.row_order, value: project(record) });
+  }
+
+  /** The prior projection brought up to this transaction's revision, or an
+   * empty one to fill when its database, authority or change history no longer
+   * covers it. */
+  private resumeProjection<R>(db: Database, context: CollectionReadContext, authority: string, prior: OwnerProjection<R> | undefined,
+    project: (record: T) => R, strict: boolean): { projection: OwnerProjection<R>; complete: boolean } {
+    const meta = db.query<{ revision: number; change_floor: number }, [string]>(
+      "SELECT revision, change_floor FROM state_collections WHERE collection = ?").get(this.options.collection);
+    if (!meta) throw new Error(`SQLite state collection disappeared: ${this.options.collection}`);
+    const base = { identity: context.identity, authority, revision: meta.revision };
+    if (!prior || context.identity === null || prior.identity !== context.identity || prior.authority !== authority
+      || prior.revision > meta.revision || prior.revision < meta.change_floor) return { projection: { ...base, rows: new Map() }, complete: false };
+    if (prior.revision === meta.revision) return { projection: prior, complete: true };
+    const projection: OwnerProjection<R> = { ...base, rows: new Map(prior.rows) };
+    let changed = 0;
+    for (const row of db.query<{ row_key: string; row_order: number | null; value_json: string | null }, [string, number, number]>(`
+      SELECT c.row_key, r.row_order, r.value_json
+      FROM (SELECT DISTINCT row_key FROM state_changes WHERE collection = ?1 AND revision > ?2 AND revision <= ?3) c
+      LEFT JOIN state_rows r ON r.collection = ?1 AND r.row_key = c.row_key`)
+      .iterate(this.options.collection, prior.revision, meta.revision)) {
+      changed++;
+      if (row.value_json === null || row.row_order === null) projection.rows.delete(row.row_key);
+      else this.projectOwner(projection, { row_key: row.row_key, row_order: row.row_order, value_json: row.value_json }, project, strict, db);
     }
-    this.assertReadContext(context);
-    return rows;
+    // A revision without its change rows says nothing about what changed.
+    if (!changed) return { projection: { ...base, rows: new Map() }, complete: false };
+    return { projection, complete: true };
   }
 
   /** The rows under one key prefix whose top-level `field` is not `excluded`,
@@ -4668,7 +4901,9 @@ export class SqliteStateCollection<T> {
 
   private assertWriterSchema(db: Database): void {
     if (!pipelineMigrations.has(this.options.collection)) return;
-    const version = pipelineFormat(db);
+    const version = this.options.schemaVersion === 1
+      ? db.query<{ schema_version: number }, [string]>("SELECT schema_version FROM state_collections WHERE collection=?").get(this.options.collection)?.schema_version ?? null
+      : pipelineFormat(db);
     if (version === null || !acceptsCollectionSchema(version, this.options)) {
       throw new Error(`unsupported ${this.options.collection} SQLite schema: ${version}`);
     }

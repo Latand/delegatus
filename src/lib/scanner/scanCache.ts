@@ -1006,32 +1006,62 @@ async function waitForCatalogMembership(
 
 /** The HTTP conversation catalog has the same discovery fence as files and
  * MCP snapshots. A test-injected catalog may deliberately have no filesystem
- * source; a null probe leaves it alone. */
-export async function refreshFileCatalogMembership(): Promise<void> {
+ * source; a null probe leaves it alone. True when the catalog covers the
+ * membership this read observed.
+ *
+ * A full scan can outlast its reader: with `waitMs` the caller gets false at
+ * that bound and serves the last completed catalog, while the shared scan runs
+ * on for the next read. */
+export async function refreshFileCatalogMembership({ waitMs }: { waitMs?: number } = {}): Promise<boolean> {
+  // A failure after the bound belongs to the shared scan, which records it.
+  return withinWait(reconcileFileCatalogMembership(), waitMs, false);
+}
+
+/** `work`, or `late` once `waitMs` has passed. The work itself runs on. */
+async function withinWait<T>(work: Promise<T>, waitMs: number | undefined, late: T): Promise<T> {
+  if (waitMs === undefined) return work;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const bound = new Promise<T>(resolve => { timer = setTimeout(() => resolve(late), Math.max(0, waitMs)); });
+  try {
+    return await Promise.race([work, bound]);
+  } finally {
+    clearTimeout(timer);
+    void work.catch(() => undefined);
+  }
+}
+
+async function reconcileFileCatalogMembership(): Promise<boolean> {
   const slot = globalFileScanSlot();
   try {
     if (!slot.snapshot) {
       if (await probeFileCatalogMembership(slot) !== null) await completedFileScan();
-      return;
+      return true;
     }
-    await waitForCatalogMembership(slot);
+    return await waitForCatalogMembership(slot) === "checked";
   } catch (error) {
     // A source can become unavailable between the membership probe and the
     // scan. The HTTP list may still serve its last completed catalog.
     if (!isFileScanIncompleteError(error)) throw error;
+    return false;
   }
 }
 
 /** Returns an owned snapshot by default. A read-only projection may borrow the
     completed snapshot; it must copy it before any in-process enrichment.
-    Publication replaces snapshots, so the returned generation keeps its data. */
+    Publication replaces snapshots, so the returned generation keeps its data.
+
+    `membershipWaitMs` bounds the wait for the directory probe. The probe stats
+    every transcript directory, so on a busy main loop it takes as many turns as
+    there are batches of directories: seconds for a large history. A reader that
+    stops waiting gets the last completed catalog; the shared probe runs on and
+    starts the scan the next read joins. */
 export async function cachedFileScan(
   _selectedProject?: string,
   pinnedPath?: string,
   now = Date.now(),
   requiredRevision?: number,
   requiredGeneration?: number,
-  options: { copySnapshot?: boolean } = {},
+  options: { copySnapshot?: boolean; membershipWaitMs?: number } = {},
 ): Promise<CachedFileScan> {
   const slot = globalFileScanSlot();
   const complete = (pin: string | undefined, generation: number, status?: CachedFileScan["cacheStatus"]) =>
@@ -1048,7 +1078,7 @@ export async function cachedFileScan(
   const scopeRefreshedAt = completedPinned?.refreshedAt ?? slot.refreshedAt;
 
   if (slot.snapshot && !fileScanPaused()) {
-    const membershipRefresh = await membershipFileScanRefresh(slot, true);
+    const membershipRefresh = await withinWait(membershipFileScanRefresh(slot, true), options.membershipWaitMs, undefined);
     if (membershipRefresh) return complete(scanPinnedPath, membershipRefresh.generation);
   }
   // Another caller may have failed while the membership probe was pending.

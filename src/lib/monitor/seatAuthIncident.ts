@@ -117,6 +117,7 @@ const WORDS = {
     rotated: "Сесію автоматично перенесено з передачею на акаунт",
     recovered: "Автентифікацію відновлено; пробудження оркестратора поновлено.",
     parked: "Іншого дозволеного акаунта з вільним лімітом немає. Пробудження оркестратора призупинено.",
+    claudeHeld: "Оркестратор чекає на цьому акаунті: Delegatus не переносить його на інший Claude-акаунт сам. Рішення — у формі.",
     refused: "Перенесення відхилено; пробудження оркестратора призупинено",
     outside: "Поза прив'язкою проєкту є акаунти", choice: "Додати один із них — ваше рішення; Delegatus нічого не додає.",
   },
@@ -126,6 +127,7 @@ const WORDS = {
     rotated: "The seat was automatically moved with handoff to account",
     recovered: "Authentication recovered; orchestrator wakes resumed.",
     parked: "No other allowed account has capacity. Orchestrator wakes are paused.",
+    claudeHeld: "The orchestrator waits on this account: Delegatus does not move it to another Claude account by itself. The decision is in a form.",
     refused: "The move was refused; orchestrator wakes are paused",
     outside: "Accounts outside the project binding", choice: "Adding one is your decision; Delegatus adds nothing.",
   },
@@ -143,7 +145,7 @@ export function seatAuthNotice(incident: SeatAuthIncident, labels: Map<string, s
     ? `${words.rotated} «${label(incident.rotation.toAccountId)}». ${words.login}`
     : incident.rotation.state === "refused"
       ? `${words.refused}: ${redactBounded(incident.rotation.error ?? "?", 160)}. ${words.login}`
-      : `${words.parked} ${words.login}`;
+      : `${incident.engine === "claude" ? words.claudeHeld : words.parked} ${words.login}`;
   const pool = outside.length && incident.rotation.state !== "rotated"
     ? `${words.outside}: ${outside.map((id) => `«${label(id)}»`).join(", ")}. ${words.choice}` : "";
   return { summary, failure, action, pool, body: [summary, failure, action, pool].filter(Boolean).join("\n") };

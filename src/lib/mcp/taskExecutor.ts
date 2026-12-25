@@ -23,7 +23,7 @@ export const TASK_EXECUTOR_FRAME_BYTES = 32 * 1024 * 1024;
 // Legacy HTTP clients still receive structuredContent and its text copy.
 export const TASK_EXECUTOR_HTTP_FRAME_BYTES = TASK_CHANNEL_REPLY_BYTES;
 export type ExecutorHttpResponse = { status: number; headers: [string, string][]; body: ReadableStream<Uint8Array> };
-type ExecutorResult = McpToolResult | { conversationId: string | null } | { http: ExecutorHttpResponse };
+type ExecutorResult = McpToolResult | { conversationId: string | null } | { relayLaunched: boolean } | { http: ExecutorHttpResponse };
 type ExecutorReply = { id: number; result?: ExecutorResult; error?: string; http?: ExecutorHttpResponse; control?: { ready?: string | null; heartbeat?: boolean; retiring?: boolean; memory?: boolean; prepareTasks?: { id: number; deadlineAt: number } } };
 type ExecutorWireReply = Omit<ExecutorReply, "http"> & { http?: Omit<ExecutorHttpResponse, "body"> };
 type Pending = { tool: string; claim: string; bytes: number; bufferHttpReply: boolean; finish: (error?: Error, result?: ExecutorResult) => void; dispose: () => void; dispatch: () => void };
@@ -234,6 +234,13 @@ export class McpTaskExecutor {
       throw new Error("invalid task executor identity reply");
     }
     return result.conversationId;
+  }
+
+  /** Whether the external relay launched this conversation, so its answers are read in Telegram. */
+  async relayLaunched(conversationId: string, context: McpToolCallContext = {}): Promise<boolean> {
+    const result = await this.request("relayLaunched", { conversationId }, {}, context);
+    if (!("relayLaunched" in result) || typeof result.relayLaunched !== "boolean") throw new Error("invalid task executor launch reply");
+    return result.relayLaunched;
   }
 
   async callTool(name: string, args: McpToolArgs, context: McpToolCallContext = {}): Promise<McpToolResult> {

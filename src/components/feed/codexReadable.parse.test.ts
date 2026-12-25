@@ -2,10 +2,11 @@ import { expect, test } from "bun:test";
 import type { FileEntry } from "@/lib/types";
 import { buildFeed, createFeedSession, type ToolEvent } from "./parse";
 import { currentCodexToolLines } from "./__fixtures__/readableTools";
+import { rowTitle } from "./__fixtures__/rowTitle";
 
 const file = { path: "/workspace/demo.jsonl", engine: "codex", fmt: "codex", cwd: "/workspace/app" } as FileEntry;
 const feed = () => buildFeed(file, currentCodexToolLines(), false, "").items;
-const calls = (): ToolEvent[] => feed().flatMap(x => x.kind === "cmd-group" ? x.calls : x.kind === "tool" ? [x] : []);
+const calls = (): ToolEvent[] => feed().flatMap(x => x.kind === "tool" ? [x] : []);
 
 test("current exec wrapper has one row per concrete operation", () => {
   expect(calls().some(x => x.id === "wrapper")).toBe(false);
@@ -20,31 +21,30 @@ test("extension is a named web action with readable results", () => {
   const web = calls().find(x => x.id === "exec-web")!;
   expect(web.family).toBe("web");
   expect(web.tool).not.toBe("Extension");
-  expect(web.summary).toContain("release guide");
+  expect(rowTitle(web)).toContain("release guide");
   expect(web.outputPreview).toContain("https://example.org/guide");
 });
-test("MCP summary prioritizes useful arguments over correlation metadata", () => {
+test("an MCP call is titled by its server and tool", () => {
   const mcp = calls().find(x => x.id === "exec-mcp")!;
-  expect(mcp.summary).toContain("catalog · lookup · release notes");
-  expect(mcp.chips.some(x => x.value === "3")).toBe(true);
+  expect(rowTitle(mcp)).toBe("catalog: lookup");
 });
 test("follow-up and lifecycle retain agent, task and outcome without loose notes", () => {
   const follow = calls().find(x => x.id === "follow")!;
   expect(follow.family).toBe("spawn");
-  expect(follow.summary).toContain("auditor");
-  expect(follow.summary).toContain("Check retry behaviour");
-  expect(JSON.stringify(feed())).toContain("completed");
+  expect(follow.facts).toMatchObject({ kind: "agent", name: "auditor" });
+  expect(rowTitle(follow)).toContain("Check retry behaviour");
+  expect(follow.status).toBe("ok");
   expect(feed().some(x => x.kind === "note")).toBe(false);
 });
 test("typed patches retain paths and added/removed counts", () => {
   const patch = calls().find(x => x.id === "exec-patch")!;
-  expect(patch.summary).toContain("+1 −1");
+  expect(rowTitle(patch)).toBe("Edit demo.ts (+1 −1)");
   expect(patch.body?.files[0].path).toBe("src/demo.ts");
 });
 
 const response = (payload: object) => JSON.stringify({ type: "response_item", payload });
 const typed = (item: object, type = "item_completed") => JSON.stringify({ type: "event_msg", payload: { type, item } });
-const flatten = (lines: string[]) => buildFeed(file, lines, false, "").items.flatMap(x => x.kind === "cmd-group" ? x.calls : x.kind === "tool" ? [x] : []);
+const flatten = (lines: string[]) => buildFeed(file, lines, false, "").items.flatMap(x => x.kind === "tool" ? [x] : []);
 const wrapper = response({ type: "custom_tool_call", call_id: "outer", name: "exec", input: 'text(await tools.exec_command({cmd:"echo hello"}));' });
 const shell = typed({ type: "CommandExecution", id: "exec-child", command: ["sh", "-c", "echo hello"], status: "completed", exit_code: 0, stdout: "hello" });
 const result = response({ type: "custom_tool_call_output", call_id: "outer", output: "Script completed\nOutput:\nhello" });
@@ -61,12 +61,12 @@ test("repeated child lifecycle, append and window slides equal fresh parsing", (
   const started = JSON.parse(shell); started.payload.type = "item_started"; started.payload.item.status = "inProgress";
   const lines = [wrapper, JSON.stringify(started), shell, result];
   const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-  for (let n = 1; n <= lines.length; n++) session.feed(lines.slice(0, n), 0, true);
-  expect(session.feed(lines, 0, false).items.map(x => x.item)).toEqual(buildFeed(file, lines, false, "").items);
+  for (let n = 1; n <= lines.length; n++) session.feed(lines.slice(0, n), 0);
+  expect(session.feed(lines, 0).items.map(x => x.item)).toEqual(buildFeed(file, lines, false, "").items);
   expect(flatten(lines).map(x => x.id)).toEqual(["exec-child"]);
   for (let start = 1; start < lines.length; start++) {
     const fresh = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    expect(session.feed(lines.slice(start), start, false).items.map(x => x.item)).toEqual(fresh.feed(lines.slice(start), start, false).items.map(x => x.item));
+    expect(session.feed(lines.slice(start), start).items.map(x => x.item)).toEqual(fresh.feed(lines.slice(start), start).items.map(x => x.item));
   }
 });
 test("different turn or unrelated child identities never consume a wrapper", () => {
@@ -79,7 +79,7 @@ test("patch wrapper and concrete patch count as one logical change", () => {
   const wrap = response({ type: "custom_tool_call", call_id: "outer", name: "exec", input: `text(await tools.apply_patch(${JSON.stringify(patch)}));` });
   const change = typed({ type: "FileChange", id: "exec-change", status: "completed", changes: { "src/demo.ts": { type: "update", unified_diff: "@@ -1 +1 @@\n-old\n+new" } } });
   expect(flatten([wrap, change, result])).toHaveLength(1);
-  expect(flatten([wrap, change, result])[0].summary).toContain("+1 −1");
+  expect(rowTitle(flatten([wrap, change, result])[0])).toBe("Edit demo.ts (+1 −1)");
 });
 test("MCP wrapper and typed result share one readable call", () => {
   const wrap = response({ type: "custom_tool_call", call_id: "outer", name: "exec", input: 'text(await tools.mcp__catalog__lookup({query:"releases"}));' });
@@ -98,7 +98,7 @@ test("MCP and shell arguments use contextual feed redaction", () => {
 test("encrypted follow-up text is acknowledged without exposing the ciphertext", () => {
   const cipher = "gAAAAA" + "abcD123_".repeat(20);
   const call = response({ type: "function_call", name: "followup_task", call_id: "encrypted", arguments: JSON.stringify({ target: "auditor", message: cipher }) });
-  expect(flatten([call])[0].summary).toContain("Task text unavailable");
+  expect(rowTitle(flatten([call])[0])).toBe("Message to agent: auditor");
   expect(JSON.stringify(flatten([call]))).not.toContain(cipher);
 });
 test("same conversation cwd is omitted, different cwd is visible", () => {

@@ -182,7 +182,9 @@ export function LegatusAutonomy({ seat }: { seat: boolean }) {
       <div className="m-0 flex flex-col gap-1.5 pb-1 pl-5 text-ui text-muted">
         {mode === "on" ? (
           <>
-            <p data-legatus-autonomy-line={seat ? "on" : "on-no-seat"} className="m-0">{t(seat ? "legatus.autonomy.on" : "legatus.autonomy.onNoSeat")}</p>
+            <p data-legatus-autonomy-line={seat ? "on" : "on-no-seat"} className="m-0">
+              {seat ? t("legatus.autonomy.on", { log: t("decisions.answeredTab") }) : t("legatus.autonomy.onNoSeat")}
+            </p>
             <p data-legatus-autonomy-line="stays" className="m-0">{t("legatus.autonomy.stays")}</p>
             {policy === "on" ? <p data-legatus-autonomy-line="reports-on" className="m-0">{t("legatus.autonomy.reports.on")}</p> : null}
             {policy === "unread" ? <p data-legatus-autonomy-line="reports-unread" className="m-0">{t("legatus.autonomy.reports.unread")}</p> : null}

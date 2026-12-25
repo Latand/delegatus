@@ -282,6 +282,30 @@ test.each([
   expect(bot.callsOf("sendDocument")).toHaveLength(0);
 });
 
+test("a clone's MP4, PDF and photos read back under the kind of the method used", async () => {
+  advertiseVideo();
+  await service.sendDocument({ ...common("clone-video"), document: videoFile() });
+  await document("clone-pdf");
+  await media("clone-photo");
+  await media("clone-album", true);
+  expect(sends.map(send => send.input.method)).toEqual(["sendVideo", "sendDocument", "sendPhoto", "sendPhoto", "sendPhoto"]);
+  expect(bot.callsOf("sendVideo")).toHaveLength(0);
+  const kinds = Object.fromEntries(service.readMessages({ chat: "reports" }).messages.map(message => [message.messageId, message.kind]));
+  expect(kinds).toEqual({ 101: "video", 102: "document", 103: "photo", 104: "photo", 105: "photo" });
+});
+test.each([
+  ["a video", { video: { file_id: "v" } }, "video"],
+  ["a document", { document: { file_id: "d" } }, "document"],
+  ["nothing named", {}, "video"],
+] as const)("the direct fallback after a clone refusal reads back as %s", async (_label, made, kind) => {
+  const send = privateVideoChat("700000121");
+  bot.handlers.sendVideo = () => ok({ message_id: 301, date: Math.floor(now / 1000), ...made });
+  answer = () => ({ status: 400, body: { error: { code: "bad_request", key_state: "unused" } } });
+  expect(await send("fallback-kind")).toMatchObject({ messageIds: [301], sentBy: { name: "Fixture bot" } });
+  expect(sends).toHaveLength(1);
+  expect(service.readMessages({ chat: "video-inbox" }).messages).toMatchObject([{ messageId: 301, direction: "out", kind, filename: "preview.mp4" }]);
+});
+
 const officeFormats = [
   ["xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"],
   ["docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"],
@@ -698,6 +722,7 @@ test("an uncertain later album item retains the confirmed photo for replies", as
   expect(row).toMatchObject({ state: "pending", messageIds: [101] });
   expect(store.sentMessages(String(group.id), [101])).toEqual([{ messageId: 101, date: Math.floor(Date.parse("2026-10-20T12:00:00Z") / 1000),
     text: "Fixture photo", replyToMessageId: 17, topicId: 12 }]);
+  expect(service.readMessages({ chat: "reports" }).messages).toMatchObject([{ messageId: 101, kind: "photo" }]);
   expect(sends).toHaveLength(2);
   expect(await scopedOutbound(store.filename, "clone:paired-clone-fixture:fixture-clone", String(group.id), 12, Math.floor(now / 1000)))
     .toMatchObject([{ messageId: 101, text: "Fixture photo" }]);

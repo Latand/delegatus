@@ -176,6 +176,7 @@ test("crossing the rotation threshold changes WORDS ONLY: prominent advisory, ze
   const { posts, control } = controlStub();
   const result = await bindingsWith(control).get_orchestrator({ clientRequestId: "get-hot", project: "proj-a" }) as Record<string, unknown>;
 
+  expect(result.seat).toMatchObject({ path: transcript });
   expect(result.engine).toBe("claude");
   expect(result.model).toBe("opus");
   const rotation = result.rotation as { level: string; advisory: string | null; reasons: string[] };
@@ -1167,6 +1168,33 @@ test.each(["create_orchestrator", "rotate_orchestrator"] as const)("tier roundtr
     expect(posts).toHaveLength(1);
     expect(posts[0]?.body).toMatchObject(speed);
   }
+});
+
+test("get_orchestrator follows the serving transcript after account migration without rewriting the seat", async () => {
+  const original = path.join(sandbox, "account-a", "native-a.jsonl");
+  const current = path.join(sandbox, "account-b", "native-b.jsonl");
+  const conversation = testRegistry.ensureConversation("claude", original, "account-a");
+  seatActive("proj-a", conversation.id, original);
+  const receipt = {
+    operationId: "seat-migration", nativeId: "native-b", path: current,
+    continuityPaths: [], historyHash: "history-native-b",
+    host: { kind: "claude-fork" as const, identity: "native-b", epoch: 1, verifiedAt: AT },
+  };
+  testRegistry.setConversationMigration(conversation.id, {
+    intentId: "move-seat", phase: "verifying", targetId: "account-b", revision: 1,
+    error: null, operationId: receipt.operationId, providerReceipt: receipt, updatedAt: AT,
+  });
+  testRegistry.commitSuccessor(conversation.id, {
+    id: receipt.nativeId, path: current, accountId: "account-b",
+  }, 1, receipt.operationId, receipt);
+
+  const bindings = bindingsWith(controlStub().control);
+  for (const full of [false, true]) {
+    expect(await bindings.get_orchestrator({ project: "proj-a", full })).toMatchObject({
+      seat: { path: current }, transcriptPath: current, runtime: { accountId: "account-b" },
+    });
+  }
+  expect(orchestratorSeatFor("proj-a").active?.path).toBe(original);
 });
 
 test("tier roundtrip: get_orchestrator distinguishes native tier from persisted profile", async () => {

@@ -159,7 +159,9 @@ test("the feed skeleton is anchored to the bottom, like the feed", () => {
   const host = render(<FeedSkeleton />);
   const root = host.querySelector<HTMLElement>('[data-skeleton="feed"]')!;
   expect(root.className).toContain("justify-end");
-  expect(host.querySelector("[data-skeleton-bubble]")!.className).toContain("ml-auto");
+  /* An answer, the operator's own block, and the answer that is loading. */
+  expect([...host.querySelectorAll("[data-skeleton-answer], [data-skeleton-bubble]")].map((row) => row.hasAttribute("data-skeleton-bubble"))).toEqual([false, true, false]);
+  expect(render(<FeedSkeleton latestOnly />).querySelectorAll("[data-skeleton-answer], [data-skeleton-bubble]")).toHaveLength(1);
 });
 
 test("every skeleton root is a busy status with a translated label, and its bars stop under reduced motion", () => {

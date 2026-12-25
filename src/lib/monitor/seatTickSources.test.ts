@@ -531,6 +531,23 @@ test("accepted work is owned only by an open lane, including a hidden open lane"
   expect(seatTickDecision(fresh).verdict.kind).toBe("quiet");
 });
 
+test("a pause account condition waits for a current reading once its window's reset has passed", async () => {
+  const condition = { kind: "account-usage", engine: "codex", accountId: "fixture", window: "weekly", belowPercent: 80 };
+  const pipelines = [lane({ id: "paused-reset", state: "paused", pausedAt: new Date(NOW - DAY_MS).toISOString(),
+    pause: { reason: "wait for quota recovery", resumeCondition: condition,
+      actor: { kind: "agent", role: "orchestrator", conversationId: CONVERSATION } } })];
+  const ports = sources({ pipelines });
+  const registry = ports.registry();
+  const observation = { engine: "codex", accountId: "fixture", authenticated: true,
+    observedAt: new Date(NOW).toISOString(), authCheckedAt: new Date(NOW).toISOString(),
+    provenance: { source: "live" }, limits: { weekly: { usedPercent: 10, resetsAt: Math.floor(NOW / 1000) + 3_600 } } };
+  ports.registry = () => ({ ...registry, quotaObservations: () => [observation] }) as never;
+  const current = await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+  expect(current.pipelines[0]!.pauseConditionMet).toBe(true);
+  observation.limits.weekly.resetsAt = Math.floor(NOW / 1000);
+  expect(refreshSeatTickInput(current, ports).pipelines[0]!.pauseConditionMet).toBe(false);
+});
+
 test("pause account conditions use fresh cached quota once per engine and refresh after recovery", async () => {
   const pausedAt = new Date(NOW - 4 * DAY_MS).toISOString();
   const condition = { kind: "account-usage", engine: "codex", accountId: "fixture", window: "weekly", belowPercent: 80 };
@@ -1062,6 +1079,66 @@ test("moving a stale card changes the fingerprint and unknown history keeps its 
 function deployment(over: { phase: string; terminal?: boolean }): ReturnType<SeatTickSources["latestDeployment"]> {
   return { state: "ok", value: { phase: over.phase, terminal: over.terminal ?? true } } as never;
 }
+
+test("the tick journals a checkout outcome and a held delivery before reading events without MCP", async () => {
+  const { defaultSeatTickSources } = await import("./seatTickSources");
+  const { lifecycleEventId, readLifecycleJournal } = await import("@/lib/lifecycle/journal");
+  const { saveCheckoutDeployment } = await import("@/lib/selfUpdate/deployments");
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "tick-journal-"));
+  const registry = new AgentRegistry(path.join(dir, "registry.json"), () => false, undefined,
+    { sqliteMode: "sqlite", sqliteFilename: path.join(dir, "registry.sqlite") });
+  const at = new Date(NOW).toISOString();
+  const deploymentId = "checkout-tick";
+  const production = defaultSeatTickSources();
+  const ports = sources({ pipelines: [] });
+  const env = { ...process.env, LLV_STATE_DIR: dir, LLV_RUNTIME_JOURNAL: path.join(dir, "absent.sqlite") };
+  let reads = 0;
+  ports.latestDeployment = (_, recent) => {
+    reads++;
+    return production.latestDeployment(env, recent);
+  };
+  ports.refreshLifecycle = production.refreshLifecycle;
+  try {
+    await registry.prepareRecoveryIndexes();
+    const conversation = registry.ensureConversation("codex", path.join(dir, "recipient.jsonl"), null);
+    registry.setConversationMigration(conversation.id, {
+      intentId: "tick-migration", phase: "requested", targetId: "default", revision: 1, error: null, updatedAt: at,
+    });
+    const held = registry.holdDelivery(conversation.id, "pending", "tick-held");
+    expect(held.state).toBe("held");
+    setAgentRegistryForTests(registry);
+    const snapshot = spyOn(registry, "readOnlySnapshot").mockImplementation(() => { throw Error("whole registry read"); });
+    const directory = path.join(dir, "self-update");
+    fs.mkdirSync(directory);
+    for (const id of [deploymentId, "checkout-next"]) {
+      saveCheckoutDeployment(directory, {
+        deploymentId: id, idempotencyKey: id, requestedRevision: "main", revision: "a".repeat(40),
+        phase: id === deploymentId ? "succeeded" : "admitted", terminal: id === deploymentId,
+        candidate: null, previous: null, mcpRuntime: { candidate: null, previous: null, publications: [], health: [] },
+        health: [], error: null, owner: { pid: 1, startIdentity: null }, createdAt: at, updatedAt: at, revisionNumber: 1,
+      });
+    }
+    const deploy = lifecycleEventId(`deployment:${deploymentId}:succeeded`);
+    const delivery = lifecycleEventId(`delivery:${held.id}:held`);
+    const observed: string[] = [];
+    ports.lifecycleJournal = () => {
+      const file = readLifecycleJournal();
+      observed.push(...file.events.map(event => event.id));
+      return file;
+    };
+    await gatherSeatTickInput(PROJECT, emptySeatTickState(), DEFAULT_SEAT_TICK_POLICY, ports);
+    expect(reads).toBe(1);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(observed).toContain(deploy);
+    expect(observed).toContain(delivery);
+    const events = readLifecycleJournal().events;
+    expect(events.find(event => event.id === deploy)).toMatchObject({ type: "deploy_succeeded", at });
+    expect(events.find(event => event.id === delivery)).toMatchObject({ type: "delivery_held", conversationId: conversation.id });
+  } finally {
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
 
 test("the deployment signal reports the latest deployment, and stays silent when it succeeded", async () => {
   const healthy = await gather({ latestDeployment: deployment({ phase: "succeeded" }) });
@@ -2784,14 +2861,20 @@ test("a readable page limit keeps catch-up debt when another child ledger has a 
   const backlog = new Date(f.now - 2 * 60 * MINUTE_MS).toISOString();
   let gathered = await childGather(f, {}, { ...emptySeatTickState(), unreachableSince: backlog, unreachableBacklogSince: backlog });
   expect(gathered.childrenCatchUpPending).toBe(true);
-  expect(gathered.children).toEqual(expect.arrayContaining([expect.objectContaining({ conversationId: f.workers[1]!.id })]));
   const outcomesByWorker = new Map(f.workers.map(worker => [worker.id, new Set<string>()]));
   const record = (children: typeof gathered.children) => {
     for (const child of children) if (child.outcomeId) outcomesByWorker.get(child.conversationId)?.add(child.outcomeId);
   };
   record(gathered.children);
   for (let pass = 0; gathered.childrenCatchUpPending && pass < 20; pass++) {
-    gathered = await childGather(f, {}, gathered.state);
+    // Each page leaves the ready queue only once a landed wake has shown it.
+    const accounting = new SeatTickAccounting(gathered.state.accounting!.filename, f.project);
+    const commit = { proposal: false, reasons: [], fingerprint: "page", eventsThrough: 0,
+      children: gathered.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []) };
+    const wake = { clientMessageId: `page-${pass}`, conversationId: f.seatId, seatEpoch: 7, operationId: null, commit };
+    expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
+    expect(accounting.settle(wake.clientMessageId, { ...accounting.readState(), outstandingWake: null, lastWakeAt: new Date(f.now).toISOString() }, "landed")).toBe(true);
+    gathered = await childGather(f, {}, accounting.readState());
     record(gathered.children);
   }
   expect(gathered.childrenCatchUpPending).toBe(false);

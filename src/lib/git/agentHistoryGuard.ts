@@ -219,6 +219,20 @@ check_author() {
 }
 hook=\${0##*/}
 if [ "$hook" = post-rewrite ] || [ "$hook" = reference-transaction ]; then input=$(cat); fi
+# git init names HEAD through this hook before the directory is a repository, so
+# no Git command can answer about it yet. That one update creates no commit and
+# replaces none. Anything else, and any directory Git can read, is still checked.
+unfinished_git_dir=
+if [ "$hook" = reference-transaction ] && [ -d "\${GIT_DIR:-}" ]; then
+  case "$input" in
+    *"
+"*) ;;
+    *" ref:refs/"*" HEAD")
+      if { [ ! -e "$GIT_DIR/HEAD" ] || [ ! -e "$GIT_DIR/objects" ]; } \\
+        && [ ! -e "$GIT_DIR/delegatus-stage-owner" ] && [ ! -e "$GIT_DIR/commondir" ] \\
+        && ! git rev-parse --git-dir >/dev/null 2>&1; then unfinished_git_dir=$GIT_DIR; fi ;;
+  esac
+fi
 ${stageAttemptGuardScript()}
 attribution_enabled() {
   if [ -f ${quote(policy.settingFile ?? "")} ] && awk '/"commitAttribution"[[:space:]]*:/ { in_setting=1 } in_setting && /"value"[[:space:]]*:[[:space:]]*false/ { disabled=1 } in_setting && /}/ { in_setting=0 } END { exit !disabled }' ${quote(policy.settingFile ?? "")}; then return 1; fi
@@ -268,6 +282,9 @@ if [ "$hook" = reference-transaction ]; then
   if [ "\${1:-}" = prepared ]; then
     hook_parent=$PPID
     printf '%s\\n' "$input" | while read -r old new ref; do
+      # Only a repository still being created takes a symbolic value unchecked.
+      # Elsewhere it can point a branch at an older tip and drop commits.
+      [ -z "$unfinished_git_dir" ] || continue
       case "$ref" in
         refs/heads/*) ;;
         HEAD) git symbolic-ref -q HEAD >/dev/null && continue ;;
@@ -323,7 +340,8 @@ else
 original=$(GIT_CONFIG_COUNT=${count} git config --path --get core.hooksPath) || {
   status=$?
   [ "$status" = 1 ] || exit "$status"
-  common=$(git rev-parse --git-common-dir) || exit 1
+  common=$unfinished_git_dir
+  [ -n "$common" ] || common=$(git rev-parse --git-common-dir) || exit 1
   original="$common/hooks"
 }
 fi

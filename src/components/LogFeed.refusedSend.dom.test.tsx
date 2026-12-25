@@ -334,12 +334,14 @@ test("a refusal answered after the operator started the next message keeps the b
     expect(bubble.querySelector("[data-outbox-status]")?.textContent)
       .toBe(translate("en", "outbox.failure.generic"));
     const indicator = bubble.querySelector<HTMLButtonElement>("[data-operator-delivery=lost] > button")!;
-    expect(indicator.getAttribute("title")).toBe(`${translate("en", "outbox.failure.generic")} · ${REASON}`);
+    expect(indicator.getAttribute("title")).toBe(translate("en", "outbox.failure.generic"));
     const menu = bubble.querySelector("[data-message-menu]")!;
     expect(menu.querySelector("[data-outbox-retry]")).not.toBeNull();
     expect(menu.querySelector("[data-outbox-clear]")).toBeNull();
-    /* Dropping it is still possible, one tap in, beside the raw reason. */
-    expect(menu.querySelector("[data-menu-detail]")?.textContent).toBe(REASON);
+    /* The raw reason is behind one more press of its own. */
+    expect(menu.textContent).not.toContain(REASON);
+    await act(async () => menu.querySelector<HTMLButtonElement>("[data-menu-details]")!.click());
+    expect(menu.querySelector("[data-menu-technical]")?.textContent).toBe(REASON);
     expect(menu.querySelector("[data-outbox-cancel]")).not.toBeNull();
     /* The newer words are untouched. */
     expect(mounted.host.querySelector("textarea")?.value).toBe("words typed while it was in flight");

@@ -238,3 +238,140 @@ test("a stale reimport decision still upgrades retained rows in place", async ()
   expect(after.markers.map(marker => marker.schema_version)).toEqual([6, 6]);
   expect({ ...after, markers: before.markers }).toEqual(before);
 }));
+
+test.each(["changed", "extra", "missing"])("refuses a healthy five backup with %s rows before schema repair", async mode => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  const db = new Database(filename);
+  try {
+    db.exec("DROP INDEX pipeline_repository_resolver_capacity");
+    db.query("VACUUM INTO ?").run(filename + ".pre-format-six");
+    const backup = new Database(filename + ".pre-format-six");
+    try {
+      if (mode === "changed") backup.exec("UPDATE state_rows SET value_json=json_set(value_json,'$.future',1) WHERE row_key='opaque'");
+      if (mode === "extra") backup.exec("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES ('pipelines_archive','later','{}',1,1,0)");
+      if (mode === "missing") backup.exec("DELETE FROM state_rows WHERE row_key='archive'");
+    } finally { backup.close(); }
+    const before = snapshot(root);
+    expect(loadPipelines).toThrow(/pipeline format five backup/);
+    expect(snapshot(root)).toEqual(before);
+    expect(db.query("SELECT 1 FROM sqlite_master WHERE name='pipeline_repository_resolver_capacity'").get()).toBeNull();
+  } finally { db.close(); }
+}));
+
+// Kill the process without unwinding the startup transaction or file cleanup.
+// Each restart uses the production entry to check the pair and repair receipts.
+test.each(["backup", "file-sync", "directory-sync", "schema", "migration", "receipts", "markers", "commit"])(
+  "restart after a process dies at %s preserves both collections", async point => isolated(root => {
+    oldState(root);
+    const filename = path.join(root, "state.sqlite");
+    const db = new Database(filename);
+    try {
+      db.exec("DROP INDEX pipeline_repository_resolver_capacity");
+      db.exec("DELETE FROM pipeline_request_receipts WHERE request_key='adopted-active'");
+    } finally { db.close(); }
+    const before = snapshot(root);
+    const start = `
+      const store = await import("./src/lib/pipelines/store.ts");
+      const state = await import("./src/lib/state/sqliteStateStore.ts");
+      state.initializeStateCollections(process.env.LLV_STATE_DIR + "/state.sqlite", store.pipelineStateCollectionSeeds());
+    `;
+    const crash = spawnSync(process.execPath, ["-e", `
+      import { mock } from "bun:test";
+      const stop = point => { if (point === ${JSON.stringify(point)}) process.kill(process.pid, "SIGKILL"); };
+      const ownership = await import("./src/lib/stateOwnership.ts");
+      const check = ownership.assertStateStartupMutation;
+      let published = false;
+      mock.module("./src/lib/stateOwnership.ts", () => ({ ...ownership,
+        assertStateStartupMutation: (directory, step) => {
+          check(directory, step);
+          if (step === "pipeline format six backup") stop("backup");
+          if (step === "state database schema publication") stop("schema");
+          if (step === "pipeline format six migration") stop("migration");
+          if (step === "pipeline format six publication") {
+            stop(published ? "markers" : "receipts");
+            published = true;
+          }
+        },
+      }));
+      const durable = await import("./src/lib/state/durableJson.ts");
+      const flush = durable.fsyncPath;
+      mock.module("./src/lib/state/durableJson.ts", () => ({ ...durable,
+        fsyncPath: file => {
+          flush(file);
+          if (file.endsWith(".pre-format-six.partial")) stop("file-sync");
+          if (file === process.env.LLV_STATE_DIR) stop("directory-sync");
+        },
+      }));
+      ${start}
+      stop("commit");
+    `], { encoding: "utf8", timeout: 20_000 });
+    expect(crash.error).toBeUndefined();
+    expect(crash.signal, crash.stderr).toBe("SIGKILL");
+    const interrupted = snapshot(root);
+    const committed = point === "commit";
+    expect(interrupted.markers.map(m => m.schema_version)).toEqual(committed ? [6, 6] : [5, 5]);
+    if (!committed) expect(interrupted).toEqual(before);
+    const restart = spawnSync(process.execPath, ["-e", start], { encoding: "utf8", timeout: 20_000 });
+    expect(restart.status, restart.stderr).toBe(0);
+    const after = snapshot(root);
+    expect(after.markers.map(m => m.schema_version)).toEqual([6, 6]);
+    expect(after.receipts).toHaveLength(before.receipts.length + 1);
+    expect(after.receipts).toContainEqual(expect.objectContaining({ request_key: "adopted-active" }));
+    expect({ ...after, markers: before.markers, receipts: before.receipts }).toEqual(before);
+    expect(fs.existsSync(filename + ".pre-format-six.partial")).toBe(false);
+    const restore = path.join(root, "restore");
+    fs.mkdirSync(restore);
+    fs.copyFileSync(filename + ".pre-format-six", path.join(restore, "state.sqlite"));
+    expect(snapshot(restore)).toEqual(before);
+  }),
+);
+
+test("strict five startup and direct open both refuse six before a missing index can be installed", async () => isolated(root => {
+  oldState(root);
+  const filename = path.join(root, "state.sqlite");
+  initializeStateCollections(filename, pipelineStateCollectionSeeds());
+  const db = new Database(filename);
+  try {
+    db.exec("DROP INDEX pipeline_repository_resolver_capacity");
+    const version = () => db.query("PRAGMA data_version").get();
+    const before = version();
+    const strict = pipelineStateCollectionSeeds().map(seed => ({ ...seed, schemaVersion: 5, compatibleSchemaVersions: undefined }));
+    expect(() => initializeStateCollections(filename, strict, { reimportExisting: true })).toThrow("unsupported pipelines SQLite schema: 6");
+    expect(() => new SqliteStateCollection(filename, { collection: "pipelines", schemaVersion: 5,
+      key: String, busyMessage: "busy", decode: String, clone: String })).toThrow("unsupported pipelines SQLite schema: 6");
+    expect(version()).toEqual(before);
+    expect(db.query("SELECT 1 FROM sqlite_master WHERE name='pipeline_repository_resolver_capacity'").get()).toBeNull();
+  } finally { db.close(); }
+}));
+
+test("thousands of retained and opaque records survive promotion and offline restore byte for byte", async () => isolated(root => {
+  const filename = path.join(root, "state.sqlite");
+  const count = 2_500;
+  initializeStateCollections(filename, pipelineStateCollectionSeeds().map(seed => ({
+    ...seed, schemaVersion: 5, compatibleSchemaVersions: undefined,
+    loadRecords: () => Array.from({ length: count }, (_, n) => {
+      const row = fixture(seed.collection + "-" + n);
+      return n % 2 ? row : { ...row, state: "future-state", future: [n, null, "Ω"] };
+    }),
+  })));
+  const rows = (file: string) => {
+    const db = new Database(file, { readonly: true });
+    try {
+      return db.query("SELECT * FROM state_rows ORDER BY collection,row_key").all();
+    } finally { db.close(); }
+  };
+  const before = rows(filename);
+  expect(before).toHaveLength(2 * count);
+  initializeStateCollections(filename, pipelineStateCollectionSeeds(), { reimportExisting: true });
+  const after = rows(filename);
+  expect(after).toHaveLength(before.length);
+  expect(after).toEqual(before);
+  const restored = path.join(root, "restored.sqlite");
+  fs.copyFileSync(filename + ".pre-format-six", restored);
+  expect(rows(restored)).toEqual(before);
+  const strict = pipelineStateCollectionSeeds().map(seed => ({ ...seed, schemaVersion: 5, compatibleSchemaVersions: undefined,
+    loadRecords: () => { throw new Error("restore must use the snapshot"); } }));
+  initializeStateCollections(restored, strict);
+  expect(rows(restored)).toEqual(before);
+}));

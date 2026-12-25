@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { agentRegistry, type DeliveryOperationOwner } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { statePath } from "@/lib/configDir";
+import { isOperatorMessage } from "@/lib/decisions/operatorMessage";
 import { readSelf } from "@/lib/links/self";
-import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { orchestratorSeatFor, previousOrchestratorSeats } from "@/lib/orchestrator/seats";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
@@ -64,15 +64,10 @@ function formEvidence(round: PrototypeReviewRound): Evidence | null {
   };
 }
 
-/** Only server-stamped, delivered submissions count. Form deliveries and seat
- * setup are generated messages, so they have their own evidence path. */
 function messageEvidence(owner: DeliveryOperationOwner, project: string): Evidence | null {
+  if (!isOperatorMessage(owner)) return null;
   const origin = owner.command.origin;
-  const key = owner.clientMessageId;
-  if (origin?.kind !== "operator" || owner.terminalState !== "delivered" || !owner.settledAt
-    || !owner.evidenceText?.trim() || !key || key.startsWith(seatMessageKeys.decision) || /^(?:spawn_|orchmandate_)/.test(key)
-    || owner.command.operationId.startsWith("spawn_message_")) return null;
-  const voice = origin.channel === "voice-delegatus";
+  const voice = origin?.channel === "voice-delegatus";
   return {
     ref: reference({ messageRef: owner.command.operationId }, project, owner.settledAt, [owner.conversationId, origin, owner.evidenceText]),
     rank: voice ? 1 : 0, text: [owner.evidenceText], context: [], ...(voice ? { voice: true } : {}),

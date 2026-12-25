@@ -66,6 +66,17 @@ test("paid metadata survives a window-only read; a proved reset restores admissi
     credits: { hasCredits: false, balance: "0", unlimited: false } } }, "managed", { registry }).limits?.credits?.hasCredits).toBe(false);
 });
 
+test("an aged paid hold before its predicted reset requests current evidence", () => {
+  const now = Date.UTC(2026, 11, 2, 4);
+  const at = now - 360_000;
+  const sample = durableQuotaObservation({ engine: "codex", accountId: "account-a", authenticated: true,
+    authCheckedAt: at, observedAt: at, provenance: { source: "live", reason: null, staleSince: null },
+    limits: { session: null, weekly: { usedPercent: 99, resetsAt: now / 1000 + 3600 }, plan: null,
+      capturedAt: at / 1000, credits: { hasCredits: true, balance: "1", unlimited: false } } }, "fixture");
+  expect(exhaustionNeedsLiveRead(sample, at)).toBe(false);
+  expect(exhaustionNeedsLiveRead(sample, now)).toBe(true);
+});
+
 afterAll(() => {
   cliFallback.mockRestore();
   if (previousState === undefined) delete process.env.LLV_STATE_DIR;

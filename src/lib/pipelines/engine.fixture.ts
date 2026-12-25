@@ -1,3 +1,4 @@
+import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterAll, expect, spyOn, test } from "bun:test";
@@ -452,6 +453,14 @@ async function successorOnPullRequestBranch(name: string, previousState: Pipelin
   (await git(worktree, "add", "build.txt"));
   (await git(worktree, "commit", "-m", "successor stage work"));
   return { ...fixture, lane, previous, prBranch, head: (await git(worktree, "rev-parse", "HEAD")) };
+}
+
+// Provisioning can dispatch the first stage in the same pass. Hold just
+// that dispatch while the fixture installs its launch hooks or creates the cwd.
+export async function provisionBeforeLaunch(ports: PipelinePorts) {
+  await tickPipelines([], { ...ports, cpuPressureHold: () => ({
+    since: 0, avg10: 90, deferred: false, policy: DEFAULT_CPU_PRESSURE_POLICY,
+  }) });
 }
 
 /** A review-loop stage in these fixtures stands for a lane stored before
@@ -1822,13 +1831,14 @@ function expectPipelineLeaseFree() {
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
   const lane = await create(h.ports, stages);
+  // Provisioning can reserve and dispatch in the first tick. Hold delivery
+  // as soon as the real reservation is persisted, including on that tick.
   const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
-  // Let admission persist its intent, then hold dispatch at that exact boundary.
   h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
-  await tickPipelines([], h.ports);
-  if (!reservation()) await tickPipelines([], h.ports);
-  expect(reservation()?.phase).toBe("reserved");
+  for (let tick = 0; tick < 2 && !reservation(); tick++) await tickPipelines([], h.ports);
   h.ports.structuredDeliveryPublication = () => "ready";
+  expect(reservation()?.phase).toBe("reserved");
+  expect(h.spawnInputs).toHaveLength(0);
   return h;
 }
 

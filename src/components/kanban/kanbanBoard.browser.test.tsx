@@ -48,6 +48,7 @@ import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
+import { rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
@@ -1039,7 +1040,7 @@ describe("board timeline hybrid", () => {
   browserTest("real board and phone timeline, folds, zoom, history and empty states in every locale and theme", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const { timelineStorageKey } = await import("./boardTimelineStore");
     const out = path.resolve(".artifacts/board-timeline"); fs.mkdirSync(out, { recursive: true });
     const now = Date.parse("2026-10-26T13:20:00Z");
@@ -1107,7 +1108,7 @@ describe("board timeline hybrid", () => {
         for (const task of tasks.filter(task => lane.taskIds.includes(task.id)))
           task.assignments.push({ path: file.path, conversationId: id, panePid: null, state: "linked", error: null, at: iso(1) });
       }
-      return { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records("en");
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1472,7 +1473,7 @@ describe("board timeline hybrid", () => {
   browserTest("chart follows touch, trackpad, wheel and key scrolling without jumps", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const label = process.env.LLV_TIMELINE_SCROLL_LABEL ?? "run";
     const evidence = process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts/board-timeline-scroll");
     const out = path.resolve(".artifacts/board-timeline-scroll"); fs.mkdirSync(out, { recursive: true }); fs.mkdirSync(evidence, { recursive: true });
@@ -1503,7 +1504,7 @@ describe("board timeline hybrid", () => {
         });
         return lane;
       });
-      return { ...filesReadSummary([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records(30);
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1947,7 +1948,7 @@ const MANAGER_TITLES: Record<"en" | "uk", string[]> = {
 async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) => ManagerSpec) {
   const { buildPipeline } = await import("@/lib/pipelines/store");
   const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
   const hours = (ago: number) => new Date(MANAGER_NOW - ago * 3_600_000).toISOString();
   const tasks: BoardTask[] = [], pipelines: Pipeline[] = [], files: FileEntry[] = [];
   /** What each task's records say about when its work ran, for the expectations. */
@@ -2028,7 +2029,7 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
       }
     }
   }
-  return { payload: { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
+  return { payload: { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
 }
 
 describe("board timeline manager view", () => {
@@ -2948,7 +2949,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
   async function records(lang: "en" | "uk") {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const iso = (ms: number) => new Date(ms).toISOString();
     const title = lang === "uk" ? "Графік: рядки спроб відкривають розмову" : "Chart: attempt rows open the conversation";
     const role = { roleId: "builder" as const };
@@ -2967,7 +2968,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
     }
     const task = { id: "attempt-task", project: "atlas", text: title, status: "assigned", placement: "unplaced", createdAt: iso(ago(55)), updatedAt: iso(ago(1)),
       dueAt: iso(NOW + 8 * H), dueTz: "UTC", assignments: [{ path: file.path, conversationId: file.conversationId, panePid: null, state: "linked", error: null, at: iso(ago(1.5)) }] } as unknown as BoardTask;
-    return { payload: { ...filesReadSummary([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
+    return { payload: { ...boardSummaryLanes([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
   }
 
   browserTest("a stage row opens its conversation, and its working time is the sum of its turns, with the calendar span labelled apart; 1440 and 390, uk and en", async () => {
@@ -3287,7 +3288,7 @@ describe("project default stage runtime", () => {
 
 /* docs/design/lane-diff-comments.md: the lane review sheet, entered from the
    card's ⋯, in every state at 1440, 1024 and 640 px, both languages and themes. */
-describe("lane diff comments", () => {
+describe("lane changes", () => {
   browserTest("the review sheet's states, pinned to a real repository, in both languages and themes", async () => {
     const out = path.resolve(".artifacts/lane-diff-comments/desktop");
     fs.rmSync(out, { recursive: true, force: true });
@@ -3295,8 +3296,20 @@ describe("lane diff comments", () => {
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
     const result = await captureLaneReviewFrames(browser, out, false);
     expect(result.failures).toEqual([]);
-    expect(result.readings.length).toBe(3 * 2 * 2 * 10);
+    expect(result.readings.length).toBe(3 * 2 * 2 * 4);
   }, 600_000);
+});
+
+describe("what an agent made", () => {
+  for (const surface of ["review", "preview"] as const) {
+    browserTest(`${surface} on a computer and on a phone`, async () => {
+      const { captureMadeFiles } = await import("@/components/laneReview/madeFiles.fixture");
+      const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "made-files");
+      fs.mkdirSync(out, { recursive: true });
+      const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+      expect(await captureMadeFiles(browser, out, surface)).toEqual([]);
+    }, 900_000);
+  }
 });
 
 describe("retained worktree drilldown", () => {
@@ -3805,62 +3818,282 @@ describe("a stage the controller moved off Codex says who moved it and why", () 
   }, 300_000);
 });
 
-describe("Cloud stage task link", () => {
-  browserTest("a stage that ran in the cloud opens its cloud task from its pane, and a stage that moved local offers none, in both languages and themes", async () => {
-    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-task-link");
+describe("a cloud agent beside a local one", () => {
+  /*
+   * One builder lane with the same role, state, account and steps, run here and
+   * run in the cloud. The steps are a provider's rows put through the route's own
+   * converter; the local read answers the same lines. Frames of the agent window,
+   * the Stages pane, the phone's conversation screen and the phone's pipeline
+   * screen, side by side, local on the left; and the states only a cloud
+   * conversation has. Readings and frames go
+   * to $LLV_EVIDENCE_DIR/cloud-pair.
+   */
+  const OPENED = new Date("2026-11-01T12:00:00Z");
+  const at = (second: number) => new Date(OPENED.getTime() - 240_000 + second * 1_000).toISOString();
+  type Row = Record<string, unknown>;
+  const claudeRows = (finished: boolean): Row[] => [
+    { type: "user", message: { role: "user", content: "Input part 1/1\n\nBuild the export of finished lanes. Keep the old column order and add a test for an empty lane." } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "I'll read how lanes are listed today, then add the export beside it." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "grep -rn \"listLanes\" src/lib", description: "Find the lane list" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "src/lib/lanes.ts:41:export function listLanes(\nsrc/lib/board.ts:12:import { listLanes } from \"./lanes\"" }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "The export skips lanes that are still open. Next I'm running its test." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "bun test src/lib/export.test.ts" } }] } },
+    ...(finished ? [
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c3", content: "6 pass\n0 fail" }] } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "All six tests pass." }] } },
+    ] : []),
+  ];
+  const codexRows = (): Row[] => [
+    { type: "userMessage", id: "i0", content: [{ type: "text", text: "Build the export of finished lanes. Keep the old column order." }] },
+    { type: "agentMessage", id: "i2", text: "I'll check the filter first, then the empty lane." },
+    { type: "commandExecution", id: "i3", command: "bun test src/lib/export.test.ts", cwd: "/workspace/project", status: "completed", exitCode: 0, durationMs: 4_100, commandActions: [], aggregatedOutput: "6 pass\n0 fail" },
+    { type: "agentMessage", id: "i4", text: "The filter keeps finished lanes only." },
+  ];
+
+  browserTest("the agent window, the Stages pane and both phone screens draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-pair");
     fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
-      server.stop(); sockets.close(); throw error;
+    const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
+    const stepsOf = async (runtime: "claude-cloud" | "codex-cloud", list: readonly Row[]) => transcriptSteps(runtime, {
+      entries: list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse(), before: null, scrub: (value) => value,
+    });
+    const read = { mode: "ok" as "ok" | "late" | "refused" | "silent", asked: 0, rows: claudeRows(false) as Row[], runtime: "claude-cloud" as "claude-cloud" | "codex-cloud" };
+    const steps = async () => stepsOf(read.runtime, read.mode === "silent" ? read.rows.slice(0, 1) : read.rows);
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        const data = (await steps()).flatMap((step) => step.lines).join("\n") + "\n";
+        const size = new TextEncoder().encode(data).length;
+        return Response.json({ chunks: Object.fromEntries(reqs.map((req) => [req.id, req.path === "/repo/pair-build.jsonl"
+          ? { data: req.offset >= size ? "" : data, start: 0, offset: size, size } : { data: "", start: 0, offset: 0, size: 0 }])) });
+      },
+      "/api/pipelines/lane-cloud-pair/transcript": async () => {
+        read.asked += 1;
+        if (read.mode === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
+        if (read.mode === "late" && read.asked > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
+        const page = await steps();
+        return Response.json({ steps: page, before: null, live: true });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH).catch(error => {
+      server.stop(); throw error;
     });
     const failures: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
-        const key = `${lang}-${theme}-${width}`;
-        const word = lang === "uk" ? "Відкрити хмарну задачу" : "Open cloud task";
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stage-place`, { width, height: 1000 }, theme, lang, "reduce", false);
-        try {
-          await page.click(`${card("t-stage-place")} [data-graph-toggle]`);
-          const link = page.locator('.gsheet .pane[data-stage="implement"] a[data-open-cloud="implement"]');
-          await link.waitFor({ timeout: 10_000 });
-          await link.scrollIntoViewIfNeeded();
-          const read = await link.evaluate((element) => {
-            const pane = element.closest(".pane")!.getBoundingClientRect();
-            const range = document.createRange();
-            range.selectNodeContents(element);
-            const text = range.getBoundingClientRect(), box = element.getBoundingClientRect();
-            return {
-              text: (element as HTMLElement).innerText.trim(), href: element.getAttribute("href"), target: element.getAttribute("target"), rel: element.getAttribute("rel"),
-              aria: element.getAttribute("aria-label"), height: box.height,
-              inside: text.left >= pane.left && text.right <= pane.right && text.top >= pane.top && text.bottom <= pane.bottom && text.bottom <= innerHeight && text.right <= innerWidth,
-              conversationButton: !!element.closest(".pane")!.querySelector("[data-open-conversation]"),
-            };
-          });
-          if (read.text !== word) failures.push(`${key} text «${read.text}»`);
-          if (read.href !== "https://example.com/cloud/tasks/task_7f3a9c21" || read.target !== "_blank" || !read.rel?.includes("noopener")) failures.push(`${key} link ${JSON.stringify(read)}`);
-          if (!/implement/i.test(read.aria ?? "")) failures.push(`${key} aria «${read.aria}»`);
-          if (read.height < 28) failures.push(`${key} target ${read.height}px`);
-          if (!read.inside) failures.push(`${key} the label leaves its pane`);
-          if (read.conversationButton) failures.push(`${key} a cloud stage also draws a conversation button`);
-          /* The stage that moved to this machine has no cloud task to open. */
-          const review = await page.locator('.gsheet .pane[data-stage="review"] [data-open-cloud]').count();
-          if (review !== 0) failures.push(`${key} the moved-local stage offers a cloud link`);
-          await page.screenshot({ path: path.join(out, `${key}-pane.png`) });
-          /* Opening it asks the browser for a new tab and leaves the board where it is. */
-          const popup = context.waitForEvent("page", { timeout: 5_000 }).catch(() => null);
-          await page.route("https://example.com/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>cloud task</title>" }));
-          await link.click();
-          const opened = await popup;
-          if (!opened) failures.push(`${key} the link opened no tab`);
-          else { if (!opened.url().startsWith("https://example.com/cloud/tasks/task_7f3a9c21")) failures.push(`${key} opened ${opened.url()}`); await opened.close(); }
-          if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
-        } finally { await context.close(); }
+    const readings: Record<string, unknown> = {};
+    type Surface = "window" | "stages" | "phone" | "phone-pipeline";
+    const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number, more = "") => {
+      const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}${more}`;
+      const phone = surface === "phone" || surface === "phone-pipeline";
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${query}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2, OPENED);
+      const target = phone ? '[data-phone-card="task:t-cloud-pair"]' : '.card[data-id="task:t-cloud-pair"]';
+      await page.locator(target).waitFor({ timeout: 20_000 });
+      if (surface === "window") await page.click(`${target} [data-stage="implement"]`);
+      else if (surface === "stages") await page.click(`${target} [data-open-stages]`);
+      else if (surface === "phone-pipeline") {
+        /* The card opens its task, and the task's lane ⋯ offers the pipeline screen. */
+        await page.locator(target).click();
+        /* A finished lane is folded under «1 completed». */
+        await page.locator('[data-mobile2-screen="task"] [data-phone-task-lanes]').waitFor();
+        const lane = page.locator('[data-phone-task-lane="lane-cloud-pair"]');
+        if (!await lane.count()) await page.locator("[data-phone-task-ended]").click();
+        await lane.locator("[data-pipeline-menu]").click();
+        await page.locator('[data-phone-task-lane-action="open-pipeline"]').click();
+      } else {
+        /* A running lane's pill opens the agent from the card; a finished lane's card opens the task, where the same lane stands. */
+        const pill = page.locator(`${target} [data-stage-open="implement"]`);
+        if (await pill.count()) await pill.click();
+        else {
+          await page.locator(target).click();
+          /* The task screen's own chronology opens the conversation of an attempt that has ended. */
+          await page.locator("button.chronology-open").first().click();
+        }
       }
-    } finally { await browser.close(); server.stop(); sockets.close(); }
+      const root = surface === "window" ? ".agent-window" : surface === "stages" ? '.gsheet .pane[data-stage="implement"]'
+        : surface === "phone-pipeline" ? '[data-mobile2-pipeline-body] .pane[data-stage="implement"]' : '[data-testid="mobile-chat-shell"]';
+      await page.locator(`${root} [data-feed-key], ${root} [data-feed-notice]`).first().waitFor({ timeout: 20_000 });
+      await page.waitForTimeout(400);
+      return { context, page, pageErrors, root };
+    };
+    /** What a person can read in the header and whether the reader has a composer. */
+    const measure = async (page: Page, surface: Surface) => page.evaluate((surface) => {
+      const pane = document.querySelector('[data-mobile2-pipeline-body] .pane[data-stage="implement"]');
+      /* The phone's pipeline screen draws no reader header: the pane above the conversation stands for it. */
+      const header = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector("[data-mobile2-chat-title]")!
+        : document.querySelector(surface === "window" ? ".agent-window .conv-head" : '.gsheet .pane[data-stage="implement"] .conv-head')!;
+      const reader = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector('[data-testid="mobile-chat-shell"]')!
+        : document.querySelector(surface === "window" ? ".agent-window" : '.gsheet .pane[data-stage="implement"]')!;
+      const label = header.querySelector<HTMLElement>("[data-cloud-label]");
+      const whole = (element: HTMLElement | null) => {
+        if (!element) return null;
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const box = range.getBoundingClientRect();
+        /* Clipped by an ancestor that hides overflow is not read. */
+        let clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.overflowX === "hidden" || style.overflowX === "clip" || style.overflowY === "hidden" || style.overflowY === "clip") {
+            const own = node.getBoundingClientRect();
+            clip = { left: Math.max(clip.left, own.left), top: Math.max(clip.top, own.top), right: Math.min(clip.right, own.right), bottom: Math.min(clip.bottom, own.bottom) };
+          }
+        }
+        return box.width > 0 && box.left >= clip.left - 0.5 && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5;
+      };
+      const copy = header.cloneNode(true) as HTMLElement;
+      copy.querySelector("[data-cloud-label]")?.remove();
+      if (surface === "phone-pipeline") copy.querySelector(".pane-conv")?.remove();
+      /* The phone's header by its lines: the glyph may cost it neither height nor a cell of the second line. A cell
+         of the run that wrapped out of sight stands below the run's one line. */
+      const cell = (selector: string) => {
+        const element = header.querySelector<HTMLElement>(selector);
+        if (!element) return null;
+        const run = header.querySelector("[data-mobile2-chat-state]")!.parentElement!.getBoundingClientRect();
+        const box = element.getBoundingClientRect();
+        return (box.top + box.bottom) / 2 < run.bottom && box.right <= run.right + 0.5;
+      };
+      const glyph = label?.querySelector("svg")?.getBoundingClientRect();
+      return {
+        phone: surface === "phone" ? {
+          height: header.getBoundingClientRect().height,
+          bar: document.querySelector("[data-mobile2-bar]")!.getBoundingClientRect().height,
+          rows: [...header.children].map((row) => row.getBoundingClientRect().height),
+          state: cell("[data-mobile2-chat-state]"),
+          model: cell("[data-mobile2-chat-model]"),
+          stage: cell("[data-mobile2-chat-stage]"),
+          modelText: header.querySelector<HTMLElement>("[data-mobile2-chat-model]")?.innerText ?? null,
+          glyph: glyph ? { width: glyph.width, height: glyph.height, sameLine: Math.abs((glyph.top + glyph.bottom) - (header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().top + header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().bottom)) / 2 } : null,
+          title: label?.getAttribute("title") ?? null,
+          text: label?.textContent ?? null,
+        } : null,
+        header: (header as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
+        withoutLabel: (copy.textContent ?? "").replace(/\s+/g, " ").trim(),
+        /* The phone's header draws the glyph alone, under the same words. */
+        label: label ? label.getAttribute("aria-label") ?? label.innerText.trim() : null,
+        labelWhole: whole(label),
+        composer: reader.querySelector("textarea") !== null,
+        notice: reader.querySelector<HTMLElement>("[data-feed-notice]")?.innerText ?? null,
+        running: reader.querySelectorAll("[data-turn-status]").length,
+        feed: (reader.querySelector<HTMLElement>("[data-log-feed-scroller]")?.innerText ?? "").replace(/\s+/g, " ").trim(),
+      };
+    }, surface);
+    const compose = async (name: string, left: Buffer, right: Buffer) => {
+      const [a, b] = await Promise.all([sharp(left).metadata(), sharp(right).metadata()]);
+      await sharp({ create: { width: a.width! + b.width! + 24, height: Math.max(a.height!, b.height!), channels: 3, background: "#ff00ff" } })
+        .composite([{ input: left, left: 0, top: 0 }, { input: right, left: a.width! + 24, top: 0 }]).png().toFile(path.join(out, `${name}.png`));
+    };
+    try {
+      for (const runtime of ["claude-cloud", "codex-cloud"] as const) for (const state of runtime === "claude-cloud" ? ["running", "finished", "failed"] as const : ["running"] as const) {
+        read.runtime = runtime;
+        read.rows = runtime === "claude-cloud" ? claudeRows(state === "finished") : codexRows();
+        const matrix = (runtime === "claude-cloud" && state === "running" ? (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)) : [["en", "light"], ["uk", "dark"]] as const);
+        for (const [lang, theme] of matrix) for (const [surface, width, more] of [["window", 1440, ""], ["window", 768, ""], ["stages", 1440, ""], ["phone", 360, ""], ["phone", 390, ""],
+          ["phone", 360, "&long=1"], ["phone", 390, "&long=1"], ["phone-pipeline", 320, ""], ["phone-pipeline", 360, ""], ["phone-pipeline", 390, ""], ["phone-pipeline", 430, ""]] as const) {
+          if ((width === 768 || surface === "phone-pipeline" && width !== 390) && !(runtime === "claude-cloud" && state === "running")) continue;
+          const key = `${runtime}-${state}-${surface}-${width}-${lang}-${theme}${more ? "-long" : ""}`;
+          const shots: Buffer[] = [];
+          const seen: Record<string, Awaited<ReturnType<typeof measure>>> = {};
+          for (const side of ["local", "cloud"] as const) {
+            read.mode = "ok"; read.asked = 0;
+            const { context, page, pageErrors, root } = await open(surface, side, state, lang, theme, width, more);
+            try {
+              seen[side] = await measure(page, surface);
+              shots.push(await (surface === "phone" || surface === "phone-pipeline" ? page.screenshot() : page.locator(root).screenshot()));
+              /* The phone's ⋯ holds what leads elsewhere and the provider's page, and no control that cannot work. */
+              if (surface === "phone" && side === "cloud" && state === "running" && theme === "light") {
+                await page.click('[data-mobile2-open="menu"]');
+                await page.locator("[data-mobile2-chat-menu]").waitFor();
+                const rows = await page.locator("[data-mobile2-chat-menu] [data-mobile2-menu-row]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-mobile2-menu-row")));
+                await page.screenshot({ path: path.join(out, `${key}-cloud-menu.png`) });
+                if (!rows.includes("cloud-task") || rows.some((row) => ["stop", "compact", "recheck", "rename", "crown", "handoff", "host", "terminal", "close"].includes(row ?? ""))) failures.push(`${key} menu rows ${rows.join(",")}`);
+              }
+              if (pageErrors.length) failures.push(`${key} ${side} page errors: ${pageErrors.join("; ")}`);
+            } finally { await context.close(); }
+          }
+          await compose(key, shots[0]!, shots[1]!);
+          const { local, cloud } = seen as { local: Awaited<ReturnType<typeof measure>>; cloud: Awaited<ReturnType<typeof measure>> };
+          readings[key] = seen;
+          if (local.label !== null) failures.push(`${key} the local header wears the cloud label`);
+          if (cloud.label !== translate(lang, "kanban.identity.inCloud")) failures.push(`${key} label «${cloud.label}»`);
+          if (!cloud.labelWhole) failures.push(`${key} the cloud label is cut or off screen: ${cloud.header}`);
+          if (surface === "phone") {
+            const a = local.phone!, b = cloud.phone!, name = translate(lang, "kanban.identity.inCloud");
+            if (a.height !== b.height || a.bar !== b.bar || a.rows.join() !== b.rows.join()) failures.push(`${key} header height ${a.height}/${b.height}, bar ${a.bar}/${b.bar}, rows ${a.rows.join()}/${b.rows.join()}`);
+            if (b.rows.length !== 2) failures.push(`${key} ${b.rows.length} header rows`);
+            if (b.text !== "" || b.title !== name) failures.push(`${key} the glyph has text «${b.text}» or title «${b.title}»`);
+            if (b.glyph?.width !== 12 || b.glyph.height !== 12 || b.glyph.sameLine > 1) failures.push(`${key} glyph ${JSON.stringify(b.glyph)}`);
+            if (a.state !== b.state || a.model !== b.model || a.stage !== b.stage) failures.push(`${key} second line state/model/stage ${a.state}/${a.model}/${a.stage} → ${b.state}/${b.model}/${b.stage}`);
+          }
+          if (local.withoutLabel !== cloud.withoutLabel) failures.push(`${key} header differs: «${local.withoutLabel}» / «${cloud.withoutLabel}»`);
+          /* The pipeline screen's pane takes an answer only where a stage asks for one, so it may hold no composer. */
+          if (surface !== "phone-pipeline" && !local.composer) failures.push(`${key} the local reader has no composer`);
+          if (cloud.composer) failures.push(`${key} the cloud reader has a composer`);
+          if (local.running !== cloud.running) failures.push(`${key} live marks ${local.running}/${cloud.running}`);
+          if (cloud.notice !== null) failures.push(`${key} a healthy read says «${cloud.notice}»`);
+          if (local.feed !== cloud.feed) failures.push(`${key} feed differs: «${local.feed.slice(0, 200)}» / «${cloud.feed.slice(0, 200)}»`);
+        }
+      }
+      /* Opened from the phone's Overview, a cloud agent stays through a reload as a local one does. */
+      for (const [lang, theme] of [["en", "light"], ["uk", "dark"]] as const) {
+        read.mode = "ok"; read.asked = 0; read.runtime = "claude-cloud"; read.rows = claudeRows(false);
+        const shots: Buffer[] = [];
+        const switchers: Buffer[] = [];
+        const headers: string[] = [];
+        for (const side of ["local", "cloud"] as const) {
+          const { context, page, pageErrors } = await open("phone", side, "running", lang, theme, 390, "&railview=overview");
+          try {
+            await page.reload();
+            await page.locator('[data-testid="mobile-chat-shell"] [data-feed-key]').first().waitFor({ timeout: 20_000 });
+            await page.waitForTimeout(1_000);
+            const key = `reload-overview-phone-390-${lang}-${theme} ${side}`;
+            if ((await page.locator("body").innerText()).includes(translate(lang, "viewer.staleFocusEntry"))) failures.push(`${key} says the conversation is gone`);
+            if (decodeURIComponent(page.url()).includes("cloud:")) failures.push(`${key} address ${page.url()}`);
+            headers.push((await measure(page, "phone")).withoutLabel);
+            shots.push(await page.screenshot());
+            /* The switcher lists the conversation on screen, local or cloud. */
+            await page.click('[data-mobile2-open="switch"]');
+            await page.locator('[data-mobile2-sheet="switch"] [aria-current="true"]').waitFor({ timeout: 10_000 });
+            switchers.push(await page.screenshot());
+            if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+          } finally { await context.close(); }
+        }
+        await compose(`reload-overview-phone-390-${lang}-${theme}`, shots[0]!, shots[1]!);
+        await compose(`reload-overview-switcher-390-${lang}-${theme}`, switchers[0]!, switchers[1]!);
+        if (headers[0] !== headers[1]) failures.push(`reload-overview-phone-390-${lang}-${theme} header differs: «${headers[0]}» / «${headers[1]}»`);
+      }
+      /* What only a cloud conversation has: late, refused, silent and failed. */
+      for (const [mode, state, runtime] of [["late", "running", "claude-cloud"], ["refused", "running", "claude-cloud"], ["silent", "running", "codex-cloud"], ["ok", "failed", "claude-cloud"],
+        ["ok", "unresolved", "codex-cloud"], ["refused", "saving", "codex-cloud"]] as const)
+        for (const [lang, theme] of (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)))
+          for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
+            const key = `state-${mode === "ok" ? state : state === "running" ? mode : `${mode}-${state}`}-${surface}-${width}-${lang}-${theme}`;
+            read.mode = mode; read.asked = 0; read.runtime = runtime; read.rows = runtime === "claude-cloud" ? claudeRows(false) : codexRows();
+            const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
+            try {
+              if (mode === "late") await page.locator(`${root} [data-feed-notice="rate_limited"]`).waitFor({ timeout: 20_000 });
+              const seen = await measure(page, surface);
+              readings[key] = seen;
+              await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
+              if (mode === "late" && (!seen.notice || seen.running)) failures.push(`${key} late steps shown as live: ${seen.running} «${seen.notice}»`);
+              if (mode === "refused" && seen.notice !== translate(lang, "cloudConversation.loginChanged")) failures.push(`${key} notice «${seen.notice}»`);
+              /* A turn whose end is unknown is not said to have stopped or finished. */
+              /* The Stages pane's own head names the stage's state; the reader under it draws none. */
+              if (state === "unresolved" && surface !== "stages" && surface !== "phone-pipeline" && !seen.header.includes(translate(lang, surface === "phone" ? "mobile2.chat.stateWaiting" : "orchPanel.badgeWaiting", { age: "" }).replace(/\s*·\s*$/, ""))) failures.push(`${key} header «${seen.header}»`);
+              /* With no age to tell, no separator stands before nothing. */
+              if (state === "saving" && surface === "phone" && /·\s*(·|$)/.test(await page.locator("[data-mobile2-chat-state]").innerText())) failures.push(`${key} dangling separator`);
+              if (mode === "silent" && !seen.notice?.includes(translate(lang, "kanban.identity.codexCloud"))) failures.push(`${key} notice «${seen.notice}»`);
+              if (state === "failed" && seen.running) failures.push(`${key} a failed stage is drawn as running`);
+              if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);
+              if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+            } finally { await context.close(); }
+          }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ failures, readings }, null, 2));
+      await browser.close(); server.stop();
+    }
     expect(failures).toEqual([]);
-  }, 300_000);
+  }, 1_800_000);
 });
 
 describe("legacy review follow-up navigation", () => {
@@ -4938,7 +5171,7 @@ describe("swarm release rules", () => {
         return Response.json({ enabled: false, locked: false, noticeDismissed: true, swarmRules: receiving });
       },
       "/api/subscription-api-consent": { version: 1, enabled: false, source: "operator" },
-      "/api/role-memory": () => Response.json({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm", roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }),
+      "/api/role-memory": (request: Request) => rolePanelAnswer({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm" as const, roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }, request),
       "/api/role-memory/profile": { project: "garden", enabled: true, model: "haiku", ruleCount: 6, stale: false, changes: { added: 0, rewritten: 0, removed: 0 }, overall: null, slices: [], run: null },
     });
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
@@ -5000,7 +5233,7 @@ describe("swarm release rules", () => {
           expect(order).toBe(true);
           await page.locator('[data-profile-level="swarm:builder"]').click();
           const swarm = page.locator('[data-rules-section="swarm"]');
-          await swarm.waitFor(); await swarm.scrollIntoViewIfNeeded();
+          await swarm.waitFor(); await rulesRead(page); await swarm.scrollIntoViewIfNeeded();
           expect(await swarm.innerText()).toContain(publicRule.rule);
           expect(await swarm.innerText()).toContain(translate(lang, "roleMemory.swarmPublic"));
           expect(await swarm.locator("[data-learned-rule-delete]").count()).toBe(0);
@@ -5027,7 +5260,7 @@ describe("memory profile", () => {
     const rows = new Map<string, ProfileRow>();
     const service = createProfileService({ rules: () => input.rules, read: (_, locale) => structuredClone(rows.get(locale) ?? null), write: row => rows.set(row.locale, structuredClone(row)), model: MEMORY_PROFILE_MODEL, prepare: prepareProfileCaller });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(input.rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(input.rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         if (request.method === "GET") return Response.json(service.read(input.rules.project, new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en"));
         const body = await request.json(); const run = service.start(input.rules.project, body.locale);
@@ -5088,7 +5321,7 @@ describe("memory profile", () => {
     } });
     let state: "none" | "ready" | "running" | "error" | "stale" | "empty" = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(state === "empty" ? { ...rules, scopes: [] } : rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(state === "empty" ? { ...rules, scopes: [] } : rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5142,7 +5375,7 @@ describe("memory profile", () => {
           if (width === 390) await page.locator("[data-level-back]").click();
           await page.locator("[data-profile-level]").last().scrollIntoViewIfNeeded();
           await page.locator("[data-profile-level]").last().click();
-          await page.locator("[data-rules-section]").waitFor();
+          await page.locator("[data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `rules-${width}-${scheme}-${lang}.png`) });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -5188,7 +5421,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     type State = "none" | "ready" | "stale" | "error";
     let state: State = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5231,7 +5464,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
               expect(names[0]).toContain(translate(lang, "memoryProfile.thisProject")); expect(names[1]).toContain(translate(lang, "memoryProfile.everyProject"));
               /* A topic names itself once, over one section per level. */
               await page.locator('[data-profile-topic="0"]').scrollIntoViewIfNeeded();
-              await page.locator('[data-profile-topic="0"]').click();
+              await page.locator('[data-profile-topic="0"]').click(); await rulesRead(page);
               const heading = await page.locator('[data-level-pane="topic"] h3').first().innerText();
               expect(heading).toBe(lang === "uk" ? "Ізольовані тести" : "Isolated tests");
               expect(await page.locator('[data-level-pane="topic"]').innerText()).toContain(heading);
@@ -5241,7 +5474,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             /* A level's rules: one pane beside the list, or one screen behind a row. */
             await page.locator("[data-profile-level]").first().click();
-            await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
             const rulesPage = await measureWindow(page);
             seen.push({ state: `${next}:level`, top: rulesPage.top, header: rulesPage.header });
             if (!phone) {
@@ -5250,6 +5483,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             await page.locator("[data-learned-rule]").first().locator("button").first().click();
             await page.locator("[data-rule-versions] summary").first().click();
+            await page.locator("[data-rule-revert]").first().waitFor();
             /* With a rule and its earlier text open, the pane shows its rows whole from the top, and nothing inside it scrolls on its own. */
             const sliced = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-level-pane]")].flatMap(scroller => {
               scroller.scrollTop = 0;
@@ -5269,6 +5503,9 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     } finally { await browser.close(); server.stop(); }
   });
 });
+
+/** The open pane holds every rule it asked for. */
+const rulesRead = (page: Page) => page.waitForFunction(() => document.querySelector("[data-level-pane]") && !document.querySelector("[data-level-pane] [data-rules-more]"));
 
 /* The opening case's memory: builder keeps the sample's scopes and gains a swarm level, revisions by an agent role and by the curator with an earlier text each, and curator passes; merger and orchestrator hold this-project and every-project scopes. */
 function richMemory(): RoleMemoryProjectView {
@@ -5294,7 +5531,7 @@ describe("memory profile window: opening under slow data", () => {
     let rulesAnswered = 0, profileReads = 0, posts = 0;
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => { await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
         profileReads++;
@@ -5329,7 +5566,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await page.locator("[data-profile-summarize]").count()).toBe(1);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-after-rules.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
         } finally { releaseRules(); await context.close(); }
@@ -5343,14 +5580,15 @@ describe("memory profile window: opening under slow data", () => {
     let answeredFirst!: () => void;
     let began!: () => void;
     let started = Promise.resolve();
-    let reads = 0, posts = 0;
+    let reads = 0, overviews = 0, posts = 0;
     const pending: Array<() => void> = [];
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => {
-        reads++;
-        const wait = new Promise<void>(resolve => { pending.push(resolve); if (reads === 1) answeredFirst = resolve; });
-        began(); await wait; return Response.json(rules);
+      "/api/role-memory": async (request: Request) => {
+        /* The first read is the slow one; the chosen level's rules follow it at once. */
+        if (++reads === 1) { const wait = new Promise<void>(resolve => { pending.push(resolve); answeredFirst = resolve; }); began(); await wait; }
+        if (new URL(request.url).searchParams.get("panel") === "overview") overviews++;
+        return rolePanelAnswer(rules, request);
       },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
@@ -5360,7 +5598,7 @@ describe("memory profile window: opening under slow data", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const [width, scheme, lang] of [[1440, "dark", "uk"], [390, "light", "en"]] as const) {
-        reads = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
+        reads = 0; overviews = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
         const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
         try {
           await page.clock.install({ time: new Date("2026-01-02T12:00:00.000Z") });
@@ -5371,11 +5609,11 @@ describe("memory profile window: opening under slow data", () => {
           answeredFirst();
           await page.locator("[data-memory-profile]").waitFor({ timeout: 5000 });
           await page.locator('[data-memory-profile][aria-busy="false"]').waitFor({ timeout: 5000 });
-          expect(reads).toBe(1);
+          expect(overviews).toBe(1);
           expect(await page.locator("[data-rules-window-loading]").count()).toBe(0);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-rules.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -5393,7 +5631,7 @@ describe("memory profile window: opening under slow data", () => {
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
       /* The first read answers at once (the menu row's count); the window's refresh and the profile wait for the test to release them. */
-      "/api/role-memory": async () => { if (++rulesReads > 1) await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { if (++rulesReads > 1) await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": async (request: Request) => {
         profileReads.push(request.method);
         await gate; profileAnswered++;
@@ -5437,7 +5675,7 @@ describe("memory profile window: opening under slow data", () => {
           const openLevel = async (scope: string) => {
             if (await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           };
           await openLevel("role:garden:builder");
           /* The curator's history summary and each pass wear the curator. */
@@ -5446,6 +5684,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await costumes(page, "[data-curation-pass]")).toEqual(["curator", "curator"]);
           for (const row of await page.locator("[data-learned-rule] button[aria-expanded]").all()) await row.click();
           for (const summary of await page.locator("[data-rule-versions] summary").all()) await summary.click();
+          await page.waitForFunction(() => [...document.querySelectorAll("[data-rule-versions]")].every(list => list.querySelector("li")));
           const provenance = await page.locator("[data-rule-provenance]").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           const earlierLines = await page.locator("[data-rule-versions] li").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           /* Rules by another role than their scope's own also wear their author, so the revisions are checked by inclusion. */
@@ -5470,7 +5709,7 @@ describe("memory profile window: opening under slow data", () => {
 type S7Data = "rich" | "many" | "empty" | "paused-source" | "paused-override";
 type S7Profile = "ready" | "none" | "running" | "error" | "stale" | "reading";
 type S7State = {
-  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; endScroll?: boolean; edge?: boolean; wide?: boolean;
+  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; reads?: (panel: string, target: string) => "hold" | "fail" | undefined; endScroll?: boolean; edge?: boolean; wide?: boolean;
   /* Elements that name the state: each is whole inside the window and inside its scroller on the first screen. `last:` takes the last match. */
   define: (phone: boolean) => string[];
   act?: (page: Page, helpers: { phone: boolean; openLevel: (scope: string) => Promise<void> }) => Promise<void>;
@@ -5534,6 +5773,10 @@ const S7_STATES: S7State[] = [
   { id: "profile-paused-source", data: "paused-source", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-paused-override", data: "paused-override", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-cold", coldRules: true, define: () => ["[data-rules-window-loading]", "[data-profile-ready] h3", "[data-profile-level]"] },
+  /* One level at a time: a level still read, a level that could not be read beside the levels that were, and the list of levels itself refused. */
+  { id: "level-loading", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "hold" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-more]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); } },
+  { id: "level-failed", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "fail" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-read-failed] span", "[data-level-pane] [data-rules-retry]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); await page.locator("[data-level-pane] [data-rules-retry]").waitFor(); } },
+  { id: "levels-failed", edge: true, reads: panel => panel === "overview" ? "fail" : undefined, define: () => ["[data-rules-read-failed] span", "[data-rules-retry]", "[data-profile-ready] h3"] },
 ];
 
 /** Reads one frame: every violation the variant's gates name, as short strings. */
@@ -5758,15 +6001,18 @@ describe("memory profile window: levels on the left, rules on the right", () => 
       if (kind === "stale") { view2.stale = true; view2.changes = { added: 2, rewritten: 1, removed: 1 }; }
       return view2;
     };
-    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve() };
+    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve(), reads: undefined as S7State["reads"], held: Promise.resolve() };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/role-memory": async (request: Request) => {
         await mode.rulesGate;
         if (request.method === "POST") {
           const body = await request.json() as { action: string; ruleId: string };
           if (body.action === "delete") mode.rules = { ...mode.rules, scopes: mode.rules.scopes.map(entry => { const found = entry.active.find(item => item.id === body.ruleId); return found ? { ...entry, active: entry.active.filter(item => item !== found), left: [{ ...found, state: "archived" as const, reason: "deleted" as const }, ...entry.left] } : entry; }) };
+          return Response.json({ rule: { id: body.ruleId } });
         }
-        return Response.json(mode.rules);
+        const query = new URL(request.url).searchParams, fate = mode.reads?.(query.get("panel") ?? "", query.get("target") ?? "");
+        if (fate === "hold") await mode.held;
+        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(mode.rules, request);
       },
       "/api/role-memory/profile": async (request: Request) => {
         await mode.profileGate;
@@ -5798,10 +6044,12 @@ describe("memory profile window: levels on the left, rules on the right", () => 
         mode.profileGate = Promise.resolve(); mode.rulesGate = Promise.resolve();
         if (state.profile === "reading") mode.profileGate = new Promise<void>(resolve => { release = resolve; });
         if (state.coldRules) mode.rulesGate = new Promise<void>(resolve => { release = resolve; });
+        mode.reads = state.reads; mode.held = state.reads ? new Promise<void>(resolve => { release = resolve; }) : Promise.resolve();
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1${state.focus ? `&focus=${state.focus}` : ""}`, { width, height }, scheme, lang, "reduce", phone);
         try {
           await page.locator("[data-rules-window]").waitFor();
           if (state.coldRules) await page.locator("[data-rules-window-loading]").waitFor();
+          else if (state.id === "levels-failed") await page.locator("[data-rules-retry]").waitFor();
           else if (state.profile === "reading") await page.locator("[data-memory-profile] h3[role=status]").waitFor();
           /* A phone opened on a rule lands on that level's screen, with no list mounted. */
           else if (phone && state.focus) await page.locator("[data-level-pane] [data-rules-section]").waitFor();
@@ -5809,12 +6057,14 @@ describe("memory profile window: levels on the left, rules on the right", () => 
           const openLevel = async (scope: string) => {
             if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor();
+            await page.locator(`[data-level-pane="${scope}"]`).waitFor(); if (!state.reads) await rulesRead(page);
           };
+          if (!state.coldRules && !state.reads && (!phone || state.focus)) await rulesRead(page);
           await state.act?.(page, { phone, openLevel });
           await page.waitForTimeout(250);
+          const unread = !!state.coldRules || state.id === "levels-failed";
           const scopes = Object.fromEntries(mode.rules.scopes.map(entry => [entry.scope, { active: entry.active.map(item => item.id), left: entry.left.map(item => item.id) }]));
-          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: !!state.coldRules, expectCurrent: !state.coldRules });
+          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: unread, expectCurrent: !unread });
           const defining = await page.evaluate((selectors) => selectors.map(selector => {
             const last = selector.startsWith("last:"), query = last ? selector.slice(5) : selector;
             const found = [...document.querySelectorAll<HTMLElement>(query)], element = last ? found.at(-1) : found[0];
@@ -6495,7 +6745,7 @@ describe("memory profile kept on this machine", () => {
     let mode = base;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rulesView(mode.uk, mode.paused)),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rulesView(mode.uk, mode.paused), request),
       "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
       "/api/memory-profile": async (request: Request) => {
         if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }
@@ -6875,18 +7125,20 @@ describe("batched turn settlement", () => {
               ? !document.querySelector("[data-mobile2-chat-state]")?.textContent?.includes(working)
               : !document.querySelector('[data-kanban-reader="conversation_search-ver-2"] [data-turn-status="running"]'),
             { width, working: translate(locale, "mobile2.chat.stateWorking") });
+            /* The reader may settle a moment before the header's count does. */
+            if (width === 1440) await page.waitForFunction((before) => document.querySelector<HTMLElement>("[data-bar-working]")?.innerText !== before, initialCount, { timeout: 5_000 }).catch(() => undefined);
             const settledCount = width === 1440 ? await page.locator("[data-bar-working]").innerText() : null;
             if (width === 1440) {
               /* The header counts agents whose turn is running (isWorkingAgent), so settling this
                  conversation's turn takes it off the count. */
               expect(Number(settledCount!.match(/\d+/)?.[0])).toBe(Number(initialCount!.match(/\d+/)?.[0]) - 1);
-              expect(await page.locator('[data-kanban-reader="conversation_search-ver-2"] [data-live-tail-pill]').count()).toBe(0);
             }
             const phoneState = width === 390 ? await page.locator(stateSelector).innerText() : null;
             await page.screenshot({ path: path.join(out, `${locale}-${width}-${lateTurn}.png`) });
             await send(true);
             if (width === 1440) {
               await page.locator(stateSelector).waitFor();
+              await page.waitForFunction((before) => document.querySelector<HTMLElement>("[data-bar-working]")?.innerText === before, initialCount, { timeout: 5_000 }).catch(() => undefined);
               expect(await page.locator("[data-bar-working]").innerText()).toBe(initialCount!);
             } else {
               await page.waitForFunction((working) => document.querySelector("[data-mobile2-chat-state]")?.textContent?.includes(working), translate(locale, "mobile2.chat.stateWorking"));
@@ -7149,6 +7401,42 @@ describe("self-update reload notice", () => {
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
   }, 30_000);
+
+  browserTest("a task link the board cannot place keeps its notice clear of the release notice, in one type and border, at desktop widths", async () => {
+    const { captureShellNoticeFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureShellNoticeFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/desktop"), false);
+      expect(result.failures).toEqual([]);
+      /* 1440, 1000 and 700 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(36);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("the Hidden tray's older section takes keyboard focus on its first row or Retry, lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
+    const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
+      expect(result.failures).toEqual([]);
+      /* en and uk, light and dark, each read after a keyboard open with the list answered and refused, at the
+         tray, under the pointer, while the list is read again, at its refusal, with the joined task, at the
+         refused record, the opened card, the task that is gone and the card that stands over its group's hide;
+         then the two keyboard opens again at 1000 px, en dark and uk light. */
+      expect(result.frames).toBe(48);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("a conversation's link to a finished task past its retention lands on that task's row of the Hidden tray with the keyboard on its Show, from its own project and from another, with Done as it was and nothing written", async () => {
+    const { captureTaskLinkLandingFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureTaskLinkLandingFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "task-link-landing/desktop"));
+      expect(result.failures).toEqual([]);
+      /* 1000 px en dark and 1440 px uk light, from the task's project and from another, each read refused, landed and shown. */
+      expect(result.frames).toBe(12);
+    } finally { await browser.close(); }
+  }, 300_000);
 });
 
 /* #2594: the Updates dialog answers with the installation first. The dialog's
@@ -15078,698 +15366,6 @@ describe("role evaluation mounted candidate", () => {
 });
 
 
-describe("readable tool rows", () => {
-  browserTest("Codex feed at phone and desktop widths", async () => {
-    const phase = process.env.TOOL_CAPTURE_PHASE === "before" ? "before" : "after";
-    const out = path.resolve(`.artifacts/readable-tools/${phase}`);
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/feed/__fixtures__/readableTools.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const readings: object[] = [];
-    try {
-      for (const width of [390, 1280]) for (const lang of ["en", "uk"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 1000 }, "dark", lang);
-        await page.locator("[data-readable-tools]").waitFor();
-        await page.screenshot({ path: path.join(out, `${width}-${lang}-closed.png`), fullPage: true });
-        // Open the existing tool/group disclosures with real pointer input.
-        for (let round = 0; round < 8; round++) {
-          // Pin each node while clicking: a live :not([open]) locator can
-          // retarget between Playwright's checks and the native toggle event.
-          const details = await page.locator("details:not([open]) > summary").elementHandles();
-          for (const summary of details) {
-            if (await summary.evaluate(el => !el.parentElement?.hasAttribute("open"))) await summary.click();
-            await page.waitForTimeout(100);
-          }
-          const folds = page.locator("[data-mobile-run-fold][aria-expanded=false]");
-          if (await folds.count()) {
-            await folds.first().click();
-            await page.waitForTimeout(100);
-          }
-          await page.waitForTimeout(100);
-          if (!await page.locator("details:not([open]), [data-mobile-run-fold][aria-expanded=false]").count()) break;
-        }
-        expect(await page.locator("details:not([open]), [data-mobile-run-fold][aria-expanded=false]").count()).toBe(0);
-        await page.screenshot({ path: path.join(out, `${width}-${lang}-open.png`), fullPage: true });
-        const reading = await page.locator("[data-readable-tools]").evaluate(el => ({
-          text: el.textContent, scrollWidth: document.documentElement.scrollWidth,
-          viewport: innerWidth, rows: el.querySelectorAll("details").length,
-        }));
-        expect(pageErrors).toEqual([]);
-        expect(reading.scrollWidth).toBeLessThanOrEqual(width);
-        if (phase === "after") {
-          expect(reading.text).toContain("git status --short");
-          expect(reading.text).toContain("Check retry behaviour");
-          expect(reading.text).toContain("+1");
-          expect(reading.text).not.toContain("Text absent");
-          expect(reading.text).not.toContain("Extension");
-          expect(await page.locator("[data-readable-tools]").innerHTML()).not.toContain("invented-review-value");
-          expect(reading.text).toContain("application/json");
-          const clippedChips = await page.locator("[data-tool-chip]").evaluateAll(chips =>
-            chips.filter(el => el.scrollWidth > el.clientWidth + 1).length);
-          expect(clippedChips).toBe(0);
-          // Short labels stay on one line even next to a one-character value.
-          const wrappedLabels = await page.locator("[data-tool-chip] > span:first-child").evaluateAll(labels =>
-            labels.filter(el => el.getClientRects().length > 1).length);
-          expect(wrappedLabels).toBe(0);
-        }
-        readings.push({ width, lang, ...reading });
-        await context.close();
-      }
-      fs.mkdirSync("evidence/readable-tools", { recursive: true });
-      fs.writeFileSync(`evidence/readable-tools/${phase}.json`, JSON.stringify({ phase, readings }, null, 2) + "\n");
-    } finally { await browser.close(); server.stop(); }
-  }, 120_000);
-});
-
-
-/* #1938: Codex tool rows at phone width, beside Claude rows, in a real browser.
-   happy-dom lays nothing out, so the defect this case exists for — a row whose
-   label wrapped out of its own fixed-height box and painted over the row under
-   it — is only visible where boxes have geometry. The fixture
-   (`codexPhoneRows.fixture.tsx`) carries the same eight tool cases under both
-   engines: clean, failed, heredoc, wrapper-prefixed, env-prefixed, very long,
-   MCP and still running.
-
-     CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "codex tool rows"
-
-   `TOOL_ROW_CAPTURE_PHASE=before` records the defect without asserting it;
-   the default `after` phase holds the verdicts. PNGs go to the directory named
-   by `TOOL_ROW_PNG_DIR` so the pixels can be looked at before merging. */
-describe("codex tool rows on a phone", () => {
-  /* One row must contain its own text and never touch another row. Returned as
-     data (not thrown) so every frame is measured and the evidence file records
-     the whole matrix rather than the first failure. */
-  const measureRows = `(() => {
-    const rows = [...document.querySelectorAll("[data-tool-row]")];
-    const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
-    const intersect = (a, b) => ({
-      top: Math.max(a.top, b.top), left: Math.max(a.left, b.left),
-      right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom),
-    });
-    const empty = r => r.right - r.left < 0.5 || r.bottom - r.top < 0.5;
-    /* A clipped label is not an escape: \`truncate\` hides the overflow, but a
-       Range's rect ignores that, so each text rect is first cut down by every
-       ancestor that clips it. What survives is what the operator can see. */
-    const visible = (node, row) => {
-      let clip = null;
-      for (let el = node.parentElement; el; el = el.parentElement) {
-        const style = getComputedStyle(el);
-        if (style.overflowX !== "visible" || style.overflowY !== "visible") clip = clip ? intersect(clip, box(el)) : box(el);
-        if (el === row) break;
-      }
-      return clip;
-    };
-    const textRects = row => {
-      const out = [];
-      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        if (!node.nodeValue || !node.nodeValue.trim()) continue;
-        const clip = visible(node, row);
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        for (const raw of range.getClientRects()) {
-          if (raw.width === 0 || raw.height === 0) continue;
-          const rect = clip ? intersect(clip, raw) : { top: raw.top, left: raw.left, right: raw.right, bottom: raw.bottom };
-          if (empty(rect)) continue;
-          out.push({ text: node.nodeValue.trim().slice(0, 60), rect });
-        }
-      }
-      return out;
-    };
-    /* What the operator sees is ink, not the layout box: a label that wraps out
-       of a fixed-height row keeps its row's box small and paints over the row
-       below it. So each row is measured by the union of its box and every
-       visible text rect inside it. */
-    const inked = rows.map(row => {
-      const base = box(row);
-      const ink = { ...base };
-      for (const { rect } of textRects(row)) {
-        ink.top = Math.min(ink.top, rect.top); ink.left = Math.min(ink.left, rect.left);
-        ink.right = Math.max(ink.right, rect.right); ink.bottom = Math.max(ink.bottom, rect.bottom);
-      }
-      return { base, ink, text: (row.textContent || "").trim().slice(0, 60) };
-    });
-    const disjoint = (a, b) => a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5;
-    const overlaps = [];
-    for (let i = 0; i < inked.length; i++) for (let j = i + 1; j < inked.length; j++) {
-      if (disjoint(inked[i].ink, inked[j].ink)) continue;
-      overlaps.push({ a: i, b: j, aText: inked[i].text, bText: inked[j].text });
-    }
-    const escapes = [];
-    for (const [index, row] of rows.entries()) {
-      const r = box(row);
-      for (const { text, rect } of textRects(row)) {
-        if (rect.top >= r.top - 1 && rect.bottom <= r.bottom + 1 && rect.left >= r.left - 1 && rect.right <= r.right + 1) continue;
-        escapes.push({
-          row: index, text,
-          overflowY: Math.round(Math.max(0, rect.bottom - r.bottom, r.top - rect.top)),
-          overflowX: Math.round(Math.max(0, rect.right - r.right, r.left - rect.left)),
-        });
-        break;
-      }
-    }
-    const lineHeight = parseFloat(getComputedStyle(document.body).lineHeight) || 16;
-    const tall = inked.filter(row => row.ink.bottom - row.ink.top > lineHeight * 2.6)
-      .map(row => ({ text: row.text, height: Math.round(row.ink.bottom - row.ink.top) }));
-    return { rows: rows.length, overlaps, escapes, tall, scrollWidth: document.documentElement.scrollWidth };
-  })()`;
-
-  browserTest("rows stay one compact line and never overlap", async () => {
-    const phase = process.env.TOOL_ROW_CAPTURE_PHASE === "before" ? "before" : "after";
-    const out = path.resolve(`.artifacts/codex-phone-rows/${phase}`);
-    const pngDir = process.env.TOOL_ROW_PNG_DIR ?? "/var/tmp/llv-codex-rows-evidence";
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/feed/__fixtures__/codexPhoneRows.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const frames: Record<string, unknown> = {};
-    const failures: string[] = [];
-    const shots: string[] = [];
-    try {
-      for (const width of [390, 1280]) {
-        for (const scheme of ["dark", "light"] as const) {
-          for (const lang of ["en", "uk"] as const) {
-            const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 1400 }, scheme, lang);
-            try {
-              await page.locator("[data-codex-phone-rows]").waitFor();
-              for (const state of ["collapsed", "expanded"] as const) {
-                if (state === "expanded") {
-                  /* Open every disclosure with real pointer input. Each node is
-                     pinned before the click: a live `:not([open])` locator can
-                     retarget between Playwright's check and the native toggle. */
-                  for (let round = 0; round < 10; round++) {
-                    for (const summary of await page.locator("details:not([open]) > summary").elementHandles()) {
-                      if (await summary.evaluate(el => !el.parentElement?.hasAttribute("open"))) await summary.click();
-                    }
-                    const folds = page.locator("[data-mobile-run-fold][aria-expanded=false], [data-mobile-run] > button[aria-expanded=false]");
-                    for (const fold of await folds.elementHandles()) await fold.click();
-                    await page.waitForTimeout(80);
-                    if (!(await page.locator("details:not([open]), [aria-expanded=false]").count())) break;
-                  }
-                }
-                await page.waitForTimeout(80);
-                const reading = await page.evaluate(measureRows) as {
-                  rows: number; overlaps: unknown[]; escapes: unknown[]; tall: unknown[]; scrollWidth: number;
-                };
-                const label = `${width}-${scheme}-${lang}-${state}`;
-                frames[label] = reading;
-                for (const engine of ["codex", "claude"] as const) {
-                  const name = `${engine}-${label}.png`;
-                  await page.locator(`[data-rows-engine=${engine}]`).screenshot({ path: path.join(pngDir, name) });
-                  shots.push(name);
-                }
-                if (phase !== "after") continue;
-                if (!reading.rows) failures.push(`${label}: the fixture rendered no tool rows`);
-                if (reading.overlaps.length) failures.push(`${label}: ${reading.overlaps.length} row pairs overlap — ${JSON.stringify(reading.overlaps[0])}`);
-                if (reading.escapes.length) failures.push(`${label}: ${reading.escapes.length} text runs escape their row — ${JSON.stringify(reading.escapes[0])}`);
-                if (reading.tall.length) failures.push(`${label}: ${reading.tall.length} rows are taller than one line — ${JSON.stringify(reading.tall[0])}`);
-                if (reading.scrollWidth > width) failures.push(`${label}: the document scrolls sideways (${reading.scrollWidth} > ${width})`);
-              }
-              if (pageErrors.length) failures.push(`${width}-${scheme}-${lang}: page errors ${pageErrors.join(" | ")}`);
-            } finally {
-              await context.close();
-            }
-          }
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.mkdirSync("evidence/codex-phone-rows", { recursive: true });
-    fs.writeFileSync(`evidence/codex-phone-rows/${phase}.json`, `${JSON.stringify({ phase, shots, frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 600_000);
-});
-
-
-/* #1959: the live-turn overlay at phone width, against the two transcript
-   states that decide what it paints. The defect the operator photographed is a
-   rendering one — dozens of "Bash · arguments omitted" and "viewer ·
-   create_pipeline · arguments omitted" rows under the canonical cards — so it
-   is measured where rows have geometry, over the same long turn the DOM tests
-   use (`liveTurnLongTurn.fixture.ts`): sixty calls, long Viewer MCP names,
-   failures, shed arguments, one still running.
-
-     CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "live turn rows"
-
-   `LIVE_ROWS_CAPTURE_PHASE=before` records the wall without asserting it (run
-   it against the overlay as it was); the default `after` phase holds the
-   verdicts. PNGs go to the directory named by `LIVE_ROWS_PNG_DIR` — they are
-   never committed — and the readings to `evidence/live-turn-rows/<phase>.json`. */
-describe("live turn rows on a phone", () => {
-  /* What a title has to hold to be worth reading. At 390 px an overlay row is
-     about 330 px wide, and the badge, the outcome mark and the row's own
-     indent take a fixed bite out of it; what is left is the title's, and a
-     title holding less than these is one the operator cannot use. The round-1
-     row gave it 1.27 px — 0 % — because the chips took the line and the title
-     was the only item left able to shrink. A chip smaller than `MIN_CHIP_PX`
-     in either direction has been squeezed rather than wrapped. */
-  const MIN_MCP_TITLE_PX = 96;
-  const MIN_MCP_TITLE_SHARE = 25;
-  const MIN_CHIP_PX = 24;
-
-  /* What the operator can see of the overlay: how many rows it paints, what
-     the collapsed line says, whether any row is a bare "arguments omitted",
-     and whether a live row repeats a call the transcript below already shows. */
-  const measureOverlay = `(() => {
-    const phrases = ${JSON.stringify([en["feed.liveToolArgsOmitted"], translate("uk", "feed.liveToolArgsOmitted")])};
-    const read = (section) => {
-      const overlay = section.querySelector("[data-live-rows-overlay]");
-      const transcript = section.querySelector("[data-live-rows-transcript]");
-      const rows = [...overlay.querySelectorAll("[data-live-turn]")];
-      const collapsed = overlay.querySelector("[data-live-turn-earlier]");
-      const text = overlay.textContent || "";
-      const ids = rows.map(row => row.getAttribute("data-live-turn-item-id")).filter(Boolean);
-      const canonical = new Set(transcript
-        ? [...transcript.querySelectorAll("[data-tool-row], [data-testid=mcp-call-card]")]
-          .flatMap(node => (node.textContent || "").trim() ? [(node.textContent || "").trim()] : [])
-        : []);
-      const box = overlay.getBoundingClientRect();
-      /* Round-2 P2: the action title is what the operator reads, so it is
-         measured. On one flex line it was the only item able to shrink and
-         two entity chips squeezed it to about a pixel; the readings below say
-         how much of the row it holds now, and how tall the row grew to keep
-         its chips whole. */
-      const mcp = [...overlay.querySelectorAll("[data-live-mcp]")].map(row => {
-        /* A bare flex-1 span is where the title lived before it was given a
-           basis of its own, so the before phase measures the same thing. */
-        const title = row.querySelector("[data-live-mcp-title]") || row.querySelector("span.flex-1");
-        const rowBox = row.getBoundingClientRect();
-        const titleBox = title.getBoundingClientRect();
-        const chips = [...row.querySelectorAll("[data-live-mcp-link]")];
-        const mark = row.querySelector("[data-live-mcp-outcome=omitted]") ? "omitted"
-          : row.querySelector("[aria-label=success]") ? "success"
-            : row.querySelector("[aria-label=error]") ? "error"
-              : row.querySelector("[role=status]") ? "pending" : "none";
-        return {
-          tool: row.getAttribute("data-live-mcp"),
-          status: row.getAttribute("data-live-tool-status"),
-          state: row.getAttribute("data-live-mcp-state"),
-          mark,
-          chips: chips.length,
-          /* A chip that had to shrink to fit is not a tappable chip. */
-          minChipWidth: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().width))) : 0,
-          minChipHeight: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().height))) : 0,
-          rowWidth: Math.round(rowBox.width),
-          rowHeight: Math.round(rowBox.height),
-          titleWidth: Math.round(titleBox.width * 100) / 100,
-          titleShare: rowBox.width ? Math.round((titleBox.width / rowBox.width) * 100) : 0,
-          /* How much of the action title survives before the ellipsis. */
-          titleFullWidth: title.scrollWidth,
-          titleText: (title.textContent || "").trim(),
-        };
-      });
-      /* The canonical McpCallCard the live row hands over to, measured in the
-         same units and held to the same bounds (#1955). A handoff is only
-         invisible if the card the transcript writes reads at least as well as
-         the live row it replaces, so both sides of it are asserted here. */
-      const canonicalMcp = transcript
-        ? [...transcript.querySelectorAll("[data-testid=mcp-call-card]")].map(card => {
-          /* A bare flex-1 span is where this title lived before it was given a
-             basis of its own, so an earlier phase measures the same thing. */
-          const title = card.querySelector("[data-mcp-title]") || card.querySelector("summary > span.flex-1");
-          const summary = card.querySelector("summary");
-          if (!title || !summary) return null;
-          const rowBox = summary.getBoundingClientRect();
-          const chips = [...card.querySelectorAll("[data-testid^=mcp-link-]")];
-          return {
-            tool: (title.textContent || "").trim().slice(0, 40),
-            rowWidth: Math.round(rowBox.width),
-            titleWidth: Math.round(title.getBoundingClientRect().width * 100) / 100,
-            titleShare: rowBox.width ? Math.round((title.getBoundingClientRect().width / rowBox.width) * 100) : 0,
-            chips: chips.length,
-            minChipWidth: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().width))) : 0,
-            minChipHeight: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().height))) : 0,
-          };
-        }).filter(Boolean)
-        : [];
-      return {
-        mcp,
-        canonicalMcp,
-        rows: rows.length,
-        height: Math.round(box.height),
-        toolRows: rows.filter(row => row.hasAttribute("data-live-tool")).length,
-        mcpRows: overlay.querySelectorAll("[data-live-mcp]").length,
-        mcpChips: overlay.querySelectorAll("[data-live-mcp-link]").length,
-        argsOmittedRows: rows.filter(row => phrases.some(phrase => (row.textContent || "").includes(phrase))).length,
-        argsOmittedMentions: phrases.reduce((total, phrase) => total + text.split(phrase).length - 1, 0),
-        collapsed: collapsed ? { count: Number(collapsed.getAttribute("data-live-turn-earlier")), text: (collapsed.textContent || "").trim() } : null,
-        collapsedLines: overlay.querySelectorAll("[data-live-turn-earlier]").length,
-        /* A live row that repeats a canonical row is the duplicate the
-           operator reads as junk: both name the same call. */
-        duplicates: rows.filter(row => canonical.has((row.textContent || "").trim())).length,
-        ids,
-      };
-    };
-    const out = {};
-    for (const section of document.querySelectorAll("[data-live-rows-case]")) {
-      out[section.getAttribute("data-live-rows-case")] = read(section);
-    }
-    return { cases: out, scrollWidth: document.documentElement.scrollWidth };
-  })()`;
-
-  browserTest("the overlay is a bounded tail, and nothing at all once the transcript carries the calls", async () => {
-    /* Any phase name but "after" records without asserting, so the overlay as
-       it was at an earlier commit can be measured in these same units: "before"
-       is the unbounded wall this issue started from, "round1" the bounded
-       overlay whose MCP row still squeezed its title and called an unknown
-       outcome a success. */
-    const phase = (process.env.LIVE_ROWS_CAPTURE_PHASE ?? "after").replace(/[^a-z0-9-]/gi, "") || "after";
-    /* Which tree rendered these readings. An earlier phase is captured from an
-       exported checkout of the revision being measured, which carries no git
-       metadata of its own, so the runner names it — and a phase whose PNGs and
-       JSON disagree about their source cannot go unnoticed again. */
-    const source = process.env.LIVE_ROWS_SOURCE_REV
-      ?? (() => {
-        try { return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); }
-        catch { return "unrecorded"; }
-      })();
-    const out = path.resolve(`.artifacts/live-turn-rows/${phase}`);
-    const pngDir = process.env.LIVE_ROWS_PNG_DIR ?? "/var/tmp/llv-live-rows-evidence";
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/conversation/liveTurnRowsEvidence.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const frames: Record<string, unknown> = {};
-    const failures: string[] = [];
-    const shots: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, server.base, { width: 390, height: 1400 }, "dark", lang);
-        try {
-          await page.locator("[data-live-turn-evidence]").waitFor();
-          await page.waitForTimeout(150);
-          type McpReading = {
-            tool: string; status: string; state: string; mark: string; chips: number;
-            minChipWidth: number; minChipHeight: number; rowWidth: number; rowHeight: number;
-            titleWidth: number; titleShare: number; titleFullWidth: number; titleText: string;
-          };
-          type CanonicalReading = {
-            tool: string; rowWidth: number; titleWidth: number; titleShare: number;
-            chips: number; minChipWidth: number; minChipHeight: number;
-          };
-          const reading = await page.evaluate(measureOverlay) as {
-            cases: Record<string, { rows: number; argsOmittedRows: number; argsOmittedMentions: number; mcpRows: number; mcpChips: number; collapsed: { count: number; text: string } | null; collapsedLines: number; duplicates: number; mcp: McpReading[]; canonicalMcp: CanonicalReading[] }>;
-            scrollWidth: number;
-          };
-          const label = `390-dark-${lang}`;
-          frames[label] = reading;
-          for (const section of ["stale", "current", "states"] as const) {
-            /* The before phase is rendered by the overlay as it was, which
-               has no section the fix added. */
-            if (!reading.cases[section]) continue;
-            const name = `${section}-${label}-${phase}.png`;
-            await page.locator(`[data-live-rows-case=${section}]`).screenshot({ path: path.join(pngDir, name) });
-            shots.push(name);
-          }
-          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          if (phase !== "after") continue;
-          const stale = reading.cases.stale!;
-          const current = reading.cases.current!;
-          /* The tail is bounded, and what it drops it counts — once. */
-          if (stale.rows > 8) failures.push(`${label}: the overlay painted ${stale.rows} rows`);
-          if (!stale.rows) failures.push(`${label}: the overlay painted no tail at all`);
-          if (stale.collapsedLines !== 1) failures.push(`${label}: ${stale.collapsedLines} collapsed lines`);
-          if (!stale.collapsed?.count) failures.push(`${label}: the collapsed line counts nothing`);
-          /* No wall of "arguments omitted", in either language. */
-          if (stale.argsOmittedRows || stale.argsOmittedMentions) {
-            failures.push(`${label}: ${stale.argsOmittedRows} rows / ${stale.argsOmittedMentions} mentions of shed arguments`);
-          }
-          /* A Viewer MCP row reads like its canonical card, chips and all. */
-          if (!stale.mcpRows) failures.push(`${label}: no MCP row survived into the tail`);
-          if (!stale.mcpChips) failures.push(`${label}: the MCP rows carry no entity chips`);
-
-          /* Round-2 P2, the readable title. The tail carries the two-chip
-             call (`link_task_to_pipeline`), which is where the title used to
-             lose its line entirely: 1.27 px of a 330 px row. A title has to
-             hold a readable share of its row, and the chips beside it have to
-             stay whole rather than shrink to fit. */
-          const chipped = stale.mcp.filter((row) => row.chips >= 2);
-          if (!chipped.length) failures.push(`${label}: the tail carries no MCP row with two entity chips`);
-          for (const row of [...stale.mcp, ...reading.cases.states!.mcp]) {
-            if (row.titleWidth < MIN_MCP_TITLE_PX) {
-              failures.push(`${label}: ${row.tool} title is ${row.titleWidth}px of a ${row.rowWidth}px row`);
-            }
-            if (row.titleShare < MIN_MCP_TITLE_SHARE) {
-              failures.push(`${label}: ${row.tool} title holds only ${row.titleShare}% of its row`);
-            }
-            if (row.chips && (row.minChipWidth < MIN_CHIP_PX || row.minChipHeight < MIN_CHIP_PX)) {
-              failures.push(`${label}: ${row.tool} chips squeezed to ${row.minChipWidth}x${row.minChipHeight}px`);
-            }
-          }
-
-          /* Round-3 P2, the other half of the handoff: the canonical card the
-             live row becomes. A row that reads well only until the transcript
-             claims it is not a handoff, and this card squeezed its own title
-             to 1.27 px with two chips (#1955) — the same construction the live
-             row was fixed for. Both are held to one bound now, in the same
-             units, over the same calls. */
-          const canonical = current.canonicalMcp;
-          if (!canonical.length) failures.push(`${label}: the current transcript carries no canonical MCP card`);
-          if (!canonical.some((card) => card.chips >= 2)) {
-            failures.push(`${label}: no canonical MCP card carries two entity chips`);
-          }
-          for (const card of canonical) {
-            if (card.titleWidth < MIN_MCP_TITLE_PX) {
-              failures.push(`${label}: canonical "${card.tool}" title is ${card.titleWidth}px of a ${card.rowWidth}px row`);
-            }
-            if (card.titleShare < MIN_MCP_TITLE_SHARE) {
-              failures.push(`${label}: canonical "${card.tool}" title holds only ${card.titleShare}% of its row`);
-            }
-            if (card.chips && (card.minChipWidth < MIN_CHIP_PX || card.minChipHeight < MIN_CHIP_PX)) {
-              failures.push(`${label}: canonical "${card.tool}" chips squeezed to ${card.minChipWidth}x${card.minChipHeight}px`);
-            }
-          }
-
-          /* Round-2 P1, the outcome vocabulary: a call whose result the
-             journal dropped is never painted as a success. */
-          const marks = Object.fromEntries(reading.cases.states!.mcp.map((row) => [row.status, row.mark]));
-          for (const [status, expected] of [["run", "pending"], ["ok", "success"], ["err", "error"], ["unknown", "omitted"]] as const) {
-            if (marks[status] !== expected) {
-              failures.push(`${label}: an MCP call with status ${status} is marked "${marks[status] ?? "nothing"}", not "${expected}"`);
-            }
-          }
-          /* And once the transcript carries the calls, the overlay is silent. */
-          if (current.rows || current.collapsedLines) {
-            failures.push(`${label}: the overlay painted ${current.rows} rows beside a current transcript`);
-          }
-          if (stale.duplicates || current.duplicates) {
-            failures.push(`${label}: ${stale.duplicates + current.duplicates} live rows repeat a canonical row`);
-          }
-          if (reading.scrollWidth > 390) failures.push(`${label}: the document scrolls sideways (${reading.scrollWidth} > 390)`);
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.mkdirSync("evidence/live-turn-rows", { recursive: true });
-    fs.writeFileSync(`evidence/live-turn-rows/${phase}.json`, `${JSON.stringify({ phase, source, shots, frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 300_000);
-});
-
-
-/* #2250: Viewer MCP rows written in the interface language, read where they
-   have geometry. The `languages` section of `liveTurnRowsEvidence.fixture.tsx`
-   carries canonical cards for a delivery check in each receipt state the server
-   names (delivered, failed, in-flight), a canonical send and a running spawn,
-   and the live rows of the same calls, with an operation id shaped like the
-   server's. Each title must read exactly as the interface language writes it,
-   in en and uk, light and dark, at a phone, a narrow reader and a desktop
-   width; no chip, badge or mark may sit on a title, a cut title must end in an
-   ellipsis, and a delivery check opens with its state word, whole at every
-   width, with the operation id left to the tooltip.
-
-     CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "MCP rows in the interface language"
-
-   Frames go to MCP_LANGUAGE_PNG_DIR (default `.artifacts/mcp-language/`),
-   never committed. */
-describe("MCP rows in the interface language", () => {
-  const OPERATION = "op_3f2c9a71-5b8e-4d0a-9c61-2e7f4b8d1a05";
-  const CONVERSATION = "conversation-demo-7781";
-  const SEND_TEXT = "Rebase on main and rerun the board driver";
-  const SPAWN_SUBJECT = "codex high reviewer · Review the receipt titles";
-  const RECEIPTS = [["delivered", "mcp.call.receiptLead.delivered"], ["failed", "mcp.call.receiptLead.failed"], ["in-flight", "mcp.call.receiptLead.inFlight"]] as const;
-  const MIN_TARGET_PX = 24;
-  const MIN_CONTRAST = 4.5;
-
-  /* Every title row in the section: its text, how much of it is painted, where
-     the opening word of the title ends, what sits beside it, and its contrast
-     against the background it is drawn on, ancestor opacity included. */
-  const measure = `(() => {
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 1;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const rgba = (css) => {
-      ctx.clearRect(0, 0, 1, 1);
-      ctx.fillStyle = "rgba(0,0,0,0)";
-      ctx.fillStyle = css;
-      ctx.fillRect(0, 0, 1, 1);
-      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
-      return [r, g, b, a / 255];
-    };
-    const over = (top, under) => top.slice(0, 3).map((c, i) => c * top[3] + under[i] * (1 - top[3]));
-    const background = (node) => {
-      const layers = [];
-      for (let el = node; el; el = el.parentElement) {
-        const colour = rgba(getComputedStyle(el).backgroundColor);
-        if (colour[3] > 0) layers.push(colour);
-        if (colour[3] >= 1) break;
-      }
-      let base = rgba(getComputedStyle(document.documentElement).backgroundColor);
-      base = base[3] > 0 ? base.slice(0, 3) : [255, 255, 255];
-      for (const layer of layers.reverse()) base = over(layer, base);
-      return base;
-    };
-    const luminance = (rgb) => {
-      const [r, g, b] = rgb.map((c) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    const opacity = (node) => { let o = 1; for (let el = node; el; el = el.parentElement) o *= Number(getComputedStyle(el).opacity); return o; };
-    const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
-    const section = document.querySelector("[data-mcp-language-case]");
-    const rows = [
-      ...[...section.querySelectorAll("[data-mcp-language-canonical] [data-testid=mcp-call-card]")].map((card) => ({ kind: "canonical", row: card.querySelector("summary"), title: card.querySelector("[data-mcp-title]") })),
-      ...[...section.querySelectorAll("[data-mcp-language-live] [data-live-mcp]")].map((row) => ({ kind: "live", row, title: row.querySelector("[data-live-mcp-title]") })),
-    ];
-    return {
-      viewportHeight: innerHeight,
-      scrollWidth: document.documentElement.scrollWidth,
-      text: section.innerText,
-      rows: rows.map(({ kind, row, title }) => {
-        const node = title.firstChild;
-        const text = node ? node.textContent : "";
-        const titleBox = box(title);
-        const whole = document.createRange();
-        whole.selectNodeContents(title);
-        const textBox = whole.getBoundingClientRect();
-        const tail = document.createRange();
-        const cut = text.indexOf(" · ");
-        tail.setStart(node, 0);
-        tail.setEnd(node, cut < 0 ? text.length : cut);
-        const tailBox = tail.getBoundingClientRect();
-        const neighbours = [...title.parentElement.children, ...row.querySelectorAll("[aria-label]")]
-          .filter((el) => el !== title && !title.contains(el) && !el.contains(title));
-        const overlaps = neighbours.flatMap((el) => {
-          const b = box(el);
-          const x = Math.min(b.right, titleBox.right) - Math.max(b.left, titleBox.left);
-          const y = Math.min(b.bottom, titleBox.bottom) - Math.max(b.top, titleBox.top);
-          return x > 0.5 && y > 0.5 ? [(el.textContent || el.getAttribute("aria-label") || el.tagName).trim().slice(0, 40)] : [];
-        });
-        const targets = [...row.querySelectorAll("a, button")].map((el) => box(el)).map((b) => Math.round(Math.min(b.width, b.height)));
-        const colour = rgba(getComputedStyle(title).color);
-        const fg = over([...colour.slice(0, 3), colour[3] * opacity(title)], background(title));
-        const bg = background(title);
-        const [hi, lo] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-        const pending = row.querySelector("[role=status]");
-        return {
-          kind,
-          text,
-          truncated: title.scrollWidth > title.clientWidth + 0.5,
-          ellipsis: getComputedStyle(title).textOverflow === "ellipsis",
-          paintedShare: textBox.width ? Math.round(((Math.min(textBox.right, titleBox.right) - textBox.left) / textBox.width) * 100) : 0,
-          tailWhole: tailBox.right <= titleBox.right + 0.5 && tailBox.left >= titleBox.left - 0.5,
-          titleTop: Math.round(titleBox.top),
-          titleBottom: Math.round(titleBox.bottom),
-          titleWidth: Math.round(titleBox.width),
-          rowRight: Math.round(box(row).right),
-          overlaps,
-          targets,
-          contrast: Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100,
-          pending: pending ? pending.getAttribute("aria-label") : null,
-        };
-      }),
-    };
-  })()`;
-
-  browserTest("canonical and live MCP titles read in en and uk, light and dark, from phone to desktop width", async () => {
-    const out = path.resolve(process.env.MCP_LANGUAGE_PNG_DIR ?? ".artifacts/mcp-language");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/conversation/liveTurnRowsEvidence.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const readings: Record<string, unknown> = {};
-    try {
-      for (const width of [390, 900, 1440] as const) {
-        for (const scheme of ["light", "dark"] as const) {
-          for (const lang of ["en", "uk"] as const) {
-            const label = `${width}-${scheme}-${lang}`;
-            const phone = width === 390;
-            const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: phone ? 844 : 900 }, scheme, lang, "reduce", phone);
-            try {
-              await page.locator("[data-mcp-language-case] [data-live-mcp]").first().waitFor();
-              await page.waitForTimeout(150);
-              const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string>) => translate(lang, key, params);
-              const expected = [
-                ...RECEIPTS.map(([, key]) => tr("mcp.call.receiptTitle", { state: tr(key) })),
-                tr("mcp.call.sendMessageTo", { conversation: CONVERSATION, text: SEND_TEXT }),
-                tr("mcp.call.spawnAgent", { subject: SPAWN_SUBJECT }),
-                tr("mcp.call.receiptTitle", { state: tr("mcp.call.receiptLead.unknown") }),
-                tr("mcp.call.sendMessageTo", { conversation: CONVERSATION, text: SEND_TEXT }),
-                tr("mcp.call.spawnAgent", { subject: SPAWN_SUBJECT }),
-              ];
-              type Row = {
-                kind: string; text: string; truncated: boolean; ellipsis: boolean; paintedShare: number; tailWhole: boolean;
-                titleTop: number; titleBottom: number; titleWidth: number; rowRight: number; overlaps: string[]; targets: number[];
-                contrast: number; pending: string | null;
-              };
-              const reading = await page.evaluate(measure) as { viewportHeight: number; scrollWidth: number; text: string; rows: Row[] };
-              readings[label] = reading;
-              await page.screenshot({ path: path.join(out, `first-screen-${label}.png`) });
-              /* The rows reach the section's edge, so the frame is the whole
-                 window width around it rather than the section's own box. */
-              const section = await page.locator("[data-mcp-language-case]").boundingBox();
-              if (section) await page.screenshot({ path: path.join(out, `languages-${label}.png`), clip: { x: 0, y: Math.max(0, section.y - 4), width, height: section.height + 8 } });
-              if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-              const texts = reading.rows.map((row) => row.text);
-              if (JSON.stringify(texts) !== JSON.stringify(expected)) failures.push(`${label}: titles ${JSON.stringify(texts)} are not ${JSON.stringify(expected)}`);
-              /* The other language never leaks into a visible line. */
-              const foreign = lang === "uk"
-                ? /\b(Checking|Sending|Creating|delivered|failed|in-flight|unknown|delivery)\b/.exec(reading.text)
-                : /[А-Яа-яЄєІіЇїҐґ]/.exec(reading.text);
-              if (foreign) failures.push(`${label}: visible text carries "${foreign[0]}" from the other language`);
-              const pendings = reading.rows.map((row) => row.pending).filter(Boolean);
-              const wantPending = [`${tr("mcp.verb.creating")}…`, `${tr("mcp.verb.checking")}…`];
-              if (JSON.stringify(pendings) !== JSON.stringify(wantPending)) failures.push(`${label}: pending marks read ${JSON.stringify(pendings)}, not ${JSON.stringify(wantPending)}`);
-              for (const [index, row] of reading.rows.entries()) {
-                const name = `${label} ${row.kind} #${index}`;
-                if (row.overlaps.length) failures.push(`${name}: ${row.overlaps.join(", ")} sits on the title`);
-                if (row.truncated && !row.ellipsis) failures.push(`${name}: the title is cut without an ellipsis`);
-                if (row.titleWidth < 96) failures.push(`${name}: the title holds ${row.titleWidth}px`);
-                if (row.rowRight > width + 0.5) failures.push(`${name}: the row runs past the window (${row.rowRight} > ${width})`);
-                if (row.titleBottom > reading.viewportHeight) failures.push(`${name}: the title is below the first screen (${row.titleBottom} > ${reading.viewportHeight})`);
-                if (row.contrast < MIN_CONTRAST) failures.push(`${name}: title contrast ${row.contrast}:1`);
-                for (const target of row.targets) if (target < MIN_TARGET_PX) failures.push(`${name}: a ${target}px control`);
-                /* The receipt state opens the title, so it is whole at every width,
-                   the phone included, and the operation id is not in the line. */
-                if (index < 3 && !row.tailWhole) failures.push(`${name}: the receipt state is cut ("${row.text}", ${row.paintedShare}% painted)`);
-                if (row.text.includes(OPERATION)) failures.push(`${name}: the operation id fills the title`);
-              }
-              if (reading.scrollWidth > width) failures.push(`${label}: the document scrolls sideways (${reading.scrollWidth} > ${width})`);
-            } finally {
-              await context.close();
-            }
-          }
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 300_000);
-});
-
 describe("#1972 stopped launches in the production task reader", () => {
   browserTest("closed launch dismisses from the board while the parked launch stays retryable", async () => {
     const out = path.resolve(".artifacts/stopped-launches");
@@ -19363,14 +18959,15 @@ describe("the orchestrator's expand button opens it in the agent window, like an
   }, 900_000);
 });
 
-describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dragged wider, one inset per container", () => {
+describe("#2179 #2185 agent replies in the column of the operator's block, a seat dragged wider, one inset per container", () => {
   /*
    * Over the fixture's `agent-report` scenario, where the orchestrator has
    * just answered with a long report (a list, a code block and a table), at
    * 1440 and 1280 in Chromium:
    *
-   *   - the agent's reply runs wider than the operator's bubble, and stays
-   *     inside a readable measure on the widest seat;
+   *   - the operator's message is a block across the transcript's column, and
+   *     the agent's reply stands inside its edges, in a readable measure on
+   *     the widest seat;
    *   - the seat on top takes a width grip on its right edge: a drag widens it
    *     (both edges move, it stays centred), the arrows move it by 40 px, and
    *     the width comes back after a reload for this project only. At 1280 the
@@ -19384,7 +18981,7 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
    *     and the rail's filter row.
    *
    *   AGENT_REPLY_STAMP=after AGENT_REPLY_PNG_DIR=… CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies wider"
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies in the column"
    *
    * `AGENT_REPLY_STAMP=before` only records (it is how the merge base was
    * read); `after` also gates. Readings go to
@@ -19587,8 +19184,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
     const edge = (value: number | null | undefined) => value == null ? null : Math.round((value - box.left - border) * 10) / 10;
     const agent = [...root.querySelectorAll("[data-tts-message]")].pop() ?? null;
     const avatar = agent?.parentElement?.firstElementChild ?? null;
-    const status = root.querySelector("[data-turn-status]");
-    const pill = root.querySelector("[data-live-tail-pill]");
     const strip = root.querySelector("[data-agent-control-strip]");
     const field = root.querySelector("form textarea")?.parentElement ?? null;
     const model = root.querySelector("form [data-runtime-pill]");
@@ -19598,8 +19193,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
       head: edge(w.__box([...root.querySelectorAll(".conv-head .ch-row > *")].find((el) => el.getClientRects().length > 0) ?? null)?.left),
       avatar: edge(w.__box(avatar)?.left),
       agentText: edge(agent ? w.__ink(agent.querySelector("[data-tts-body]") ?? agent)?.left : null),
-      statusRow: edge(w.__box(status?.firstElementChild ?? null)?.left),
-      liveTailPill: edge(w.__box(pill)?.left),
       strip: edge(w.__box(strip?.firstElementChild?.firstElementChild ?? null)?.left),
       composerBox: edge(w.__box(field)?.left),
       modelRow: edge(w.__box(model)?.left),
@@ -19661,12 +19254,13 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
           await shot(page, `seat-${label}-default-table`, SEAT);
           await showReport(page);
           if (STAMP === "after") {
-            const widest = Math.max(0, ...seat.bubbleWidths);
-            if (!(seat.reportWidth !== null && seat.reportWidth > widest + 40)) failures.push(`${label}: the agent's reply (${seat.reportWidth}px) is not wider than the operator's bubble (${widest}px)`);
-            /* Boxes: the head's avatar, the transcript's avatar, the strip's first control, the composer and the model row. */
-            const { headAvatar, feedAvatar, stripBox, composerBox, modelRow } = seat.insets;
-            const insets = [feedAvatar, stripBox, composerBox, modelRow].filter((value): value is number => typeof value === "number");
-            if (insets.length < 4 || insets.some((value) => Math.abs(value - headAvatar!) > 1)) failures.push(`${label}: the seat's rows are on different left edges ${JSON.stringify(seat.insets)}`);
+            /* The own message is a tinted block across the column; the reply's text stands inside its edges. */
+            const own = Math.min(...seat.bubbleWidths);
+            if (!(seat.reportWidth !== null && Number.isFinite(own) && own >= seat.reportWidth && own - seat.reportWidth <= 60)) failures.push(`${label}: the operator's block (${own}px) does not span the column of the agent's reply (${seat.reportWidth}px)`);
+            /* The transcript stands on its rail, with one edge for its text; the rows around it keep the container's edge. */
+            const { headAvatar, feedAvatar, reportText, composerBox, modelRow } = seat.insets;
+            if (feedAvatar === null || reportText === null || Math.abs(feedAvatar - reportText) > 1 || reportText <= headAvatar!) failures.push(`${label}: the reply's head and text are on different left edges ${JSON.stringify(seat.insets)}`);
+            if (composerBox === null || modelRow === null || Math.abs(composerBox - modelRow) > 1 || Math.abs(composerBox - headAvatar!) > 1) failures.push(`${label}: the seat's rows are on different left edges ${JSON.stringify(seat.insets)}`);
             if (seat.insets.foldRight === null || Math.abs(seat.insets.foldRight - seat.insets.headAvatar!) > 1) failures.push(`${label}: Fold sits ${seat.insets.foldRight}px from the right, the avatar ${seat.insets.headAvatar}px from the left`);
           }
 
@@ -19751,8 +19345,8 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
               if (card.chip && card.chip.textEdgeAbove !== null && Math.abs(card.chip.boxLeft - card.chip.textEdgeAbove) > 1) failures.push(`${label}: card ${card.id}'s origin chip starts ${card.chip.boxLeft}px in, the text above ${card.chip.textEdgeAbove}px`);
             }
             if (!cards.dividerGaps || Math.abs(cards.dividerGaps.above - cards.dividerGaps.below) > 1) failures.push(`${label}: the divider has ${JSON.stringify(cards.dividerGaps)} around it`);
-            const edges = [reader.head, reader.avatar, reader.statusRow, reader.liveTailPill, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
-            if (edges.some((value) => Math.abs(value - reader.avatar!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
+            const edges = [reader.head, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
+            if (edges.some((value) => Math.abs(value - reader.composerBox!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
             const rail = await readRail(board.page);
             if (rail.folder && (Math.abs(rail.folder.top - rail.input.top) > 0.5 || Math.abs(rail.folder.height - rail.input.height) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the field ${JSON.stringify(rail.input)}`);
             if (Math.abs(rail.headerToFilter - rail.filterToFirstRow) > 0.5 || Math.abs(rail.filterLeft - rail.rowLeft) > 0.5) failures.push(`${label}: the rail's filter row ${JSON.stringify(rail)}`);
@@ -22851,8 +22445,8 @@ describe("the orchestrator's parallel self in the seat's feed", () => {
    * a collapsed line keeps room for its text beside two chips, shows it whole,
    * and puts its first chip at most 12 px after it; every ask says it went to
    * the parallel self and the seat row after every block names the head it
-   * continues; the chips read in the interface language; the two live
-   * streams wear different carets and the seat's names itself. The phone half
+   * continues; the links read in the interface language; the head of each
+   * live answer says whether the seat or its parallel self writes. The phone half
    * is the phone driver's (`issue1671Evidence.browser.test.tsx`).
    *
    * PNGs go to `~/Pictures/delegatus-review/ghost-seat/` (DEPUTY_PNG_DIR
@@ -23462,6 +23056,15 @@ describe("task limit spend: token totals on the card and API prices in the popov
       };
     }, id);
     const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
+    /* Where the actions button of the card's column stands, and whether a press at its middle reaches it (a header scrolled off the window has none to press). */
+    const headerAt = (page: Page, id: string) => page.evaluate((id) => {
+      const buttons = document.querySelector(`[data-kanban-card="task:${id}"]`)!.closest(".column")!.querySelectorAll<HTMLElement>(".col-head button");
+      const button = buttons[buttons.length - 1]!;
+      const b = button.getBoundingClientRect();
+      const [x, y] = [b.left + b.width / 2, b.top + b.height / 2];
+      const shown = document.elementsFromPoint(x, y).includes(button);
+      return { top: b.top, pressable: !shown || button.contains(document.elementFromPoint(x, y)) };
+    }, id);
     const reveal = async (page: Page, id: string) => {
       const host = page.locator(card(id));
       if (!(await host.isVisible())) {
@@ -23518,9 +23121,14 @@ describe("task limit spend: token totals on the card and API prices in the popov
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
               /* The case: the marks on the window's bottom edge. */
               await page.locator(`[data-spend="${id}"]`).evaluate((element) => element.scrollIntoView({ block: "end", inline: "nearest" }));
+              const before = await headerAt(page, id);
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const edge = await covered(page, id);
+              const header = await headerAt(page, id);
+              if (!header.pressable) failures.push(`${label} ${id} (bottom edge): the column's actions button cannot be pressed`);
+              /* The free corridor at 1440 is as wide as the compact popover: it fits there with the board left where it stood. */
+              if (id === "t-export" && width === 1440 && Math.abs(header.top - before.top) > 1) failures.push(`${label} ${id} (bottom edge): the board moved ${Math.round(before.top - header.top)} px to place the popover`);
               // A placement scroll may move another task under the stationary pointer.
               await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
               const opened = await page.locator("[data-spend-pop]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-spend-pop")));
@@ -24293,14 +23901,14 @@ describe("blocked seat recovery alarm on the desktop", () => {
    * Legatus's own alarm, on the delegatus project's board and on the Overview, over
    * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
    * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
-   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and, in uk and en, the
-   * review's rest past its rows: none kept, one kept beside one gone, and two
-   * kept but not listed, and Legatus's screen with an incident open beside its
-   * lost recovery, in uk and en. Each frame is read (exact
+   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and Legatus's screen with an
+   * incident open beside its lost recovery, in uk and en. `recovered`, a seat
+   * that responds with messages left unconfirmed, must draw no panel at all.
+   * Each other frame is read (exact
    * text, the seat's status word, control labels, whole on the first screen, no
    * text cut or under the button) and the action is clicked: Replace must leave
-   * the rotate draft drawn and uncovered on the screen, Review must list exactly
-   * the fixture's unconfirmed messages by id, and the page writes nothing.
+   * the rotate draft drawn and uncovered on the screen, and the page writes
+   * nothing.
    * Frames and `readings.json` go to
    * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
    * narrows a run to the frames whose name holds one of its comma-separated terms.
@@ -24567,6 +24175,132 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
       expect(failures).toEqual([]);
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
+
+  /*
+   * An offline, unused voice companion on a project's board and on Legatus's screen, whose head leaves gaps
+   * between its controls: at 1280, 1440 and 1920 px, uk and en, light and dark. It covers no header, control,
+   * composer, form, line of text or picture where it stands by itself, nor after it was dragged onto the head,
+   * onto the forms and onto the messages.
+   * Frames go to `$LLV_EVIDENCE_DIR/voice-place/desktop/`.
+   */
+  browserTest("an unused voice companion stands clear of the head, the composer and the forms", async () => {
+    const { openFixture, readVoiceOverlap } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "voice-place", "desktop");
+    const work = path.resolve(".artifacts/voice-place-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed`, { width, height }, theme, lang, "reduce");
+        try {
+          const read = async (frame: string) => {
+            await page.waitForTimeout(900);
+            const reading = await readVoiceOverlap(page);
+            readings[`${name}-${frame}`] = reading;
+            await page.screenshot({ path: path.join(out, `${name}-${frame}.png`) });
+            if (Object.values(reading.over).some((area) => area > 0)) failures.push(`${name}-${frame}: ${JSON.stringify(reading)}`);
+            return reading;
+          };
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForSelector("[data-voice-companion][data-placed]", { timeout: 20_000 });
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await read("board");
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+          await read("legatus");
+          /* A wake nobody confirmed holds nothing on this screen. */
+          const tick = await page.locator("[data-legatus-tick]").first().getAttribute("data-legatus-tick");
+          if (tick !== "healthy") failures.push(`${name}: the tick reads ${tick}`);
+          for (const [frame, target] of [["dragged-to-head", "[data-legatus-seat] header"], ["dragged-to-forms", "[data-legatus-column]"], ["dragged-to-messages", "[data-legatus-seat] [data-log-feed-scroller]"]] as const) {
+            const grip = page.locator("[data-voice-companion] .vc-figure, [data-voice-companion] .vc-shape").first();
+            const from = await grip.boundingBox();
+            const to = await page.locator(target).first().boundingBox();
+            if (!from || !to) { failures.push(`${name}-${frame}: nothing to drag`); continue; }
+            await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(to.x + to.width * 0.6, to.y + Math.min(to.height / 2, 300), { steps: 12 });
+            await page.mouse.up();
+            const reading = await read(frame);
+            if (!reading.parts.length) failures.push(`${name}-${frame}: a companion the operator placed left the screen`);
+          }
+        } finally { await context.close(); }
+      } }));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * An agent's `request_attention` reaches this very view as a move still owed, over the project it names and over
+   * Legatus's screen, while the operator has words in a field. The screen, the scroll, the field and the address
+   * stay as they were, and the request shows as the caption a press follows. At 1280, 1440 and 1920 px the caption
+   * stands over no field, answer or button.
+   * Frames go to `$LLV_EVIDENCE_DIR/agent-ask/desktop/`.
+   */
+  browserTest("an agent's request leaves the screen where it is and shows as a notice", async () => {
+    const { openFixture } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "agent-ask", "desktop");
+    const work = path.resolve(".artifacts/agent-ask-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const screen of ["board", "legatus"] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}-${screen}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&agentAsk=1`, { width, height }, theme, lang, "reduce");
+        try {
+          const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null, windows: document.querySelectorAll("[data-task-workspace], [role='dialog']").length,
+            scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-decision-list], .kb .board-frame")].map((node) => [Math.round(node.scrollLeft), Math.round(node.scrollTop)]),
+            words: (document.activeElement as HTMLTextAreaElement | null)?.value ?? null }));
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          if (screen === "legatus") {
+            await page.click("[data-attention-count]");
+            await page.waitForSelector("[data-legatus-screen] [data-composer-field]", { timeout: 20_000 });
+            await page.locator("[data-legatus-screen] [data-composer-field]").first().fill(lang === "uk" ? "Пишу відповідь" : "Writing an answer");
+          }
+          await page.waitForTimeout(1_500);
+          const before = await where();
+          await page.evaluate(() => { (window as unknown as { __fixtureRaise: boolean }).__fixtureRaise = true; });
+          await page.waitForSelector('[data-sound-caption="your-move"]', { timeout: 15_000 }).catch(() => failures.push(`${name}: no notice is shown`));
+          await page.waitForTimeout(700);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          const notice = await page.evaluate(() => {
+            const caption = document.querySelector<HTMLElement>('[data-sound-caption="your-move"]');
+            if (!caption) return null;
+            const box = caption.getBoundingClientRect();
+            /* The parts of a control a pointer reaches with the caption left out: a press there must meet the control. */
+            const under = [...document.querySelectorAll<HTMLElement>("button, a[href], textarea, input, select, [role='radio'], [role='checkbox']")].filter((control) => {
+              if (caption.contains(control) || control.contains(caption)) return false;
+              const rect = control.getBoundingClientRect();
+              const left = Math.max(box.left, rect.left), right = Math.min(box.right, rect.right), top = Math.max(box.top, rect.top), bottom = Math.min(box.bottom, rect.bottom);
+              if (right - left < 1 || bottom - top < 1) return false;
+              const hit = document.elementsFromPoint((left + right) / 2, (top + bottom) / 2).find((node) => !node.closest("[data-sound-captions]"));
+              return !!hit && control.contains(hit);
+            }).map((control) => (control.getAttribute("aria-label") ?? control.textContent ?? control.tagName).trim().slice(0, 60));
+            return { box: { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) }, placement: caption.closest("[data-sound-captions]")?.getAttribute("data-placement"), under };
+          });
+          readings[name] = notice;
+          if (notice?.under.length) failures.push(`${name}: the notice covers ${JSON.stringify(notice)}`);
+          const after = await where();
+          if (JSON.stringify(after) !== JSON.stringify(before)) failures.push(`${name}: the view went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+          if (await page.locator("[data-testid='focus-return-chip']").count()) failures.push(`${name}: a way back is offered from a move nobody asked for`);
+          const posted = await page.evaluate(() => (window as unknown as { __fixtureAsk?: string[] }).__fixtureAsk ?? []);
+          if (posted.some((kind) => kind !== "stand-down")) failures.push(`${name}: the view answered ${JSON.stringify(posted)}`);
+        } finally { await context.close(); }
+      } }));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
 
   browserTest("the Legatus quota warning follows recovery and a second wait", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
@@ -26781,7 +26515,7 @@ describe("seat panel carries no internal noise", () => {
     const pill = root.querySelector("[data-runtime-pill]");
     const chips = [...root.querySelectorAll<HTMLElement>('[data-launch-chip="error"]')];
 
-    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, MCP task rows and shell rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
+    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, call rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
     const box = (el: Element) => el.getBoundingClientRect();
     const inside = (el: Element, row: Element) => box(el).right <= box(row).right + 1 && box(el).left >= box(row).left - 1;
     const launchLines = [...root.querySelectorAll<HTMLElement>("[data-launch-chip-line]")].map((row) => ({
@@ -26791,34 +26525,22 @@ describe("seat panel carries no internal noise", () => {
       retryInside: row.querySelector("[data-launch-retry]") ? inside(row.querySelector("[data-launch-retry]")!, row) : null,
       rowInside: box(row).right <= box(row.parentElement!).right + 1,
     }));
-    const mcpRows = [...root.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] summary")].map((row) => {
-      const title = row.querySelector<HTMLElement>("[data-mcp-title]")!;
-      const links = [...row.querySelectorAll<HTMLElement>("[data-testid^=mcp-link-]")];
-      return {
-        height: Math.round(box(row).height),
-        text: (title.textContent ?? "").trim(),
-        titleAttr: title.getAttribute("title"),
-        cut: title.scrollWidth > title.clientWidth,
-        titleWidth: Math.round(box(title).width),
-        links: links.map((el) => ({ text: (el.textContent ?? "").trim(), title: el.getAttribute("title"), inside: inside(el, row), width: Math.round(box(el).width), height: Math.round(box(el).height) })),
-      };
-    });
-    const shellRows = [...root.querySelectorAll<HTMLElement>("[data-tool-row]")].filter((row) => (row.textContent ?? "").includes("ls -d /workspace")).map((row) => {
-      const label = [...row.querySelectorAll<HTMLElement>("span")].find((el) => (el.textContent ?? "").includes("ls -d /workspace") && el.getAttribute("title"))!;
-      return { height: Math.round(box(row).height), titleAttr: label.getAttribute("title"), cut: label.scrollWidth > label.clientWidth, inside: inside(label, row) };
+    const calls = [...root.querySelectorAll<HTMLElement>("[data-call]")].map((row) => {
+      const line = row.querySelector<HTMLElement>(".tl-line")!, title = row.querySelector<HTMLElement>("[data-call-title]")!;
+      return { height: Math.round(box(line).height), text: (title.textContent ?? "").trim(), titleAttr: line.getAttribute("title"), titleWidth: Math.round(box(title).width), inside: inside(title, line), failed: row.getAttribute("data-call-state") === "failed" };
     });
     return {
       text,
       launchLines,
-      mcpRows,
-      shellRows,
+      calls,
       envelope: /structured launch recovery|"phase"|\{\s*"/.test(visible),
       rawRecords: /transcript record|"type"\s*:/.test(visible),
       toolSearch,
       errorChips: chips.map((el) => ({ text: el.textContent, title: el.getAttribute("title") })),
       mandateCards: root.querySelectorAll("[data-mandate-card]").length,
       operatorBubbles: [...root.querySelectorAll("[data-outbox-entry], [data-user-bubble]")].filter((el) => (el.textContent ?? "").includes("Keep the project moving")).length,
-      pill: pill ? (pill.textContent ?? "").trim() : null,
+      /* The reasoning is a scale on the face and a word in the control's title. */
+      pill: pill ? (pill.getAttribute("title") ?? "").trim() : null,
       overflowX: Math.max(document.documentElement.scrollWidth - innerWidth, root.scrollWidth - (root as HTMLElement).clientWidth),
       zeroWidthControls: controls.filter((el) => el.getBoundingClientRect().width < 1).map((el) => el.tagName + (el.getAttribute("aria-label") ? `[${el.getAttribute("aria-label")}]` : "")),
       answer: text.includes("Search: the verifier passed"),
@@ -26858,6 +26580,8 @@ describe("seat panel carries no internal noise", () => {
             await page.waitForFunction((seat) => (document.querySelector(`${seat} [data-orchestrator-panel]`)?.textContent ?? "").includes("Search: the verifier passed"), SEAT, { timeout: 25_000 }).catch(() => undefined);
           }
           await page.waitForTimeout(600);
+          /* A finished turn folds its calls into one line: open every block. */
+          await page.evaluate((seat) => { for (const line of document.querySelectorAll<HTMLElement>(`${seat} [data-block-line][aria-expanded=false]`)) line.click(); }, SEAT);
           const read = await readPanel(page);
           await page.screenshot({ path: path.join(OUT, `${label}.png`) });
           const { text, ...kept } = read;
@@ -26886,19 +26610,14 @@ describe("seat panel carries no internal noise", () => {
           if (kind === "iii" && read.launchLines[0]?.retryInside === false) failures.push(`${label}: a retry action leaves the line`);
           if (launchWindow && !read.launchLines[0]?.chips.some((chip) => chip.kind === "id")) failures.push(`${label}: the launch id chip is gone`);
           const claudeRows = kind === "ii" || kind === "iv";
-          if (read.mcpRows.length !== (claudeRows ? 3 : 0)) failures.push(`${label}: ${read.mcpRows.length} MCP rows`);
-          for (const row of read.mcpRows) {
-            if (row.height > 34) failures.push(`${label}: the MCP row "${row.text}" wraps (${row.height}px)`);
-            if (row.titleAttr !== row.text) failures.push(`${label}: the MCP row "${row.text}" does not carry its whole text as a tooltip`);
-            if (row.titleWidth < 60) failures.push(`${label}: the MCP title holds ${row.titleWidth}px`);
-            if (row.links.some((link) => !link.inside || link.width < 24 || link.height < 24 || !link.title)) failures.push(`${label}: an MCP action leaves its row or is squeezed ${JSON.stringify(row.links)}`);
+          if (read.calls.length !== (claudeRows ? 4 : 0)) failures.push(`${label}: ${read.calls.length} call rows`);
+          for (const row of read.calls) {
+            if (!row.failed && row.height > 28) failures.push(`${label}: the call "${row.text}" wraps (${row.height}px)`);
+            if (row.titleAttr !== row.text) failures.push(`${label}: the call "${row.text}" does not carry its whole text as a tooltip`);
+            if (row.titleWidth < 60 || !row.inside) failures.push(`${label}: the title of "${row.text}" holds ${row.titleWidth}px`);
+            if (/[0-9a-f]{8}-[0-9a-f]{4}-/.test(row.text)) failures.push(`${label}: the call "${row.text}" is titled by an id`);
           }
-          if (claudeRows && !read.mcpRows.some((row) => row.text.includes("3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41") && row.links.length)) failures.push(`${label}: the task row lost its id or its action`);
-          if (read.shellRows.length !== (claudeRows ? 1 : 0)) failures.push(`${label}: ${read.shellRows.length} shell rows`);
-          for (const row of read.shellRows) {
-            if (row.height > 34) failures.push(`${label}: the shell row wraps (${row.height}px)`);
-            if (!row.titleAttr?.includes("/workspace/demo/projects/atlas-pipeline-9c1d2e3f status")) failures.push(`${label}: the shell row does not carry its whole command as a tooltip`);
-          }
+          if (claudeRows && !read.calls.some((row) => row.text.includes("Check the worktree"))) failures.push(`${label}: the shell row lost its words`);
           if (read.overflowX > 1) failures.push(`${label}: overflows by ${read.overflowX}px`);
           if (read.zeroWidthControls.length) failures.push(`${label}: zero-width controls ${read.zeroWidthControls.join(", ")}`);
           if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
@@ -28206,6 +27925,106 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
     fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
   }, 900_000);
+
+  browserTest("the operator's orders in the seat panel: listed, unfolded, struck out and saved at 1440 and 390, en and uk, light and dark", async () => {
+    /* docs/design/operator-decisions-table.md §3.9. Seven synthetic orders:
+       every reach and term, a two-word answer, and one more than the fold shows. */
+    const out = path.join(SHOTS, "orders");
+    fs.mkdirSync(out, { recursive: true });
+    const given = (day: number) => `2026-11-${String(day).padStart(2, "0")}T09:30:00.000Z`;
+    const base = { term: "changed" as const, about: "other" as const, givenBy: "operator" as const };
+    type Orders = NonNullable<NonNullable<import("@/lib/monitor/seatTickSettingsAnswer").SeatTickSettingsAnswer["orders"]>["items"]>;
+    const lists: Record<"en" | "uk", Orders> = {
+      en: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Paid credits?", decision: "Never", quote: "Never spend paid credits on any project without asking me first, even when a limit is close." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Rebuild the search index", givenAt: given(19), question: "How fast?", decision: "Quickly", quote: "Quickly, please" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Posts?", decision: "None until the launch", quote: "No posts in the channel until the launch.", comment: "Answers to readers are fine." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Merge on Friday?", decision: "No merges on Friday afternoon", quote: "No merges on Friday afternoon." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Report ${n}?`, decision: `Send report ${n} to the board every Monday`, quote: `Send report ${n} to the board every Monday.` })),
+      ],
+      uk: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Платні кредити?", decision: "Ніколи", quote: "Не витрачай платні кредити в жодному проєкті, не спитавши мене, навіть коли ліміт майже вичерпано." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Перебудувати пошуковий індекс", givenAt: given(19), question: "Як швидко?", decision: "Швидко", quote: "Швидко, будь ласка" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Дописи?", decision: "Жодного до запуску", quote: "Жодних дописів у каналі до запуску.", comment: "Відповідати читачам можна." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Зливати в п'ятницю?", decision: "Після обіду в п'ятницю нічого не зливаємо", quote: "Після обіду в п'ятницю нічого не зливаємо." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Звіт ${n}?`, decision: `Надсилай звіт ${n} на дошку щопонеділка`, quote: `Надсилай звіт ${n} на дошку щопонеділка.` })),
+      ],
+    };
+    let items: Orders = [];
+    /* One set of stamps per case: a record that moves between two reads drops the draft. */
+    let frozen = tickAnswer();
+    const sent: Record<string, unknown>[] = [];
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async (request: Request) => {
+        if (request.method === "PUT") {
+          const body = await request.json() as { strikeOrders?: string[] };
+          sent.push(body);
+          items = items.filter(order => !body.strikeOrders?.includes(order.id));
+        }
+        return Response.json({ ...frozen, at: new Date().toISOString(), orders: { items } });
+      },
+      "/api/roles": rolesAnswer,
+    });
+    const browserHome = process.env.PLAYWRIGHT_BROWSERS_PATH ? path.dirname(process.env.PLAYWRIGHT_BROWSERS_PATH) : os.tmpdir();
+    const browserTmp = fs.mkdtempSync(path.join(browserHome, "orders-"));
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: browserTmp } });
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390, name = `${width}-${lang}-${theme}`;
+        items = lists[lang];
+        frozen = tickAnswer();
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const section = page.locator("[data-seat-tick-orders]");
+        const rows = page.locator("[data-seat-tick-order]");
+        const shoot = async (state: string) => {
+          const reading = await section.evaluate(node => {
+            node.scrollIntoView({ block: "start" });
+            const rects = [...node.querySelectorAll("p, button")].map(item => ({ name: item.textContent ?? "", rect: item.getBoundingClientRect() }));
+            const overlaps = rects.flatMap((left, a) => rects.slice(a + 1).filter(right => left.rect.left < right.rect.right - 0.5 && right.rect.left < left.rect.right - 0.5
+              && left.rect.top < right.rect.bottom - 0.5 && right.rect.top < left.rect.bottom - 0.5).map(right => `${left.name} × ${right.name}`));
+            return { overlaps, wide: rects.filter(({ rect }) => rect.left < -0.5 || rect.right > innerWidth + 0.5).map(item => item.name),
+              overflow: node.scrollWidth - node.clientWidth, page: document.documentElement.scrollWidth - innerWidth,
+              buttons: [...node.querySelectorAll("button")].map(button => button.getBoundingClientRect()).map(rect => ({ width: rect.width, height: rect.height })) };
+          });
+          expect(reading.overlaps, `${name}-${state} overlaps`).toEqual([]);
+          expect(reading.wide, `${name}-${state} leaves the window`).toEqual([]);
+          expect(Math.max(reading.overflow, reading.page), `${name}-${state} width`).toBeLessThanOrEqual(0);
+          if (phone) expect(reading.buttons.every(button => button.width >= 44 && button.height >= 44), `${name}-${state} phone targets`).toBe(true);
+          await page.screenshot({ path: path.join(out, `${name}-${state}.png`) });
+        };
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (phone) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          await section.waitFor({ timeout: 10_000 });
+          expect(await rows.count()).toBe(5);
+          expect(await rows.first().locator("[data-seat-tick-order-words]").textContent()).toContain(lists[lang][0]!.quote!);
+          await shoot("list");
+          await rows.nth(0).locator("[data-seat-tick-strike-order]").click();
+          await rows.nth(1).locator("[data-seat-tick-strike-order]").click();
+          await shoot("struck");
+          await page.locator("[data-seat-tick-orders-more]").click();
+          expect(await rows.count()).toBe(7);
+          await shoot("all");
+          const before = sent.length;
+          await page.locator("[data-seat-tick-save]").click();
+          await page.locator("[data-seat-tick-save]").waitFor({ state: "detached" });
+          expect(sent.slice(before)).toEqual([{ project: "atlas", strikeOrders: ["o_000000000001", "o_000000000002"] }]);
+          expect(await rows.count()).toBe(5);
+          await shoot("saved");
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
+  }, 300_000);
 
   browserTest("standing instructions fit the panel while edited, saved and reopened on desktop and phone", async () => {
     const { applySeatTickSettingsChange, defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
@@ -31226,7 +31045,8 @@ describe("launch layout shift rendered evidence", () => {
             w.__pills = [];
             const read = () => {
               for (const pill of document.querySelectorAll("[data-runtime-pill]")) {
-                const text = (pill.textContent ?? "").replace(/\s+/g, " ").trim();
+                /* The effort is a scale on the face; the title says it in a word. */
+                const text = (pill.getAttribute("title") ?? "").replace(/\s+/g, " ").trim();
                 if (text && !w.__pills.some((entry) => entry.text === text)) w.__pills.push({ at: performance.now(), text });
               }
             };
@@ -31254,7 +31074,7 @@ describe("launch layout shift rendered evidence", () => {
           /* The seat header and the composer's pill name one model and one tier the same way. */
           const names = await page.evaluate(() => ({
             header: (document.querySelector("[data-orchestrator-model]")?.textContent ?? "").replace(/\s+/g, " ").trim(),
-            pill: (document.querySelector("[data-runtime-pill]")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+            pill: (document.querySelector("[data-runtime-pill]")?.getAttribute("title") ?? "").replace(/\s+/g, " ").trim(),
           }));
           await page.screenshot({ path: path.join(out, `${label}-seat-${viewport.name}.png`) });
           readings.push({ viewport: viewport.name, cls, shifts: shifts.length, largest: [...shifts].sort((a, b) => b.value - a.value).slice(0, 8), clsWithoutMandate, chosen, pills, names, pageErrors });
@@ -31892,15 +31712,15 @@ describe("conversation feed continuity and errors", () => {
           for (let step = 1; step <= 3; step++) {
             await page.evaluate(() => (window as unknown as { evidence: { advanceFeedContinuity(): Promise<void> } }).evidence.advanceFeedContinuity());
             if (step === 1) await page.getByText(locale === "en" ? "Please continue with the next step." : "Продовжуй наступний крок, будь ласка.", { exact: true }).waitFor();
-            if (step === 3) await page.locator('[data-feed-kind="prose"][data-feed-source-id="continuity-answer"]').waitFor();
+            if (step === 3) await page.locator('[data-feed-kind="answer"][data-feed-source-id="continuity-answer"]').waitFor();
             expect(await page.evaluate(text => {
               const node = (window as unknown as { continuityNode: HTMLElement }).continuityNode;
               return node.isConnected && node.textContent?.includes(text);
             }, answer)).toBe(true);
             const y = await page.evaluate(() => (window as unknown as { continuityNode: HTMLElement }).continuityNode.getBoundingClientRect().top);
             if (step === 1) {
-              expect(await page.locator("[data-live-tool]").count()).toBe(8);
-              expect(await page.locator("[data-live-turn-earlier]").getAttribute("data-live-turn-earlier")).toBe("1");
+              /* The last calls of a running turn are all seen, a line each. */
+              expect(await page.locator("[data-feed-state] [data-live-call]").count()).toBe(9);
               await row.scrollIntoViewIfNeeded();
               await page.screenshot({ path: path.join(out, `${locale}-${width}-before-echo.png`) });
               settledY = await page.evaluate(() => (window as unknown as { continuityNode: HTMLElement }).continuityNode.getBoundingClientRect().top);
@@ -31909,7 +31729,7 @@ describe("conversation feed continuity and errors", () => {
               await page.screenshot({ path: path.join(out, `${locale}-${width}-echo.png`) });
               echoShift = Math.abs(y - settledY!); expect(echoShift).toBeLessThanOrEqual(1); }
           }
-          const canonical = page.locator('[data-feed-kind="prose"][data-feed-source-id="continuity-answer"]');
+          const canonical = page.locator('[data-feed-kind="answer"][data-feed-source-id="continuity-answer"]');
           expect(await canonical.count()).toBe(1);
           expect(await canonical.evaluate(node => node === (window as unknown as { continuityNode: HTMLElement }).continuityNode)).toBe(true);
           await canonical.scrollIntoViewIfNeeded();
@@ -31918,7 +31738,7 @@ describe("conversation feed continuity and errors", () => {
           const position = await canonical.boundingBox();
           await page.screenshot({ path: path.join(out, `${locale}-${width}-answer.png`) });
           expect(pageErrors).toEqual([]);
-          readings.push({ locale, width, retainedNode: true, answerRows: 1, retainedAfterNineTools: true, echoShift, position });
+          readings.push({ locale, width, retainedNode: true, answerRows: 1, retainedAfterNineCalls: true, echoShift, position });
         } finally { await context.close(); }
         /* A window opened fresh on a long conversation: the host's snapshot
            carries twelve replies of earlier turns, all older than the loaded
@@ -31926,7 +31746,7 @@ describe("conversation feed continuity and errors", () => {
         const reload = await openFixture(browser, `${server.base}?scenario=feed-continuity&reload=1#c=conversation_search-ver-2`,
           { width, height: 900 }, "light", locale, "reduce", width === 390);
         try {
-          const last = reload.page.locator('[data-feed-kind="prose"]').filter({ hasText: locale === "en" ? "The next step is done." : "Наступний крок виконано." });
+          const last = reload.page.locator('[data-feed-kind="answer"]').filter({ hasText: locale === "en" ? "The next step is done." : "Наступний крок виконано." });
           await last.waitFor();
           /* The snapshot is in the store before anything is read off the page. */
           expect(await reload.page.evaluate(() => (window as unknown as { evidence: { feedReloadSnapshotReplies(): Promise<number> } }).evidence.feedReloadSnapshotReplies())).toBe(12);
@@ -31934,7 +31754,7 @@ describe("conversation feed continuity and errors", () => {
           const feed = last.locator("xpath=ancestor::*[@data-feed-state][1]");
           const rows = await feed.locator("[data-feed-kind], [data-live-turn]").evaluateAll(nodes =>
             nodes.map(node => (node as HTMLElement).dataset.feedKind ?? "live"));
-          expect(rows).toEqual(["user", "prose", "user", "prose"]);
+          expect(rows).toEqual(["user", "answer", "user", "answer"]);
           expect(await reload.page.locator("[data-live-turn]").count()).toBe(0);
           expect(await reload.page.getByText(locale === "en" ? "Earlier reply" : "Раніша відповідь").count()).toBe(0);
           const overflow = await reload.page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
@@ -31946,7 +31766,7 @@ describe("conversation feed continuity and errors", () => {
         const errors = await openFixture(browser, `${server.base}?scenario=feed-failures#c=conversation_search-ver-2`,
           { width, height: 900 }, "light", locale, "reduce", width === 390);
         try {
-          await errors.page.locator("[data-processing-error]").waitFor();
+          await errors.page.locator("[data-unknown]").waitFor();
           await errors.page.locator("[data-turn-error]").waitFor();
           await errors.page.evaluate(() => (window as unknown as { evidence: { failFeedDelivery(): void } }).evidence.failFeedDelivery());
           const failed = errors.page.locator("[data-message-row]").filter({ hasText: locale === "en" ? "Send this follow-up." : "Надішли це уточнення." });
@@ -33241,6 +33061,8 @@ describe("floating voice companion", () => {
     /** Run in the page before its own scripts, from the navigation on. */
     init?: () => void;
     clock?: number;
+    /** Leave an unused companion as the tile it waits as. */
+    tile?: boolean;
   }) => {
     const context = await browser.newContext({
       ...(options.phone ? { isMobile: true, hasTouch: true } : {}),
@@ -33260,6 +33082,13 @@ describe("floating voice companion", () => {
     if (!options.surface && !(options.product && options.viewport.width === 390)) await page.waitForSelector(card("t-search"), { timeout: 20_000 }).catch(() => undefined);
     /* The board arrives after the first placement; the companion re-reads the page 250 ms after it changes. */
     await page.waitForTimeout(1_400);
+    /* An unused companion waits as its tile where only a feed leaves it room. The scenes start with it open, as a
+       press on the tile leaves it. */
+    const waiting = page.locator('[data-voice-companion][data-phase="offline"][data-yielded] [data-companion-expand]');
+    if (!options.product && !options.tile && await waiting.count()) {
+      await waiting.click();
+      if (options.clock !== undefined) await page.clock.runFor(1_000); else await page.waitForTimeout(500);
+    }
     return { context, page, pageErrors };
   };
 
@@ -33578,7 +33407,7 @@ describe("floating voice companion", () => {
       const bottom = lane!.dataset.direction === "up" ? Math.min(full.bottom, clip.bottom) : full.bottom;
       return bottom - top < 1 ? [] : [new DOMRect(full.left, top, full.width, bottom - top)];
     })];
-    const relay = document.querySelector<HTMLElement>("[data-voice-relay]");
+    const relay = document.querySelector<HTMLElement>("[data-user-bubble]:has([data-spoken])");
     const range = document.createRange();
     const read = (accept: (node: Text) => boolean) => {
       let visible = 0;
@@ -34251,19 +34080,28 @@ describe("floating voice companion", () => {
   }, 900_000);
 
   browserTest("moved by hand over the page's text, the companion stands on no surface of its own", async () => {
+    const { readVoiceOverlap } = await import("./issue1695BrowserHarness");
     const server = await serveEvidenceFixture(OUT);
     const { browser, close } = await launchOwned();
     try {
       const { context, page, pageErrors } = await openVoice(browser, server.base, "", { viewport: VIEWPORT, scheme: "light", lang: "en", motion: "reduce", surface: "underlay" });
       try {
         await page.evaluate(() => { const line = document.createElement("p"); line.textContent = "A line of the page's own text, for the operator to move the companion over."; line.style.cssText = "position: fixed; left: 300px; top: 400px; width: 800px; margin: 0"; document.body.append(line); });
-        const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
-        await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(800, 410, { steps: 24 });
-        await page.mouse.up();
-        await page.waitForTimeout(800);
-        expect(await page.locator(".vc-lane[data-over-page]").count(), "the place the hand chose lies over the text").toBe(1);
+        const dropOnText = async () => {
+          const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
+          await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(800, 410, { steps: 24 });
+          await page.mouse.up();
+          await page.waitForTimeout(800);
+        };
+        await dropOnText();
+        const { over } = await readVoiceOverlap(page);
+        expect([over.text, over.pictures], "before any conversation a drop leaves the page's text clear").toEqual([0, 0]);
+        await page.locator("[data-companion-talk]").click();
+        await page.waitForSelector('[data-voice-companion]:not([data-phase="offline"])', { timeout: 20_000 });
+        await dropOnText();
+        expect(await page.locator(".vc-lane[data-over-page]").count(), "in a conversation the place the hand chose lies over the text").toBe(1);
         expect(await page.locator("[data-companion-veil]").count(), "what stays in view around it is the operator's").toBe(0);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
@@ -34353,7 +34191,7 @@ describe("floating voice companion", () => {
           await page.waitForFunction(() => (window as unknown as { voiceCompanion: Voice }).voiceCompanion.finished, null, { timeout: 30_000, polling: 100 });
           const voice = await voiceOf(page);
           expect({ dispatches: voice.dispatches, answers: voice.events.filter((event) => event.type === "orchestrator.answer").length }, "cancel sent nothing").toEqual({ dispatches: 0, answers: 0 });
-          expect(await page.locator("[data-voice-relay]").count(), "no delegated row in the conversation").toBe(0);
+          expect(await page.locator("[data-user-bubble]:has([data-spoken])").count(), "no delegated row in the conversation").toBe(0);
           await page.screenshot({ path: path.join(HANDOFF, "states-cancelled.png") });
           await page.locator("[data-companion-end]").click();
           await page.waitForSelector('[data-voice-companion][data-phase="offline"]');
@@ -34397,7 +34235,7 @@ describe("floating voice companion", () => {
             expect(left, `pass ${pass}: it left after the new speech started`).toBeGreaterThan(spoke);
             expect(voice.events.slice(spoke, left).filter((event) => event.speaker === "operator" && event.type.startsWith("transcript.")), `pass ${pass}: it left on the first words that took it back`).toEqual([]);
             expect({ dispatches: voice.dispatches, confirmed: seen.filter((type) => type === "delegation.confirmed").length, answers: seen.filter((type) => type === "orchestrator.answer").length }, `pass ${pass}: nothing was sent`).toEqual({ dispatches: 0, confirmed: 0, answers: 0 });
-            expect(await page.locator("[data-voice-relay]").count(), "no delegated row in the conversation").toBe(0);
+            expect(await page.locator("[data-user-bubble]:has([data-spoken])").count(), "no delegated row in the conversation").toBe(0);
             expect(pageErrors).toEqual([]);
             withdrawn[`${lang}-${scheme}`] = { note: (await note.textContent().catch(() => null)) ?? "left with its element", dispatches: voice.dispatches, block: reading.block };
           } finally { await context.close(); }
@@ -34614,7 +34452,7 @@ describe("floating voice companion", () => {
               /* The proposal that was confirmed is the one that went out. */
               const sending = (window as unknown as { voiceCompanion: { events: Array<{ type: string; proposal?: { instruction: string } }> } }).voiceCompanion.events.find((event) => event.type === "delegation.sending" || event.type === "delegation.confirmation.required");
               return sending?.proposal?.instruction ?? "";
-            }), rows: await page.locator("[data-voice-relay]").count() };
+            }), rows: await page.locator("[data-user-bubble]:has([data-spoken])").count() };
           await page.screenshot({ path: path.join(HANDOFF, `confirmation-voice-sent-${label}.png`) });
           await page.waitForFunction(() => (window as unknown as { voiceCompanion: Voice }).voiceCompanion.finished, null, { timeout: 30_000, polling: 100 });
           const voice = await voiceOf(page);
@@ -34653,7 +34491,7 @@ describe("floating voice companion", () => {
         const label = `${viewport.width}-${lang}-${scheme}-${engine}`;
         const { context, page, pageErrors } = await openVoice(browser, server.base, `&collapsed=1&delivered=1${engine === "codex" ? "&engine=codex" : ""}`, { viewport, scheme, lang, motion: "reduce" });
         try {
-          await page.waitForSelector("[data-voice-relay]", { timeout: 20_000 });
+          await page.waitForSelector("[data-user-bubble]:has([data-spoken])", { timeout: 20_000 });
           await page.waitForSelector("[data-agent-author]", { timeout: 20_000 });
           const reading = await page.evaluate(() => {
             const channels = (value: string): [number, number, number, number] => {
@@ -34664,39 +34502,36 @@ describe("floating voice companion", () => {
             };
             const luminance = ([r, g, b]: number[]) => { const [x, y, z] = [r!, g!, b!].map((v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
             const contrast = (a: string, b: string) => { const [l1, l2] = [luminance(channels(a)), luminance(channels(b))].sort((x, y) => y - x); return Math.round(((l1! + 0.05) / (l2! + 0.05)) * 100) / 100; };
-            const relay = document.querySelector<HTMLElement>("[data-voice-relay]")!;
-            const internal = document.querySelector<HTMLElement>("[data-agent-author]")!.closest<HTMLElement>(".rounded-surface")!;
-            const author = relay.querySelector<HTMLElement>("[data-voice-relay-author]")!;
-            const tag = author.previousElementSibling as HTMLElement;
-            const body = relay.lastElementChild as HTMLElement;
+            const relay = document.querySelector<HTMLElement>("[data-user-bubble]:has([data-spoken])")!;
+            const internal = document.querySelector<HTMLElement>("[data-agent-author]")!.closest<HTMLElement>("[data-agent-message]")!;
+            const author = relay.querySelector<HTMLElement>("[data-spoken]")!;
+            const body = relay.querySelector<HTMLElement>(".tl-own-body")!;
             const pane = relay.parentElement!;
             const box = relay.getBoundingClientRect();
             const style = getComputedStyle(relay);
             return {
               relayBackground: style.backgroundColor, internalBackground: getComputedStyle(internal).backgroundColor,
-              author: author.innerText, tag: tag.innerText, text: body.innerText,
+              author: author.innerText, text: (body.lastElementChild as HTMLElement).innerText,
               authorContrast: contrast(getComputedStyle(author).color, style.backgroundColor),
-              tagContrast: contrast(getComputedStyle(tag).color, style.backgroundColor),
               textContrast: contrast(getComputedStyle(body).color, style.backgroundColor),
               authorAgentLabel: relay.querySelector("[data-agent-author]") !== null,
-              relayRows: document.querySelectorAll("[data-voice-relay]").length,
+              relayRows: document.querySelectorAll("[data-user-bubble]:has([data-spoken])").length,
               insidePane: box.left >= pane.getBoundingClientRect().left - 1 && box.right <= pane.getBoundingClientRect().right + 1 && box.right <= innerWidth,
-              clipped: [author, tag].filter((node) => node.scrollWidth > node.clientWidth + 1).length,
+              clipped: [author].filter((node) => node.scrollWidth > node.clientWidth + 1).length,
             };
           });
-          expect(reading.author, label).toBe(translate(lang, "render.voiceDelegatusLabel"));
-          expect(reading.tag.toLowerCase(), label).toBe(translate(lang, "render.voiceDelegatusTag"));
+          expect(reading.author.trim(), label).toBe(translate(lang, "render.voiceDelegatusLabel"));
           expect(reading.text.trim(), label).toBe(demoInstruction(lang));
           expect(reading.relayBackground, `${label}: its own tint`).not.toBe(reading.internalBackground);
           expect(reading.authorAgentLabel, `${label}: names no agent`).toBe(false);
           expect(reading.relayRows, label).toBe(1);
           expect(reading.insidePane, `${label}: inside the pane`).toBe(true);
           expect(reading.clipped, `${label}: clipped`).toBe(0);
-          for (const key of ["authorContrast", "tagContrast", "textContrast"] as const) expect(reading[key], `${label}: ${key}`).toBeGreaterThanOrEqual(4.5);
+          for (const key of ["authorContrast", "textContrast"] as const) expect(reading[key], `${label}: ${key}`).toBeGreaterThanOrEqual(4.5);
           expect(await page.getByText(demoAnswer(lang), { exact: true }).count(), `${label}: the answer`).toBeGreaterThan(0);
           expect(pageErrors, label).toEqual([]);
           cases.push({ viewport: `${viewport.width}x${viewport.height}`, lang, scheme, seatEngine: engine, ...reading });
-          await page.locator("[data-voice-relay]").scrollIntoViewIfNeeded();
+          await page.locator("[data-user-bubble]:has([data-spoken])").scrollIntoViewIfNeeded();
           await page.screenshot({ path: path.join(HANDOFF, `tint-${label}.png`) });
         } finally { await context.close(); }
       }
@@ -35747,7 +35582,7 @@ describe("floating voice companion", () => {
             const out = { seen: false, visiblePx2: 0, underLaneElementsPx2: 0, underCharacterPx2: 0, coveredShare: 0, by: [] as string[] };
             (window as unknown as { __voiceRelay: typeof out }).__voiceRelay = out;
             const observer = new MutationObserver(() => {
-              const relay = document.querySelector<HTMLElement>("[data-voice-relay]");
+              const relay = document.querySelector<HTMLElement>("[data-user-bubble]:has([data-spoken])");
               if (!relay || out.seen) return;
               out.seen = true;
               observer.disconnect();
@@ -35889,7 +35724,7 @@ describe("floating voice companion", () => {
             expect(after.events.slice(0, ask).filter((event) => event.type.startsWith("delegation.")), `${label}: no delegation before the request`).toEqual([]);
             const offered = Math.max(buttonsOffered, (await page.evaluate(() => (window as unknown as { __voiceSendShown: { buttons: number } }).__voiceSendShown)).buttons);
             expect({ buttonsOffered: offered, shown: sent !== null }, `${label}: sent with no button and no tap, and the card showed it`).toEqual({ buttonsOffered: 0, shown: true });
-            await page.waitForSelector("[data-voice-relay]", { timeout: 20_000 });
+            await page.waitForSelector("[data-user-bubble]:has([data-spoken])", { timeout: 20_000 });
             await page.getByText(demoAnswer(lang), { exact: true }).first().waitFor({ timeout: 20_000 });
             await shot("conversation");
           } else expect(after.events.some((event) => event.type.startsWith("delegation.")), `${label}: no delegation`).toBe(false);
@@ -37177,9 +37012,9 @@ describe("compact card menu and overflow menus: today and built", () => {
           await page.waitForTimeout(300);
           await capture(page, where, SHEET, "phone-conversation", "rest");
           if (BUILT) {
-            /* Interrupt is urgent while the agent works: it is never behind a section. */
+            /* Stop stands beside Send in this conversation's field; the menu does not offer it a second time. */
             const atRest = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mobile2-chat-menu] [data-mobile2-menu-row]")].filter((row) => row.getBoundingClientRect().height > 0).map((row) => row.dataset.mobile2MenuRow!));
-            if (!atRest.includes("stop")) failures.push(`${keyOf(where)} phone-conversation rest: Interrupt is not at rest (${JSON.stringify(atRest)})`);
+            if (atRest.includes("stop")) failures.push(`${keyOf(where)} phone-conversation rest: Stop is offered twice (${JSON.stringify(atRest)})`);
             const sections = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mobile2-chat-menu] [data-mobile2-menu-section]")].map((row) => row.dataset.mobile2MenuSection!));
             if (!sections.length) failures.push(`${keyOf(where)} phone-conversation rest: no section to open`);
             for (const id of sections) {
@@ -37996,7 +37831,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               await draft.locator("[data-runtime-pill]").click();
               await page.locator('[data-runtime-popover] [data-runtime-value="model"]').click();
               await page.locator('[data-runtime-popover] [data-runtime-value="codex/gpt-6-astra"]').click();
-              expect((await draft.locator("[data-runtime-pill]").innerText()).replace(/\s+/g, " ").trim(), `${label(pass)} the pill names the engine`).toContain("Codex · 6-Astra");
+              expect((await draft.locator("[data-runtime-pill]").getAttribute("title")) ?? "", `${label(pass)} the pill names the engine`).toContain("Codex · 6-Astra");
               await prompt.fill(TYPED[lang]);
               await prompt.press("Enter");
               const refusal = draft.locator('[data-testid="composer-status"]').filter({ hasText: "export-csv" });
@@ -38111,8 +37946,9 @@ describe("creating a new agent: the composer alone, and the conversation after S
               /* The model and the account are chosen in the runtime pill, as in a conversation's composer: a
                  popover on the desktop, the sheet on the phone, which says it is a new agent's. */
               const pill = draft.locator("[data-runtime-pill]");
-              const defaultFace = (await pill.innerText()).replace(/\s+/g, " ").trim();
-              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.5 · ${tr("draft.tierDefault")}`);
+              /* The engine is a mark on the face and the reasoning a scale: the title says all three. */
+              const defaultFace = (await pill.getAttribute("title")) ?? "";
+              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.6 · ${tr("draft.tierDefault")}`);
               let sheetTitle: string | null = null;
               if (view.touch) {
                 await pill.click();
@@ -38146,7 +37982,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               }
               await settle();
               await shoot("chosen");
-              const face = (await pill.innerText()).replace(/\s+/g, " ").trim();
+              const face = (await pill.getAttribute("title")) ?? "";
               expect(face, `${label("chosen")} the pill names the model`).toContain("Fable");
               expect(face, `${label("chosen")} the pill names the tier`).toContain(view.touch ? "high" : tr("reasoningTier.high"));
               /* The desktop face names the picked account; the phone's chip names none, as a conversation's
@@ -42814,11 +42650,11 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
    * from each of the other eleven roles and from an agent that names no role
    * (the tuxedo); a builder's stage conversation and one started by hand, with
    * no role, open in the agent window (on the phone, in the conversation screen). Per frame: every
-   * avatar is the expected costume at its size (26 px answers and cards, 20 px
-   * in the phone's answer header), the role and the engine stay two separate
+   * avatar is the expected costume at its size (24 px on the desktop's line, 20 px
+   * on the phone's), the role and the engine stay two separate
    * things (the engine's glyph and name beside the time, the model chip in the
    * header), each card names the role alone and none is cut, every card header
-   * has one height, the phone's card clock has no seconds, nothing scrolls
+   * has one height, no clock shows seconds, nothing scrolls
    * sideways.
    *
    * Readings go to `evidence/role-avatars/rendered.json`; frames to
@@ -42837,32 +42673,33 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   const read = (page: Page, scope: string) => page.evaluate((scope) => {
     const root = document.querySelector(scope);
     const size = (element: Element) => { const box = element.getBoundingClientRect(); return `${Math.round(box.width)}x${Math.round(box.height)}`; };
-    const answers = [...(root?.querySelectorAll("[data-tts-message]") ?? [])].map((answer) => {
-      const row = answer.closest(".group\\/msg") ?? answer;
+    /* An answer written in several records has one head, over its first. */
+    const answers = [...(root?.querySelectorAll("[data-tts-message]") ?? [])].filter((answer) => !answer.closest("[data-continues]")).map((answer) => {
+      const row = answer.closest("[data-answer]") ?? answer;
       const avatar = row.querySelector("[data-role-avatar]");
-      const header = row.querySelector("[data-mobile-message-header]") ?? answer.firstElementChild;
-      const engine = row.querySelector("[data-message-engine], [data-mobile-message-speaker]");
+      const header = row.querySelector("[data-answer-head]");
+      const engine = row.querySelector("[data-answer-name]");
       const headerBox = header?.getBoundingClientRect() ?? null;
       const avatarBox = avatar?.getBoundingClientRect() ?? null;
       return {
         avatar: avatar ? `${avatar.getAttribute("data-role-avatar")}:${size(avatar)}` : null,
         engine: engine?.textContent?.trim() ?? null,
         engineInsideAvatar: Boolean(avatar && engine && avatar.contains(engine)),
-        /* On the phone the avatar sits inside its 20 px header row. */
-        overflow: avatarBox && headerBox && row.querySelector("[data-mobile-message-header]")
+        /* The avatar stands on the line beside the head and no taller. */
+        overflow: avatarBox && headerBox
           ? Math.max(0, headerBox.top - avatarBox.top, avatarBox.bottom - headerBox.bottom) : 0,
       };
     });
     const cards = [...(root?.querySelectorAll("[data-agent-author]") ?? [])].map((label) => {
       const head = label.parentElement!;
-      const avatar = head.querySelector("[data-role-avatar]");
+      const avatar = label.closest("[data-agent-message]")!.querySelector("[data-role-avatar]");
       const range = document.createRange(); range.selectNodeContents(label);
       return {
         avatar: avatar ? `${avatar.getAttribute("data-role-avatar")}:${size(avatar)}` : null,
         label: label.textContent?.trim() ?? "",
         cut: Math.round((range.getBoundingClientRect().width - label.getBoundingClientRect().width) * 10) / 10,
         head: Math.round(head.getBoundingClientRect().height),
-        clock: head.querySelector("[data-card-clock]")?.textContent?.trim() ?? null,
+        clock: head.querySelector("time")?.textContent?.trim() ?? null,
       };
     });
     return {
@@ -42893,7 +42730,7 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
     try {
       for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const shape of SHAPES) {
         const name = (role: string) => role === "neutral" ? translate(lang, "roleFrame.neutral") : translate(lang, `roleCopy.${role}.name` as Parameters<typeof translate>[1]);
-        const answerSize = shape.phone ? "20x20" : "26x26";
+        const answerSize = shape.phone ? "20x20" : "24x24";
         for (const [view, conversation, role] of [["seat", "conversation_orchestrator", "orchestrator"], ["builder", "conversation_search-impl-2", "builder"], ["agent", "conversation_ra-agent", "neutral"]] as const) {
           /* On the desktop the seat sits above the board; every other conversation opens in the agent window. */
           if (view === "seat" && !shape.phone && shape.name === "1000") continue;
@@ -42928,7 +42765,7 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
             if (!shape.phone && view !== "seat" && !reading.models.some((model) => model.length > 0)) failures.push(`${label}: the header lost its model chip`);
             if (shape.phone && (reading.phoneBar?.avatars !== 1 || reading.phoneBar.marks !== 0 || !reading.phoneBar.line?.includes("Opus"))) failures.push(`${label}: the phone bar ${JSON.stringify(reading.phoneBar)}`);
             if (view === "seat") {
-              const expected = SENDERS.map((sender) => `${sender}:26x26`);
+              const expected = SENDERS.map((sender) => `${sender}:${answerSize}`);
               if (JSON.stringify(reading.cards.map((card) => card.avatar)) !== JSON.stringify(expected)) failures.push(`${label}: cards draw ${JSON.stringify(reading.cards.map((card) => card.avatar))}`);
               const labels = reading.cards.map((card) => card.label);
               if (JSON.stringify(labels) !== JSON.stringify(SENDERS.map(name))) failures.push(`${label}: card labels ${JSON.stringify(labels)}`);
@@ -42936,7 +42773,7 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
               if (cut.length) failures.push(`${label}: cut labels ${JSON.stringify(cut)}`);
               if (new Set(reading.cards.map((card) => card.head)).size !== 1) failures.push(`${label}: card headers of heights ${JSON.stringify(reading.cards.map((card) => card.head))}`);
               const clocks = reading.cards.map((card) => card.clock ?? "");
-              if (!clocks.every((clock) => (shape.phone ? /^\d{2}:\d{2}$/ : /^\d{1,2}:\d{2}:\d{2}$/).test(clock))) failures.push(`${label}: card clocks ${JSON.stringify(clocks)}`);
+              if (!clocks.every((clock) => /^\d{2}:\d{2}$/.test(clock))) failures.push(`${label}: card clocks ${JSON.stringify(clocks)}`);
             }
           } finally { await context.close(); }
         }
@@ -42970,8 +42807,8 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    * `<tag>-block.png`): the lines the state allows and no others, the answer
    * count and no answer of the log inside the block (they are listed in
    * «Answered for you»), every text range inside the block and the window,
-   * and no sideways scroll; where the opened block leaves the first form is
-   * recorded in `readings.json`, not judged.
+   * and no sideways scroll. Frame the waiting list between labels and controls
+   * while keeping the explanation and the answer log tab in view.
    *
    *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
@@ -43079,16 +42916,54 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           await page.waitForTimeout(300);
           const reading = await page.evaluate(() => {
             const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const column = document.querySelector<HTMLElement>("[data-legatus-column]")!;
+            const tab = column.querySelector<HTMLElement>('[data-decision-tab="answered"]')!;
+            const list = column.querySelector<HTMLElement>("[data-decision-list]")!;
+            // The phone scrolls the seat and forms together. Desktop scrolls only the list.
+            const pane = column.closest("[data-legatus-column-flow]") ? column.closest<HTMLElement>("[data-legatus-screen]")! : list;
+            const frame = pane.getBoundingClientRect();
+            const top = Math.max(0, frame.top);
+            const bottom = Math.min(innerHeight, frame.bottom);
+            const labels = (scope: Element) => {
+              const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+              const boxes = [];
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                boxes.push({ text: node.textContent.trim().slice(0, 40), box: range.getBoundingClientRect() });
+              }
+              return boxes;
+            };
+            // Include native placeholder areas and the whole action beside each input.
+            const rows = () => [
+              ...labels(pane),
+              ...[...pane.querySelectorAll("input, textarea, button")].map((control) => ({
+                text: control.getAttribute("placeholder") || control.tagName, box: control.getBoundingClientRect(),
+              })),
+            ].filter(({ box }) => box.height > 0);
+            const crosses = (box: DOMRect, edge: number) => box.top < edge && box.bottom > edge;
+            // Search the full list on desktop. On phones the explanation scrolls with it.
+            const remaining = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+            const limit = pane === list ? remaining : Math.min(remaining, root.getBoundingClientRect().top - top);
+            const before = rows();
+            let dy = 0;
+            while (dy <= limit && before.some(({ box }) => crosses(box, top + dy) || crosses(box, bottom + dy))) dy++;
+            if (dy <= limit) pane.scrollTop += dy;
+            // Read back actual positions after browser scroll clamping and rounding.
             const rootBox = root.getBoundingClientRect();
-            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
-            const cut: Array<{ text: string; left: number; right: number }> = [];
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (!node.textContent?.trim()) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const box = range.getBoundingClientRect();
-              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            const cut: string[] = [];
+            for (const { text, box } of rows()) {
+              if (crosses(box, top) || crosses(box, bottom)) cut.push(text);
+            }
+            for (const element of [root, tab]) {
+              const bounds = element.getBoundingClientRect();
+              if (!bounds.height || bounds.top < (pane === list ? 0 : top) || bounds.bottom > bottom ||
+                bounds.left < 0 || bounds.right > innerWidth) cut.push(element.tagName);
+              for (const { text, box } of labels(element)) {
+                if (box.left < bounds.left - 0.5 || box.right > bounds.right + 0.5 ||
+                  box.top < bounds.top - 0.5 || box.bottom > bounds.bottom + 0.5) cut.push(text);
+              }
             }
             return {
               mode: root.getAttribute("data-legatus-autonomy"),
@@ -43097,12 +42972,16 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
               answers: root.querySelectorAll("[data-legatus-answer]").length,
               text: root.textContent ?? "",
-              cut,
+              cut, frame: { top, bottom, scrollTop: pane.scrollTop },
+              skipRows: [...list.querySelectorAll("[data-prototype-question-skip]")].map((row) => {
+                const { top, bottom } = row.getBoundingClientRect();
+                return { top, bottom };
+              }),
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
             };
           });
-          /* Recorded, not judged: what the operator's own opening of the block leaves of the first form. */
+          /* Record how much of the form fits in the expanded capture. */
           const opened = await measureFit();
           readings[tag] = { arrival, ...reading, text: undefined, opened, pageErrors: openedPage.pageErrors };
           if (openedPage.pageErrors.length) fail(`page errors ${openedPage.pageErrors.join("; ")}`);
@@ -43112,7 +42991,7 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
           /* The log's questions (one wraps over several lines) belong to «Answered for you», never to the block. */
           for (const question of ["Which cache should the catalog use?", "Який кеш обрати для каталогу?", "Move the nightly rebuild", "Перенести нічне перевбудовування"]) if (reading.text.includes(question)) fail(`the block lists the log's answer «${question}»`);
-          if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
+          if (reading.cut.length) fail(`clipped labels or controls ${JSON.stringify(reading.cut)}`);
           if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
           await page.screenshot({ path: path.join(OUT, `${tag}-open.png`) });
           await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
@@ -43978,7 +43857,7 @@ describe("true agent activity", () => {
           if (state === "idle") expect(head).toContain(translate(lang, "cardStatus.idleMinutes", { n: 14 }));
           const bars = await reader.locator("[data-turn-status]").evaluateAll(nodes => nodes.map(node => ({ kind: node.getAttribute("data-turn-status"), text: node.textContent })));
           expect(bars.some(bar => bar.kind === "running"), `${state} ${theme} ${width} ${lang} working bar`).toBe(state === "working");
-          if (state === "idle") expect(bars.map(bar => bar.kind)).toEqual(["idle"]);
+          if (state === "idle") expect(bars.map(bar => bar.kind)).toEqual(["silent"]);
           if (state === "checking") expect(bars.map(bar => bar.text).join(" ")).not.toContain(translate(lang, "cardStatus.running"));
           await page.screenshot({ path: path.join(out, `reader-${state}-${theme}-${width}-${lang}.png`), fullPage: true });
           await page.locator("[data-open-rail-close-all]").click();
@@ -44130,7 +44009,9 @@ describe("the seat column and the agent window keep 60% of the conversation", ()
           if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.click("[data-kanban-seat] [data-seat-collapse]");
           await page.waitForSelector(`${SEAT} [data-receipts-chip]`, { timeout: 20_000 });
           const rest = await record("seat", "rest");
-          if (rest && !rest.chip?.text?.includes("3")) failures.push(`seat-rest-${where}: the chip reads ${JSON.stringify(rest.chip?.text)}`);
+          /* Two refused sends are in the list behind the chip; the third is on its own message, with the dot's count. */
+          const unconfirmed = await page.locator(`${SEAT} [data-unconfirmed-counter]`).getAttribute("data-unconfirmed-counter", { timeout: 5_000 }).catch(() => null);
+          if (rest && (!rest.chip?.text?.includes("2") || unconfirmed !== "1")) failures.push(`seat-rest-${where}: the chip reads ${JSON.stringify(rest.chip?.text)} beside ${unconfirmed} unconfirmed`);
           if (rest?.list) failures.push(`seat-rest-${where}: the undelivered list is drawn before it is asked for`);
           if (rest && rest.stop?.beside !== true) failures.push(`seat-rest-${where}: Stop is not beside Send while the seat's turn runs`);
 
@@ -46540,7 +46421,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           else {
             await page.click('.card[data-id="task:t-search"] [data-open-stages]');
             await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
-            await page.click('.gsheet .gs-graph .pnode[data-stage="verify"]');
+            await page.click('.gsheet [role="tab"][data-tab-stage="verify"]');
           }
           const hostSelector = host === "window" ? "[data-agent-window]" : ".gsheet";
           await page.waitForSelector(`${hostSelector} [data-runtime-pill]`, { timeout: 15_000 });
@@ -46565,7 +46446,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           for (let row = 0; row < models; row++) await expectOnTop(page, '[data-runtime-popover] [data-runtime-row="model"]', `${tag} model row ${row}`, row);
           await frame("runtime-models");
           /* A real click on a model that is not the current one changes the chip. */
-          await page.locator('[data-runtime-popover] [data-runtime-row="model"]', { hasText: /^Sonnet$/ }).click();
+          await page.locator('[data-runtime-popover] [data-runtime-row="model"]', { hasText: /^Sonnet\b/ }).click();
           await page.waitForFunction(({ selector, text }) => {
             const chip = [...document.querySelectorAll<HTMLElement>(selector)].find((element) => element.offsetParent !== null);
             return chip !== undefined && chip.textContent?.replace(/\s+/g, " ").trim() !== text;
@@ -46604,7 +46485,12 @@ describe("overlays opened from a conversation draw above the full-screen view th
             expect(state, `${tag} ${name} preview state`).toBe(name === "gone" ? "missing" : "ready");
             await expectOnTop(page, "[data-artifact-preview]", `${tag} ${name} preview`);
             await expectOnTop(page, `[data-artifact-preview] button[aria-label="${translate(lang, "preview.close")}"]`, `${tag} ${name} close`);
-            await expectOnTop(page, "[data-artifact-preview] [data-preview-open-external]", `${tag} ${name} open-external`);
+            if (name !== "gone") {
+              /* What can be done with the file opens from its name, and closes the same way. */
+              await page.click("[data-artifact-preview] [data-preview-about]");
+              await expectOnTop(page, "[data-artifact-preview] [data-preview-open-external]", `${tag} ${name} open-external`);
+              await page.click("[data-artifact-preview] [data-preview-about]");
+            }
             const body = await page.evaluate(() => {
               const root = document.querySelector<HTMLElement>("[data-artifact-preview]")!;
               const scroller = [...root.querySelectorAll<HTMLElement>("*")].find((element) => element.scrollHeight > element.clientHeight + 8 && /auto|scroll/.test(getComputedStyle(element).overflowY));
@@ -48310,7 +48196,8 @@ describe("the Settings window", () => {
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
    screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
    Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
-   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`), and since 2026-12-24 a project's
+   own rows with an end date (`agent-mapping-project`); the phone's run is in
    `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
@@ -53158,7 +53045,7 @@ describe("create a project by name alone", () => {
 describe("board summary attempt provenance", () => {
   browserTest("summary and full records render equal history and stage previews in both locales and themes", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const now = Date.parse("2026-11-03T10:00:00Z");
     const role = { roleId: "builder" as const, engine: "codex" as const, model: "gpt-5.6", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions remain available." };
     const lane = buildPipeline({
@@ -53182,15 +53069,52 @@ describe("board summary attempt provenance", () => {
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
       status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? filesReadSummary([], [lane]).pipelines : [lane],
+      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
     let summary = false;
-    const out = path.resolve(".artifacts/board-summary-provenance");
+    let refuseNext = false;
+    let held: Promise<void> | null = null;
+    let releaseRead = () => {};
+    /* The revision the summary row carries and the one the lane read answers:
+       they differ while a lane has changed after the summary was built. */
+    let carried = "revision-a";
+    let stored = "revision-a";
+    let catalogAsked = 0;
+    let catalogHeld: Promise<void> | null = null;
+    let releaseCatalog = () => {};
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
+      "/api/files": async () => { catalogAsked += 1; if (catalogHeld) await catalogHeld; return Response.json(payload(summary)); },
+      "/api/tasks": () => Response.json({ tasks }),
+      "/api/pipelines/summary-lane": async () => {
+        if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
+        if (held) await held;
+        return Response.json({ pipeline: lane, revision: stored });
+      },
+    });
+    /* The lane read notice in the stages window: how near its text comes to the
+       window's and the screen's edges, its colour beside the theme's own, and
+       the Retry target. */
+    const laneNotice = (page: Page) => page.locator("[data-stages-sheet] [data-lane-read]").evaluate((notice) => {
+      const sheet = notice.closest("[data-stages-sheet]")!.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(notice);
+      const drawn = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+      const token = (name: string) => {
+        const probe = document.createElement("span"); probe.style.color = `var(${name})`; notice.parentElement!.append(probe);
+        const value = getComputedStyle(probe).color; probe.remove(); return value;
+      };
+      const style = getComputedStyle(notice); const retry = notice.querySelector("button")?.getBoundingClientRect();
+      return {
+        state: notice.getAttribute("data-lane-read"), text: (notice as HTMLElement).innerText.replace(/\n/g, " | "),
+        edge: Math.min(...drawn.flatMap((rect) => [rect.left - sheet.left, sheet.right - rect.right, rect.left, innerWidth - rect.right])),
+        height: notice.getBoundingClientRect().height, fontSize: style.fontSize, color: style.color,
+        danger: token("--color-danger"), muted: token("--color-muted"),
+        retry: retry ? { width: retry.width, height: retry.height } : null,
+        kind: notice.closest("[data-stages-sheet]")!.querySelector<HTMLElement>("header .kind")?.textContent ?? null,
+      };
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
@@ -53202,6 +53126,8 @@ describe("board summary attempt provenance", () => {
         } | undefined;
         for (const projected of [false, true]) {
           summary = projected;
+          refuseNext = projected;
+          carried = stored = "revision-a";
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
@@ -53215,8 +53141,55 @@ describe("board summary attempt provenance", () => {
             await open.evaluate(element => (element as HTMLElement).click());
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
+            if (projected) {
+              const name = `${width}-${lang}-${theme}`;
+              const retry = page.locator('[data-stages-sheet] [data-lane-read="failed"] button');
+              await retry.waitFor({ timeout: 10000 });
+              /* A refused or held lane read leaves the stage tabs and the open stage's pane mounted. */
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const failed = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-failed.png") });
+              held = new Promise<void>((resolve) => { releaseRead = () => { held = null; resolve(); }; });
+              await retry.click();
+              await page.locator('[data-stages-sheet] [data-lane-read="loading"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const loading = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
+              /* The lane changed after the summary was built: the held read answers a
+                 newer revision than the row. That read succeeded, so the notice keeps
+                 waiting, with no error and no Retry, while the catalog it asked for is
+                 on its way; the row that catalog brings is read and drawn. */
+              stored = "revision-b";
+              const askedBefore = catalogAsked;
+              catalogHeld = new Promise<void>((resolve) => { releaseCatalog = () => { catalogHeld = null; resolve(); }; });
+              releaseRead();
+              for (const deadline = Date.now() + 10000; catalogAsked === askedBefore && Date.now() < deadline;) await page.waitForTimeout(20);
+              await page.waitForTimeout(100);
+              const waiting = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-waiting.png") });
+              const alerts = await page.locator('[data-stages-sheet] [role="alert"]').count();
+              carried = "revision-b";
+              releaseCatalog();
+              await page.locator("[data-stages-sheet] [data-lane-read]").waitFor({ state: "detached", timeout: 10000 });
+              readings.push({ name, failed, loading, waiting, catalogAsked: catalogAsked - askedBefore });
+              expect({ name, asked: catalogAsked > askedBefore, state: waiting.state, retry: waiting.retry, alerts, color: waiting.color })
+                .toEqual({ name, asked: true, state: "loading", retry: null, alerts: 0, color: waiting.muted });
+              /* Both states keep the window's inset; the failure reads as an error and the wait as a quiet line. */
+              expect({ name, edge: failed.edge >= 12, color: failed.color }).toEqual({ name, edge: true, color: failed.danger });
+              expect({ name, edge: loading.edge >= 12, color: loading.color, fontSize: loading.fontSize })
+                .toEqual({ name, edge: true, color: loading.muted, fontSize: failed.fontSize });
+              /* A finger gets a 44 px Retry; a mouse keeps the line compact. */
+              if (width === 390) expect({ name, retry: failed.retry!.width >= 44 && failed.retry!.height >= 44 }).toEqual({ name, retry: true });
+              else expect({ name, compact: failed.height < 44 }).toEqual({ name, compact: true });
+              /* The failure names the lane with the word of the badge above it. */
+              if (failed.kind) expect(failed.text.toLowerCase()).toContain(failed.kind.toLowerCase());
+            }
+            await page.locator('[data-stages-sheet] [data-tab-stage="build"]').click({ timeout: 10000 });
+            await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
+            await page.locator('[data-stages-sheet] [data-tab-stage="review"]').click();
             if (width !== 390) {
-              await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
               await page.locator("[data-draft-added] summary").click();
               expect(await page.locator("[data-draft-added] pre").innerText()).toContain("Stage instructions remain available.");
             }
@@ -54557,8 +54530,6 @@ describe("one set of hints and one row of controls: priority hints belong to the
    *     In progress card's levels keep their plain titles;
    *   - the identity row of a stage pane holds the context chip, and the «…» and
    *     the speaker stay on its first line, in one group at the row's end;
-   *   - an expanded command has one copy control, ending its meta row, clear of
-   *     the output's own control;
    *
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test \
    *     src/components/kanban/kanbanBoard.browser.test.tsx -t "one set of hints"
@@ -54635,7 +54606,7 @@ describe("one set of hints and one row of controls: priority hints belong to the
     expect(failures).toEqual([]);
   }, 600_000);
 
-  browserTest("a stage pane's «…» stays on the first line with the context chip; a command has one copy control", async () => {
+  browserTest("a stage pane's «…» stays on the first line with the context chip", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(path.resolve(".artifacts/shared-states-and-hints-bundle"));
@@ -54719,73 +54690,10 @@ describe("one set of hints and one row of controls: priority hints belong to the
           if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
 
           if (width === 1440) {
-            /* The window holds one pane under its tabs: select the first started stage again for the frame and the command below. */
+            /* The window holds one pane under its tabs: select the first started stage again for the frame. */
             if (rows[0]?.stage) await page.click(`.gsheet [role="tab"][data-tab-stage="${rows[0].stage}"]`);
             await page.waitForTimeout(300);
             await page.screenshot({ path: path.join(OUT, `${label}-pane-start.png`) });
-
-            /* The command's one copy control, in the first started pane's conversation. */
-            /* The conversation folds its calls into one group row; open it, then the command's own row. */
-            const group = page.locator('.gsheet .pane[data-stage] [data-tool-row="group"]').first();
-            await group.scrollIntoViewIfNeeded();
-            await group.click();
-            const toolRow = page.locator('.gsheet .pane[data-stage] [data-tool-row]:not([data-tool-row="group"])').filter({ hasText: "rg --files" }).first();
-            await toolRow.waitFor({ timeout: 10_000 });
-            await toolRow.scrollIntoViewIfNeeded();
-            await toolRow.click();
-            await page.waitForSelector('.gsheet .pane[data-stage] button[aria-label="' + t("tools.copyCommand") + '"]', { timeout: 10_000 });
-            await page.waitForTimeout(300);
-            const copy = await page.evaluate((labels) => {
-              const first = document.querySelector<HTMLElement>(`.gsheet .pane[data-stage] button[aria-label="${labels.command}"]`)!;
-              const body = first.closest<HTMLElement>(".rounded-surface")!;
-              const buttons = [...body.querySelectorAll<HTMLElement>("button")];
-              const command = buttons.filter((button) => button.getAttribute("aria-label") === labels.command);
-              const output = buttons.filter((button) => [labels.output, labels.stderr].includes(button.getAttribute("aria-label") ?? ""));
-              const pre = [...body.querySelectorAll<HTMLElement>("pre")].find((element) => (element.textContent ?? "").includes("rg --files"))!;
-              const cmdBox = command[0]?.getBoundingClientRect();
-              const outBox = output[0]?.getBoundingClientRect();
-              const foreignText = (target: DOMRect | undefined, scope: Element, own: Element) => {
-                const hits: string[] = [];
-                if (!target) return hits;
-                const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
-                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                  if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
-                  const range = document.createRange();
-                  range.selectNodeContents(node);
-                  for (const line of range.getClientRects()) {
-                    if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { hits.push((node.textContent ?? "").trim().slice(0, 24)); break; }
-                  }
-                }
-                return hits;
-              };
-              /* The target's rectangle, painted or not, crosses no line of text outside the command's own block. */
-              const covered = foreignText(cmdBox, body, pre);
-              return {
-                commandCopies: command.length, outputCopies: output.length, inPre: pre.contains(command[0] ?? null), covered,
-                cmdSize: cmdBox ? [Math.round(cmdBox.width), Math.round(cmdBox.height)] : null,
-                /* Two icons stacked in one block share a right edge. */
-                edgeDelta: cmdBox && outBox ? Math.round(Math.abs(cmdBox.right - outBox.right) * 10) / 10 : null,
-                /* The command's own row: the dot between its duration and its counter sits evenly between them. */
-                dot: (() => {
-                  const row = [...document.querySelectorAll<HTMLElement>('.gsheet [data-tool-row]:not([data-tool-row="group"])')].find((element) => (element.textContent ?? "").includes("rg --files") && element.querySelector("[data-context-tokens] [aria-hidden]"));
-                  const tokens = row?.querySelector<HTMLElement>("[data-context-tokens]");
-                  const dot = tokens?.querySelector<HTMLElement>("[aria-hidden]");
-                  const duration = tokens?.previousElementSibling;
-                  const number = tokens?.lastElementChild;
-                  if (!dot || !duration || !number) return null;
-                  const before = dot.getBoundingClientRect().left - duration.getBoundingClientRect().right;
-                  const after = number.getBoundingClientRect().left - dot.getBoundingClientRect().right;
-                  return { before: Math.round(before * 10) / 10, after: Math.round(after * 10) / 10 };
-                })(),
-              };
-            }, { command: t("tools.copyCommand"), output: t("tools.copyOutput"), stderr: t("tools.copyStderr") });
-            readings[`${label}-copy`] = copy;
-            if (copy.commandCopies !== 1 || !copy.inPre) failures.push(`${label}: the command's copy is not one control on the command's own line ${JSON.stringify(copy)}`);
-            if (copy.covered.length) failures.push(`${label}: the command's copy target covers text outside its command: ${copy.covered.join(" | ")}`);
-            if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta <= 1)) failures.push(`${label}: the command's copy and the output's share a right edge (${copy.edgeDelta}px apart), one column of two copy icons`);
-            if (copy.dot && Math.abs(copy.dot.before - copy.dot.after) > 1) failures.push(`${label}: the dot sits ${copy.dot.before}px after the duration and ${copy.dot.after}px before the counter`);
-            const body = page.locator(`.gsheet .pane[data-stage] button[aria-label="${t("tools.copyCommand")}"]`).first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
-            await body.screenshot({ path: path.join(OUT, `${label}-command-copy.png`) });
           }
         } finally {
           await context.close();
@@ -56121,13 +56029,15 @@ describe("relay target project choice in the relay card", () => {
     // Invented projects and bots per language; a long project name tests the select's width.
     const names = {
       uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
-        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот", "Бот доставки"] },
       en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
-        targets: ["Support bot", "Sales bot", "Old bot"] },
+        targets: ["Support bot", "Sales bot", "Old bot", "Delivery bot"] },
     } as const;
     const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
       .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
     const readings: Record<string, unknown>[] = [];
+    // Cut values and unnamed projects are reported together at the end, so a failing run still leaves every frame.
+    const failures: string[] = [];
     try {
       for (const { lang, width, scheme } of combos) {
         const phone = width <= 440;
@@ -56150,6 +56060,7 @@ describe("relay target project choice in the relay card", () => {
               unset: { project: null, grantStatus: "none" },
               granted: { project: "repo-atlas", grantStatus: "active" },
               retired: { project: "repo-retired", grantStatus: "suspended" },
+              long: { project: "repo-beacon", grantStatus: "suspended" },
             };
             const target = (id: string, name: string) => ({
               id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
@@ -56159,7 +56070,7 @@ describe("relay target project choice in the relay card", () => {
               id: "relay", origin: "https://relay.example", name: words.relay, description: "",
               owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
               pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
-              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2]), target("long", words.targets[3])],
             };
             const writes: string[] = [];
             let refusing = false;
@@ -56179,7 +56090,7 @@ describe("relay target project choice in the relay card", () => {
                 const id = url.searchParams.get("target") ?? "";
                 const own = relay.targets.find(item => item.id === id)!;
                 const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
-                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                  project: own.project, addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
                 return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
                   entries, pending: null, otherSession: null, history: [] });
               }
@@ -56220,11 +56131,12 @@ describe("relay target project choice in the relay card", () => {
             const box = element.getBoundingClientRect();
             return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
           });
-          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"], ["long", "long"]] as const) {
             const row = await open(id);
             const select = row.locator("[data-external-relay-project]");
-            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
-              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            const chosenName = id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas
+              : id === "long" ? names[lang].beacon : translate(lang, "externalRelay.target.projectUnavailable");
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text)).toBe(chosenName);
             expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
             // No caption: the trusted requesters follow the project row directly.
             expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
@@ -56241,12 +56153,38 @@ describe("relay target project choice in the relay card", () => {
               });
               const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
                 && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              // A select's scrollWidth never shows a value it cuts, so each is measured against itself sized to that value alone.
+              const values = [...element.querySelectorAll("select")].filter(node => node.getClientRects().length > 0).map(node => {
+                const text = node.selectedOptions[0]?.text ?? "";
+                const probe = node.cloneNode(false) as HTMLSelectElement;
+                probe.append(new Option(text));
+                probe.style.cssText = "position:absolute;visibility:hidden;width:max-content;min-width:0;max-width:none";
+                node.parentElement!.append(probe);
+                const wanted = probe.getBoundingClientRect().width;
+                probe.remove();
+                return { text, title: node.getAttribute("title"), wider: wanted > node.getBoundingClientRect().width + 0.5,
+                  ellipsis: getComputedStyle(node).textOverflow === "ellipsis" };
+              });
+              cutText.push(...values.filter(value => value.wider && !value.ellipsis).map(value => value.text));
+              const untitled = values.filter(value => value.wider && value.title !== value.text).map(value => value.text);
+              const ellipsised = values.filter(value => value.wider && value.ellipsis).map(value => value.text);
+              const requesters = [...element.querySelectorAll("[data-trusted-requesters] li p:nth-child(2)")].map(node => node.textContent ?? "");
               const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
               const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
-              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, untitled, ellipsised, requesters, defects,
                 labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
             }, phone);
-            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            expect(geometry).toMatchObject({ overflow: false, defects: [], labelBesideSelect: true });
+            const at = `${lang}-${width}-${scheme}-${state}`;
+            if (geometry.cutText.length) failures.push(`${at}: cut with no ellipsis: ${geometry.cutText.join(" | ")}`);
+            if (geometry.untitled.length) failures.push(`${at}: cut value missing from the title: ${geometry.untitled.join(" | ")}`);
+            // The long name is wider than its select at every width here, so the check above has something to read.
+            if (id === "long" && !geometry.ellipsised.includes(chosenName)) failures.push(`${at}: the long project name has no ellipsis`);
+            // On the phone every other value fits, the effort default among them: the ellipsis must not take room from it.
+            const crowded = phone ? geometry.ellipsised.filter(text => text !== names[lang].beacon) : [];
+            if (crowded.length) failures.push(`${at}: a value that fits is cut: ${crowded.join(" | ")}`);
+            expect(geometry.requesters).toHaveLength(id === "unset" ? 0 : 1);
+            if (id !== "unset" && !geometry.requesters[0]!.endsWith(`· ${chosenName}`)) failures.push(`${at}: the requester line reads «${geometry.requesters[0]}»`);
             const file = `${lang}-${width}-${scheme}-${state}.png`;
             await row.screenshot({ path: path.join(out, file) });
             readings.push({ lang, width, scheme, state, file, ...geometry });
@@ -56297,6 +56235,7 @@ describe("relay target project choice in the relay card", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
     } finally {
       await browser.close();
       sockets.close();

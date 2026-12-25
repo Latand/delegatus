@@ -291,22 +291,22 @@ test("the queue interrupt names the turn the operator saw and never stops a succ
   }
 });
 
-test("«⋯ More actions» holds Interrupt, Compact, Re-check and the terminal command, named for what it does (uk)", async () => {
+test("«⋯ More actions» holds Compact, Re-check and the terminal command, named for what it does (uk)", async () => {
   setLocale("uk");
   const { host, root } = await mount({ working: true });
   try {
     const menu = await openMore(host);
     expect(menu).not.toBeNull();
     const labels = menuLabels(menu);
-    expect(labels.some((label) => label.includes("Перервати хід"))).toBe(true);
+    /* Stop stands beside Send while the turn runs; the menu does not offer it again. */
+    expect(host.querySelector("[data-composer-interrupt]")).not.toBeNull();
+    expect(labels.filter((label) => /^(Перервати|Зупинити)/.test(label))).toEqual([]);
     expect(labels.some((label) => label.includes("Стиснути контекст"))).toBe(true);
     expect(labels.some((label) => label.includes("Перевірити хост"))).toBe(true);
     const terminal = labels.find((label) => label.includes("Скопіювати команду для терміналу"));
     expect(terminal).toBeDefined();
     expect(terminal).toContain(translate("uk", "attach.copyTerminalCommandHint"));
     expect(menu.textContent).not.toContain("Підключитися");
-    /* The interrupt in the menu is the same action as the button. */
-    expect(labels.findIndex((label) => label.includes("Перервати хід"))).toBe(0);
   } finally {
     flushSync(() => root.unmount());
   }
@@ -508,14 +508,14 @@ test("phone: the chip shares one row above the field, and the open list takes th
   setLocale("uk");
   const { host, root } = await mount({ receipts: THREE_UNDELIVERED });
   try {
-    const line = host.querySelector<HTMLElement>("[data-composer-status-line]")!;
+    const line = host.querySelector<HTMLElement>(".fld-over")!;
     expect(line).not.toBeNull();
     /* Inside the composer's own unit, above the field. */
     const unit = host.querySelector('[data-testid="composer-input-unit"]')!;
-    expect(unit.firstElementChild).toBe(line);
+    expect(unit.firstElementChild!.firstElementChild).toBe(line);
     const chip = line.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
     expect(chip.textContent).toContain("Не доставлено: 3");
-    /* The phone has no desktop bottom row and no separate Stop. */
+    /* The phone has no desktop bottom row, and an idle agent nothing to stop. */
     expect(rowControls(host)).toBeNull();
     expect(host.querySelector("[data-composer-interrupt]")).toBeNull();
 
@@ -549,7 +549,6 @@ test("an unconfirmed delivery says so in the open list and on the chip, once, in
       expect(chip.textContent).toContain(translate(locale, "runtime.receipt.chipUnconfirmed", { count: 1 }));
       expect(chip.textContent).not.toContain(translate(locale, "runtime.receipt.chip", { count: 1 }));
       expect(chip.getAttribute("aria-label")).toBe(translate(locale, "runtime.receipt.chipUnconfirmedAria", { count: 1 }));
-      expect(chip.className).toContain("text-secondary");
 
       await settle(() => chip.click());
       const card = host.querySelector<HTMLElement>("[data-runtime-receipt-stack] [data-delivery-check-card]")!;
@@ -608,7 +607,7 @@ test("phone: opening from the chip moves focus into the list, closing from its h
   mobile = true;
   const { host, root } = await mount({ receipts: ONE_UNCONFIRMED });
   try {
-    const line = host.querySelector<HTMLElement>("[data-composer-status-line]")!;
+    const line = host.querySelector<HTMLElement>(".fld-over")!;
     const chip = line.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
     const stack = host.querySelector<HTMLDetailsElement>("[data-runtime-receipt-stack]")!;
     chip.focus();
@@ -655,7 +654,7 @@ test("phone: closing the list leaves the focus alone when the operator has moved
   mobile = true;
   const { host, root } = await mount({ receipts: ONE_UNCONFIRMED });
   try {
-    const line = host.querySelector<HTMLElement>("[data-composer-status-line]")!;
+    const line = host.querySelector<HTMLElement>(".fld-over")!;
     const chip = line.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
     const stack = host.querySelector<HTMLDetailsElement>("[data-runtime-receipt-stack]")!;
     await settle(() => chip.click());

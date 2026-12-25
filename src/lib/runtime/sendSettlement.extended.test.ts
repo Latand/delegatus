@@ -1194,6 +1194,45 @@ test("late canonical delivery remains observable after seat rotation", async () 
   } finally { active.close(); }
 });
 
+test.each(["kept", "compacted"] as const)("a late arrival closes both the count and the sender's warning (reservation %s)", async (retention) => {
+  const active = fixture(`late-arrival-${retention}`, { engine: "claude", sqlite: true });
+  try {
+    const sender = secondConversation(active, "late-arrival-sender");
+    const origin = { kind: "agent" as const, role: "reviewer", conversationId: sender.conversationId };
+    const { operationId, deliveryId } = acceptSend(active, { text: "review the release", clientMessageId: `late-arrival-${retention}`, origin });
+    const other = acceptSend(active, { text: "never arrived", clientMessageId: `still-unproven-${retention}`, origin });
+    const ledger = new FileClaudeDeliveryLedger();
+    ledger.recordQueued(active.generationId, { id: operationId, text: "review the release" }, "queued-next-turn");
+    for (const send of [{ operationId, deliveryId }, other]) {
+      active.journal.transitionOperation(send.operationId, "delivering");
+      active.journal.transitionOperation(send.operationId, "uncertain", { reason: SEND_UNVERIFIED_REASON });
+      active.registry.recordDeliveryOutcome(send.deliveryId, "failed", SEND_UNVERIFIED_REASON, "unverified");
+      failureNotices.recordSendFailureNotice(active.registry, send.operationId, "uncertain", SEND_UNVERIFIED_REASON);
+    }
+    if (retention === "compacted") {
+      setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+      active.registry.compactDeliveryReservations();
+      setSystemTime();
+    }
+    expect(!!active.registry.heldDeliveryById(deliveryId)).toBe(retention === "kept");
+    expect(active.registry.incomingDeliveryHealth(active.conversationId)?.uncertain).toBe(2);
+
+    /* The recipient's turn ran past every deadline before it took the message. */
+    ledger.confirmDelivered(active.generationId, operationId, "late-user-turn");
+    const effects = active.journal.effectBatch(100);
+    const read = (id: string) => resolveSendReceipt(id, { registry: active.registry, client: active.client, now: AFTER_THE_WINDOW });
+    expect(await read(operationId)).toMatchObject({ state: "delivered", resend: "not-needed" });
+    expect(await read(other.operationId)).toMatchObject({ state: "failed", resend: "verify-first" });
+    expect(active.registry.incomingDeliveryHealth(active.conversationId)?.uncertain).toBe(1);
+    expect(active.registry.unconfirmedDeliveryOwners(active.conversationId).map(owner => owner.command.operationId)).toEqual([other.operationId]);
+    expect(failureNotices.readSendFailureNotice(operationId)?.state).toBe("cancelled");
+    expect(failureNotices.readSendFailureNotice(other.operationId)?.state).toBe("pending");
+    expect(active.journal.effectBatch(100)).toEqual(effects);
+    /* This file shares one notice store; later tests count its open warnings. */
+    failureNotices.cancelSendFailureNotice(other.operationId);
+  } finally { active.close(); }
+});
+
 test("a late canonical acknowledgement corrects the progress record that ended uncertain, kept across reopen, and sends nothing", async () => {
   /* Review of incident 2026-10-06: the receipt read corrected the delivery
      record and left the progress record saying `uncertain` beside it, and
@@ -1533,7 +1572,7 @@ for (const corruption of ["missing-binding", "missing-parts", "omitted-member", 
     if (corruption === "batch-id") batch.id = "inbox_invalid";
     ledger.recordQueued(active.generationId, batch, "turn-started");
     if (corruption !== "no-echo") ledger.confirmDelivered(active.generationId, batch.id, "negative-echo");
-    const evidence = structuredClone(active.registry.readOnlySnapshot());
+    const evidence = active.registry.snapshot();
     // Exercise the reader as well as the writer's Claude-only admission gate.
     if (corruption === "codex") evidence.deliveryOperationOwners[members[0]!.id]!.batchId = batch.id;
     expect(await confirmedSend(evidence, members[0]!.id)).toBe(false);
@@ -2518,6 +2557,8 @@ test.each(["throw", "timeout"] as const)("retirement during a preparation %s lea
    echoed id. These cases replay that record. */
 const LATE_TIMEOUT_REASON = "delivery was started and the structured host did not answer; whether it reached the recipient is unverified: Claude delivery confirmation timed out; outcome is uncertain";
 
+const nativeId = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
+
 function queuedCommandRecords(uuid: string, text: string, at: string): string {
   return [
     { type: "queue-operation", operation: "remove", timestamp: at, sessionId: "fixture-session", reason: "absorbed_mid_turn", commandUuid: uuid },
@@ -2588,7 +2629,7 @@ for (const projection of ["recorded", "owed"] as const) {
   });
 }
 
-test("an echo settles nothing it has no evidence for, and leaves a proven loss and a delivered send alone", async () => {
+test("an echo settles nothing it has no evidence for, a send recorded as never executed included", async () => {
   const { settleEchoedSend } = await import("./sendSettlement");
   const active = fixture("echo-without-evidence", { engine: "claude" });
   try {
@@ -2611,7 +2652,7 @@ test("an echo settles nothing it has no evidence for, and leaves a proven loss a
     const lostSleeps: number[] = [];
     expect(await settleEchoedSend(lost.operationId, { registry: active.registry, client: active.client, progress: null,
       delaysMs: [0, 1_000], sleep: async ms => { lostSleeps.push(ms); } })).toMatchObject({ state: "failed", resend: "safe" });
-    expect(lostSleeps).toEqual([]);
+    expect(lostSleeps).toEqual([1_000]);
   } finally { active.close(); }
 });
 
@@ -2714,7 +2755,7 @@ test("native combined result settles original receipts with the shared turn afte
     expect(active.journal.effectBatch(100)).toEqual(effects);
     // An exact native proof cannot bypass explicit discard or a different payload.
     for (const mutation of ["discard", "digest", "generation"]) {
-      const file = structuredClone(registry.readOnlySnapshot());
+      const file = registry.snapshot();
       const owner = file.deliveryOperationOwners[members[0]!.operationId]!;
       if (mutation === "discard") owner.terminalReason = "delivery-discarded";
       if (mutation === "digest") owner.contentDigest = "0".repeat(64);
@@ -2734,6 +2775,47 @@ test("native combined result settles original receipts with the shared turn afte
       timestamp: new Date().toISOString(), message: { role: "user", content: members[2]!.text } }) + "\n");
     expect(await readConfirmedSendEvidence(registry.readOnlySnapshot(), legacy.operationId)).toBeNull();
     expect(new FileClaudeDeliveryLedger().load(sessionId).find(state => state.entry.id === legacy.operationId)?.delivered).toBe(false);
+  } finally { active.close(); }
+});
+
+test("after a restart the transcript settles a mid-turn input that has no result, and only that input", async () => {
+  const sessionId = nativeId(50);
+  const active = fixture(sessionId, { engine: "claude", sqlite: true });
+  try {
+    const { readConfirmedSendEvidence } = await import("./confirmedSend");
+    const text = "fixture twin";
+    const members = [51, 52].map(ordinal => ({ inputUuid: nativeId(ordinal),
+      ...acceptSend(active, { text, clientMessageId: `client-arrival-${ordinal}`, operationId: `arrival-${ordinal}` }) }));
+    const ledger = new FileClaudeDeliveryLedger();
+    for (const member of members) {
+      await ledger.recordNativeIntent(sessionId, { id: member.operationId, text }, "queued-next-turn", { version: 1, sessionId,
+        writerId: nativeId(53), process: { pid: 4100, startIdentity: "4100:fixture" }, inputUuid: member.inputUuid, intent: "may-have-written" });
+      active.journal.transitionOperation(member.operationId, "delivering");
+      active.journal.transitionOperation(member.operationId, "uncertain", { reason: SEND_UNVERIFIED_REASON });
+      active.registry.recordDeliveryOutcome(member.deliveryId, "failed", SEND_UNVERIFIED_REASON, "unverified");
+    }
+    const evidence = (operationId: string) => readConfirmedSendEvidence(
+      active.registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }), operationId);
+    const resolve = (operationId: string) => resolveSendReceipt(operationId, { registry: active.registry, client: active.client });
+    const [unread, read] = members;
+    const at = new Date(Date.now() + 1_000).toISOString();
+    const record = (value: Record<string, unknown>) => JSON.stringify({ sessionId, timestamp: at, ...value }) + "\n";
+    fs.writeFileSync(active.transcriptPath, record({ type: "queue-operation", operation: "enqueue" })
+      + record({ type: "queue-operation", operation: "remove", reason: "user_cancelled", commandUuid: read!.inputUuid, content: text })
+      + record({ type: "user", uuid: nativeId(54), message: { role: "user", content: text } }));
+    for (const member of members) {
+      expect(await evidence(member.operationId)).toBeNull();
+      expect(await resolve(member.operationId)).toMatchObject({ duplicateRisk: true, resend: "verify-first" });
+    }
+    fs.appendFileSync(active.transcriptPath, record({ type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn",
+      commandUuid: read!.inputUuid, content: text }));
+    expect(await evidence(read!.operationId)).toMatchObject({ source: "claude-native-transcript", turnId: null, inputUuid: read!.inputUuid });
+    expect(await resolve(read!.operationId)).toMatchObject({ state: "delivered", duplicateRisk: false });
+    expect(active.journal.operationResult(read!.operationId)?.receipt.status).toBe("delivered");
+    expect(await evidence(unread!.operationId)).toBeNull();
+    expect(active.journal.operationResult(unread!.operationId)?.receipt.status).toBe("uncertain");
+    // The arrival names no turn owner, so the ledger still waits for a result.
+    expect(new FileClaudeDeliveryLedger().load(sessionId).map(state => state.delivered)).toEqual([false, false]);
   } finally { active.close(); }
 });
 
@@ -2864,11 +2946,13 @@ test(`primary refusal survives the ${writer} writer and ${mode} reader`, async (
 test("a five-week switching-account hold closes without a receipt reader and stays fenced after restart", async () => {
   const accepted = Date.parse("2026-10-13T12:00:00Z");
   setSystemTime(accepted);
-  const { active } = completionFixture("old-switch-hold", { now: () => accepted, sqlite: true });
+  const { active, child: sender } = completionFixture("old-switch-hold", { now: () => accepted, sqlite: true });
   try {
     active.registry.commitMigrationIntent({ engine: "codex", targetId: "target", origin: "manual",
       requestId: "old-switch", expectedRevision: active.registry.engineRouting("codex").revision });
-    const held = active.registry.holdDelivery(active.conversationId, "retained instruction", "old-switch-message");
+    const held = active.registry.holdDelivery(active.conversationId, "retained instruction", "old-switch-message", "text", [], null,
+      { kind: "send", policy: "queue", operationId: "old-switch-send",
+        origin: { kind: "agent", role: "orchestrator", conversationId: sender.conversationId } });
     setSystemTime();
     expect(held.state).toBe("held");
     const { settlementDeadlineForRow } = await import("./sendSettlement");
@@ -2876,11 +2960,14 @@ test("a five-week switching-account hold closes without a receipt reader and sta
     const now = () => Date.parse("2026-11-17T12:00:00Z");
     const result = await settleDueSends({ registry: active.registry, client: null, now });
     expect(result.settled).toEqual([{ operationId: held.command.operationId, state: "failed", duplicateRisk: false }]);
+    expect(failureNotices.readSendFailureNotice(held.command.operationId)).toMatchObject({
+      senderConversationId: sender.conversationId, resend: "safe", reason: expect.stringContaining("account switch"),
+    });
     active.registry.close();
     const reopened = new AgentRegistry(active.registryPath, undefined, undefined, { sqliteMode: "sqlite" });
     try {
       expect(sendReceiptFor(reopened.deliverySnapshotForOperation(held.command.operationId), held.command.operationId))
-        .toMatchObject({ state: "failed", resend: "safe" });
+        .toMatchObject({ state: "failed", resend: "safe", primaryFailure: { reason: expect.stringContaining("account switch") } });
       expect(reopened.beginDeliveryAttempt(held.id, active.generationId)).toBeNull();
     } finally { reopened.close(); }
   } finally { active.close(); }
@@ -2971,6 +3058,42 @@ test("fresh native work protects a held send after the in-turn ceiling while its
   } finally { setSystemTime(); progress.close(); active.close(); }
 });
 
+
+test.each([
+  ["unreadable, last seen in a turn", { seen: true, session: "unanswered", alive: true }, "in-flight"],
+  ["unreadable, never seen in a turn", { seen: false, session: "unanswered", alive: true }, "failed"],
+  ["unreadable, its process gone", { seen: true, session: "unanswered", alive: false }, "failed"],
+  ["read as idle", { seen: true, session: "idle", alive: true }, "failed"],
+] as const)("a send past its renewed turn deadline whose recipient is %s", async (_case, given, state) => {
+  const accepted = Date.parse("2026-11-17T08:00:00Z");
+  setSystemTime(accepted);
+  const { active } = completionFixture(`turn-evidence-${given.seen}-${given.session}-${given.alive}`);
+  const { DeliveryProgressStore } = await import("./deliveryProgress");
+  const { captureProcessIdentity } = await import("@/lib/processIdentity");
+  const now = accepted + 2 * 60 * 60_000;
+  const progress = new DeliveryProgressStore(null, () => now);
+  try {
+    const key = `codex:${active.generationId}`;
+    const entry = active.registry.readOnlySnapshot().entries[key]!;
+    const self = captureProcessIdentity(process.pid);
+    active.registry.upsert({ ...entry, claimOwner: `structured-host:${JSON.stringify(self)}`, structuredHost: { ...entry.structuredHost!,
+      process: given.alive ? self : { pid: 2_000_000_000, startIdentity: "gone-recipient" } } });
+    const { operationId } = acceptSend(active, { clientMessageId: "turn-evidence-message" });
+    progress.note(operationId, active.conversationId, { waitReason: given.seen ? "awaiting-turn" : "queued", admittedAt: new Date(accepted).toISOString() });
+    if (given.seen) progress.deadline(operationId, new Date(now - 60_000).toISOString(), "turn-boundary");
+    setSystemTime(now);
+    let reads = 0;
+    const client = { ...active.client, readSession: async () => {
+      reads += 1;
+      if (given.session === "unanswered") throw new Error("runtime host request timed out");
+      return null;
+    } } as typeof active.client;
+    const swept = await settleDueSends({ registry: active.registry, client, progress, now: () => now });
+    if (given.alive) expect(reads).toBeGreaterThan(0);
+    expect(swept.settled).toHaveLength(state === "failed" ? 1 : 0);
+    expect(sendReceiptFor(active.registry.deliverySnapshotForOperation(operationId), operationId)?.state).toBe(state);
+  } finally { setSystemTime(); progress.close(); active.close(); }
+});
 
 test("the reservation attempt limit is enforced by the writer after a process restart", async () => {
   const { active } = completionFixture("reservation-attempt-bound", { sqlite: true });

@@ -1,5 +1,10 @@
 # Show every image an agent looks at
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced. An agent's pictures now stand inside the opened call.
+
 Design for [#2075](https://github.com/Latand/delegatus/issues/2075). Builds on
 #1498, which gave tool results ordered image blocks but draws them as a
 collapsed chip inside the tool card's disclosure.

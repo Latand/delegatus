@@ -310,8 +310,8 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 919 files: 648 with asynchronous primitives and
-271 with only synchronous primitives. These dispositions describe the verified
+The recorded census contains 923 files: 650 with asynchronous primitives and
+273 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
 Reconciliation on 2026-12-17: the census had drifted to 714 unrecorded launch
@@ -566,6 +566,7 @@ repeated for this inventory correction.
 | `scripts/local-gate.hooks.test.ts` | 233, 260, 365, 387 | owned |
 | `scripts/mac-app/manifest.test.ts` | 364, 437 | owned |
 | `scripts/memory-weekly-metrics.test.ts` | 58 | owned |
+| `scripts/dg-run-step.test.ts` | 25, 44 | owned |
 | `scripts/merge-batch.recording.test.ts` | 109 | owned |
 | `scripts/owned-runner.cleanup.test.ts` | 10, 59 | owned |
 | `scripts/owned-runner.environment.test.ts` | 47 | owned |
@@ -579,6 +580,7 @@ repeated for this inventory correction.
 | `scripts/registry-archive-retirement.test.ts` | 30 | owned |
 | `scripts/role-selection-eval.test.ts` | 94 | owned |
 | `scripts/sqlite-observer.test.ts` | 15 | owned |
+| `scripts/stage-checkout.test.ts` | 18, 96, 118, 190, 207, 230, 291, 314, 333 | owned |
 | `scripts/test-child-guardian.test.ts` | 31, 79, 109, 113, 128, 148, 163, 166, 183, 208, 210, 223, 229, 250, 261 | owned |
 | `src/app/api/accounts/claude/route.test.ts` | 790 | owned |
 | `src/app/api/artifact/frame/[...rest]/route.test.ts` | 304 | owned |
@@ -1024,6 +1026,8 @@ repeated for this inventory correction.
 | `scripts/setup-whisper.test.ts` | 18, 62 | synchronous; original Python probe and setup-command results are consumed before afterEach removes the private fixture root; the setup command has a 30-second deadline, and the runner service contains interrupted installer and transcription descendants |
 | `scripts/supply-chain-check.test.ts` | 14 | synchronous |
 | `scripts/verify-bun-runtime-controls.ts` | 14 | synchronous; negative-control launches remain contained, synthetic build links verifier dependencies |
+| `scripts/verify-installed-updater.test.ts` | 22, 29 | synchronous Git fixture and verifier, runner contains the test |
+| `scripts/verify-installed-updater.ts` | 16 | synchronous Git commands, release inventory workers awaited by the released updater |
 | `scripts/verify-native-codex-delivery.mjs` | 132 | synchronous; installed Codex version probe has a five-second timeout. The separately imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-injection-races.mjs` | 96 | synchronous; installed Codex version probe has a five-second timeout. Imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-runtime.test.ts` | 33 | synchronous |
@@ -1215,7 +1219,7 @@ repeated for this inventory correction.
 | `src/lib/pipelines/store.schemaCompatibility.test.ts` | 155 | synchronous |
 | `src/lib/pipelines/worktreeBackup.test.ts` | 20 | synchronous |
 | `src/lib/pipelines/worktreeSweepDiscovery.test.ts` | 181 | synchronous |
-| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 199, 203 | synchronous |
+| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 200, 204, 533, 547 | synchronous |
 | `src/lib/projects/worktreeRecovery.test.ts` | 129, 430, 433, 436 | synchronous |
 | `src/lib/prototypeReview/deliveryWorker.test.ts` | 340 | synchronous |
 | `src/lib/prototypeReview/stateReads.test.ts` | 151, 219 | synchronous |
@@ -1321,6 +1325,7 @@ this disposition does not change their production process contract.
 | `scripts/merge-batch.ts` | Operational merge command; test-invoked tools contained, live forge writes outside fixture cleanup |
 | `scripts/prepack.mjs` | Package builder; its async build handles are operational packaging, excluded from the test/helper census. Package smoke uses npm pack with scripts disabled; an explicit prepack campaign runs under the gate deadline |
 | `scripts/privacy-publication-gate.ts` | Publication scanner; bounded synchronous tools contained by the gate, no long-lived fixture |
+| `scripts/stage-checkout.ts` | Lends repository checkouts to stages; its synchronous Git calls end with the request, and `--job` waits for its dg-run and forwards a stop to it |
 | `scripts/rollback-runtime-host.ts` | Operator rollback command; contained rehearsal calls, deployment outside fixture cleanup |
 | `scripts/runtime-host-viewer-adapter.ts` | Production deployment adapter; real regression invocation contained by runner, live deployment outside fixture cleanup |
 | `scripts/supply-chain-check.ts` | Publication dependency checks; synchronous bounded audit commands inside gate service |
@@ -1414,6 +1419,10 @@ The accepted contract keeps the strong lifetime guarantee for Linux systemd runs
 Parameterized Linux, macOS and Windows policy tests check permitted admission and a single explicit warning. `scripts/owned-runner.integration.test.ts` exercises missing systemd executables and an unreachable private bus through direct tests, the owned runner and the slot wrapper. It checks private roots, inherited native admission, deadlines, TERM, INT, hard owner death, test death and supervising-process death while preserving a recorded bystander. The portable runner keeps automatic fallback in the owning process and watches its recorded supervisor. A guardian interrupted by an enclosing guardian finishes its ledger cleanup before exiting. `scripts/verify-viewer-runtime.test.ts` also drives the direct CLI through portable admission and verifies that its served process and detached worker have ended. Native macOS and Windows execution was unavailable on the verification machine; policy coverage does not establish native execution coverage.
 
 Every owned-process check now gives recorded processes the same bounded drain before it reports them: the preload's cgroup check, both portable guardians, the service runner and the worker entry's subreaper verdict (`OWNED_PROCESS_DRAIN_MS` in `src/lib/testing/ownedDrain.ts`, three seconds). Before this, only the cgroup check waited. The remote test runner has no user manager, so its runs use the portable guardians and the worker entry, which judged at the instant the command finished. A process still acting on its teardown signal, or ending because it saw its owner go, then failed clean runs under load. A process still running after the drain is reported and ended as before. A stop, a deadline, a supervisor refusal or a cancelled entry skips the drain. `scripts/owned-runner.portable.test.ts` and `scripts/check-worker-entry.test.ts` each run one grandchild that ends within the drain and one that would run on. The second still fails its run.
+
+The preload's own check of the test process's direct children has the same drain. Bun sends SIGTERM to a timed-out test's children, and when that test is the file's last one the teardown follows at once, so a child already ending was refused as a survivor. Every process a check still finds running is named on its own line, `owned process still running: <pid>: <command>; <origin>`, where the origin is the test or product line that started it or the parent it was seen under. The per-file comparison copies those lines beside the refusal. A guardian that its enclosing runner stops, at the file's deadline or on a cancellation, prints `run stopped; ending its processes:` for whatever the test was still using. The run already fails for its own cause, and the comparison no longer reads that deadline as an ownership refusal. `src/lib/testing/testChildren.test.ts` holds a leaving and a staying child against the timed-out case, and `scripts/owned-runner.portable.test.ts` holds a file that reaches its deadline against one that finishes with a live child. The staying child and the finished file are still refused.
+
+A nested `bun test` needs its own machine test permit. At saturation the broker stops the parent run and lends its permit. The lent permit goes straight to the waiting relative, and a stopped run is resumed before any run that has not started. Earlier the permit returned to the queue, an unrelated file could keep it for its whole run, and the stopped parent's test timers expired meanwhile. A nested run whose launcher is the one waiting keeps the permit for 500 ms at a time, because each handover costs up to two polls in which neither side runs.
 
 
 Before Linux portable admission, fresh isolated runs passed all six slot/admission

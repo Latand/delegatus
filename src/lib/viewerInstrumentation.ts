@@ -154,6 +154,8 @@ interface CurrentReleaseControllerLoaders {
   loadFormDeadlineClock?: () => Promise<{ startFormDeadlineClock: () => void }>;
   loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
+  /** Decision forms for Claude work that waits on its own account. */
+  loadClaudeAccountDecisions?: () => Promise<{ startClaudeAccountDecisionPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
   loadCloudEnvironmentController?: () => Promise<{ startCloudEnvironmentController: () => void }>;
@@ -517,6 +519,7 @@ export async function startCurrentReleaseControllers(
     loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
+    loadClaudeAccountDecisions: () => import("@/lib/accounts/claudeAccountDecisionForms"),
     loadVoiceTimers: () => import("@/lib/voiceCompanion/voiceTimersServer"),
     loadSelfUpdateAuto: () => import("@/lib/selfUpdate/auto"),
     loadCloudEnvironmentController: () => import("@/lib/projects/cloudEnvironmentController"),
@@ -754,6 +757,8 @@ export async function startCurrentReleaseControllers(
   catch { console.error("[team revocation] recovery worker unavailable"); }
   try { (await loaded(loaders.loadAppConnect?.()))?.startAppConnectPoller(); }
   catch (error) { console.error("[forge app connect] start failed", error instanceof Error ? error.name : "unknown"); }
+  try { (await loaded(loaders.loadClaudeAccountDecisions?.()))?.startClaudeAccountDecisionPoller(); }
+  catch (error) { console.error("[claude account decisions] start failed", error instanceof Error ? error.name : "unknown"); }
   /* Voice timers fire whether or not a page is open, and one that came due during a restart fires now. */
   try {
     const voiceTimers = await loaded(loaders.loadVoiceTimers?.());
@@ -1431,6 +1436,9 @@ export async function registerViewerRuntime(): Promise<void> {
                 () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
+              void import("@/lib/runtime/structuredDeliveryController")
+                .then(({ reconcileOlderFailedDeliveries }) => reconcileOlderFailedDeliveries(assertStartupActive))
+                .catch(error => console.error("[structured hosts] historical delivery reconciliation failed", error));
             });
             void startup.catch((error) => console.error("[structured hosts] background startup aborted", error));
           }

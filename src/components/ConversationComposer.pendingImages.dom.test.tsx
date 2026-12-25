@@ -52,7 +52,7 @@ function publishReceipts(next: RuntimeReceipt[]): void {
 }
 import { appendComposerDraft, ConversationComposer, writePendingDeliveries } from "./ConversationComposer";
 import { enqueueOutbox, readOutbox, retryOutbox, resetOutboxForTests, updateOutbox } from "./conversation/outbox";
-import { MOBILE_STAGED_STRIP_PX, mobileComposerCeiling } from "@/lib/composerScroll";
+import { PHONE_LINE_PX } from "@/lib/composerScroll";
 import { getLocale, setLocale, translate } from "@/lib/i18n";
 
 /* Attachment submissions are kept in IndexedDB before they reach the wire. */
@@ -143,10 +143,7 @@ test("queue-first: a lost image send keeps its own immutable snapshot while retr
   const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
   const form = textarea.closest("form")!;
   expect(form.getAttribute("data-testid")).toBe("bounded-mobile-composer");
-  expect(form.className).toContain("max-h-[min(38dvh,20rem)]");
-  expect(form.className).toContain("overflow-y-auto");
-  expect(form.className).toContain("overflow-x-clip");
-  expect(form.className).toContain("overscroll-y-contain");
+  expect(form.className).toBe("fld-form");
   const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
   const textareaProps = (textarea as unknown as Record<string, { onPaste(event: unknown): void }>)[propsKey]!;
   const previews = () => [...host.querySelectorAll("img")].map((image) => image.getAttribute("src"));
@@ -343,15 +340,12 @@ test("a queued message whose pictures have no saved copy is refused here and say
   }
 });
 
-test("staged pictures on the phone grow the composer box by their row and leave the draft its height, until removed", async () => {
+test("pictures waiting on the phone stand whole in the field and leave the draft its lines, until removed", async () => {
   /* The operator's phone, 2026-12-01: three screenshots staged under a
-     several-line draft, and the composer showed the draft, the chip, the
-     paperclip, the mic and Send — the strip of thumbnails had been squeezed to a
-     sliver. Reserving the strip's room from the field then cut a five-line
-     draft to two lines above an empty transcript, so the box grows by the row
-     instead. happy-dom measures nothing, so the field is given a content
-     height taller than any ceiling and the ceiling is read off the height the
-     hook writes. */
+     several-line draft had been squeezed to a sliver, and reserving their room
+     from the field then cut a five-line draft to two. happy-dom measures
+     nothing, so the field is given a content height taller than any ceiling and
+     the ceiling is read off the height the hook writes. */
   const proto = Object.getPrototypeOf(document.createElement("textarea")) as object;
   const original = Object.getOwnPropertyDescriptor(proto, "scrollHeight");
   Object.defineProperty(proto, "scrollHeight", { configurable: true, get: () => 4000 });
@@ -372,31 +366,24 @@ test("staged pictures on the phone grow the composer box by their row and leave 
     const until = async (done: () => boolean) => {
       for (let attempt = 0; attempt < 100 && !done(); attempt += 1) await new Promise((resolve) => setTimeout(resolve, 2));
     };
-    const alone = mobileComposerCeiling(dom.innerHeight, dom.innerHeight);
-    expect(height()).toBe(alone);
-    const form = host.querySelector("form") as HTMLFormElement;
-    expect(form.style.maxHeight).toBe("");
+    const alone = height();
+    expect(alone).toBeGreaterThanOrEqual(3 * PHONE_LINE_PX);
 
     const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
     const textareaProps = (textarea as unknown as Record<string, { onPaste(event: unknown): void }>)[propsKey]!;
     const picture = (tag: string) => ({ kind: "file", type: "image/png", getAsFile: () => new dom.File([new TextEncoder().encode(tag)], `${tag}.png`, { type: "image/png" }) });
     flushSync(() => textareaProps.onPaste({ clipboardData: { items: [picture("one"), picture("two"), picture("three")] }, preventDefault() {} }));
-    await until(() => tiles() === 3 && form.style.maxHeight !== "");
+    await until(() => tiles() === 3);
     expect(tiles()).toBe(3);
-    /* One row, however many pictures: the strip scrolls sideways, the box
-       grows by exactly that row, and the draft keeps its whole height. */
-    expect(form.style.maxHeight).toBe(`calc(min(38dvh, 20rem) + ${MOBILE_STAGED_STRIP_PX}px)`);
     expect(height()).toBe(alone);
-    expect(host.querySelector('[data-testid="composer-accessories"] > [data-testid="attachment-tray"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="composer-input-unit"] [data-testid="attachment-tray"]')).not.toBeNull();
 
-    /* Removing the last picture hands the row straight back to the transcript. */
-    for (let n = 3; n >= 1; n -= 1) {
-      const remove = host.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "img.removeAria", { n })}"]`)!;
-      flushSync(() => remove.click());
-    }
-    await until(() => tiles() === 0 && form.style.maxHeight === "");
+    /* A picture is removed where it can be seen; the last one closes the viewer. */
+    flushSync(() => host.querySelector<HTMLButtonElement>('[data-testid="attachment-tile"]')!.click());
+    for (let n = 3; n >= 1; n -= 1) flushSync(() => document.querySelector<HTMLButtonElement>("[data-viewer-remove]")!.click());
+    await until(() => tiles() === 0);
     expect(tiles()).toBe(0);
-    expect(form.style.maxHeight).toBe("");
+    expect(document.querySelector("[data-picture-viewer]")).toBeNull();
     expect(height()).toBe(alone);
   } finally {
     flushSync(() => root.unmount());

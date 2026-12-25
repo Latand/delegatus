@@ -2,7 +2,7 @@
 
 
 import { createContext, Fragment, useContext, useEffect, useRef, useState } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, RefObject } from "react";
 
 import { classifyArtifact } from "@/lib/artifact/classify";
 
@@ -10,12 +10,19 @@ import { artifactContentUrl, type FileGrant } from "@/components/preview/artifac
 import { openArtifactPreview } from "@/components/preview/previewBus";
 import { resolveLink, resolveRelative, type FileLinkTarget } from "@/lib/artifact/linkTarget";
 
+
+import { getLocale } from "@/lib/i18n";
+
 import { CopyButton, copyText } from "./CopyButton";
-import { useFileGrant } from "./fileGrant";
+import { LocalFilesContext, useFileGrant } from "./fileGrant";
 import { useHighlighted } from "./highlight";
 import { Lightbox } from "./Lightbox";
 import { ACTION_ANCHOR, ACTION_GUTTER, MESSAGE_ACTION } from "./actionStyles";
 import { tr } from "./parse";
+import type { VisualCall } from "@/lib/visual/tool";
+import { componentLanguage, COMPONENTS_PER_MESSAGE, componentSpans, FENCE_CLOSE_RE, FENCE_OPEN_RE, unitIsReview, type ComponentFailure, type ComponentLanguage } from "@/lib/visual/componentSpans";
+import { ComponentBlock, ComponentSource, OpenComponentBox } from "./visual/registry";
+import { edgeFade, type ScrollEdges } from "./visual/scrollEdges";
 
 /* A link/image target: one unbroken run, in which a backslash escapes the
    character after it — the spelling agents use for parens inside a URL
@@ -92,17 +99,21 @@ function InlineCode({ text }: { text: string }) {
    The block owns its copy control, so an embedder renders none of its own —
    `copyLabel` lets it name what the block actually holds (an expanded tool
    output says "copy output", not "copy code"). */
-export function CodeBlock({ code, lang, copyLabel }: { code: string; lang?: string | null; copyLabel?: string }) {
+export function CodeBlock({ code, lang, copyLabel, wrap = false }: { code: string; lang?: string | null; copyLabel?: string;
+  /** Long lines wrap. A line that scrolls sideways runs under the copy
+      control, whose gutter belongs to the box; a wrapped line never reaches it. */
+  wrap?: boolean }) {
   const highlighted = useHighlighted(code, lang);
+  const flow = wrap ? "whitespace-pre-wrap [overflow-wrap:anywhere]" : "overflow-x-auto";
   return (
     <div className="group/code relative my-1.5 max-w-full">
       {highlighted ? (
         <pre
-          className={`hljs max-w-full overflow-x-auto rounded-[10px] border border-border bg-canvas py-2 pl-3 font-mono text-[11.5px] ${ACTION_GUTTER}`}
+          className={`hljs max-w-full ${flow} rounded-[10px] border border-border bg-canvas py-2 pl-3 font-mono text-[11.5px] ${ACTION_GUTTER}`}
           dangerouslySetInnerHTML={{ __html: highlighted }}
         />
       ) : (
-        <pre className={`max-w-full overflow-x-auto rounded-[10px] border border-border bg-canvas py-2 pl-3 font-mono text-[11.5px] ${ACTION_GUTTER}`}>{code}</pre>
+        <pre className={`max-w-full ${flow} rounded-[10px] border border-border bg-canvas py-2 pl-3 font-mono text-[11.5px] ${ACTION_GUTTER}`}>{code}</pre>
       )}
       {/* Issue #698: the control keeps its own gutter (`ACTION_GUTTER`, sized
           for the 44px coarse-pointer button) instead of floating over the first
@@ -167,6 +178,7 @@ function FileAnchor({ spelled, target, title, label }: { spelled: string; target
 function Anchor({ href: raw, label }: { href: string; label: string }) {
   const scope = useContext(MdDocumentContext);
   const sourceCwd = useContext(MdMessageSourceContext);
+  const localFiles = useContext(LocalFilesContext);
   const href = raw.replace(/\\([()])/g, "$1");
   if (scope && href.startsWith("#") && !/^#[acfp]=/.test(href)) {
     return (
@@ -193,6 +205,11 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
      viewer URL or bare hash, `#f=` naming a transcript or any other file, an
      encoded or literal anchor, `:line` suffixes, file:// and plain paths. */
   const target = direct ?? (relative ? resolveLink(relative) : null);
+  const external = /^https?:\/\//.test(href);
+  const opensFile = target?.kind === "file" || target?.kind === "viewer" && target.hash.startsWith("#f=");
+  if (!localFiles && (opensFile || !target && !external)) {
+    return <span title={href} data-foreign-path="">{label}</span>;
+  }
   if (target?.kind === "file") {
     return <FileAnchor spelled={relative ?? href} target={target} title={href} label={label} />;
   }
@@ -204,7 +221,6 @@ function Anchor({ href: raw, label }: { href: string; label: string }) {
       </a>
     );
   }
-  const external = /^https?:\/\//.test(href);
   return (
     <a
       href={href}
@@ -260,6 +276,8 @@ function MdImage({ alt, src, at }: { alt: string; src: string; at?: number }) {
   /* A failure belongs to the address that failed: the same picture asked
      for a task that shows it loads again. */
   const [failedFor, setFailedFor] = useState<string | null>(null);
+  const localFiles = useContext(LocalFilesContext);
+  if (!localFiles) return <span title={src} data-foreign-path="">[{alt || src}]</span>;
   if (failedFor === resolved) return <MissingPicture alt={alt} src={src} />;
   return (
     <>
@@ -377,51 +395,257 @@ function DocumentCell({ children }: { children: ReactNode }) {
   return <div className="w-max max-w-[36ch]">{children}</div>;
 }
 
-export function MdTable({ rows, document = false, first = 0 }: { rows: string[]; document?: boolean; first?: number }) {
+/** A cell this short is always under that measure: it needs no box of its own, and a long conversation has thousands. */
+const SHORT_CELL = 24;
+
+/** Above this many rows a table renders unsorted, as today: sort cost per click. */
+const SORTABLE_ROWS = 500;
+
+/* What a cell sorts by: its text without the inline Markdown around it. */
+function cellText(cell: string): string {
+  return cell.replace(/!?\[([^\]]*)\]\([^)]*\)/g, "$1").replace(/[`*]/g, "").trim();
+}
+
+function cellNumber(text: string): number | null {
+  const bare = text.replace(/[\s\u00a0$€£₴%]/g, "").replace(/−/g, "-");
+  if (/^[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$/.test(bare)) return Number(bare.replace(/,/g, ""));
+  if (/^[-+]?\d+(?:[.,]\d+)?$/.test(bare)) return Number(bare.replace(",", "."));
+  return null;
+}
+
+function cellDate(text: string): number | null {
+  const iso = text.match(/^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2}))?$/);
+  if (iso) return Date.UTC(+iso[1], +iso[2] - 1, +iso[3], +(iso[4] ?? 0), +(iso[5] ?? 0));
+  const dotted = text.match(/^(\d{1,2})\.(\d{1,2})\.(\d{4})(?:,? (\d{2}):(\d{2}))?$/);
+  if (dotted) return Date.UTC(+dotted[3], +dotted[2] - 1, +dotted[1], +(dotted[4] ?? 0), +(dotted[5] ?? 0));
+  return null;
+}
+
+/** Row order for one column: numbers or dates when every cell parses as one, text otherwise. Whole rows move. */
+export function sortedRowOrder(body: string[][], column: number, direction: "asc" | "desc", locale: string): number[] {
+  const texts = body.map((row) => cellText(row[column] ?? ""));
+  const filled = texts.filter(Boolean);
+  const numbers = filled.length > 0 && filled.every((text) => cellNumber(text) !== null);
+  const dates = !numbers && filled.length > 0 && filled.every((text) => cellDate(text) !== null);
+  const collator = new Intl.Collator(locale, { numeric: true, sensitivity: "base" });
+  const sign = direction === "asc" ? 1 : -1;
+  return body.map((_, index) => index).sort((a, b) => {
+    /* An empty cell goes last in either direction. */
+    if (!texts[a] || !texts[b]) return texts[a] ? -1 : texts[b] ? 1 : a - b;
+    const order = numbers ? cellNumber(texts[a])! - cellNumber(texts[b])!
+      : dates ? cellDate(texts[a])! - cellDate(texts[b])!
+        : collator.compare(texts[a], texts[b]);
+    return order ? sign * order : a - b;
+  });
+}
+
+interface TableEdges extends ScrollEdges {
+  /** The table is wider than its box. */
+  overflows: boolean;
+  /** How many of its columns are not whole in it. */
+  hidden: number;
+}
+/** A table at most this much wider than its box is tried with its cells wrapped; a wider one keeps whole lines and scrolls. */
+const WRAP_UP_TO = 1.45;
+
+/** Sets a table's cells to wrap when only their one-line width keeps the last columns out of sight. Read with the layout already done, before it is painted. */
+function wrapTable(element: HTMLElement): void {
+  element.removeAttribute("data-md-table-wrapped");
+  element.style.removeProperty("--md-table-end");
+  const box = element.clientWidth;
+  if (element.scrollWidth <= box + 1 || element.scrollWidth > box * WRAP_UP_TO) return;
+  element.setAttribute("data-md-table-wrapped", "");
+  if (element.scrollWidth > box + 1) element.removeAttribute("data-md-table-wrapped");
+}
+
+const WHOLE_TABLE: TableEdges = { overflows: false, hidden: 0, start: false, end: false };
+
+/* What of a sortable table its box hides, kept current as it scrolls and resizes. */
+function useTableEdges(watch: unknown, enabled: boolean): { ref: RefObject<HTMLDivElement | null>; edges: TableEdges } {
+  const ref = useRef<HTMLDivElement | null>(null);
+  const [edges, setEdges] = useState<TableEdges>(WHOLE_TABLE);
+  useEffect(() => {
+    const element = ref.current;
+    if (!element || !enabled || typeof ResizeObserver === "undefined") return;
+    const read = () => {
+      const heads = [...element.querySelectorAll<HTMLElement>("thead th")];
+      const spare = parseFloat(element.style.getPropertyValue("--md-table-end")) || 0;
+      const over = element.scrollWidth - spare - element.clientWidth;
+      const overflows = over > 1;
+      /* The box comes to rest where a column begins right after the pinned one,
+         so no column is seen as a slice beside it. Its far end is such a place
+         too: the last column takes the room that is missing. */
+      const first = heads[0]?.offsetWidth ?? 0;
+      const starts = heads.slice(1).map((cell) => cell.offsetLeft - first);
+      const last = overflows ? starts.find((start) => start >= over) ?? over : 0;
+      const end = overflows ? Math.max(0, last - over) : 0;
+      if (Math.abs(end - spare) > 0.5) element.style.setProperty("--md-table-end", `${end}px`);
+      element.style.scrollPaddingLeft = overflows ? `${first}px` : "";
+      const right = element.scrollLeft + element.clientWidth + 1;
+      let hidden = 0;
+      if (overflows) for (const [at, cell] of heads.entries()) if (cell.offsetLeft + cell.offsetWidth - (at === heads.length - 1 ? spare : 0) > right) hidden++;
+      const next = { overflows, hidden, start: element.scrollLeft > 1, end: right < element.scrollWidth };
+      setEdges((now) => (now.overflows === overflows && now.hidden === hidden && now.start === next.start && now.end === next.end ? now : next));
+    };
+    element.addEventListener("scroll", read, { passive: true });
+    /* It also reads once as it starts, with the layout already done. The
+       cells wrap or not by the box's width alone, so what wrapping does to
+       the table is never a reason to ask again. */
+    let box = -1;
+    const observer = new ResizeObserver(() => {
+      if (element.clientWidth !== box) { box = element.clientWidth; wrapTable(element); }
+      read();
+    });
+    observer.observe(element);
+    /* The columns too: the first can widen while the table keeps its width. */
+    for (const child of element.querySelectorAll("table, thead th")) observer.observe(child);
+    return () => { element.removeEventListener("scroll", read); observer.disconnect(); };
+  }, [watch, enabled]);
+  return { ref, edges };
+}
+
+/** A row's cells. `\\|` is a bar inside one. */
+function tableCells(row: string): string[] {
+  const bars = row.includes("\\|");
+  const cells = (bars ? row.replaceAll("\\|", "\0") : row).trim().replace(/^\|/, "").replace(/\|$/, "").split("|");
+  return cells.map((cell) => (bars ? cell.replaceAll("\0", "|") : cell).trim());
+}
+
+export function MdTable({ rows, document = false, first = 0, sortable = false }: { rows: string[]; document?: boolean; first?: number; sortable?: boolean }) {
   const drawn = { next: first };
-  const parsed = rows.map((row) =>
-    row
-      .trim()
-      .replace(/^\|/, "")
-      .replace(/\|$/, "")
-      .split("|")
-      .map((cell) => cell.trim()),
-  );
+  const parsed = rows.map(tableCells);
   const hasHeader = parsed.length > 1 && parsed[1].every((cell) => TABLE_SEP_CELL_RE.test(cell));
   const head = hasHeader ? parsed[0] : null;
-  const body = hasHeader ? parsed.slice(2) : parsed;
-  return (
-    <div className="my-1.5 max-w-full overflow-x-auto">
-      <table className={`border-collapse text-[12.5px] ${document ? "[overflow-wrap:normal]" : ""}`}>
+  const unsorted = hasHeader ? parsed.slice(2) : parsed;
+  const [sort, setSort] = useState<{ column: number; direction: "asc" | "desc" } | null>(null);
+  /* Sortable when there is a header row and every body row has as many cells
+     as the header; anything else renders as today, with no sort control. */
+  const canSort = sortable && head !== null && unsorted.length > 1 && unsorted.length <= SORTABLE_ROWS
+    && unsorted.every((row) => row.length === head.length);
+  const active = canSort && sort && sort.column < head.length ? sort : null;
+  const body = active ? sortedRowOrder(unsorted, active.column, active.direction, getLocale()).map((index) => unsorted[index]) : unsorted;
+  /* A sortable table is read by column, so each cell keeps its content's
+     width up to a readable measure and the table scrolls sideways in its own
+     box, as a document's table does. */
+  const wide = document || canSort;
+  /* A sortable table that is wider than the feed keeps its first column in
+     place while the rest scrolls under it, so a row never loses its name, and
+     fades at the edge it hides columns behind (`timeline.css`). Cells carry
+     their own borders here: a collapsed border stays behind when its cell is
+     pinned. */
+  const { ref: scroller, edges } = useTableEdges(`${rows.length}:${head?.length ?? 0}:${sort?.column}:${sort?.direction}`, canSort);
+  const table = (
+    <div
+      ref={scroller}
+      className={`${canSort ? "" : "my-1.5 "}max-w-full overflow-x-auto`}
+      data-md-table-sortable={canSort ? "" : undefined}
+      data-md-table-more={canSort && edges.end ? "" : undefined}
+      data-md-table-moved={canSort && edges.start ? "" : undefined}
+      style={canSort ? edgeFade({ start: false, end: edges.end }) : undefined}
+    >
+      <table className={`${canSort ? "border-separate border-spacing-0" : "border-collapse"} text-[12.5px] ${wide ? "[overflow-wrap:normal]" : ""}`}>
         {head ? (
           <thead>
             <tr>
-              {head.map((cell, i) => (
-                <th key={i} className="border border-border bg-sunken px-2.5 py-1 text-left font-semibold">
-                  {document ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
-                </th>
-              ))}
+              {head.map((cell, i) => {
+                const direction = active?.column === i ? active.direction : null;
+                return (
+                  <th
+                    key={i}
+                    aria-sort={canSort ? (direction === "asc" ? "ascending" : direction === "desc" ? "descending" : "none") : undefined}
+                    className="border border-border bg-sunken px-2.5 py-1 text-left font-semibold"
+                  >
+                    {canSort ? (
+                      <button
+                        type="button"
+                        data-md-table-sort={i}
+                        title={tr(direction === "asc" ? "visual.table.sortDescending" : direction === "desc" ? "visual.table.sortClear" : "visual.table.sortAscending")}
+                        onClick={() => setSort(direction === null ? { column: i, direction: "asc" } : direction === "asc" ? { column: i, direction: "desc" } : null)}
+                        data-sorted={direction ?? undefined}
+                        className="tl-sort"
+                      >
+                        <span>{md(cell, drawn)}</span>
+                      </button>
+                    ) : document ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
+                  </th>
+                );
+              })}
             </tr>
           </thead>
         ) : null}
         <tbody>
           {body.map((row, i) => (
             <tr key={i}>
-              {row.map((cell, j) => (
-                <td key={j} className="border border-border px-2.5 py-1 align-top">
-                  {document ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
-                </td>
-              ))}
+              {row.map((cell, j) => {
+                const short = canSort && cell.length <= SHORT_CELL && !cell.includes("![");
+                return (
+                  <td key={j} className={`border border-border px-2.5 py-1 align-top ${short ? "whitespace-nowrap" : ""}`}>
+                    {wide && !short ? <DocumentCell>{md(cell, drawn)}</DocumentCell> : md(cell, drawn)}
+                  </td>
+                );
+              })}
             </tr>
           ))}
         </tbody>
       </table>
     </div>
   );
+  if (!canSort) return table;
+  /* A table wider than the feed says so in words above it, with how many
+     columns are not whole; the row stays while it scrolls, so nothing moves
+     when the last column comes into view. */
+  return (
+    <div data-md-table="" className="tl-fig">
+      {edges.overflows ? (
+        <div data-md-table-hint={edges.hidden} className="tl-fig-note pb-1">
+          {edges.hidden > 0 ? tr("visual.table.moreColumns", { count: edges.hidden }) : tr("visual.table.scrolls")}
+        </div>
+      ) : null}
+      {table}
+    </div>
+  );
 }
 
-const FENCE_OPEN_RE = /^\s*```/;
-const FENCE_CLOSE_RE = /^\s*```\s*$/;
+/** What a caller turns on. `components` is the visual registry and table
+    sorting: only an assistant's own answer rows set it, so a `chart` fence in
+    an operator message, a card, a file preview or tool output stays code. */
+export interface MdOptions {
+  components?: boolean;
+}
+
+/* A registered fence as a code block. Its lines wrap: a chart's body is
+   usually one long line, and the copy control must stay clear of it. */
+function componentRaw(lang: ComponentLanguage, code: string): ReactNode {
+  return <CodeBlock code={code} lang={lang === "mermaid" ? null : "json"} wrap />;
+}
+
+/* A registered fence that is not drawn, on a surface where it could have
+   been: one line that says why, with its source behind a press. */
+function componentFailed(lang: ComponentLanguage, code: string, cause: ComponentFailure, key?: string): ReactNode {
+  return <ComponentSource key={key} lang={lang} cause={cause}>{componentRaw(lang, code)}</ComponentSource>;
+}
+
+/* A registered fence drawn by the registry. */
+function componentNode(key: string, lang: ComponentLanguage, code: string): ReactNode {
+  return <ComponentBlock key={key} lang={lang} code={code} raw={componentRaw(lang, code)} failed={(cause) => componentFailed(lang, code, cause)} />;
+}
+
+/** A figure an agent showed with a call: the component a block with the same
+    body draws. A diagram and a table carry no title, so theirs stands above. */
+export function VisualFigure({ visual: { kind, title, source } }: { visual: VisualCall }): ReactNode {
+  const figure = kind === "table" ? <MdTable rows={source.split("\n")} sortable /> : componentNode("v", kind, source);
+  return title && (kind === "table" || kind === "mermaid") ? <><div className="tl-fig-title" data-visual-title="">{title}</div>{figure}</> : figure;
+}
+
+/* A fence drawn as code, on either pass. `cause` is set where the registry is
+   on and the block would have been a component: it was cut off by the end of
+   its message, or it is past the cap. Everywhere else (an operator's message,
+   a review card, a file preview) a registered language is plain code. */
+function fenceCode(key: string, openingLine: string, lang: string | null, code: string, cause: ComponentFailure | null = null): ReactNode {
+  const component = componentLanguage(openingLine);
+  if (component && cause) return componentFailed(component, code, cause, key);
+  return component ? <CodeBlock key={key} code={code} lang={component === "mermaid" ? null : "json"} /> : <CodeBlock key={key} code={code} lang={lang} />;
+}
 
 /* The opening fence's info string (```ts, ```python, …) is the language hint
    highlight.js resolves; fence-only names like `python`/`shell` have no
@@ -472,12 +696,19 @@ function lineNode(line: string, key: number | string, drawn?: Drawn): ReactNode 
    newlines survive as text; tables group into real <table>, headings and
    blockquotes are styled per line, everything else goes through the inline pass.
    This is the settled rendering — the one a transcript row shows and the one
-   the streaming machine below has to arrive at exactly. `first` counts the
+   the streaming machine below has to arrive at exactly. A block keeps its own
+   distance, so blank lines after one (or before the first word) add nothing;
+   both renderings drop them. `first` counts the
    pictures the row drew before this text. */
-export function mdBlocks(text: string, first = 0): ReactNode {
+export function mdBlocks(text: string, first = 0, options: MdOptions = {}): ReactNode {
   const lines = text.split("\n");
   const out: ReactNode[] = [];
   const drawn = { next: first };
+  /* The one scanner both passes share: the closed, registered fences of this
+     text unit, by the line their opening fence is on. */
+  const components = options.components ? new Map(componentSpans(text).map((span) => [span.line, span])) : null;
+  /* Asked once, and only for a text that holds a registered fence with no span. */
+  let review: boolean | null = null;
   let i = 0;
   while (i < lines.length) {
     if (FENCE_OPEN_RE.test(lines[i])) {
@@ -486,9 +717,20 @@ export function mdBlocks(text: string, first = 0): ReactNode {
       i++;
       while (i < lines.length && !FENCE_CLOSE_RE.test(lines[i])) i++;
       const code = lines.slice(start + 1, i).join("\n");
-      if (i < lines.length) i++;
+      const closed = i < lines.length;
+      if (closed) i++;
       if (out[out.length - 1] === "\n") out.pop();
-      out.push(<CodeBlock key={`c${start}`} code={code} lang={lang} />);
+      const span = components?.get(start);
+      if (span) {
+        out.push(componentNode(`v${start}`, span.lang, span.body));
+        continue;
+      }
+      /* The registry is on and this registered fence is no component: its
+         message ended first, or it is past the cap. A review card draws
+         nothing from the registry, so its fences are plain code. */
+      let cause: ComponentFailure | null = null;
+      if (components && componentLanguage(lines[start]) && !(review ??= unitIsReview(text))) cause = closed ? "too-many" : "cut-off";
+      out.push(fenceCode(`c${start}`, lines[start], lang, code, cause));
       continue;
     }
     if (TABLE_ROW_RE.test(lines[i])) {
@@ -496,7 +738,7 @@ export function mdBlocks(text: string, first = 0): ReactNode {
       while (i < lines.length && TABLE_ROW_RE.test(lines[i])) i++;
       /* The table div is a block element: the pending newline would add an empty row. */
       if (out[out.length - 1] === "\n") out.pop();
-      out.push(<MdTable key={`t${start}`} rows={lines.slice(start, i)} first={drawn.next} />);
+      out.push(<MdTable key={`t${start}`} rows={lines.slice(start, i)} first={drawn.next} sortable={Boolean(options.components)} />);
       drawn.next += mdImages(lines.slice(start, i).join("\n")).length;
       continue;
     }
@@ -512,6 +754,10 @@ export function mdBlocks(text: string, first = 0): ReactNode {
       /* The row is a block element: drop the pending newline before it. */
       if (out[out.length - 1] === "\n") out.pop();
       out.push(<MdImageRow key={`i${start}`} images={images} />);
+      continue;
+    }
+    if (!lines[i].trim() && out[out.length - 1] !== "\n") {
+      i++;
       continue;
     }
     out.push(lineNode(lines[i], i, drawn));
@@ -593,8 +839,15 @@ function regionNodes(region: MdRegion): ReactNode[] {
    the live chunk, so it can change shape — a row count deciding a table, a
    fence closing — by re-emitting that slot, never by moving anything. */
 type MdRun =
-  | { kind: "fence"; slot: number; sep: boolean; key: number; lang: string | null; code: string[]; joined: string | null; body: MdRegion; shown: number }
-  | { kind: "table"; slot: number; sep: boolean; key: number; rows: string[] }
+  | { kind: "fence"; slot: number; sep: boolean; key: number; lang: string | null; code: string[]; joined: string | null; body: MdRegion; shown: number;
+      /** The opening fence line as written. */
+      open: string;
+      /** A registered language on an eligible stream: the open fence keeps a
+          reserved-height box and a closing fence line makes it a component. */
+      component: ComponentLanguage | null;
+      /** A registered language on a stream that has already drawn its cap of components. */
+      capped: boolean }
+  | { kind: "table"; slot: number; sep: boolean; key: number; rows: string[]; sortable: boolean }
   | { kind: "images"; slot: number; sep: boolean; key: number; images: { alt: string; src: string }[] };
 
 export interface MdStreamState {
@@ -617,6 +870,15 @@ export interface MdStreamState {
   streaming: boolean;
   rendered: ReactNode;
   keys: number;
+  /** The visual registry is on for this stream (an assistant's live row). */
+  components: boolean;
+  /** Components this text has drawn so far; past the cap a block stays code. */
+  drawn: number;
+  /** The unit reads as a review: it will settle as one review card, drawn
+      without the registry, so nothing in it is a component. */
+  review: boolean;
+  /** A registered fence closed since the review predicate last ran. */
+  closedComponent: boolean;
 }
 
 export function createMdStream(): MdStreamState {
@@ -633,6 +895,10 @@ export function createMdStream(): MdStreamState {
     streaming: false,
     rendered: null,
     keys: 0,
+    components: false,
+    drawn: 0,
+    review: false,
+    closedComponent: false,
   };
 }
 
@@ -645,20 +911,40 @@ function resetMdStream(state: MdStreamState): void {
   state.sep = false;
   state.provisional = false;
   state.anchor = "";
+  state.drawn = 0;
+  state.closedComponent = false;
+  state.review = false;
+}
+
+/** The table row still being written, with the cells it does not have yet left empty: it stands in its place from its first bar. */
+function writtenRow(head: string, line: string): string {
+  const cells = tableCells(line);
+  while (cells.length < tableCells(head).length) cells.push("");
+  return `| ${cells.map((cell) => cell.replaceAll("|", "\\|")).join(" | ")} |`;
 }
 
 /** What an open run looks like right now, and whether that is a block element. */
-function runNode(run: MdRun, closing: boolean): { node: ReactNode; block: boolean } {
+function runNode(run: MdRun, closing: boolean, interrupted = false, tail: string | null = null): { node: ReactNode; block: boolean } {
   if (run.kind === "images") return { node: <MdImageRow key={`i${run.key}`} images={run.images} />, block: true };
   if (run.kind === "table") {
     /* One row cannot say whether it is a header: rendering it as a table now
        would move it into the header when the separator row lands. */
     if (!closing && run.rows.length < 2) return { node: lineNode(run.rows[0], `p${run.key}`), block: false };
-    return { node: <MdTable key={`t${run.key}`} rows={run.rows} />, block: true };
+    const rows = tail === null ? run.rows : [...run.rows, writtenRow(run.rows[0], tail)];
+    return { node: <MdTable key={`t${run.key}`} rows={rows} sortable={run.sortable} />, block: true };
   }
   if (closing) {
     run.joined ??= run.code.join("\n");
-    return { node: <CodeBlock key={`c${run.key}`} code={run.joined} lang={run.lang} />, block: true };
+    /* A closing fence line was seen: the block is a component. A block that
+       ends because the message ended is interrupted and stays code, even when
+       its body is valid. */
+    if (run.component && !interrupted) return { node: componentNode(`v${run.key}`, run.component, run.joined), block: true };
+    const cause: ComponentFailure | null = run.component || run.capped ? (interrupted ? "cut-off" : "too-many") : null;
+    return { node: fenceCode(`c${run.key}`, run.open, run.lang, run.joined, cause), block: true };
+  }
+  if (run.component) {
+    /* One line at the component's reserved height: half-written code tells the reader nothing. */
+    return { node: <OpenComponentBox key={`o${run.key}`} lang={run.component} />, block: true };
   }
   /* An open fence stays verbatim: its body is code, and a growing <pre> would
      re-run highlight.js on every delta. The lines already written accumulate
@@ -669,25 +955,31 @@ function runNode(run: MdRun, closing: boolean): { node: ReactNode; block: boolea
 /* Re-emits the open run's slot in place. Truncating back to the slot is what
    lets a run change shape without leaving anything behind — and because the
    slot never moves, a block that is already on screen is never remounted. */
-function paintRun(state: MdStreamState, closing: boolean): void {
+function paintRun(state: MdStreamState, closing: boolean, interrupted = false, tail: string | null = null): void {
   const run = state.run!;
   const chunk = state.region.chunks[state.region.chunks.length - 1];
   chunk.nodes.length = run.slot;
-  const { node, block } = runNode(run, closing);
+  const { node, block } = runNode(run, closing, interrupted, tail);
   if (!block && run.sep) chunk.nodes.push("\n");
   chunk.nodes.push(node);
   state.sep = !block;
   seal(state.region);
 }
 
-function closeRun(state: MdStreamState): void {
-  paintRun(state, true);
+function closeRun(state: MdStreamState, interrupted = false): void {
+  const run = state.run!;
+  if (run.kind === "fence" && run.component && !interrupted) {
+    state.drawn++;
+    state.closedComponent = true;
+  }
+  paintRun(state, true, interrupted);
   state.run = null;
   state.provisional = false;
 }
 
 /** One more verbatim line of an open fence, appended to its own region. */
 function pushFenceLine(run: Extract<MdRun, { kind: "fence" }>, line: string, key: number): void {
+  if (run.component) return;
   const chunk = chunkFor(run.body, 0, false);
   if (run.shown++ > 0) chunk.nodes.push("\n");
   chunk.nodes.push(<Fragment key={key}>{line}</Fragment>);
@@ -751,20 +1043,24 @@ function consume(state: MdStreamState, line: string, from: number): void {
       sep: state.sep,
       key: state.keys++,
       lang: fenceLang(line),
+      open: line,
       code: [],
       joined: null,
       body: newRegion(),
       shown: 0,
+      component: state.components && !state.review && state.drawn < COMPONENTS_PER_MESSAGE ? componentLanguage(line) : null,
+      capped: state.components && !state.review && state.drawn >= COMPONENTS_PER_MESSAGE && componentLanguage(line) !== null,
     };
     pushFenceLine(state.run, line, state.keys++);
     paintRun(state, false);
     return;
   }
   if (TABLE_ROW_RE.test(line)) {
-    state.run = { kind: "table", slot: chunk.nodes.length, sep: state.sep, key: state.keys++, rows: [line] };
+    state.run = { kind: "table", slot: chunk.nodes.length, sep: state.sep, key: state.keys++, rows: [line], sortable: state.components && !state.review };
     paintRun(state, false);
     return;
   }
+  if (!state.sep && !line.trim()) return;
   const image = line.match(IMAGE_LINE_RE);
   if (image) {
     state.run = {
@@ -860,10 +1156,30 @@ function recoverTrim(state: MdStreamState, text: string, streaming: boolean): bo
  * lines the same way instead of being re-read. Nothing already rendered is
  * re-parsed, re-walked or moved.
  */
-export function advanceMdStream(state: MdStreamState, text: string, streaming: boolean): ReactNode {
-  if (state.rendered !== null && text === state.source && streaming === state.streaming) return state.rendered;
+export function advanceMdStream(state: MdStreamState, text: string, streaming: boolean, options: MdOptions = {}): ReactNode {
+  if (state.rendered !== null && text === state.source && streaming === state.streaming && Boolean(options.components) === state.components) return state.rendered;
+  if (Boolean(options.components) !== state.components) {
+    state.components = Boolean(options.components);
+    resetMdStream(state);
+  }
   if (!reusable(state, text) && !recoverTrim(state, text, streaming)) resetMdStream(state);
+  const tree = advance(state, text, streaming);
+  /* The reducer's precedence, asked when a fence closes and again when the
+     item completes: a unit the review parser recognises settles as one review
+     card, so a component already drawn for it is withdrawn here, at the next
+     check, and the row ends in the state a rescan shows. */
+  if (state.components && !state.review && (state.closedComponent || !streaming)) {
+    state.closedComponent = false;
+    if (unitIsReview(text)) {
+      resetMdStream(state);
+      state.review = true;
+      return advance(state, text, streaming);
+    }
+  }
+  return tree;
+}
 
+function advance(state: MdStreamState, text: string, streaming: boolean): ReactNode {
   const rest = text.slice(state.stableChars);
   const lines = rest.split("\n");
   const complete = streaming ? lines.length - 1 : lines.length;
@@ -881,7 +1197,7 @@ export function advanceMdStream(state: MdStreamState, text: string, streaming: b
   }
   /* A completed message ends where it ends: an unclosed fence or a trailing run
      becomes its block, exactly as the transcript pass renders it. */
-  if (!streaming && state.run) closeRun(state);
+  if (!streaming && state.run) closeRun(state, true);
 
   let volatile_: ReactNode = null;
   if (streaming) {
@@ -890,11 +1206,18 @@ export function advanceMdStream(state: MdStreamState, text: string, streaming: b
        but the code between the fences is complete, and leaving the last block
        of an answer raw until the turn settles is the visible defect. */
     const closes = state.run?.kind === "fence" && FENCE_CLOSE_RE.test(last);
+    const open = state.run?.kind === "fence" ? state.run.component : null;
     if (closes !== state.provisional) {
       paintRun(state, closes);
       state.provisional = closes;
+      if (closes && open) state.closedComponent = true;
     }
-    if (!closes) {
+    /* An open component fence holds the line being written inside its box. */
+    if (!closes && open) paintRun(state, false, false, last);
+    /* So does a table the row being written: at the end of an answer that row has no newline to wait for. */
+    const row = state.run?.kind === "table" && state.run.rows.length > 1 && /^\s*\|/.test(last);
+    if (row) paintRun(state, false, false, last);
+    if (!closes && !open && !row) {
       const parts: ReactNode[] = [];
       if (state.sep) parts.push("\n");
       /* Inside a fence the tail is code; elsewhere the inline pass renders it,
@@ -920,10 +1243,10 @@ export function advanceMdStream(state: MdStreamState, text: string, streaming: b
  * settled transcript message — so nothing changes appearance when the echo of a
  * live turn lands.
  */
-export function StreamingMd({ text, streaming }: { text: string; streaming: boolean }): ReactNode {
+export function StreamingMd({ text, streaming, components = false }: { text: string; streaming: boolean; components?: boolean }): ReactNode {
   /* Held in state because it is grown across renders and must survive every one
      of them. Advancing it is idempotent, so a repeated render of the same text
      returns the same tree. */
   const [stream] = useState(createMdStream);
-  return advanceMdStream(stream, text, streaming);
+  return advanceMdStream(stream, text, streaming, { components });
 }

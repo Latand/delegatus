@@ -233,7 +233,9 @@ export type SeatTickWakeReasonKind =
   | "legatus-question"
   | "capacity-critical"
   | "operator-launch"
-  | "legatus-message";
+  | "legatus-message"
+  /** A project's seat wakes stopped behind a provider refusal, or resumed. */
+  | "seat-wakes";
 
 export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "lane-event",
@@ -259,6 +261,7 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "capacity-critical",
   "operator-launch",
   "legatus-message",
+  "seat-wakes",
 ];
 
 export interface SeatTickWakeReason {
@@ -1013,6 +1016,8 @@ export interface SeatTickWakeCommit {
       wake shows the note again unless the seat actually received it. Absent
       on a plan written before this field existed, which records nothing. */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1239,6 +1244,37 @@ export interface SeatTickTelegramFailureShown {
 export const SEAT_QUOTA_WAIT_REASONS = ["no-candidate", "turn", "pending", "admission", "custody", "evidence", "capacity"] as const;
 export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
 
+/** The provider refused the seat's own account, so its wakes are held. */
+export interface SeatProviderRefusal {
+  cause: "limit" | "sign-in";
+  conversationId: string;
+  /** The refused request; stable across checks and restarts. */
+  episode: string;
+  engine: "claude" | "codex";
+  accountId: string;
+  refusedAt: number;
+  /** Unix seconds, when the provider or a reading named one. */
+  resetsAt: number | null;
+}
+
+/** What quota recovery saw of the seat in one check: the refusal that holds its
+ * wakes, or how its latest turn ended (`answeredAt` is null unless the account
+ * answered it). */
+export type SeatWakeEvidence =
+  | { kind: "refused"; refusal: SeatProviderRefusal }
+  | { kind: "turn"; conversationId: string; accountId: string; answeredAt: number | null };
+
+/**
+ * One stretch of checks in which a refusal held a seat's wakes, and who has
+ * been told about its current phase (`seatWakeStop.ts`).
+ */
+export interface SeatWakeStop extends SeatProviderRefusal {
+  phase: "stopped" | "resumed";
+  phaseAt: string;
+  operatorTold: boolean;
+  legatusTold: boolean;
+}
+
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
@@ -1279,6 +1315,10 @@ export interface SeatTickProjectState {
   /** The standing quota card still needs a confirmed close. */
   quotaAlarmPending?: boolean;
   quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
+  /** The provider refusal holding this project's wakes, and who knows. */
+  wakeStop?: SeatWakeStop;
+  /** The same for a failed sign-in; the operator has its own notice for it. */
+  authWakeStop?: SeatWakeStop;
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */
@@ -1338,6 +1378,9 @@ export interface SeatTickProjectState {
       credit nothing; they are still asked after, still taken back where that
       is still possible, and still carried on the board. */
   retiredWakes: SeatTickRetiredWake[];
+  /** The retired attempt asked about last, by client message id. The next check
+      starts behind it, so a slow answer never holds up the others. */
+  retiredWakeCursor?: string;
   /**
    * The last attempt a check released as proven never executed (#1672), or
    * null. Its key is bound in the runtime journal to the operation the journal
@@ -1412,6 +1455,8 @@ export interface SeatTickProjectState {
    * successor's first wake shows the note it never received.
    */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1579,8 +1624,8 @@ export interface SeatTickCheckInput {
       owed the check ends `error` rather than quiet. The token names which
       condition stands (#1465); when several do, the most severe is carried. */
   childrenUnavailable: SeatTickChildrenGap | null;
-  /** Catch-up polling still has snapshot tickets to visit, independent of the
-      single highest-priority child source gap shown to the seat. */
+  /** Set while catching up when this check did not reach every owed child
+      outcome. The wake names it and still goes out. */
   childrenCatchUpPending?: boolean;
   /**
    * Digest of everything a wake could change, in two parts separated by a dot:
