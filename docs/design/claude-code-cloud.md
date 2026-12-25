@@ -1010,17 +1010,28 @@ setup actions are described in `docs/design/claude-cloud-auto-prepare.md`.
   2. after it, an assistant message whose first line is `Receipt <token of
      the last part>`; the runtime lines (4.5) ask for that line, and no turn
      before the last part was read can know the token;
-  3. after that message, the turn-end event U3 names, with no assistant event
-     after it.
+  3. after that message, the turn-end event U3 names.
+
+  The result is the last assistant message of that turn that satisfies 2.
+  Replies may follow it: a stop hook in the session can ask for a commit after
+  the final answer, and the session answers it without the receipt line. Such a
+  reply changes nothing that is read back. The message, its model and the diff
+  export (4.6) all come from the turn up to the receipt message, so files
+  edited or exported after it are left out and the patch stays the one the
+  verdict describes. A receipt message without a verdict, followed in that turn
+  by a verdict without the receipt, was a progress note, also when the verdict
+  has object findings or is malformed: the turn counts as ended without a
+  message carrying the token.
 
   `readFinalMessage` returns that message without its receipt line. The
   verdict goes through `parsePipelineStageVerdict` (engine.ts:2658), as for
-  Codex. The model is confirmed where the events report it (U2, U3). Anything
-  short of all three leaves the result unknown and the attempt keeps polling;
-  a message with the wrong token or none is never parsed as the verdict. No
-  bound result by the deadline is the deadline's `cloud-limit` (4.8), never a
-  verdict. `tokens`, `queued` and `lastPartEvent` are persisted, so a restart
-  between the last send and the end of its turn binds the same way. A
+  Codex. The model is confirmed where the events report it (U2, U3). Until the
+  turn ends, the result is unknown and the attempt keeps polling. A turn that
+  ended in an error, or without a message carrying the token, is a failed
+  attempt; a message with the wrong token or none is never parsed as the
+  verdict. No ended turn by the deadline is the deadline's `cloud-limit` (4.8),
+  never a verdict. `tokens`, `queued` and `lastPartEvent` are persisted, so a
+  restart between the last send and the end of its turn binds the same way. A
   follow-up for missing diff blocks (4.6) is bound the same way by its own
   token.
 - **Auth.** The account's OAuth access token and organization id are read from
@@ -1048,7 +1059,13 @@ and S3 timings.
   `<headSha>` from `origin/<branch>`; do not push; leave changes in the working
   tree; work only after part N/N has arrived, and begin the final message with
   the line `Receipt <token>`, copying the token from part N/N's header (4.4,
-  Poll and read).
+  Poll and read). If a hook then asks for a commit or a push, do neither and
+  answer without that line. Part digests cover these lines, and recovery
+  rebuilds the parts to compare them. A submission journal therefore records the
+  text it began with (`ClaudeSubmission.format`), and a journal without the
+  number is rebuilt without the sentence about a hook. After a rollback a
+  journal can carry a number from a later version. The record stays readable,
+  and recovery leaves that submission unresolved without contacting its session.
 - Learned rules arrive as the first assignment part. Local
   Claude gets them in the system prompt and Codex in developer instructions; a
   cloud session has neither channel. Delivery is recorded in the memory
@@ -1072,8 +1089,8 @@ and S3 timings.
   to a file, then print its byte count and SHA-256, then print it in numbered
   base64 blocks. The block size is the largest output U3 shows returned whole.
   It all happens in the same turn, before the VM can pause and be reclaimed.
-  `readDiff` reassembles the blocks from the events of the bound turn only,
-  checks count and checksum, and
+  `readDiff` reassembles the blocks from the events of the bound turn up to
+  its receipt message (4.4) only, checks count and checksum, and
   returns the patch. When blocks are missing, one follow-up asks for them again.
   A reclaimed VM means `cloud-limit`.
 - **Decision 4:** when S0 shows that U3, U4 or U12 does not return output whole,

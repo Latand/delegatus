@@ -30,9 +30,10 @@ interface Manifest {
 }
 
 /** Called only by the projection worker. Compression, decoding and hashing
- * stay there. One atomically replaced file binds the manifest and both bodies,
+ * stay there; `compressed` is the same body's gzip when the build already
+ * makes it. One atomically replaced file binds the manifest and both bodies,
  * including when a predecessor and successor finish builds concurrently. */
-export async function writeSummaryBootstrap(directory: string, body: string, etag: string, board?: { scope: string; epoch: string }): Promise<void> {
+export async function writeSummaryBootstrap(directory: string, body: string, etag: string, board?: { scope: string; epoch: string }, compressed?: Promise<Uint8Array>): Promise<void> {
   const parsed = JSON.parse(body);
   const bodyHash = createHash("sha1").update(body).digest("hex");
   const expectedEtag = board
@@ -46,7 +47,7 @@ export async function writeSummaryBootstrap(directory: string, body: string, eta
   }
   const bytes = Buffer.from(body);
   if (bytes.length > MAX_BYTES) return;
-  const gzip = await gzipBody(bytes);
+  const gzip = await (compressed ?? gzipBody(bytes));
   const manifest: Manifest = { version: VERSION, scope: "operator-global-summary", etag, bodyHash,
     bodyBytes: bytes.length, gzipBytes: gzip.length, gzipHash: createHash("sha256").update(gzip).digest("hex") };
   const metadata = Buffer.from(JSON.stringify(manifest));

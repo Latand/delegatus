@@ -3,6 +3,7 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import { signalFixtureIdentity, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { gunzipSync } from "node:zlib";
 import { applyFilesDelta } from "@/lib/filesDelta";
 import fs from "node:fs";
 import os from "node:os";
@@ -521,6 +522,29 @@ test.each(["v1", "v2"] as const)("a %s build from the base this worker built nam
     expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
   } finally {
     writes.mockRestore();
+    await stopTestWorker();
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test.each(["v1", "v2"] as const)("a %s summary build hands over its gzip once: none for a body the Viewer already holds, none for a full catalog", async protocol => {
+  const stateDir = scratchState();
+  const scoped = { ...request, url: "http://127.0.0.1/api/files?view=summary", deltaScope: "8".repeat(40),
+    ...(protocol === "v2" ? { boardEpoch: "gzip" } : {}) };
+  try {
+    const first = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir));
+    expect(gunzipSync(first.gzip!).toString()).toBe(first.body);
+    const again = await buildFilesResponseInWorker(scoped, runtimeFor(stateDir), first);
+    // Free disk space is in the body, so a rebuild may differ from its base.
+    if (again.etag === first.etag) expect(again.gzip).toBeUndefined();
+    else expect(gunzipSync(again.gzip!).toString()).toBe(again.body);
+    const changed = structuredClone(scoped);
+    changed.snapshot.projectCatalog = [{ project: "інший", conversations: 0, smt: 1 }] as never;
+    const next = await buildFilesResponseInWorker(changed, runtimeFor(stateDir), again);
+    expect(gunzipSync(next.gzip!).toString()).toBe(next.body);
+    expect((await buildFilesResponseInWorker(request, runtimeFor(stateDir))).gzip).toBeUndefined();
+    expect(handedOver(stateDir).filter(name => !name.startsWith("delta-base-"))).toEqual([]);
+  } finally {
     await stopTestWorker();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }

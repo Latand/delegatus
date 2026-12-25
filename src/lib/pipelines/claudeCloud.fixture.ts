@@ -14,6 +14,7 @@ export function fakeClaudeCloud(options: {
   preparationAnswer?: (method: string, path: string, body: Row | null) => Response | Promise<Response> | null;
   beforeRun?: () => Promise<void>;
   runAnswer?: () => Response; sessionId?: string;
+  /** `{TOKEN}` in the final message becomes the assignment's receipt token. */
   exportDiff?: string; finalMessage?: string;
   /** Runs the exact export commands the assignment asked for in this checkout, as a session would. */
   exportFrom?: { cwd: string; home: string };
@@ -37,7 +38,7 @@ export function fakeClaudeCloud(options: {
       push(id, { type: "system", subtype: "init", model: "claude-opus-5-5" });
     }
   };
-  const assistant = (id: string, content: unknown[]) => push(id, { type: "assistant", message: { role: "assistant", model: "claude-opus-5-5", content } });
+  const assistant = (id: string, content: unknown[], model = "claude-opus-5-5") => push(id, { type: "assistant", message: { role: "assistant", model, content } });
   /** A turn's result lists the messages it read; `user_message_uuid` names the first. */
   const endTurn = (id: string, ...read: string[]) => push(id, { type: "result", subtype: "success", is_error: false, result: "", stop_reason: "end_turn", user_message_uuid: read[0] ?? null, user_message_uuids: read });
   const endFailedTurn = (id: string, uuid: string, result: string) => push(id, { type: "result", subtype: "error_during_execution", is_error: true, result, user_message_uuid: uuid, user_message_uuids: [uuid] });
@@ -134,7 +135,7 @@ export function fakeClaudeCloud(options: {
       bash(id, `export-${token}`, "git add -A", `DELEGATUS-DIFF ${nonce} ${bytes.length} ${digest}\n${encoded.length}`);
       bash(id, `blocks-${token}`, "awk", encoded.map((block, index) => `DELEGATUS-DIFF-BLOCK ${nonce} ${index + 1} ${block}`).join("\n"));
     }
-    assistant(id, [{ type: "text", text: options.finalMessage ?? `Receipt ${token}\nAll checked.\n\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\`` }]);
+    assistant(id, [{ type: "text", text: options.finalMessage?.replaceAll("{TOKEN}", token) ?? `Receipt ${token}\nAll checked.\n\n\`\`\`json\n{"status":"pass","findings":[]}\n\`\`\`` }]);
     endTurn(id, uuid);
   }
   function runExport(id: string, token: string, text: string, shell: { cwd: string; home: string }) {
@@ -169,6 +170,6 @@ export function fakeClaudeCloud(options: {
     now: () => clock,
     sleep: async milliseconds => { clock += milliseconds; },
   };
-  return { dependencies, calls, sent, sessions, tasks, origin, sessionId, open, push, assistant, endTurn, endFailedTurn, deliver, advance: (ms: number) => { clock += ms; },
+  return { dependencies, calls, sent, sessions, tasks, origin, sessionId, open, push, assistant, bash, endTurn, endFailedTurn, deliver, advance: (ms: number) => { clock += ms; },
     runCalls: () => calls.filter(call => call.method === "POST" && call.path.endsWith("/run")).length, stop: () => server.stop(true) };
 }
