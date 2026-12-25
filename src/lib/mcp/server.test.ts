@@ -2048,6 +2048,7 @@ describe("MCP tool service", () => {
         "grant_agent_browser_access",
         "voice_tools",
         "spawn_agent",
+        "list_unknown_launch_claims",
         "send_message",
         "message_receipt",
         "create_task",
@@ -2125,7 +2126,7 @@ describe("MCP tool service", () => {
         "show_visual",
       ]);
       expect(listed.tools.map(tool => tool.name)).not.toContain("suggest_replies");
-      const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_clones", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "read_secret_request", "agent_fleet", "link_check_address", "show_visual"]);
+      const optionalReadKeys = new Set(["list_unknown_launch_claims", "claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_clones", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "read_secret_request", "agent_fleet", "link_check_address", "show_visual"]);
       for (const tool of listed.tools) {
         if (optionalReadKeys.has(tool.name)) expect(tool.inputSchema.required ?? []).not.toContain("clientRequestId");
         else expect(tool.inputSchema.required).toContain("clientRequestId");
@@ -2362,6 +2363,7 @@ interface RecoveryHarness {
   recoverCalls: { binding: McpRequestBinding; legacy: boolean }[];
   evidence: McpRecoveryEvidence;
   onBind?: () => void;
+  onRecover?: () => void;
   bindingImpl: (args: Record<string, unknown>, context?: McpToolCallContext) => Promise<Record<string, unknown>>;
 }
 
@@ -2397,6 +2399,7 @@ function recoveryHarness(
     },
     recover: async (binding, options) => {
       harness.recoverCalls.push({ binding, legacy: options.legacy });
+      harness.onRecover?.();
       return harness.evidence;
     },
   };
@@ -3020,6 +3023,22 @@ describe("original-key recovery (#1490)", () => {
       },
     });
     expect(await attempted.service.callTool("send_message", SEND)).toMatchObject({ ok: false, code: "outcome_unknown", details: { outcome: "unknown", nextAction: "original-key-lookup" } });
+  });
+
+  test("rotation while reading a launch blocks disclosure and settlement by the outgoing seat", async () => {
+    const store = new MemoryMcpReceiptStore();
+    const owner = recoveryHarness(OWNER, store, {
+      bindingImpl: async () => { throw new McpDispatchUncertainError("response lost"); },
+    });
+    expect(await owner.service.callTool("spawn_agent", SPAWN)).toMatchObject({ code: "outcome_unknown" });
+    const reader = recoveryHarness({ ...OTHER, seatEpoch: 2, predecessors: ["conversation_owner"] }, store, {
+      evidence: { outcome: "accepted", evidence: "spawn-receipt", reason: null, ids: { conversationId: "conversation_reserved" } },
+    });
+    reader.onRecover = () => { reader.caller = OTHER; };
+    const result = await reader.service.callTool("spawn_agent", { ...SPAWN, recoveryOnly: true });
+    expect(result).toMatchObject({ code: "caller_unidentified" });
+    expect(JSON.stringify(result)).not.toContain("conversation_reserved");
+    expect(store.lookup("spawn_agent:recover-1")).toMatchObject({ stage: "dispatching" });
   });
 
   test("a claim whose owner died before dispatch is closed as not-executed; a live owner's claim stays unknown", async () => {

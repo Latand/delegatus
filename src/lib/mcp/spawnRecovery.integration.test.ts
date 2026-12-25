@@ -3,12 +3,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
 
 import { isAgentInitiatedSpawn, spawnLineageSelectorForCaller } from "@/app/api/spawn/admission";
 import { POST as spawnAdmissionPost } from "@/app/api/spawn/validate/route";
 import { executeSpawnAdmissionValidation } from "@/lib/agent/spawnAdmissionValidation";
 import { internalServiceHeaders } from "@/lib/agent/callerClaims";
+import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdentity";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { readSpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
@@ -130,6 +132,7 @@ function spawnDependencies(registry: AgentRegistry, cwd: string): SpawnCommandDe
 
 function domainDependencies(registry: AgentRegistry, validate = true): ViewerMcpDomainDependencies {
   return {
+    spawnAdmissionRegistry: () => registry,
     registrySnapshot: () => registry.readOnlySnapshot(),
     readSpawnAdmissionFence,
     attentionAuthority: () => ({ kind: "root", conversationId: "conversation_operator", role: null }),
@@ -152,7 +155,7 @@ function routeControl(dependencies: SpawnCommandDependencies, dispatches: { coun
       if (pathname !== "/api/spawn") throw new Error(`unexpected control path: ${pathname}`);
       dispatches.count += 1;
       if (context?.dispatch) context.dispatch.attempted = true;
-      const response = await executeSpawnRequest(routeRequest(pathname, body, headers), dependencies);
+      const response = await executeSpawnRequest(routeRequest(pathname, body, { ...headers, [CONTROL_REQUEST_HEADER]: controlRequestId(context?.binding, pathname) }), dependencies);
       const payload = await response.json() as Record<string, unknown>;
       if (!response.ok) {
         throw new McpDispatchVerdictError(String(payload.error ?? "spawn refused"), {
@@ -190,11 +193,108 @@ function spawnArgs(clientRequestId: string, cwd: string): Record<string, unknown
   };
 }
 
+test.each(["off", "dual-write", "read", "sqlite"] as const)("a missing launch fence refuses before claim or dispatch (%s)", async sqliteMode => {
+  const cwd = path.join(sandbox, "unprepared-" + sqliteMode);
+  fs.mkdirSync(cwd, { recursive: true });
+  const filename = path.join(cwd, "registry.json");
+  const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode });
+  try {
+    if (sqliteMode === "sqlite") {
+      const db = new Database(defaultRegistrySqliteFilename(filename));
+      try { db.exec("DROP TRIGGER registry_spawn_admission"); } finally { db.close(); }
+    }
+    const dispatches = { count: 0 };
+    const store = new MemoryMcpReceiptStore();
+    const live = service(registry, store, routeControl(spawnDependencies(registry, cwd), dispatches), domainDependencies(registry));
+    const args = { clientRequestId: "unprepared-launch", engine: "codex", cwd, prompt: "Check admission" };
+    expect(await live.callTool("spawn_agent", args)).toMatchObject({
+      ok: false, code: "spawn_admission_unavailable", details: { nextAction: "retry-same-key" },
+    });
+    expect(store.lookup("spawn_agent:unprepared-launch")).toBeNull();
+    expect(dispatches.count).toBe(0);
+  } finally { registry.close(); }
+});
+
+test("losing the admission trigger after claim prevents the first POST", async () => {
+  const cwd = path.join(sandbox, "lost-trigger");
+  fs.mkdirSync(cwd, { recursive: true });
+  const filename = path.join(cwd, "registry.json");
+  const registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const store = new MemoryMcpReceiptStore();
+    const claim = store.claim.bind(store);
+    store.claim = (...args) => {
+      const result = claim(...args);
+      const db = new Database(defaultRegistrySqliteFilename(filename));
+      try { db.exec("DROP TRIGGER registry_spawn_admission"); } finally { db.close(); }
+      return result;
+    };
+    const dispatches = { count: 0 };
+    const live = service(registry, store, routeControl(spawnDependencies(registry, cwd), dispatches), domainDependencies(registry));
+    const args = { clientRequestId: "lost-trigger", engine: "codex", cwd, prompt: "Check admission" };
+    expect(await live.callTool("spawn_agent", args)).toMatchObject({ ok: false, details: { nextAction: "retry-same-key" } });
+    expect(store.lookup("spawn_agent:lost-trigger")).toBeNull();
+    expect(dispatches.count).toBe(0);
+  } finally { registry.close(); }
+});
+
+test("the registry fences a late reservation and retains the winning launch after receipt removal", async () => {
+  const cwd = path.join(sandbox, "expiry");
+  fs.mkdirSync(cwd, { recursive: true });
+  const filename = path.join(cwd, "registry.json");
+  const open = () => new AgentRegistry(filename, undefined, undefined, { sqliteMode: "sqlite" });
+  let registry = open();
+  const attempt = (label: string) => "mcp_spawn_" + crypto.createHash("sha256").update(label).digest("hex");
+  const request = (label: string) => ({ engine: "codex" as const, cwd, clientAttemptId: attempt(label),
+    launchProfile: { title: "Test admission" }, mcpDispatchId: "dispatch-" + label, requestDigest: "a".repeat(64) });
+  const identity = registry.spawnAdmissionIdentity()!;
+  const close = (label: string, assert = () => {}, expected = identity) =>
+    registry.closeSpawnAdmission(attempt(label), "dispatch-" + label, expected, Date.now() + 4000, assert);
+  try {
+    expect(identity).toBeString();
+    await expect(close("positive", () => { throw new Error("caller changed"); })).rejects.toThrow("caller changed");
+    await expect(close("positive", undefined, "different")).rejects.toThrow("continuity");
+    const result = await registry.beginSpawnRequestAsync(request("positive"));
+    if (result.kind !== "created") throw new Error("reservation failed");
+    const { launchId, conversationId } = result.receipt;
+    expect(await close("positive")).toMatchObject({ receipt: { launchId, conversationId } });
+    expect(await close("negative")).toMatchObject({ decision: { launch: null, conversation: null } });
+    registry.close();
+    const db = new Database(defaultRegistrySqliteFilename(filename));
+    try {
+      db.query("DELETE FROM registry_rows WHERE collection='receipts' AND row_key=?").run(launchId);
+    } finally { db.close(); }
+    registry = open();
+    expect(registry.spawnReceiptForClientAttempt(attempt("positive"))).toBeNull();
+    expect(await close("positive")).toMatchObject({ decision: { launch: launchId, conversation: conversationId } });
+    for (const label of ["positive", "negative"]) {
+      await expect(registry.beginSpawnRequestAsync(request(label))).rejects.toThrow("spawn admission already closed");
+      expect(registry.spawnReceiptForClientAttempt(attempt(label))).toBeNull();
+      await expect(registry.closeSpawnAdmission(attempt(label), "foreign", identity, Date.now() + 4000, () => {}))
+        .rejects.toThrow("identity changed");
+    }
+    expect((await registry.beginSpawnRequestAsync(request("retry"))).kind).toBe("created");
+  } finally { registry.close(); }
+});
+
+test("an authenticated dispatch past the admission deadline cannot reserve before recovery reads it", async () => {
+  const cwd = path.join(sandbox, "late-dispatch");
+  fs.mkdirSync(cwd, { recursive: true });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+  try {
+    const body = { engine: "codex", cwd, prompt: "Check expiry", title: "Check expiry", clientAttemptId: "mcp_spawn_" + "b".repeat(64) };
+    const headers = { ...internalServiceHeaders("mcp"), [CONTROL_REQUEST_HEADER]: `1735689600000-${"b".repeat(64)}` };
+    const response = await executeSpawnRequest(routeRequest("/api/spawn", body, headers), spawnDependencies(registry, cwd));
+    expect(response.status).toBe(409);
+    expect(registry.spawnReceiptForClientAttempt(body.clientAttemptId)).toBeNull();
+  } finally { registry.close(); }
+});
+
 test("a prompt-only MCP launch skips leading Markdown and reserves one named, described task", async () => {
   saveTasks([]);
   const cwd = path.join(sandbox, "formatted-prompt");
   fs.mkdirSync(cwd, { recursive: true });
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const dispatches = { count: 0 };
   const live = service(registry, new MemoryMcpReceiptStore(), routeControl(spawnDependencies(registry, cwd), dispatches), domainDependencies(registry));
   const args = { clientRequestId: "formatted-prompt-mcp", engine: "codex", cwd,
@@ -222,7 +322,7 @@ test("a foreign task refuses before the MCP claim and dispatch, and a corrected 
     { id: "foreign-task", project: foreignProject, assignments: [] },
     { id: "target-task", project, assignments: [] },
   ] as unknown as BoardTask[];
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const store = new MemoryMcpReceiptStore();
   let dispatches = 0;
   const control: ViewerControlDependencies = {
@@ -285,7 +385,7 @@ test("spawn admits a task under the folder's old directory key after repository 
   const project = projectForCwd(cwd)!;
   expect(project).toStartWith("repo-");
   expect(canonicalProject(oldProject)).toBe(project);
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const store = new MemoryMcpReceiptStore();
   let taskReads = 0;
   let dispatches = 0;
@@ -318,7 +418,7 @@ test("task validation resolves a home-relative cwd the same way as spawn admissi
 test("a real post-wire HTTP 400 is fenced once and an existing stranded claim recovers without redispatch", async () => {
   const cwd = path.join(sandbox, "launch-dir");
   fs.mkdirSync(cwd, { recursive: true });
-  const registry = new AgentRegistry(path.join(sandbox, `registry-${crypto.randomUUID()}.json`), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(sandbox, `registry-${crypto.randomUUID()}.json`), undefined, undefined, { sqliteMode: "sqlite" });
 
   const liveDispatches = { count: 0 };
   const liveStore = new MemoryMcpReceiptStore();
@@ -602,7 +702,7 @@ test("a reviewer stranded for missing reviews recovers to NOT_EXECUTED on its ex
 
 test.each(["hello", "hello\n", "  hello\r\n  "])("original-key spawn recovery replays the normalized prompt %j", async prompt => {
   const cwd = fs.mkdtempSync(path.join(sandbox, "normalized-recovery-"));
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   let dispatches = 0;
   let authorityReadable = true;
   const domain: ViewerMcpDomainDependencies = {
@@ -617,7 +717,7 @@ test.each(["hello", "hello\n", "  hello\r\n  "])("original-key spawn recovery re
     dispatch: async (_pathname, body, headers, context) => {
       dispatches += 1;
       if (context?.dispatch) context.dispatch.attempted = true;
-      const response = await executeSpawnRequest(routeRequest("/api/spawn", body, headers), spawnDependencies(registry, cwd));
+      const response = await executeSpawnRequest(routeRequest("/api/spawn", body, { ...headers, [CONTROL_REQUEST_HEADER]: controlRequestId(context?.binding, "/api/spawn") }), spawnDependencies(registry, cwd));
       expect(response.status).toBe(202);
       throw new McpDispatchUncertainError("launch accepted but its response was lost");
     },
@@ -764,7 +864,7 @@ test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "au
     const tools = viewerMcpRecoverableTools(domain);
     const input = await tools.spawn_agent!.bindForRecovery!(args);
     const parent = registry.ensureConversation("codex", path.join(cwd, "parent.jsonl"), null);
-    const requesterHeader = { [CONTROL_REQUEST_HEADER]: `1796740000000-${"a".repeat(64)}` };
+    const requesterHeader = { [CONTROL_REQUEST_HEADER]: `${Date.now()}-${"a".repeat(64)}` };
     const response = await executeSpawnRequest(routeRequest("/api/spawn", {
       ...args, clientAttemptId: input.downstreamKey,
       ...(field === "owner" ? { parentConversationId: parent.id, launcherConversationId: "conversation_original" } : {}),
@@ -795,7 +895,7 @@ test.each(["owner", "requester proof", "historical parent", "cwd", "prompt", "au
    the fence reserves nothing. */
 function accountChangeHarness(name: string) {
   const cwd = fs.mkdtempSync(path.join(sandbox, `${name}-`));
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   const state = { accountChanged: true, dispatches: 0, launches: 0 };
   // Holds the next admission just before it reserves, while the claim is live.
   let gate: { reached: () => void; released: Promise<void> } | null = null;
