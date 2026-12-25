@@ -7,6 +7,16 @@ The merger never starts another lane. The seat owns integration and repair
 assignments. A project without a batch procedure uses plain squash for
 explicit reviewed pairs.
 
+A merge stage that would land its own lane's work needs a lane with a pull
+request. When the project has a remote, creation refuses the stage in a
+comparison lane, and in a lane with `publication: internal` that commits work
+of its own ahead of its first merge stage. An internal lane whose other work
+starts only after a merge stage stays allowed, for example one that integrates
+an existing pull request, repairs it after review and merges it. So does a
+stage whose `prs` names existing pull requests. A graph edit that would leave
+a lane in a refused shape gets the same answer, whichever stage it changes. A
+merge stage stored in such a shape before the edit stays editable.
+
 Run from the repository with a dedicated `TMPDIR` for this pass. Keep that
 directory for every command; the run record is `$TMPDIR/merge-batch.json`.
 An independently launched merger must have the machine noreply author and
