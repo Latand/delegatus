@@ -223,35 +223,44 @@ All runs use one frozen copy of the work install's state. Nothing is measured ag
 
 ### Result of the page, lane-row and first-screen work
 
-Measured 24 December 2026 on one synthetic state of the live size (7,000 tasks, 250 lanes, 1,000 conversations; the board carries 1,802 tasks and 222 lanes), with production builds of main `bfdfb09e85` and the branch `b0e2a89e3a`. One job on one machine opened the two sides in turn, and the side that went first changed with every pair. Each side served its own copy of the state at the same path, and the server that was not measured stood paused. Phone: 390×844, Ukrainian, CPU slowed four times, empty cache, five opens a side. Every figure is measured: the median, then the lowest and highest. The machine was busy throughout (load 34–78 on 16 CPUs), so the times are high on both sides.
+On 25 December 2026, 03:00–03:32 UTC, one job compared production builds of main `0001db4080` and the branch `cd22d6cf2f`. Both include the timeline conversation (#5430). The job pinned both sides and Chromium to the same two cores. Each server used a separate copy of one synthetic snapshot at the same path. It contained 7,000 tasks, 250 lanes and 1,000 conversations. Both catalogs carried 1,805 tasks and 222 lanes.
 
-| Phone, seconds | main, 5 MB/s, 20 ms | branch, 5 MB/s, 20 ms | main, 200 kB/s, 150 ms | branch, 200 kB/s, 150 ms |
+Each pair alternated which side went first and paused the other server. After one warm-up pair, each open used a fresh browser context with an empty cache. The one-minute load at the start of each measured open ranged from 6.32 to 9.99. The phone used Ukrainian, a 390×844 touch viewport and fourfold CPU slowdown. Each cell gives the median of five opens per side and network. Parentheses give the range.
+
+| Phone, milliseconds | Main, 5 MB/s, 20 ms | Branch, 5 MB/s, 20 ms | Main, 200 kB/s, 150 ms | Branch, 200 kB/s, 150 ms |
 |---|---:|---:|---:|---:|
-| Page download | 1.1 | 1.1 | 10.0 | 7.5 |
-| Page start until the catalog request | 1.8 | 1.3 | 2.1 | 1.6 |
-| Server until its first byte, board already built | 0.1 | 0.2 | 0.2 | 0.3 |
-| Catalog download | 0.7 | 0.5 | 12.0 | 6.8 |
-| Parse | 0.1 | 0.1 | 0.0 | 0.1 |
-| Working out and drawing the first card | 2.1 | 1.5 | 3.1 | 1.9 |
-| **First card on screen** | **6.5** (5.6–6.7) | **4.6** (4.3–5.5) | **27.4** (27.2–30.3) | **18.2** (17.2–19.4) |
-| Whole board drawn | 6.3 (5.5–6.7) | 5.5 (4.7–6.3) | 27.4 (26.8–30.1) | 20.0 (18.5–20.6) |
+| Page download | 741 | 721 | 9,909 | 7,062 |
+| Page start until the catalog request | 640 | 760 | 804 | 525 |
+| Server and network until first byte | 32 | 42 | 366 | 361 |
+| Catalog download | 539 | 308 | 11,787 | 6,682 |
+| Catalog parse | 65 | 88 | 63 | 40 |
+| Working out and drawing the first card | 1,350 | 1,476 | 1,239 | 1,016 |
+| **First card on screen** | **3,271** (3,183–4,108) | **3,126** (2,437–4,430) | **24,149** (23,872–25,783) | **15,633** (15,501–15,763) |
+| Last change in card count | 3,215 | 3,712 | 24,098 | 16,333 |
 
-Each row is its own median, so a column does not add up exactly. On main the whole board arrives with the first card, and the table takes the first card at the paint after it.
+Page download ends at the last static response before the catalog request. Drawing includes all time between the end of the catalog response and the first paint of a titled card except the timed JSON parse. Each row has its own median. On main all cards enter the document together before the first paint. The branch fills the other columns afterwards. Both ended with 65 cards and a 390 px document width in all ten phone opens per side.
 
-| Compressed | main | branch |
-|---|---:|---:|
-| Page before the catalog request (Ukrainian) | 1.87 MB | 1.32 MB |
-| Catalog | 2.33 MB | 1.32 MB |
+Chromium reported 1.89 → 1.32 MB of compressed static resources requested before the first card and 2.34 → 1.33 MB of compressed catalog data (9.45 → 7.17 MB decoded). The browser counts only the files it requests. The build comparison below counts every script named by the page.
 
-An earlier job the same day, over the same generated state, on a quieter machine (load 12–27) and before the last merge with main, gave 4.2 → 3.6 s and 24.7 → 16.2 s.
+**Desktop.** At 1440×900 without throttling, seven pairs gave a median first card of 1,839 → 1,908 ms (+3.8%). Opening a conversation by link on the settled board gave a median first row of 281 → 293 ms (+4.3%). Both changes stayed within 10%. The [readings](../../evidence/board-cold-load/first-screen-after-review.json) include the range for each step. The [earlier run](../../evidence/board-cold-load/first-screen.json) predates #5430 and ran under much higher load.
 
-Desktop, 1440×900, no limits, 14 pairs: first card 4,950 → 4,346 ms, the branch faster in 13 pairs. A conversation opened by its link on the settled board shows its first row after 730 → 709 ms (478–1,276 and 482–1,825), the branch faster in 8 pairs, which at this load says no more than «not slower».
+**Server startup.** On the first attempt main exceeded the 30 s registry ending preparation deadline before serving a page. For the comparison, the job prepared the registry indexes once on the shared snapshot before copying it. The first successful catalog request after each server started took 37.1 s on main and 32.6 s on the branch, one observation each. The table measures a cold browser with the server already serving the board. It predates the separate server startup and gzip changes.
 
-**The server's first read.** With no saved copy of the board, the first read after a process start took 25–55 s in the quieter job and 78–85 s in the busy one, the same on both sides. Run from source with nothing else in the process, the build alone is 17–23 s. The process start and the first full scan and board build add up here, and this change does not touch them. #5529 is the separate change for it: it builds the first answer before a restarted server takes traffic. A start with no saved copy still needs the full scan and build.
+**What still stands before 5 s.** All five branch opens at 5 MB/s showed a card within 5 s. At 200 kB/s the page and catalog downloads alone took about 13.7 s combined. The catalog still exceeds 1 MB compressed. The next cuts are task rows and the shared board code. The release owner still needs to measure the deployed version on the real board.
 
-**What these numbers do not settle.** Both sides were built before main took the timeline conversation (#5430), and neither job had a calm machine. Taking turns, as the job in the table did, keeps the difference between the sides fair. The absolute seconds are not a promise for a real phone. The same comparison has to be repeated on the merged code with a one-minute load under 10.
+### First download after the dialog changes
 
-**What still stands before 5 s.** At 5 MB/s the median of this job is under 5 s. At 200 kB/s it is not: the downloads of page and catalog take about 14 s of the 18 by themselves. The next cuts are the task rows (about two thirds of the compressed catalog, mostly text, notes and assignments) and the shared board code of the page.
+On 25 December 2026, two production builds compared main `0001db4080` with `cd22d6cf2f` on the same two cores. Both used Bun 1.4.0, `NEXT_PUBLIC_RUNTIME_UI=1 LLV_NEXT_BUILD_TYPES=off bun run build` and an isolated state directory. The compressed column sums the distinct scripts and styles named in the built `index.html`, each compressed separately at gzip level 6, plus the selected language when it loads separately. The script column excludes styles. Neither column includes HTML, response headers or the catalog.
+
+| Build | Compressed bytes | Unpacked script bytes | Compressed bytes saved |
+|---|---:|---:|---:|
+| Main, both languages together | 1,927,394 | 6,545,141 | — |
+| English | 1,317,068 | 4,159,246 | 610,326 |
+| Ukrainian | 1,355,751 | 4,433,438 | 571,643 |
+
+The shared files take 1,169,075 compressed bytes. English adds 147,993 and Ukrainian adds 186,676. The English saving reaches the 0.60–0.75 MB target. The Ukrainian saving falls 28,357 bytes short of 0.60 MB.
+
+The footer row, the file link listener and the task album button stay on the page. Opening one draws its frame and downloads the Telegram panel, the document viewer or the album with its file list. A failed download offers Retry, or Reload if the server no longer has the file. The import guard in `src/app/firstLoad.test.ts` checks all three groups.
 
 ## Tests the build adds
 

@@ -6,7 +6,7 @@
  "head": "b0e2a89e3a",
  "state": "synthetic, live size: 7000 tasks, 250 lanes, 1000 conversations; board carries 1802 tasks, 222 lanes",
  "conditions": "production builds; opens alternate one by one; only the measured server runs; phone 390x844 uk, CPU x4, empty cache; wifi = 5 MB/s 20 ms, slow = 200 kB/s 150 ms; desktop 1440x900 without limits",
- "pending": "repeat on code with #5430 merged and a one-minute load under 10; both sides here predate it",
+ "repeat": "first-screen-after-review.json includes #5430 and starts each open at a one-minute load under 10",
  "values": "[lowest, median, highest]",
  "runner": {
   "cpus": 16,

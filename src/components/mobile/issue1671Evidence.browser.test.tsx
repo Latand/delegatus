@@ -4309,12 +4309,22 @@ describe("cold board", () => {
 
   browserTest("cold board swipe: the cards of the column a finger leaves while the board fills stay drawn", async () => {
     await coldBoard(async (page, cdp, rest) => {
+      const capture = async (column: string) => {
+        if (!process.env.LLV_EVIDENCE_DIR) return;
+        await page.waitForFunction((status) => {
+          const panel = document.querySelector(`[data-phone-kanban-column="${status}"]`);
+          return panel && Math.abs(panel.getBoundingClientRect().left) < 1;
+        }, column);
+        await page.screenshot({ path: path.join(process.env.LLV_EVIDENCE_DIR, "cold-board", `${column}-390-en-light.png`) });
+      };
+      await capture("assigned");
       await touch(cdp, along([350, 420], [40, 424], 10), 16);
       await page.waitForFunction(() => document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") === "blocked", undefined, { timeout: 10_000 });
       const swiped = await page.evaluate(() => (window as unknown as FillWindow).fill.first.length);
       expect(swiped).toBeLessThan(CARDS);
       expect(await page.locator('[data-phone-kanban-column="assigned"] [data-phone-card]').count()).toBe(swiped);
       expect(await page.locator('[data-phone-kanban-column="blocked"] [data-phone-card]').count()).toBeGreaterThan(0);
+      await capture("blocked");
       await rest();
       const log = await page.evaluate(() => (window as unknown as FillWindow).fill.log);
       expect(log.filter((entry) => !entry.kept || entry.assigned < swiped)).toEqual([]);
@@ -4333,7 +4343,9 @@ describe("cold board", () => {
       // Longer than the session copy waits for a scroll to rest.
       await pause(page, 600);
       const waiting = await read();
-      // The placeholders are too short for the offsets: otherwise this case has shown nothing.
+      // A zero clamp would also pass the old restore guard and conceal the regression.
+      expect(waiting.shown.inbox).toBeGreaterThan(0);
+      expect(waiting.shown.blocked).toBeGreaterThan(0);
       expect(waiting.shown.inbox).toBeLessThan(saved.inbox);
       expect(waiting.shown.blocked).toBeLessThan(saved.blocked);
       expect(waiting.kept).toEqual(saved);
