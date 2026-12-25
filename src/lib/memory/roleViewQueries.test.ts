@@ -7,10 +7,12 @@ import { persistProjectAliases } from "@/lib/projects/aliases";
 import * as ownership from "@/lib/stateOwnership";
 import { initializeStateCollections } from "@/lib/state/sqliteStateStore";
 import { prepareRoleSelection } from "./roleSelection";
+import { readMemoryProblem } from "./roleProblems";
 import { roleMemoryCollection } from "./roleStore";
-import { roleViewIndexes, roleViewQueries } from "./roleViewQueries";
+import * as queries from "./roleViewQueries";
 import { otherProjectRoleRules, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, roleProblemRowKeys, roleScopeKeys } from "./roleViewSource";
 
+const { roleViewIndexes, roleViewQueries } = queries;
 let dir: string, previous: string | undefined, db: Database;
 beforeEach(() => {
   previous = process.env.LLV_STATE_DIR;
@@ -139,4 +141,70 @@ test("only a missing selection collection opens a writer", async () => {
     await prepareRoleSelection();
     expect(writers()).toBe(0);
   } finally { exec.mockRestore(); }
+});
+
+test("analyzed current rules seek even absent scopes and preserve global order", () => {
+  db.exec(`WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<9999)
+    INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+    SELECT 'role_memory','r:'||i,json_object('kind','rule','scope','role:'||(i%64)||':one'),i/2,1,0 FROM n;
+    INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+    SELECT 'role_memory','q:'||row_key,'{"kind":"request"}',row_order,1,0 FROM state_rows WHERE collection='role_memory' AND row_key LIKE 'r:%';
+    ANALYZE`);
+  const absent = JSON.stringify(["machine", "project:absent"]);
+  const present = JSON.stringify(["role:1:one", "role:0:one", "role:1:one"]);
+  for (const name of ["rules", "inventory"] as const) {
+    const sql = roleViewQueries[name];
+    const plan = db.query<{ detail: string }, [string]>("EXPLAIN QUERY PLAN " + sql).all(absent);
+    expect(plan.map(row => row.detail).join("\n")).toContain("SEARCH state_rows USING INDEX role_view_scope (<expr>=?");
+    expect(db.query(sql).all(absent)).toEqual([]);
+    expect(db.query(sql).all(present)).toEqual(db.query(legacy[name]).all(present));
+  }
+});
+
+test("non-owner reads in order under a writer lock before, during and after index publication", async () => {
+  await prepareRoleSelection();
+  populate();
+  const read = async () => {
+    await prepareRoleSelection();
+    return [readMemoryProblem("a", "missing"), roleProblemRowKeys(), otherProjectRoleRules("role:a:one"),
+      projectViewRows("a"), await projectViewRowsCooperatively("a", null)];
+  };
+  const expected = await read();
+  // Open a fresh collection and readers, without the owner's cached handles.
+  const fresh = process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(dir, "reader-"));
+  const file = path.join(fresh, "state.sqlite");
+  db.query("VACUUM INTO ?").run(file);
+  const publisher = new Database(file);
+  const authority = spyOn(ownership, "mayRunStateStartupMutation").mockReturnValue(false);
+  const exec = spyOn(Database.prototype, "exec");
+  const fallback = spyOn(queries, "pendingRoleViewQuery");
+  try {
+    for (const name of Object.keys(roleViewIndexes)) publisher.exec("DROP INDEX " + name);
+    const check = async () => {
+      fallback.mockClear();
+      publisher.exec("BEGIN IMMEDIATE");
+      try { expect(await read()).toEqual(expected); }
+      finally { publisher.exec("ROLLBACK"); }
+    };
+    await check();
+    expect(fallback).toHaveBeenCalled();
+    for (const [name, definition] of Object.entries(roleViewIndexes)) {
+      publisher.exec(`CREATE INDEX ${name} ON state_rows${definition}`);
+      await check();
+    }
+    expect(fallback).not.toHaveBeenCalled();
+    expect(authority).toHaveBeenCalled();
+    expect(exec.mock.calls.some(([sql]) => sql.includes("PRAGMA synchronous = FULL"))).toBe(false);
+  } finally {
+    fallback.mockRestore();
+    exec.mockRestore();
+    authority.mockRestore();
+    publisher.close();
+  }
+});
+
+test("the pending index fallback propagates unrelated failures", () => {
+  for (const message of ["database is locked", "no such index: role_view_parent"]) {
+    expect(() => queries.pendingRoleViewQuery("rules", new Error(message))).toThrow(message);
+  }
 });

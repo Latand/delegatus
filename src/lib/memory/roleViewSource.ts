@@ -4,7 +4,7 @@ import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
-import { roleViewQueries } from "./roleViewQueries";
+import { pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
 import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
@@ -80,7 +80,12 @@ function readVersion(slot: "__llvRoleViewReader" | "__llvCurationVersionReader")
   return `${owner[slot]!.generation}:${databaseFileIdentity(file)}:${version}:${schema}`;
 }
 function keys(query: keyof typeof roleViewQueries, bindings: string[] = [], slot: ReaderSlot = "__llvRoleViewReader"): string[] {
-  return reader(slot).query<{ row_key: string }, string[]>(roleViewQueries[query]).all(...bindings).map(row => row.row_key);
+  const db = reader(slot);
+  const read = (sql: string) => db.query<{ row_key: string }, string[]>(sql).all(...bindings);
+  let rows;
+  try { rows = read(roleViewQueries[query]); }
+  catch (error) { rows = read(pendingRoleViewQuery(query, error)); }
+  return rows.map(row => row.row_key);
 }
 
 type HistoryRows = NonNullable<RoleMemoryScopeRow["historyRows"]>;

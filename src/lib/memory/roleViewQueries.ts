@@ -23,11 +23,16 @@ export const roleViewIndexes = {
 // Sort the matches explicitly. Letting the collection-order index satisfy
 // ORDER BY can turn a selective lookup into a walk of the entire collection.
 const keys = (index: string, where: string) => `SELECT row_key FROM state_rows INDEXED BY ${index} WHERE ${where} ORDER BY row_order, row_key`;
-const scoped = `${rules} AND ${scope} IN (SELECT value FROM json_each(?))`;
+// IN can become a skip-scan after ANALYZE. Drive one seek per distinct
+// scope and sort the combined matches in collection order.
+const byScope = (extra = "") => `SELECT row_key FROM (SELECT DISTINCT value FROM json_each(?)) wanted
+  CROSS JOIN state_rows INDEXED BY role_view_scope
+  WHERE ${rules} AND ${scope}=wanted.value${extra} ORDER BY row_order, row_key`;
+
 export const roleViewQueries = {
   scopes: keys("sqlite_autoindex_state_rows_1", `collection='role_memory' AND ${range("s")}`),
-  rules: keys("role_view_scope", scoped),
-  inventory: keys("role_view_scope", `${scoped} AND ${current}`),
+  rules: byScope(),
+  inventory: byScope(` AND ${current}`),
   parents: keys("role_view_parent", `${parents} AND ${target} IN (SELECT value FROM json_each(?))`),
   // The panel already indexes both ruleIds and rewrote in each writer's
   // transaction. A request can match several members of the same lineage.
@@ -40,3 +45,17 @@ export const roleViewQueries = {
   problems: `SELECT row_key FROM state_rows INDEXED BY role_view_problem WHERE ${problems} AND (${range("q")} OR ${range("r")})
     ORDER BY substr(row_key,1,1), row_order, row_key`,
 };
+
+// Non-owners may read between any two index commits. Retry only the
+// missing hint on this statement so the next read picks up publication.
+export function pendingRoleViewQuery(query: keyof typeof roleViewQueries, error: unknown): string {
+  const sql = roleViewQueries[query];
+  const index = sql.match(/INDEXED BY (role_view_\w+)/)?.[1];
+  if (!index || !(error instanceof Error) || error.message !== `no such index: ${index}`) throw error;
+  if (query === "rules" || query === "inventory") {
+    // Keep a single range scan even for a long list of requested scopes.
+    const scoped = `${rules} AND ${scope} IN (SELECT value FROM json_each(?))`;
+    return keys("sqlite_autoindex_state_rows_1", query === "rules" ? scoped : `${scoped} AND ${current}`);
+  }
+  return sql.replace(`INDEXED BY ${index}`, "INDEXED BY sqlite_autoindex_state_rows_1");
+}
