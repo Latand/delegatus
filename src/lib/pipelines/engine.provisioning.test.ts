@@ -2277,3 +2277,28 @@ test.each(["fetch", "pinned", "failed"] as const)("portable provisioning control
     }
   } finally { savePipelines([]); fs.rmSync(root, { recursive: true, force: true }); }
 }, 30_000);
+
+test("a live scan after restart cannot hide a finished fallback or settle stale and incomplete answers", async () => {
+  const h = harness();
+  await runningStructuredStage(h);
+  h.setConversationActive(true);
+  const file = "/codex/stage-1.jsonl";
+  const floor = Date.parse(loadPipelines()[0]!.runs[0]!.attempts[0]!.startedAt!);
+  h.ports.restartRecoveryBootStartedAt = () => floor + 1;
+  const tick = () => tickPipelines([{ ...entry(file), activity: "live", activityReason: "jsonl_turn_open" }], h.ports);
+  for (const [turn, text, ts] of [
+    ["terminal", PASS_TEXT, floor - 1],
+    ["busy", PASS_TEXT, floor + 2],
+    ["terminal", PASS_TEXT + " trailing text", floor + 3],
+  ] as const) {
+    h.durableTurns.set(file, { turn, message: { text, ts } });
+    await tick();
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("running");
+  }
+  h.durableTurns.set(file, { turn: "terminal", message: { text: PASS_TEXT, ts: floor + 4 } });
+  await tick();
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("passed");
+  await tick();
+  expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  expect(h.calls.filter(call => call.startsWith("spawn:"))).toHaveLength(2);
+});
