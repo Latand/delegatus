@@ -59,7 +59,8 @@ export function roleSelectionCollection(): SqliteStateCollection<RoleMemorySelec
   return new SqliteStateCollection<RoleMemorySelection>(file, { ...seed, busyMessage: "memory selection busy", decode, clone: structuredClone, strictDecode: true });
 }
 export async function prepareRoleSelection(): Promise<void> {
-  await initializeStateCollectionsAsync(statePath("state.sqlite"), [seed]);
+  const file = statePath("state.sqlite");
+  if (!stateCollectionsInitialized(file, [seed])) await initializeStateCollectionsAsync(file, [seed]);
 }
 export function memorySelection(attempt: Attempt): RoleMemorySelection | null {
   const store = roleSelectionCollection();

@@ -4,6 +4,7 @@ import { statePath } from "@/lib/configDir";
 import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { observeSqlite } from "@/lib/sqliteReadAttribution";
 import { canonicalProject, projectAliasSnapshot } from "@/lib/projects/aliases";
+import { pendingRoleViewQuery, roleViewQueries } from "./roleViewQueries";
 import { canonicalScope, roleMemoryCollection } from "./roleStore";
 import { isCrossProjectRoleScope, scopeProject, scopeRole } from "./roleScopes";
 import type { RoleMemoryRow, RoleMemoryRule, RoleMemoryScopeRow, ScopeHistoryEntry } from "./roleTypes";
@@ -78,11 +79,13 @@ function readVersion(slot: "__llvRoleViewReader" | "__llvCurationVersionReader")
   const schema = db.query<{ schema_version: number }, []>("PRAGMA schema_version").get()!.schema_version;
   return `${owner[slot]!.generation}:${databaseFileIdentity(file)}:${version}:${schema}`;
 }
-function keys(prefix: string, predicate = "1", bindings: SQLQueryBindings[] = [], slot: ReaderSlot = "__llvRoleViewReader"): string[] {
-  return reader(slot).query<{ row_key: string }, SQLQueryBindings[]>(`
-    SELECT row_key FROM state_rows WHERE collection = 'role_memory'
-    AND row_key > ? AND row_key < ? AND (${predicate}) ORDER BY row_order, row_key
-  `).all(prefix, `${prefix}\uffff`, ...bindings).map(row => row.row_key);
+function keys(query: keyof typeof roleViewQueries, bindings: string[] = [], slot: ReaderSlot = "__llvRoleViewReader"): string[] {
+  const db = reader(slot);
+  const read = (sql: string) => db.query<{ row_key: string }, string[]>(sql).all(...bindings);
+  let rows;
+  try { rows = read(roleViewQueries[query]); }
+  catch (error) { rows = read(pendingRoleViewQuery(query, error)); }
+  return rows.map(row => row.row_key);
 }
 
 type HistoryRows = NonNullable<RoleMemoryScopeRow["historyRows"]>;
@@ -327,12 +330,12 @@ export function projectViewUnaffectedByChanges(project: string, from: number | u
 
 /** Inspect scope identities without decoding their potentially large histories. */
 export function roleScopeKeys(): string[] {
-  return roleMemoryCollection() ? keys("s:").map(key => key.slice(2)) : [];
+  return roleMemoryCollection() ? keys("scopes").map(key => key.slice(2)) : [];
 }
 
 /** Profile reads cannot inherit a cooperative history cursor's old snapshot. */
 export function profileScopeKeys(): string[] {
-  return roleMemoryCollection() ? keys("s:", "1", [], "__llvProfileBasisReader").map(key => key.slice(2)) : [];
+  return roleMemoryCollection() ? keys("scopes", [], "__llvProfileBasisReader").map(key => key.slice(2)) : [];
 }
 
 /** Curation selects one scope family in key order. This covered key lookup
@@ -1000,7 +1003,7 @@ export function projectViewRows(project: string): RoleMemoryRow[] {
   };
   for (const scope of scopes) take(`s:${scope}`);
   for (const row of [...selected.values()]) if (row.kind === "scope") for (const id of row.active) take(`r:${id}`);
-  for (const key of keys("r:", "json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))", [JSON.stringify([...rawScopes])])) take(key);
+  for (const key of keys("rules", [JSON.stringify([...rawScopes])])) take(key);
   let frontier = [...selected.values()].flatMap(row => row.kind === "rule" ? [row] : []);
   while (frontier.length) {
     const before = new Set(selected.keys());
@@ -1009,13 +1012,11 @@ export function projectViewRows(project: string): RoleMemoryRow[] {
       take(`s:${row.scope}`);
       take(`s:${canonicalScope(row.scope)}`);
     }
-    for (const key of keys("r:", `json_extract(value_json, '$.versionOf') IS NULL AND
-      json_extract(value_json, '$.mergedInto') IN (SELECT value FROM json_each(?))`, [JSON.stringify(frontier.map(row => row.id))])) take(key);
+    for (const key of keys("parents", [JSON.stringify(frontier.map(row => row.id))])) take(key);
     frontier = [...selected].flatMap(([key, row]) => !before.has(key) && row.kind === "rule" ? [row] : []);
   }
   const ids = JSON.stringify([...selected.values()].flatMap(row => row.kind === "rule" ? [row.id] : []));
-  for (const key of keys("q:", `json_extract(value_json, '$.rewrote') IN (SELECT value FROM json_each(?)) OR
-    EXISTS (SELECT 1 FROM json_each(value_json, '$.ruleIds') WHERE value IN (SELECT value FROM json_each(?)))`, [ids, ids])) take(key);
+  for (const key of keys("requests", [ids])) take(key);
   return [...selected.values()];
 }
 
@@ -1044,8 +1045,7 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
     take(`r:${id}`); sliceRows++;
     if (sliceRows >= 32 || performance.now() - sliceStarted >= 12) { await yieldToRuntime(signal); sliceRows = 0; sliceStarted = performance.now(); }
   }
-  const ruleKeys = keys("r:", "json_extract(value_json, '$.scope') IN (SELECT value FROM json_each(?))"
-    + (scope === null ? " AND json_extract(value_json, '$.versionOf') IS NULL" : ""), [JSON.stringify([...rawScopes])]);
+  const ruleKeys = keys(scope === null ? "inventory" : "rules", [JSON.stringify([...rawScopes])]);
   for (const key of ruleKeys) {
     take(key); sliceRows++;
     if (sliceRows >= 32 || performance.now() - sliceStarted >= 12) { await yieldToRuntime(signal); sliceRows = 0; sliceStarted = performance.now(); }
@@ -1060,16 +1060,14 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
       for (const id of [...(row.versions ?? []), ...(row.mergedFrom ?? []), ...(row.versionOf ? [row.versionOf] : []), ...(row.splitFrom ? [row.splitFrom] : [])]) take(`r:${id}`);
       take(`s:${row.scope}`); take(`s:${canonicalScope(row.scope)}`);
     }
-    const parents = keys("r:", `json_extract(value_json, '$.versionOf') IS NULL AND
-      json_extract(value_json, '$.mergedInto') IN (SELECT value FROM json_each(?))`, [JSON.stringify(frontier.map(row => row.id))]);
+    const parents = keys("parents", [JSON.stringify(frontier.map(row => row.id))]);
     for (const key of parents) { take(key); sliceRows++; if (sliceRows >= 32) { await yieldToRuntime(signal); sliceRows = 0; } }
     frontier = [...selected].flatMap(([key, row]) => !before.has(key) && row.kind === "rule" ? [row] : []);
   }
   const lineageScopeKeys = [...selected.values()].flatMap(row => row.kind === "rule" ? [`s:${row.scope}`, `s:${canonicalScope(row.scope)}`] : []);
   for (const row of await projectedScopeRowsCooperatively([...new Set(lineageScopeKeys)].filter(key => !selected.has(key)), signal)) selected.set(`s:${row.scope}`, row);
   const ids = JSON.stringify([...selected.values()].flatMap(row => row.kind === "rule" ? [row.id] : []));
-  const requestKeys = keys("q:", `json_extract(value_json, '$.rewrote') IN (SELECT value FROM json_each(?)) OR
-    EXISTS (SELECT 1 FROM json_each(value_json, '$.ruleIds') WHERE value IN (SELECT value FROM json_each(?)))`, [ids, ids]);
+  const requestKeys = keys("requests", [ids]);
   for (const key of requestKeys) { take(key); sliceRows++; if (sliceRows >= 32) { await yieldToRuntime(signal); sliceRows = 0; } }
   signal?.throwIfAborted();
   return [...selected.values()];
@@ -1080,9 +1078,7 @@ export async function projectViewRowsCooperatively(project: string, scope?: stri
 export function otherProjectRoleRules(scope: string): RoleMemoryRule[] {
   const held = roleMemoryCollection(), role = scopeRole(scope);
   if (!held || !role || isCrossProjectRoleScope(scope)) return [];
-  return keys("r:", `json_extract(value_json, '$.state') = 'active' AND
-    json_extract(value_json, '$.versionOf') IS NULL AND
-    json_extract(value_json, '$.scope') LIKE ?`, [`role:%:${role}`]).flatMap(key => {
+  return keys("active", [role]).flatMap(key => {
     const row = held.get(key);
     return row?.kind === "rule" && scopeRole(row.scope) === role && canonicalScope(row.scope) !== scope && !isCrossProjectRoleScope(row.scope) ? [row] : [];
   });
@@ -1248,6 +1244,5 @@ export function scopeMembershipRows(scopes: readonly string[]): Pick<RoleMemoryS
 /** Keys of the rule and request rows that carry a reported problem. */
 export function roleProblemRowKeys(): string[] {
   if (!roleMemoryCollection()) return [];
-  const reported = "json_type(value_json, '$.problem') IS NOT NULL";
-  return [...keys("q:", reported, [], "__llvCurationVersionReader"), ...keys("r:", reported, [], "__llvCurationVersionReader")];
+  return keys("problems", [], "__llvCurationVersionReader");
 }
