@@ -2,27 +2,33 @@
 
 ## Observed pauses
 
-The read-only service journal from 12:25:00 to 13:05:00 UTC on 25 December
-2026 covers one Viewer on `97898d1c`. Its 310 loop gaps (sequence 16–325)
-totalled 298.816 s in 2,400 s (12.45%). The longest was 9.506 s.
-There were also 131 failed terminal reconciliation messages and 131 missing
-transcript open errors. The log gives no separate pause cost for those errors.
+Read the service journal with `journalctl --user -u delegatus.service --all
+--utc -o json` for one Viewer on `97898d1c` from 12:25 to 15:20 UTC on
+25 December 2026. Its 1,281 loop gaps (sequence 16–1,296) totalled
+1,171.465 s in 10,500 s (11.16%). The longest was 12.103 s. There were
+530 failed terminal reconciliation messages and 530 missing transcript
+open errors. The log gives no separate pause cost for those errors.
+
+The first hour, 12:25–13:25 UTC, had 461 gaps totalling 441.793 s
+(12.27%), with a maximum of 9.506 s. The table shows both windows because
+pipeline scheduling overtook catalog search during the longer observation.
 
 Reassemble split journal messages before parsing the JSON after
 `[viewer loop-gap]`. Keep the Viewer role, exclude worker rows, and sum
 `reads.top[].syncMs` by operation across gaps. Divide by the sum of
 `gapMs`, including unattributed time. Child reads are subtracted in
-`src/lib/readAttribution.ts:218`. The top rows cover 124.273 s of 127.604 s
+`src/lib/readAttribution.ts:218`. The top rows cover 471.371 s of 486.438 s
 of named synchronous work. Truncation makes these observed shares incomplete.
 Async operation lifetimes and overlapping inclusive spans are excluded.
 
-| Operation | Blocked seconds | Share of gaps | Largest recorded components |
+| Operation | First hour, seconds (% of gaps) | Full window, seconds (% of gaps) | Largest recorded components in full window |
 | --- | ---: | ---: | --- |
-| registry.read | 25.418 | 8.51% | snapshot 8.609 s, keyed 8.401 s |
-| registry.write | 19.759 | 6.61% | exec 14.120 s, conversation queries 3.508 s |
-| seat-tick.check | 17.222 | 5.76% | state queries 6.781 s, receipt queries 4.465 s, state updates 2.354 s |
-| catalog.search | 11.428 | 3.82% | 5,124 operation samples |
-| pipelines.controller-schedule | 11.382 | 3.81% | state exec 5.459 s, pipeline copies 3.566 s |
+| registry.read | 37.954 (8.59%) | 109.881 (9.38%) | keyed 47.970 s, snapshot 30.979 s |
+| seat-tick.check | 25.502 (5.77%) | 64.758 (5.53%) | state queries 23.701 s, receipt queries 19.845 s |
+| done.sweep | 14.348 (3.25%) | 50.114 (4.28%) | state JSON 18.286 s, pipeline queries 16.565 s |
+| registry.write | 22.298 (5.05%) | 39.353 (3.36%) | exec 27.868 s, conversation queries 6.500 s |
+| pipelines.controller-schedule | 12.499 (2.83%) | 31.156 (2.66%) | state exec 15.431 s, pipeline copies 9.484 s |
+| catalog.search | 14.223 (3.22%) | 27.958 (2.39%) | 16,896 operation samples |
 
 ## Where to start
 
@@ -39,9 +45,9 @@ longest gap.
   steps can overrun the budget. A synchronous reader can still finish the
   replay, and a trimmed journal still requires a full preparation.
 - **Registry writes.** Start at `src/lib/agent/sqliteRegistryStore.ts:7790`.
-  The 1,405 exec calls include transaction control. Label begin and commit
+  The 5,113 exec calls include transaction control. Label begin and commit
   separately to distinguish lock waits from commit costs. Route blocking
-  contenders through asynchronous writer admission. For the 95 conversation
+  contenders through asynchronous writer admission. For the 112 conversation
   queries, page candidate keys outside the transaction and revalidate the
   revision before writing.
 - **Catalog search.** In `src/lib/scanner/conversationSearchProjection.ts:96`,
@@ -51,12 +57,17 @@ longest gap.
   preserving cancellation and metadata checks.
 - **Seat checks.** `src/lib/monitor/seatTickController.ts:1749` includes
   source gathering in `src/lib/monitor/seatTickSources.ts:3641`. The gap
-  samples include 640 state queries, 19 receipt queries and 67,307 state
-  updates. Label each source, page large selections by key and group writes
+  samples include 2,388 state queries, 31 receipt queries and 10,614 state
+  exec calls. Label each source, page large selections by key and group writes
   per page, checking the input revision before publishing.
+- **Done sweep.** Each pass through `src/lib/done/sweep.ts:34` can load
+  live and archived pipeline lists and a task map in
+  `src/lib/done/world.ts:64`. The samples show 450 pipeline queries and
+  88,355 JSON reads. Page those lists by key on a pinned revision, yielding
+  between pages, and preserve the forced recovery of retained frames.
 - **Pipeline scheduling.** Follow selection and acknowledgements from
   `src/lib/pipelines/store.ts:242` to `src/lib/state/sqliteStateStore.ts:2677`.
-  The operation includes 930 state exec calls and 10,301 copies. Trace the
+  The operation includes 2,176 state exec calls and 24,561 copies. Trace the
   callers of `src/lib/pipelines/store.ts:474`, carry due keys through selection,
   copy only selected pipelines and batch acknowledgements with their existing
   generation checks.

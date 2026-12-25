@@ -15088,6 +15088,8 @@ export class AgentRegistry {
         || owner.targetGenerationId !== prior.targetGenerationId || owner.settledAt !== prior.settledAt
         || owner.terminalState !== "failed" || owner.terminalReason !== prior.terminalReason
         || owner.terminalDisposition !== prior.terminalDisposition || ownsItsSettlement(owner)
+        || (owner.terminalDisposition !== "unverified" && owner.terminalDisposition !== null)
+        || owner.contentDigest !== prior.contentDigest || owner.batchId !== prior.batchId
         || !paths.length || JSON.stringify(claudeDeliveryPaths(file, owner)) !== JSON.stringify(paths)) return false;
       const held = file.heldDeliveries[owner.deliveryId];
       if (held) {
