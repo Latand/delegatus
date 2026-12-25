@@ -240,7 +240,12 @@ To continue from partial work instead, the seat can publish a commit explicitly.
 
    The requester's right to publish is checked again when the request is
    recorded, so a creator replaced during the Git checks publishes nothing.
-3. When the publication has settled, call `retry-stage`. Until then
+3. When the publication has succeeded, call `retry-stage`. If a refusal or a
+   cancelled reservation requires a fresh owner decision, read `get_pipeline`
+   and repeat `publish` with the full continuation SHA as `acceptedSha` and the
+   new `publicationRetryChallenge`. Cloud keeps that attempt available to
+   authorize the push. You can also return to the earlier published head.
+   While a push is pending or running,
    `retry-stage` and `resolve-decision` answer 409, because replacing the parked
    attempt would cancel the push. Call `override-stage` before `publish` or after
    the publication has settled: between the two it cancels the push, and the head

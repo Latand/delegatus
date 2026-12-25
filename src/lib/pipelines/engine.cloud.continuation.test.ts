@@ -438,6 +438,15 @@ test.each(["success", "admission", "reservation", "transport"] as const)(
       expect((await rawPatchPipeline(id, { ...request, publicationRetryChallenge: publicationChallenge(other) }, ports, operator)).status).toBe(409);
       expect(lane()).toEqual(refused);
       expect(pushes).toBe(1);
+      if (boundary === "success") {
+        const early = await rawPatchPipeline(id, { action: "retry-stage" }, ports, operator);
+        expect(early.status).toBe(409);
+        expect(early.error).toContain("get_pipeline");
+        expect(early.error).toContain("publicationRetryChallenge");
+        expect(early.error).toContain(`acceptedSha=${head}`);
+        expect(lane()).toEqual(refused);
+        expect(f.submits).toHaveLength(1);
+      }
       if (boundary === "admission") {
         changeOnRead = "merge-base";
         expect((await retry()).status).toBe(409);
@@ -468,6 +477,8 @@ test.each(["success", "admission", "reservation", "transport"] as const)(
         await submitted(f.h);
         expect(attempt().n).toBe(2);
         expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
+        expect(lane().lastPassedCommit).toBe(f.base);
+        expect(attempt().cloud?.continuedFrom).toEqual({ sha: head, parentSha: f.base, attempt: 1 });
         expect(pushes).toBe(2);
       }
     } finally { await f.cleanup(); }
@@ -517,6 +528,58 @@ test.each(["pause", "override"] as const)("a fresh grant replaces a continuation
     expect(lane()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.base });
     expect(attempt().verdict).toEqual(verdict);
     expect(attempt().acceptedForReview).not.toBe(true);
+  } finally { await f.cleanup(); }
+}, 90_000);
+
+test.each(["answer", "reset", "local"] as const)("a gated continuation preserves the owner's recovery route (%s)", async route => {
+  const f = await partialCloudBuilder(`continuation-retry-${route}`);
+  try {
+    const { ports } = f.h, id = lane().id, first = await f.head();
+    const row = lane();
+    row.publicationRetryGate = {};
+    if (route === "answer") {
+      const parked = row.runs[0]!.attempts.at(-1)!;
+      parked.state = "needs_decision";
+      parked.verdict = { status: "needs_decision", findings: [failReason] };
+    }
+    savePipelines([row]);
+    if (route === "reset") {
+      expect((await f.publish(first)).error).toBeUndefined();
+      await seatCommit(f);
+    }
+    const head = await f.head(), allow = refusePushes(f.origin);
+    expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+    allow();
+    const retry = () => patchPipeline(id, { action: "retry-stage" }, ports, operator);
+    if (route === "answer") {
+      const answer = (clientRequestId: string) => rawPatchPipeline(id, { action: "resolve-decision", clientRequestId, answer: "Continue.",
+        expectedStageId: "build", expectedAttempt: 1, expectedRevision: pipelineRevision(lane()) }, ports, operator);
+      expect(await answer("early-answer")).toMatchObject({ status: 409, error: expect.stringContaining(`acceptedSha=${head}`) });
+      expect(attempt().n).toBe(1);
+      expect((await patchPipeline(id, { action: "publish", acceptedSha: head, publicationRetryChallenge: publicationChallenge(lane()) }, ports)).error).toBeUndefined();
+      expect((await answer("after-push")).error).toBeUndefined();
+    } else if (route === "reset") {
+      expect(await f.remoteHead()).toBe(first);
+      await f.git(f.worktree(), "reset", "--hard", first);
+      const exec = ports.exec;
+      ports.exec = async (command, args, ...rest) => {
+        const result = await exec(command, args, ...rest);
+        if (args[0] === "rev-parse" && args[1] === "HEAD") savePipelines([{ ...lane(), controlGeneration: "changed" }]);
+        return result;
+      };
+      expect((await retry()).status).toBe(409);
+      ports.exec = exec;
+      expect((await retry()).error).toBeUndefined();
+    } else {
+      expect((await rawPatchPipeline(id, { action: "override-stage", stageId: "build", runtime: "local" }, ports, operator)).error).toBeUndefined();
+      expect((await retry()).error).toBeUndefined();
+      expect(await f.remoteHead()).toBe(f.base);
+      return;
+    }
+    await step(f.h);
+    await submitted(f.h);
+    expect(f.submits.map(input => input.headSha)).toEqual([f.base, first]);
+    expect(lane().lastPassedCommit).toBe(f.base);
   } finally { await f.cleanup(); }
 }, 90_000);
 

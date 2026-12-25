@@ -6490,6 +6490,25 @@ const FAILED_HEAD_PUBLISHER_REFUSAL = "only the pipeline creator conversation, t
 const CONTINUATION_PUBLICATION_UNSETTLED = "the failed stage's head is still being published for its retry; wait for that publication to settle, then retry";
 const FAILED_HEAD_CONTINUATION_WAY = "To continue a failed stage's committed work in Cloud, publish its clean worktree HEAD with pipeline_action publish and acceptedSha set to that commit (the lane's creator, its project's seat or the operator), wait for the publication to settle, then retry-stage.";
 
+/** Only this attempt can authorize another push of its refused continuation.
+    A local retry can work directly on it. Cloud needs the remote first. */
+function gatedCloudContinuation(pipeline: Pipeline): string | null {
+  const stage = currentStage(pipeline);
+  if (!pipeline.publicationRetryGate?.after || !pipeline.delivery?.active || pipeline.delivery.operation?.state !== "settled"
+    || !stage || !isCloudRuntime(stage.runtime) || !failedStageContinuationAttempt(pipeline)) return null;
+  const sha = publicationRetryTarget(pipeline);
+  return sha !== pipeline.lastPassedCommit && sha !== pipeline.publishedCommit ? sha : null;
+}
+
+function continuationRetryRefusal(pipeline: Pipeline, resetFence?: string): PipelinePatchResult | null {
+  if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
+  const sha = gatedCloudContinuation(pipeline);
+  if (!sha || resetFence === remoteActionFence(pipeline, pipeline.publishedCommit ?? pipeline.lastPassedCommit)) return null;
+  return { status: 409, error: `Cloud needs the continuation on the remote. With the clean lane worktree at ${sha}, `
+    + `a lane owner must read get_pipeline for a fresh publicationRetryChallenge and call pipeline_action publish with acceptedSha=${sha} `
+    + "and that publicationRetryChallenge. Wait for publication to succeed, then repeat this action." };
+}
+
 /** The accepted-head start a new Cloud attempt takes: a head an authorized
     requester published for this stage after a failed attempt, while the lane
     still holds the accepted head it was built on and the worktree sits on it.
@@ -20041,6 +20060,7 @@ async function resolveDecision(
   pipeline: Pipeline, req: PatchPipelineRequest, actor: PauseResumeActor | null, ports: PipelinePorts,
   persist: () => Promise<void>,
   producerEvidence?: RepairProducerEvidence,
+  resetFence?: string,
 ): Promise<PipelinePatchResult> {
   const refusal = decisionAnswerActorRefusal(pipeline, actor, req.clientRequestId);
   if (refusal) return refusal;
@@ -20086,7 +20106,8 @@ async function resolveDecision(
   }
   const budgetRefusal = terminalBudgetDecisionRefusal(attempt);
   if (budgetRefusal) return budgetRefusal;
-  if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
+  const continuationRefusal = continuationRetryRefusal(pipeline, resetFence);
+  if (continuationRefusal) return continuationRefusal;
   const custodyDecision = pipeline.state === "needs_decision" && passedStageCustodyPark(pipeline, attempt);
   const publicationDecision = pipeline.state === "needs_decision" && (passedStagePublicationPark(pipeline, attempt) || custodyDecision);
   const providerError = attempt && parkedProviderError(pipeline, attempt);
@@ -20905,10 +20926,19 @@ async function applyPipelinePatch(
 
   let decisionProducerEvidence: RepairProducerEvidence | undefined;
   let dirtyOperationId: string | undefined;
+  let resetFence: string | undefined;
   if (req.action === "resolve-decision" || req.action === "retry-stage") {
     const snapshot = findPipelineRecord(id);
     const snapshotStage = snapshot ? currentStage(snapshot) : null;
     const snapshotAttempt = snapshot && snapshotStage ? currentAttempt(snapshot, snapshotStage.id) : null;
+    // The owner can put the checkout back on the earlier published head.
+    // Read Git outside the writer and bind this exception to the same refusal.
+    if (snapshot && gatedCloudContinuation(snapshot)) {
+      const head = await currentPipelineBranchHead(snapshot, ports.exec);
+      if (head.ok && head.sha === (snapshot.publishedCommit ?? snapshot.lastPassedCommit)) {
+        resetFence = remoteActionFence(snapshot, head.sha);
+      }
+    }
     if (req.action === "retry-stage" && snapshot && snapshotAttempt
       && snapshot.state === "needs_decision" && restoreParkedPublishedPass(snapshot)) {
       const resumed = await withDeliveryMutationAsync<PipelinePatchResult>(tx => {
@@ -21009,7 +21039,7 @@ async function applyPipelinePatch(
     if (req.action === "resolve-decision") {
       const stage = currentStage(pipeline);
       const attempt = stage && currentAttempt(pipeline, stage.id);
-      const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence);
+      const result = await resolveDecision(pipeline, req, actor, ports, persist, decisionProducerEvidence, resetFence);
       if (result.pipeline && !result.replayed) {
         if (attempt?.pausedHostExit) {
           const refusal = await persistPausedHostExitDecision(pipeline, attempt, ports, persist, assertAuthority);
@@ -21479,7 +21509,8 @@ async function applyPipelinePatch(
         && ["running", "paused", "needs_decision"].includes(pipeline.state);
       // The parked attempt is part of the publication's fence. Replacing it now
       // would cancel the push and leave the retry nothing to continue from.
-      if (continuationPublicationUnsettled(pipeline)) return { error: CONTINUATION_PUBLICATION_UNSETTLED, status: 409 };
+      const continuationRefusal = continuationRetryRefusal(pipeline, resetFence);
+      if (continuationRefusal) return continuationRefusal;
       if (!unstartedPending && pipelineHasActivation(pipeline)) {
         return { error: "the original stage activation is still reconciling", status: 409 };
       }
