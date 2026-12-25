@@ -1977,6 +1977,7 @@ test(`a delivering transition preserves the turn-fence contract for ${policy ?? 
     conversationId: "conv-fence",
     text: "amend",
     ...(policy ? { policy } : {}),
+    ...(policy === "steer-if-active" ? { turnId: "turn-old" } : {}),
   });
 
   journal.transitionOperation("op-fenced-send", "delivering", { turnId: "turn-old" });

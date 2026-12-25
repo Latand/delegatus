@@ -290,6 +290,51 @@ test("an unknown outcome's disclosure offers the lookup and nothing else, across
   resetOutboxForTests();
 });
 
+test("a targeted injection joined to its transcript marker stays unresolved until its own receipt arrives", async () => {
+  const card = `${CARD}_targeted`;
+  resetOutboxForTests();
+  enqueueOutbox(card, { id: "key-target", text: TEXT, images: 0, at: SUBMITTED_AT, intent: "context", turnId: "turn-a" });
+  updateOutbox(card, "key-target", { state: "delivering", deliveryUncertain: true, operationId: "operation-target" });
+  const receipt = {
+    operationId: "operation-target", idempotencyKey: "key-target", conversationId: card, kind: "inject",
+    status: "delivered", turnId: "turn-a", at: new Date(SUBMITTED_AT + 1_000).toISOString(), revision: 2,
+  } as NonNullable<Entry["deliveryReceipt"]>;
+  const checks: string[] = [];
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  const renderJoined = async () => act(async () => root.render(
+    <ConversationMessageRow
+      entry={readOutbox(card).find((candidate) => candidate.id === "key-target")!}
+      canonical={{ text: TEXT }}
+      t={translator("en")}
+      nowMs={SUBMITTED_AT + 120_000}
+      actions={{ onCancel() {}, onRetry() {}, onClear() {}, onCheck: (checked) => { checks.push(checked.id); } }}
+      session={{ host: "hosted", turn: "running" }}
+    />,
+  ));
+  await renderJoined();
+  /* The record is here, and it is the same one bubble — still unconfirmed, with the original-key Check action. */
+  expect(reading(host)).toMatchObject({ phase: "pending", bubbles: 1 });
+  await act(async () => { (host.querySelector("[data-outbox-progress]") as HTMLElement).click(); });
+  await act(async () => { (host.querySelector("[data-outbox-check]") as HTMLElement).click(); });
+  expect(checks).toEqual(["key-target"]);
+
+  /* A receipt for another turn changes nothing. */
+  expect(outboxReceiptPatch(readOutbox(card)[0]!, "delivered", { ...receipt, turnId: "turn-b" }, SUBMITTED_AT + 2_000)).toBeNull();
+  await renderJoined();
+  expect(reading(host)).toMatchObject({ phase: "pending", bubbles: 1 });
+
+  /* The matching receipt confirms that same bubble without any resend. */
+  updateOutbox(card, "key-target", outboxReceiptPatch(readOutbox(card)[0]!, "delivered", receipt, SUBMITTED_AT + 2_000)!);
+  await renderJoined();
+  expect(reading(host)).toMatchObject({ phase: "confirmed", bubbles: 1 });
+  expect(host.querySelectorAll("[data-outbox-check]").length).toBe(0);
+  await act(async () => root.unmount());
+  host.remove();
+  resetOutboxForTests();
+});
+
 test("an attachment-bearing message keeps its caption when the transcript adopts it", async () => {
   /* Round-4 P2: adoption passed `entry: null`, so the «1 image» caption left
      the bubble at the exact moment the record arrived and the row shrank. The

@@ -1,4 +1,9 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { expect, test } from "bun:test";
+import { RuntimeJournal } from "@/runtime-host/journal";
+import { parseRuntimeCommand } from "./commands";
 
 import type { DeliveryReceipt, EngineHost, HostState, QueueEntry, RuntimeEvent, RuntimeInjectOutcome, RuntimeInjectRequest } from "./engineHost";
 import { hostSupportsInject, StructuredDispatchDeferredError, StructuredInjectError } from "./engineHost";
@@ -39,6 +44,7 @@ interface HostProbe {
   sends: QueueEntry[];
   interrupts: string[];
   injections: RuntimeInjectRequest[];
+  turnId: string | null;
 }
 
 function probeHost(options: {
@@ -76,7 +82,7 @@ function probeHost(options: {
           };
     },
   }) as EngineHost;
-  return { host, sends, interrupts, injections };
+  return { host, sends, interrupts, injections, turnId: options.activeTurnRef ?? null };
 }
 
 function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}, authorizeDispatch?: StructuredDeliveryQueuePort["authorizeDispatch"]) {
@@ -92,7 +98,7 @@ function injectQueue(probe: HostProbe, payload: Record<string, unknown> = {}, au
       eventSeq: 1,
       payload: {
         kind: "inject",
-        operationId: "inject-one",
+        operationId: "inject-one", turnId: probe.turnId,
         conversationId: "conversation-one",
         text,
         contentDigest: structuredContent(text, []).contentDigest,
@@ -122,9 +128,8 @@ test("an injection reaches the host and never interrupts, steers or starts a tur
   expect(probe.injections).toHaveLength(1);
   expect(probe.injections[0]!.text).toBe("extra context");
   expect(probe.injections[0]!.threadId).toBe("thread-one");
-  /* THE POINT OF THE OPERATION. The running turn is untouched: nothing was
-     interrupted and nothing went down the send path, which is where a
-     `turn/steer` or a `turn/start` would have come from. */
+  // Only the context operation may reach the host. The host chooses the
+  // protocol method for the specified placement.
   expect(probe.interrupts).toEqual([]);
   expect(probe.sends).toEqual([]);
 
@@ -271,7 +276,7 @@ test("a message admitted during a slow injection is not held behind its observat
     eventSeq: 1,
     payload: {
       kind: "inject",
-      operationId: "slow-inject",
+      operationId: "slow-inject", turnId: "turn-live",
       binding: { threadId: "thread-slow", accountId: null, writerClaim: "owner:1" },
       conversationId: "conversation-slow",
       text: "context for the busy thread",
@@ -392,7 +397,7 @@ test("a failed journal delivery claim releases the injection waiter and allows a
   const probe = probeHost({ activeTurnRef: null });
   const effects: StructuredDeliveryEffect[] = [{
     id: "effect:retry-inject", kind: "runtime.inject", eventSeq: 1,
-    payload: { kind: "inject", operationId: "retry-inject", conversationId: "conversation-one",
+    payload: { kind: "inject", operationId: "retry-inject", turnId: null, conversationId: "conversation-one",
       text: "retry after journal refusal", contentDigest: structuredContent("retry after journal refusal", []).contentDigest,
       binding: { threadId: "thread-one", accountId: null, writerClaim: "owner:1" } },
   }];
@@ -455,3 +460,223 @@ for (const denied of [false, true]) test(`context injection rechecks the durable
   expect(transitions.at(-1)).toMatchObject(denied ? { status: "queued", reason: "seat-mcp-unavailable" } : { status: "delivered" });
   expect(probe.sends).toHaveLength(0);
 });
+
+test("a missing durable target never adopts the host turn and conflicting placement stays uncertain", async () => {
+  const probe = probeHost({ activeTurnRef: "turn-a", inject: async () => ({
+    placement: "pending-input", turnId: "turn-b", observe: async () => true,
+  }) });
+  const missing = injectQueue(probe, { turnId: undefined });
+  await missing.queue.drain();
+  expect(missing.transitions.at(-1)).toMatchObject({ status: "failed", reason: "stale-turn" });
+  expect(probe.injections).toHaveLength(0);
+  const conflict = injectQueue(probe);
+  await conflict.queue.drain();
+  expect(conflict.transitions.at(-1)?.status).toBe("uncertain");
+  expect(probe.injections).toHaveLength(1);
+});
+
+function operatorQueue(policy: string, turnId: string | null | undefined, active: string | null) {
+  const snapshot = { activeTurnRef: active };
+  const probe = probeHost(snapshot);
+  const steers: QueueEntry[] = [];
+  const transitions: Transition[] = [];
+  const host = Object.assign(probe.host, {
+    steer: async (entry: QueueEntry) => {
+      steers.push(entry);
+      return { turnId: "turn-A", observe: async () => "landed" as const };
+    },
+  });
+  const create = () => new StructuredDeliveryQueue({
+    effects: async () => [{
+      id: "effect:send-one", kind: "runtime.send", eventSeq: 1,
+      payload: { kind: "send", operationId: "send-one", conversationId: "conversation-one",
+        text: "note", origin: { kind: "operator" }, policy, turnId },
+    }],
+    status: async () => ({ status: (transitions.at(-1)?.status ?? "queued") as "queued",
+      reason: transitions.at(-1)?.reason, revision: transitions.length + 1 }),
+    hostClaim: async () => "owner:1",
+    transition: async (operationId, status, details) => { transitions.push({ operationId, status, ...details }); },
+  }, () => host, undefined, undefined, undefined, undefined, undefined, undefined, { now: () => 1_800_000_000_000 });
+  return { ...probe, snapshot, steers, transitions, create };
+}
+
+test.each([
+  ["steer-if-active", undefined, "turn-A"],
+  ["steer-if-active", "turn-A", "turn-B"],
+  ["steer-if-active", "turn-A", null],
+  ["replace-turn", "turn-A", "turn-B"],
+  ["replace-turn", "turn-A", null],
+  ["idle-only", null, "turn-A"],
+  ["interrupt-active", undefined, "turn-A"],
+] as const)("operator %s with target %s refuses current %s before engine calls", async (policy, target, active) => {
+  const run = operatorQueue(policy, target, active);
+  await run.create().drain();
+  expect(run.transitions.at(-1)).toMatchObject({ status: "failed" });
+  expect([run.steers, run.interrupts, run.sends]).toEqual([[], [], []]);
+});
+
+test("a missing receiver capability cannot turn explicit steering into a send", async () => {
+  const run = operatorQueue("steer-if-active", "turn-A", "turn-A");
+  Object.assign(run.host, { supportsSteer: false });
+  await run.create().drain();
+  expect(run.transitions.at(-1)).toMatchObject({ status: "failed", reason: "unsupported-steering" });
+  expect([run.steers, run.interrupts, run.sends]).toEqual([[], [], []]);
+});
+
+test("a steer timeout leaves the targeted input uncertain without replay", async () => {
+  const run = operatorQueue("steer-if-active", "turn-A", "turn-A");
+  Object.assign(run.host, { steer: async (entry: QueueEntry) => {
+    run.steers.push(entry);
+    throw new Error("Codex app-server request timed out: thread/read");
+  } });
+  await run.create().drain();
+  expect(run.steers).toMatchObject([{ id: "send-one", expectedTurnId: "turn-A" }]);
+  expect(run.transitions.map(row => row.status)).toEqual(["delivering", "uncertain"]);
+  expect([run.interrupts, run.sends]).toEqual([[], []]);
+});
+
+test("steering uses the target and operation from admission and cannot fall back to a turn start", async () => {
+  const run = operatorQueue("steer-if-active", "turn-A", "turn-A");
+  await run.create().drain();
+  expect(run.steers).toMatchObject([{ id: "send-one", expectedTurnId: "turn-A" }]);
+  expect(run.transitions.at(-1)).toMatchObject({ status: "delivered", turnId: "turn-A" });
+  expect([run.interrupts, run.sends]).toEqual([[], []]);
+});
+
+test.each([null, "turn-B"])("a replacement interrupted once resumes against %s after restart", async next => {
+  const run = operatorQueue("replace-turn", "turn-A", "turn-A");
+  await run.create().drain();
+  expect(run.transitions.at(-1)).toMatchObject({ status: "queued", reason: "interrupt-requested" });
+  await run.create().drain();
+  expect(run.interrupts).toEqual(["turn-A"]);
+  run.snapshot.activeTurnRef = next;
+  await run.create().drain();
+  expect(run.interrupts).toEqual(["turn-A"]);
+  expect(run.steers).toEqual([]);
+  expect(run.sends).toMatchObject(next ? [] : [{ id: "send-one", expectedTurnId: null }]);
+  expect(run.transitions.at(-1)?.status).toBe(next ? "failed" : "delivered");
+});
+
+/* The real journal lists the effects, so its order and its own fences decide
+   what a pass sees. */
+function journalQueue() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "live-input-order-"));
+  const journal = new RuntimeJournal(path.join(root, "journal.sqlite"), { structuredHosts: true });
+  const conversationId = "conversation_live-order";
+  const native = state("turn-A");
+  const hits: string[] = [];
+  const events = { claim: "owner:1", duringInject: undefined as (() => void) | undefined };
+  const publish = (turn: string | null) => {
+    native.activeTurnRef = turn;
+    native.status = turn ? "active" : "idle";
+    journal.append({ scope: { type: "session", id: conversationId }, kind: "session-status", payload: {
+      conversationId, sessionKey: { engine: "codex", sessionId: native.sessionKey }, hostKind: "codex-app-server", host: "hosted",
+      turn: turn ? "running" : "idle", activeTurnId: turn, writerClaim: "owner:1", provenance: "structured",
+      capabilities: { steer: true, inject: true, structuredAttention: true },
+    } });
+  };
+  publish("turn-A");
+  const host = {
+    supportsSteer: true,
+    attach: () => ({ async *[Symbol.asyncIterator](): AsyncIterator<RuntimeEvent> {} }),
+    health: async () => ({ ...native }),
+    inject: async (request: RuntimeInjectRequest) => {
+      hits.push(`inject:${request.operationId}`);
+      events.duringInject?.();
+      return { placement: "pending-input" as const, turnId: request.expectedTurnId!, observe: async () => true };
+    },
+    steer: async (entry: QueueEntry) => { hits.push(`steer:${entry.id}`); return { turnId: entry.expectedTurnId!, observe: async () => "landed" as const }; },
+    send: async (entry: QueueEntry): Promise<DeliveryReceipt> => { hits.push(`send:${entry.id}`); return { outcome: "turn-started", turnId: `turn-${entry.id}` }; },
+    interrupt: async () => { hits.push("interrupt"); }, answer: async () => {}, release: async () => {},
+  } as unknown as EngineHost;
+  const queue = new StructuredDeliveryQueue({
+    effects: async (kinds, after) => journal.effectBatch(100, kinds, after),
+    status: async id => journal.operationResult(id)?.receipt ?? null,
+    transition: async (id, status, details, options) => { journal.transitionOperation(id, status, details, options); },
+    hostClaim: () => events.claim, currentHostClaim: () => events.claim,
+    injectionBinding: () => ({ threadId: native.sessionKey, accountId: null, writerClaim: events.claim }),
+  }, () => host);
+  const admit = (operationId: string, kind: "send" | "inject", options: Record<string, unknown>) => journal.executeOperation({
+    ...parseRuntimeCommand(kind, { operationId, conversationId, idempotencyKey: `key-${operationId}`, text: `Check ${operationId}`, ...options }),
+    origin: { kind: "operator" } } as Parameters<RuntimeJournal["executeOperation"]>[0]);
+  return { journal, queue, hits, events, publish, admit, conversationId,
+    status: (id: string) => journal.operationResult(id)?.receipt.status,
+    settled: async (...ids: string[]) => {
+      for (let i = 0; i < 200 && ids.some(id => journal.operationResult(id)?.receipt.status === "delivering"); i += 1) await Bun.sleep(5);
+    },
+    close: () => { queue.retire(); journal.close(); fs.rmSync(root, { recursive: true, force: true }); } };
+}
+
+test("context and steering reach the running turn past a follow-up that waits for it to end", async () => {
+  const run = journalQueue();
+  try {
+    run.admit("note", "send", { policy: "queue" });
+    run.admit("second-note", "send", { policy: "queue" });
+    run.admit("context", "inject", { turnId: "turn-A" });
+    run.admit("steering", "send", { policy: "steer-if-active", turnId: "turn-A" });
+    await run.queue.drainFreshAdmission(run.conversationId, "context");
+    await run.settled("context", "steering");
+    await run.queue.drain();
+    expect(run.hits).toEqual(["inject:context", "steer:steering"]);
+    expect(["note", "second-note", "context", "steering"].map(run.status)).toEqual(["queued", "queued", "delivered", "delivered"]);
+    run.publish(null);
+    await run.queue.drain();
+    await run.queue.drain();
+    expect(run.hits.slice(0, 3)).toEqual(["inject:context", "steer:steering", "send:note"]);
+    expect(run.hits.filter(hit => hit === "send:note" || hit.startsWith("inject") || hit.startsWith("steer"))).toHaveLength(3);
+  } finally { run.close(); }
+});
+
+test("a turn that ends while its input passes a waiting follow-up reorders nothing and reaches no later turn", async () => {
+  const run = journalQueue();
+  try {
+    run.admit("note", "send", { policy: "queue" });
+    run.admit("context", "inject", { turnId: "turn-A" });
+    run.admit("second-note", "send", { policy: "queue" });
+    run.admit("steering", "send", { policy: "steer-if-active", turnId: "turn-A" });
+    run.events.duringInject = () => run.publish(null);
+    await run.queue.drain();
+    await run.settled("context");
+    // The steer found its turn over, and the later note did not overtake the first.
+    expect(run.hits).toEqual(["inject:context"]);
+    expect(run.status("steering")).toBe("failed");
+    run.events.duringInject = undefined;
+    await run.queue.drain();
+    expect(run.hits.slice(0, 2)).toEqual(["inject:context", "send:note"]);
+    expect(run.hits.filter(hit => hit.startsWith("steer"))).toEqual([]);
+  } finally { run.close(); }
+});
+
+test("a writer change while passing a queued note fences the remaining steer", async () => {
+  const run = journalQueue();
+  try {
+    run.admit("note", "send", { policy: "queue" });
+    run.admit("context", "inject", { turnId: "turn-A" });
+    run.admit("steering", "send", { policy: "steer-if-active", turnId: "turn-A" });
+    run.events.duringInject = () => { run.events.claim = "owner:2"; };
+    await run.queue.drain();
+    await run.settled("context");
+    expect(run.hits).toEqual(["inject:context"]);
+    expect(run.status("steering")).toBe("queued");
+  } finally { run.close(); }
+});
+
+test.each(["a possibly sent message", "a model switch", "another turn's input"] as const)(
+  "live input keeps its place behind %s", async fence => {
+    const run = journalQueue();
+    try {
+      run.admit("note", "send", { policy: "queue" });
+      if (fence === "a possibly sent message") {
+        run.journal.transitionOperation("note", "delivering");
+        run.journal.transitionOperation("note", "queued", { reason: "delivery-auto-retry", deliveryUnverified: true });
+      }
+      if (fence === "a model switch") run.journal.executeOperation({ kind: "reconfigure", operationId: "switch",
+        conversationId: run.conversationId, idempotencyKey: "key-switch", sessionKey: { engine: "codex", sessionId: "thread-one" }, model: "fixture-model", effort: "high", fast: false });
+      if (fence === "another turn's input") run.publish("turn-B");
+      run.admit("steering", "send", { policy: "steer-if-active", turnId: fence === "another turn's input" ? "turn-B" : "turn-A" });
+      if (fence === "another turn's input") run.publish("turn-C");
+      await run.queue.drain();
+      expect(run.hits).toEqual([]);
+      if (fence === "a model switch") expect(run.status("switch")).toBe("queued");
+    } finally { run.close(); }
+  });

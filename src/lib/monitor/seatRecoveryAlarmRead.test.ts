@@ -116,11 +116,12 @@ const OBSERVED = "2026-12-05T09:04:00.000Z";
 const OPERATION = "seat-evidence";
 const TEXT = "alpha\nbeta";
 
-function unconfirmedFixture(mode: "off" | "dual-write" | "sqlite" = "sqlite", engine: "claude" | "codex" = "claude") {
+function unconfirmedFixture(mode: "off" | "dual-write" | "sqlite" = "sqlite", engine: "claude" | "codex" = "claude",
+  command: Parameters<AgentRegistry["holdDelivery"]>[6] = { operationId: OPERATION }) {
   setSystemTime(new Date(ADMITTED));
   const fixture = registryFixture(mode, engine);
   const { registry, conversationId, generation } = fixture;
-  const delivery = registry.holdDelivery(conversationId, TEXT, OPERATION, "text", [], null, { operationId: OPERATION });
+  const delivery = registry.holdDelivery(conversationId, TEXT, OPERATION, "text", [], null, command);
   registry.beginDeliveryAttempt(delivery.id, generation.id);
   registry.recordDeliveryOutcome(delivery.id, "failed", "confirmation timed out", "unverified");
   setSystemTime(new Date(OBSERVED));
@@ -257,6 +258,29 @@ test("a composed batch that was read takes every member off the count", async ()
 });
 
 const PAGE = 512 * 1024;
+
+test.each(["without a journal", "without a retained operation"] as const)("repeated words never confirm targeted Codex input %s", async (branch) => {
+  const { registry, conversationId, generation, row } = unconfirmedFixture("sqlite", "codex",
+    { operationId: OPERATION, kind: "steer", policy: "steer-if-active", turnId: "turn-a" });
+  const response = (role: string, ...text: string[]) => row({ type: "response_item", payload: {
+    type: "message", role, content: text.map(part => ({ type: "input_text", text: part })),
+  } });
+  const transitions: string[] = [];
+  const journal = branch === "without a journal" ? null : {
+    operationStatus: async () => null,
+    transitionOperation: async (id: string) => { transitions.push(id); return null; },
+    acknowledgeTerminalProjection: async () => [],
+  } as unknown as RuntimeHostClient;
+  try {
+    // The same words arrive again (on turn B), which says nothing about the first operation's turn.
+    fs.writeFileSync(generation.path, response("user", "alpha", "beta"));
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, journal);
+    await reconcileSeatUnconfirmedDeliveries(registry, conversationId, () => true, journal);
+    expect(registry.incomingDeliveryHealth(conversationId)?.uncertain).toBe(1);
+    expect(registry.recentTerminalDeliveryOwners(conversationId)).toMatchObject([{ terminalState: "failed", terminalDisposition: "unverified" }]);
+    expect(transitions).toEqual([]);
+  } finally { registry.close(); }
+});
 
 test("an idle transcript is backfilled across a long record and a page-spanning prompt", async () => {
   const { registry, conversationId, generation, row, user } = unconfirmedFixture();

@@ -35,6 +35,7 @@ const { structuredContentDigest } = await import("./structuredContent");
 type AgentRegistry = InstanceType<typeof AgentRegistry>;
 type RuntimeJournal = InstanceType<typeof RuntimeJournal>;
 type RuntimeHostClient = import("./client").RuntimeHostClient;
+type RuntimeOperationResult = import("./contracts").RuntimeOperationResult;
 type SessionKey = import("@/lib/agent/sessionKey").SessionKey;
 
 afterAll(() => {
@@ -161,7 +162,7 @@ function seedConversation(
 const ORIGINAL_TEXT = "the original message, delivered exactly once";
 const INJECTION_OWNER = "lost-ack-owner";
 
-function fixture(name: string, generation: HostGeneration = {}, options: { injection?: boolean } = {}) {
+function fixture(name: string, generation: HostGeneration = {}, options: { injection?: boolean; activeTurn?: string } = {}) {
   const directory = fs.mkdtempSync(path.join(isolated, `${name}-`));
   const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
@@ -180,14 +181,14 @@ function fixture(name: string, generation: HostGeneration = {}, options: { injec
   const host = Object.assign(
     options.injection
       ? new FakeEngineHost(ledger, {
-          status: "idle",
+          status: options.activeTurn ? "active" : "idle",
           sessionKey: key.sessionId,
           endpoint: "fake:lost-ack-fixture-host",
           pid: 1,
           processStartIdentity: "fake:1",
           eventCursor: 0,
           protocolVersion: "fake-v1",
-          activeTurnRef: null,
+          activeTurnRef: options.activeTurn ?? null,
           pendingAttention: [],
           activeFlags: ["native-inject"],
           account: null,
@@ -203,7 +204,8 @@ function fixture(name: string, generation: HostGeneration = {}, options: { injec
       sessionKey: key,
       hostKind: "codex-app-server",
       host: "hosted",
-      turn: "idle",
+      turn: options.activeTurn ? "running" : "idle",
+      ...(options.activeTurn ? { activeTurnId: options.activeTurn } : {}),
       provenance: "structured",
       artifactPath: path.join(directory, `${name}.jsonl`),
       capabilities: { steer: true, structuredAttention: true, ...(options.injection ? { inject: true } : {}) },
@@ -253,7 +255,7 @@ function fixture(name: string, generation: HostGeneration = {}, options: { injec
     },
     /** The same for Add to context (#1560): the composer's injection holds a
         reservation too, and its terminal transition settles it. */
-    admitInjection(): string {
+    admitInjection(turnId: string | null = null): string {
       const held = registry.holdDelivery(
         conversationId,
         ORIGINAL_TEXT,
@@ -261,11 +263,12 @@ function fixture(name: string, generation: HostGeneration = {}, options: { injec
         "text",
         [],
         contentDigest,
-        { operationId, kind: "inject" },
+        { operationId, kind: "inject", turnId },
       );
       registry.beginDeliveryAttempt(held.id, held.generationId!);
       journal.executeOperation({
         kind: "inject",
+        turnId,
         operationId,
         idempotencyKey: clientMessageId,
         conversationId,
@@ -277,8 +280,8 @@ function fixture(name: string, generation: HostGeneration = {}, options: { injec
     delivery(deliveryId: string) {
       return registry.readOnlySnapshot().heldDeliveries[deliveryId]!;
     },
-    async bind(): Promise<void> {
-      await bindStructuredDeliveryQueue([{ key, host }], { registry, client });
+    async bind(through: RuntimeHostClient = client): Promise<void> {
+      await bindStructuredDeliveryQueue([{ key, host }], { registry, client: through });
     },
     async release(): Promise<void> {
       await bindStructuredDeliveryQueue([], { registry, client: null });
@@ -484,6 +487,80 @@ test("an unreadable journal leaves the fate unknown and moves nothing", async ()
     expect(delivery.text).toBe(ORIGINAL_TEXT);
     expect(subject.ledger.writes.length).toBe(1);
     expect(subject.acknowledged).toEqual([]);
+  } finally {
+    await subject.release();
+  }
+});
+
+/** The journal's answer for the original operation with one field changed: a receipt for another turn, key or kind. */
+function answeringWith(subject: ReturnType<typeof fixture>, change: (answer: NonNullable<ReturnType<RuntimeJournal["operationResult"]>>) => unknown): RuntimeHostClient {
+  return { ...subject.client, operationStatus: async (operationId: string) => {
+    const answer = subject.journal.operationResult(operationId);
+    return answer ? change(answer) : answer;
+  } } as unknown as RuntimeHostClient;
+}
+
+type Mismatch = "turn" | "key" | "kind";
+const mismatches: Record<Mismatch, (answer: RuntimeOperationResult) => unknown> = {
+  turn: answer => ({ ...answer, receipt: { ...answer.receipt, turnId: "turn-b" } }),
+  key: answer => ({ ...answer, receipt: { ...answer.receipt, idempotencyKey: "another-key" } }),
+  kind: answer => ({ ...answer, receipt: { ...answer.receipt, kind: "send" } }),
+};
+
+test.each(["turn", "key", "kind"] as const)("startup settles targeted input only on its own turn and key: a receipt with another %s settles nothing", async (mismatch) => {
+  const subject = fixture(`bound-startup-${mismatch}`, {}, { injection: true, activeTurn: "turn-a" });
+  try {
+    const held = subject.registry.holdDelivery(subject.conversationId, ORIGINAL_TEXT, subject.clientMessageId, "text", [],
+      subject.contentDigest, { operationId: subject.operationId, kind: "inject", turnId: "turn-a" });
+    subject.registry.beginDeliveryAttempt(held.id, held.generationId!);
+    subject.journal.executeOperation({ kind: "inject", turnId: "turn-a", operationId: subject.operationId,
+      idempotencyKey: subject.clientMessageId, conversationId: subject.conversationId, text: ORIGINAL_TEXT, contentDigest: subject.contentDigest });
+    subject.registry.recordDeliveryOutcome(held.id, "delivery-uncertain", "delivery result is uncertain");
+    subject.journal.transitionOperation(subject.operationId, "delivered", { turnId: "turn-a" }, { awaitProjection: true });
+
+    await subject.bind(answeringWith(subject, mismatches[mismatch]));
+    await drain();
+    expect(subject.delivery(held.id).state).toBe("delivery-uncertain");
+    expect(subject.acknowledged).toEqual([]);
+
+    // The matching receipt settles the same reservation once, and a restart keeps it settled.
+    await subject.bind();
+    await drain();
+    await settles(() => subject.delivery(held.id).state === "delivered", "the targeted reservation");
+    const settledAt = subject.delivery(held.id).deliveredAt;
+    expect(subject.acknowledged).toEqual([subject.operationId]);
+    await subject.bind();
+    await drain(2);
+    expect(subject.delivery(held.id)).toMatchObject({ state: "delivered", deliveredAt: settledAt });
+    expect(subject.acknowledged).toEqual([subject.operationId]);
+    expect(subject.ledger.injections.length).toBe(0);
+  } finally {
+    await subject.release();
+  }
+});
+
+test("a lost acknowledgement settles targeted input only through a receipt for its own turn", async () => {
+  const subject = fixture("bound-lost-ack", {}, { injection: true, activeTurn: "turn-a" });
+  try {
+    const deliveryId = subject.admitInjection("turn-a");
+    // The delivered transition commits, its answer is lost, and every later read names another turn.
+    subject.faults.loseDeliveredAcknowledgement = true;
+    await subject.bind(answeringWith(subject, mismatches.turn));
+    await drain();
+    await settles(() => !subject.faults.loseDeliveredAcknowledgement, "the lost acknowledgement");
+    await drain(3);
+    expect(subject.delivery(deliveryId).state).not.toBe("delivered");
+    expect(subject.acknowledged).toEqual([]);
+
+    // The next pass reads the genuine receipt: one settlement, one acknowledgement, no second insertion.
+    await subject.bind();
+    await drain(3);
+    await settles(() => subject.delivery(deliveryId).state === "delivered", "the targeted reservation");
+    expect(subject.acknowledged).toEqual([subject.operationId]);
+    await subject.bind();
+    await drain(2);
+    expect(subject.delivery(deliveryId).state).toBe("delivered");
+    expect(subject.ledger.injections.length).toBe(1);
   } finally {
     await subject.release();
   }

@@ -84,6 +84,11 @@ class InjectAppServer extends EventEmitter {
   readonly requests: Array<{ method: string; params: Record<string, unknown> }> = [];
   /** Set to a JSON-RPC error code to make injection fail; -32601 is the
       method-not-found that proves this engine lacks the capability. */
+  steerAck?: string;
+  steerItemTurn?: string;
+  steerClient?: string;
+  omitItemThread = false;
+  itemFirst = false;
   injectErrorCode: number | null = null;
   injectErrorMessage = "boom";
   /** When false, the ack is returned and nothing is written — the active path
@@ -191,6 +196,15 @@ class InjectAppServer extends EventEmitter {
     if (method === "thread/queue/list") return this.respond(message.id, { items: [] });
     if (method === "thread/turns/list") return this.respond(message.id, { data: [], nextCursor: null });
     if (method === "turn/start") return this.respond(message.id, { turn: { id: `turn-${++this.turn}` } });
+    if (method === "turn/steer") {
+      if (!this.activeTurnId || this.activeTurnId !== params.expectedTurnId) return this.respondError(message.id, "stale-turn");
+      const item = () => this.notify("item/completed", { threadId: this.omitItemThread ? undefined : this.threadId, turnId: this.steerItemTurn ?? this.activeTurnId,
+        item: { id: "fixture-item", type: "userMessage", clientId: this.steerClient ?? params.clientUserMessageId, content: params.input } });
+      if (this.itemFirst) item();
+      this.respond(message.id, { turnId: this.steerAck ?? this.activeTurnId });
+      if (!this.itemFirst) setImmediate(() => { item(); item(); });
+      return;
+    }
     if (method === "thread/inject_items") {
       if (this.swallowInject) return;
       if (this.injectErrorCode !== null) {
@@ -316,7 +330,7 @@ test("injection rechecks caller authority after metadata publication and before 
     return handle;
   });
   let current = true;
-  const outcome = host.inject({ operationId: "authority-loss", threadId: server.threadId,
+  const outcome = host.inject({ operationId: "authority-loss", expectedTurnId: null, threadId: server.threadId,
     text: "worker update", contentDigest: digestOf("worker update") }, () => {
     if (!current) throw new StructuredSendRefusedError("seat retired");
   }).catch((error: unknown) => error);
@@ -355,7 +369,7 @@ async function contextDispatchFixture(active: boolean, kind: "send" | "inject" =
   } });
   const command = parseRuntimeCommand(kind, { conversationId: "conv-context-race", operationId: "op-context-race",
     idempotencyKey: "key-context-race", text: "worker update at the native boundary",
-    ...(kind === "send" ? { policy: "context-or-queue" } : {}) });
+    ...(kind === "send" ? { policy: "context-or-queue" } : { turnId }) });
   journal.executeOperation(command);
   const queue = new StructuredDeliveryQueue({
     effects: async (kinds, after) => journal.effectBatch(100, kinds, after),
@@ -378,13 +392,36 @@ async function contextDispatchFixture(active: boolean, kind: "send" | "inject" =
     close: async () => { await host.release(); journal.close(); } };
 }
 
-test("explicit live injection refuses before any native write", async () => {
+for (const itemFirst of [true, false]) for (const mismatch of ["none", "response", "item", "operation", "thread"] as const) {
+  test(`live context requires the same operation and turn (item first ${itemFirst}, mismatch ${mismatch})`, async () => {
+    const r = await contextDispatchFixture(true, "inject");
+    try {
+      r.server.itemFirst = itemFirst;
+      if (mismatch === "response") r.server.steerAck = "turn-b";
+      if (mismatch === "item") r.server.steerItemTurn = "turn-b";
+      if (mismatch === "operation") r.server.steerClient = "another-operation";
+      if (mismatch === "thread") r.server.omitItemThread = true;
+      await r.queue.drain();
+      expect(await r.observe()).toMatchObject({ status: mismatch === "none" ? "delivered" : "uncertain", turnId: r.turnId });
+      expect(r.journal.executeOperation(r.command).replayed).toBe(true);
+      await r.queue.drain();
+      expect(r.server.requests.filter(row => TURN_MUTATIONS.includes(row.method))).toMatchObject([
+        { method: "turn/steer", params: { expectedTurnId: r.turnId, clientUserMessageId: "op-context-race" } },
+      ]);
+      expect(r.server.injectedItems).toEqual([]);
+    } finally { await r.close(); }
+  });
+}
+
+test("a turn changing between admission and dispatch never receives the context", async () => {
   const r = await contextDispatchFixture(true, "inject");
   try {
+    r.server.endTurn(r.turnId!);
+    r.server.startTurn();
     await r.queue.drain();
-    expect(r.receipt()).toMatchObject({ status: "failed", reason: "live-context-placement-unavailable" });
+    expect(r.receipt()).toMatchObject({ status: "failed", reason: "stale-turn" });
+    expect(r.server.requests.filter(row => TURN_MUTATIONS.includes(row.method))).toEqual([]);
     expect(r.server.injectedItems).toEqual([]);
-    expect(r.server.requests.filter(request => request.method === "thread/inject_items")).toEqual([]);
   } finally { await r.close(); }
 });
 
@@ -414,24 +451,24 @@ test("context-or-queue waits for idle and makes one send without injection retri
 
 test("explicit live injection preserves attention refusal after canonical lookup", async () => {
   const r = await contextDispatchFixture(true);
-  const request = { operationId: "op-lookup-attention", threadId: r.server.threadId,
+  const request = { operationId: "op-lookup-attention", expectedTurnId: r.turnId, threadId: r.server.threadId,
     text: "worker update", contentDigest: digestOf("worker update") };
   try {
     // The synchronous lookup has returned, and inject is suspended at its await.
     const pending = r.host.inject(request).catch((error: unknown) => error);
     blockInjection(r.server, r.turnId!);
     const error = await pending;
-    expect(error).toBeInstanceOf(StructuredInjectError);
-    expect(error).toMatchObject({ phase: "refused", message: "blocking attention must be answered before injecting context" });
+    expect(error).toBeInstanceOf(StructuredSendRefusedError);
+    expect(error).toMatchObject({ message: "blocking attention must be answered before steering" });
     expect(r.server.injectedItems).toEqual([]);
     await r.resolveAttention();
     const replayRefusal = await r.host.inject(request).catch((failure: unknown) => failure);
-    expect(replayRefusal).toMatchObject({ phase: "refused", message: "live-context-placement-unavailable" });
+    expect(replayRefusal).toEqual(error);
     expect(r.server.injectedItems).toEqual([]);
   } finally { await r.close(); }
 });
 
-test("active-turn injection refuses without writing to the thread", async () => {
+test("active-turn injection missing its target refuses without writing to the thread", async () => {
   const server = new InjectAppServer(scratchRoot());
   const host = await startHost(server);
   server.startTurn();
@@ -444,7 +481,7 @@ test("active-turn injection refuses without writing to the thread", async () => 
     contentDigest: digestOf("also check the migration path"),
     selectedContext: { version: 1, state: "selected", conversationId: "conversation_injection_fixture", capturedAt: "2026-09-22T00:00:00.000Z" },
   }).catch((error: unknown) => error);
-  expect(refusal).toMatchObject({ phase: "refused", message: "live-context-placement-unavailable" });
+  expect(refusal).toMatchObject({ phase: "refused", message: "stale-turn" });
   expect(server.injectedItems).toEqual([]);
   for (const method of TURN_MUTATIONS) {
     expect(server.requests.some((request) => request.method === method)).toBe(false);
@@ -458,7 +495,7 @@ test("idle injection writes history and still starts no turn", async () => {
   await Bun.sleep(10);
 
   const outcome = await host.inject({
-    operationId: "op-idle",
+    operationId: "op-idle", expectedTurnId: null,
     threadId: server.threadId,
     text: "background for later",
     contentDigest: digestOf("background for later"),
@@ -480,7 +517,7 @@ test("an acknowledged insertion that never reaches history is reported unobserve
   await Bun.sleep(10);
 
   const outcome = await host.inject({
-    operationId: "op-unflushed",
+    operationId: "op-unflushed", expectedTurnId: null,
     threadId: server.threadId,
     text: "pending only",
     contentDigest: digestOf("pending only"),
@@ -499,7 +536,7 @@ test("repeating an operation converges on the insertion already in history", asy
   await Bun.sleep(10);
 
   const request = {
-    operationId: "op-once",
+    operationId: "op-once", expectedTurnId: null,
     threadId: server.threadId,
     text: "exactly once",
     contentDigest: digestOf("exactly once"),
@@ -522,7 +559,7 @@ test("RED CONTROL: without the pre-insertion scan a repeat writes a second recor
   await Bun.sleep(10);
 
   await host.inject({
-    operationId: "op-dup-a",
+    operationId: "op-dup-a", expectedTurnId: null,
     threadId: server.threadId,
     text: "same words",
     contentDigest: digestOf("same words"),
@@ -532,7 +569,7 @@ test("RED CONTROL: without the pre-insertion scan a repeat writes a second recor
      the probe observed, reproduced here: it proves the convergence above comes
      from the Viewer's own dedup identity and not from any engine guarantee. */
   await host.inject({
-    operationId: "op-dup-b",
+    operationId: "op-dup-b", expectedTurnId: null,
     threadId: server.threadId,
     text: "same words",
     contentDigest: digestOf("same words"),
@@ -552,7 +589,7 @@ test("the same operation id with different text is refused before any write", as
   await Bun.sleep(10);
 
   await host.inject({
-    operationId: "op-frozen",
+    operationId: "op-frozen", expectedTurnId: null,
     threadId: server.threadId,
     text: "original",
     contentDigest: digestOf("original"),
@@ -560,7 +597,7 @@ test("the same operation id with different text is refused before any write", as
   expect(server.injectedItems).toHaveLength(1);
 
   await expect(host.inject({
-    operationId: "op-frozen",
+    operationId: "op-frozen", expectedTurnId: null,
     threadId: server.threadId,
     text: "rewritten",
     contentDigest: digestOf("rewritten"),
@@ -576,7 +613,7 @@ test("a foreign thread binding is refused before any write", async () => {
   await Bun.sleep(10);
 
   await expect(host.inject({
-    operationId: "op-foreign",
+    operationId: "op-foreign", expectedTurnId: null,
     threadId: "someone-elses-thread",
     text: "not for this thread",
     contentDigest: digestOf("not for this thread"),
@@ -612,7 +649,7 @@ test("an engine without the method refuses explicitly and never falls back to st
   await Bun.sleep(10);
 
   const failure = await host.inject({
-    operationId: "op-unsupported",
+    operationId: "op-unsupported", expectedTurnId: null,
     threadId: server.threadId,
     text: "nowhere to go",
     contentDigest: digestOf("nowhere to go"),
@@ -656,7 +693,7 @@ test("a restart finds the earlier insertion in canonical history and writes noth
   const firstHost = await startHost(first);
   await Bun.sleep(10);
   await firstHost.inject({
-    operationId: "op-survives",
+    operationId: "op-survives", expectedTurnId: null,
     threadId: first.threadId,
     text: "survives a restart",
     contentDigest: digestOf("survives a restart"),
@@ -670,7 +707,7 @@ test("a restart finds the earlier insertion in canonical history and writes noth
   const secondHost = await startHost(second);
   await Bun.sleep(10);
   const outcome = await secondHost.inject({
-    operationId: "op-survives",
+    operationId: "op-survives", expectedTurnId: null,
     threadId: second.threadId,
     text: "survives a restart",
     contentDigest: digestOf("survives a restart"),
@@ -694,7 +731,7 @@ test("NEGATIVE CONTROL: an unrelated user record does not satisfy an injection",
   })}\n`);
 
   const outcome = await host.inject({
-    operationId: "op-negative",
+    operationId: "op-negative", expectedTurnId: null,
     threadId: server.threadId,
     text: "the real one",
     contentDigest: digestOf("the real one"),
@@ -724,7 +761,7 @@ test("NEGATIVE CONTROL: a marker on a developer record is never read as operator
   })}\n`);
 
   const outcome = await host.inject({
-    operationId: "op-role",
+    operationId: "op-role", expectedTurnId: null,
     threadId: server.threadId,
     text: "forged",
     contentDigest: digestOf("forged"),
@@ -743,7 +780,7 @@ test("an unarticulated transport failure is unverified, never a refusal", async 
   await Bun.sleep(10);
 
   const failure = await host.inject({
-    operationId: "op-lost-answer",
+    operationId: "op-lost-answer", expectedTurnId: null,
     threadId: server.threadId,
     text: "may or may not have landed",
     contentDigest: digestOf("may or may not have landed"),
@@ -762,7 +799,7 @@ test("an articulated JSON-RPC error is a proven refusal", async () => {
   await Bun.sleep(10);
 
   const failure = await host.inject({
-    operationId: "op-articulated",
+    operationId: "op-articulated", expectedTurnId: null,
     threadId: server.threadId,
     text: "refused outright",
     contentDigest: digestOf("refused outright"),
@@ -795,7 +832,7 @@ test("an unreadable transcript refuses before the request, and says so", async (
   appendFileSync(server.rolloutPath, '{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"<!-- llv:structured-user dedup=');
 
   const failure = await host.inject({
-    operationId: "op-unreadable",
+    operationId: "op-unreadable", expectedTurnId: null,
     threadId: server.threadId,
     text: "never issued",
     contentDigest: digestOf("never issued"),
@@ -816,7 +853,7 @@ test("a payload mismatch under the same key refuses before the request", async (
   await Bun.sleep(10);
 
   await host.inject({
-    operationId: "op-mismatch",
+    operationId: "op-mismatch", expectedTurnId: null,
     threadId: server.threadId,
     text: "the original",
     contentDigest: digestOf("the original"),
@@ -824,7 +861,7 @@ test("a payload mismatch under the same key refuses before the request", async (
   const issued = server.requests.filter((request) => request.method === "thread/inject_items").length;
 
   const failure = await host.inject({
-    operationId: "op-mismatch",
+    operationId: "op-mismatch", expectedTurnId: null,
     threadId: server.threadId,
     text: "something else",
     contentDigest: digestOf("something else"),
@@ -847,7 +884,7 @@ test("stdin failure after an injection write cannot be reported as server refusa
     if (String(chunk).includes('"thread/inject_items"')) throw new Error("stdin failed");
     return result;
   }) as typeof server.stdin.write;
-  const failure = await host.inject({ operationId: "stdin-loss", threadId: server.threadId,
+  const failure = await host.inject({ operationId: "stdin-loss", expectedTurnId: null, threadId: server.threadId,
     text: "input", contentDigest: digestOf("input") }).catch((error: unknown) => error);
   expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(1);
   expect(failure).toBeInstanceOf(StructuredInjectError);
@@ -860,7 +897,7 @@ test("writer ownership lost during the canonical read refuses before the injecti
   const host = await startHost(server);
   let checks = 0;
   host.setWriterFence(() => ++checks === 1);
-  const failure = await host.inject({ operationId: "writer-loss", threadId: server.threadId,
+  const failure = await host.inject({ operationId: "writer-loss", expectedTurnId: null, threadId: server.threadId,
     text: "input", contentDigest: digestOf("input") }).catch((error: unknown) => error);
   expect(checks).toBe(2);
   expect(server.requests.filter(r => r.method === "thread/inject_items")).toHaveLength(0);
@@ -869,11 +906,15 @@ test("writer ownership lost during the canonical read refuses before the injecti
   await host.release();
 });
 
-for (const method of ["send", "steer", "inject"] as const) {
-  test(`${method} rechecks writer ownership after asynchronous metadata publication`, async () => {
+for (const [method, change] of [
+  ["send", "writer"], ["steer", "writer"], ["inject", "writer"],
+  ["steer", "successor"], ["inject", "successor"], ["inject", "idle-to-active"],
+] as const) {
+  test(`${method} rechecks ${change} after asynchronous metadata publication`, async () => {
     const server = new InjectAppServer(scratchRoot());
     const host = await startHost(server);
-    if (method === "steer") {
+    const active = method === "steer" || change === "successor";
+    if (active) {
       server.startTurn();
       await new Promise<void>(resolve => setImmediate(resolve));
     }
@@ -890,17 +931,22 @@ for (const method of ["send", "steer", "inject"] as const) {
       return handle;
     });
     const pending = method === "inject"
-      ? host.inject({ operationId: "publication-writer-loss", threadId: server.threadId, text: "input", contentDigest: digestOf("input") })
-      : host[method]({ id: "publication-writer-loss", text: "input" });
+      ? host.inject({ operationId: "publication-writer-loss", expectedTurnId: active ? "turn-1" : null, threadId: server.threadId, text: "input", contentDigest: digestOf("input") })
+      : host[method]({ id: "publication-writer-loss", text: "input", expectedTurnId: method === "steer" ? "turn-1" : null });
     const outcome = pending.catch((error: unknown) => error);
     try {
       await Promise.race([entered, outcome.then(() => { throw new Error("delivery ended before reaching metadata publication"); })]);
       expect(server.requests.filter(request => ["turn/start", "turn/steer", "thread/inject_items"].includes(request.method))).toHaveLength(0);
-      host.setWriterFence(() => false);
+      if (change === "writer") host.setWriterFence(() => false);
+      else {
+        if (active) server.endTurn("turn-1");
+        server.startTurn();
+        await new Promise<void>(resolve => setImmediate(resolve));
+      }
       release();
       const error = await outcome;
       expect(error).toBeInstanceOf(Error);
-      expect((error as Error).message).toContain("stale-generation");
+      expect((error as Error).message).toContain(change === "writer" ? "stale-generation" : "stale-turn");
       expect(server.requests.filter(request => ["turn/start", "turn/steer", "thread/inject_items"].includes(request.method))).toHaveLength(0);
     } finally {
       release();

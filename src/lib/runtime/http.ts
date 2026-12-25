@@ -23,14 +23,15 @@ import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 
-import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
+import { readRuntimeSession, isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { parseRuntimeCommand, parseRuntimeCommandSubject } from "./commands";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
+import { canRecoverIdleCodexSend } from "@/lib/agentState/control";
 import { runtimePresentationReceipt, terminalRetryOperationId, type RuntimeOperationCommand, type RuntimeOperationKind } from "./contracts";
 import { runtimeEventsEnabled, runtimeEventsRolledBack, structuredHostsEnabled, RUNTIME_PLANE_ABSENT } from "./flags";
 import { readEvidence, type Evidence } from "./evidence";
 import { confirmedSend } from "./confirmedSend";
-import { journalVerdict, resolveSendReceipt, runtimeReceiptForSend, SEND_DISCARDED_REASON, sendReceiptFor, type SendReceipt } from "./sendSettlement";
+import { journalVerdict, matchesInputReceipt, resolveSendReceipt, runtimeReceiptForSend, SEND_DISCARDED_REASON, sendReceiptFor, type SendReceipt } from "./sendSettlement";
 import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
@@ -243,7 +244,14 @@ async function dispatchRuntimeCommand(
      never enter the stop. */
   if (kind === "send" || kind === "steer" || kind === "inject") {
     const keyed = parseRuntimeCommandSubject(value);
-    if (keyed) attachments.subject = { conversationId: keyed.conversationId, clientMessageId: keyed.idempotencyKey, kind };
+    if (keyed) {
+      attachments.subject = { conversationId: keyed.conversationId, clientMessageId: keyed.idempotencyKey, kind };
+      /* Claimed the moment the key is known, ahead of every await below (file
+         admission, the session read behind the stale-turn check): a lookup
+         under this key while the first POST is suspended there must answer
+         `unknown`, never `not-executed`. Released in the caller's `finally`. */
+      attachments.releaseAdmission = claimAdmissionInFlight(keyed.conversationId, keyed.idempotencyKey);
+    }
   }
   let command: RuntimeOperationCommand;
   let rawImages: RuntimeImageUpload[] | null = null;
@@ -301,6 +309,33 @@ async function dispatchRuntimeCommand(
     return stopped(NextResponse.json({ error: error instanceof Error ? error.message : "runtime command is invalid" }, { status: 400 }),
       "intake", "command-invalid");
   }
+  // Check the click before staging attachments or reserving a new key. A
+  // replay still belongs to the original admission, even after its turn ends.
+  const client = dependencies.client();
+  if (command.kind === "inject" || command.kind === "steer" || (command.kind === "send"
+    && (command.policy === "idle-only" || command.policy === "replace-turn" || command.policy === "steer-if-active"
+      || (operatorBrowserRequest(request) && (!command.policy || command.policy === "interrupt-active"))))) {
+    const refuseTarget = () => stopped(NextResponse.json({ error: "stale-turn", delivery: "refused" }, { status: 409 }),
+      "intake", "command-invalid");
+    if (command.kind === "inject" && command.turnId === undefined) return refuseTarget();
+    if (client && priorSubmission(dependencies, command.conversationId, command.idempotencyKey) === "not-executed") {
+      let session;
+      try { session = await readRuntimeSession(client, { conversationId: command.conversationId }); }
+      catch { session = null; }
+      const specific = command.kind === "inject" || command.policy === "idle-only" || command.policy === "replace-turn";
+      const recoverIdle = command.kind === "send" && command.policy === "idle-only" && command.turnId === null
+        && canRecoverIdleCodexSend(session);
+      if (!recoverIdle && (specific || session?.sessionKey.engine === "codex")) {
+        const idle = command.turnId === null && (command.kind === "inject" || command.policy === "idle-only");
+        if (!session || session.host !== "hosted" || session.sessionKey.engine !== "codex"
+          || (idle ? session.turn !== "idle" || session.activeTurnId !== null
+            : !command.turnId || session.turn !== "running" || session.activeTurnId !== command.turnId)
+          || (command.kind === "send" && (!command.policy || command.policy === "interrupt-active"))
+          || (command.kind === "inject" && !session.capabilities.inject)
+          || (!idle && command.policy !== "replace-turn" && !session.capabilities.steer)) return refuseTarget();
+      }
+    }
+  }
   /* A teammate names a stored picture only when a message brought it into a
      project they reach. Refs this route derived from inline bytes (`rawImages`)
      are the caller's own. Either way the pictures now belong to this
@@ -321,7 +356,7 @@ async function dispatchRuntimeCommand(
      window in which the record says nothing and means nothing. Released in the
      caller's `finally`, whatever this request does next. */
   if (command.kind === "send" || command.kind === "steer" || command.kind === "inject") {
-    attachments.releaseAdmission = claimAdmissionInFlight(command.conversationId, command.idempotencyKey);
+    if (!attachments.releaseAdmission) attachments.releaseAdmission = claimAdmissionInFlight(command.conversationId, command.idempotencyKey);
     attachments.subject = { conversationId: command.conversationId, clientMessageId: command.idempotencyKey, kind: command.kind };
   }
   /* Nothing has been handed to admission or to the host until this moves:
@@ -352,7 +387,6 @@ async function dispatchRuntimeCommand(
         "intake", "inbox-unavailable");
     }
   }
-  const client = dependencies.client();
   try {
     if (["send", "steer", "inject", "answer"].includes(command.kind)) {
       admitConversationMember(person, command.conversationId);
@@ -685,6 +719,12 @@ export async function handleRuntimeOperationQuery(
          record is projected from it, so the two cannot disagree about it. An
          open one can, which is exactly the case the unreadable record has to
          stop. */
+      // A second journal read must not undo the identity check that left
+      // settlement open. The caller can keep checking the same operation.
+      if (result && send?.turnId && journalVerdict(result.receipt.status, result.receipt.reason)?.state === "delivered"
+        && !matchesInputReceipt(send.turnId, send, result)) {
+        return NextResponse.json({ operationId, delivery: "uncertain", retryable: true }, { status: 503 });
+      }
       if (result && (settlement.readable || journalVerdict(result.receipt.status, result.receipt.reason))) {
         return NextResponse.json({
           operationId: result.operationId,
@@ -699,6 +739,9 @@ export async function handleRuntimeOperationQuery(
   }
   /* The journal could not answer. The durable delivery record still can, and
      for an accepted send that is the whole point of settling it there. */
+  if (send?.kind === "inject") {
+    return NextResponse.json({ operationId, delivery: "uncertain", retryable: true }, { status: 503 });
+  }
   if (send) return NextResponse.json({ operationId, receipt: runtimeReceiptForSend(send), send, ...explained });
   if (!settlement.readable) {
     /* Neither store gave a usable answer, and one of them was never read. That

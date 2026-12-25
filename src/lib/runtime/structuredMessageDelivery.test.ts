@@ -1180,7 +1180,7 @@ test.each(["delivered", "failed"] as const)("same-key injection replay returns i
   const idempotencyKey = `terminal-injection-key-${status}`;
   const text = "terminal synthetic context";
   const held = registry.holdDelivery(conversation.id, text, idempotencyKey, "text", [], null,
-    { operationId, kind: "inject" });
+    { operationId, kind: "inject", turnId: null });
   registry.beginDeliveryAttempt(held.id, conversation.generations.at(-1)!.id);
   const journal = new RuntimeJournal(path.join(sandbox, `${operationId}.sqlite`), { structuredHosts: true });
   journal.append({ scope: { type: "session", id: conversation.id }, kind: "session-status", payload: {
@@ -1189,7 +1189,7 @@ test.each(["delivered", "failed"] as const)("same-key injection replay returns i
     hostKind: "codex-app-server", host: "hosted", turn: "idle", provenance: "structured",
     writerClaim: "synthetic-writer", capabilities: { inject: true },
   } });
-  const admitted = journal.executeOperation({ kind: "inject", operationId, conversationId: conversation.id,
+  const admitted = journal.executeOperation({ kind: "inject", turnId: null, operationId, conversationId: conversation.id,
     idempotencyKey, text, contentDigest: structuredContentDigest({ text, images: [] }) });
   expect(admitted.receipt.status).toBe("queued");
   journal.transitionOperation(operationId, "delivering", { reason: "delivering-owner:synthetic-executor@synthetic-writer" });
@@ -1202,7 +1202,7 @@ test.each(["delivered", "failed"] as const)("same-key injection replay returns i
   } as unknown as RuntimeHostClient;
   try {
     const result = await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
-      clientMessageId: idempotencyKey, operationId, kind: "inject", text }, {
+      clientMessageId: idempotencyKey, operationId, kind: "inject", turnId: null, text }, {
       enabled: () => true, client: () => client, registry: () => registry,
       injectionAck: async () => { throw new Error("terminal journal evidence must answer before a writer wait"); },
       kick: () => {},
@@ -1214,7 +1214,7 @@ test.each(["delivered", "failed"] as const)("same-key injection replay returns i
         error: "synthetic refusal", receipt: terminal.receipt });
     }
     expect(registry.pendingDeliveries(conversation.id)).toMatchObject([{ state: "delivery-uncertain" }]);
-    expect(journal.executeOperation({ kind: "inject", operationId: admitted.operationId, conversationId: conversation.id,
+    expect(journal.executeOperation({ kind: "inject", turnId: null, operationId: admitted.operationId, conversationId: conversation.id,
       idempotencyKey, text, contentDigest: structuredContentDigest({ text, images: [] }) }).replayed).toBe(true);
   } finally { journal.close(); }
 });
@@ -1637,7 +1637,7 @@ test("structured ownership recovery revokes startup-failure fallback authorizati
   )).toMatchObject({ ok: false, structured: true, status: 503 });
 });
 
-test("dead structured composer send is durable before recovery and delivers after claim", async () => {
+test.each([false, true])("dead structured composer send is durable before recovery and delivers after claim (idle fence %s)", async idleFence => {
   const { registry, conversation } = registryWithConversation();
   const deadSnapshot = snapshot(conversation.id);
   deadSnapshot.sessions[0] = { ...deadSnapshot.sessions[0]!, host: "dead" };
@@ -1645,7 +1645,7 @@ test("dead structured composer send is durable before recovery and delivers afte
   let durableBeforeRecovery = false;
   const commands: unknown[] = [];
   const client = {
-    readSession: sessionReader(async () => deadSnapshot),
+    readSession: sessionReader(async () => recovered ? snapshot(conversation.id) : deadSnapshot),
     command: async (command: {
       kind: "send";
       operationId?: string;
@@ -1677,6 +1677,7 @@ test("dead structured composer send is durable before recovery and delivers afte
       path: artifactPath,
       conversationId: conversation.id,
       clientMessageId: "recovered-message-one",
+      ...(idleFence ? { kind: "send" as const, policy: "idle-only" as const, turnId: null } : {}),
       text: "continue after host loss",
       hasImages: false,
     },
@@ -1698,6 +1699,7 @@ test("dead structured composer send is durable before recovery and delivers afte
   expect(durableBeforeRecovery).toBe(true);
   expect(recovered).toBe(true);
   expect(commands).toHaveLength(1);
+  if (idleFence) expect(commands[0]).toMatchObject({ kind: "send", policy: "idle-only", turnId: null });
   expect(result).toMatchObject({
     ok: true,
     structured: true,
@@ -1708,7 +1710,7 @@ test("dead structured composer send is durable before recovery and delivers afte
   });
 });
 
-test("a send resumes a reclaimed conversation after reserving the instruction and delivers it once", async () => {
+test.each([false, true])("a reclaimed conversation reserves before recovery and delivers once (idle fence %s)", async idleFence => {
   const { registry, conversation } = registryWithConversation();
   const generation = conversation.generations.at(-1)!;
   registry.upsert({
@@ -1738,11 +1740,13 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
   let durableBeforeRecovery = false;
   let recoveryCalls = 0;
   let drainRequests = 0;
+  const reclaimed = snapshot(conversation.id);
+  if (idleFence) {
+    reclaimed.sessions[0] = { ...reclaimed.sessions[0]!, host: "unhosted", hostKind: "unhosted", turn: "unknown" };
+  } else reclaimed.sessions = [];
   const commands: Array<{ operationId: string; idempotencyKey: string; text: string }> = [];
   const client = {
-    readSession: sessionReader(async () => recovered
-      ? snapshot(conversation.id)
-      : { ...snapshot(conversation.id), sessions: [] }),
+    readSession: sessionReader(async () => recovered ? snapshot(conversation.id) : reclaimed),
     command: async (command: { operationId: string; idempotencyKey: string; text: string }) => {
       commands.push(command);
       return {
@@ -1780,6 +1784,7 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
     path: artifactPath,
     conversationId: conversation.id,
     clientMessageId: "reclaimed-host-message",
+    ...(idleFence ? { kind: "send" as const, policy: "idle-only" as const, turnId: null } : {}),
     text: "continue after the host was reclaimed",
     hasImages: false,
   }, {
@@ -1828,6 +1833,7 @@ test("a send resumes a reclaimed conversation after reserving the instruction an
 
   expect(delivered).toBe("delivered");
   expect(commands).toHaveLength(1);
+  if (idleFence) expect(commands[0]).toMatchObject({ kind: "send", policy: "idle-only", turnId: null });
   expect(commands[0]).toMatchObject({
     operationId: reservation.command.operationId,
     idempotencyKey: "reclaimed-host-message",
@@ -3397,9 +3403,13 @@ test("an injection a switch overtook between preflight and its reservation is re
         return originalWrite(correlation, write as never, correlate);
       }) as AgentRegistry["deliveryWrite"];
       const send = (text = "context the switch overtook") => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, clientMessageId: "overtaken-injection",
-        kind: "inject", text }, {
+        kind: "inject", turnId: null, text }, {
         enabled: () => true, registry: () => registry, progress, kick: () => {}, requestMigrationTick: () => {},
-        client: () => ({ readSession: sessionReader(async () => snapshot(conversation.id)),
+        client: () => ({ readSession: sessionReader(async () => {
+          const state = snapshot(conversation.id);
+          state.sessions[0]!.capabilities.inject = true;
+          return state;
+        }),
           command: async () => { commands += 1; throw new Error("nothing may be commanded"); } }) as unknown as RuntimeHostClient,
       } as never);
       const result = await send();
@@ -3517,6 +3527,77 @@ test.each([
     registry.close();
   }
 });
+
+test("a targeted message resent after its turn moved names the standing operation, and a new one is refused", async () => {
+  const { registry, conversation } = registryWithConversation();
+  recordStructuredOwner(registry, conversation);
+  const text = "words already on their way";
+  const original = registry.holdDelivery(conversation.id, text, "targeted-send", "text", [], structuredContentDigest({ text, images: [] }),
+    { kind: "send", policy: "idle-only", turnId: null });
+  registry.beginDeliveryAttempt(original.id, conversation.generations.at(-1)!.id);
+  const running = snapshot(conversation.id);
+  running.sessions[0]!.turn = "running";
+  running.sessions[0]!.activeTurnId = "turn-next";
+  let commands = 0;
+  const send = (clientMessageId: string) => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+    clientMessageId, kind: "send", policy: "idle-only", turnId: null, text }, {
+    enabled: () => true, registry: () => registry, progress: new DeliveryProgressStore(null), kick: () => {}, requestMigrationTick: () => {},
+    client: () => ({ readSession: sessionReader(async () => running),
+      command: async () => { commands += 1; throw new Error("nothing may be commanded"); } }) as unknown as RuntimeHostClient,
+  } as never);
+  try {
+    expect(await send("targeted-send")).toMatchObject({ ok: false, status: 503, operationId: original.command.operationId, transportUncertain: true });
+    const fresh = await send("another-send");
+    expect(fresh).toMatchObject({ ok: false, status: 409, error: "stale-turn" });
+    expect(fresh).not.toHaveProperty("operationId");
+    expect(commands).toBe(0);
+    expect(Object.keys(registry.snapshot().heldDeliveries)).toEqual([original.id]);
+  } finally {
+    registry.close();
+  }
+});
+
+const lostHosts = {
+  "the session is gone": () => ({ readSession: sessionReader(async () => ({ ...snapshot(conversationId), sessions: [] })) }),
+  "the session cannot be read": () => ({ readSession: sessionReader(async () => { throw new Error("runtime socket timed out"); }) }),
+  "the runtime host is unreachable": () => null,
+} as const;
+test.each(Object.keys(lostHosts).flatMap(host => ([
+  { kind: "send", policy: "idle-only", turnId: null },
+  { kind: "send", policy: "steer-if-active", turnId: "turn-chosen" },
+  { kind: "inject", turnId: "turn-chosen" },
+] as const).flatMap(command => (["pending", "delivered", "failed"] as const).map(state => [host as keyof typeof lostHosts, command, state] as const))))(
+  "when %s, a resend of %j whose original is %s names that original and sends nothing", async (host, command, state) => {
+    const { registry, conversation } = registryWithConversation();
+    recordStructuredOwner(registry, conversation);
+    const text = "words already handed over";
+    const target = { ...command, origin: { kind: "operator" as const } };
+    const original = registry.holdDelivery(conversation.id, text, "kept-key", "text", [], structuredContentDigest({ text, images: [] }), target);
+    registry.beginDeliveryAttempt(original.id, conversation.generations.at(-1)!.id);
+    if (state !== "pending") registry.recordDeliveryOutcome(original.id, state, state === "failed" ? "the writer refused it" : undefined);
+    let commands = 0;
+    const send = (clientMessageId: string, words = text) => enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id,
+      clientMessageId, ...target, text: words }, {
+      enabled: () => true, registry: () => registry, progress: null, kick: () => {}, requestMigrationTick: () => {},
+      client: () => { const client = lostHosts[host](); return client && { ...client,
+        command: async () => { commands += 1; throw new Error("nothing may be commanded"); } } as unknown as RuntimeHostClient; },
+    });
+    try {
+      const again = await send("kept-key");
+      expect(again).toMatchObject({ operationId: original.command.operationId, ...(state === "delivered" ? { ok: true, outcome: "delivered" }
+        : state === "failed" ? { ok: false, status: 409, error: "the writer refused it" }
+          : { ok: false, status: 503, transportUncertain: true }) });
+      expect(again).not.toHaveProperty("admission");
+      expect(await send("kept-key", "other words")).toMatchObject({ ok: false, status: 409, error: expect.stringContaining("already reserved") });
+      const fresh = await send("new-key");
+      expect(fresh).toMatchObject({ ok: false, admission: "refused" });
+      expect(fresh).not.toHaveProperty("operationId");
+      expect(commands).toBe(0);
+      expect(Object.keys(registry.snapshot().heldDeliveries)).toEqual([original.id]);
+    } finally {
+      registry.close();
+    }
+  });
 
 test("held delivery stays uncertain during a transient structured snapshot failure", async () => {
   const client = {
@@ -5513,6 +5594,35 @@ test.each([["a first commit", false], ["a replay", true]] as const)("only a newl
     expect(await enqueueStructuredMessage(request, { enabled: () => true, registry: () => registry, client: () => client,
       kick: fresh => { wakes.push(fresh); } })).toMatchObject({ ok: true, outcome: "queued" });
     expect(wakes).toEqual(replayed ? [undefined] : [true]);
+  } finally { journal.close(); }
+});
+
+
+test.each(["idle", "running"] as const)("operator words with no named action are admitted to a Codex conversation that is %s and never end its turn", async turn => {
+  const { registry, conversation } = registryWithConversation();
+  recordStructuredOwner(registry, conversation);
+  const journal = new RuntimeJournal(":memory:", { structuredHosts: true });
+  const activeTurnId = turn === "running" ? "turn-live" : null;
+  journal.append({ scope: `session:${conversation.id}`, kind: "session-status", payload: {
+    conversationId: conversation.id, sessionKey: { engine: "codex", sessionId: conversation.generations.at(-1)!.id },
+    hostKind: "codex-app-server", host: "hosted", turn, activeTurnId, capabilities: { steer: true, inject: true },
+  } });
+  const client = {
+    readSession: sessionReader(async () => {
+      const state = snapshot(conversation.id);
+      Object.assign(state.sessions[0]!, { turn, activeTurnId });
+      return state;
+    }),
+    command: async (command: Parameters<RuntimeHostClient["command"]>[0]) => journal.executeOperation(command),
+  } as RuntimeHostClient;
+  const operationId = `spawn_message_operator-${turn}`;
+  try {
+    // A launch's first message, a task sent to an agent and a message to a seat all arrive this way.
+    expect(await enqueueStructuredMessage({ path: artifactPath, conversationId: conversation.id, operationId, clientMessageId: operationId,
+      text: "synthetic first message", origin: { kind: "operator" } },
+    { enabled: () => true, registry: () => registry, client: () => client, kick: () => {} })).toMatchObject({ ok: true, outcome: "queued" });
+    expect(journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(journal.effectBatch(10)[0]?.payload).toMatchObject({ policy: "queue" });
   } finally { journal.close(); }
 });
 

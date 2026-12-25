@@ -1464,7 +1464,7 @@ test("a kill cancels an automatic delivery retry and fails the send retryably", 
     path: artifactPath,
     accountId: "kill-auto-retry-account",
     launchProfile: profile,
-    turn: { state: "busy", source: "assistant", terminalAt: null },
+    turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-14T12:00:00.000Z",
   }]);
   const conversationId = Object.keys(registry.snapshot().conversations)[0]! as `conversation_${string}`;
@@ -1484,7 +1484,7 @@ test("a kill cancels an automatic delivery retry and fails the send retryably", 
       eventCursor: 0,
       protocolVersion: "fake-v1",
       writerClaimEpoch: 0,
-      activeTurnRef: "turn:kill-auto-retry",
+      activeTurnRef: null,
       pendingAttention: [],
       activeFlags: [],
     },
@@ -1516,14 +1516,14 @@ test("a kill cancels an automatic delivery retry and fails the send retryably", 
     answer: async () => {},
     interrupt: async () => {},
     health: async () => ({
-      status: released ? "unhosted" as const : "active" as const,
+      status: released ? "unhosted" as const : "idle" as const,
       sessionKey: sessionId,
       endpoint: "fake:kill-auto-retry-host",
       pid: ownedProcess.identity.pid,
       processStartIdentity: ownedProcess.identity.startIdentity,
       eventCursor: 0,
       protocolVersion: "fake-v1",
-      activeTurnRef: released ? null : "turn:kill-auto-retry",
+      activeTurnRef: null,
       pendingAttention: [],
       activeFlags: [],
       account: null,
@@ -1578,8 +1578,8 @@ test("a kill cancels an automatic delivery retry and fails the send retryably", 
       operationId: sendOperationId,
       idempotencyKey: sendOperationId,
       conversationId,
-      text: "keep this queued while the host is busy",
-      policy: "steer-if-active",
+      text: "keep this queued after the thread read times out",
+      policy: "idle-only", turnId: null,
     });
 
     // Match the route's fresh-admission kick.
@@ -2381,6 +2381,7 @@ test("an explicit steer keeps its admission turn fence through unavailable-host 
   const admitted = journal.executeOperation({
     kind: "steer",
     operationId: "operation-steer",
+    turnId: "turn-old",
     idempotencyKey: "message-steer",
     conversationId: "conversation-steer",
     text: "amend the active turn",
@@ -2459,7 +2460,7 @@ test("a failed idle send retry keeps its null turn fence when another turn start
     idempotencyKey: "message-idle-retry",
     conversationId: "conversation-idle-retry",
     text: "start from the idle turn",
-    policy: "steer-if-active",
+    policy: "idle-only", turnId: null,
   });
   journal.transitionOperation("operation-idle-retry", "delivering", { turnId: null });
   journal.transitionOperation("operation-idle-retry", "failed", { reason: "engine write failed" });
@@ -2494,7 +2495,7 @@ test("a failed idle send retry keeps its null turn fence when another turn start
 
   await new StructuredDeliveryQueue(journalPort(journal), () => activeHost).drain();
 
-  expect(expectedTurns).toEqual([null]);
+  expect(expectedTurns).toEqual([]);
   expect(journal.operationResult("operation-idle-retry")?.receipt).toMatchObject({
     status: "failed",
     turnId: null,

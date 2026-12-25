@@ -16,7 +16,7 @@ const { CodexAppServerHost } = await import("@/lib/runtime/codexAppServerHost");
 const { ClaudeStreamBrokerHost } = await import("@/lib/runtime/claudeStreamBrokerHost");
 const { leaveLessons, recordLessonRequest } = await import("./roleStore");
 const { stageMemoryForLaunch } = await import("./roleStage");
-const { learnedRulesForLaunchProfile, sweepOldLearnedRulesFiles, LEARNED_RULES_MAX_BYTES } = await import("./roleLaunch");
+const { learnedRulesForLaunchProfile, sweepOldLearnedRulesFiles } = await import("./roleLaunch");
 const { engineMemoryVersion, memoryDeliveries } = await import("./deliveryLedger");
 const { renderLearnedRules } = await import("./roleRender");
 const ownership = await import("@/lib/stateOwnership");
@@ -192,6 +192,7 @@ test("an unreadable store logs the failure and starts without rules", async () =
   } finally { process.env.LLV_STATE_DIR = previous; warn.mockRestore(); }
 });
 
+const LEARNED_RULES_MAX_BYTES = 120_000;
 test("the byte ceiling omits whole lowest-ranked lines and creates no files", () => {
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {

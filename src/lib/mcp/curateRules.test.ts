@@ -1,6 +1,7 @@
 import { ownFixtureChild, reapFixtureChildren } from "./ownedFixtureChildren";
 import { awaitFixtureFile } from "./fixtureBarrier";
-import { ROLE_MEMORY_BOUND } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUNDS } from "@/lib/memory/roleTypes";
+import { scopeBound } from "@/lib/memory/roleScopes";
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { afterEach, beforeEach, expect, test, spyOn, setSystemTime } from "bun:test";
 import fs from "node:fs";
@@ -19,6 +20,7 @@ import { productionDomainDependencies, viewerMcpBindings, viewerMcpToolPolicy } 
 import { createMcpToolService, MemoryMcpReceiptStore, McpToolTimingAggregate, requestDigest, TOOL_INPUT_SCHEMAS } from "./server";
 import type { ViewerMcpDomainDependencies } from "./bindings";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 let root: string, previous: string | undefined;
 beforeEach(() => { previous = process.env.LLV_STATE_DIR; root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-curate-mcp-")); process.env.LLV_STATE_DIR = root; });
@@ -114,6 +116,13 @@ test("curate_rules rewrites a working script-naming rule, refuses a file stateme
   expect(await call({ clientRequestId: "script-working-rewrite", action: "apply", scopes: [{ scope, revision: 1, order: [id] }],
     rewrite: [{ id, rule: rewritten, note: "Keep the executable procedure as a working rule." }] })).toMatchObject({ ok: true, counts: { rewritten: 1 } });
   expect(await read()).toMatchObject({ ok: true, revision: 2, rules: [{ id, rule: rewritten }] });
+
+  const layered = (requestId: string, layer: unknown) => call({ clientRequestId: requestId, action: "apply", scopes: [{ scope, revision: 2, order: [id] }], layer: [layer] });
+  // A project scope holds no principles, and no parent exists yet.
+  expect(await layered("layer-principle", { id, layer: "principle" })).toMatchObject({ ok: false, details: { code: "CURATE_LAYER" } });
+  expect(await layered("layer-parent", { id, layer: "practice", parent: "r_ffffffffffffffff" })).toMatchObject({ ok: false, details: { code: "CURATE_LAYER" } });
+  expect(await layered("layer-specific", { id, layer: "specific" })).toMatchObject({ ok: true });
+  expect(await read()).toMatchObject({ ok: true, revision: 3, holdsPrinciples: false, principles: [], rules: [{ id, rule: rewritten, layer: "specific" }] });
 });
 
 test("MCP schema keeps read and apply fields separate and requires widening notes at apply", () => {
@@ -125,6 +134,8 @@ test("MCP schema keeps read and apply fields separate and requires widening note
   const scopes = [{ scope: "role:fixture:builder", revision: 1, order: [] }];
   expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, move: [{ id: "rule-one", to: "role:*:builder" }] }).success).toBe(false);
   expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, move: [{ id: "rule-one", to: "role:*:builder", note: "Builders in every project use this." }] }).success).toBe(true);
+  expect(schema.safeParse({ clientRequestId: "fixture", action: "read", layer: [{ id: "rule-one", layer: "practice" }] }).success).toBe(false);
+  expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, layer: [{ id: "rule-one", layer: "rule" }] }).success).toBe(false);
 });
 
 test("the real import binding refreshes known values through the worker and operator Undo is durable and replayable", async () => {
@@ -281,7 +292,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
   const viewSource = await import("@/lib/memory/roleViewSource");
   const at = new Date(CUSTODY_NOW).toISOString();
   const archiveIds = Array.from({ length: 1_261 }, (_, i) => `r_archive-${String(i).padStart(4, "0")}`);
-  const extraActive = Array.from({ length: 57 }, (_, i) => `r_active-${String(i).padStart(2, "0")}`);
+  const extraActive = Array.from({ length: 67 }, (_, i) => `r_active-${String(i).padStart(2, "0")}`);
   const baseRule = {
     kind: "rule" as const, rule: "Read the current scope before applying the recorded change. ".repeat(5).trim(),
     why: "The scope revision records the evidence used to authorize the change.", hints: [], createdAt: at, changedAt: at,
@@ -299,7 +310,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
     const started = performance.now();
     const inventory = await f.call({ action: "read", clientRequestId: "large-inventory" });
     const listed = (inventory.scopes as Array<{ scope: string; chars: number; revision: number }>).find(row => row.scope === f.scope)!;
-    expect(listed).toMatchObject({ revision: 1, active: 58, left: archiveIds.length, bound: ROLE_MEMORY_BOUND });
+    expect(listed).toMatchObject({ revision: 1, active: 68, left: archiveIds.length, bound: ROLE_MEMORY_BOUND });
     expect(listed.chars).toBeGreaterThan(ROLE_MEMORY_BOUND);
     expect(inventory.budgetSweep).toContainEqual({ scope: f.scope, candidates: 64 });
 
@@ -373,7 +384,7 @@ test("SDK curator reads a live-sized backlog of budget archives at a deliberate 
       restore: [restored],
       reviewArchive: candidates.slice(1).map(id => ({ id, reason: "stale", note: "The earlier procedure has been retired." })),
     })).toMatchObject({ ok: true, disposition: "committed", revisions: [{ scope: f.scope, input: 1, result: 2 }],
-      counts: { calls: 1, archived: 18, restored: 1 } });
+      counts: { calls: 1, archived: 28, restored: 1 } });
     const revised = await read("large-revised");
     expect(revised).toMatchObject({ ok: true, revision: 2 });
     expect(Number(revised.chars)).toBeLessThanOrEqual(ROLE_MEMORY_BOUND);
@@ -610,10 +621,10 @@ test("SDK accepts four feasible scopes above the advisory aggregate and refuses 
     let aggregate = 0;
     for (const [index, scope] of scopes.entries()) {
       const read = await f.call({ action: "read", scope, clientRequestId: `aggregate-read-${index}` });
-      expect(read).toMatchObject({ ok: true, bound: ROLE_MEMORY_BOUND });
+      expect(read).toMatchObject({ ok: true, bound: scopeBound(scope) });
       const rule = roleMemoryCollection()!.get(`r:${ids[index]}`);
       if (rule?.kind !== "rule") throw Error("missing aggregate rule");
-      expect(scopeChars([rule])).toBeLessThan(ROLE_MEMORY_BOUND);
+      expect(scopeChars([rule])).toBeLessThan(scopeBound(scope));
       aggregate += Buffer.byteLength(rule.rule);
     }
     expect(aggregate).toBeGreaterThan(16_000);

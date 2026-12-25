@@ -206,7 +206,7 @@ function prototypeHidden(reviewId: string, taskId: string | null): boolean {
     qualifies and Legatus has not set a deadline yet. */
 export function formTimerView(round: PrototypeReviewRound, task: BoardTask | null, record?: FormDeadline | null,
   environment?: { switchOn: boolean; legatus: boolean; hidden?: (reviewId: string, taskId: string | null) => boolean }): FormTimerView | undefined {
-  if (round.decision) return undefined;
+  if (round.decision || round.supersededBy) return undefined;
   if ((environment && (!environment.switchOn || !environment.legatus))
     || !formTimerEligibility(round, task, environment, environment?.hidden).ok) return { state: "operator-only" };
   if (record === undefined) record = readFormDeadline(round.id);

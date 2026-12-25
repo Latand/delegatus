@@ -580,7 +580,7 @@ const evidence = {
     if (!body) return Promise.resolve();
     evidence.contextReceipts = [{
       operationId: `operation-inject-${evidence.injects.length}`, idempotencyKey: body.idempotencyKey, conversationId: body.conversationId,
-      kind: "inject", status, ...(reason ? { reason } : {}), at: new Date().toISOString(), revision: evidence.contextReceipts.length + 2,
+      kind: "inject", turnId: body.turnId, status, ...(reason ? { reason } : {}), at: new Date().toISOString(), revision: evidence.contextReceipts.length + 2,
     }];
     return getRuntimeBus().refresh();
   },
@@ -1981,12 +1981,30 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     }
     return json({ seat: null, pending: null, exists: true });
   }
+  if (CONTEXT_MODE === "lost-answer" && url.pathname === "/api/runtime/operations/context-uncertain") {
+    const saved = sessionStorage.getItem("context-uncertain-request");
+    if (method !== "GET" || !saved || !sessionStorage.getItem("context-uncertain-ready")) {
+      return json({ delivery: "uncertain" }, 503);
+    }
+    const original = JSON.parse(saved);
+    sessionStorage.setItem("context-uncertain-read", original.idempotencyKey);
+    return json({ operationId: "context-uncertain", receipt: {
+      operationId: "context-uncertain", idempotencyKey: original.idempotencyKey, conversationId: original.conversationId,
+      kind: "inject", turnId: original.turnId, status: "delivered", at: new Date().toISOString(), revision: 3,
+    } });
+  }
   if (CONTEXT_MODE !== null && url.pathname === "/api/runtime/inject") {
     const body = JSON.parse(String(init?.body));
     evidence.injects.push(body);
+    if (CONTEXT_MODE === "lost-answer") {
+      const count = Number(sessionStorage.getItem("context-uncertain-count") ?? "0");
+      sessionStorage.setItem("context-uncertain-count", String(count + 1));
+      sessionStorage.setItem("context-uncertain-request", JSON.stringify(body));
+      return json({ operationId: "context-uncertain", delivery: "uncertain" }, 503);
+    }
     const operationId = `operation-inject-${evidence.injects.length}`;
     return json({ operationId, receipt: {
-      operationId, idempotencyKey: body.idempotencyKey, conversationId: body.conversationId, kind: "inject",
+      operationId, idempotencyKey: body.idempotencyKey, conversationId: body.conversationId, kind: "inject", turnId: body.turnId,
       status: "delivering", at: new Date().toISOString(), revision: 1,
     } }, 202);
   }

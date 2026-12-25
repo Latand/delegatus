@@ -8064,7 +8064,7 @@ describe("fast TTS live latency", () => {
  */
 type ContextEvidence = {
   contextTurn: string;
-  injects: Array<{ text?: string }>;
+  injects: Array<{ text?: string; turnId?: string }>;
   sends: unknown[];
   injectsEchoed: number;
   setContextTurn(turn: "idle" | "running"): Promise<void>;
@@ -8098,6 +8098,16 @@ const toggleReading = async (page: Page, phone: boolean, keepOpen = false) => {
   if (phone && !keepOpen) { await page.locator("[data-runtime-sheet-close]").last().tap(); await button.waitFor({ state: "detached" }); }
   return reading;
 };
+const closeNextMessage = async (page: Page) => {
+  await page.locator("[data-runtime-sheet-close]").last().tap();
+  await page.locator("[data-runtime-sheet-close]").first().waitFor({ state: "detached" });
+};
+/** Presses the Context choice where this screen has it. */
+const pressContext = async (page: Page, phone: boolean) => {
+  if (phone) await page.locator("[data-mobile2-composer] .fld-model").tap();
+  await contextChoice(page, phone).click();
+  if (phone) await closeNextMessage(page);
+};
 const waitForMode = async (page: Page, want: string, timeoutMs: number) => {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
@@ -8115,6 +8125,8 @@ browserTest("composer context mode: the toggle, auto switching and the context r
   const readings: Array<Record<string, unknown>> = [];
   const combos = [
     { width: 390, locale: "en", scheme: "dark" }, { width: 390, locale: "uk", scheme: "dark" }, { width: 390, locale: "en", scheme: "light" },
+    { width: 390, locale: "uk", scheme: "light" },
+    { width: 1440, locale: "en", scheme: "light" }, { width: 1440, locale: "uk", scheme: "light" },
     { width: 1440, locale: "en", scheme: "dark" }, { width: 1440, locale: "uk", scheme: "dark" },
   ] as const;
   try {
@@ -8141,7 +8153,38 @@ browserTest("composer context mode: the toggle, auto switching and the context r
         if (phone) expect((reading.idle as { height: number }).height).toBeGreaterThanOrEqual(44);
         await page.screenshot({ path: path.join(out, `${tag}-1-idle.png`) });
 
-        /* 2: the turn starts; off at +300 ms, on by +700 ms, dashed box. */
+        const toggleAuto = async (before: boolean) => {
+          /* The desktop has the setting in «⋯» of the field, the phone in the sheet of the next message. */
+          await page.locator(phone ? "[data-mobile2-composer] .fld-model" : "[data-composer-more-actions]:visible").click();
+          const item = phone ? page.locator('[role="dialog"] [data-delivery="context-auto"]')
+            : page.getByRole("menuitemcheckbox", { name: text("composer.context.auto") });
+          await item.waitFor();
+          expect(await item.getAttribute("aria-checked")).toBe(String(before));
+          await item.click();
+          if (phone) await closeNextMessage(page);
+          else await page.keyboard.press("Escape");
+        };
+        await contextHook(page, "running");
+        await page.waitForTimeout(700);
+        expect(await composerMode(page)).toBe("normal");
+        await input.fill("Keep the draft.");
+        await input.press("Enter");
+        await page.getByText(text("composer.context.chooseAction")).first().waitFor({ timeout: 3000 });
+        expect(await input.inputValue()).toBe("Keep the draft.");
+        reading.clean = await page.evaluate(() => {
+          const hook = (window as unknown as { evidence: ContextEvidence }).evidence;
+          return { injects: hook.injects.length, sends: hook.sends.length };
+        });
+        expect(reading.clean).toEqual({ injects: 0, sends: 0 });
+        await page.screenshot({ path: path.join(out, `${tag}-clean.png`) });
+        await toggleAuto(false);
+        await input.fill("");
+        await contextHook(page, "idle");
+        await page.reload();
+        await input.waitFor();
+        await page.waitForTimeout(600);
+
+        /* 2: the turn starts after opting in and reloading. */
         const started = Date.now();
         await contextHook(page, "running");
         await page.waitForTimeout(Math.max(0, 300 - (Date.now() - started)));
@@ -8196,8 +8239,9 @@ browserTest("composer context mode: the toggle, auto switching and the context r
         await page.waitForSelector('[data-message-intent="context"][data-outbox-state="delivering"]', { timeout: 500 });
         const posted = await page.evaluate(() => {
           const hook = (window as unknown as { evidence: ContextEvidence }).evidence;
-          return { injects: hook.injects.map((body) => body.text), sends: hook.sends.length };
+          return { targets: hook.injects.map(body => body.turnId), injects: hook.injects.map((body) => body.text), sends: hook.sends.length };
         });
+        expect(posted.targets).toEqual(["turn-1"]);
         expect(posted.injects).toEqual([line]);
         expect(posted.sends).toBe(0);
         reading.enter = { ...posted, chip: await page.locator("[data-message-context-chip]").first().innerText() };
@@ -8285,6 +8329,50 @@ browserTest("composer context mode: the toggle, auto switching and the context r
           expect(geometry.smallest).toBeGreaterThanOrEqual(44);
           if (geometry.pillWidth !== null) expect(geometry.pillWidth).toBeGreaterThanOrEqual(60);
         } else if (geometry.sameLine !== null) expect(geometry.sameLine).toBe(true);
+        await input.fill("Change the preference.");
+        await toggleAuto(true);
+        expect(await composerMode(page)).toBe("context");
+        await input.fill("");
+        await pressContext(page, phone);
+        await page.reload();
+        await input.waitFor();
+        await contextHook(page, "running");
+        await page.waitForTimeout(700);
+        reading.optedOutAfterReload = await composerMode(page);
+        expect(reading.optedOutAfterReload).toBe("normal");
+        await page.screenshot({ path: path.join(out, `${tag}-opt-out.png`) });
+        if (full) {
+          const recovery = await context.newPage();
+          await recovery.goto(`${base}/?context-mode=lost-answer#c=conversation_running`);
+          await recovery.locator("textarea:visible").first().waitFor();
+          await contextHook(recovery, "running");
+          await pressContext(recovery, phone);
+          await waitForMode(recovery, "context", 2_000);
+          const editor = recovery.locator("textarea:visible").first();
+          await editor.fill("Check the original context.");
+          await editor.press("Enter");
+          const pending = recovery.locator('[data-message-intent="context"][data-outbox-wait="uncertain"]');
+          await pending.waitFor({ timeout: 5_000 });
+          const key = await pending.getAttribute("data-outbox-entry");
+          expect(key).toBeTruthy();
+          await recovery.reload();
+          await pending.waitFor({ timeout: 5_000 });
+          expect(await pending.getAttribute("data-outbox-entry")).toBe(key);
+          await pending.locator("[data-outbox-progress]").click();
+          const check = recovery.locator("[data-outbox-check]").first();
+          await check.waitFor({ timeout: 5_000 });
+          await recovery.screenshot({ path: path.join(out, `${tag}-reload-503.png`) });
+          await recovery.evaluate(() => sessionStorage.setItem("context-uncertain-ready", "1"));
+          await check.click();
+          await recovery.locator('[data-message-intent="context"][data-message-row="confirmed"]').waitFor({ timeout: 5_000 });
+          reading.recovered = await recovery.evaluate(original => ({
+            sameKey: sessionStorage.getItem("context-uncertain-read") === original,
+            posts: Number(sessionStorage.getItem("context-uncertain-count")),
+            sends: (window as unknown as { evidence: ContextEvidence }).evidence.sends.length,
+          }), key);
+          expect(reading.recovered).toEqual({ sameKey: true, posts: 1, sends: 0 });
+          await recovery.close();
+        }
         readings.push(reading);
 
         /* 10: a host that has not advertised injection: a disabled toggle that says why, as text. */

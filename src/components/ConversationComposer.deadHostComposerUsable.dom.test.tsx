@@ -368,7 +368,7 @@ test.each(["conv-reclaimed", "conv-dead-structured"] as const)(
          delivered first. */
       expect(sentBodies).toHaveLength(1);
       const body = sentBodies[0]!;
-      expect(body.text).toBe("Here is the screenshot I promised.");
+      expect(body).toMatchObject({ text: "Here is the screenshot I promised.", policy: "idle-only", turnId: null });
       expect((body.images as unknown[]).length).toBe(1);
 
       /* And the queue holds one entry for that same message, counting its image. */
@@ -614,7 +614,8 @@ for (const reached of [true, false]) {
           await handleRuntimeCommand(new NextRequest("http://127.0.0.1/api/runtime/send", {
             method: "POST",
             headers: { host: "127.0.0.1", "sec-fetch-site": "same-origin", "content-type": "application/json" },
-            body: JSON.stringify({ conversationId, idempotencyKey: body.idempotencyKey, text: body.text }),
+            body: JSON.stringify({ conversationId, idempotencyKey: body.idempotencyKey, text: body.text,
+              policy: body.policy, turnId: body.turnId }),
           }), "send", {
             enabled: () => true, structuredEnabled: () => true, client: () => null,
             enqueue: async () => ({ ok: false, structured: true, outcome: "failed", status: 503,

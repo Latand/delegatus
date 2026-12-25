@@ -1090,6 +1090,19 @@ export function canReconcileUnconfirmedDelivery(owner: DeliveryOperationOwner): 
     && (owner.command.kind === "send" || owner.command.kind === "steer");
 }
 
+/**
+ * Input aimed at one chosen Codex turn: an injection, a steer, or a send that
+ * names the turn it may enter or the idle state it requires. Its words
+ * reappearing in a transcript prove nothing about that turn, because the same
+ * words can arrive again on the next one. Only the operation's own receipt for
+ * its turn can confirm it, so transcript text alone never does.
+ */
+export function aimsAtOneTurn(command: Pick<DeliveryOperationOwner["command"], "kind" | "policy" | "turnId">): boolean {
+  return command.kind === "inject" || command.kind === "steer"
+    || ((command.policy === "steer-if-active" || command.policy === "replace-turn" || command.policy === "idle-only")
+      && command.turnId !== undefined);
+}
+
 /** What a direct-admission row is about, when no reservation or earlier row
     names it: the identity a reservation for the same payload would store. */
 export interface DirectAdmissionIdentity {
@@ -2435,7 +2448,8 @@ function commitDeliveryDecision(
   }
   if (delivery.payloadKind !== "text" && delivery.payloadKind !== "runtime-images") return "requestLocal";
   if (delivery.command.kind === "inject") return "inject";
-  if (typeof delivery.command.turnId === "string" && delivery.command.policy !== "interrupt-active") return "turn";
+  if (delivery.command.policy === "idle-only"
+    || (typeof delivery.command.turnId === "string" && delivery.command.policy !== "interrupt-active")) return "turn";
   return "carry";
 }
 
@@ -3867,7 +3881,7 @@ function canonicalHeldDeliveryCommand(
   const command: HeldDeliveryCommand = {
     operationId: value?.operationId || deliveryId,
     kind: value?.kind === "steer" ? "steer" : value?.kind === "inject" ? "inject" : "send",
-    policy: value?.policy === "queue" || value?.policy === "context-or-queue" || value?.policy === "steer-if-active" || value?.policy === "steer-or-queue"
+    policy: value?.policy === "idle-only" || value?.policy === "replace-turn" || value?.policy === "queue" || value?.policy === "context-or-queue" || value?.policy === "steer-if-active" || value?.policy === "steer-or-queue"
       ? value.policy
       : "interrupt-active",
   };
@@ -8246,11 +8260,12 @@ export class AgentRegistry {
   ): Promise<string[]> {
     const correlation = { label: "delivery.reconcile-unconfirmed", waitDeadlineAt: proof.waitDeadlineAt };
     const current = () => Date.now() <= proof.waitDeadlineAt && proof.current();
+    // Without a journal to arbitrate there is no turn evidence, so transcript text alone settles only untargeted input.
     const eligible = arbitrate ? await this.withUnconfirmedDeliveryWriter(correlation, () => this.readKeyed(file => {
       if (!current()) return [];
       const id = resolveConversationAlias(file, conversationId);
       return owners.filter(owner => matchesUnconfirmedTranscript(file, id, owner, proof));
-    }, { skipColdKeyInitialization: true })) : owners;
+    }, { skipColdKeyInitialization: true })) : owners.filter(owner => !aimsAtOneTurn(owner.command));
     if (!eligible.length || !current()) return [];
     const outcomes: readonly UnconfirmedDeliveryOutcome[] = arbitrate ? await arbitrate(eligible) : eligible.map(owner => ({
       operationId: owner.command.operationId, state: "delivered", disposition: "delivered",
@@ -8316,7 +8331,12 @@ export class AgentRegistry {
       const ids = new Set(Object.values(result.heldDeliveries)
         .filter(delivery => options.recipientEvidence || delivery.state === "held")
         .map(delivery => delivery.conversationId));
-      if (options.recipientEvidence && owner) ids.add(owner.conversationId);
+      // A receipt-only read for named input also needs the engine to
+      // distinguish Codex turn identity from other engines' batch IDs.
+      if (owner && (options.recipientEvidence || (owner.command.turnId
+        && (owner.command.kind === "inject" || owner.command.kind === "steer" || owner.command.policy === "steer-if-active")))) {
+        ids.add(owner.conversationId);
+      }
       for (const id of ids) {
         const canonical = resolveConversationAlias(file, id);
         const conversation = file.conversations[canonical];

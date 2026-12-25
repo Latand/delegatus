@@ -59,16 +59,10 @@ export interface OutboxEntry {
   state: OutboxState;
   /** Possible dispatch without affirmative arrival evidence; never locally replay. */
   deliveryUncertain?: true;
-  /**
-   * How this submission asked to meet a running turn (#1629).
-   *
-   * Absent is the default and the operator's stated preference: an ordinary send
-   * interrupts the turn in progress. `steer-if-active` is the explicit second
-   * choice, offered only where the host advertises steering, and it rides on the
-   * durable entry so a replay after a reload asks for the same thing the
-   * operator did rather than silently becoming an interrupt.
-   */
-  policy?: "steer-if-active";
+  /** Original Codex submission intent and turn. Null is an explicit idle fence. */
+  policy?: "steer-if-active" | "idle-only" | "replace-turn";
+  turnId?: string | null;
+  contextFileIds?: string[];
   /** The moment this attempt was handed to the wire (ms). Written by the
       composer immediately before the request leaves and cleared by the next
       claim, so a reload while the response is still pending can tell a
@@ -257,6 +251,26 @@ export function receiptHasAbsorbingOutcome(receipt: Pick<RuntimeReceipt, "status
   return outboxStateForReceiptStatus(receipt.status) === "delivered" || receipt.reason === "delivery-discarded";
 }
 
+/**
+ * A submission aimed at one chosen Codex turn: a context injection, or a steer
+ * the operator pointed at a turn. Its transcript record carries only an
+ * operation digest, so the record alone proves that SOMETHING was written, not
+ * that this submission reached THAT turn. Only a receipt for this key and this
+ * turn confirms it; until one arrives the row keeps its unresolved state and
+ * its original-key Check action, joined to the record as one bubble.
+ */
+export function awaitsTargetReceipt(
+  entry: Pick<OutboxEntry, "intent" | "policy" | "turnId" | "state" | "deliveryReceipt" | "launchOwned">,
+): boolean {
+  if (entry.launchOwned) return false;
+  const targeted = entry.intent === "context" || (entry.policy === "steer-if-active" && typeof entry.turnId === "string");
+  if (!targeted) return false;
+  const receipt = entry.deliveryReceipt;
+  if (entry.state !== "delivered" || !receipt || outboxStateForReceiptStatus(receipt.status) !== "delivered") return true;
+  if (entry.intent === "context" && receipt.kind !== "inject") return true;
+  return typeof entry.turnId === "string" && receipt.turnId !== entry.turnId;
+}
+
 /** Client observation boundary, separate from the producer's revision counter.
  * A validated operation response supersedes journal observations already seen;
  * a later journal revision may describe a new attempt. Never send this field. */
@@ -285,6 +299,12 @@ export function outboxReceiptPatch(
   const currentOperation = previous && receipt?.operationId === previous.operationId
     && receipt.idempotencyKey === previous.idempotencyKey;
   if (receipt?.idempotencyKey && entry.id && receipt.idempotencyKey !== entry.id && !linkedRetry && !currentOperation) return null;
+  if (entry.intent === "context" || entry.policy === "steer-if-active") {
+    const operationId = previous?.operationId ?? entry.operationId;
+    if (receipt?.operationId && operationId && receipt.operationId !== operationId && !linkedRetry) return null;
+    if (entry.intent === "context" && receipt?.kind && receipt.kind !== "inject") return null;
+    if (entry.turnId && receiptHasAbsorbingOutcome({ ...receipt, status }) && receipt?.turnId !== entry.turnId) return null;
+  }
   const unknown = receiptHasUnknownFate({ ...receipt, status });
   if (!unknown && !(status === "pending" && receipt?.operationId) && !receiptIsAdmitted(status) && !receiptIsTerminal(status)) return null;
   if (entry.state === "delivered" && (outboxStateForReceiptStatus(status) !== "delivered" || !receipt)) return null;
@@ -301,7 +321,7 @@ export function outboxReceiptPatch(
   // safe rejection, or the explicit original-operation discard resolves it.
   const success = outboxStateForReceiptStatus(status) === "delivered";
   const definitive = receipt?.reason === "delivery-discarded"
-    || (!unknown && (status === "rejected" || (status === "failed" && receipt?.resend === "safe")));
+    || (!unknown && (status === "rejected" || (status === "failed" && (receipt?.resend === "safe" || entry.intent === "context"))));
   // Admission answers a local unknown or an earlier pending reservation.
   // An operation already reporting an unknown delivery keeps its stronger fence.
   const admissionUnconfirmed = !previous || (previous.status === "pending" && !receiptHasUnknownFate(previous));
@@ -755,7 +775,7 @@ function persistedQueue(cardId: string): readonly OutboxEntry[] {
          its state and the receipt stream carries on settling it. */
       if (entry.intent === "context") {
         const unsettled = entry.state === "queued" || entry.state === "delivering";
-        if (unsettled && !entry.deliveryUncertain && !entry.operationId && !entry.deliveryReceipt) {
+        if (unsettled && !entry.deliveryUncertain && !entry.deliveryReceipt) {
           return { ...counted, state: "delivering" as const, deliveryUncertain: true as const };
         }
         return { ...counted, state: unsettled ? ("delivering" as const) : entry.state };
@@ -1791,6 +1811,9 @@ interface EchoOwner {
    * identity: no count or occurrence of its words can take it.
    */
   identified?: true;
+  /** Targeted input that no receipt for its key and turn has confirmed: it
+      joins its transcript record for display, and that record retires nothing. */
+  awaitsReceipt?: true;
   /**
    * Nobody could establish what happened to this submission. It may claim a
    * record the delivery path NAMES as its own, and nothing else: an outcome
@@ -1838,6 +1861,7 @@ function echoOwners(cardId: string): { owners: EchoOwner[]; queue: readonly Outb
       retiredEchoId: entry.retiredEchoId,
       launchOwned: entry.launchOwned,
       ...(submissionNamesItsDelivery(entry) ? { identified: true as const } : {}),
+      ...(awaitsTargetReceipt(entry) ? { awaitsReceipt: true as const } : {}),
       ...(entry.deliveryUncertain ? { uncertain: true as const } : {}),
     })),
   ];
@@ -1852,6 +1876,7 @@ function echoOwners(cardId: string): { owners: EchoOwner[]; queue: readonly Outb
       key: entry.key,
       retiredEchoId: original.retiredEchoId ?? entry.retiredEchoId,
       identified: original.identified || entry.identified,
+      awaitsReceipt: original.awaitsReceipt || entry.awaitsReceipt,
       uncertain: original.uncertain || entry.uncertain,
     } : entry);
   }
@@ -1971,6 +1996,9 @@ function reconcileEchoRetirements(
       retirements.set(entry.id, { echoId: entry.retiredEchoId, retiredAt: Date.now() });
       continue;
     }
+    /* The record may be joined to the row for display, but a targeted
+       submission is retired only through its own receipt. */
+    if (entry.awaitsReceipt) continue;
     const owner = claimEcho(entry, ledger, claimed);
     if (!owner) continue;
     claimed.add(owner.id);

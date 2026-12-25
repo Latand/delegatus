@@ -25,7 +25,7 @@ import { appendComposerDraft, restoreOutboxDraft } from "@/components/Conversati
 import { evidenceRepeats, messageRowModel, messageRowOperationId, type MessageRowSession, type MessageRowSwitchHold } from "./messageRow";
 import { publishRenderedMessageRows } from "./renderedRows";
 import { useMessageRowRecovery } from "./rowRecovery";
-import { cancelOutbox, clearParkedOutbox, editContextOutbox, retryOutbox, type OutboxEntry } from "./outbox";
+import { awaitsTargetReceipt, cancelOutbox, clearParkedOutbox, editContextOutbox, retryOutbox, type OutboxEntry } from "./outbox";
 
 /**
  * The conversation's own host and turn axes (issue #1213).
@@ -162,10 +162,13 @@ export function ConversationMessageRow({
      knows — what the submission carried — and for nothing else. */
   /* The queue's record of what this message waits on, read while it is
      unsettled; one poller serves every row. */
-  const pendingOperation = entry && !canonical && entry.state !== "delivered" && entry.state !== "failed"
+  /* Targeted input joins its record but is not settled by it: only the
+     receipt for its key and turn is (see `awaitsTargetReceipt`). */
+  const recordSettles = Boolean(canonical) && !(entry && awaitsTargetReceipt(entry));
+  const pendingOperation = entry && !recordSettles && entry.state !== "delivered" && entry.state !== "failed"
     ? messageRowOperationId(entry) : null;
   const progress = useDeliveryProgress(pendingOperation ? [pendingOperation] : [], pendingOperation !== null);
-  const row = entry && !canonical
+  const row = entry && !recordSettles
     ? messageRowModel(t, entry, {
       switchHold,
       nowMs: progress.readAt ? Math.max(nowMs, progress.readAt) : nowMs,
@@ -446,7 +449,7 @@ export function FeedMessageRow({
 }) {
   const { t } = useLocale();
   const [nowMs, setNowMs] = useState(() => Date.now());
-  const waiting = Boolean(entry && !canonical);
+  const waiting = Boolean(entry && (!canonical || awaitsTargetReceipt(entry)));
   useEffect(() => {
     if (!waiting) return;
     const timer = setInterval(() => setNowMs(Date.now()), DELIVERY_WAIT_TICK_MS);

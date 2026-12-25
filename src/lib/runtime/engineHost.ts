@@ -248,8 +248,8 @@ export class RuntimeReplayGapError extends Error {
 
 /** Shared structured-host boundary from the issue 25 spike. */
 export interface EngineHost {
-  /** Active context placement is rejected when the native write cannot bind
-      the message to the live turn; context-or-queue sends then wait for idle. */
+  /** Whether untargeted context-or-queue traffic may use the active turn.
+      Explicit context has a separate, mandatory placement fence. */
   readonly supportsActiveTurnInject?: boolean;
   /** Viewer-composed input at a current seat, only after its turn ends. */
   readonly coalescesQueuedInput?: boolean;
@@ -401,9 +401,8 @@ export function hostSupportsTier(host: EngineHost | null | undefined): host is T
 }
 
 /**
- * One native injection: raw operator input appended to the thread's
- * model-visible history without steering, interrupting or starting a turn
- * (#1560, Codex `thread/inject_items`).
+ * One explicit context operation. Codex uses turn/steer for a named turn
+ * and thread/inject_items for a verified idle history placement.
  *
  * Everything the host needs to be idempotent is frozen here at admission. The
  * operation id is what the durable dedup marker is derived from, so a repeated
@@ -419,9 +418,8 @@ export interface RuntimeInjectRequest {
   threadId: string;
   text: string;
   contentDigest: string;
-  /** Caller fence. `undefined` accepts whatever the turn axis is at actuation;
-      a string requires that exact turn to still be running; `null` requires an
-      idle thread. Evaluated before the mutating request. */
+  /** A string requires that exact turn to still be running. Null requires
+      idle. Codex refuses requests with an omitted placement. */
   expectedTurnId?: string | null;
   selectedContext?: SelectedContextRef;
   origin?: MessageOrigin;

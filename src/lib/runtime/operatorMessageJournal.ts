@@ -6,6 +6,7 @@ import type { RuntimeOperationReceipt, RuntimeSendCommand } from "./contracts";
 import { runtimeJournalPath } from "./deploymentLedger";
 import { canonicalNativeQueueProof, handOffRequestText, type NativeQueueRecord } from "./nativeQueueContracts";
 import { sameMessageOrigin } from "./messageOrigin";
+import type { Recipient } from "./operatorMessageArrival";
 import type { RefusalProof } from "./operatorMessageState";
 import { SEND_LOST_REASON } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
@@ -14,6 +15,9 @@ interface JournalFacts {
   refusal?: RefusalProof;
   /** False means an entry exists, with no proof for this dispatch. */
   nativeArrival?: boolean;
+  /** The host acknowledged input for the chosen running turn and then observed
+      it there. */
+  liveArrival?: true;
   closed?: true;
   conflict?: true;
 }
@@ -61,6 +65,20 @@ function unclaimed(filename: string, held: HeldDelivery): boolean {
   } finally { db.close(); }
 }
 
+/** The queue settles live input `delivered` only after the host acknowledged the
+ * write and then read it back in the turn the command names. The owner records
+ * the generation the queue bound before that write. An uncertain receipt,
+ * another turn or another generation proves nothing here. */
+function liveArrival(owner: DeliveryOperationOwner, receipt: RuntimeOperationReceipt, target: Recipient): boolean {
+  const { kind, policy, turnId } = owner.command;
+  if (typeof turnId !== "string" || !turnId || (kind !== "inject" && kind !== "steer" && policy !== "steer-if-active")) return false;
+  // The journal omits authorship from the replay request and clears the effect
+  // on completion. The registry binds the operator and recipient generation.
+  return target.engine === "codex" && owner.targetGenerationId === target.session
+    && receipt.status === "delivered" && receipt.turnId === turnId && !receipt.deliveryUnverified
+    && !!receipt.admittedAt && Date.parse(receipt.admittedAt) >= Date.parse(owner.createdAt);
+}
+
 interface JournalRow {
   request_json: string;
   receipt_json: string;
@@ -70,7 +88,7 @@ interface JournalRow {
 
 /** One read transaction per batch. Only the runtime's actual admission event
  * and closed effect can establish a pristine journal fence. */
-export function withOperatorJournal<T>(filename: string, read: (facts: (owner: DeliveryOperationOwner, held?: HeldDelivery) => JournalFacts) => T): T {
+export function withOperatorJournal<T>(filename: string, read: (facts: (owner: DeliveryOperationOwner, held?: HeldDelivery, target?: Recipient) => JournalFacts) => T): T {
   let db: Database | undefined;
   try {
     try {
@@ -78,7 +96,7 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
       db.exec("BEGIN");
     } catch { return read(() => ({})); }
     const journal = db;
-    return read((owner, held) => {
+    return read((owner, held, target) => {
       try {
         const id = owner.command.operationId;
         const row = journal.query<JournalRow, [string]>(`
@@ -127,6 +145,7 @@ export function withOperatorJournal<T>(filename: string, read: (facts: (owner: D
           }
         }
         if (!["failed", "rejected", "delivered", "uncertain"].includes(receipt.status)) return {};
+        if (target && liveArrival(owner, receipt, target)) return { liveArrival: true };
         const send = kind === "send" || kind === "steer";
         if (!receipt.admittedAt || !(Date.parse(receipt.admittedAt) >= Date.parse(owner.createdAt))
           || receipt.deliveryUnverified || (held && held.attempts > 1)) return { closed: true };

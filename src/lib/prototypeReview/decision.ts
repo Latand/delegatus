@@ -299,6 +299,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
   if (!/^pr_[a-f0-9]{32}$/.test(reviewId)) throw new PrototypeError("invalid review id");
   if (inProcess(request)) request.authorize();
   return mutatePrototypeRound(taskId,reviewId,(round,task) => {
+    if (round.supersededBy) throw new PrototypeError("report form has been replaced", 409);
     const project = task?.project ?? round.project;
     let issueReportApproval: PrototypeDecision["issueReportApproval"];
     if (inProcess(request)) {
@@ -420,7 +421,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
-  }, !inProcess(request) || request.kind === "operator-in-process" || request.kind === "oauth-member");
+  }, !(inProcess(request) && request.kind === "autonomous-seat"));
 }
 
 /** A delivery attempt's word on a decision that changed meanwhile is about a

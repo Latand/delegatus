@@ -3,6 +3,7 @@ import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchest
 import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
+import { issueReportProject } from "@/lib/issueReports/ownership";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { operatorLocale } from "@/lib/operator/settings";
 import { NextRequest, NextResponse } from "next/server";
@@ -81,6 +82,7 @@ export async function resendTelegramPOST(request: NextRequest, world: PrototypeW
   try {
     const body = await request.json();
     const { round } = resendTarget(request, body?.reviewId, world);
+    if (round.supersededBy) throw new PrototypeError("report form has been replaced", 409);
     if (typeof body.clientRequestId !== "string" || !body.clientRequestId.trim() || body.clientRequestId.length > 200) throw new PrototypeError("clientRequestId is required");
     if (round.decision) throw new PrototypeError("Рішення вже збережено. Щоб доставити відповідь поточному координатору, натисніть «Надіслати ще раз» біля стану доставки рішення.", 409);
     // Keep the existing refusal until pairing changes what a resend can do.
@@ -176,8 +178,13 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
     }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {
+      const project = canonicalProject(target.seat!);
       await refreshSeatDeliveries(target.seat!,delivery);
-      return NextResponse.json(readSeatRounds(target.seat!),{ headers: { "cache-control": "private, no-store" } });
+      const current = readTarget(request,body?.taskId,world);
+      if (!current.seat || canonicalProject(current.seat) !== project || current.caller.conversationId !== target.caller.conversationId) {
+        throw new PrototypeSeatAuthorityError();
+      }
+      return NextResponse.json(readSeatRounds(project),{ headers: { "cache-control": "private, no-store" } });
     }
     return reviewGET(request,target.taskId,world);
   } catch (error) { return prototypeFailure(error, "POST /api/prototype-reviews/read"); }
@@ -195,6 +202,9 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
       if (result.kind === "ambiguous") return NextResponse.json({ error: "issueReport is ambiguous; pass more characters", code: "short_id_ambiguous", field: "issueReport", candidates: result.candidates }, { status: 409 });
       const preview = result.kind === "match" ? readIssueReportPreview(result.value) : null;
       if (!preview) throw new PrototypeError("issue-report preview not found", 404);
+      if (!target.caller.project || issueReportProject(preview) !== canonicalProject(target.caller.project)) {
+        throw new PrototypeError("issue-report preview is outside this seat's project", 403);
+      }
       raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en", raw.issueReportRecommend) };
     }
     const input = parsePrototypeInput(raw);
@@ -265,7 +275,7 @@ export async function decisionsGET(request: NextRequest,project: string,world: P
       }
     }
     const secretRequests = owner ? await operatorSecretRequests(project) : undefined;
-    const decisions = operatorDecisions(project, undefined, review);
+    const decisions = operatorDecisions(project, undefined, review, !!caller.conversationId);
     return NextResponse.json({ ...decisions, ...(secretRequests && keysOwnerRequest(request) ? { secretRequests } : {}) },
       { headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "GET /api/projects/decisions"); }

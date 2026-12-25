@@ -979,7 +979,7 @@ test("seat inbox revocation composes with channel, owner and epoch reconciliatio
   for (const [i, key] of keys.entries()) {
     const result = await ports.enqueue({ path: runtime.artifactPath, conversationId: runtime.conversationId,
       operationId: `inbox-rotation-${i}`, clientMessageId: key, text: `inbox instruction ${i}`, images: [],
-      origin: i === 1 ? { kind: "operator" } : { kind: "agent", role: "reviewer" }, policy: i === 1 ? "interrupt-active" : "queue" });
+      origin: i === 1 ? { kind: "operator" } : { kind: "agent", role: "reviewer" }, policy: "queue" });
     if (!result?.ok) throw new Error("fixture admission failed");
     admitted.push(result.operationId);
   }

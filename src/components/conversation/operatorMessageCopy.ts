@@ -11,6 +11,7 @@ const copy = {
     "claude-transcript": "Recorded in the Claude transcript",
     "codex-rollout": "Recorded in the Codex transcript",
     "codex-queue": "Codex recorded this queued input",
+    "codex-live": "Codex read this input in the turn you chose",
     rejected: "Rejected before dispatch", "journal-fence": "Stopped before execution", "reservation-fence": "Stopped before dispatch",
   },
   uk: {
@@ -22,6 +23,7 @@ const copy = {
     "claude-transcript": "Записано в історії Claude",
     "codex-rollout": "Записано в історії Codex",
     "codex-queue": "Codex отримав це повідомлення з черги",
+    "codex-live": "Codex прочитав це повідомлення у вибраному ході",
     rejected: "Відхилено до відправлення", "journal-fence": "Зупинено до виконання", "reservation-fence": "Зупинено до відправлення",
   },
 };

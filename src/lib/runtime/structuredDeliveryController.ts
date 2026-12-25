@@ -68,7 +68,7 @@ import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdent
 import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestratorSeatRetirementEvidenceOrNull, type OrchestratorSeat } from "@/lib/orchestrator/seats";
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
-import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
+import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeOperationResult, type RuntimeSession } from "./contracts";
 import { readConfirmedSendEvidence } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
@@ -97,7 +97,7 @@ import {
 import { stopConversationReleasedScopes, structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
 import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
-import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, settleDueSends, settleEchoedSend } from "./sendSettlement";
+import { confirmJournalDelivery, deliveredReceiptMatchesBoundInput, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, settleDueSends, settleEchoedSend } from "./sendSettlement";
 import { runtimeImageCapability } from "./runtimeImageStore";
 import { noteVoiceWorkBoundary, realtimeBoundConversationIds } from "./voiceViewBinding";
 import { STRUCTURED_IMAGE_CAPABILITY } from "./structuredContent";
@@ -445,7 +445,7 @@ interface TerminalDeliveryOutcome {
  */
 function terminalDeliveryOutcome(
   registry: AgentRegistry,
-  result: { operationId: string; receipt: Pick<RuntimeOperationReceipt, "delivery" | "interruptedTurnId" | "primaryFailure"> & { status: RuntimeOperationReceipt["status"]; reason?: string | null; conversationId: string; presentationOperationId?: string } },
+  result: RuntimeOperationResult,
   /** The reservation this receipt is being read for. `conversationId` is the
       target it must agree with, and null where the caller came from the receipt
       rather than from a reservation — there the registry's own (conversation,
@@ -459,6 +459,18 @@ function terminalDeliveryOutcome(
      safe (#1131). */
   const verdict = journalVerdict(result.receipt.status, result.receipt.reason, result.receipt.primaryFailure);
   if (!verdict) return null;
+  /* Delivered input aimed at one Codex turn settles only on a receipt for that
+     turn, key and kind. A receipt for another turn, or one that only says the
+     turn started, leaves the record exactly as it was. */
+  if (verdict.state === "delivered" && typeof registry.deliverySnapshotForOperation === "function") {
+    const owned = result.receipt.presentationOperationId ?? expected.operationId;
+    if (!deliveredReceiptMatchesBoundInput(registry.deliverySnapshotForOperation(owned), owned, result)) {
+      controllerDiagnosticError("[structured delivery] delivered receipt does not name the selected turn", {
+        operationId: expected.operationId,
+      });
+      return null;
+    }
+  }
   const receiptConversationId = result.receipt.conversationId;
   if (!receiptConversationId.startsWith("conversation_")) return null;
   const conversationId = receiptConversationId as `conversation_${string}`;
@@ -798,11 +810,8 @@ async function publishHostState(
       capabilities: {
         ...runtimeSteerCapability(adopted.key.engine),
         nativeQueue: adopted.key.engine === "codex" && state.activeFlags.includes(NATIVE_QUEUE_CAPABILITY),
-        /* #1560: OBSERVED, never inferred. The flag comes from the running
-           executable's negotiated protocol, and a host that has not resolved it
-           advertises nothing — so the composer offers no injection action and
-           an admitted injection is refused, rather than either being delivered
-           as a steer. */
+        // The Codex host advertises the negotiated capability for its
+        // current placement. The writer still checks the exact target.
         inject: adopted.key.engine === "codex" && state.activeFlags.includes(NATIVE_INJECT_CAPABILITY),
         structuredAttention: true,
         imageInput: runtimeImageCapability(

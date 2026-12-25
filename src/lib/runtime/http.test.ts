@@ -626,7 +626,7 @@ test("answer and interrupt commands kick their queued host controls", async () =
   expect(kicks).toBe(2);
 });
 
-test("direct runtime send and steer stay held while their conversation migrates", async () => {
+test("migration holds a queued send and refuses steering the source turn", async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-http-migration-"));
   const sourceId = "cccccccc-cccc-0ccc-0ccc-cccccccccccc";
   const sourcePath = path.join(directory, `${sourceId}.jsonl`);
@@ -729,14 +729,13 @@ test("direct runtime send and steer stay held while their conversation migrates"
   await kickStructuredDeliveryQueue();
 
   expect(sendResponse.status).toBe(202);
-  expect(steerResponse.status).toBe(202);
+  expect(steerResponse.status).toBe(409);
   expect(await sendResponse.json()).toMatchObject({ held: true });
-  expect(await steerResponse.json()).toMatchObject({ held: true });
+  expect(await steerResponse.json()).toMatchObject({ delivery: "refused", error: "stale-turn" });
   expect(idleLedger.writes).toEqual([]);
   expect(activeLedger.writes).toEqual([]);
   expect(registry.pendingDeliveries(conversation.id)).toMatchObject([
     { clientMessageId: "direct-send-migration", state: "held" },
-    { clientMessageId: "direct-steer-migration", state: "held" },
   ]);
 
   await bindStructuredDeliveryQueue([], { registry, client: null });

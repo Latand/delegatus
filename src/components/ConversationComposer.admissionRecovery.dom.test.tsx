@@ -131,7 +131,7 @@ async function mountScenario(name: string, fault: "lost" | "outage") {
   const state = { bodies: [] as string[], sends: 0, lookups: 0, exposed: false, receipt: null as RuntimeReceipt | null,
     receipts: [] as RuntimeReceipt[], listeners: new Set<() => void>(),
     lookup: null as null | ((signal?: AbortSignal) => Promise<import("@/hooks/useRuntime").RuntimeAdmissionLookup>) };
-  const view = { session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+  const view = { session: { conversationId, hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null,
     capabilities: { imageInput: { supported: true } }, recentReceipts: [] }, uiState: {}, attentions: [], receipts: [],
     legacy: false, structuredControlsEnabled: true } as unknown as RuntimeSessionView;
   setConversationComposerRuntimeDependenciesForTests({
@@ -180,6 +180,7 @@ async function mountScenario(name: string, fault: "lost" | "outage") {
   flushSync(() => host.querySelector("form")!.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event));
   await until(() => readOutbox(conversationId)[0]?.state === "failed");
   expect(readOutbox(conversationId)[0]?.deliveryUncertain).toBe(true);
+  expect(readOutbox(conversationId)[0]).toMatchObject({ policy: "idle-only", turnId: null });
   const key = readOutbox(conversationId)[0]!.id;
   const writeDraft = (value: string) => {
     const textarea = host.querySelector("textarea")!;

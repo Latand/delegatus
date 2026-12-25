@@ -1,5 +1,5 @@
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { canReconcileUnconfirmedDelivery, ROTATED_UNCONFIRMED_DELIVERY_TTL_MS, type AgentRegistry, type DeliveryOperationOwner } from "@/lib/agent/registry";
+import { aimsAtOneTurn, canReconcileUnconfirmedDelivery, ROTATED_UNCONFIRMED_DELIVERY_TTL_MS, type AgentRegistry, type DeliveryOperationOwner } from "@/lib/agent/registry";
 import { FileClaudeDeliveryLedger, type ClaudeDeliveryState } from "@/lib/runtime/claudeStreamBrokerHost";
 import { claudeArrivalMembers } from "@/lib/runtime/claudeTranscriptArrival";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
@@ -93,7 +93,10 @@ export async function reconcileSeatUnconfirmedDeliveries(
           const status = await readEvidenceWithin(() => journal.operationStatus(operationId, { timeoutMs: remaining() }),
             remaining(), "delivery journal is unavailable");
           if (!status.readable || !proof.current()) return null;
-          if (!status.value) return { operationId, state: "delivered", disposition: "delivered" } as const;
+          if (!status.value) {
+            // No retained operation means no turn evidence: transcript words alone cannot confirm targeted input.
+            return aimsAtOneTurn(owner.command) ? null : { operationId, state: "delivered", disposition: "delivered" } as const;
+          }
           const receipt = status.value.receipt;
           if (receipt.conversationId !== owner.runtimeConversationId && receipt.conversationId !== owner.conversationId) return null;
           const decision = await readEvidenceWithin(() => confirmJournalDelivery(journal, operationId, null, {
