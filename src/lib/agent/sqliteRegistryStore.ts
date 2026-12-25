@@ -240,19 +240,28 @@ const callerRole = (value: string) => `(SELECT CASE WHEN json_type(g.value,'$.la
         ELSE json_extract(g.value,'$.launchProfile.role') END,'')!=''
       ORDER BY CAST(g.key AS INTEGER) DESC LIMIT 1)`;
 
+// Paths form a set across both arrays. Test membership for each source
+// path, since duplicates and overlaps make array lengths misleading.
 const pathsUpdate = `CREATE TRIGGER registry_paths_update AFTER UPDATE ON registry_rows
   WHEN NEW.collection='conversations' AND (
     ${changedConversationOrGenerations} OR ${changedContinuity}
-    OR NOT EXISTS (SELECT 1 FROM registry_conversation_paths WHERE conversation_id=NEW.row_key)) BEGIN
+    OR EXISTS (SELECT 1 FROM json_each(NEW.value_json,'$.generations') g
+      WHERE json_extract(g.value,'$.path') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM registry_conversation_paths WHERE conversation_id=NEW.row_key AND path=json_extract(g.value,'$.path')))
+    OR EXISTS (SELECT 1 FROM json_each(NEW.value_json,'$.continuityPaths') p WHERE NOT EXISTS (
+        SELECT 1 FROM registry_conversation_paths WHERE conversation_id=NEW.row_key AND path=p.value))) BEGIN
     DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
     INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
     INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
   END`;
 
+// Identity rows retain duplicates and have no ordinal. Rebuild this
+// conversation's identities if any occurrence is missing.
 const identitiesUpdate = `CREATE TRIGGER registry_generation_identities_update AFTER UPDATE ON registry_rows
   WHEN (NEW.collection='conversations' OR OLD.collection='conversations') AND (
     ${changedConversationOrGenerations} OR ${changedEngine}
-    OR NOT EXISTS (SELECT 1 FROM registry_generation_identities WHERE conversation_id=NEW.row_key)) BEGIN
+    OR (SELECT count(*) FROM registry_generation_identities WHERE conversation_id=NEW.row_key)
+      != (SELECT count(*) FROM json_each(NEW.value_json,'$.generations'))) BEGIN
     DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key AND OLD.collection = 'conversations';
     INSERT INTO registry_generation_identities(conversation_id, entry_key, path)
       SELECT NEW.row_key, json_extract(NEW.value_json, '$.engine') || ':' || json_extract(g.value, '$.id'), json_extract(g.value, '$.path')
@@ -307,20 +316,30 @@ function terminationUpdate(source: string): string {
   return `CREATE TRIGGER registry_rows_termination_update AFTER UPDATE ON registry_rows
     WHEN NEW.collection='conversations' AND (
       ${changedTermination}
-      OR NOT EXISTS (SELECT 1 FROM registry_termination_versions WHERE id=NEW.row_key)
-      OR (NOT EXISTS (SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key)
-          AND (json_array_length(NEW.value_json,'$.generations') > 0 OR json_array_length(NEW.value_json,'$.continuityPaths') > 0))
-      OR (json_array_length(NEW.value_json,'$.generations') > 0 AND
-          NOT EXISTS (SELECT 1 FROM registry_termination_generations WHERE conversation_id=NEW.row_key)))
+      OR NOT EXISTS (SELECT 1 FROM registry_termination_versions WHERE id=NEW.row_key))
     BEGIN ${refreshTermination(source, "NEW.row_key")} END`;
 }
 
-// Every conversation edit invalidates in-flight termination pages, even
-// when their generation, path and owner rows can stay in place. Check each
-// matching entry for a missing link so intact owners keep their paging cursors.
+// Every edit invalidates in-flight pages. Fill gaps in dependency order
+// before matching owners so generation entries stay excluded and intact
+// owners keep their paging cursors.
 const terminationVersionUpdate = `CREATE TRIGGER registry_rows_termination_version_update AFTER UPDATE ON registry_rows
   WHEN NEW.collection='conversations' AND NOT (${changedTermination}) BEGIN
     UPDATE registry_termination_versions SET version=hex(randomblob(16)) WHERE id=NEW.row_key;
+    INSERT INTO registry_termination_generations
+      SELECT NEW.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
+        json_extract(NEW.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
+      FROM json_each(NEW.value_json,'$.generations') g WHERE NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations WHERE conversation_id=NEW.row_key AND ordinal=CAST(g.key AS INTEGER));
+    INSERT INTO registry_termination_paths
+      SELECT NEW.row_key,p.value FROM json_each(NEW.value_json,'$.continuityPaths') p WHERE NOT EXISTS (
+        SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key AND path=p.value)
+      ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_paths
+      SELECT NEW.row_key,g.path FROM registry_termination_generations g
+      WHERE g.conversation_id=NEW.row_key AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key AND path=g.path)
+      ON CONFLICT(path,conversation_id) DO NOTHING;
     ${insertTerminationOwners(`p.conversation_id=NEW.row_key AND NOT EXISTS (
         SELECT 1 FROM registry_termination_owners o WHERE o.conversation_id=p.conversation_id AND o.entry_key=e.entry_key)`)};
   END`;
