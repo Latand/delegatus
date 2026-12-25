@@ -188,10 +188,26 @@ class ClaudeNativeCapacityRefusal extends Error {
 }
 
 export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
-  constructor(private readonly directory = statePath("claude-delivery-ledger")) {}
+  constructor(private readonly directory = statePath("claude-delivery-ledger"), private readonly reconciliation = false) {}
+
+  // Only a reconciliation page shares immutable replays. Revalidate at every
+  // allocation check, including the ones before and after the durable append.
+  private replay?: { revision: string; states: ClaudeDeliveryState[] };
 
   load(sessionId: string): ClaudeDeliveryState[] {
-    return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    if (!this.reconciliation) return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    const filename = this.filename(sessionId);
+    const revision = () => {
+      const stat = fs.statSync(filename, { bigint: true, throwIfNoEntry: false });
+      return stat && `${filename}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    };
+    const before = revision();
+    if (!before) return [];
+    if (this.replay?.revision === before) return this.replay.states;
+    const states = replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    if (revision() !== before) throw new Error("Claude ledger changed during reconciliation");
+    this.replay = { revision: before, states };
+    return states;
   }
 
   /** A concurrently visible line can precede the writer's fsync. Positive
@@ -951,8 +967,11 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
 /** A reconciliation page shares one stable scan. A replacement or append
  * during the scan cannot establish a unique canonical turn. */
 export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[]> {
-  const before = await fs.promises.stat(filename);
-  if (!before.size) return [];
+  const before = await fs.promises.stat(filename).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  });
+  if (!before?.size) return [];
   const scan = transcriptUserScan();
   let remainder = "";
   for await (const chunk of fs.createReadStream(filename, { encoding: "utf8", end: before.size - 1 })) {

@@ -4,6 +4,8 @@ import type { RegistryFile } from "@/lib/agent/registry";
 
 export interface ConfirmationPage {
   assertActive: () => void;
+  claudeTurn?: Promise<void>;
+  ledger?: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger;
   transcripts: Map<string, Promise<import("./claudeStreamBrokerHost").ClaudeTranscriptUser[]>>;
 }
 
@@ -112,7 +114,8 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     }
     // A canonical Claude user turn has no operation key. Content and time
     // cannot distinguish competing sends or duplicate transcript turns.
-  } catch {
+  } catch (error) {
+    if (page) throw error;
     // A failed evidence read never becomes a safe resend or a delivered claim.
   }
   return false;
@@ -150,9 +153,18 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
     }
   }
   if (conversation.engine === "claude") {
+    // A shared transcript must not resume sixteen synchronous allocations
+    // together. Yield between readers while status RPCs stay concurrent.
+    let release: (() => void) | undefined;
+    if (page) {
+      const previous = page.claudeTurn;
+      page.claudeTurn = new Promise<void>(resolve => { release = resolve; });
+      await previous;
+    }
     try {
+      page?.assertActive();
       const { FileClaudeDeliveryLedger } = await import("./claudeStreamBrokerHost");
-      const ledger = new FileClaudeDeliveryLedger();
+      const ledger = page ? page.ledger ??= new FileClaudeDeliveryLedger(undefined, true) : new FileClaudeDeliveryLedger();
       const states = ledger.load(generation.id);
       let target = states.find(state => state.entry.id === (owner.batchId ?? operationId));
       if (target?.nativeUnverified) return null;
@@ -181,7 +193,12 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
             inputUuid: target.native.inputUuid, resultUuid: proof.resultUuid } : null;
       }
       return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn, { ledger, states }, page) ? { source: "canonical", turnId: null } : null;
-    } catch { return null; }
+    } catch (error) {
+      if (page) throw error;
+      return null;
+    } finally {
+      if (release) setTimeout(release, 0);
+    }
   }
   return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn)
     ? { source: "canonical", turnId: null, sessionId: generation.id } : null;

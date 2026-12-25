@@ -4,6 +4,8 @@ import type { ViewerMcpObservation, QueueEntry, DeliveryReceipt } from "./engine
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import net from "node:net";
+import { statePath } from "@/lib/configDir";
 import path from "node:path";
 
 import { expect, setSystemTime, spyOn, test } from "bun:test";
@@ -22,7 +24,7 @@ import { STOPPED_MIGRATION_DELIVERY_REASON } from "@/lib/accounts/migration/inte
 import { FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
 import { deliveryDedupToken } from "./deliveryDedup";
 import { structuredContent } from "./structuredContent";
-import type { RuntimeHostClient } from "./client";
+import { UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
 import { SEND_UNSETTLEABLE_REASON, sendReceiptFor } from "./sendSettlement";
 import {
   structuredDeliveryMcpObservation,
@@ -963,6 +965,96 @@ for (const backlog of [2, 2000]) test(`startup reconciles recent failures and un
     expect(visited).toBe(backlog + 3);
     expect(f.host.ledger.writes).toEqual([]);
   } finally { setSystemTime(); await f.cleanup(); }
+}, 60_000);
+
+test("compaction between startup pages preserves the last confirmation", async () => {
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 7 * 86_400_000 + 1000);
+  const f = migrationDeliveryFixture();
+  try {
+    seedRecipient(f);
+    const rows = Array.from({ length: 17 }, (_, index) => {
+      const operationId = "sample-" + index;
+      const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+      f.registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+      return { id: row.id, operationId };
+    });
+    const { id, operationId } = rows.sort((a, b) => a.id < b.id ? -1 : 1).at(-1)!;
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: operationId, policy: "queue" });
+    f.journal.transitionOperation(operationId, "delivering");
+    f.journal.transitionOperation(operationId, "delivered");
+    setSystemTime(now);
+    const select = f.registry.terminalDeliveryCandidates.bind(f.registry);
+    const sizes: number[] = [];
+    f.registry.terminalDeliveryCandidates = (...args) => {
+      const page = select(...args);
+      sizes.push(page.length);
+      if (sizes.length === 1) {
+        setSystemTime(now + 2000);
+        f.registry.holdDelivery(f.conversation.id, "new", "new", "text", [], null,
+          { operationId: "new", kind: "send", policy: "queue", turnId: null });
+        expect(f.registry.heldDeliveryById(id)).toBeFalsy();
+      }
+      return page;
+    };
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+    expect(sizes).toEqual([16, 1, 0]);
+    await reconcileOlderFailedDeliveries(() => {});
+    expect(f.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalState).toBe("delivered");
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { setSystemTime(); await f.cleanup(); }
+});
+
+test.each(["current", "retired", "release"] as const)("historical projection checks socket admission (%s)", async scenario => {
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 2 * 86_400_000);
+  const f = migrationDeliveryFixture();
+  const socket = path.join(f.root, "ack.sock");
+  let writes = 0;
+  const server = net.createServer(peer => peer.once("data", chunk => {
+    const request = JSON.parse(chunk.toString());
+    writes++;
+    const result = f.journal.acknowledgeTerminalProjection(request.params.operationIds);
+    peer.end(JSON.stringify({ id: request.id, ok: true, result }) + "\n");
+  }));
+  try {
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
+    const real = new UnixRuntimeHostClient(socket, 2000);
+    seedRecipient(f);
+    const operationId = "project";
+    const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+      { operationId, kind: "send", policy: "queue", turnId: null });
+    f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+    f.registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: operationId, policy: "queue" });
+    f.journal.transitionOperation(operationId, "delivering");
+    f.journal.transitionOperation(operationId, "delivered", {}, { awaitProjection: true });
+    setSystemTime(now);
+    let stopped: Promise<void> | undefined;
+    let active = true;
+    let calls = 0;
+    const client: RuntimeHostClient = { ...f.client, acknowledgeTerminalProjection: (...args) => {
+      calls++;
+      const result = real.acknowledgeTerminalProjection(...args);
+      if (scenario === "retired") stopped = bindStructuredDeliveryQueue([], { client: null });
+      if (scenario === "release") active = false;
+      return result;
+    } };
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+    await reconcileOlderFailedDeliveries(() => { if (!active) throw new Error("release retired"); });
+    await stopped;
+    expect(calls).toBe(1);
+    expect(writes).toBe(scenario === "current" ? 1 : 0);
+    expect(f.journal.unprojectedTerminalOperationIds()).toEqual(scenario === "current" ? [] : [operationId]);
+  } finally { server.close(); setSystemTime(); await f.cleanup(); }
 });
 
 async function waitForHistory(done: () => boolean) {
@@ -1064,12 +1156,15 @@ test.each(["before sweep", "during backoff", "replacement", "mid-page", "lost re
   },
 );
 
-test.each(["retire", "release", "replace"] as const)("a shared legacy Claude scan checks authority before allocation (%s)", async scenario => {
+test.each(["retire", "release", "replace"] as const)("a shared legacy Claude scan checks authority before allocation (%s)", checkClaudeScan);
+test("an interrupted Claude scan retries the unconfirmed operation", () => checkClaudeScan("append"));
+
+async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "append") {
   const now = Date.parse("2026-12-25T10:00:00Z");
   setSystemTime(now - 2 * 86_400_000);
   const f = migrationDeliveryFixture();
   const fixtureUuid = (index: number) => "00000000-0000-4000-8000-" + String(index).padStart(12, "0");
-  const sessionId = fixtureUuid(33);
+  const sessionId = fixtureUuid({ retire: 33, release: 34, replace: 35, append: 36 }[scenario]);
   const transcript = path.join(f.root, sessionId + ".jsonl");
   const ledger = new FileClaudeDeliveryLedger();
   try {
@@ -1101,6 +1196,30 @@ test.each(["retire", "release", "replace"] as const)("a shared legacy Claude sca
     fs.writeFileSync(transcript, padding.repeat(count === 16 ? 2048 : 1) + turns.join("\n") + "\n");
     const bind = (client: RuntimeHostClient) => bindStructuredDeliveryQueue([], { registry: f.registry, client,
       deferStartupWork: true, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    if (scenario === "append") {
+      const { runStructuredHostStartup } = await import("@/lib/viewerInstrumentation");
+      const { structuredStartupStatus } = await import("./startupStatus");
+      await bind(f.client);
+      await runStructuredHostStartup(() => completeStructuredDeliveryQueueStartup([]), console.error, { schedule: () => ({ unref() {} }) });
+      const create = fs.createReadStream;
+      let scans = 0;
+      const streams = spyOn(fs, "createReadStream").mockImplementation((name, options) => {
+        if (name === transcript && ++scans === 1) fs.appendFileSync(transcript, padding);
+        return create(name, options);
+      });
+      const timers = spyOn(globalThis, "setTimeout");
+      try {
+        await reconcileOlderFailedDeliveries(() => {});
+        expect(structuredStartupStatus()?.state).toBe("ready");
+        expect(timers.mock.calls.filter(([, ms]) => ms === 60_000)).toHaveLength(1);
+        expect(f.journal.operationResult("op0")?.receipt.status).toBe("failed");
+        await reconcileOlderFailedDeliveries(() => {});
+        expect(scans).toBe(2);
+        expect(f.registry.deliverySnapshotForOperation("op0").deliveryOperationOwners.op0?.terminalState).toBe("delivered");
+        expect(f.host.ledger.writes).toEqual([]);
+      } finally { timers.mockRestore(); streams.mockRestore(); }
+      return;
+    }
     let writes = 0;
     await bind({ ...f.client, transitionOperation: async () => { writes++; throw new Error("retired"); } } as RuntimeHostClient);
     await completeStructuredDeliveryQueueStartup([]);
@@ -1123,23 +1242,31 @@ test.each(["retire", "release", "replace"] as const)("a shared legacy Claude sca
     expect(read("op0").deliveryOperationOwners.op0?.terminalState).toBe("failed");
     expect(f.journal.operationResult("op0")?.receipt.status).toBe("failed");
     if (scenario === "replace") {
+      const filename = statePath("claude-delivery-ledger", sessionId + ".jsonl");
+      fs.appendFileSync(filename, Array.from({ length: 512 }, (_, i) => JSON.stringify({
+        kind: "queued", entry: { id: "other-" + i, origin: { kind: "operator" }, ...structuredContent("q".repeat(4096) + i, []) },
+        disposition: "turn-started", queuedAt: new Date(now - 86_400_000).toISOString(),
+      }) + "\n").join(""));
+      expect(ledger.load(sessionId)).toHaveLength(528);
       const streams = spyOn(fs, "createReadStream");
-      let ticks = 0;
-      const timer = setInterval(() => { if (streams.mock.calls.some(([name]) => name === transcript)) ticks++; }, 1);
+      const allocations = spyOn(FileClaudeDeliveryLedger.prototype, "confirmDelivered");
+      const ticks = new Set<number>();
+      const timer = setInterval(() => { ticks.add(allocations.mock.calls.length); }, 1);
       try {
         await completeStructuredDeliveryQueueStartup([]);
         await waitForHistory(() => read("op0").deliveryOperationOwners.op0?.terminalState === "delivered");
         expect(f.journal.operationResult("op0")?.receipt.status).toBe("delivered");
         expect(streams.mock.calls.filter(([name]) => name === transcript)).toHaveLength(1);
-        expect(ticks).toBeGreaterThan(0);
-        for (const row of ledger.load(sessionId)) {
+        expect(allocations.mock.calls).toHaveLength(count);
+        expect([...ticks].filter(n => n > 0 && n < count).length).toBeGreaterThan(1);
+        for (const row of ledger.load(sessionId).filter(row => row.entry.id.startsWith("op"))) {
           expect(row.engineMessageId).toBe(fixtureUuid(Number(row.entry.id.slice(2))));
         }
-      } finally { clearInterval(timer); streams.mockRestore(); }
+      } finally { clearInterval(timer); allocations.mockRestore(); streams.mockRestore(); }
     }
     expect(f.host.ledger.writes).toEqual([]);
   } finally { setSystemTime(); await f.cleanup(); }
-});
+}
 
 test.each(["reserved", "compacted", "taken meanwhile"] as const)(
   "a send an outage ended before its host saw it is named as not sent (%s)", async (state) => {

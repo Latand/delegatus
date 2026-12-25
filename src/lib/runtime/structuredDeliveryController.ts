@@ -503,11 +503,12 @@ function terminalDeliveryOutcome(
 async function acknowledgeTerminalProjection(
   client: RuntimeHostClient,
   operationIds: readonly string[],
+  authorize?: () => void,
 ): Promise<void> {
   if (operationIds.length === 0 || typeof client.acknowledgeTerminalProjection !== "function") return;
   try {
     for (let offset = 0; offset < operationIds.length; offset += TERMINAL_ACKNOWLEDGEMENT_BATCH_SIZE) {
-      await client.acknowledgeTerminalProjection(operationIds.slice(offset, offset + TERMINAL_ACKNOWLEDGEMENT_BATCH_SIZE));
+      await client.acknowledgeTerminalProjection(operationIds.slice(offset, offset + TERMINAL_ACKNOWLEDGEMENT_BATCH_SIZE), authorize);
     }
   } catch (error) {
     controllerDiagnosticError("[structured delivery] terminal projection acknowledgement failed", {
@@ -628,32 +629,41 @@ async function reconcileTerminalDeliveries(
     assertActive();
     /* Only after the settlement is durable: the journal's retention is what
        stands in for it until then (#1612). */
-    await acknowledgeTerminalProjection(client, acknowledgements);
+    await acknowledgeTerminalProjection(client, acknowledgements, authorize);
   };
-  let after = "";
+  // Release the stable reader before any evidence I/O or settlement.
+  const recent: TerminalCandidate[] = [];
+  if (!deferred) {
+    const visit = async (rows: TerminalCandidate[]) => {
+      authorize();
+      for (const row of rows) {
+        if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff!) {
+          if (!history.scanned) history.pending.set(row.operationId, row);
+        } else recent.push(row);
+      }
+      await yieldControllerTurn();
+      authorize();
+    };
+    if (fallback) {
+      let after = "";
+      for (;;) {
+        const rows = terminalDeliveryPage(fallback, after, TERMINAL_RECONCILIATION_PAGE_SIZE);
+        if (!rows.length) break;
+        after = rows.at(-1)!.id;
+        await visit(rows);
+      }
+    } else await registry.selectTerminalDeliveries(visit, TERMINAL_RECONCILIATION_PAGE_SIZE);
+  }
+  const candidates = deferred ?? recent.values();
   while (isCurrent()) {
     assertActive();
     const page: TerminalCandidate[] = [];
-    if (deferred) {
-      while (page.length < TERMINAL_RECONCILIATION_PAGE_SIZE) {
-        const next = deferred.next();
-        if (next.done) break;
-        page.push(next.value);
-      }
-      if (!page.length) break;
-    } else {
-      const rows = fallback ? terminalDeliveryPage(fallback, after, TERMINAL_RECONCILIATION_PAGE_SIZE)
-        : registry.terminalDeliveryCandidates(after, TERMINAL_RECONCILIATION_PAGE_SIZE);
-      if (!rows.length) break;
-      after = rows.at(-1)!.id;
-      for (const row of rows) {
-        if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff!) {
-          // A replacement inherits the remaining work, including compacted
-          // operations. Do not repopulate pages it already completed.
-          if (!history.scanned) history.pending.set(row.operationId, row);
-        } else page.push(row);
-      }
+    while (page.length < TERMINAL_RECONCILIATION_PAGE_SIZE) {
+      const next = candidates.next();
+      if (next.done) break;
+      page.push(next.value);
     }
+    if (!page.length) break;
     const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map() };
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       const { operationId } = delivery;
