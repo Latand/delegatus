@@ -249,13 +249,6 @@ export interface KanbanCardProps {
   onAddAgent?: (card: KanbanCardModel) => void;
   /** «Ask» attached this task's chip: the board confirms it where the press was. */
   onAsked?: (project: string, chip: TaskChip) => void;
-  /** Cross-project Overview (#1820): display name per project key. Cards from
-      several projects share the columns there, so each one says which project
-      it belongs to. Absent on a project's own board, where every card on
-      screen is already that project's. */
-  projectNames?: Readonly<Record<string, string>> | null;
-  /** The card's project label opens that project's own board. */
-  onOpenProject?: (project: string) => void;
   /** Every PR and issue link of the task or one of its pipelines, with the
       attach form (#2059). */
   onWorkLinks?: (target: WorkLinkTarget, anchor: HTMLElement) => void;
@@ -578,6 +571,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   /* The closed card's one chain row (§6.1): the lane on top, the PR at its
      end, and how many other lanes are still open. */
   const topLane = livePipelines[0] ?? endedPipelines[0] ?? null;
+  const subjectLane = state?.subject.kind === "lane" ? state.subject.lane.pipeline : null;
+  const laneVisible = !!subjectLane && (collapsed ? topLane?.pipeline.id === subjectLane.id
+    : drawnLanes.some(row => row.pipeline.id === subjectLane.id));
   const otherOpen = Math.max(0, livePipelines.length - (topLane && livePipelines[0] === topLane ? 1 : 0));
   /* A summary written after the agent's note says more: the note shows only when newer. */
   const shownNote = noteShownBesideSummary(card.task?.note, card.task?.summary);
@@ -603,7 +599,6 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   );
   /* A motion line that links somewhere stays a link: the state line around it is then no toggle. */
   const motionLinks = state?.subject.kind === "motion" && Boolean(openHoldTask || motionReference);
-  const projectName = props.projectNames?.[card.project] ?? null;
   const hex = card.color ? TASK_COLOR_HEX[card.color] : null;
   const style = hex ? ({ "--label": hex, "--label-strong": hex } as React.CSSProperties) : undefined;
   return (
@@ -625,20 +620,6 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
     >
       <span className="label" aria-hidden="true" />
       <span className="saving" aria-hidden="true" />
-      {projectName ? (
-        /* #699's lesson holds: the card itself is inert, so this is one
-           explicit target with its own bounds and nothing nests inside it. */
-        <button
-          type="button"
-          className="project-chip"
-          data-project-chip={card.project}
-          aria-label={t("kanban.openProjectBoard", { project: projectName })}
-          title={t("kanban.openProjectBoard", { project: projectName })}
-          onClick={() => props.onOpenProject?.(card.project)}
-        >
-          <span className="clamp">{projectName}</span>
-        </button>
-      ) : null}
       <div className="head">
         {/* The icon leads the title in a fixed box and never takes the
             title's room (#2102): stored, else suggested by the title, else a
@@ -731,6 +712,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {state ? (
         <CardStateLine
           state={state}
+          laneVisible={laneVisible}
           nowMs={nowMs}
           title={title}
           motion={motionLine(!motionLinks)}
@@ -1012,19 +994,16 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             filesAvailable={!remote && card.pipelines.length > 0}
           />
           {/* The orchestrator's composer takes a reference to this task as a chip
-              (never text in the input). Not on the Overview, where cards of
-              several projects stand and no seat is on screen to take it. */}
+              (never text in the input). */}
           {/* «Ask» and «+ Agent» wrap together: neither is left alone on a line. */}
-          {!props.projectNames || (!remote && props.onAddAgent) ? (
-            <span className="foot-acts">
-              {!props.projectNames ? <AskOrchestratorButton onAsked={props.onAsked} cardId={card.id} project={card.project} taskId={card.task.id} title={title} color={card.color} icon={card.icon} /> : null}
-              {!remote && props.onAddAgent ? (
-                <button type="button" className="add" data-add-agent={card.id} aria-label={t("kanban.addAgentAria", { title })} onClick={() => props.onAddAgent!(card)}>
-                  <span className="plus" aria-hidden="true">+</span> {t("kanban.addAgent")}
-                </button>
-              ) : null}
-            </span>
-          ) : null}
+          <span className="foot-acts">
+            <AskOrchestratorButton onAsked={props.onAsked} cardId={card.id} project={card.project} taskId={card.task.id} title={title} color={card.color} icon={card.icon} />
+            {!remote && props.onAddAgent ? (
+              <button type="button" className="add" data-add-agent={card.id} aria-label={t("kanban.addAgentAria", { title })} onClick={() => props.onAddAgent!(card)}>
+                <span className="plus" aria-hidden="true">+</span> {t("kanban.addAgent")}
+              </button>
+            ) : null}
+          </span>
           {remote ? <HostChip remote={remote} /> : null}
         </div>
       ) : (

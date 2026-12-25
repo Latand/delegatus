@@ -130,7 +130,7 @@ function task(id: string, status: TaskStatus, text: string, files: readonly File
 const idlePorts: TaskMutationPorts = { patch: async () => ({ ok: false, status: 500, error: "unused" }), read: async () => null, changed: () => {} };
 const tick = (ms = 5) => new Promise((resolve) => setTimeout(resolve, ms));
 
-function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: AssignmentPorts; focus?: string | null; readerStorage?: Pick<Storage, "getItem" | "setItem">; pipelines?: Pipeline[]; onSpawnRetry?: (file: FileEntry) => void; onCloseConversation?: (file: FileEntry) => void; overview?: boolean; onReaderClosed?: (file: FileEntry) => void }) {
+function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: AssignmentPorts; focus?: string | null; readerStorage?: Pick<Storage, "getItem" | "setItem">; pipelines?: Pipeline[]; onSpawnRetry?: (file: FileEntry) => void; onCloseConversation?: (file: FileEntry) => void; onReaderClosed?: (file: FileEntry) => void }) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -138,8 +138,7 @@ function mount(options: { tasks: BoardTask[]; files: FileEntry[]; assignments?: 
   const closedPaths: string[] = [];
   const render = (next: { tasks?: BoardTask[]; focus?: string | null } = {}) => flushSync(() => root.render(
     <KanbanBoard
-      project={options.overview ? "__overview__" : "fixture"}
-      {...(options.overview ? { overview: { names: { fixture: "fixture" }, onOpenProject: () => {}, keep: () => true } } : {})}
+      project="fixture"
       {...(options.onReaderClosed ? { onReaderClosed: options.onReaderClosed } : {})}
       /* No seat in play here, and known to be none: the board reads none itself. */
       seatRefs={null}
@@ -659,30 +658,6 @@ test("a tile's conversation types the address with one history entry, and a seco
   click(tiles[1]);
   expect(dom.location.hash).toBe("#c=conversation_fixture_2");
   expect(dom.history.length).toBe(before + 2);
-});
-
-/* The Overview board has no page handler for a closed reader, so the board takes
-   back the entry its own tile open wrote: a reload after the close stays on the
-   Overview, with no conversation to reopen. */
-test("a tile opened on the Overview types the conversation's own project and its close takes it out of the address", async () => {
-  const first = conversation(1);
-  const tasks = [task("a", "assigned", "Repair old links", [first])];
-  const { host } = mount({ tasks, files: [first], overview: true });
-  dom.history.replaceState(null, "", "/");
-  expect(dom.location.hash).toBe("");
-
-  click([...cardEl(host, "task:a")!.querySelectorAll<HTMLElement>(".tile")][0]);
-  const reader = await shownIn(host);
-  expect(dom.location.hash).toBe("#c=conversation_fixture_1");
-  expect(dom.history.state).toMatchObject({ llvFocus: { v: 1, conversationId: "conversation_fixture_1", project: "fixture" } });
-  expect(JSON.stringify(dom.history.state)).not.toContain("__overview__");
-
-  click(reader.querySelector("[data-reader-close]"));
-  await until(() => !readerIn(host));
-  /* What a reload reads: no conversation, no typed entry. */
-  expect(dom.location.hash).toBe("");
-  expect(dom.history.state).toBeNull();
-  expect(readerIn(host)).toBeNull();
 });
 
 test("a project board hands its closed reader to the page and leaves the address to it", async () => {
