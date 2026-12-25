@@ -132,7 +132,7 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     const lane = source?.pipelineId ? ports.pipelines.find(p => p.id === source.pipelineId) : undefined;
     const sourceIndex = lane?.stages.findIndex(s => s.id === source?.stageId) ?? -1;
     if (!task && source?.conversationId && ports.seatConversationId && canonical(source.conversationId) !== canonical(ports.seatConversationId)) add("earlier-seat", false, "An earlier seat asked this question", "seat-rounds");
-    if (lane && (["completed", "closed"].includes(lane.state) || sourceIndex >= 0 && lane.runs.some(r => lane.stages.findIndex(s => s.id === r.stageId) > sourceIndex && r.attempts.some(a => after(a.startedAt, since))))) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    if (lane && (lane.state === "closed" || sourceIndex >= 0 && lane.runs.some(r => lane.stages.findIndex(s => s.id === r.stageId) > sourceIndex && r.attempts.some(a => after(a.startedAt, since))))) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
     if (task?.prototypeReviewReplica) add("elsewhere", false, "This review belongs to another installation", "tasks");
     if (entry.notice.undelivered) add("undelivered", false, "The round is decided and its message keeps failing to reach the seat; Delegatus retries it", "tasks",
       task?.prototypeReviews?.find(r => r.id === entry.notice.reviewId)?.decision?.delivery.failingSince ?? null);

@@ -174,6 +174,7 @@ test("the status count holds the open forms alone; every other row stays a diagn
   const page = needsYouAnswer({ ...mixed, tasks: [answered], files: [] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines },
     { kinds: ["prototype", "lane-decision", "lane-review"], full: true }, "stale-first", { rows: Number.MAX_SAFE_INTEGER, bytes: Infinity });
   expect(page).toMatchObject({ count: 0, rowCount: 3 });
+  expect(page.rows.find(row => row.kind === "prototype")?.evidence).toContainEqual(expect.objectContaining({ code: "undelivered", stale: false }));
 });
 
 test("role-bearing rows retain localized lane labels and the conversation's question text", () => {
@@ -270,7 +271,7 @@ test("forge, merge and newer work are stale hints; lane detail and update blocke
   expect(needsYouEvidence(entry, ports(body)).some(e => e.code === "newer-work" && e.stale)).toBe(true);
 });
 
-test("prototype evidence names later decisions and stages without making a choice", () => {
+test("a later decision on the task makes the earlier form stale independently of completion", () => {
   const body = fixture();
   const entry = needsYouEntries(body, null, now, "project-a").find(e => e.kind === "prototype")!;
   body.tasks[0]!.prototypeReviews = [
@@ -279,7 +280,33 @@ test("prototype evidence names later decisions and stages without making a choic
   ] as BoardTask["prototypeReviews"];
   body.pipelines[0]!.state = "completed";
   const facts = needsYouEvidence(entry, ports(body));
-  expect(facts).toEqual(expect.arrayContaining([expect.objectContaining({ code: "later-round-decided", stale: true }), expect.objectContaining({ code: "lane-moved-past", stale: true })]));
+  expect(facts).toMatchObject([{ code: "later-round-decided", stale: true }]);
+});
+
+test("replica evidence stays informational", () => {
+  const body = fixture();
+  const task = body.tasks[0]!;
+  task.prototypeReviewReplica = { summary: task.prototypeReview!, rounds: [] };
+  const entry = needsYouEntries(body, null, now, "project-a").find(e => e.kind === "prototype")!;
+  expect(needsYouEvidence(entry, ports(body))).toMatchObject([{ code: "elsewhere", stale: false }]);
+});
+
+test("a completed lane needs a known publisher and a later stage starting strictly after publication", () => {
+  const body = fixture();
+  const publishing = body.pipelines[0]!;
+  publishing.state = "completed";
+  publishing.stages = [{ id: "design" }, { id: "review" }] as Pipeline["stages"];
+  const later = new Date((now - 50) * 1000).toISOString();
+  const source = { conversationId: null, pipelineId: publishing.id, stageId: "design" };
+  body.tasks[0]!.prototypeReviews = [{ id: "round-a", source }, { id: "round-b", source }] as BoardTask["prototypeReviews"];
+  const row = () => needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true }).rows[0]!;
+  const run = (stageId: string, startedAt: string) => ({ stageId, attempts: [{ startedAt }] }) as Pipeline["runs"][number];
+  publishing.runs = [run("design", later), run("review", at)];
+  expect(row().stale).toBe(false);
+  publishing.runs = [run("review", later)];
+  expect(row()).toMatchObject({ stale: true, evidence: [{ code: "lane-moved-past", stale: true }] });
+  source.stageId = "missing";
+  expect(row().stale).toBe(false);
 });
 
 
@@ -390,8 +417,11 @@ test("a taskless round carries publishing-lane and earlier-seat facts from its n
   const evidence = { tasks: [], pipelines: [publishing], dismissals: [], admissions: [], reports: null, unavailable: [], seatConversationId: "current-seat" };
   const answer = needsYouAnswer(body, null, now, "project-a", evidence, { kinds: ["prototype"], full: true });
   expect(answer.rows).toHaveLength(1);
-  expect(answer.rows[0]).toMatchObject({ stale: true, subject: { reviewId: "round-seat" } });
-  expect(answer.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
+  expect(answer.rows[0]).toMatchObject({ stale: false, subject: { reviewId: "round-seat" } });
+  publishing.state = "closed";
+  const closed = needsYouAnswer(body, null, now, "project-a", evidence, { kinds: ["prototype"], full: true });
+  expect(closed.rows[0]!.stale).toBe(true);
+  expect(closed.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
   expect(answer.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "earlier-seat", stale: false }));
   const current = needsYouAnswer({ ...body, pipelines: [] }, null, now, "project-a", { ...evidence, pipelines: [], seatConversationId: "earlier-seat" });
   expect(current.rows[0]!.stale).toBe(false);

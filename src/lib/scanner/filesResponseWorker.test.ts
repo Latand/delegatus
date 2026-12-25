@@ -1157,13 +1157,18 @@ test("task form currency survives the real board summary and notice builders", a
   const state = scratchState();
   const task = prototypeTask("task-summary-form", "project-a");
   task.prototypeReviews![0]!.source = { conversationId: "publishing-seat", pipelineId: "finished-lane", stageId: "design" };
-  const lane = { id: "finished-lane", task: "Published design", state: "completed", project: "project-a", stages: [], runs: [], taskIds: [task.id], createdAt: task.createdAt };
+  const lane = { id: "finished-lane", task: "Published design", state: "completed", project: "project-a",
+    stages: [{ id: "design" }], runs: [{ stageId: "design", attempts: [{ startedAt: task.createdAt, completedAt: "2026-10-10T12:01:00Z" }] }],
+    taskIds: [task.id], createdAt: task.createdAt };
   const body = { files: [], pipelines: [lane], tasks: withPrototypeReviewSummaries([task], new Map()), prototypeReviewNotices: prototypeReviewNotices([task]) };
   expect(body.tasks[0]).not.toHaveProperty("prototypeReviews");
   try {
     const result = await seatAgendaInWorker(JSON.stringify(body), "project-a", Date.parse("2026-11-12T12:00:00Z") / 1000, runtimeFor(state));
-    expect(result.forms.rows[0]).toMatchObject({ stale: true, subject: { reviewId: task.prototypeReviews![0]!.id } });
-    expect(result.forms.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
+    expect(result.forms.rows[0]).toMatchObject({ stale: false, subject: { reviewId: task.prototypeReviews![0]!.id } });
+    const progressed = { ...lane, stages: [...lane.stages, { id: "review" }],
+      runs: [...lane.runs, { stageId: "review", attempts: [{ startedAt: "2026-10-10T12:02:00Z" }] }] };
+    const later = await seatAgendaInWorker(JSON.stringify({ ...body, pipelines: [progressed] }), "project-a", Date.parse("2026-11-12T12:00:00Z") / 1000, runtimeFor(state));
+    expect(later.forms.rows[0]!.evidence).toContainEqual(expect.objectContaining({ code: "lane-moved-past", stale: true }));
     const { loadTasks, saveTasks } = await import("@/lib/tasks/store");
     const { dismissAttention } = await import("@/lib/attention/dismissals");
     const previous = loadTasks();
