@@ -11,6 +11,8 @@ import { taskWorkLinkContext, taskWorkLinks } from "@/lib/forge/resolve";
 import type { ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { loadPipelines } from "@/lib/pipelines/store";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
+import { decisionAuthority } from "@/lib/tasks/decisionAuthority";
+import { operatorDecisionPendingMessage, OPERATOR_DECISION_PENDING, pendingOperatorRound } from "@/lib/tasks/pendingDecision";
 import { taskRevision } from "@/lib/tasks/revision";
 import { mutateTasks } from "@/lib/tasks/store";
 import { readMutationTask } from "@/lib/tasks/mutationView";
@@ -70,7 +72,7 @@ async function workspacePATCH(
     before.status = readMutationTask(tasks, id)?.status ?? null;
     /* The dashboard is the operator; a group hide is refused for the task
        holding the project's orchestrator seat. */
-    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(visibleLanes), explicit: true });
+    const outcome = patchTask(tasks, id, body, undefined, { actor: "operator", decisionAuthority: decisionAuthority(req), statusActor: OPERATOR_PAUSE_RESUME_ACTOR, seatHolding: taskSeatHoldingSnapshot(), workLinks: taskWorkLinkContext(visibleLanes), explicit: true });
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
   /* The refusal's code and field travel with it, as they do over MCP, so a
@@ -117,10 +119,14 @@ async function workspaceDELETE(_req: NextRequest, ctx: TaskRouteContext): Promis
   const { id } = await ctx.params;
   const result = mutateTasks((tasks) => {
     assertWorkspaceProject(_req, readMutationTask(tasks, id)?.project);
+    /* Deleting the row deletes its open question with it. */
+    const waiting = pendingOperatorRound(readMutationTask(tasks, id));
+    if (waiting && !decisionAuthority(_req)) return { tasks: undefined, result: { ok: false as const, status: 409, code: OPERATOR_DECISION_PENDING,
+      error: operatorDecisionPendingMessage(id, waiting.id, "delete the task") } };
     const outcome = deleteTask(tasks, id);
     return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
   });
-  if (!result.ok) return NextResponse.json({ error: result.error }, { status: result.status });
+  if (!result.ok) return NextResponse.json({ error: result.error, ...(result.code ? { code: result.code } : {}) }, { status: result.status });
   return NextResponse.json({ ok: true });
 }
 

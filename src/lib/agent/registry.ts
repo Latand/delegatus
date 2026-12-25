@@ -9879,7 +9879,7 @@ export class AgentRegistry {
       if (result.kind !== "created") return;
       if (input.transport === "structured") this.failStructuredSpawn(result.receipt.launchId, reason, { announce: false });
       else this.failSpawn(result.receipt.launchId, reason);
-    }, { ...productionLaunchMembershipPorts, retainedTaskIds: ids => proactiveConversationTaskIds(ids, this), executionContext: id => proactiveConversationContext(id, this) });
+    }, { ...productionLaunchMembershipPorts, retainedTaskIds: ids => proactiveConversationTaskIds(ids, this), executionContext: id => proactiveConversationContext(id, this) }, result.kind === "created");
   }
 
   beginSpawnRequest(input: SpawnRequest): SpawnBeginResult {

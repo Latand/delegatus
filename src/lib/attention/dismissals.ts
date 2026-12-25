@@ -12,11 +12,13 @@ import { finishedLaneWorkDismissed, laneMovedSince } from "@/lib/pipelines/laneM
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
+import { OPERATOR_DECISION_PENDING, operatorDecisionPendingMessage, pendingOperatorRound, releaseRound } from "@/lib/tasks/pendingDecision";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
 import {
   DismissalError,
+  dismissedByOperator,
   isDismissedBy,
   type AttentionSystemRule,
   type ConversationReasonKind,
@@ -332,6 +334,8 @@ export interface DismissalPorts {
   /** The conversation a card or a caller named, or null when nothing names it. */
   resolveConversation(ref: { conversationId?: string | null; path?: string | null }): ResolvedConversation | null;
   task(taskId: string): BoardTask | null;
+  /** End the wait of a round reserved for a person: the operator withdrew it. */
+  releaseRound(taskId: string, reviewId: string, at: string): void;
   pipelines(): readonly Pipeline[];
   pipeline(pipelineId: string): Pipeline | null;
   /** Stamp or clear a lane. `drawnMovedAt`, when stated, is the movement the
@@ -340,6 +344,15 @@ export interface DismissalPorts {
     assertCurrent?: (pipeline: Pipeline) => void): Promise<PipelinePatchResult>;
   /** Resolve decision requests in the report log, or take the mark back. */
   resolveReports(seqs: readonly number[], resolve: boolean, by: DismissedBy, at: string, project?: string, note?: string): { resolved: number[]; alreadyClear: number[]; unknown: number[] };
+}
+
+/** A form the target names, resolved before anything is written. */
+interface PrototypeSubject {
+  taskId: string | null;
+  reviewId: string;
+  subject: string;
+  /** The round is stored here, or the task's summary still names it as waiting. */
+  waiting: boolean;
 }
 
 export interface DismissOptions {
@@ -522,8 +535,43 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
     conversations.push({ resolved, subject, reasonId: request.reasonId ?? null, reason: request.reason && REASON_KINDS.has(request.reason) ? request.reason : null });
   }
 
-  if (conversations.length) {
+  const prototypes: PrototypeSubject[] = [];
+  for (const request of requested) {
+    if (request.kind !== "prototype" || seen.has(`prototype:${request.reviewId}`)) continue;
+    seen.add(`prototype:${request.reviewId}`);
+    if (ABBREVIATED_PROTOTYPE_ID.test(request.reviewId)) {
+      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found; use its full review ID", 404);
+      continue;
+    }
+    const task = request.taskId === null ? null : ports.task(request.taskId);
+    const round = request.taskId === null ? findSeatRound(request.reviewId)
+      : (task?.prototypeReviews ?? task?.prototypeReviewReplica?.rounds ?? []).find(round => round.id === request.reviewId);
+    if (request.taskId === null ? !round : !task) throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
+    if (!undo && round && "nativeAssociation" in round && round.nativeAssociation
+      && nativeAssociationDecisionApproves(round.decision))
+      throw new DismissalError("ACTIVE_NATIVE_APPROVAL", "revoke this approved session before withdrawing its form", 409);
+    const summary = task ? currentPrototypeSummary(task.prototypeReview ?? prototypeReviewSummary(task.prototypeReviews ?? []) ?? task.prototypeReviewReplica?.summary) : undefined;
+    prototypes.push({ taskId: request.taskId, reviewId: request.reviewId, subject: `prototype:${request.reviewId}`,
+      waiting: !!round || summary?.waitingReviewId === request.reviewId });
+  }
+
+  /* A form reserved for a person is withdrawn only by the operator. Every form
+     the target names is checked before anything is written, and again inside
+     the write, so a refused request changes no record at all. */
+  const waitsForPerson = (entry: PrototypeSubject) => entry.taskId !== null && pendingOperatorRound(ports.task(entry.taskId))?.id === entry.reviewId;
+  const assertWithdrawable = () => {
+    if (undo || dismissedByOperator(by)) return;
+    const held = prototypes.find(waitsForPerson);
+    if (held) throw new DismissalError(OPERATOR_DECISION_PENDING, operatorDecisionPendingMessage(held.taskId!, held.reviewId, "withdraw the form"), 409);
+  };
+  assertWithdrawable();
+  /* The wait ends before the form is hidden: a stop between the two writes
+     leaves a released form the operator still sees, never a hidden wait. */
+  if (!undo && dismissedByOperator(by)) for (const entry of prototypes) if (waitsForPerson(entry)) ports.releaseRound(entry.taskId!, entry.reviewId, at);
+
+  if (conversations.length || prototypes.length) {
     const outcome = mutate((records) => {
+      assertWithdrawable();
       let next = records;
       let changed = false;
       const done: DismissalSubject[] = [];
@@ -560,42 +608,24 @@ export async function dismissAttention(target: DismissalTarget, by: DismissedBy,
         changed = true;
         done.push(answer);
       }
+      for (const entry of prototypes) {
+        const answer: DismissalSubject = { kind: "prototype", taskId: entry.taskId, reviewId: entry.reviewId };
+        const held = next.find(record => record.subject === entry.subject && record.taskId === entry.taskId);
+        if (!entry.waiting && !held) {
+          if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
+          continue;
+        }
+        if (undo ? !held : !!held) { clear.push(answer); continue; }
+        next = undo ? next.filter(record => record !== held)
+          : [...next, { kind: "prototype", taskId: entry.taskId, subject: entry.subject, conversationId: null, path: null, at, by, reason: null, reasonId: null,
+            ...(note ? { note } : {}), ...(options.operationKey ? { operationKey: options.operationKey } : {}) }];
+        changed = true;
+        done.push(answer);
+      }
       return { ...(changed ? { records: next } : {}), result: { done, clear } };
     }, now);
     dismissed.push(...outcome.done);
     alreadyClear.push(...outcome.clear);
-  }
-
-  for (const request of requested) {
-    if (request.kind !== "prototype" || seen.has(`prototype:${request.reviewId}`)) continue;
-    seen.add(`prototype:${request.reviewId}`);
-    if (ABBREVIATED_PROTOTYPE_ID.test(request.reviewId)) {
-      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found; use its full review ID", 404);
-      continue;
-    }
-    const task = request.taskId === null ? null : ports.task(request.taskId);
-    const round = request.taskId === null ? findSeatRound(request.reviewId)
-      : (task?.prototypeReviews ?? task?.prototypeReviewReplica?.rounds ?? []).find(round => round.id === request.reviewId);
-    if (request.taskId === null ? !round : !task) throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
-    if (!undo && round && "nativeAssociation" in round && round.nativeAssociation
-      && nativeAssociationDecisionApproves(round.decision))
-      throw new DismissalError("ACTIVE_NATIVE_APPROVAL", "revoke this approved session before withdrawing its form", 409);
-    const summary = task ? currentPrototypeSummary(task.prototypeReview ?? prototypeReviewSummary(task.prototypeReviews ?? []) ?? task.prototypeReviewReplica?.summary) : undefined;
-    const answer: DismissalSubject = { ...request };
-    const subject = `prototype:${request.reviewId}`;
-    const result = mutate((records) => {
-      const held = records.find(record => record.subject === subject && record.taskId === request.taskId);
-      if (!round && summary?.waitingReviewId !== request.reviewId && !held) return { result: null };
-      if (undo) return held ? { records: records.filter(record => record !== held), result: true } : { result: false };
-      if ((!round && summary?.waitingReviewId !== request.reviewId) || held) return { result: false };
-      return { records: [...records, { kind: "prototype", taskId: request.taskId, subject, conversationId: null, path: null, at, by, reason: null, reasonId: null,
-        ...(note ? { note } : {}), ...(options.operationKey ? { operationKey: options.operationKey } : {}) }], result: true };
-    }, now);
-    if (result === null) {
-      if (target.kind === "prototype") throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
-      continue;
-    }
-    (result ? dismissed : alreadyClear).push(answer);
   }
 
   for (const request of requested) {
@@ -758,7 +788,7 @@ export function writeAttentionEscalation(
 /** Production ports, loaded on first use so this module stays free of the
     engine's import graph until a dismissal is actually written. */
 async function productionDismissalPorts(): Promise<DismissalPorts> {
-  const [{ agentRegistry }, { loadTasksByIds }, { getPipeline, setPipelineDismissal }, { loadPipelinesForList }, { resolveBridgeAsks }] = await Promise.all([
+  const [{ agentRegistry }, { loadTasksByIds, mutateTaskPrototypeRound }, { getPipeline, setPipelineDismissal }, { loadPipelinesForList }, { resolveBridgeAsks }] = await Promise.all([
     import("@/lib/agent/registry"),
     import("@/lib/tasks/store"),
     import("@/lib/pipelines/engine"),
@@ -777,6 +807,7 @@ async function productionDismissalPorts(): Promise<DismissalPorts> {
       return ref.path ? { conversationId: null, path: ref.path } : null;
     },
     task: (taskId) => loadTasksByIds(new Set([taskId]))[0] ?? null,
+    releaseRound: (taskId, reviewId, at) => mutateTaskPrototypeRound(taskId, reviewId, round => { if (round) releaseRound(round, "operator-withdrawal", at); }),
     pipelines: () => loadPipelinesForList(),
     pipeline: (pipelineId) => getPipeline(pipelineId) ?? null,
     setPipelineDismissal: (pipelineId, dismiss, by, drawnMovedAt, note, assertCurrent) =>

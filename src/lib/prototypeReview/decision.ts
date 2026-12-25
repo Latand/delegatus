@@ -12,6 +12,7 @@ import { handleRuntimeRetry } from "@/lib/runtime/http";
 import { SEND_DISCARDED_REASON, SEND_LOST_REASON, SEND_UNVERIFIED_REASON, SEND_UNRECORDED_REASON, SEND_UNSETTLEABLE_REASON, journalVerdict, resolveOriginalSend, resolveSendReceipt } from "@/lib/runtime/sendSettlement";
 import { agentRegistry } from "@/lib/agent/registry";
 import { taskFeedSource } from "@/lib/tasks/store";
+import { OPERATOR_ONLY_FORM, releaseRound } from "@/lib/tasks/pendingDecision";
 import { findSeatRound } from "./seatRounds";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
@@ -303,6 +304,11 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     let issueReportApproval: PrototypeDecision["issueReportApproval"];
     if (inProcess(request)) {
       request.authorize(project);
+      /* The person paths are the browser and the owner's Telegram reply. Every
+         other in-process caller is a model choosing words for the person. */
+      if (round.operatorOnly && request.kind !== "operator-in-process" && !("retry" in input)) {
+        throw new PrototypeError("only a person answers this form: in Delegatus or by a Telegram reply", 403, OPERATOR_ONLY_FORM);
+      }
       if (request.kind === "legatus") {
         const seat = legatusSeatForProject(request.conversationId, project);
         if (!legatusDecisionsEnabled() || !seat) {
@@ -419,6 +425,7 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       ...(issueReportApproval ? { issueReportApproval } : {}),
       decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
+    releaseRound(round, "decision", round.decision.at);
     return true;
   }, !inProcess(request) || request.kind === "operator-in-process" || request.kind === "oauth-member");
 }

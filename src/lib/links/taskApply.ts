@@ -10,6 +10,7 @@ import { sharedLinkState } from "./runtimeState";
  */
 import { BOARD_TASKS_PER_PROJECT_LIMIT, deleteTask } from "@/lib/tasks/commands";
 import { mutateLinkedTasks, TASKS_FILE } from "@/lib/tasks/store";
+import { deletionMeetsOperatorForm, operatorDecisionPending } from "@/lib/tasks/pendingDecision";
 import { taskFingerprint } from "@/lib/tasks/revision";
 import { TASK_SYNC_GROUPS, UNTITLED_TASK_TEXT, type BoardTask, type TaskSyncGroup } from "@/lib/tasks/types";
 
@@ -99,6 +100,13 @@ function mergeRow(local: BoardTask | null, row: WireTask, link: ApplyLink, write
       won = true;
       continue;
     }
+    // A wait only a person ends lives on this installation, and the peer cannot
+    // see it. Its Done is kept out the same way until the person has answered.
+    if (group === "status" && row.status === "done" && local.status !== "done" && operatorDecisionPending(local)) {
+      stamps.status = nextStamp(row.s.status, write.now(), self.prefix);
+      won = true;
+      continue;
+    }
     if (restoresTitle) {
       merged.text = row.text;
       merged.chosen = true;
@@ -142,6 +150,10 @@ export function applyTaskRows(rows: readonly WireRow[], link: ApplyLink, options
       const tomb = write.read(tombstoneKey(row.id));
       if (isWireGone(row)) {
         if (isTombstone(tomb)) continue;
+        // Like the peer's Done above: the peer cannot see that this task asks a
+        // person here. The row and its form stay, and no tombstone is written,
+        // so the task's later rows and a later deletion still apply.
+        if (local && deletionMeetsOperatorForm(local, stampMs(row.gone))) continue;
         const last = local ? newestStamp(local, write.self.prefix) : null;
         write.put({ id: row.id, project: row.project, gone: row.gone, ...(last && last > row.gone ? { last } : {}), o: link.prefix });
         raiseFloor(write, row.project, row.gone);

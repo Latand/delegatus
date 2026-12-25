@@ -43,7 +43,7 @@ export function taskHasBlocker(task: SeatTickTaskInput, now: number): boolean {
 }
 
 export function taskIsOverdue(task: SeatTickTaskInput, now: number): boolean {
-  return task.status !== "done" && !task.runsOn && !!task.dueAt && Date.parse(task.dueAt) <= now
+  return task.status !== "done" && !task.runsOn && !task.decisionPending && !!task.dueAt && Date.parse(task.dueAt) <= now
     && !(task.hold?.until && Date.parse(task.hold.until) > now);
 }
 

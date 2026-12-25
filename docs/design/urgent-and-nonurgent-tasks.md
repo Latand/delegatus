@@ -10,6 +10,46 @@ cited here it changed only `src/lib/mcp/server.ts`, two lines in place (4208,
 GitHub were made on 2026-11-30 between 13:24 and 15:16 UTC and are dated where
 they are used.
 
+## Built so far
+
+Slice A is built, with the one part of B1 that lets a person end the wait
+(§2.3.4). The wait ends by the person's answer, their withdrawal of the form, or
+the operator's High on the card, and every agent path is refused.
+
+- Predicate, release and refusal texts: `src/lib/tasks/pendingDecision.ts`.
+  Starting work: `src/lib/tasks/pendingDecisionExecution.ts`, called beside the
+  proactive fence. Who counts as the operator on the task routes:
+  `src/lib/tasks/decisionAuthority.ts`.
+- Closing is refused in `withTaskCompletion` as well as in `patchTask`, because
+  every writer of Done passes there, including the sweeps that settle old cards.
+- The board and the phone send High again on a card that is already High while an
+  `operatorOnly` form is its newest round. No control was added.
+
+Where main had moved since this was written, or the text did not fit:
+
+- The Legatus timer exists now, with an `operator-only` state and its mark on the
+  form. An `operatorOnly` round takes that state, so no deadline arms.
+- `release` holds `at` and `cause`. `ref` had no reader and was left out.
+- A connector acting for a member is refused as well: a person answers in
+  Delegatus or by a Telegram reply.
+- A person who closes or rejects a task with a waiting form withdraws the form in
+  the same write.
+- Deleting a waiting task is refused to an agent, like closing it.
+- A task marked Done or deleted on a linked installation stays open here while
+  its form waits. A deletion made before the person ended the wait is dropped for
+  good, also when a full scan sends it again; one made later applies. The peer
+  keeps its own deletion, so from then on the task lives only here.
+- The lane the server starts by itself to repair a red main passes the wait: it
+  repairs work already accepted. It is known by the receipt the post-merge watch
+  creates it under (`src/lib/forge/redMainRepair.ts`), which no request can
+  carry, and only its own fix stage passes.
+- High removes the hold also when it still names a form this one replaced.
+
+Still to build, in this order: the rest of B1 (urgency records, their proofs, the
+urgent reminder), B2, B3, C, D. Until C the mandate does not tell a seat to ask
+first, and until the B1 reminder a released task reaches the seat on the ordinary
+schedule.
+
 ## Originating requirement
 
 The operator, 2026-11-30 around 13:20 UTC, in the project seat's

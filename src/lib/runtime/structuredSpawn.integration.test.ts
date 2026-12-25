@@ -50,6 +50,10 @@ import { OperationLease } from "@/lib/operationLease";
 import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliverability";
 import { agentLivenessSnapshot, productionLivenessSources } from "@/lib/lifecycle/liveness";
 import { DEFAULT_STALL_AFTER_MS } from "@/lib/lifecycle/limits";
+import { operatorRound, waitingTask } from "@/lib/tasks/pendingDecision.fixture";
+import { mutateTasks, saveTasks } from "@/lib/tasks/store";
+import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
+import { redMainReceipt } from "@/lib/forge/redMainRepair";
 
 type UnsequencedEvent = RuntimeEvent extends infer Event
   ? Event extends RuntimeEvent ? Omit<Event, "seq"> : never
@@ -8042,6 +8046,87 @@ test("owner relay cutoff after host publication releases its host before the fir
     expect(registry.snapshot().receipts[begun.receipt.launchId]?.state).toBe("failed");
     expect(await client.operationStatus(`spawn_message_${begun.receipt.launchId}`)).toBeNull();
   } finally { await host.release(); journal.close(); }
+});
+
+/* The seat asks the operator while a launch for the same task is on its way
+   (docs/design/urgent-and-nonurgent-tasks.md §2.2): the host is already
+   published, and the last check stands in front of the first prompt. */
+test.each([["builder", "live"], ["builder", "recovered"], ["architect", "live"], ["builder", "red-main repair"]] as const)("a form published during a %s launch (%s) decides whether its first prompt is sent", async (role, route) => {
+  const id = crypto.randomUUID(), cwd = path.join(sandbox, `waiting-task-${id}`), taskId = `task-${id.slice(0, 8)}`;
+  fs.mkdirSync(cwd, { recursive: true });
+  const artifactPath = path.join(cwd, `${id}.jsonl`);
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const journal = new RuntimeJournal(path.join(cwd, "runtime.sqlite"), { structuredHosts: true });
+  const client = runtimeClient(journal);
+  const host = new RoundTripHost("codex", artifactPath, id);
+  const key = { engine: "codex" as const, sessionId: id };
+  const ask = () => { mutateTasks(tasks => ({ tasks: tasks.map(task => ({ ...task, prototypeReviews: [operatorRound("a", { taskId })] })), result: null })); };
+  saveTasks([waitingTask({ id: taskId, status: "inbox", hold: undefined, prototypeReviews: undefined })]);
+  await bindStructuredDeliveryQueue([], { registry, client });
+  const begun = beginLegacySpawnFixture(registry, { engine: "codex", cwd, transport: "structured", accountId: "work", explicitProject: "project-a",
+    role, taskIds: [taskId], launchProfile: { cwd, project: "project-a", role: role as never, title: "Calmer export screen" } });
+  if (begun.kind !== "created") throw new Error("fixture reservation failed");
+  expect(begun.receipt.failureReporting?.taskIds).toEqual([taskId]);
+  if (route === "red-main repair") {
+    const { pipelineCorpus } = await import("@/lib/pipelines/fixtures/corpus");
+    const attempt = pipelineCorpus(2, 2)[1]!.runs.find(run => run.stageId === "build")!.attempts[0]!;
+    const lane = buildPipeline({ id: "red-main-repair", task: "Fix main", taskIds: [taskId], project: "project-a", repoDir: cwd, srcPath: null, srcConversationId: null, now: new Date().toISOString(),
+      stages: [{ id: "fix", kind: "run", role: { roleId: "builder" }, prompt: "Fix the regression", next: null, onFail: null, effectiveRole: { ...attempt.effectiveRole, access: "read-write" } }] });
+    lane.creationRequest = redMainReceipt({ repository: "example/widget", mergeCommit: "a".repeat(40) });
+    lane.state = "running";
+    lane.cursor = { ...lane.cursor!, state: "running" };
+    lane.runs = [{ stageId: "fix", attempts: [{ ...attempt, n: 1, state: "spawning", verdict: null, completedAt: null, error: null, launchId: begun.receipt.launchId, conversationId: begun.receipt.conversationId }] }];
+    savePipelines([lane]);
+  }
+  const launch = () => spawnStructuredConversation({
+    engine: "codex", receipt: begun.receipt, registry, client, prompt: "start the work",
+    spec: { engine: "codex", command: "codex", cwd, windowName: "waiting-task" },
+    account: { engine: "codex", accountId: "work", kind: "managed", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } },
+  }, {
+    startHost: async () => host,
+    bindHost: async (store, target, running, owner, epoch) => {
+      const state = await running.health();
+      store.setStructuredHostClaimed(target, {
+        kind: "codex-app-server", endpoint: state.endpoint,
+        process: { pid: process.pid, startIdentity: "waiting-task-host" },
+        eventCursor: state.eventCursor, protocolVersion: state.protocolVersion, writerClaimEpoch: epoch,
+        activeTurnRef: state.activeTurnRef, pendingAttention: state.pendingAttention, activeFlags: state.activeFlags,
+      }, "idle", owner, epoch);
+      return () => {};
+    },
+    publishHost: async (target, running, ownsOperation) => {
+      if (route === "recovered") throw new RuntimeHostUnavailableError("runtime host request timed out");
+      const release = await publishStructuredDeliveryHost({ key: target, host: running }, ownsOperation);
+      ask();
+      return release;
+    },
+  });
+  try {
+    if (route === "recovered") {
+      expect(await launch()).toMatchObject({ state: "path-pending" });
+      ask();
+      (process as typeof process & { __llvStagedContinuations?: Map<string, unknown> }).__llvStagedContinuations?.delete(begun.receipt.launchId);
+      const reopened = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "off" });
+      await bindStructuredDeliveryQueue([{ key, host }], { registry: reopened, client });
+      await recoverStagedStructuredLaunch(begun.receipt.launchId, reopened, client);
+      await kickStructuredDeliveryQueue();
+      expect(stagedLaunchRecovery(reopened.snapshot().receipts[begun.receipt.launchId])).toMatchObject({ stopped: true, reason: expect.stringContaining("OPERATOR_DECISION_PENDING") });
+      expect(host.sent).toEqual([]);
+    } else if (role === "builder" && route === "live") {
+      await expect(launch()).rejects.toThrow("OPERATOR_DECISION_PENDING");
+      expect(host.sent).toEqual([]);
+      expect(host.releaseCount).toBeGreaterThan(0);
+    } else {
+      await launch();
+      expect(host.sent.map(entry => entry.text)).toEqual(["start the work"]);
+    }
+  } finally {
+    if (route === "red-main repair") savePipelines([]);
+    saveTasks([]);
+    await bindStructuredDeliveryQueue([]);
+    await host.release();
+    journal.close();
+  }
 });
 
 function publicationLatch() {

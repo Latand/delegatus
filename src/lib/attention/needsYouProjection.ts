@@ -9,6 +9,7 @@ import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline } from "@/lib/pipelines/types";
 import type { AutoView } from "@/lib/selfUpdate/auto";
+import { pendingOperatorRound } from "@/lib/tasks/pendingDecision";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import type { AttentionDismissalV1 } from "./dismissals";
@@ -133,6 +134,7 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     const sourceIndex = lane?.stages.findIndex(s => s.id === source?.stageId) ?? -1;
     if (!task && source?.conversationId && ports.seatConversationId && canonical(source.conversationId) !== canonical(ports.seatConversationId)) add("earlier-seat", false, "An earlier seat asked this question", "seat-rounds");
     if (lane && (["completed", "closed"].includes(lane.state) || sourceIndex >= 0 && lane.runs.some(r => lane.stages.findIndex(s => s.id === r.stageId) > sourceIndex && r.attempts.some(a => after(a.startedAt, since))))) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    if (round?.operatorOnly && pendingOperatorRound(task) === round) add("operator-only", false, "Only a person answers or withdraws this form", "tasks");
     if (task?.prototypeReviewReplica) add("elsewhere", false, "This review belongs to another installation", "tasks");
     if (entry.notice.undelivered) add("undelivered", false, "The round is decided and its message keeps failing to reach the seat; Delegatus retries it", "tasks",
       task?.prototypeReviews?.find(r => r.id === entry.notice.reviewId)?.decision?.delivery.failingSince ?? null);

@@ -32,7 +32,7 @@ async function protocol(h: ReturnType<typeof harness>, beforeDismissalWrite?: ()
     authorizedSeats: () => [{ conversationId: SEAT, path: "/seat.jsonl", project: "viewer" }],
     patchPipeline: (id, request) => patchPipeline(id, request, h.ports),
     dismissalPorts: {
-      now: () => new Date(h.ports.now()), resolveConversation: () => null, task: () => null,
+      now: () => new Date(h.ports.now()), resolveConversation: () => null, task: () => null, releaseRound: () => {},
       pipelines: loadPipelines, pipeline: findPipelineRecord,
       setPipelineDismissal: async (id, dismiss, by, moved, note, assertCurrent) => {
         await beforeDismissalWrite?.();

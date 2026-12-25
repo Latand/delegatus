@@ -79,7 +79,7 @@ async function sdk() {
     get dismissalPorts() {
       if (preparation) { const change = preparation; preparation = undefined; queueMicrotask(change); return undefined; }
       return { now: () => new Date(NOW), task: (id: string) => loadTasks().find(t => t.id === id) ?? null,
-      resolveConversation: () => null, pipelines: () => [], pipeline: () => null,
+      resolveConversation: () => null, releaseRound: () => { throw new Error("an agent releases no form"); }, pipelines: () => [], pipeline: () => null,
       setPipelineDismissal: async () => { throw new Error("no lanes in this fixture"); },
       resolveReports: () => ({ resolved: [], alreadyClear: [], unknown: [] }) };
     },

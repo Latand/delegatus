@@ -116,6 +116,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { scanRootEntries } from "@/lib/scanner/roots";
 import { resolveProjectAttribution } from "@/lib/session/projectResolution";
 import type { StructuredHostRetirementReport } from "@/lib/runtime/structuredHostRetirement";
+import { operatorDecisionPending } from "@/lib/tasks/pendingDecision";
 import { loadTasks, loadTasksForList, loadTasksForListAsync, overdueTasks, type OverdueBoardTask } from "@/lib/tasks/store";
 import { telegramPostSignals } from "@/lib/prototypeReview/telegramPostSignals";
 import { loadSeatRounds } from "@/lib/prototypeReview/seatRounds";
@@ -536,7 +537,7 @@ function ignoredMonitorDueVersions(board: readonly BoardTask[], project: string)
   const reusable = Object.isFrozen(board) && projectRowsCache.get(board)?.complete === true;
   const cached = reusable ? monitorDueVersions.get(rows) : undefined;
   if (cached) return cached;
-  const versions = rows.flatMap(task => taskMonitorRef(task) && task.dueAt && Number.isFinite(Date.parse(task.dueAt))
+  const versions = rows.flatMap(task => (taskMonitorRef(task) || operatorDecisionPending(task)) && task.dueAt && Number.isFinite(Date.parse(task.dueAt))
     ? [`t:${task.id}:${Date.parse(task.dueAt)}`] : []);
   if (reusable) monitorDueVersions.set(rows, versions);
   return versions;
@@ -544,8 +545,8 @@ function ignoredMonitorDueVersions(board: readonly BoardTask[], project: string)
 
 function overdueTaskInputs(sources: SeatTickSources, project: string, now: number, openTasks: ReadonlySet<string>, shown: readonly string[], board: readonly BoardTask[]): SeatTickTaskInput[] {
   return performanceSpans.sync("seat-tick.project", () => {
-    // Exclude notices from bounded discovery too, so a prefix of dated notices
-    // cannot prevent real overdue work from reaching the selection window.
+    // Exclude notices, and tasks that wait for a person, from bounded discovery
+    // too, so a prefix of either cannot prevent real overdue work from reaching the selection window.
     const ignored = ignoredMonitorDueVersions(board, project);
     return (sources.overdueTasks?.(project, now, [...shownOverdueDates(shown, now), ...ignored], overdueSweepCursor(shown, now), [...shownOverdueDates(shown, now, true), ...ignored]) ?? []).filter(task => !taskMonitorRef(task)).slice(0, 51).map(task => ({
       id: task.id, title: task.text.split(/\r?\n/, 1)[0]!, status: task.status,
@@ -3124,6 +3125,7 @@ export function refreshSeatTickInput(input: SeatTickCheckInput, sources: SeatTic
     updatedAt: task.updatedAt ?? null, dueAt: task.dueAt,
     priority: task.priority, createdAt: task.createdAt, dueHistory: task.dueHistory,
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
+    ...(operatorDecisionPending(sourceById.get(task.id)) ? { decisionPending: true as const } : {}),
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
   }));
   const ownLanes = performanceSpans.sync("seat-tick.project", () => ownSettledLanes(
@@ -3708,6 +3710,7 @@ async function gatherSeatTickInputWork(
     updatedAt: task.updatedAt ?? null, dueAt: task.dueAt,
     priority: task.priority, createdAt: task.createdAt, dueHistory: task.dueHistory,
     accepted: task.chosen === true, hold: task.hold, waitingSince: task.statusBy?.at ?? task.createdAt ?? task.updatedAt,
+    ...(operatorDecisionPending(sourceById.get(task.id)) ? { decisionPending: true as const } : {}),
     /* The guard is the guarantee; this only saves wakes (M.4). */
     ...(linked && !runsHere(task, linked) ? { runsOn: machineLabel(task.machine!, linked).label } : {}),
   }));

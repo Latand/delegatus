@@ -4958,7 +4958,7 @@ test("the internal needs-you read shares the operator summary and its warm cache
   const scansBefore = scans;
   expect((await operatorBoardRepresentation()).tasks).toEqual(operator.tasks);
   expect(scans).toBe(scansBefore);
-  await dismissAttention({ kind: "prototype", taskId: task.id, reviewId: "round-a" }, { kind: "operator" }, { ports: { now: () => new Date(), task: () => task as never, resolveConversation: () => null, pipelines: () => [], pipeline: () => null, setPipelineDismissal: async () => ({}), resolveReports: () => ({ resolved: [], alreadyClear: [], unknown: [] }) } });
+  await dismissAttention({ kind: "prototype", taskId: task.id, reviewId: "round-a" }, { kind: "operator" }, { ports: { now: () => new Date(), task: () => task as never, resolveConversation: () => null, pipelines: () => [], pipeline: () => null, setPipelineDismissal: async () => ({}), releaseRound: () => {}, resolveReports: () => ({ resolved: [], alreadyClear: [], unknown: [] }) } });
   expect((await operatorBoardRepresentation()).tasks[0]!.prototypeReview?.waitingDismissal?.by).toEqual({ kind: "operator" });
 });
 

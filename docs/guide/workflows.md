@@ -114,8 +114,12 @@ off the waiting lists without a choice, and can be undone. If the review was
 also posted to Telegram, **Send to Telegram again** resends it.
 
 A review is published after a visual critic has passed it. Before work on a
-request with important choices open, a review can instead hold three to seven
+request with important choices open, a review can instead hold one to seven
 questions; answer them in one message or skip to the recommended answers.
+
+A form reserved for you waits as long as it takes: no agent can answer it,
+withdraw it, close its task or start building it. Answer the form, hide it, or
+set the card's priority to High to let the work start.
 
 On a phone the review fills the screen, and a tap opens a frame full screen, where two fingers zoom, one pans and a sideways
 swipe steps to the next frame (the

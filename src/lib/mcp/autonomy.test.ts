@@ -12,6 +12,7 @@ import { publishPrototype, findPrototypeRound, mutatePrototypeRound } from "@/li
 import { decidePrototype } from "@/lib/prototypeReview/decision";
 import { doneCandidates } from "@/lib/done/candidates";
 import { prototypeWorld } from "@/lib/prototypeReview/world";
+import { saveTasks } from "@/lib/tasks/store";
 import { shutdownTaskPageWorker } from "@/lib/links/taskPageWorker";
 
 const at = "2026-10-15T00:00:00.000Z";
@@ -181,6 +182,21 @@ test("real MCP form decisions retain undo and reject native association, other p
   setSystemTime(now + 8 * 3_600_000);
   await expect(api.seat_tick_settings({ clientRequestId: "late", autonomyDecision: { ...entry, id: "late", review: { ...entry.review, reviewId: late.id } } })).rejects.toThrow("no longer active");
   expect(findPrototypeRound(null, late.id)?.decision).toBeUndefined();
+});
+
+test("autonomy leaves a form reserved for the operator waiting, and the whole call changes nothing", async () => {
+  setSystemTime(now);
+  const project = "autonomy-operator-only";
+  seed(project);
+  saveTasks([{ id: "task-autonomy", project, status: "inbox", placement: "unplaced", text: "Calmer export screen", assignments: [], createdAt: at, updatedAt: at }]);
+  const round = await publishPrototype({ clientRequestId: "operator-only", title: "Before work", operatorOnly: true,
+    questions: [{ id: "layout", text: "Which layout?", options: [{ label: "Compact", recommended: true }, { label: "Spacious" }] }] }, "task-autonomy", { conversationId: "conversation_seat" });
+  const before = JSON.stringify(readSeatTickSettings(project));
+  await expect(binding(project).seat_tick_settings({ clientRequestId: "decide-operator-only", monitorPrompt: "Watch the board", autonomyDecision: { startedAt: at, id: "operator-only", taskId: "task-autonomy",
+    decision: "Compact", why: "Fits", undo: "Choose Spacious", review: { reviewId: round.id, chosen: [], comment: "", answers: [{ questionId: "layout", options: [0] }] } } }))
+    .rejects.toMatchObject({ details: { code: "OPERATOR_ONLY_FORM", status: 403 } });
+  expect(JSON.stringify(readSeatTickSettings(project))).toBe(before);
+  expect(findPrototypeRound("task-autonomy", round.id)?.decision).toBeUndefined();
 });
 
 test("the tool schema preserves rejection and per-question skips with seat attribution", async () => {

@@ -50,6 +50,7 @@ import { storedTaskHold } from "./hold";
 import { storedTaskSteps } from "./steps";
 import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
+import { operatorDecisionPending } from "./pendingDecision";
 import type { RecentCreate } from "./commands";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
@@ -658,7 +659,7 @@ export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FI
       const row = collection.get(selection.row_key);
       const task = row ? coerceTask(row) : null;
       return task && canonicalProject(task.project) === canonical && task.status !== "done" && runsHere(task, context)
-        && task.dueAt && Date.parse(task.dueAt) <= nowMs
+        && task.dueAt && Date.parse(task.dueAt) <= nowMs && !operatorDecisionPending(task)
         && !(task.hold?.until && Date.parse(task.hold.until) > nowMs) ? [{ ...task, ...(selection.advance ? { overdueSweep: Buffer.from(JSON.stringify([selection.priority, selection.eligible_at, selection.row_key])).toString("base64url") } : {}) }] : [];
     });
 }

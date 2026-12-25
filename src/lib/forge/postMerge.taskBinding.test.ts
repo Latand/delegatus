@@ -7,6 +7,8 @@ const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/re
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 const { scheduleAutoMerge, resetAutoMergeForTests } = await import("./autoMerge");
 const { recoveryRequest } = await import("./postMerge");
+import { operatorDecisionPending } from "@/lib/tasks/pendingDecision";
+import { operatorRound } from "@/lib/tasks/pendingDecision.fixture";
 import type { Pipeline } from "@/lib/pipelines/types";
 
 const at = "2026-10-30T12:00:00.000Z";
@@ -103,6 +105,27 @@ test("fresh recovery binds every source outcome before reservation and retains i
   await f.sweep();
   expect(loadPipelines()).toHaveLength(2);
   expect(f.current().merge?.recovery?.fixPipelineId).toBe(repair!.id);
+});
+
+test("the repair of a red main starts while its task waits for the operator; an agent's launch on the same task does not", async () => {
+  const f = await fixture();
+  saveTasks(loadTasks().map(row => row.id === "outcome-one" ? { ...row, prototypeReviews: [operatorRound("a", { taskId: row.id, project: row.project })] } : row));
+  await f.sweep();
+  expect(f.logs.filter(line => line.includes("failed"))).toEqual([]);
+  const repair = f.repair()!;
+  expect(repair.taskIds).toEqual(["outcome-one", "outcome-two"]);
+  expect(f.current().merge?.recovery?.fixPipelineId).toBe(repair.id);
+  expect(f.reserve(repair, "fix-one").kind).toBe("created");
+  const launch = (key: string, containerId: string, stageId: string, origin: object) => () => f.registry().beginSpawnRequest({ engine: "codex", transport: "structured", cwd: f.source.repoDir,
+    clientAttemptId: key, explicitProject: "viewer", role: "builder", taskIds: ["outcome-one"], origin: origin as never,
+    memberships: [{ kind: "pipeline", containerId, role: "builder", stageId, slot: key, stageOrder: 0, round: 1, parentConversationId: "conversation_seat" }],
+    launchProfile: emptyLaunchProfile({ cwd: f.source.repoDir, title: "Build the next part" }) });
+  const container = (containerId: string) => ({ kind: "container", container: "pipeline", containerId, creatorConversationId: "conversation_seat" });
+  /* An agent attaching its own launch to the repair, another stage of it, and another lane. */
+  expect(launch("attached", repair.id, "fix", { kind: "agent", conversationId: "conversation_seat" })).toThrow("OPERATOR_DECISION_PENDING");
+  expect(launch("other-stage", repair.id, "extra", container(repair.id))).toThrow("OPERATOR_DECISION_PENDING");
+  expect(launch("other-lane", "source", "fix", container("source"))).toThrow("OPERATOR_DECISION_PENDING");
+  expect(operatorDecisionPending(loadTasks().find(row => row.id === "outcome-one"))).toBe(true);
 });
 
 test.each(["empty", "deleted", "wrong-project", "unavailable"] as const)("fresh recovery refuses %s source membership and can retry after correction", async kind => {

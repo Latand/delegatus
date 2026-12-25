@@ -4,8 +4,10 @@ import { orchestratorSeatIdentityForConversation } from "@/lib/orchestrator/seat
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { PrototypeReviewRound } from "./types";
 
-/** Seat approval forms reserve these questions for a person. Task authors choose their own question IDs. */
+/** Seat approval forms reserve these questions for a person. Task authors choose their own question IDs
+    and reserve a whole round with `operatorOnly`. */
 export function operatorOnlySeatQuestions(round: PrototypeReviewRound, approvedIssueReport = false): boolean {
+  if (round.operatorOnly) return true;
   return round.taskId === null && !!round.questions?.some(question =>
     question.skippable === false || question.id === APP_CONNECT_QUESTION || (!approvedIssueReport && question.id === ISSUE_REPORT_QUESTION_ID));
 }

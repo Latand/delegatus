@@ -162,7 +162,9 @@ function changeOf(field: TaskField, value: unknown): TaskFieldChange {
 /** Whether a stored row already shows `change`. */
 export function rowHolds(task: BoardTask, change: TaskFieldChange): boolean {
   if (change.field === "color") return (task.color ?? null) === change.value;
-  if (change.field === "priority") return taskPriority(task) === change.value;
+  /* High also ends a wait for the operator's answer, so a row that already
+     reads High while such a form waits still has something to save. */
+  if (change.field === "priority") return taskPriority(task) === change.value && !(change.value === "high" && task.prototypeReview?.operatorOnly);
   if (change.field === "icon") return (task.icon ?? null) === change.value;
   if (change.field === "text") return task.text === change.value;
   if (change.field === "details") return (task.details ?? "") === change.value;

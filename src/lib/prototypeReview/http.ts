@@ -58,6 +58,7 @@ export function prototypeFailure(error: unknown, route = "prototype review"): Ne
   if (!(error instanceof PrototypeError)) console.error(`[prototype review] ${route}`, error);
   return NextResponse.json({
     error: error instanceof PrototypeError ? error.message : "prototype review is unavailable",
+    ...(!ambiguous && error instanceof PrototypeError && error.code ? { code: error.code } : {}),
     ...(ambiguous ? { code: "short_id_ambiguous", field: "reviewId", retryable: false, candidates: (error as { candidates?: string[] }).candidates } : {}),
   }, { status: error instanceof PrototypeError ? error.status : 503 });
 }
@@ -188,7 +189,7 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
   try {
     let raw = await request.json();
     if (raw?.issueReport !== undefined) {
-      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId and issueReportRecommend");
+      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined || raw.operatorOnly !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId and issueReportRecommend");
       const target = await withPrototypeState(() => publicationTarget(request, undefined, world));
       if (target.taskId !== null || !target.seat) throw new PrototypeError("only the designated seat asks for issue-report approval", 403);
       const result = await resolveIssueReportDigest(raw.issueReport);
@@ -210,7 +211,7 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
     await postPrototypeReviewToTelegram(round);
     return NextResponse.json({ reviewId: round.id, taskId, project: round.project, title: round.title, variants: round.variants.length,
       ...(round.critic ? { critic: { stageId: round.critic.stageId, attempt: round.critic.attempt, outcome: round.critic.outcome } } : {}),
-      ...(round.questions ? { questions: round.questions.length } : {}),
+      ...(round.questions ? { questions: round.questions.length } : {}), ...(round.operatorOnly ? { operatorOnly: true } : {}),
       frames: round.variants.reduce((n,v) => n + v.frames.length,0), videos: round.variants.reduce((n,v) => n + v.videos.length,0) });
   } catch (error) { return prototypeFailure(error, "POST /api/prototype-reviews"); }
 }

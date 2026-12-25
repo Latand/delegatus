@@ -7,6 +7,9 @@ import { withStructuredSetupCustody } from "./structuredSetupCustody";
 import { assertMemberLaunchAllowed } from "@/lib/team/memberLaunchAuthority";
 import { recordHostStop, withHostStopOrigin } from "./hostExit";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
+import { launchWriteCapable, pendingDecisionExecutionError } from "@/lib/tasks/pendingDecisionExecution";
+import { OperatorDecisionPendingError } from "@/lib/tasks/pendingDecision";
+import { repairsRedMain } from "@/lib/forge/redMainRepair";
 import { startupHostSnapshot, startupStructuredHostKeys } from "./startupSnapshot";
 import { assertStateStartupMutation, isOperatorOwnedDirectory, StateStartupMutationRefused } from "@/lib/stateOwnership";
 import { FileTransactionAdmissionError } from "@/lib/state/fileTransaction";
@@ -3250,6 +3253,18 @@ export function releaseFailedStagedLaunchContinuation(
   return true;
 }
 
+/** A first launch of an agent that can write, on a task that waits for a
+    person. A resume continues work that was admitted before. */
+function assertLaunchDecided(receipt: SpawnReceipt): void {
+  if (receipt.purpose !== "launch" || receipt.agentRole === "orchestrator") return;
+  const error = pendingDecisionExecutionError(receipt.failureReporting?.taskIds ?? [], launchWriteCapable({ role: receipt.agentRole, readOnly: receipt.launchProfile.readOnly }));
+  if (!error) return;
+  /* The repair of a red main, read from the lane that reserved this launch. */
+  const lane = findPipelineLaunchOwner(receipt.launchId);
+  const stage = lane?.runs.find(run => run.attempts.some(attempt => attempt.launchId === receipt.launchId));
+  if (!repairsRedMain(lane, stage?.stageId)) throw new OperatorDecisionPendingError(error);
+}
+
 /** One probe per wake. No sleep, new host, retry operation, or new message id.
  * Only the process holding the staged host can publish or dispatch. Other
  * controllers adopt the completed receipt without actuating this launch. */
@@ -3461,6 +3476,7 @@ export async function recoverStagedStructuredLaunch(
         curatorAuthorize = () => {
           assertProactiveTaskExecution([...(receipt.failureReporting?.taskIds ?? []),
             ...proactiveConversationTaskIds([receipt.conversationId, receipt.parentConversationId], registry)], undefined, () => proactiveConversationContext(receipt.conversationId, registry, { id: receipt.accountId, engine: receipt.engine as "claude" | "codex", model: receipt.launchProfile.model }));
+          assertLaunchDecided(receipt);
           curator();
         };
         options.assertActive?.();
@@ -3606,9 +3622,11 @@ export async function spawnStructuredConversation(
   input = { ...input, authorize: async () => {
     assertProactiveTaskExecution([...(input.receipt.failureReporting?.taskIds ?? []),
       ...proactiveConversationTaskIds([input.receipt.conversationId, input.receipt.parentConversationId], input.registry)], undefined, () => proactiveConversationContext(input.receipt.conversationId, input.registry, { id: input.receipt.accountId, engine: input.receipt.engine as "claude" | "codex", model: input.receipt.launchProfile.model }));
+    assertLaunchDecided(input.receipt);
     await authorize?.();
     assertProactiveTaskExecution([...(input.receipt.failureReporting?.taskIds ?? []),
       ...proactiveConversationTaskIds([input.receipt.conversationId, input.receipt.parentConversationId], input.registry)], undefined, () => proactiveConversationContext(input.receipt.conversationId, input.registry, { id: input.receipt.accountId, engine: input.receipt.engine as "claude" | "codex", model: input.receipt.launchProfile.model }));
+    assertLaunchDecided(input.receipt);
   } };
   const assertMemberCurrent = () => {
     if (!input.receipt.launchProfile.workspace) return;
