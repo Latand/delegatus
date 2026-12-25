@@ -440,7 +440,7 @@ test("the activation hook restores before the stores open, and the incident card
   const directory = sandbox();
   const database = stateDatabase(directory);
   seedTasks(directory, ["kept"]);
-  const pass = runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
+  const pass = await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
   expect(pass.get("state.sqlite")?.state).toBe("taken");
   seedTasks(directory, ["kept", "after-backup"]);
   checkpoint(database.filename);
@@ -610,11 +610,11 @@ test("a connection held across the restore never writes into the set-aside files
   expect(fs.existsSync(`${database.filename}.swapping`)).toBe(false);
 });
 
-test("a failure after the damaged files move aside records an incident and a card, and keeps the damaged files", () => {
+test("a failure after the damaged files move aside records an incident and a card, and keeps the damaged files", async () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
   seedTasks(directory, ["kept"]);
-  expect(runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") }).get("state.sqlite")?.state).toBe("taken");
+  expect((await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") })).get("state.sqlite")?.state).toBe("taken");
   checkpoint(database.filename);
   fs.writeFileSync(database.filename, Buffer.alloc(fs.statSync(database.filename).size, 0x5a));
   const damaged = fs.readFileSync(database.filename);
@@ -651,18 +651,83 @@ test("an unreadable incident record is kept aside, never discarded", () => {
   expect(fs.readFileSync(path.join(directory, kept[0]!), "utf8")).toContain("database-res");
 });
 
-test("a failing backup records an incident, once a day", () => {
+test("a failing backup records an incident, once a day", async () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
   fs.writeFileSync(database.filename, Buffer.alloc(8192, 0));
-  const first = runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
+  const first = await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
   expect(first.get("state.sqlite")?.state).toBe("failed");
-  runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:10:00Z") });
+  await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:10:00Z") });
   const recorded = readStorageIncidents(directory, { now: new Date("2026-09-19T10:11:00Z") }).filter((incident) => incident.kind === "backup-failed");
   expect(recorded.map((incident) => incident.database)).toEqual(["state.sqlite"]);
   expect(recorded[0]?.message).toContain("There is no backup yet");
-  runBackupPass(directory, new Map(), { now: new Date("2026-09-20T10:00:01Z") });
+  await runBackupPass(directory, new Map(), { now: new Date("2026-09-20T10:00:01Z") });
   expect(readStorageIncidents(directory, { now: new Date("2026-09-20T10:01:00Z") }).filter((incident) => incident.kind === "backup-failed")).toHaveLength(2);
+});
+
+test.each(["success", "flush failure", "WAL growth"] as const)("paced worker snapshot with %s", async (scenario) => {
+  const directory = sandbox();
+  const { filename, name } = stateDatabase(directory);
+  const backups = backupDirectory(directory);
+  const revisions = new Map<string, string>();
+  const writer = new Database(filename, { create: true });
+  const mib = 1024 ** 2;
+  try {
+    writer.exec("PRAGMA page_size = 8192; PRAGMA journal_mode = WAL; CREATE TABLE data(body BLOB)");
+    const previous = (await runBackupPass(directory, revisions, { now: new Date("2026-09-19T10:00:00Z") })).get(name);
+    if (previous?.state !== "taken") throw new Error("expected an initial snapshot");
+    const saved = fs.readFileSync(previous.file);
+    const revision = revisions.get(name);
+    writer.exec("INSERT INTO data VALUES (zeroblob(40000000)); CREATE TABLE tail(value); INSERT INTO tail VALUES (1)");
+
+    const sizes: number[] = [];
+    const sync = fs.fsyncSync;
+    const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      const file = fs.fstatSync(fd);
+      if (file.isFile() && file.size > mib) {
+        sizes.push(file.size);
+        if (sizes.length === 1) writer.exec("UPDATE tail SET value = 2");
+        if (sizes.length === 2 && scenario === "flush failure") throw new Error("step flush failed");
+      }
+      sync(fd);
+    });
+    const stat = fs.statSync;
+    const growth = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      const info = stat(file, options);
+      if (info && file === `${filename}-wal` && scenario === "WAL growth" && sizes.length >= 2) {
+        return { ...info, size: Number(info.size) + 257 * mib };
+      }
+      return info;
+    }) as typeof fs.statSync);
+    const started = performance.now();
+    const pass = await runBackupPass(directory, revisions, { now: new Date("2026-09-19T11:00:00Z") })
+      .finally(() => { growth.mockRestore(); flush.mockRestore(); });
+    const outcome = pass.get(name);
+    expect(sizes[0]).toBeGreaterThan(0);
+    expect(sizes[1]).toBeGreaterThan(sizes[0]);
+    expect(sizes[1]).toBeLessThanOrEqual(32 * mib);
+    expect(fs.readFileSync(previous.file)).toEqual(saved);
+    const files = fs.readdirSync(backups).sort();
+    if (scenario !== "success") {
+      expect(outcome).toMatchObject({ state: "failed" });
+      if (outcome?.state === "failed") expect(outcome.detail).toContain(scenario === "WAL growth" ? "WAL grew" : "step flush failed");
+      expect(revisions.get(name)).toBe(revision);
+      expect(files).toEqual([path.basename(previous.file)]);
+    } else {
+      if (outcome?.state !== "taken") throw new Error("expected a completed snapshot");
+      expect(performance.now() - started).toBeGreaterThanOrEqual(outcome.bytes * 1000 / (96 * mib));
+      expect(sizes.slice(2)).toEqual([outcome.bytes, outcome.bytes]);
+      expect(files).toEqual([path.basename(previous.file), path.basename(outcome.file)]);
+      if (process.platform !== "win32") expect(fs.statSync(outcome.file).mode & 0o777).toBe(0o600);
+      const copy = new Database(outcome.file, { readonly: true });
+      try {
+        expect(copy.query("SELECT value FROM tail").get()).toEqual({ value: 1 });
+        expect(writer.query("SELECT value FROM tail").get()).toEqual({ value: 2 });
+        expect(copy.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
+      } finally { copy.close(); }
+    }
+    expect(writer.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+  } finally { writer.close(); }
 });
 
 test("a backup pass of a realistic database runs in the worker and leaves the Viewer's event loop free", async () => {
