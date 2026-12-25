@@ -990,13 +990,18 @@ function backfillRuleSnapshotHashes(db: Database): void {
   }
 }
 
+const requiredStateObjects = [...stateSchemaNames,
+  "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
+  "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"];
+
 /** Viewer startup can move a missing-index build off the serving loop.
  * The regular opener still verifies the actual file after the worker exits. */
 export function stateIndexRepairNeeded(filename: string): boolean {
   if (!fs.existsSync(filename) || !mayRunStateStartupMutation(path.dirname(filename))) return false;
   const db = sharedStateReadonlyDatabase(filename);
   const names = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')").all().map(row => row.name));
-  return names.has("state_rows") && (!stateSchemaNames.every(name => names.has(name))
+  return names.has("state_rows") && (!requiredStateObjects.every(name => names.has(name))
+    || !operatorDecisionSchemaNames.every(name => names.has(name))
     || !Object.keys(roleViewIndexes).every(name => names.has(name))
     || !provisioningIndexes.ready(names) || !pipelineControllerScheduleIndexes.ready(names)
     || !pipelineObservationIndexes.ready(names) || !pipelineHandoffWaitIndex.ready(names)
@@ -1033,9 +1038,7 @@ function openRawDatabase(filename: string): Database {
             db.exec("COMMIT");
           }
         };
-        if ([...stateSchemaNames,
-          "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
-          "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
+        if (requiredStateObjects.every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
           && (pipelineObservationIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))

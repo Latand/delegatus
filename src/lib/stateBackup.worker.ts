@@ -19,8 +19,8 @@ process.stdin.on("end", async () => {
     const { initializeStateCollectionsAsync, markStateSqliteCutoverReady } = await import("./state/sqliteStateStore");
     const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
     // Map repeated scans only in this short-lived Linux repair process.
-    if (process.platform === "linux" && !process.env.LLV_SQLITE_MMAP_MB) {
-      process.env.LLV_SQLITE_MMAP_MB = "1024";
+    if (process.platform === "linux") {
+      process.env.LLV_SQLITE_MMAP_MB ??= "1024";
       (await import("./sqliteMemoryMap")).enableSqliteMemoryMap();
     }
     const filename = statePath("state.sqlite");

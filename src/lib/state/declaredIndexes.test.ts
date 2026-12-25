@@ -444,6 +444,13 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
         process.env.LLV_STATE_OWNER = "tool";
         const traversal = AttemptProtectionInventory.forSweep(directory, "fixture", directory, () => {});
         try { expect(traversal.pending()).toBe(directory); } finally { traversal.close(); }
+        const scratch = path.join(directory, "new-root");
+        const sweep = () => AttemptProtectionInventory.forSweep(scratch, "fixture", scratch, () => {});
+        expect(() => new AttemptProtectionInventory(scratch, "fixture")).toThrow(StateStartupMutationRefused);
+        const first = sweep();
+        try { first.record(scratch, "fixture", true, [], new Map()); } finally { first.close(); }
+        const resumed = sweep();
+        try { expect(resumed.pending()).toBeUndefined(); } finally { resumed.close(); }
         process.env.LLV_STATE_OWNER = "viewer";
       }
       await store.open(filename);
@@ -555,7 +562,12 @@ test("temporary data requires startup authority for missing tables and journal m
       const before = versions(observer);
       for (const owner of ["mcp", "tool"]) run(owner, open, 7);
       expect(versions(observer)).toEqual(before);
-      const mode = () => observer.query("PRAGMA journal_mode").get();
+      // An existing DELETE connection caches its old mode until it reads
+      // another page. Inspect what a new connection would actually use.
+      const mode = () => {
+        using fresh = new Database(file, { readonly: true });
+        return fresh.query("PRAGMA journal_mode").get();
+      };
       expect(mode()).toEqual({journal_mode: sql.startsWith("DROP") ? "wal" : "delete"});
       run("viewer", open);
       expect(mode()).toEqual({journal_mode:"wal"});
@@ -797,6 +809,12 @@ test("restricted registry opens refuse required repairs and leave migrations to 
     expect(absent.exitCode).toBe(7);
     expect(absent.stderr.toString()).toContain("StateStartupMutationRefused");
     expect(fs.existsSync(filename)).toBe(false);
+    const predecessor = run("viewer", "restricted");
+    expect(predecessor.exitCode, predecessor.stderr.toString()).toBe(0);
+    const legacy = indexes(filename);
+    const reader = run("mcp", "restricted");
+    expect(reader.exitCode, reader.stderr.toString()).toBe(0);
+    expect(indexes(filename)).toEqual(legacy);
     const seeded = run("viewer", "full");
     expect(seeded.exitCode, seeded.stderr.toString()).toBe(0);
     // A restricted connection skips archive and launch migrations. Exercise
