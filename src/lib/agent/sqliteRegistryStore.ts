@@ -6623,18 +6623,25 @@ export class SqliteAgentRegistryStore {
   /** Each state has a keyset index. Read the failure clock from the
    * matching owner, never from reservation creation. A missing or
    * contradictory owner cannot justify postponing the reservation. */
-  terminalDeliveryHeaders(state: "delivery-uncertain" | "failed", after: string, limit: number) {
-    return this.db.query<{ row_key: string; settled_at: string | null }, [string, string, number]>(`
-      SELECT d.row_key, CASE WHEN json_extract(o.value_json,'$.deliveryId')=d.row_key
-        AND (json_extract(o.value_json,'$.terminalState')='failed'
-          OR json_extract(o.value_json,'$.requestDigest')=json_extract(d.value_json,'$.requestDigest'))
-        AND json_type(o.value_json,'$.settledAt')='text'
-        THEN json_extract(o.value_json,'$.settledAt') END AS settled_at
-      FROM registry_rows d LEFT JOIN registry_rows o ON o.collection='deliveryOperationOwners'
-        AND o.row_key=CASE WHEN coalesce(json_extract(d.value_json,'$.command.operationId'),'') IN ('',0)
-          THEN d.row_key ELSE json_extract(d.value_json,'$.command.operationId') END
-      WHERE d.collection='heldDeliveries' AND json_extract(d.value_json,'$.state')=?
-        AND d.row_key>? ORDER BY d.row_key LIMIT ?`).all(state, after, limit);
+  terminalDeliveryHeaders(after: string, limit: number) {
+    const keys = this.rowKeyPage("heldDeliveries", after, Math.max(1, Math.min(256, limit)),
+      { field: "state", value: ["delivery-uncertain", "failed"] });
+    if (!keys.length) return [];
+    const operation = `CASE WHEN coalesce(json_extract(d.value_json,'$.command.operationId'),'') IN ('',0)
+      THEN d.row_key ELSE json_extract(d.value_json,'$.command.operationId') END`;
+    return this.db.query<{ id: string; operationId: string; conversationId: ViewerConversationId;
+      state: HeldDelivery["state"]; settledAt: string | null }, string[]>(`
+      SELECT d.row_key AS id, ${operation} AS operationId,
+        json_extract(d.value_json,'$.conversationId') AS conversationId, json_extract(d.value_json,'$.state') AS state,
+        CASE WHEN json_extract(o.value_json,'$.deliveryId')=d.row_key
+          AND json_extract(d.value_json,'$.state')='failed'
+          AND (json_extract(o.value_json,'$.terminalState')='failed'
+            OR json_extract(o.value_json,'$.requestDigest')=json_extract(d.value_json,'$.requestDigest'))
+          AND json_type(o.value_json,'$.settledAt')='text'
+          THEN json_extract(o.value_json,'$.settledAt') END AS settledAt
+      FROM registry_rows d LEFT JOIN registry_rows o ON o.collection='deliveryOperationOwners' AND o.row_key=${operation}
+      WHERE d.collection='heldDeliveries' AND d.row_key IN (${keys.map(() => "?").join(",")})
+      ORDER BY d.row_key`).all(...keys);
   }
 
   /** Seek the insertion tail independently of the held-state page. A long

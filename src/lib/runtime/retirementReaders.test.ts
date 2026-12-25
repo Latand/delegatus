@@ -1084,7 +1084,7 @@ test("startup terminal selection reads current uncertain and failed deliveries w
         sqliteMode: "sqlite", onSqliteRowPayloadRead: (_collection, count) => { payloads += count; },
       });
       const peer = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry });
-      const select = () => typeof registry.terminalDeliveryCandidates === "function" ? [...registry.terminalDeliveryCandidates()].flat()
+      const select = () => typeof registry.terminalDeliveryCandidates === "function" ? registry.terminalDeliveryCandidates()
         : Object.values(registry.readOnlySnapshot().heldDeliveries).filter(row => row.state === "failed" || row.state === "delivery-uncertain");
       try {
         payloads = 0;
@@ -1098,8 +1098,8 @@ test("startup terminal selection reads current uncertain and failed deliveries w
         expect(select().map(row => row.id).sort()).toEqual(["terminal-fixture-1", "terminal-fixture-2"]);
       } finally { peer.close(); registry.close(); }
     }
-    expect(reads[0]).toBeGreaterThan(0);
-    expect(reads[1]).toBe(reads[0]);
+    expect(reads).toEqual([0, 0]);
+
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 

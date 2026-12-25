@@ -4074,6 +4074,18 @@ function discardableDeliveryFailure(error: string | null, disposition: DeliveryT
     && !error?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX));
 }
 
+/** The in-memory reader returns the same startup identities as SQLite. */
+export function terminalDeliveryPage(file: RegistryFile, after: string, limit: number) {
+  return registryCollectionPage(file, "heldDeliveries", after, limit,
+    { field: "state", value: ["delivery-uncertain", "failed"] }).map(id => {
+    const delivery = file.heldDeliveries[id]!;
+    const operationId = delivery.command.operationId;
+    const owner = file.deliveryOperationOwners[operationId];
+    return { id, operationId, conversationId: delivery.conversationId, state: delivery.state,
+      settledAt: owner?.deliveryId === id && owner.terminalState === "failed" ? owner.settledAt : null };
+  });
+}
+
 function terminalDeliveryFailureIsAbsorbing(delivery: HeldDelivery): boolean {
   return delivery.state === "failed"
     && (delivery.error === OPERATOR_DISCARDED_DELIVERY_REASON
@@ -14994,55 +15006,13 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
-  /** A page is detached before yielding. Empty pages give the caller a
-   * chance to yield while crossing a long stretch outside the time window.
-   * Omitting the cutoff covers both windows in one pass. */
-  *terminalDeliveryCandidates(options: {
-    cutoff?: number; history?: boolean; retryOnly?: ReadonlySet<string>; pageSize?: number;
-  } = {}): Generator<HeldDelivery[]> {
-    const limit = Math.min(256, Math.max(1, options.pageSize ?? 16));
-    const selected = (at: string | null) => options.cutoff === undefined
-      || (Date.parse(at ?? "") < options.cutoff) === Boolean(options.history);
-    const include = (file: RegistryFile, delivery: HeldDelivery) => {
-      if (delivery.state === "delivery-uncertain") return !options.history;
-      if (delivery.state !== "failed") return false;
-      const owner = file.deliveryOperationOwners[delivery.command.operationId];
-      return selected(owner?.deliveryId === delivery.id && owner.terminalState === "failed" ? owner.settledAt : null);
-    };
-    const keyed = { skipColdKeyInitialization: true };
-    if (options.retryOnly) {
-      for (const id of options.retryOnly) {
-        yield this.readKeyed(file => clone(deliveriesForOperation(file, id).filter(row => include(file, row))), keyed);
-      }
-      return;
-    }
+  /** Startup needs only identities and failure times until a candidate
+      reaches its reconciliation page. Each operation is then re-read. */
+  terminalDeliveryCandidates(after = "", limit = 16) {
     const store = this.sqliteStore;
-    if (!store || (this.sqliteMode !== "sqlite" && this.sqliteMode !== "read")) {
-      const file = this.readOnlySnapshot();
-      const keys = Object.keys(file.heldDeliveries);
-      for (let offset = 0; offset < keys.length; offset += limit) {
-        yield clone(keys.slice(offset, offset + limit).map(key => file.heldDeliveries[key]!).filter(row => include(file, row)));
-      }
-      return;
-    }
-    for (const state of ["delivery-uncertain", "failed"] as const) {
-      if (state === "delivery-uncertain" && options.history) continue;
-      let after = "";
-      for (;;) {
-        const { headers, page } = this.readKeyed(file => {
-          const headers = store.terminalDeliveryHeaders(state, after, limit);
-          const page = headers.flatMap(header => {
-            if (state === "failed" && !selected(header.settled_at)) return [];
-            const row = file.heldDeliveries[header.row_key];
-            return row?.state === state ? [clone(row)] : [];
-          });
-          return { headers, page };
-        }, keyed);
-        if (headers.length) yield page;
-        if (headers.length < limit) break;
-        after = headers.at(-1)!.row_key;
-      }
-    }
+    return this.readKeyed(file => store && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+      ? store.terminalDeliveryHeaders(after, limit)
+      : terminalDeliveryPage(file, after, limit), { skipColdKeyInitialization: true });
   }
 
   terminalizeHeldDelivery(id: string, reason: string): HeldDelivery {

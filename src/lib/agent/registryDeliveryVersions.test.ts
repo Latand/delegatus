@@ -417,24 +417,37 @@ test.each(["hot", "archive"])("startup pages and late confirmation stay keyed on
   try {
     await registry.prepareReadOnlySnapshot();
     reads = 0;
-    const ready = [...registry.terminalDeliveryCandidates({ cutoff })].flat();
-    expect(ready.map(row => row.clientMessageId).sort()).toEqual(["history-0", "history-1", "open"]);
-    expect(reads).toBeLessThan(8);
-    const seen = new Set<string>();
-    reads = 0;
-    for (const page of registry.terminalDeliveryCandidates({ cutoff, history: true })) {
+    const ready: string[] = [];
+    const deferred: string[] = [];
+    let after = "";
+    for (;;) {
+      const page = registry.terminalDeliveryCandidates(after, 16);
+      if (!page.length) break;
       expect(page.length).toBeLessThanOrEqual(16);
-      expect(reads).toBeLessThanOrEqual(16);
-      for (const row of page) seen.add(row.command.operationId);
-      reads = 0;
+      for (const row of page) {
+        expect(row.id > after).toBe(true);
+        after = row.id;
+        if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff) deferred.push(row.operationId);
+        else ready.push(row.operationId);
+      }
     }
-    expect([...seen].sort()).toEqual(Array.from({ length: count - 2 }, (_, i) => "history-" + (i + 2)).sort());
-    const retry = [...registry.terminalDeliveryCandidates({ cutoff, history: true, retryOnly: new Set([operationId]) })].flat();
-    expect(retry.map(row => row.command.operationId)).toEqual([operationId]);
+    expect(reads).toBe(0);
+    expect(ready.sort()).toEqual(["history-0", "history-1", "open"]);
+    expect(deferred.sort()).toEqual(Array.from({ length: count - 2 }, (_, i) => "history-" + (i + 2)).sort());
+    for (let offset = 0; offset < deferred.length; offset += 16) {
+      reads = 0;
+      for (const id of deferred.slice(offset, offset + 16)) {
+        const view = registry.deliverySnapshotForOperation(id);
+        expect(view.heldDeliveries[id]?.command.operationId).toBe(id);
+        expect(view.deliveryOperationOwners[id]?.settledAt).toBe("2024-01-02T00:00:00Z");
+      }
+      expect(reads).toBeLessThanOrEqual(32);
+    }
+    reads = 0;
+    const retry = registry.deliverySnapshotForOperation(operationId);
+    expect(Object.keys(retry.heldDeliveries)).toEqual([operationId]);
     expect(reads).toBeLessThan(6);
-    const conversationId = retry[0]!.conversationId;
-    expect(registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.settledAt)
-      .toBe("2024-01-02T00:00:00Z");
+    const conversationId = retry.heldDeliveries[operationId]!.conversationId;
     reads = 0;
     const [confirmed] = registry.recordDeliveryOutcomesForOperations([{ conversationId, operationId, state: "delivered", disposition: "delivered" }]);
     expect(confirmed?.state).toBe("delivered");

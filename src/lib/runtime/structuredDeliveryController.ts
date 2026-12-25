@@ -58,7 +58,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
-import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -582,14 +582,6 @@ async function reconcileTerminalDeliveries(
   assertActive();
   const fallback = typeof registry.terminalDeliveryCandidates === "function" ? undefined
     : await registry.prepareReadOnlySnapshot(AbortSignal.timeout(30_000));
-  function* fallbackPages(file: RegistryFile) {
-    const rows = registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"]);
-    for (let i = 0; i < rows.length; i += TERMINAL_RECONCILIATION_PAGE_SIZE) {
-      yield rows.slice(i, i + TERMINAL_RECONCILIATION_PAGE_SIZE);
-    }
-  }
-  const pages = fallback ? fallbackPages(fallback)
-    : registry.terminalDeliveryCandidates({ pageSize: TERMINAL_RECONCILIATION_PAGE_SIZE });
   assertActive();
   if (!isCurrent()) return;
   const pendingOutcomes: Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number][] = [];
@@ -608,21 +600,25 @@ async function reconcileTerminalDeliveries(
        stands in for it until then (#1612). */
     await acknowledgeTerminalProjection(client, acknowledgements);
   };
-  for (const page of pages) {
+  let after = "";
+  while (isCurrent()) {
     assertActive();
-    if (!isCurrent()) return;
+    const page = fallback ? terminalDeliveryPage(fallback, after, TERMINAL_RECONCILIATION_PAGE_SIZE)
+      : registry.terminalDeliveryCandidates(after, TERMINAL_RECONCILIATION_PAGE_SIZE);
+    if (!page.length) break;
+    after = page.at(-1)!.id;
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       try {
         const snapshot = typeof registry.deliverySnapshotForOperation === "function"
-          ? registry.deliverySnapshotForOperation(delivery.command.operationId, { recipientEvidence: true }) : fallback!;
-        const evidence = delivery.error !== "delivery-discarded"
-          ? await readConfirmedSendEvidence(snapshot, delivery.command.operationId, true) : null;
+          ? registry.deliverySnapshotForOperation(delivery.operationId, { recipientEvidence: true }) : fallback!;
+        const evidence = snapshot.heldDeliveries[delivery.id]?.error !== SEND_DISCARDED_REASON
+          ? await readConfirmedSendEvidence(snapshot, delivery.operationId, true) : null;
         if (evidence) {
-          const confirmed = await confirmJournalDelivery(client, delivery.command.operationId, evidence);
+          const confirmed = await confirmJournalDelivery(client, delivery.operationId, evidence);
           if (!confirmed) return null;
           return {
             conversationId: delivery.conversationId,
-            operationId: delivery.command.operationId,
+            operationId: delivery.operationId,
             state: confirmed.verdict.state,
             error: confirmed.verdict.reason,
             disposition: confirmed.verdict.disposition,
@@ -631,11 +627,11 @@ async function reconcileTerminalDeliveries(
             route: confirmed.route,
           };
         }
-        const result = await client.operationStatus(delivery.command.operationId, { currentRetryLeaf: true });
+        const result = await client.operationStatus(delivery.operationId, { currentRetryLeaf: true });
         if (!result) return null;
         const outcome = terminalDeliveryOutcome(registry, result, {
           conversationId: delivery.conversationId,
-          operationId: delivery.command.operationId,
+          operationId: delivery.operationId,
         });
         if (!outcome) return null;
         if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
@@ -646,7 +642,7 @@ async function reconcileTerminalDeliveries(
            has and the next startup asks again. Nothing is terminalized on it,
            and the other rows in the page are still reconciled. */
         controllerDiagnosticError("[structured delivery] terminal receipt reconciliation failed", {
-          operationId: delivery.command.operationId,
+          operationId: delivery.operationId,
           conversationId: delivery.conversationId,
           error,
         });
