@@ -57,7 +57,7 @@ export function structuredRestartFixture(
     artifactPath,
     cwd: directory,
     accountId: null,
-    launchProfile: emptyLaunchProfile({ cwd: directory }),
+    launchProfile: emptyLaunchProfile({ cwd: directory, readOnly: false }),
     status,
     host: null,
     structuredHost: structured ? {
@@ -180,7 +180,7 @@ export function addStructuredRestartConversation(
   fs.writeFileSync(artifactPath, input.alignFirstRecordToTailBoundary
     ? `${JSON.stringify({ padding: "before-window" })}\n${transcript}${" ".repeat(128 * 1024 - Buffer.byteLength(transcript))}`
     : transcript);
-  const launchProfile = emptyLaunchProfile({ cwd: directory });
+  const launchProfile = emptyLaunchProfile({ cwd: directory, readOnly: false });
   registry.reconcileConversations([{
     engine,
     path: artifactPath,

@@ -441,8 +441,10 @@ test("successor thread methods use the structured fork, resume, read, name, and 
   });
   const client = await start({ protocolProfile: "thread-control" });
   await expect(client.forkThread("source-1")).resolves.toEqual({ id: "fork-1", path: "/source/fork-1.jsonl" });
-  await expect(client.resumeThread("fork-1", { path: "/target/fork-1.jsonl", cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", approvalPolicy: "never", sandbox: "read-only" }))
+  const verified: unknown[] = [];
+  await expect(client.resumeThread("fork-1", { approvalsReviewer: "user", verifyAccess: response => verified.push(response), path: "/target/fork-1.jsonl", cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", approvalPolicy: "never", sandbox: "read-only" }))
     .resolves.toEqual({ id: "fork-1", path: null });
+  expect(verified).toEqual([{ thread: { id: "fork-1" } }]);
   await expect(client.readThread("fork-1")).resolves.toEqual({ id: "fork-1", path: "/target/fork-1.jsonl" });
   await client.setThreadName("fork-1", "Title");
   await client.setThreadGoal("fork-1", "Ship");
@@ -454,6 +456,7 @@ test("successor thread methods use the structured fork, resume, read, name, and 
     model: "gpt-5.6-terra",
     serviceTier: "ultrafast",
     approvalPolicy: "never",
+    approvalsReviewer: "user",
     sandbox: "read-only",
     config: {
       mcp_servers: { playwright: { enabled: false }, "telegram-readonly": { enabled: false } },

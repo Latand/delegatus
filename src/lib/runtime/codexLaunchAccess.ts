@@ -7,7 +7,7 @@ import type { AgentRegistry, AgentRegistryEntry } from "@/lib/agent/registry";
 export type CodexReconnectAccess = {
   cwd: string;
   approvalPolicy: string;
-  approvalsReviewer?: "user" | "sessionFlags";
+  approvalsReviewer?: "user" | "auto_review" | "sessionFlags";
 } & (
   | { sandbox: "danger-full-access" | "workspace-write" | "read-only"; cleaner?: true }
   | { permissionProfile: string; parent: ":workspace" | ":read-only"; cleaner?: true }
@@ -17,6 +17,9 @@ const missingPolicy = "Cannot resume Codex because the original access settings 
 
 export function assertCodexLaunchProfile(profile: LaunchProfile | undefined, cwd = profile?.cwd): asserts profile is LaunchProfile {
   if (!profile || typeof profile.cwd !== "string" || !path.isAbsolute(profile.cwd) || profile.cwd !== cwd
+    || (profile.sandbox == null && profile.readOnly == null)
+    || (profile.codexApprovalsReviewer !== undefined && profile.codexApprovalsReviewer !== "user"
+      && (profile.codexApprovalsReviewer !== "auto_review" || !profile.allowSubagents))
     || (profile.sandbox != null && explicitLaunchProfileSandbox(profile) === null)
     || (profile.readOnly != null && typeof profile.readOnly !== "boolean")
     || (profile.ownerRelayHandoffOnly != null && typeof profile.ownerRelayHandoffOnly !== "boolean")
@@ -26,18 +29,45 @@ export function assertCodexLaunchProfile(profile: LaunchProfile | undefined, cwd
   }
 }
 
+export function codexResumeReviewer(profile: LaunchProfile): LaunchProfile["codexApprovalsReviewer"] {
+  if (!profile.allowSubagents) return "user";
+  if (!profile.permissionMode || profile.permissionMode === "never") return undefined;
+  if (!profile.codexApprovalsReviewer) {
+    throw new CodexReconnectPolicyError("Cannot resume Codex because the original approval reviewer is missing.");
+  }
+  return profile.codexApprovalsReviewer;
+}
+
+export function assertSameCodexAccess(original: LaunchProfile, candidate: LaunchProfile): void {
+  assertCodexLaunchProfile(original);
+  assertCodexLaunchProfile(candidate, original.cwd);
+  if (launchProfileCodexSandbox(original) !== launchProfileCodexSandbox(candidate)
+    || (original.permissionMode ?? "never") !== (candidate.permissionMode ?? "never")
+    || original.allowSubagents !== candidate.allowSubagents
+    || original.codexApprovalsReviewer !== candidate.codexApprovalsReviewer
+    || !!original.ownerRelayHandoffOnly !== !!candidate.ownerRelayHandoffOnly
+    || (original.agentMemoryRoleParams?.mode === "disk") !== (candidate.agentMemoryRoleParams?.mode === "disk")) {
+    throw new CodexReconnectPolicyError("Cannot resume Codex because the saved access settings disagree.");
+  }
+}
+
 /** Migration writes the successor profile directly on the host entry. A
  * transcript scan can supply a cwd on the generation without any launch. */
 export function codexHostLaunchProfile(registry: AgentRegistry, entry: AgentRegistryEntry, current = entry.launchProfile): LaunchProfile {
   const receipt = registry.spawnReceiptForHost(entry.key);
   if (receipt && (receipt.engine !== "codex" || (receipt.key && receipt.key.sessionId !== entry.key.sessionId)
     || (receipt.artifactPath && receipt.artifactPath !== entry.artifactPath))) throw new CodexReconnectPolicyError(missingPolicy);
-  const profile = receipt ? receipt.launchProfile : entry.launchProfile;
+  // Normalization supplies a cwd even when a legacy receipt had no profile.
+  // Only an explicit sandbox or a recorded legacy readOnly bit proves access.
+  const recorded = receipt?.launchProfile;
+  const profile = recorded?.sandbox != null || recorded?.readOnly != null ? recorded : entry.launchProfile;
+  if (profile && entry.launchProfile && profile !== entry.launchProfile) assertSameCodexAccess(profile, entry.launchProfile);
   assertCodexLaunchProfile(profile, entry.cwd);
   // Model, tier and connector grants on the current host can have changed.
   return {
     ...(current ?? profile),
     cwd: profile.cwd, sandbox: profile.sandbox, readOnly: profile.readOnly,
+    codexApprovalsReviewer: profile.codexApprovalsReviewer,
     permissionMode: profile.permissionMode, allowSubagents: profile.allowSubagents,
     ownerRelayHandoffOnly: profile.ownerRelayHandoffOnly, agentMemoryRoleParams: profile.agentMemoryRoleParams,
   };
@@ -49,7 +79,7 @@ export function codexReconnectAccess(registry: AgentRegistry, entry: AgentRegist
   const access = {
     cwd: profile.cwd,
     approvalPolicy,
-    approvalsReviewer: !profile.allowSubagents ? "user" as const : approvalPolicy === "never" ? undefined : "sessionFlags" as const,
+    approvalsReviewer: !profile.allowSubagents ? "user" as const : approvalPolicy === "never" ? undefined : profile.codexApprovalsReviewer ?? "sessionFlags" as const,
   };
   if (profile.agentMemoryRoleParams?.mode === "disk") {
     const conversation = registry.conversationForPath(entry.artifactPath);
@@ -92,6 +122,10 @@ export function retainedCodexLaunchAccess(access: CodexReconnectAccess, configRe
   const cli = flags.length === 1 ? object(object(flags[0])?.config) : undefined;
   // The account configuration can change while the native listener survives.
   // Read the value pinned by the original process, including its human fallback.
+  if (access.approvalsReviewer && access.approvalsReviewer !== "sessionFlags" && cli?.approvals_reviewer != null
+    && (cli.approvals_reviewer === "guardian_subagent" ? "auto_review" : cli.approvals_reviewer) !== access.approvalsReviewer) {
+    throw new CodexReconnectPolicyError();
+  }
   const pinned = access.approvalsReviewer === "sessionFlags" ? cli?.approvals_reviewer : access.approvalsReviewer;
   const reviewer = pinned === "guardian_subagent" ? "auto_review" : pinned;
   if (access.approvalsReviewer && reviewer !== "user" && reviewer !== "auto_review") throw new CodexReconnectPolicyError();
@@ -112,6 +146,10 @@ export function retainedCodexLaunchAccess(access: CodexReconnectAccess, configRe
     ? !/^llv-cleaner-[0-9a-f-]{36}$/.test(id)
     : id !== access.permissionProfile)) throw new CodexReconnectPolicyError();
 
+  return { ...base, ...verifiedNamedProfile(id, access.parent, cli, reply) };
+}
+
+function verifiedNamedProfile(id: string, parent: ":workspace" | ":read-only", cli: Record<string, unknown>, reply: Record<string, unknown>) {
   // Codex fills absent profile and filesystem fields with null. Compare
   // every concrete field so a recursive config merge cannot grant extra access.
   const concrete = (value: unknown) => Object.fromEntries(
@@ -125,12 +163,32 @@ export function retainedCodexLaunchAccess(access: CodexReconnectAccess, configRe
   const roots = Object.keys(launch.filesystem).sort();
   if (!roots.length || roots.length > 2
     || roots.some(root => !path.isAbsolute(root) || launch.filesystem[root] !== "write")
-    || !isDeepStrictEqual(launch, { extends: access.parent, filesystem: launch.filesystem })
+    || !isDeepStrictEqual(launch, { extends: parent, filesystem: launch.filesystem })
     || !isDeepStrictEqual(effective, launch)) throw new CodexReconnectPolicyError();
-  return { ...base, permissions: id, parent: access.parent, roots };
+  return { permissions: id, parent, roots };
 }
 
-type RetainedAccess = ReturnType<typeof retainedCodexLaunchAccess>;
+/** Compare the effective configuration with the exact CLI grant we generated.
+ * A target account may have merged additional roots into the same profile. */
+export function newProcessCodexAccess(options: {
+  cwd: string; permissionProfile?: string; permissionProfileConfig?: string; sandbox?: string; cleanerDiskWorkspace?: boolean;
+}, configRead: unknown, approvalPolicy: string, approvalsReviewer: string | null) {
+  const base = { cwd: options.cwd, approvalPolicy, approvalsReviewer, cleaner: options.cleanerDiskWorkspace };
+  const id = options.permissionProfile;
+  if (!id) {
+    const sandbox = options.sandbox ?? "read-only";
+    if (!["danger-full-access", "workspace-write", "read-only"].includes(sandbox)) throw new CodexReconnectPolicyError();
+    return { ...base, sandbox };
+  }
+  const reply = object(configRead);
+  if (!reply || !options.permissionProfileConfig) throw new CodexReconnectPolicyError();
+  let cli: Record<string, unknown>;
+  try { cli = Bun.TOML.parse(options.permissionProfileConfig); }
+  catch { throw new CodexReconnectPolicyError(); }
+  return { ...base, ...verifiedNamedProfile(id, id === "llv-stage" ? ":workspace" : ":read-only", cli, reply) };
+}
+
+type RetainedAccess = ReturnType<typeof retainedCodexLaunchAccess | typeof newProcessCodexAccess>;
 
 export function assertResumedCodexAccess(access: RetainedAccess, result: unknown): void {
   const response = object(result);

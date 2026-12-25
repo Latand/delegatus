@@ -61,7 +61,7 @@ if (mode === "engine") {
   } as RuntimeHostClient;
   if (!registry.readOnlySnapshot().entries[keyId]) {
     const artifactPath = path.join(directory, `${sessionId}.jsonl`);
-    const launchProfile = emptyLaunchProfile({ cwd: directory });
+    const launchProfile = emptyLaunchProfile({ cwd: directory, readOnly: false });
     registry.reconcileConversations([{ engine: "codex", path: artifactPath, accountId: null, launchProfile,
       turn: { state: "busy", source: "lifecycle", terminalAt: null }, observedAt: at }]);
     registry.upsert({ key, artifactPath, cwd: directory, accountId: null, launchProfile, status: "live", host: null,

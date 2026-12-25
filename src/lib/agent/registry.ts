@@ -1624,6 +1624,7 @@ function mergeResumeLaunchProfile(current: LaunchProfile, requested: LaunchProfi
     effort: requested.effort ?? current.effort,
     fast: requested.fast ?? current.fast,
     serviceTier: requested.fast == null ? tier : serviceTierForSpeed(tier, requested.fast),
+    ...(inheritedAccess.codexApprovalsReviewer ? { codexApprovalsReviewer: inheritedAccess.codexApprovalsReviewer } : {}),
     permissionMode: requested.permissionMode ?? inheritedAccess.permissionMode,
     readOnly: requested.readOnly ?? inheritedAccess.readOnly,
     sandbox: requested.sandbox ?? inheritedAccess.sandbox ?? null,
@@ -10293,6 +10294,10 @@ export class AgentRegistry {
         completionMode: null,
         error: rejection ? rejection.guidance : null,
         agentRole: childRole,
+        ...(purpose === "resume-successor" && conversationId && childRole === "cleaner" && profile.agentMemoryRoleParams?.mode === "disk"
+          ? { cleanerSandbox: registryReceiptsForConversation(file, conversationId).findLast(row =>
+            row.agentRole === "cleaner" && row.launchProfile.agentMemoryRoleParams?.mode === "disk"
+            && !["failed", "conflicted"].includes(row.state))?.cleanerSandbox } : {}),
         delegationDepth: childDepth,
         rejection,
         membershipAdmitted: false,
@@ -10734,6 +10739,9 @@ export class AgentRegistry {
         throw new Error("disk cleaner changed during sandbox probe");
       }
       assertMemberLaunchAllowed(receipt);
+      if (receipt.cleanerSandbox && !isDeepStrictEqual(receipt.cleanerSandbox, normalized)) {
+        throw new Error("disk cleaner sandbox decision changed");
+      }
       receipt.cleanerSandbox = normalized;
     }));
   }
@@ -11050,10 +11058,16 @@ export class AgentRegistry {
     return { kind: "settled", receipt: clone(receipt), entry: clone(full), conversation: clone(conversation) };
   }
 
-  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">): SpawnSettlement {
+  stageStructuredSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">,
+    reviewer?: LaunchProfile["codexApprovalsReviewer"]): SpawnSettlement {
     return this.mutateHostExit(entry.key, (file) => {
       const paths = new Set([entry.artifactPath]);
       const signature = migrationReadinessSignature(file, entry.key.engine, paths);
+      const receipt = file.receipts[launchId];
+      if (receipt?.engine === "codex" && receipt.purpose === "launch" && receipt.launchProfile.allowSubagents
+        && receipt.launchProfile.permissionMode && receipt.launchProfile.permissionMode !== "never" && reviewer) {
+        receipt.launchProfile.codexApprovalsReviewer = reviewer;
+      }
       const staged = this.settleSpawnInFile(file, launchId, {
         ...entry,
         structuredHostOperationId: launchId,
@@ -12857,6 +12871,7 @@ export class AgentRegistry {
           permissionMode: generation.launchProfile.permissionMode ?? observation.launchProfile.permissionMode,
           readOnly: generation.launchProfile.readOnly ?? observation.launchProfile.readOnly,
           sandbox: generation.launchProfile.sandbox ?? observation.launchProfile.sandbox ?? null,
+          allowSubagents: generation.launchProfile.allowSubagents,
           mcpServers: generation.launchProfile.mcpServers,
           title: durableSemanticTitle(generation.launchProfile.title) ?? durableSemanticTitle(observation.launchProfile.title),
           project: observation.launchProfile.project ?? generation.launchProfile.project,

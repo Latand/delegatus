@@ -68,6 +68,7 @@ function observation(
       effort: "high",
       fast: true,
       permissionMode: "never",
+      readOnly: false,
       title: `Title ${pathname}`,
       project,
       role,

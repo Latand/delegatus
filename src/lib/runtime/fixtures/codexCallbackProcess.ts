@@ -157,7 +157,9 @@ if (mode === "engine-socket") {
           if (message.method === "thread/resume") thread = message.params.threadId;
           if (mode === "engine-mcp" && delivery) batch = [];
           // The same unfinished turn continues across the producer's hard stop.
-          reply({ thread: { id: thread, path: null,
+          reply({ cwd: message.params.cwd, runtimeWorkspaceRoots: [message.params.cwd],
+            sandbox: { type: "readOnly", networkAccess: false }, approvalPolicy: "never", approvalsReviewer: "user",
+            thread: { id: thread, path: null,
             turns: mode === "engine-mcp" ? [{ id: "mcp-turn", status: "inProgress", items: [] }] : [],
             status: { type: mode === "engine-mcp" ? "active" : "idle" } } });
           if (mode === "engine-mcp") {

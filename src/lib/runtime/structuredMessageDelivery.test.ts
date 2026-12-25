@@ -40,7 +40,7 @@ function registryWithConversation(accountId = "default", engine: "codex" | "clau
     engine,
     path: artifactPath,
     accountId,
-    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo", readOnly: false }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-13T00:00:00.000Z",
   }]);
@@ -3888,7 +3888,7 @@ test("a dead-host send of text AND an image is durable before a failing resume, 
     engine: "codex",
     path: artifactPath,
     accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo" }),
+    launchProfile: emptyLaunchProfile({ cwd: "/repo", project: "repo", readOnly: false }),
     turn: { state: "idle", source: "empty", terminalAt: null },
     observedAt: "2026-07-13T00:00:00.000Z",
   }]);

@@ -96,7 +96,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
   fs.writeFileSync(writeLog, "");
   const profile = scenario.scanOnly ? emptyLaunchProfile({ cwd, title: "Observed Codex thread" }) : emptyLaunchProfile({ cwd,
     title: "Authorized Codex recovery fixture", allowSubagents: !!scenario.reviewer, ownerRelayHandoffOnly: scenario.handoff,
-    sandbox: scenario.sandboxMode ?? null, readOnly: scenario.readOnly ?? null, permissionMode: scenario.approval ?? null });
+    sandbox: scenario.sandboxMode ?? null, readOnly: scenario.readOnly ?? false, permissionMode: scenario.approval ?? null });
   const approvalPolicy = scenario.approval ?? "never";
   const access = materializeStructuredHostAccess(structuredHostAccessPolicy(profile), { NODE_ENV: "test" }, null, cwd);
   const permission = scenario.raw ? undefined : access.codex.permissionProfile;
@@ -247,7 +247,7 @@ for (const scenario of ["released", "delegated", "stale-owner", "foreign-owner",
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   const key = { engine: "codex" as const, sessionId };
-  const launchProfile = emptyLaunchProfile({ cwd, title: "Retained Codex recovery fixture",
+  const launchProfile = emptyLaunchProfile({ cwd, readOnly: false, title: "Retained Codex recovery fixture",
     omitSkillsInstructions: scenario === "delegated" });
   const launchReceipt = registry.beginSpawn("codex", cwd, launchProfile);
   const identity = captureProcessIdentity(process.pid);
@@ -403,7 +403,7 @@ test("recovery authorization waits outside admission and a racing revocation res
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null });
   let enter!: () => void, release!: () => void;
   const ready = new Promise<void>(resolve => { enter = resolve; });
@@ -445,7 +445,7 @@ test.each(["settled", "unsettled", "retained host", "authority refusal"] as cons
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   const entry = { key: { engine: "codex" as const, sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead" as const, host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead" as const, host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null };
   registry.upsert(entry);
   const original = evidence === "authority refusal" ? new DeliveryAdmissionRefusedError("seat-rotated")
@@ -479,7 +479,7 @@ test.each(["account resolution", "spawn reservation"] as const)("a seat admissio
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null, structuredHost: null,
     claimEpoch: 1, claimOwner: null, pendingAction: null });
   let admitted = true;
   let spawns = 0;
@@ -1310,7 +1310,7 @@ test("live structured ownership prevents a duplicate recovery host", async () =>
     artifactPath,
     cwd,
     accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1358,7 +1358,7 @@ test("recovery never clears a host after its ownership is revoked during writer 
   const conversation = registry.ensureConversation("codex", artifactPath, "retained-account");
   registry.upsert({
     key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "idle", host: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "idle", host: null,
     structuredHost: { kind: "codex-app-server", endpoint: "stdio:revoked", process: { pid: process.pid, startIdentity: null },
       eventCursor: 1, protocolVersion: "v2", writerClaimEpoch: 4, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
     claimEpoch: 4, claimOwner: "structured-host:revoked", pendingAction: null,
@@ -1398,7 +1398,7 @@ test("recovery cleanup preserves its successor when ownership is revoked during 
   const holder = registryLockHolder(path.join(cwd, "registry.sqlite"));
   const conversation = registry.ensureConversation("codex", artifactPath, "retained-account");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null, structuredHost: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null, structuredHost: null,
     claimEpoch: 4, claimOwner: null, pendingAction: null });
   const account: AccountContext = { engine: "codex", accountId: "retained-account", kind: "managed",
     home: path.join(cwd, "account"), transcriptRoot: cwd, env: { NODE_ENV: "test" } };
@@ -1429,7 +1429,7 @@ test("recovery cleanup preserves its successor when ownership is revoked during 
           allowUnhosted: true,
           setupHost: { kind: "codex-app-server", endpoint: "stdio:successor", process: null, eventCursor: 0, protocolVersion: "v2",
             writerClaimEpoch: 0, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
-          setupEntry: { artifactPath, cwd, accountId: "retained-account", launchProfile: emptyLaunchProfile({ cwd }) },
+          setupEntry: { artifactPath, cwd, accountId: "retained-account", launchProfile: emptyLaunchProfile({ cwd, readOnly: false }) },
         });
         if (!claim?.claimOwner) throw new Error("successor host claim was unavailable");
         input.resumeAdmission?.claimed(claim);
@@ -1465,7 +1465,7 @@ test("a live owner with a pending action stays synchronizing and never spawns a 
     artifactPath,
     cwd,
     accountId: "pending-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1533,7 +1533,7 @@ test("a terminal row with a live or unverifiable process still takes the success
     artifactPath,
     cwd,
     accountId: "terminal-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "dead",
     host: null,
     structuredHost: {
@@ -1598,7 +1598,7 @@ test("issue 611: a live host parked behind a provider limit is held, not publish
     artifactPath,
     cwd,
     accountId: "parked-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1692,7 +1692,7 @@ test("issue 611: a live host whose account is spent with no reset is held on a b
     artifactPath,
     cwd,
     accountId: "spent-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1799,7 +1799,7 @@ test("a dead structured process cannot masquerade as publish-ready ownership", a
     artifactPath,
     cwd,
     accountId: "retained-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "idle",
     host: null,
     structuredHost: {
@@ -1862,7 +1862,7 @@ test.each(["codex", "claude"] as const)("duplicate %s recovery clicks reuse one 
   fs.writeFileSync(artifactPath, "");
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
   const conversation = registry.ensureConversation(engine, artifactPath, `${engine}-account`);
-  const profile = emptyLaunchProfile({ cwd });
+  const profile = emptyLaunchProfile({ cwd, readOnly: false });
   const key = { engine, sessionId } as const;
   registry.upsert({
     key,
@@ -2077,7 +2077,7 @@ test("a registered legacy Codex transcript bridges into the structured app serve
     artifactPath,
     cwd,
     accountId: "legacy-account",
-    launchProfile: emptyLaunchProfile({ cwd }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: "dead",
     host: null,
     structuredHost: null,
@@ -2091,7 +2091,7 @@ test("a registered legacy Codex transcript bridges into the structured app serve
     transport: "tmux",
     conversationId: conversation.id,
     expectedArtifactPath: artifactPath,
-    launchProfile: emptyLaunchProfile({ cwd, title: "Recover legacy Codex tmux ownership" }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Recover legacy Codex tmux ownership" }),
   });
   const failedStructuredAttempt = registry.beginSpawnRequest({
     engine: "codex",
@@ -2099,7 +2099,7 @@ test("a registered legacy Codex transcript bridges into the structured app serve
     transport: "structured",
     conversationId: conversation.id,
     expectedArtifactPath: artifactPath,
-    launchProfile: emptyLaunchProfile({ cwd, title: "Recover legacy Codex structured ownership" }),
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Recover legacy Codex structured ownership" }),
   });
   registry.failSpawn(failedStructuredAttempt.receipt.launchId, "structured launch failed before ownership");
   let spawnCalls = 0;
@@ -2170,7 +2170,7 @@ test("resume waits for a short account mutation and starts one successor", async
   const registry = new AgentRegistry(path.join(cwd, "registry.json"));
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   registry.upsert({ key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "default",
-    launchProfile: emptyLaunchProfile({ cwd, title: "Resume after short mutation" }), status: "dead", host: null,
+    launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Resume after short mutation" }), status: "dead", host: null,
     structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null });
   let entered!: () => void;
   let release!: () => void;
@@ -2212,7 +2212,7 @@ test.each(["current", "owner", "epoch", "writer", "operation"] as const)("resume
   try {
     const conversation = registry.ensureConversation("codex", artifactPath, "default");
     registry.upsert({ key, artifactPath, cwd, accountId: "default",
-      launchProfile: emptyLaunchProfile({ cwd, title: "Resume from keyed custody" }), status: "dead", host: null,
+      launchProfile: emptyLaunchProfile({ cwd, readOnly: false, title: "Resume from keyed custody" }), status: "dead", host: null,
       structuredHost: { kind: "codex-app-server", endpoint: "stdio:released", process: null, eventCursor: 2, protocolVersion: "v2",
         writerClaimEpoch: 4, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
       claimEpoch: 4, claimOwner: null, pendingAction: null });
@@ -2290,7 +2290,7 @@ test("an account authorization lost after the recovery's admission ends its laun
       const conversation = registry.ensureConversation("codex", artifactPath, "recovery-account");
       registry.upsert({
         key: { engine: "codex", sessionId }, artifactPath, cwd, accountId: "recovery-account",
-        launchProfile: emptyLaunchProfile({ cwd }), status: "dead", host: null,
+        launchProfile: emptyLaunchProfile({ cwd, readOnly: false }), status: "dead", host: null,
         structuredHost: { kind: "codex-app-server", endpoint: "stdio:released", process: null, eventCursor: 4, protocolVersion: "v2",
           writerClaimEpoch: 3, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
         claimEpoch: 3, claimOwner: null, pendingAction: null,
@@ -2372,7 +2372,7 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
   const conversation = registry.ensureConversation(engine, artifactPath, "default");
   const key = { engine, sessionId } as const;
   registry.upsert({
-    key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd }),
+    key, artifactPath, cwd, accountId: "default", launchProfile: emptyLaunchProfile({ cwd, readOnly: false }),
     status: options.activeTurnRef ? "live" : "idle", host: null, claimEpoch: 1,
     claimOwner: `structured-host:${JSON.stringify(options.owner)}`, pendingAction: null,
     structuredHost: {

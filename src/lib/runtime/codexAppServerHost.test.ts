@@ -51,6 +51,7 @@ import { custodyClock, physical } from "../recordedChecks/wire";
 import { settleNativeQueueEntry } from "./nativeQueueSettlement";
 import { STRUCTURED_IMAGE_CAPABILITY, structuredContent, type StructuredImageRef } from "./structuredContent";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
+import { codexHostLaunchProfile, codexReconnectAccess, codexResumeReviewer } from "./codexLaunchAccess";
 import { defaultStartHost, materializeStructuredHostAccess, READ_ONLY_STAGE_PERMISSION_PROFILE } from "./structuredSpawn";
 import { setCodexFeatureReaderForTest } from "@/lib/agent/codexSpawnPolicy";
 import { codexProcessCleanupArgs } from "@/lib/agent/processCleanupPolicy";
@@ -595,7 +596,8 @@ test("fresh and adopted app-server hosts enforce native delegation with Telegram
     const options = { cwd: "/repo", codexHome, cleanMemory: true, sandbox: "workspace-write", approvalPolicy, allowSubagents: allowed, mcpServers: ["viewer", "telegram"],
       env: { NODE_ENV: "test" as const, [TELEGRAM_CONNECTOR_TOKEN_ENV]: "B".repeat(43) },
       eventStore: new MemoryEventStore(), spawnProcess: fakeSpawn(server, captured) };
-    const host = resumed ? await CodexAppServerHost.adopt("policy-thread", options) : await CodexAppServerHost.start(options);
+    const host = resumed ? await CodexAppServerHost.adopt("policy-thread", { ...options,
+      approvalsReviewer: reviewer === "auto_review" ? "auto_review" : reviewer ? "user" : undefined }) : await CodexAppServerHost.start(options);
     try {
       expect(captured.args).toContain(`agents.enabled=${allowed}`);
       expect(captured.args).toContain("features.hooks=true");
@@ -7999,7 +8001,81 @@ test.each([false, true])("Codex child environments preserve the production evide
   } finally { await host.release(); access.cleanup(); }
 });
 
-test.each(["full", "restricted", "handoff", "missing"] as const)("a settled Codex message recovers the saved %s access before dispatch", async sandbox => {
+test.each(["user", "auto_review"] as const)("a recorded %s reviewer follows the launch across a changed account", async reviewer => {
+  const cwd = metadataState;
+  const file = path.join(cwd, "reviewer.json");
+  const home = path.join(cwd, "config.toml");
+  const key = { engine: "codex" as const, sessionId: "reviewer-thread" };
+  const artifactPath = path.join(cwd, key.sessionId + ".jsonl");
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  let registry = open();
+  const profile = emptyLaunchProfile({ cwd, sandbox: "restricted", title: "Keep approval choice",
+    permissionMode: "on-request", allowSubagents: true });
+  const receipt = registry.beginSpawn("codex", cwd, profile);
+  const options = { cwd, codexHome: cwd, allowSubagents: true, sandbox: "workspace-write", approvalPolicy: "on-request",
+    readProtocolVersion: () => "0.180.0", eventStore: new MemoryEventStore() };
+  const server = new FakeAppServer(key.sessionId);
+  fs.writeFileSync(home, `approvals_reviewer="${reviewer}"`);
+  const first = await CodexAppServerHost.start({ ...options, spawnProcess: fakeSpawn(server) });
+  try {
+    expect(server.requests.find(r => r.method === "thread/start")?.params).toMatchObject({ approvalsReviewer: reviewer });
+    const staged = registry.stageStructuredSpawn(receipt.launchId, { key, artifactPath, cwd, accountId: "default",
+      status: "unhosted", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null }, first.approvalsReviewer);
+    expect(staged.kind).toBe("settled");
+  } finally { await first.release(); registry.close(); }
+  registry = open();
+  try {
+    fs.writeFileSync(home, `approvals_reviewer="${reviewer === "user" ? "auto_review" : "user"}"`);
+    const saved = codexHostLaunchProfile(registry, registry.hostEntry(key)!);
+    expect(registry.conversation(receipt.conversationId)?.generations.at(-1)?.launchProfile.codexApprovalsReviewer).toBe(reviewer);
+    expect(codexResumeReviewer(saved)).toBe(reviewer);
+    const next = new FakeAppServer(key.sessionId);
+    const host = await CodexAppServerHost.adopt(key.sessionId, { ...options, approvalsReviewer: codexResumeReviewer(saved),
+      spawnProcess: fakeSpawn(next) });
+    try {
+      expect(next.requests.find(r => r.method === "thread/resume")?.params).toMatchObject({
+        approvalsReviewer: reviewer, config: { approvals_reviewer: reviewer } });
+    } finally { await host.release(); }
+    const unknown = new FakeAppServer(key.sessionId);
+    await expect(CodexAppServerHost.adopt(key.sessionId, { ...options, spawnProcess: fakeSpawn(unknown) }))
+      .rejects.toThrow("approval reviewer");
+    expect(unknown.requests).toHaveLength(0);
+  } finally { registry.close(); }
+});
+
+test.each(["absent", "conflicting"] as const)("a reopened %s receipt profile cannot widen a saved host", async kind => {
+  const cwd = metadataState;
+  const key = { engine: "codex" as const, sessionId: ["eeeeeeee", "eeee", "4eee", "8eee", "eeeeeeeeeeee"].join("-") };
+  const artifactPath = path.join(cwd, key.sessionId + ".jsonl");
+  const file = path.join(cwd, "legacy.json");
+  const open = () => new AgentRegistry(file, undefined, undefined, { sqliteMode: "off" });
+  fs.writeFileSync(artifactPath, "");
+  let registry = open();
+  const launchProfile = emptyLaunchProfile({ cwd, sandbox: "restricted", permissionMode: "on-request", title: "Legacy host" });
+  const receipt = registry.beginSpawn("codex", cwd, launchProfile);
+  registry.completeSpawn(receipt.launchId, { key, artifactPath, cwd, accountId: "default", launchProfile,
+    status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
+  registry.close();
+  const state = JSON.parse(fs.readFileSync(file, "utf8"));
+  if (kind === "absent") delete state.receipts[receipt.launchId].launchProfile;
+  else state.receipts[receipt.launchId].launchProfile.sandbox = "full";
+  fs.writeFileSync(file, JSON.stringify(state));
+  registry = open();
+  try {
+    const access = () => codexReconnectAccess(registry, registry.hostEntry(key)!);
+    if (kind === "absent") expect(access()).toMatchObject({ permissionProfile: "llv-stage", approvalPolicy: "on-request" });
+    else expect(access).toThrow("disagree");
+    const requests: unknown[] = [];
+    await expect(recoverDeadStructuredConversation({ path: artifactPath, conversationId: receipt.conversationId }, {
+      registry, client: {} as RuntimeHostClient, transportAvailable: () => true, park: () => null,
+      resolveAccount: () => ({ engine: "codex", accountId: "default", kind: "legacy", home: cwd, transcriptRoot: cwd, env: { NODE_ENV: "test" } }),
+      spawn: async input => { requests.push(input.receipt.launchProfile); throw new Error("captured access"); },
+    })).rejects.toThrow(kind === "absent" ? "captured access" : "disagree");
+    expect(requests).toEqual(kind === "absent" ? [expect.objectContaining({ sandbox: "restricted", permissionMode: "on-request" })] : []);
+  } finally { registry.close(); }
+});
+
+test.each(["full", "restricted", "handoff", "missing", "empty-reply", "changed-reply"] as const)("a settled Codex message recovers the saved %s access before dispatch", async sandbox => {
   const cwd = metadataState;
   const sessionId = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
   const artifactPath = path.join(cwd, sessionId + ".jsonl");
@@ -8008,12 +8084,14 @@ test.each(["full", "restricted", "handoff", "missing"] as const)("a settled Code
   const conversation = registry.ensureConversation("codex", artifactPath, "default");
   const key = { engine: "codex" as const, sessionId };
   const launchProfile = sandbox === "missing" ? undefined : emptyLaunchProfile({
-    cwd, sandbox: sandbox === "handoff" ? "restricted" : sandbox, ownerRelayHandoffOnly: sandbox === "handoff",
+    cwd, sandbox: sandbox === "full" ? "full" : "restricted", ownerRelayHandoffOnly: sandbox === "handoff",
     permissionMode: sandbox === "handoff" ? "never" : "on-request", serviceTier: "default", title: "Recover settled thread",
   });
   registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile,
     status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
   const server = new FakeAppServer(sessionId);
+  if (sandbox === "empty-reply") server.threadResponseExtra = {};
+  if (sandbox === "changed-reply") server.threadResponseExtra = { sandbox: { type: "dangerFullAccess" }, approvalPolicy: "never" };
   let spawns = 0;
   try {
     const recovery = recoverDeadStructuredConversation({ path: artifactPath, conversationId: conversation.id }, {
@@ -8029,7 +8107,11 @@ test.each(["full", "restricted", "handoff", "missing"] as const)("a settled Code
           launched: true, retrySafe: false, initialMessage: "delivered" as const, state: "settled" };
       },
     });
-    if (sandbox === "missing") {
+    if (sandbox === "empty-reply" || sandbox === "changed-reply") {
+      await expect(recovery).rejects.toThrow("access settings could not be verified");
+      expect(server.requests.some(r => r.method === "thread/resume")).toBeTrue();
+      expect(server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start")).toHaveLength(0);
+    } else if (sandbox === "missing") {
       await expect(recovery).rejects.toThrow("original access settings are missing or invalid");
       expect(spawns).toBe(0);
       expect(registry.readOnlySnapshot().receipts).toEqual({});
@@ -8048,8 +8130,9 @@ test.each(["full", "restricted", "handoff", "missing"] as const)("a settled Code
 /* A Viewer restart finds the host's socket owner dead and re-hosts the row:
    the relaunched engine gets an attempt scratch again, from the production
    adoption pass. */
+for (const reply of ["valid", "missing", "changed"] as const)
 for (const sandbox of ["full", "restricted"] as const)
-test.skipIf(process.platform === "win32")(`startup re-hosts a dead Codex socket with ${sandbox} access and attempt scratch`, async () => {
+test.skipIf(process.platform === "win32")(`startup re-hosts a dead Codex socket with ${sandbox} access and attempt scratch (${reply} reply)`, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "codex-restart-"));
   fs.chmodSync(directory, 0o700);
   const socket = path.join(directory, "rpc.sock");
@@ -8071,6 +8154,8 @@ test.skipIf(process.platform === "win32")(`startup re-hosts a dead Codex socket 
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   const server = new FakeAppServer(sessionId);
   const captured: { args?: string[]; options?: SpawnOptionsWithoutStdio } = {};
+  if (reply === "missing") server.threadResponseExtra = {};
+  if (reply === "changed") server.threadResponseExtra = { approvalPolicy: "never", sandbox: { type: "dangerFullAccess" } };
   const hosts: CodexAppServerHost[] = [];
   const launched: Array<{ reconnected: boolean }> = [];
   /* The fake engine runs in no memory cell: the row must record none. */
@@ -8094,6 +8179,12 @@ test.skipIf(process.platform === "win32")(`startup re-hosts a dead Codex socket 
     expect(resume.params).toMatchObject({ approvalPolicy: "on-request", approvalsReviewer: "user", serviceTier: "default",
       ...(sandbox === "full" ? { sandbox: "danger-full-access" } : { permissions: "llv-stage" }) });
     expect(resume.params).not.toHaveProperty(sandbox === "full" ? "permissions" : "sandbox");
+    if (reply !== "valid") {
+      expect(hosts).toHaveLength(0);
+      expect(registry.hostEntry(stored.key)?.claimOwner).toBeNull();
+      expect(server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start")).toHaveLength(0);
+      return;
+    }
     await hosts[0]!.setTier({ operationId: "change-tier", serviceTier: null, cut: "none" });
     expect(server.requests.filter(request => request.method === "thread/settings/update").map(request => request.params))
       .toEqual([{ threadId: sessionId, serviceTier: null }]);
