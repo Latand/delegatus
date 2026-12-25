@@ -18,7 +18,7 @@ import { deckKey } from "@/components/scheme/agentLinks";
 import type { TaskBand } from "@/components/scheme/taskBands";
 import { sameFileExceptSizeAndMtime, taskWorkflowMembershipKey, type TaskWorkflow, type TaskWorkflowProjection } from "@/components/tasks/taskWorkflowModel";
 import { workingSince } from "@/components/workingSince";
-import { isWorkingAgent } from "@/components/workingAgents";
+import { isWorkingAgent, workingAgentCount } from "@/components/workingAgents";
 import { turnIsRunning } from "@/components/turnDuration";
 import { DONE_TASK_BOARD_RETENTION_MS, finishedPastRetention, taskShowsOnBoard } from "@/lib/tasks/boardVisibility";
 import { laneMovedAt } from "@/lib/pipelines/laneMovement";
@@ -30,7 +30,6 @@ import { summarizePipeline, type KanbanLoop, type KanbanPipeline, type KanbanSta
 import { awaitsName, placeholderTitle } from "./placeholderTitle";
 import { reuseKanbanModel, structurallyEqual } from "./reuseKanbanModel";
 import { cloudStageRunning } from "./stageIdentity";
-import { workSplit, type WorkSplit } from "./workSplit";
 
 export { summarizePipeline };
 export type { KanbanLoop, KanbanPipeline, KanbanStageChip };
@@ -210,8 +209,8 @@ export interface KanbanColumn {
   cards: KanbanCard[];
   /** The cards the current search keeps, in the same order. */
   shown: KanbanCard[];
-  /** The column's cards working here and in the cloud. Inbox counts the Not on a task cards it draws. */
-  work: WorkSplit;
+  /** Agents working on the column's cards (`isWorkingAgent`). */
+  working: number;
   needsYou: number;
   /** Stopped cards nobody worked on lately (`parkedCard`): the ones the
       column draws under its Stopped divider, counted once for the header and the divider. */
@@ -267,9 +266,9 @@ export interface KanbanModel {
   totals: {
     tasks: number;
     onBoard: number;
-    /** Every card of the board working here and in the cloud, hidden and
-        Not on a task ones included. The seat is no card. */
-    work: WorkSplit;
+    /** Agents working now in the files the board carries: the number the
+        sidebar row of the same project shows (`workingAgentCount`). */
+    working: number;
     needsYou: number;
   };
 }
@@ -474,8 +473,8 @@ export type TimelineGroup = "working" | "needs-you" | "still" | "still-long";
 
 /**
  * The chart's one grouping (docs/design/board-timeline-manager-view.md §4), first
- * match wins. «Working» is what the header's figures count (`workSplit`): work
- * on this machine or in the cloud. A task that
+ * match wins. «Working» is an agent at work on this machine (`card.working`, by
+ * `isWorkingAgent`) or a stage running in the cloud (`card.cloud`). A task that
  * needs the operator stays in his own group however long it is quiet. The rest
  * stand; those quiet for longer than the board's «recent» span (the one that
  * keeps a card above the Without-motion divider) are the tail of «Stopped».
@@ -1110,7 +1109,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
       status,
       cards: inColumn,
       shown: inColumn.filter((card) => keeps(card)),
-      work: workSplit(status === "inbox" ? [...inColumn, ...unlinked] : inColumn),
+      working: inColumn.reduce((sum, card) => sum + card.working, 0),
       needsYou: inColumn.filter((card) => card.motion.key === "needs-you").length,
       stopped: status === "assigned" ? inColumn.filter((card) => parkedCard(card, now * 1000)).length : 0,
       parked: status === "assigned" ? inColumn.filter((card) => keeps(card) && parkedCard(card, now * 1000)).map((card) => card.id) : [],
@@ -1140,9 +1139,11 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
     totals: {
       tasks: tasks.length - seatOnly.size,
       onBoard: recorded.length,
-      /* A hidden group keeps working and the header says so. A decision the
-         operator hid is not counted as waiting on them. */
-      work: workSplit(cards),
+      /* Every agent working in the project, the sidebar row's own selector over
+         the same files: a hidden group's agents and the seat keep working, and
+         the header says so. A decision the operator hid is not counted as
+         waiting on them. */
+      working: workingAgentCount(workingFiles, now),
       needsYou: cards.filter((card) => card.motion.key === "needs-you" && !card.hide.hidden).length,
     },
   };

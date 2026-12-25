@@ -6,11 +6,10 @@ import { isSubagent, projectKey, type ProjectSummary } from "./projectModel";
 import { turnIsRunning } from "./turnDuration";
 
 /**
- * The one rule for «working» on this machine: an agent whose turn is running
- * now. The sidebar row's green count, the Overview row and a card's «N working»
- * count agents with it. The board's header, columns, phone tabs and timeline
- * count the cards that hold such an agent, beside the cards working in the
- * cloud (`kanban/workSplit.ts`).
+ * The one rule for «working»: an agent whose turn is running now. The sidebar
+ * row's green count, the Overview row, the board header, its columns and a
+ * card's «N working» all count with it, so two surfaces showing the same
+ * project at the same moment show the same number.
  *
  * It is the reading `agent_activity` gives as lifecycle `running`, taken from
  * what the browser holds: the turn is open on a host that did not die

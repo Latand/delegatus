@@ -4,7 +4,6 @@ import type { TaskStatus } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { needOwesAnswer, type ClearedNeed, type NeedReason } from "@/components/attention/needReason";
 import { KANBAN_STATUSES, type KanbanCard, type KanbanMember, type KanbanModel, type KanbanPipeline } from "@/components/kanban/kanbanModel";
-import type { WorkSplit } from "@/components/kanban/workSplit";
 import { pipelineEnded, pipelineNeedsYou } from "@/components/pipelines/pipelineBlockModel";
 
 import { mobileRowState, pipelineAsks, type MobileRowState } from "./mobileBoardModel";
@@ -88,8 +87,8 @@ export interface PhoneColumn {
       them all; the Overview narrows to the cards with live work (#2098), and
       its tabs count what it draws. */
   count: number;
-  /** The desktop column's working cards, here and in the cloud. */
-  work: WorkSplit;
+  /** Agents working on the column's cards (and, in Inbox, on its unlinked rows). */
+  working: number;
   /** Items that need the operator; they are the column's first `needsYou` items. */
   needsYou: number;
   /** Everything that needs the operator, in attention order. */
@@ -269,10 +268,11 @@ export function buildPhoneKanban({ model, attention = [], doneShown = DONE_WINDO
     const rest = column.shown.filter((card) => !cardNeeds(card, closing));
     const windowed = status === "done" ? rest.slice(0, Math.max(0, doneShown)) : rest;
     const loose = status === "inbox" ? unlinked.filter((entry) => !cardNeeds(entry.card, closing)) : [];
+    const looseWorking = status === "inbox" ? unlinked.reduce((sum, entry) => sum + entry.card.working, 0) : 0;
     return [status, {
       status,
       count: column.shown.length,
-      work: column.work,
+      working: column.working + looseWorking,
       needsYou: pinned.length,
       pinned,
       cards: windowed.map((card) => phoneCard(card, "task", rank, now, closing)),

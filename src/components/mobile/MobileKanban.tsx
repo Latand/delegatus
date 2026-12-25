@@ -8,9 +8,9 @@ import { BoardTimeline } from "@/components/kanban/BoardTimeline";
 import { seatKey } from "@/lib/seatWords";
 import { resolvedTimelineMembers } from "@/lib/board/taskTimelineMembers";
 import { useBoardTimeline } from "@/components/kanban/boardTimelineStore";
-import { ArrowDown, ArrowLeftRight, ArrowRight, ArrowUp, Ban, Check, CircleCheck, Cloud, EyeOff, Inbox, MessageSquare, Plus, TriangleAlert, UserRoundCheck } from "lucide-react";
+import { ArrowDown, ArrowLeftRight, ArrowRight, ArrowUp, Ban, Check, CircleCheck, EyeOff, Inbox, MessageSquare, Plus, TriangleAlert, UserRoundCheck } from "lucide-react";
 import {
-  Fragment, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
+  useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore,
   type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode, type TouchEvent as ReactTouchEvent,
 } from "react";
 
@@ -22,7 +22,6 @@ import { EngineMark } from "@/components/EngineMark";
 import { ChevronRight } from "@/components/icons";
 import { Z } from "@/components/layers";
 import { KANBAN_STATUSES, type KanbanCard as KanbanCardModel } from "@/components/kanban/kanbanModel";
-import { workFigures } from "@/components/kanban/workSplit";
 import { subjectOf } from "@/components/kanban/cardDismissal";
 import { SeatActionWires } from "@/components/kanban/SeatActionWires";
 import { TaskMotionLine } from "@/components/kanban/TaskMotionLine";
@@ -76,7 +75,7 @@ import { useOlderFinished, useOlderFinishedPages, useWhenVisible, type OlderFini
 /*
  * The phone's board as status columns (#2072 slice 4; docs/design/phone-kanban.md
  * §3.1-§3.4, §3.7-§3.9). The desktop's four columns, one at a time: a tab strip
- * with each column's count and its ●working, cloud and ⚠needs-you marks, and under it
+ * with each column's count and its ●working and ⚠needs-you marks, and under it
  * a horizontal scroll-snap pager, one column per page, each page scrolling on
  * its own. The tabs follow the pager and the pager follows the tabs; the
  * column and every page's offset are kept per project for the session
@@ -714,33 +713,19 @@ function CardView({ item, now, project, remoteAgents, remote, onOpen, onOpenStag
 /* ── Tabs and columns ───────────────────────────────────────────────────── */
 
 function TabMeta({ column }: { column: PhoneColumn }) {
-  const { local, cloud } = column.work;
-  const here = local ? (
-    <span data-phone-tab-working={local} className="inline-flex items-center gap-[3px] font-semibold text-success">
-      <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />
-      {local}
-    </span>
-  ) : null;
   return (
-    <span className="flex flex-col items-center gap-1 text-label leading-none tabular-nums text-muted">
-      <span className="flex items-center gap-1.5">
-        <span data-phone-tab-count={column.count}>{column.count}</span>
-        {cloud ? null : here}
-        {column.needsYou ? (
-          <span data-phone-tab-needs={column.needsYou} className="inline-flex items-center gap-[2px] font-bold text-warning">
-            <TriangleAlert aria-hidden className="h-[11px] w-[11px]" />
-            {column.needsYou}
-          </span>
-        ) : null}
-      </span>
-      {/* A quarter of a phone holds one line of marks: the two places of work take their own. */}
-      {cloud ? (
-        <span className="flex items-center gap-1.5">
-          {here}
-          <span data-phone-tab-cloud={cloud} className="inline-flex items-center gap-[2px] font-semibold text-secondary">
-            <Cloud aria-hidden className="h-[11px] w-[11px]" />
-            {cloud}
-          </span>
+    <span className="flex items-center gap-1.5 text-label leading-none tabular-nums text-muted">
+      <span data-phone-tab-count={column.count}>{column.count}</span>
+      {column.working ? (
+        <span data-phone-tab-working={column.working} className="inline-flex items-center gap-[3px] font-semibold text-success">
+          <span aria-hidden className="h-1.5 w-1.5 rounded-full bg-success" />
+          {column.working}
+        </span>
+      ) : null}
+      {column.needsYou ? (
+        <span data-phone-tab-needs={column.needsYou} className="inline-flex items-center gap-[2px] font-bold text-warning">
+          <TriangleAlert aria-hidden className="h-[11px] w-[11px]" />
+          {column.needsYou}
         </span>
       ) : null}
     </span>
@@ -751,7 +736,7 @@ function tabName(t: TFunction, column: PhoneColumn): string {
   return [
     t(STATUS_LABEL[column.status]),
     t("mobile2.kanban.tasks", { count: column.count }),
-    ...workFigures(t, column.work).map((figure) => figure.label),
+    column.working ? t("kanban.columnWorking", { count: column.working }) : null,
     column.needsYou ? t("kanban.columnNeeds", { count: column.needsYou }) : null,
   ].filter(Boolean).join(", ");
 }
@@ -803,22 +788,13 @@ function EmptyColumn({ project, column, columns, copy, onJump, onNewTask, onTell
         <button
           type="button"
           data-phone-kanban-nearest={target.status}
-          className="mt-3 inline-flex min-h-11 max-w-full flex-wrap items-center justify-center gap-x-[5px] rounded-full border border-border bg-card px-4 py-1 text-ui tabular-nums text-secondary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          className="mt-3 inline-flex min-h-11 max-w-full items-center gap-[5px] rounded-full border border-border bg-card px-4 text-ui tabular-nums text-secondary active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
           onClick={() => onJump(target.status)}
         >
           <span className="shrink-0 font-semibold text-primary">{t(STATUS_LABEL[target.status])}</span>
           <Sep />
           <span className="shrink-0">{t("mobile2.kanban.tasks", { count: target.count })}</span>
-          {/* Two places of work take a line of their own, so no separator ends the first. */}
-          {workFigures(t, target.work).map((figure, index) => (
-            <Fragment key={figure.place}>
-              {index === 0 && target.work.cloud ? <span aria-hidden className="h-0 basis-full" /> : <Sep />}
-              <span data-phone-nearest-work={figure.place} className={`inline-flex shrink-0 items-center gap-1 font-semibold ${figure.place === "local" ? "text-success" : "text-secondary"}`}>
-                {figure.place === "cloud" ? <Cloud aria-hidden className="h-[13px] w-[13px]" /> : null}
-                {figure.label}
-              </span>
-            </Fragment>
-          ))}
+          {target.working ? <><Sep /><span className="shrink-0 font-semibold text-success">{t("mobile2.kanban.working", { count: target.working })}</span></> : null}
           <ChevronRight aria-hidden className="ml-0.5 h-4 w-4 shrink-0 text-muted" />
         </button>
       ) : null}
@@ -1552,7 +1528,7 @@ export function MobileKanban(props: MobileKanbanProps) {
           onClick={() => timeline.update({ view: "timeline" })}><span data-phone-tab-label="">{t("timeline.title")}</span>{timelineShown ? <span aria-hidden className="absolute inset-x-[20%] bottom-0 h-0.5 rounded-full bg-accent" /> : null}</button>}
       </div>
       {timelineShown ? <div id={`${ids}-panel-timeline`} role="tabpanel" aria-labelledby={`${ids}-tab-timeline`} className="flex min-h-0 flex-1 flex-col">
-        <BoardTimeline project={project} cards={timelineCards} work={model.totals.work} members={timelineMembers}
+        <BoardTimeline project={project} cards={timelineCards} members={timelineMembers}
           pipelines={props.pipelines} nowMs={now * 1000} preference={timeline.preference} onPreference={timeline.update} phone
           onOpenConversation={target => {
             const file = resolveStageNavFile(target, props.files);

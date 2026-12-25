@@ -136,98 +136,7 @@ async function resumedLane(state: "completed" | "needs_decision") {
     agentPath: file.path, paneId: null, flowId: null, startedAt: stamp(1800), completedAt: stamp(600), input: null, output: null, activatedBy: null, verdict: null, error: null });
   return { owner, file, lane };
 }
-/* A chart mounted alone takes the board's figures from its caller. */
-const NO_WORK = { local: 0, cloud: 0, both: 0 };
 const noWrites: TaskMutationPorts = { patch: async () => { throw new Error("unexpected write"); }, read: async () => null, changed: () => {} };
-
-test("the column header, the top summary and the timeline say local and cloud cards as two figures", async () => {
-  dom.localStorage.removeItem(timelineStorageKey("fixture"));
-  try {
-    const { owner, file, lane: cloud } = await resumedLane("needs_decision");
-    /* The same lane shape, still running, its stage sent to Claude Code cloud. */
-    const sent = task("sent", "assigned", "Build in the cloud");
-    cloud.id = "cloud-lane";
-    cloud.taskIds = [sent.id];
-    cloud.state = "running";
-    cloud.stages[0]!.runtime = "claude-cloud";
-    cloud.runs[0]!.attempts = [{ ...cloud.runs[0]!.attempts[0]!, state: "running", conversationId: null, agentPath: null, completedAt: null,
-      executionRuntime: "cloud", definition: { runtime: "claude-cloud" } as never,
-      cloud: { phase: "polling", taskId: "task_fixture", taskUrl: "https://example.com/task_fixture" } as never }];
-    const waiting = task("quiet", "assigned", "Nothing runs here");
-    const { host } = mount([owner, sent, waiting], noWrites, { files: [file], manual: [file], pipelines: [cloud], barTrail: undefined });
-
-    const head = host.querySelector('.column[data-status="assigned"] > .col-head')!;
-    expect(head.querySelector(".n")!.textContent).toBe("3");
-    expect([...head.querySelectorAll("[data-work]")].map((figure) => [figure.getAttribute("data-work"), figure.querySelector(".ct")!.textContent]))
-      .toEqual([["local", "1 local"], ["cloud", "1 cloud"]]);
-
-    const summary = host.querySelector('[data-bar-group="status"]')!;
-    expect([...summary.querySelectorAll("[data-bar-work]")].map((figure) => [figure.getAttribute("aria-label"), figure.textContent]))
-      .toEqual([["1 local", "1"], ["1 cloud", "1"]]);
-    expect(summary.getAttribute("title")).toBe("1 card works on this machine · 1 card works in the cloud");
-
-    click(host.querySelector("[data-board-timeline-toggle]"));
-    const counts = host.querySelector("[data-timeline-count]")!;
-    expect([counts.getAttribute("data-working"), counts.getAttribute("data-cloud")]).toEqual(["1", "1"]);
-    expect([...counts.querySelectorAll("[data-work]")].map((figure) => figure.textContent)).toEqual(["1 local", "1 cloud"]);
-    /* The chart keeps the cloud task among the working rows, above the stopped ones. */
-    expect(host.querySelector('[data-timeline-task="sent"]')!.getAttribute("data-timeline-group")).toBe("working");
-  } finally { dom.localStorage.removeItem(timelineStorageKey("fixture")); }
-});
-
-/* Two lanes with a stage in Claude Code cloud, and a conversation no task owns. */
-async function cloudBoard() {
-  const sent = [task("alpha", "assigned", "Alpha in the cloud"), task("beta", "assigned", "Beta in the cloud")];
-  const lanes = await Promise.all(sent.map(async (owner) => {
-    const { lane } = await resumedLane("needs_decision");
-    lane.id = `lane-${owner.id}`;
-    lane.taskIds = [owner.id];
-    lane.state = "running";
-    lane.stages[0]!.runtime = "claude-cloud";
-    lane.runs[0]!.attempts = [{ ...lane.runs[0]!.attempts[0]!, state: "running", conversationId: null, agentPath: null, completedAt: null,
-      executionRuntime: "cloud", definition: { runtime: "claude-cloud" } as never,
-      cloud: { phase: "polling", taskId: `task_${owner.id}`, taskUrl: "https://example.com/task" } as never }];
-    return lane;
-  }));
-  return { sent, lanes };
-}
-const timelineFigures = (host: HTMLElement) => [...host.querySelectorAll("[data-timeline-count] [data-work]")].map((figure) => figure.textContent);
-const summaryFigures = (host: HTMLElement) => [...host.querySelectorAll('[data-bar-group="status"] [data-bar-work]')].map((figure) => figure.getAttribute("aria-label"));
-
-test("timeline and board agree with one working unlinked card", async () => {
-  dom.localStorage.removeItem(timelineStorageKey("fixture"));
-  try {
-    const { file } = await resumedLane("completed");
-    const { host } = mount([], noWrites, { files: [file], manual: [file], barTrail: undefined });
-    expect(host.querySelector('.column[data-status="inbox"] > .col-head [data-work="local"] .ct')!.textContent).toBe("1 local");
-    expect(summaryFigures(host)).toEqual(["1 local"]);
-    click(host.querySelector("[data-board-timeline-toggle]"));
-    expect(timelineFigures(host)).toEqual(["1 local"]);
-  } finally { dom.localStorage.removeItem(timelineStorageKey("fixture")); }
-});
-
-test("search hides a cloud row without changing shared figures", async () => {
-  dom.localStorage.removeItem(timelineStorageKey("fixture"));
-  try {
-    const { sent, lanes } = await cloudBoard();
-    const { host } = mount(sent, noWrites, { pipelines: lanes, barTrail: undefined });
-    const input = host.querySelector<HTMLInputElement>("[data-kanban-search]")!;
-    input.focus();
-    const setter = Object.getOwnPropertyDescriptor(dom.HTMLInputElement.prototype, "value")!.set!;
-    flushSync(() => {
-      setter.call(input, "Alpha");
-      input.dispatchEvent(new dom.Event("input", { bubbles: true }) as unknown as Event);
-      input.dispatchEvent(new KeyboardEvent("keydown", { key: "s", bubbles: true }) as unknown as Event);
-    });
-    const head = host.querySelector('.column[data-status="assigned"] > .col-head')!;
-    expect(head.querySelector(".n")!.textContent).toBe("1 of 2");
-    expect(head.querySelector('[data-work="cloud"] .ct')!.textContent).toBe("2 cloud");
-    expect(summaryFigures(host)).toEqual(["2 cloud"]);
-    click(host.querySelector("[data-board-timeline-toggle]"));
-    expect(host.querySelector('[data-timeline-task="beta"]')).toBeNull();
-    expect(timelineFigures(host)).toEqual(["2 cloud"]);
-  } finally { dom.localStorage.removeItem(timelineStorageKey("fixture")); }
-});
 
 test.each(["completed", "needs_decision"] as const)("Timeline expands resumed work from a %s stage and keeps its completed bar", async state => {
   dom.localStorage.removeItem(timelineStorageKey("fixture"));
@@ -275,7 +184,7 @@ test("a stage row with no recorded conversation is no control, and the earlier-w
     document.body.appendChild(host);
     const root = createRoot(host);
     roots.push(root);
-    flushSync(() => root.render(<BoardTimeline project="fixture" cards={[card]} work={NO_WORK} pipelines={[lane]} members={[{ taskId: owner.id, file }]} nowMs={1_800_000_000_000}
+    flushSync(() => root.render(<BoardTimeline project="fixture" cards={[card]} pipelines={[lane]} members={[{ taskId: owner.id, file }]} nowMs={1_800_000_000_000}
       preference={{ view: "timeline", hours, expanded: { resumed: true, [earlierKey("resumed")]: true } }} onPreference={() => {}} onOpenConversation={target => opened.push(target)}
       loadWork={async () => null} />));
     return host;
@@ -317,7 +226,7 @@ test("a working card the projection found no lane or turn for says who works and
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
-  flushSync(() => root.render(<BoardTimeline project="fixture" cards={[card]} work={NO_WORK} pipelines={[]} members={[]} nowMs={1_800_000_000_000}
+  flushSync(() => root.render(<BoardTimeline project="fixture" cards={[card]} pipelines={[]} members={[]} nowMs={1_800_000_000_000}
     preference={{ view: "timeline", hours: 24, expanded: {} }} onPreference={() => {}} />));
   const locale = getLocale();
   const row = host.querySelector('[data-timeline-task="bare"]')!;
@@ -343,7 +252,7 @@ test("a Gantt row says how long its stopped lanes have stood, and says nothing f
   document.body.appendChild(host);
   const root = createRoot(host);
   roots.push(root);
-  flushSync(() => root.render(<BoardTimeline project="fixture" nowMs={nowMs} pipelines={[]} members={[]} work={NO_WORK}
+  flushSync(() => root.render(<BoardTimeline project="fixture" nowMs={nowMs} pipelines={[]} members={[]}
     cards={[card("one", [stoppedLane("a", "needs_decision", 3)]), card("two", [stoppedLane("b", "paused", 4), stoppedLane("c", "needs_review", 9)]), card("moving", [stoppedLane("d", "running", 12)])]}
     preference={{ view: "timeline", hours: 24, expanded: {} }} onPreference={() => {}} />));
   const locale = getLocale();

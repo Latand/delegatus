@@ -119,10 +119,9 @@ test("each column counts exactly what the desktop column counts, and holds the s
     const drawn = [...column.pinned, ...column.cards].filter((item) => item.kind === "task").map((item) => item.card.id).sort();
     expect(drawn).toEqual(model.columns[status].cards.map((card) => card.id).sort());
   }
-  expect(phone.columns.assigned.work.local).toBe(model.columns.assigned.work.local);
-  /* The loose working conversation is Inbox's: it is drawn there, and both boards count it. */
-  expect(phone.columns.inbox.work).toEqual({ local: 1, cloud: 0, both: 0 });
-  expect(model.columns.inbox.work).toEqual(phone.columns.inbox.work);
+  expect(phone.columns.assigned.working).toBe(model.columns.assigned.working);
+  /* The loose working conversation is Inbox's: it is drawn there. */
+  expect(phone.columns.inbox.working).toBe(model.columns.inbox.working + 1);
   expect(phone.columns.inbox.unlinked.map((item) => item.kind)).toEqual(["conversation"]);
 });
 
@@ -212,7 +211,7 @@ test("Not on a task is Inbox's alone, and a pipeline no task owns is a card titl
   expect(pipelineCard.firstAgent?.path).toBe(files[2]!.path);
   /* A row no task owns draws no agents line: its meta line says it. */
   expect(pipelineCard.agents).toBeNull();
-  expect(phone.columns.inbox.work.local).toBe(1);
+  expect(phone.columns.inbox.working).toBe(1);
 });
 
 test("the seat's task and the seat's conversation reach no column", () => {
@@ -225,8 +224,8 @@ test("the seat's task and the seat's conversation reach no column", () => {
   expect(drawn.flatMap((item) => item.card.members.map((member) => member.file.path))).not.toContain(files[0]!.path);
   expect(phone.columns.assigned.count).toBe(1);
   /* The seat's own work is no share of any tab's count. */
-  expect(phone.columns.assigned.work.local).toBe(0);
-  expect(phone.columns.blocked.work.local).toBe(1);
+  expect(phone.columns.assigned.working).toBe(0);
+  expect(phone.columns.blocked.working).toBe(1);
 });
 
 test("a hidden group is in no column and in the desktop's hidden list", () => {
@@ -357,7 +356,7 @@ test("the Overview's narrowing keeps live work only, and each tab counts what it
   const narrowed = buildPhoneKanban({ model: desktop(tasks, files, { cardFilter: cardHasLiveWork }), now: NOW });
   expect(keys(narrowed.columns.assigned.cards)).toEqual(["a1"]);
   expect(narrowed.columns.assigned.count).toBe(1);
-  expect(narrowed.columns.assigned.work.local).toBe(1);
+  expect(narrowed.columns.assigned.working).toBe(1);
   expect(keys(narrowed.columns.blocked.pinned)).toEqual(["b1"]);
   expect(narrowed.columns.done.count).toBe(0);
   expect(columnEmpty(narrowed.columns.done)).toBe(true);

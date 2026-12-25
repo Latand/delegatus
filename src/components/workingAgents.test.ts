@@ -110,34 +110,33 @@ test("the rule: only an agent whose turn runs now is working", () => {
   expect(files.filter((entry) => isWorkingAgent(entry, NOW)).map((entry) => entry.name)).toEqual(["busy", "busy-codex", "worktree", "deleted-worktree", "elsewhere"]);
 });
 
-/** The agents on every card of the board, a task's or not. */
-const agentsOnCards = (model: KanbanModel) => [...KANBAN_STATUSES.flatMap((status) => model.columns[status].cards), ...model.unlinked]
-  .reduce((sum, card) => sum + card.working, 0);
-
-test("the sidebar row counts a project's working agents and the board's figures count their cards", () => {
+test("the sidebar row and the board header of one project read the same number", () => {
   const rows = buildProjectSummaries(files, NOW, workflows, [], pipelines, {}, undefined, workingAgentCounts(files, NOW));
   const row = rows.find((summary) => summary.project === REPO)!;
   const projectFiles = files.filter((entry) => projectKey(entry) === REPO);
   const model = board(projectFiles);
 
   expect(row.liveCount).toBe(4);
-  expect(agentsOnCards(model)).toBe(row.liveCount);
+  expect(model.totals.working).toBe(row.liveCount);
   expect(workingAgentCounts(files, NOW).get(REPO)).toBe(row.liveCount);
 
   /* A lane stamped with an earlier key opens no phantom working row. */
   expect(rows.find((summary) => summary.project === ALIAS)?.liveCount ?? 0).toBe(0);
 
-  /* The columns count cards: the waiting one, the idle, the stalled, the gone
-     and the rate-limited count nowhere, and the two worktree agents are one
-     card. The Codex agent is on no task, so its Not on a task card stands in
-     Inbox; with it, the columns add up to the header. */
-  expect(model.columns.assigned.work.local).toBe(2);
-  expect(model.columns.inbox.work.local).toBe(1);
-  expect(model.columns.blocked.work.local).toBe(0);
-  expect(KANBAN_STATUSES.reduce((sum, status) => sum + model.columns[status].work.local, 0)).toBe(model.totals.work.local);
+  /* The columns count the same agents on their own cards: the waiting one,
+     the idle, the stalled, the gone and the rate-limited count nowhere. The
+     Codex agent is on no task, so its card is Not on a task; with it, the
+     cards add up to the header. */
+  expect(model.columns.assigned.working).toBe(3);
+  expect(model.columns.inbox.working).toBe(0);
+  expect(model.columns.blocked.working).toBe(0);
+  const unlinked = model.unlinked.reduce((sum, card) => sum + card.working, 0);
+  expect(unlinked).toBe(1);
+  expect(KANBAN_STATUSES.reduce((sum, status) => sum + model.columns[status].working, 0) + unlinked).toBe(model.totals.working);
+  /* The phone counts the Not on a task rows in Inbox, as it draws them there. */
   const phone = buildPhoneKanban({ model, now: NOW });
-  expect(phone.columns.assigned.work.local).toBe(2);
-  expect(phone.columns.inbox.work.local).toBe(1);
+  expect(phone.columns.assigned.working).toBe(3);
+  expect(phone.columns.inbox.working).toBe(1);
 });
 
 test("the Overview row is the sum of the rows", () => {
@@ -156,7 +155,7 @@ test("a per-second clock and the board's 15 s clock agree at every second", () =
     const now = NOW + second;
     const entries = [...files.filter((entry) => projectKey(entry) === REPO), crossing];
     const row = buildProjectSummaries(entries, now, [], [], [], {}, undefined, workingAgentCounts(entries, now)).find((summary) => summary.project === REPO)!;
-    expect(agentsOnCards(board(entries, now))).toBe(row.liveCount);
+    expect(board(entries, now).totals.working).toBe(row.liveCount);
   }
 });
 
