@@ -117,8 +117,13 @@ test("base updates honor opt-out and require an account only for GitHub", async 
     const local = await planBaseUpdate(request);
     if (local.kind !== "commit") throw new Error(`expected a commit, got ${local.kind}`);
     expect(git(repoDir, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", local.commit)).toBe(["Update Fixture", email, "Update Fixture", email].join("\n"));
+    const github = "https://github.com/example/project.git";
+    git(repoDir, "remote", "set-url", "origin", github);
+    git(repoDir, "remote", "set-url", "--push", "origin", remote);
+    expect(await planBaseUpdate(request)).toEqual(local);
+    expect(await planBaseUpdate({ ...request, remote: git(repoDir, "remote", "get-url", "--push", "origin") })).toEqual(local);
     await pushBaseUpdate({ repoDir, remote: "origin", branch: "topic", commit: local.commit });
-    git(repoDir, "remote", "set-url", "--push", "origin", "https://github.com/example/project.git");
+    git(repoDir, "remote", "set-url", "--add", "--push", "origin", github);
     expect(await planBaseUpdate(request)).toEqual({ kind: "refused", reason: COMMIT_ACCOUNT_REFUSAL });
     expect(git(remote, "rev-parse", "refs/heads/topic")).toBe(local.commit);
     expect(git(repoDir, "config", "user.email")).toBe(email);

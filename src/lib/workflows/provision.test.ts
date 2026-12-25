@@ -170,12 +170,16 @@ test("provisionWorktree surfaces the add error when nothing usable exists", asyn
   if (!res.ok) expect(res.error).toContain("disk exploded");
 });
 
+function emptyOrigin(args: string[]) {
+  return ok(args[0] === "remote" || args[1] === "--get-url" ? "https://github.com/example/project.git\n" : "");
+}
+
 test("workflow publication derives English text while its task stays local", async () => {
   const wf = makeWorkflow(SANDBOX, { task: "Виправити публікацію" });
   const calls: string[][] = [];
   const exec: ExecPort = async (_command, args) => {
     calls.push(args);
-    if (args[0] === "rev-list") return ok();
+    if (_command === "git") return emptyOrigin(args);
     return { code: 0, stdout: "https://github.com/example/widgets/pull/1", stderr: "" };
   };
   expect((await finishPr(wf, "Виправлено публікацію", exec)).ok).toBe(true);
@@ -188,7 +192,7 @@ test("workflow publication derives English text while its task stays local", asy
 test("finishPr pushes the branch then opens the PR against the base branch", async () => {
   const wf = makeWorkflow("/repo", { baseBranch: "main" });
   const { exec, calls } = fakeExec((call) =>
-    call.command === "gh" ? ok("https://github.com/o/r/pull/7\n") : ok(),
+    call.command === "gh" ? ok("https://github.com/o/r/pull/7\n") : emptyOrigin(call.args),
   );
   const res = (await finishPr(wf, "PR BODY", exec));
   if (!res.ok) throw new Error(res.error);
@@ -206,7 +210,7 @@ test("finishPr recovers the URL of a PR that already exists", async () => {
   const { exec } = fakeExec((call) => {
     if (call.command === "gh" && call.args[1] === "create") return fail("a pull request already exists");
     if (call.command === "gh" && call.args[1] === "view") return ok("https://github.com/o/r/pull/7\n");
-    return ok();
+    return emptyOrigin(call.args);
   });
   const res = (await finishPr(wf, "body", exec));
   expect(res.ok && res.prUrl).toBe("https://github.com/o/r/pull/7");
@@ -214,7 +218,7 @@ test("finishPr recovers the URL of a PR that already exists", async () => {
 
 test("finishPr maps a rejected push to an error", async () => {
   const wf = makeWorkflow("/repo", { baseBranch: "main" });
-  const { exec } = fakeExec((call) => (call.args[0] === "push" ? fail("rejected: no upstream") : ok()));
+  const { exec } = fakeExec((call) => (call.args[0] === "push" ? fail("rejected: no upstream") : emptyOrigin(call.args)));
   const res = (await finishPr(wf, "body", exec));
   expect(res.ok).toBe(false);
   if (!res.ok) expect(res.error).toContain("rejected");
@@ -230,6 +234,8 @@ test.each(["safe", "personal identity", "missing account"] as const)("finishPr a
     return f.exec(command, args, cwd, env, options);
   };
   try {
+    await f.run("init", "--bare", "../peer.git");
+    await f.run("remote", "add", "origin", "../peer.git");
     if (scenario === "personal identity") {
       const checkedOut = spawnSync("git", ["switch", f.wf.branch], { cwd: f.repo, env: f.env, encoding: "utf8" });
       expect(checkedOut.status, checkedOut.stderr).toBe(0);
@@ -276,7 +282,7 @@ test("runFinish refuses a dirty worktree before any push, gh or merge runs", asy
 test("runFinish delegates to the finish action once the worktree is clean", async () => {
   const wf = makeWorkflow("/repo", { baseBranch: "main" });
   const { exec, calls } = fakeExec((call) =>
-    call.command === "gh" ? ok("https://github.com/o/r/pull/7\n") : ok(),
+    call.command === "gh" ? ok("https://github.com/o/r/pull/7\n") : emptyOrigin(call.args),
   );
   const res = (await runFinish(wf, "body", exec));
   expect(res.ok && res.prUrl).toBe("https://github.com/o/r/pull/7");

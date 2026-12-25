@@ -244,7 +244,7 @@ export async function finishPr(wf: Workflow, body: string, exec: ExecPort): Prom
   const identity = await repositoryCommitIdentity(wf.worktreeDir, exec, undefined, "lane", "origin");
   if (identity.refusal) return { ok: false, error: identity.refusal };
   const email = ownerNoreplyAddress(account);
-  const unsafe = await verifyRepositoryPushIdentity(wf.worktreeDir, wf.branch, email, exec);
+  const unsafe = await verifyRepositoryPushIdentity(wf.worktreeDir, wf.branch, email, exec, forge);
   if (unsafe) return { ok: false, error: unsafe };
   const authorName = identity.policy === "repository" ? identity.env.GIT_AUTHOR_NAME : account.login;
   const push = (await exec("git", ["push", "-u", "origin", wf.branch], wf.worktreeDir, {

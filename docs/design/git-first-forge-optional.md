@@ -822,7 +822,11 @@ work sends its commits.
 - After a later sign-in, a stage's own push is refused while any commit it
   would newly publish carries another mailbox, including commits made before
   the stage started. A workflow pull request checks the same way, so an
-  unpushed merge on the local base branch counts too.
+  unpushed merge on the local base branch counts too. Both paths check the
+  branch tips advertised at the actual push URL. Local tracking refs can
+  be stale or belong to a different fetch URL. A workflow checks every
+  push URL before sending any commits. If the destination cannot be read,
+  restore read access and retry.
 - A repository that opted into the machine identity keeps it. Its stages use
   the account while there is one and the machine identity for local work
   without one.

@@ -616,7 +616,13 @@ async function publishedMain() {
   const remote = path.join(f.root, "remote.git");
   await f.run(["init", "-q", "--bare", "--initial-branch=main", remote], f.source, f.root);
   const transport = path.join(f.root, "transport");
-  fs.writeFileSync(transport, `#!/bin/sh\nexec git receive-pack '${remote}'\n`, { mode: 0o700 });
+  fs.writeFileSync(transport, `#!/bin/sh
+case "$2" in
+  git-upload-pack*) exec git upload-pack '${remote}' ;;
+  git-receive-pack*) exec git receive-pack '${remote}' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
   const bin = path.join(f.root, "bin"); fs.mkdirSync(bin);
   fs.writeFileSync(path.join(bin, "gh"), `#!/bin/sh\necho '${fixtureNoreply.split("@")[0]}'\n`, { mode: 0o700 });
   const network = { GIT_SSH_COMMAND: transport, GIT_SSH_VARIANT: "simple", PATH: bin + path.delimiter + process.env.PATH };
@@ -630,7 +636,12 @@ async function publishedMain() {
     return { ...source, ...agentPublicationIdentityEnv(await repositoryPublicationSource(f.repo, source)), PATH: network.PATH };
   };
   const refs = () => f.run(["for-each-ref", "--format=%(refname) %(objectname)"], f.source, remote);
-  return { f, network, stage, refs };
+  const exec: ExecPort = (command, args, cwd, env, options) => command === "gh"
+    ? { code: 0, stdout: "https://github.com/example/project/pull/1", stderr: "" }
+    : realExec(command, args, cwd, { ...f.source, ...network, ...env }, options);
+  const workflow = (branch: string) => ({ id: branch, name: "fixture", task: "Fixture", repoDir: f.repo, worktreeDir: f.repo,
+    baseBranch: "main", branch, template: {} }) as Workflow;
+  return { f, network, stage, refs, exec, workflow, remote };
 }
 
 test.each([["new", "no commit"], ["new", "a commit"], ["existing", "no commit"], ["existing", "a commit"]] as const)(
@@ -683,15 +694,62 @@ test("rule 1: a lane whose earlier commits all carry noreply addresses still pus
   } finally { f.close(); }
 });
 
+for (const pathToPush of ["stage", "workflow"]) {
+  test.each(["missing tracking ref", "mirror only", "hidden heads", ...(pathToPush === "workflow" ? ["two push URLs"] : [])])(
+    `${pathToPush} checks published ancestry at the push destination (%s)`, async scenario => {
+      const { f, stage, refs, exec, workflow, remote } = await publishedMain();
+      try {
+        expect(await refs()).toBe("refs/heads/main " + await f.run(["rev-parse", "main"]));
+        const mirror = path.join(f.root, "mirror.git");
+        const mirrored = scenario === "mirror only" || scenario === "two push URLs";
+        if (mirrored) {
+          await f.run(["init", "-q", "--bare", mirror]);
+          const target = await f.run(["remote", "get-url", "origin"]);
+          await f.run(["remote", "set-url", "origin", mirror]);
+          await f.run(["commit", "--allow-empty", "-qm", "local work"], await stage("local-stage", null));
+          expect(await f.run(["log", "-1", "--format=%ae"])).toBe(email);
+          await f.run(["push", "-q", "origin", "lane"]);
+          expect(await f.run(["rev-parse", "origin/lane"])).toBe(await f.run(["rev-parse", "HEAD"]));
+          // A workflow must check every destination before its first push.
+          if (scenario === "two push URLs") await f.run(["remote", "set-url", "--push", "origin", mirror]);
+          await f.run(["remote", "set-url", "--add", "--push", "origin", target]);
+        } else if (scenario === "hidden heads") {
+          await f.run(["config", "uploadpack.hideRefs", "refs/heads"], f.source, remote);
+        } else {
+          await f.run(["branch", "-rd", "origin/main"]);
+        }
+        seedForgeCommitAccount();
+        const later = await stage("later-stage", "origin");
+        await f.run(["commit", "--allow-empty", "-qm", "owner work"], later);
+        expect(await f.run(["log", "-1", "--format=%ae"])).toBe(fixtureNoreply);
+        const before = await refs();
+        const push = async () => {
+          if (pathToPush === "workflow") return finishPr(workflow("lane"), "body", exec);
+          const result = await realExec("git", ["push", "origin", "lane"], f.repo, later);
+          return { ok: result.code === 0, error: result.stderr };
+        };
+        const result = await push();
+        if (scenario === "missing tracking ref") {
+          expect(result.ok, JSON.stringify(result)).toBe(true);
+          expect(await refs()).toContain("refs/heads/lane " + await f.run(["rev-parse", "HEAD"]));
+        } else {
+          expect(result).toMatchObject({ ok: false, error: expect.stringContaining("noreply") });
+          expect(JSON.stringify(result)).not.toContain(email);
+          expect(await refs()).toBe(before);
+          if (mirrored) {
+            const privateTip = await f.run(["rev-parse", "HEAD^"]);
+            expect(await f.run(["rev-parse", "lane"], f.source, mirror)).toBe(privateTip);
+            expect((await realExec("git", ["cat-file", "-e", privateTip], remote, f.source)).code).not.toBe(0);
+          }
+        }
+      } finally { f.close(); }
+    });
+}
+
 test.each(["personal", "safe"] as const)("rule 4: a workflow pull request counts unpushed merges on local main (%s)", async merge => {
-  const { f, network, refs } = await publishedMain();
+  const { f, refs, exec, workflow } = await publishedMain();
   try {
-    const exec: ExecPort = async (command, args, cwd, env, options) => command === "gh"
-      ? { code: 0, stdout: "https://github.com/example/project/pull/1", stderr: "" }
-      : realExec(command, args, cwd, { ...f.source, ...network, ...env }, options);
     const owner = { ...f.source, ...person, GIT_AUTHOR_EMAIL: fixtureNoreply, GIT_COMMITTER_EMAIL: fixtureNoreply };
-    const workflow = (branch: string) => ({ id: branch, name: "fixture", task: "Fixture", repoDir: f.repo, worktreeDir: f.repo,
-      baseBranch: "main", branch, template: {} }) as Workflow;
     await f.run(["checkout", "-qb", "wf/one", "main"]);
     await f.run(["commit", "--allow-empty", "-qm", "feature one"], owner);
     await f.run(["checkout", "-q", "main"]);

@@ -313,7 +313,7 @@ EOF
 stage_public_mailboxes() {
   tip=$1
   shift
-  newly=$(git log --no-use-mailmap --no-show-signature --format='%P%x09%ae%x09%ce%x09%an%x09%cn' "$tip" --not "$@" --) || return 1
+  newly=$(git --no-replace-objects log --no-use-mailmap --no-show-signature --format='%P%x09%ae%x09%ce%x09%an%x09%cn' "$tip" --not --ignore-missing "$@" --) || return 1
   [ -n "$newly" ] || return 0
   printf '%s\\n' "$newly" | LC_ALL=C awk -F '\\t' '
     function admitted(mailbox, merged) {
@@ -547,22 +547,26 @@ if [ "$hook" = pre-push ]; then
       active_owner_email="\${active_owner_account}@\${active_owner_domain}"
       [ "$active_owner_email" = "$expected_author_email" ] || stage_refuse 'installation owner account changed after stage launch'
       [ "$expected_committer_email" = "$active_owner_email" ] || stage_refuse 'installation owner committer identity changed after stage launch'
-      case "$old" in *[!0]*) introduced=$(git rev-list "$new" --not "$old" "$base") || stage_refuse ;;
-        *) introduced=$(git rev-list "$new" --not "$base") || stage_refuse ;; esac
+      # Git supplies the actual push URL in $2. A tracking ref can belong
+      # to a different fetch URL. Refuse a second rewrite on the read path.
+      resolved=$(git ls-remote --get-url -- "$2" 2>/dev/null) || stage_refuse
+      [ "$resolved" = "$2" ] || stage_refuse 'push destination could not be verified'
+      heads=$(git ls-remote --heads -- "$2" 2>/dev/null </dev/null) || stage_refuse 'push destination history unavailable'
+      tips=$(printf '%s\\n' "$heads" | awk 'NF {
+        if (length($1) != 40 || $1 ~ /[^0-9a-f]/ || $2 !~ /^refs\\/heads\\//) exit 1
+        print $1
+      }') || stage_refuse
+      case "$old" in *[!0]*) tips="$old $tips" ;; esac
+      # Ignore unfetched remote tips only. They prove no local ancestry.
+      introduced=$(git --no-replace-objects rev-list "$new" --not "$base" --ignore-missing $tips --) || stage_refuse
       for made in $introduced; do
-        # A stage may merge current origin history after launch. Its commits
-        # remain subject to the imported-history receipt check below, but their
-        # authorship is not owned by this stage.
-        published=$(git for-each-ref --contains="$made" --count=1 --format='%(refname)' refs/remotes/origin/) || stage_refuse "$made"
-        [ -z "$published" ] || continue
-        [ "$(git show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
+        [ "$(git --no-replace-objects show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
 $expected_committer_email" ] || stage_refuse 'unpublished commit identity must match the installation owner noreply address'
       done
       # The attempt's base covers commits of earlier stages, which may carry the
       # Git settings' mailbox from before the account was connected. Whatever
       # this push newly publishes must hold a noreply address.
-      case "$old" in *[!0]*) published_tip=$old ;; *) published_tip=--remotes=origin ;; esac
-      stage_public_mailboxes "$new" "$published_tip" --remotes=origin "--remotes=$1" || stage_refuse 'unpublished commit identity must be a noreply address'
+      stage_public_mailboxes "$new" $tips || stage_refuse 'unpublished commit identity must be a noreply address'
     fi
     batch_ref=false
     case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac

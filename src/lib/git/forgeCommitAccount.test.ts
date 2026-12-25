@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { fixtureForgeAccount, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
-import { forgeCommitAccountSignedOut, forgeCommitAccountStatus, resolveForgeCommitAccount } from "./forgeCommitAccount";
+import { COMMIT_ACCOUNT_REFUSAL, forgeCommitAccountSignedOut, forgeCommitAccountStatus, resolveForgeCommitAccount } from "./forgeCommitAccount";
 
 const now = Date.parse("2026-11-26T16:10:00Z");
 const user = { ...fixtureForgeAccount, type: "User" };
@@ -129,6 +129,9 @@ test.each([
   expect(forgeCommitAccountSignedOut()).toBe(false);
   expect(await resolveForgeCommitAccount({ forceRefresh: true, now: () => now, run })).toBeNull();
   expect(forgeCommitAccountSignedOut()).toBe(signedOut);
+  expect(forgeCommitAccountStatus()).toEqual({
+    state: "unresolved", signedOut, reason: signedOut ? expect.stringContaining("user.email") : COMMIT_ACCOUNT_REFUSAL,
+  });
 });
 
 test("a held account survives an unreadable login and a missing gh", async () => {

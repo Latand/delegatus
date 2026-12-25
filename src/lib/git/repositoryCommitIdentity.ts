@@ -49,20 +49,41 @@ export function validRepositoryAuthorName(name: string): boolean {
   return !decoded.error && !mailboxPattern(true).test(decoded.text.normalize("NFKC"));
 }
 
-/** Verify the literal author and committer mailboxes of every commit a direct
- * workflow push of this branch would introduce. A local base branch can hold
- * unpushed commits of its own, so only the delivery remote's tracking refs
- * count as published. Git's mailmap and display names are ignored. */
-export async function verifyRepositoryPushIdentity(cwd: string, branch: string, email: string, exec: ExecPort = realExec): Promise<string | null> {
-  const list = await exec("git", ["rev-list", branch, "--not", "--remotes=origin", "--"], cwd, { GIT_NO_REPLACE_OBJECTS: "1" }, { timeoutMs: 10_000 });
-  if (list.code !== 0 || list.stdout && !list.stdout.trim().split(/\r?\n/).every(sha => /^[0-9a-f]{40}$/i.test(sha))) {
-    return "publication refused because new commit identities could not be verified (values withheld)";
-  }
-  for (const sha of list.stdout.trim().split(/\r?\n/).filter(Boolean)) {
-    const identity = await exec("git", ["show", "-s", "--no-use-mailmap", "--format=%ae%n%ce", sha], cwd,
-      { GIT_NO_REPLACE_OBJECTS: "1" }, { timeoutMs: 5_000 });
-    if (identity.code !== 0 || identity.stdout.replace(/\r?\n$/, "") !== `${email}\n${email}`) {
-      return `publication refused for ${sha.slice(0, 12)} identity; new commits require the installation owner's noreply mailbox (values withheld)`;
+/** Every origin push URL must already contain the history we exempt. Local
+ * tracking refs can be missing, stale or populated by a different fetch URL.
+ * Read with the same Git configuration as the workflow's push. */
+export async function verifyRepositoryPushIdentity(cwd: string, branch: string, email: string, exec: ExecPort = realExec,
+  forge: Partial<NodeJS.ProcessEnv> = {}): Promise<string | null> {
+  const refused = "publication refused because new commit identities could not be verified (values withheld)";
+  const git = (args: string[]) => exec("git", args, cwd, { ...forge, GIT_NO_REPLACE_OBJECTS: "1" }, { timeoutMs: 10_000 });
+  const urls = await git(["remote", "get-url", "--push", "--all", "origin"]);
+  if (urls.code !== 0 || !urls.stdout.trim()) return refused;
+  for (const url of new Set(urls.stdout.replace(/\r?\n$/, "").split(/\r?\n/))) {
+    // A second insteadOf rewrite (or a remote named like this URL) would
+    // make ls-remote consult a different repository.
+    const resolved = await git(["ls-remote", "--get-url", "--", url]);
+    if (resolved.code !== 0 || resolved.stdout.replace(/\r?\n$/, "") !== url) return refused;
+    const heads = await git(["ls-remote", "--heads", "--", url]);
+    if (heads.code !== 0) return refused;
+    const tips = new Set<string>();
+    for (const line of heads.stdout.split(/\r?\n/)) {
+      if (!line) continue;
+      const tip = /^([0-9a-f]{40})\trefs\/heads\//.exec(line)?.[1];
+      if (!tip) return refused;
+      tips.add(tip);
+    }
+    // Only ignore absent objects among the advertised tips. The branch
+    // itself must resolve, and an unfetched tip proves no local ancestry.
+    const log = await git(["log", "--no-use-mailmap", "--no-show-signature", "--format=%H%x09%ae%x09%ce",
+      `refs/heads/${branch}`, "--not", "--ignore-missing", ...tips, "--"]);
+    if (log.code !== 0) return refused;
+    for (const row of log.stdout.split(/\r?\n/)) {
+      if (!row) continue;
+      const sha = row.slice(0, 40);
+      if (!/^[0-9a-f]{40}$/.test(sha)) return refused;
+      if (row !== `${sha}\t${email}\t${email}`) {
+        return `publication refused for ${sha.slice(0, 12)} identity; new commits require the installation owner's noreply mailbox (values withheld)`;
+      }
     }
   }
   return null;
@@ -81,7 +102,8 @@ async function reachesGitHub(address: string, cwd: string, exec: ExecPort, env: 
   return resolved.code === 0 && !!name && isGitHubHost(name.replace(/\.$/, ""));
 }
 
-/** The addresses behind a destination, both directions, with Git's rewrites. */
+/** Known destinations use only Git's effective push URLs. Unknown work
+ * must consider every remote in both directions. */
 async function remoteAddresses(destination: string | undefined, cwd: string, exec: ExecPort, env: Partial<NodeJS.ProcessEnv>): Promise<string[]> {
   // A delivery can store a URL directly. Include it in the same listing so
   // Git applies its rewrites without persisting a remote or exposing it in argv.
@@ -91,15 +113,14 @@ async function remoteAddresses(destination: string | undefined, cwd: string, exe
   }, { timeoutMs: 5_000 });
   if (listed.code !== 0) throw new Error("Repository remotes could not be read (values withheld)");
   const remotes = listed.stdout.split(/\r?\n/).flatMap(line => {
-    const row = /^([^\t]+)\t(.+) \((?:fetch|push)\)/.exec(line);
-    return row ? [{ name: row[1]!, address: row[2]! }] : [];
+    const row = /^([^\t]+)\t(.+) \((fetch|push)\)/.exec(line);
+    return row ? [{ name: row[1]!, address: row[2]!, direction: row[3] }] : [];
   });
   if (destination === undefined) return remotes.map(remote => remote.address);
-  const named = remotes.filter(remote => remote.name === destination).map(remote => remote.address);
-  if (named.length) return named;
-  const literal = remotes.filter(remote => remote.name === probe).map(remote => remote.address);
-  if (!literal.length) throw new Error("Repository push URL could not be read (values withheld)");
-  return [destination, ...literal];
+  const name = remotes.some(remote => remote.name === destination) ? destination : probe;
+  const pushes = remotes.filter(remote => remote.name === name && remote.direction === "push").map(remote => remote.address);
+  if (!pushes.length) throw new Error("Repository push URL could not be read (values withheld)");
+  return pushes;
 }
 
 /** The one choice for work without a GitHub account. A personal mailbox may

@@ -130,9 +130,11 @@ export function forgeCommitAccountSignedOut(): boolean {
   return cache.read(accountFile()) === SIGNED_OUT;
 }
 
-export type CommitAccountStatus = { state: "resolved"; login: string } | { state: "unresolved"; reason: string };
+export type CommitAccountStatus = { state: "resolved"; login: string } | { state: "unresolved"; signedOut: boolean; reason: string };
 
 export function forgeCommitAccountStatus(): CommitAccountStatus {
-  const account = readAccount(accountFile());
-  return account ? { state: "resolved", login: account.login } : { state: "unresolved", reason: NO_ACCOUNT };
+  const account = cache.read(accountFile());
+  if (account && account !== SIGNED_OUT) return { state: "resolved", login: account.login };
+  const signedOut = account === SIGNED_OUT;
+  return { state: "unresolved", signedOut, reason: signedOut ? NO_ACCOUNT : COMMIT_ACCOUNT_REFUSAL };
 }
