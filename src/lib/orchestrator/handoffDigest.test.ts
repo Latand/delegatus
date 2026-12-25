@@ -330,6 +330,45 @@ test("compose shortens the header before it drops the history", () => {
   expect(long.kind === "fits" && long.mandate).toContain(handoff.header[0]!);
 });
 
+/* The order is one ladder: header, history, header without history, note. */
+test("compose keeps the whole note under the shorter header once the history is gone", () => {
+  const handoff = { header: ["h".repeat(600)], compactHeader: ["short header"], tasks: null, notes: "n".repeat(900) as string | null };
+  const compose = (budgetBytes: number, history: string | null, notes = handoff.notes) =>
+    composeSuccessorMandate({ project: "proj-a", core: "core", history, handoff: { ...handoff, notes }, budgetBytes, deliver: mandate => mandate });
+  for (const history of ["d".repeat(1_000), null]) {
+    const full = compose(8_000, null);
+    if (full.kind !== "fits") throw new Error("the whole handoff should fit");
+    const historyDropped = history !== null;
+    // The full header stays while it fits without the history.
+    const roomy = compose(full.bytes, history);
+    expect(roomy).toMatchObject({ kind: "fits", historyDropped, notesTruncatedTo: null });
+    expect(roomy.kind === "fits" && roomy.mandate).toContain(handoff.header[0]!);
+    // One byte less, and down to the last byte the short header needs, the note is still whole.
+    const least = full.bytes - (600 - "short header".length);
+    for (const budget of [full.bytes - 1, least]) {
+      const kept = compose(budget, history);
+      expect(kept).toMatchObject({ kind: "fits", historyDropped, notesTruncatedTo: null, bytes: least });
+      expect(kept.kind === "fits" && kept.mandate).toContain(handoff.notes!);
+      expect(kept.kind === "fits" && kept.mandate).toContain("short header");
+    }
+    expect(compose(least - 1, history)).toMatchObject({ kind: "fits", historyDropped, notesTruncatedTo: 256 });
+  }
+});
+
+test("compose refuses a mandate without notes only when the shorter header cannot carry it either", () => {
+  const handoff = { header: ["h".repeat(600)], compactHeader: ["short header"], tasks: null, notes: null };
+  const compose = (budgetBytes: number, history: string | null) =>
+    composeSuccessorMandate({ project: "proj-a", core: "c".repeat(500), history, handoff, budgetBytes, deliver: mandate => mandate });
+  const full = compose(8_000, null);
+  if (full.kind !== "fits") throw new Error("the whole handoff should fit");
+  const least = full.bytes - (600 - "short header".length);
+  for (const history of ["d".repeat(1_000), null]) {
+    expect(compose(least, history)).toMatchObject({ kind: "fits", bytes: least, notesTruncatedTo: null });
+    // The refusal names the smallest text that was tried, so its excess is what the caller must cut.
+    expect(compose(least - 1, history)).toEqual({ kind: "too_large", bytes: least, budgetBytes: least - 1 });
+  }
+});
+
 /* Invented identity material, one literal per prohibited class, assembled so
    no id-shaped or account-shaped value enters a public artifact. */
 const FIXTURE_ID = `conversation_${"7".repeat(8)}-${"7".repeat(4)}-4${"7".repeat(3)}-8${"7".repeat(3)}-${"7".repeat(12)}`;

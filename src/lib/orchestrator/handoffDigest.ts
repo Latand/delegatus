@@ -217,7 +217,9 @@ function renderMandate(core: string, history: string | null, handoff: HandoffPar
 }
 
 /** Measure what the successor receives. Shorten the header before dropping
- * history, and drop history before shortening fresh notes. A preview is deliverable only together with its complete file link. */
+ * history, and drop history before shortening fresh notes, under the full
+ * header and then the short one. A preview is deliverable only together with
+ * its complete file link. */
 export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   const core = normalizeLineEndings(input.core);
   const history = input.history === null ? null : normalizeMarkers(input.history);
@@ -238,15 +240,16 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   };
   const notes = handoff.notes;
   if (!notes || notes.length <= INLINE_NOTE_LIMIT) {
-    const full = measure(history, notes, null);
-    if (full.kind === "fits") return full;
-    // The compact header says the same in fewer words; it goes before the history does.
-    if (history !== null && compactHeader) {
-      const compact = measure(history, notes, null, compactHeader);
-      if (compact.kind === "fits") return compact;
+    // The compact header says the same in fewer words; it goes before the history does,
+    // and once the history is gone it goes again before the note is cut or the mandate refused.
+    let whole: ComposeOutcome | undefined;
+    for (const historyBody of history === null ? [null] : [history, null]) {
+      for (const header of compactHeader ? [handoff.header, compactHeader] : [handoff.header]) {
+        whole = measure(historyBody, notes, null, header);
+        if (whole.kind === "fits") return whole;
+      }
     }
-    const fresh = history === null ? full : measure(null, notes, null);
-    if (!notes || fresh.kind === "fits") return fresh;
+    if (!notes) return whole!;
   }
   const link = seatTextLink(handoffTextPath(input.project, notes));
   if (compactHeader) handoff.header = compactHeader;

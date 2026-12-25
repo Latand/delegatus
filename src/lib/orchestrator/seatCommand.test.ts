@@ -2426,6 +2426,35 @@ test("rotation links notes that fit the inline cap but exceed the remaining laun
   expect(active?.conversationId).toBe(seatedBefore);
 });
 
+/* #5490 made the full header longer. A rotation that no longer has room for it
+   still has the short one, before its note is cut or the mandate refused. */
+test.each([["a whole note", "n".repeat(900)], ["no note", undefined]] as const)("a rotation one byte short of its full header keeps %s under the short one", async (_name, handoffNotes) => {
+  await seatIncumbent("own the board", "req_header_seed");
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(300 + recorded.spawns.length), path: "/tmp/successor.jsonl" } };
+    },
+  });
+  // Every id here has one length, so only the core moves the size.
+  const rotate = (clientRequestId: string, core: number) =>
+    executeOrchestratorRotation({ project: "proj-a", clientRequestId, mandate: "c".repeat(core), ...(handoffNotes ? { handoffNotes } : {}) }, deps);
+  expect((await rotate("req_header_one", 1_000)).status).toBe(200);
+  const room = MAX_STRUCTURED_TEXT_BYTES - launchBytes(String(recorded.spawns[0]!.prompt));
+  expect((await rotate("req_header_two", 1_000 + room)).status).toBe(200);
+  expect(launchBytes(String(recorded.spawns[1]!.prompt))).toBe(MAX_STRUCTURED_TEXT_BYTES);
+
+  const short = await rotate("req_header_six", 1_001 + room);
+  expect(short.status).toBe(200);
+  expect(short.body.handoff).toMatchObject({ notesTruncatedTo: null });
+  const prompt = String(recorded.spawns[2]!.prompt);
+  expect(launchBytes(prompt)).toBeLessThan(MAX_STRUCTURED_TEXT_BYTES);
+  if (handoffNotes) expect(prompt).toContain(`Notes from the caller (1 line):\n${handoffNotes}`);
+  expect(prompt).not.toContain("full text: ");
+  // The short header still says what a successor may not do before it commits.
+  expect(prompt).toContain('"designation":"req_header_six"');
+});
+
 test("AC5: a designation whose delivery fails is terminal and the next rotation clears it", async () => {
   await seatIncumbent("own the board", "req_00001040");
 

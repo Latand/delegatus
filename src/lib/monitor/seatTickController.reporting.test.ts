@@ -289,6 +289,62 @@ describe("seat auto-rotation through production seams", () => {
     if (launching) { expect(record?.detail).toContain("successor-launch-pending"); expect(f.state().autoRotation?.nudged).toBeUndefined(); }
     else expect(f.state().autoRotation?.nudged).toEqual({ seatEpoch: f.original.seatEpoch, at: new Date(f.now()).toISOString() });
   }));
+  /* A send that restarts the seat's host writes the recovery record into the same
+     row while the rotation waits for it (#5490). The delivery layer here follows
+     the registry's rule: one key keeps its first bytes. */
+  test.each(["delivered", "queued"] as const)("a wrap-up message that restarts the seat's host is recorded once and keeps the recovery record (%s)", outcome => fixture(async f => {
+    const held = new Map<string, string>();
+    const sends: { key: string; code: string | null }[] = [];
+    f.rig.deps.sources!.wakeState = async () => "landed";
+    f.rig.deps.deliver = async message => {
+      const key = message.clientMessageId!;
+      if (!key.startsWith("seat-autorotate-nudge-")) return { ok: true, target: "structured", outcome: "delivered", structured: true };
+      message.admissionGuard?.();
+      const conflict = held.has(key) && held.get(key) !== message.text;
+      sends.push({ key, code: conflict ? "idempotency-conflict" : null });
+      if (conflict) return { ok: false, outcome: "failed", status: 409, code: "idempotency-conflict", error: "the key names another message" };
+      held.set(key, message.text);
+      return { ok: true, target: "structured", outcome, structured: true, spawned: true, operationId: "nudge-operation" };
+    };
+    f.turn(true);
+    for (let i = 0; i < 3; i++) { await f.check(); f.advance(5); }
+    expect(sends).toHaveLength(0);
+    const at = new Date(f.now()).toISOString();
+    const record = await f.check();
+    const recovery = { state: "revived", conversationId: f.original.conversationId, seatEpoch: f.original.seatEpoch, at, told: true };
+    expect(sends).toEqual([{ key: expect.any(String), code: null }]);
+    expect(record?.verdict).not.toBe("error");
+    expect(record?.detail ?? "").not.toContain("was not delivered");
+    expect(f.state().hostRecovery).toMatchObject(recovery);
+    const nudged = { seatEpoch: f.original.seatEpoch, at };
+    expect(f.state().autoRotation?.nudged).toEqual(outcome === "delivered" ? nudged
+      : { ...nudged, send: { clientMessageId: sends[0]!.key, text: held.get(sends[0]!.key)!, operationId: "nudge-operation" } });
+    expect(f.state().lastCheckAt).toBe(at);
+    // The figures move on, and a fresh controller over the same row has nothing left to send.
+    f.appendUsage(740_000);
+    for (let i = 0; i < 3; i++) { f.advance(5); await runSeatTickCheck(PROJECT, { ...f.rig.deps, sources: { ...f.rig.deps.sources! } }); }
+    expect(sends).toHaveLength(1);
+    expect(f.state().hostRecovery).toMatchObject(recovery);
+    expect(f.state().autoRotation?.nudged).toEqual(nudged);
+  }));
+  test("a wrap-up send that fails after the row moved is recorded as sent and keeps what was written", () => fixture(async f => {
+    let sends = 0;
+    f.rig.deps.deliver = async message => {
+      if (!message.clientMessageId?.startsWith("seat-autorotate-nudge-")) return { ok: true, target: "structured", outcome: "delivered", structured: true };
+      sends++;
+      writeSeatTickState(PROJECT, { ...f.state(), quotaAlarmPending: false });
+      throw new Error("fixture transport is gone");
+    };
+    f.turn(true);
+    for (let i = 0; i < 3; i++) { await f.check(); f.advance(5); }
+    const failed = await f.check();
+    expect(sends).toBe(1);
+    expect(failed).toMatchObject({ verdict: "error", detail: expect.stringContaining("fixture transport is gone") });
+    expect(f.state().quotaAlarmPending).toBe(false);
+    expect(f.state().autoRotation?.nudged?.send).toMatchObject({ operationId: null });
+    f.advance(5); await f.check();
+    expect(sends).toBe(1);
+  }));
   test("a seat replaced during the nudge's delivery is not nudged under its old designation", () => fixture(async f => {
     const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
     const admitted: string[] = [];

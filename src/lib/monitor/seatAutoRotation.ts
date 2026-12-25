@@ -507,10 +507,15 @@ export async function runSeatAutoRotation(
       auto = { ...auto, nudged: { seatEpoch: incumbent.seatEpoch, at, ...(unresolved ? { send: unresolved } : {}) } }; persist();
     };
     let outcome: Awaited<ReturnType<typeof deliver>>;
-    try { outcome = await deliver({ conversationId: incumbent.conversationId, path: incumbent.path ?? "", pid: null,
-      clientMessageId: send.clientMessageId, text: send.text, images: [], origin: delegatusMessageOrigin("seat-tick", input.project), policy: "steer-or-queue",
-      admissionGuard: stillIncumbent, recoveryAuthorityGuard: stillIncumbent }); }
-    catch (error) {
+    /* A send that starts a fresh host writes its recovery record into this row.
+       Store what this check holds first, then go on from the row as it stands. */
+    persist();
+    try {
+      try { outcome = await deliver({ conversationId: incumbent.conversationId, path: incumbent.path ?? "", pid: null,
+        clientMessageId: send.clientMessageId, text: send.text, images: [], origin: delegatusMessageOrigin("seat-tick", input.project), policy: "steer-or-queue",
+        admissionGuard: stillIncumbent, recoveryAuthorityGuard: stillIncumbent }); }
+      finally { input.state = readState(input.project); }
+    } catch (error) {
       if (!(error instanceof DeliveryAdmissionRefusedError)) {
         // Its fate is unknown: record it as sent, so one failing transport cannot fail every later check here.
         record(send);

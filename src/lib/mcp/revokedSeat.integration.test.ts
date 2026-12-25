@@ -153,6 +153,7 @@ test("a revoked seat keeps its reads and the lookup of what it already sent", as
     ["get_task", { taskId: "task-fixture" }],
     ["seat_tick_settings", { project: PROJECT, verbose: true }],
     ["role_presets", { project: PROJECT }],
+    ["role_presets", { project: PROJECT, detail: true }],
     ["auto_updates", {}],
     ["account_project_binding", { action: "list", project: PROJECT }],
     ["codex_cloud_environment", { action: "read", project: PROJECT }],
@@ -162,6 +163,9 @@ test("a revoked seat keeps its reads and the lookup of what it already sent", as
   ];
   for (const [tool, args] of reads) expect({ tool, ok: (await retired.call(tool, args)).ok }).toEqual({ tool, ok: true });
   expect(retired.calls).toContain("get_task");
+  // Asking for the detailed answer opens no write.
+  expect(await retired.call("role_presets", { detail: true, workerLimit: { value: 2, reason: "late" } })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
+  expect(await retired.call("role_presets", { detail: true, overrides: {} })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
   // `recoveryOnly` opens only the tools that never dispatch under it.
   expect(await retired.call("create_task", { project: PROJECT, recoveryOnly: true })).toMatchObject({ ok: false, code: "orchestrator_seat_revoked" });
 });

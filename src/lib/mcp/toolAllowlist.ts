@@ -317,7 +317,7 @@ export function permitCuratorTool(tool: McpToolName, args: McpToolArgs): McpTool
 }
 
 /* The fields that only select what these settings tools answer with. */
-const SETTINGS_READ_KEYS: ReadonlySet<string> = new Set(["clientRequestId", "project", "repository", "verbose", "full", "compact", "includeHints"]);
+const SETTINGS_READ_KEYS: ReadonlySet<string> = new Set(["clientRequestId", "project", "repository", "verbose", "full", "compact", "detail", "includeHints"]);
 const SETTINGS_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(["seat_tick_settings", "role_presets", "auto_updates"]);
 /* The tools whose `recoveryOnly` call only looks up an earlier dispatch. */
 const RECOVERY_LOOKUP_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>(["send_message", "send_message_to_orchestrator", "spawn_agent"]);

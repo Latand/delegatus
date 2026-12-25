@@ -116,6 +116,8 @@ operator gets one card; the age limit still applies. A launch that outlives its
 request leaves the attempt `pending` until its intent commits or ends. The
 wrap-up message to a busy seat is reconciled with its delivery record: only a
 send proven lost goes out again, under the same key and with the same bytes.
+When that send starts a fresh host for the seat, the check goes on from the
+stored row, so the host recovery record it wrote stays.
 An attempt records the trigger that was in force. One without it was recorded
 by an earlier release and is described by its measured size alone.
 
