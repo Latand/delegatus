@@ -124,24 +124,47 @@ test.each(["not_found", "protected", "too_large", "unsupported_media_type"])("do
   } finally { await f.close(); }
 });
 
-test("count and total byte limits include inbound media and cannot reset between rounds", async () => {
-  for (const sizes of [Array(10).fill(1), Array(5).fill(MAX_INPUT_MEDIA_TOTAL_BYTES / 5)]) {
-    const input = request(); input.input.conversation[0]!.media = sizes.map((size, i) => photo(`inbound_${i}`, size));
-    const f = await harness(input);
-    try {
-      const result = projection([photo()]);
-      await f.media.collect([result]);
-      expect(result.media_notes!.join(" ")).toContain("too_large"); expect(f.downloads).toEqual([]);
-    } finally { await f.close(); }
-  }
+test("inbound and attempted tool downloads share the byte limit", async () => {
+  const input = request();
+  input.input.conversation[0]!.media = Array.from({ length: 10 }, (_, i) =>
+    photo(`inbound_${i}`, MAX_INPUT_MEDIA_TOTAL_BYTES / 10 - 1));
+  const f = await harness(input, () => ({ status: 404, body: { error: { code: "not_found" } } }));
+  try {
+    const first = projection([photo("fits", 10)]), next = projection([photo("overflow", 1)]);
+    await f.media.collect([first]);
+    await f.media.collect([next]);
+    expect(first.media_notes).toEqual(["Image unavailable: not_found."]);
+    expect(next.media_notes).toEqual(["Image unavailable: too_large."]);
+    expect(f.downloads).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test("refusals without refs and repeated refs leave room for ten distinct tool images", async () => {
   const f = await harness();
   try {
-    const first = projection(Array.from({ length: 10 }, (_, i) => photo(`returned_${i}`, f.png.length)));
-    await f.media.collect([first]);
-    const next = projection([photo("eleventh", f.png.length)]);
-    await f.media.collect([next]);
-    expect(f.downloads).toHaveLength(10); expect(f.media.files).toHaveLength(10);
-    expect(next.media_notes!.join(" ")).toContain("too_large");
+    const refused = projection([
+      { kind: "photo", availability: "missing", reason: "request_image_limit" },
+      { kind: "photo", availability: "too_large" },
+      { kind: "photo", availability: "missing" },
+      { kind: "photo", availability: "missing", reason: "unknown" },
+    ]);
+    await f.media.collect([refused]);
+    expect(refused.media_notes).toEqual([
+      expect.stringContaining("request_image_limit"), "Image unavailable: too_large.",
+      "Image unavailable: missing.", "Image unavailable: missing.",
+    ]);
+    expect(f.downloads).toEqual([]);
+    const items = Array.from({ length: 10 }, (_, i) => photo(`returned_${i}`, f.png.length));
+    await f.media.collect([projection([items[0]]), projection(items)]);
+    const repeat = projection([items[0]]), next = projection([photo("eleventh", f.png.length)]);
+    await f.media.collect([repeat, next]);
+    expect(repeat.media_notes).toEqual(["Image attached."]);
+    expect(f.downloads).toHaveLength(10);
+    expect(f.media.files.map(file => file.ref)).toEqual(items.map(item => item.ref));
+    expect(next.media_notes).toEqual([refused.media_notes![0]!]);
+    expect(next.media_notes![0]).toContain("10");
+    expect(next.media_notes![0]).not.toContain("too_large");
+    expect(f.media.seedRefs.has("eleventh")).toBe(false);
   } finally { await f.close(); }
 });
 
@@ -203,7 +226,8 @@ test("an inbound ref is reused and extra descriptors receive a bounded refusal",
     await f.media.collect([result]);
     expect(result.media_notes).toHaveLength(11);
     expect(result.media_notes![0]).toContain("supplied as inbound media");
-    expect(result.media_notes!.at(-1)).toContain("too_large");
+    expect(result.media_notes!.at(-1)).toContain("image count");
+    expect(result.media_notes!.at(-1)).not.toContain("too_large");
     expect(f.downloads).toEqual([]);
   } finally { await f.close(); }
 });
@@ -214,7 +238,7 @@ test("failed downloads consume count admission across later rounds", async () =>
     await f.media.collect([projection(Array.from({ length: 10 }, (_, i) => photo(`failed_${i}`)))]);
     const next = projection([photo("eleventh")]); await f.media.collect([next]);
     expect(f.downloads).toHaveLength(10);
-    expect(next.media_notes!.join(" ")).toContain("too_large");
+    expect(next.media_notes!.join(" ")).toContain("request_image_limit");
   } finally { await f.close(); }
 });
 
@@ -338,10 +362,16 @@ test("refreshed inbound files retain returned media and the request-wide budget"
     await expect(fs.stat(previousPath)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(media.attachment(initial.ref).path)).toEqual(png);
     expect(admittedSeedMedia(input, { seed_media_refs: [initial.ref, returned[0]!.ref] }, media.seedRefs)).toBe(true);
+    const tenth = photo("tenth", png.length);
+    const album = projection([initial, ...returned]), last = projection([tenth]);
+    await media.collect([album, last]);
+    expect((await media.images([album, last])).content).toHaveLength(10);
+    expect((await media.images([last])).projections[0]!.media_images).toEqual([{ ref: tenth.ref, image_index: 0 }]);
+    expect(media.seedRefs.has(tenth.ref)).toBe(true);
     const overflow = projection([photo("eleventh", png.length)]);
     await media.collect([overflow]);
-    expect(overflow.media_notes!.join(" ")).toContain("too_large");
-    expect(downloads).toHaveLength(11); expect(media.files).toHaveLength(9);
+    expect(overflow.media_notes!.join(" ")).toContain("request_image_limit");
+    expect(downloads).toHaveLength(12); expect(media.files).toHaveLength(10);
   } finally {
     await media?.dispose(); await inbound?.dispose(); await server.close();
     await fs.rm(directory, { recursive: true, force: true });

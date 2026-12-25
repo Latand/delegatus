@@ -5,16 +5,19 @@ import { hasInboundMedia, hasVideoMedia, isInboundImage, isInboundVideo, MAX_INP
 import type { PairedRelay } from "./store";
 import { canonical, type ToolProjection } from "./toolLoop";
 
+const MAX_TOOL_MEDIA_REFS = 10;
+const imageLimitNote = `Image unavailable: request_image_limit (maximum ${MAX_TOOL_MEDIA_REFS} tool images per request).`;
 const descriptor = z.object({
   ref: z.string().max(64).optional(), kind: z.string().max(32),
   availability: z.enum(["ready", "too_large", "unsupported_type", "missing", "protected"]),
+  reason: z.literal("request_image_limit").optional().catch(undefined),
   mime_type: z.string().max(100).optional(), byte_size: z.number().optional(),
   filename: z.string().max(256).optional(), expires_at: z.string().max(64).optional(),
 });
 const safeCauses = new Set(["not_found", "protected", "too_large", "unsupported_media_type", "malformed", "media_unavailable", "download_deadline", "unauthorized", "rate_limited", "insufficient_space"]);
 const object = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
-/** Request-local files, shared admission with inbound originals, and no URL path.
+/** Request-local files, shared byte budget with inbound originals, and no URL path.
  * Only already authorized read projections enter here; no tool output is stored. */
 export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "credential">, request: MediaRequest, runDir: string,
   options: Parameters<typeof prepareInboundMedia>[3], inbound?: Pick<Awaited<ReturnType<typeof prepareInboundMedia>>, "files" | "dispose">) {
@@ -28,7 +31,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   };
   const seen = new Map(initial.map(media => [media.ref, identityOf(media)]));
   const outcomes = new Map(initial.map(media => [media.ref, "Image supplied as inbound media."]));
-  let count = initial.length, bytes = initial.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
+  let bytes = initial.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
   const files: InboundFile[] = [];
   const expiry = new Map(initial.map(media => [media.ref, Date.parse(media.expires_at ?? "")]));
   const now = options.now ?? Date.now;
@@ -94,7 +97,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
         const notes: string[] = [];
         const refs: string[] = []; resultRefs.set(result, refs);
         // Bound both work and notes even for an untrusted, oversized descriptor list.
-        for (const candidate of candidates.slice(0, MAX_INPUT_MEDIA_REFS)) {
+        for (const candidate of candidates.slice(0, MAX_TOOL_MEDIA_REFS)) {
           check();
           const parsed = descriptor.safeParse(candidate);
           if (!parsed.success) { notes.push("Image unavailable: malformed media descriptor."); continue; }
@@ -103,7 +106,11 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
           // over by local path; it has no image preview and is never a seed.
           const video = media.kind === "video" && hasVideoMedia(request);
           const label = media.kind === "video" ? "Video" : "Image";
-          if (media.availability !== "ready") { notes.push(`${label} unavailable: ${media.availability}.`); continue; }
+          if (media.availability !== "ready") {
+            notes.push(media.availability === "missing" && media.reason === "request_image_limit"
+              ? imageLimitNote : `${label} unavailable: ${media.availability}.`);
+            continue;
+          }
           if (media.kind !== "photo" && !video) {
             const retryForFrames = result.tool === "get_media" && result.arguments?.transcribe === true
               && media.kind === "document" && isInboundVideo(media.mime_type)
@@ -130,10 +137,15 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
               notes.push(outcomes.get(media.ref)!);
               continue;
             }
-            if (count >= MAX_INPUT_MEDIA_REFS || bytes + media.byte_size! > maxInputMediaTotalBytes(request.features))
-              throw new ExternalRelayError("too_large", 413);
-            // Charge attempts too: failed downloads cannot reset the request budget.
-            seen.set(media.ref, identity); expiry.set(media.ref, Date.parse(media.expires_at!)); count++; bytes += media.byte_size!;
+            // Both initial and seen contain distinct refs. Charge each new tool
+            // ref before download so a failed attempt keeps its place.
+            if (seen.size - initial.length >= MAX_TOOL_MEDIA_REFS) {
+              notes.push(imageLimitNote);
+              continue;
+            }
+            seen.set(media.ref, identity);
+            if (bytes + media.byte_size! > maxInputMediaTotalBytes(request.features)) throw new ExternalRelayError("too_large", 413);
+            expiry.set(media.ref, Date.parse(media.expires_at!)); bytes += media.byte_size!;
             const prepared = await prepareInboundMedia(relay, projection, runDir, options);
             if (disposed) { await prepared.dispose(); check(); }
             owned.push(prepared);
@@ -159,7 +171,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
             notes.push(note);
           }
         }
-        if (candidates.length > MAX_INPUT_MEDIA_REFS) notes.push("Additional images unavailable: too_large.");
+        if (candidates.length > MAX_TOOL_MEDIA_REFS)
+          notes.push(`Additional images unavailable: image count exceeds ${MAX_TOOL_MEDIA_REFS} candidates per result.`);
         result.media_notes = notes;
       }
     },
@@ -176,7 +189,12 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
         if (images.length >= MAX_INPUT_MEDIA_REFS) continue;
         try {
           let preview = previews.get(ref);
-          if (!preview) { preview = previewImageContent(availableFiles.get(ref)!, options.signal, check); previews.set(ref, preview); }
+          if (!preview) {
+            // Separate answers can preview both inbound and tool refs.
+            if (previews.size >= MAX_INPUT_MEDIA_REFS) previews.delete(previews.keys().next().value!);
+            preview = previewImageContent(availableFiles.get(ref)!, options.signal, check);
+            previews.set(ref, preview);
+          }
           const image = await preview;
           check();
           if ((expiry.get(ref) ?? 0) > now()) {

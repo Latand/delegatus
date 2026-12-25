@@ -140,7 +140,8 @@ test("real binding caps an answer and request at ten attempts, including cached 
   try {
     const result = await f.call();
     expect((result.content as { type: string }[]).filter(item => item.type === "image")).toHaveLength(10);
-    expect(JSON.stringify(result)).toContain("too_large");
+    expect(JSON.stringify(result)).toContain("image count");
+    expect(JSON.stringify(result)).not.toContain("too_large");
     expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(14 * 1024 * 1024);
     await f.call("get_media", { page: 2 }); expect(f.downloads()).toBe(10);
   } finally { await f.close(); }
