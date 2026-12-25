@@ -3975,6 +3975,24 @@ test.each(["empty", "absent", "scoped"] as const)("reviewed pairs protect a live
   expect(h.creates).toHaveLength(1);
 });
 
+test("Node route collection can load merger recovery without Bun SQLite", async () => {
+  const root = fs.mkdtempSync(path.join(sandbox, "node-merger-"));
+  const built = await Bun.build({
+    entrypoints: [path.join(import.meta.dir, "../runtime/checkoutMergerRecovery.ts")],
+    outdir: root, naming: "merger.cjs", target: "node", format: "cjs", external: ["next/*", "bun:*"],
+  });
+  expect(built.success).toBe(true);
+  const probe = Bun.spawnSync({
+    cmd: [process.env.LLV_TEST_NODE_BIN || "node", "-e",
+      "console.log(JSON.stringify(require('./merger.cjs').liveMergerScopes({ entries: {} })))"],
+    cwd: root,
+    env: { ...process.env, NODE_ENV: "production", NODE_PATH: path.resolve("node_modules"),
+      HOME: root, XDG_CONFIG_HOME: path.join(root, "config"), LLV_STATE_DIR: path.join(root, "state") },
+  });
+  expect({ exit: probe.exitCode, error: probe.stderr.toString() }).toEqual({ exit: 0, error: "" });
+  expect(probe.stdout.toString().trim()).toBe("[]");
+});
+
 test("discovered batch members follow the registered live launch and release on a terminal turn", async () => {
   const { Database } = await import("bun:sqlite");
   const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
