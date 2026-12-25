@@ -1050,3 +1050,45 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
       }
     } finally { f.close(); }
   });
+
+test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight"] as const)(
+  "a confirmed branch update during producer repair requires a settled worker (%s)", async mode => {
+    const f = await fixture();
+    try {
+      const ports = f.h.ports;
+      ports.resumeSeveredTurn = async () => true;
+      const sha = await f.commit("work accepted for review");
+      f.refuse();
+      await f.finish();
+      const repairing = current();
+      const producer = repairing.runs[0]!.attempts[0]!;
+      expect(producer.publicationRepair?.requestedAt).toBeDefined();
+      fs.unlinkSync(path.join(f.hooks, "pre-push"));
+      await f.git(f.repo, "push", "origin", sha + ":" + repairing.delivery!.target.branch);
+      const { publishPipelineBranch } = await import("./git");
+      const requested = await rawPatchPipeline(repairing.id, { action: "publish" }, ports);
+      expect(requested.error).toBeUndefined();
+      const receipt = await publishPipelineBranch(current(), ports.exec, { now: ports.now, acceptedSha: sha });
+      expect(receipt).toMatchObject({ remote: "published", sha });
+      if (mode === "dirty") fs.appendFileSync(path.join(f.lane(), "file.txt"), "pending edit");
+      let reads = 0;
+      ports.conversationTurnInterrupted = async () => "idle";
+      if (mode === "in-flight") ports.stageRepairDelivery = async () =>
+        ({ state: "in-flight", safeToReplace: false, operationId: "pending" });
+      ports.publicationRepairProducerState = async () => {
+        if (mode === "revived") return reads++ ? "active" : "idle";
+        if (mode === "queued" || mode === "dirty" || mode === "in-flight") return "idle";
+        return mode;
+      };
+      ports.conversationDeliveryOutstanding = () => mode === "queued";
+      await tickPipelines([], ports);
+      const updated = current();
+      const advance = mode === "gone" || mode === "idle";
+      expect(updated.cursor?.stageId).toBe(advance ? "review" : "build");
+      expect(updated.lastPassedCommit).toBe(sha);
+      if (advance) {
+        expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeDefined();
+        expect(updated.publishedCommit).toBe(sha);
+      }
+    } finally { f.close(); }
+  });

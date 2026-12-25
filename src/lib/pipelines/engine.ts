@@ -7359,7 +7359,7 @@ async function readRepairDelivery(pipeline: Pipeline, stage: PipelineStage, atte
   } catch { return failed ?? { operationId: repair.delivery?.operationId ?? null, state: "unavailable" as const, safeToReplace: false }; }
 }
 
-type RepairProducerEvidence = { conversationId: string | null; active: boolean | null; idle?: boolean;
+type RepairProducerEvidence = { confirmedIdle?: boolean; conversationId: string | null; active: boolean | null; idle?: boolean;
   repairIdentity: string; dead?: boolean; hostGone?: boolean | null; durable: Awaited<ReturnType<typeof stageRepairEvidence>>; delivery?: import("./types").PipelineRepairDelivery };
 
 function repairProducerIdentity(worker: PipelineStageAttempt): string {
@@ -7401,6 +7401,7 @@ async function readRepairProducerEvidence(pipeline: Pipeline, stage: PipelineSta
       : active !== true && (hostGone === true || (hostGone !== false && interrupted === "dead")), hostGone };
   const observeState = confirmHostGone ? ports.publicationRepairProducerState : undefined;
   const state = observeState ? await observeState.call(ports, conversationId).catch(() => "unknown" as const) : undefined;
+  evidence.confirmedIdle = observeState ? state === "idle" : evidence.idle && observedActive === false;
   // A final native observation supersedes earlier cached absence or activity.
   // Conflict and attention are affirmative holds, rather than missing evidence
   // that the ordinary twenty-minute recovery bound can release.
@@ -7886,6 +7887,30 @@ async function settlePublicationRepairWithCustody(
   const deadProducer = producerGone(evidence);
   const declined = publicationRepairDeclined(repair, evidence?.durable ?? null);
   const recordedRefusal = repair.outcome?.status === "rejected" && repair.outcome.source !== "abandonment";
+  // A separate publication can satisfy this repair while the producer is
+  // winding down. Never infer that from the cached published SHA alone.
+  if (!repair.outcome && !repair.committedSha && evidence?.confirmedIdle && evidence.active === false
+    && repair.sha === pipeline.lastPassedCommit
+    && !repair.rollback && !repair.commitStartedHead && !repair.retainedHead && !declined
+    && runningPassWithPublishedHead(pipeline)) {
+    const version = controllerPipelineVersionNow(pipeline.id);
+    const head = await currentPipelineBranchHead(pipeline, ports.exec, true);
+    if (head.ok && head.sha === repair.sha) {
+      const latest = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
+      const ended = latest?.active === false && latest.confirmedIdle;
+      if (ended && latest.conversationId && latest.conversationId === worker?.attempt.conversationId
+        && latest.repairIdentity === publicationRepairIdentity(pipeline, attempt)
+        && latest.delivery?.state !== "in-flight" && latest.delivery?.state !== "unavailable"
+        && !ports.conversationDeliveryOutstanding?.(latest.conversationId)
+        && !publicationRepairDeclined(repair, latest.durable)
+        && !liveBackgroundTasks(latest.durable?.backgroundTasks ?? [], unixMs(ports.now())).length
+        && version === controllerPipelineVersionNow(pipeline.id) && runningPassWithPublishedHead(pipeline)) {
+        repair.settledAt ??= ports.now();
+        if (pipeline.stateDetail === PUBLICATION_REPAIR_DETAIL) pipeline.stateDetail = null;
+        return true;
+      }
+    }
+  }
   // Uncommitted output of a dead producer has to be read by a review stage.
   const unreviewed = deadProducer && attempt.effectiveRole.roleId !== "reviewer"
     && !pipeline.stages.some(next => next.id === stage.next && next.kind === "run" && next.effectiveRole.roleId === "reviewer");
