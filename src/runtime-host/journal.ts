@@ -1,6 +1,6 @@
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { basename, dirname, join } from "node:path";
-import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import { IncompatibleSchemaError, schemaCompileFailure } from "@/lib/state/schemaCompatibility";
 import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
@@ -11,10 +11,10 @@ import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIEL
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
-import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
+import { SessionHostMetadata, sessionHostIndexes, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
 import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
-import { NativeQueueJournal } from "./nativeQueueJournal";
+import { NativeQueueJournal, nativeQueueIndexes } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
@@ -367,6 +367,7 @@ function loadSecretKey(filename: string): Buffer {
     return key;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    assertStateStartupMutation(dirname(filename), "runtime journal key creation");
     const key = randomBytes(32);
     const fd = fs.openSync(keyFile, "wx", 0o600);
     try {
@@ -592,7 +593,8 @@ const sessionArtifactIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS session_artifact_path ON entities(json_extract(state_json, '$.artifactPath'), id) WHERE kind = 'session'`,
 ]);
 
-const operationRetryIndexes = declaredIndexes([
+const journalOperationIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
   `CREATE INDEX IF NOT EXISTS operations_retry_parent
         ON operations(json_extract(receipt_json, '$.retryOfOperationId'), event_seq DESC)`,
   `CREATE INDEX IF NOT EXISTS outbox_conversation_sequence
@@ -656,9 +658,9 @@ export class RuntimeJournal {
     // The stable entry listener is already live while the release-fenced host
     // opens its journal. Run the full-journal backup and index rebuild away
     // from that serving event loop before opening the main connection.
-    if (filename !== ":memory:") {
+    if (filename !== ":memory:" && fs.existsSync(filename) && mayRunStateStartupMutation(dirname(filename))) {
       try {
-        const probe = new Database(filename, { create: true, strict: true });
+        const probe = new Database(filename, { readwrite: true, create: false, strict: true });
         let needsMigration = false;
         try {
           probe.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
@@ -688,11 +690,13 @@ export class RuntimeJournal {
     }
     this.startupOptions = options;
     this.startupProgress("schema", 0, 1);
-    this.db = new Database(filename, { create: true, strict: true });
+    const directory = dirname(filename);
+    const startup = filename === ":memory:" || mayRunStateStartupMutation(directory);
+    if (!startup && !fs.existsSync(filename)) assertStateStartupMutation(directory, "runtime journal creation");
+    this.db = new Database(filename, { readwrite: true, create: startup, strict: true });
     this.maxEvents = options.maxEvents ?? 20_000;
     this.now = options.now ?? (() => Date.now());
     this.structuredHosts = options.structuredHosts ?? structuredHostsEnabled();
-    this.secretKey = loadSecretKey(filename);
     /* The busy wait is set before anything that reads the file. Switching to
        WAL reads the wal-index, and a peer that is the file's only connection
        (a read-only reader included) rebuilds that index under the recovery
@@ -701,109 +705,30 @@ export class RuntimeJournal {
        Bun reports only the last failure of a batch, and a lock that outlasts
        the wait anywhere in the open ends it by name. */
     try {
-      for (const pragma of [`busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`, "journal_mode = WAL", "synchronous = FULL", "foreign_keys = ON", "auto_vacuum = INCREMENTAL"]) {
+      this.db.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
+      // A refused open must stop before native queue reconciliation writes
+      // any holds, even when the missing index belongs to a later step.
+      if (!startup) {
+        for (const group of [nativeQueueIndexes, journalDeploymentIndexes, journalEventIndexes, journalOperationIndexes, sessionArtifactIndexes, sessionHostIndexes]) {
+          group.assertRepairAuthority(this.db, directory);
+        }
+        installDeploymentListIndex(this.db); // checks authority before migration
+        if (!this.db.query("SELECT 1 FROM pragma_journal_mode WHERE journal_mode='wal'").get()) {
+          assertStateStartupMutation(directory, "runtime journal mode");
+        }
+      }
+      this.secretKey = loadSecretKey(filename);
+      for (const pragma of startup ? ["journal_mode = WAL", "synchronous = FULL", "foreign_keys = ON", "auto_vacuum = INCREMENTAL"] : ["synchronous = FULL", "foreign_keys = ON"]) {
         this.db.exec(`PRAGMA ${pragma}`);
       }
       this.nativeQueue = new NativeQueueJournal(this.db);
-      if (filename !== ":memory:") {
-        for (const candidate of [filename, `${filename}-wal`, `${filename}-shm`]) {
-          if (fs.existsSync(candidate)) fs.chmodSync(candidate, 0o600);
-        }
-      }
-      /* One statement per exec, as above: a table creation refused for a
-         peer's lock must not be replaced by a later statement's outcome. */
-      journalDeploymentIndexes.assertRepairAuthority(this.db, dirname(filename));
-      journalEventIndexes.assertRepairAuthority(this.db, dirname(filename));
-      operationRetryIndexes.assertRepairAuthority(this.db, dirname(filename));
-      if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='deployment_list_recent'").get()) {
-        const version = this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version.split(".").map(Number);
-        if (version[0] === 3 && version[1]! < 42) {
-          assertStateStartupMutation(dirname(filename), "runtime journal date-index compatibility");
-          this.db.exec("DROP INDEX IF EXISTS deployment_list_recent");
-        }
-      }
-      for (const statement of [
-        `CREATE TABLE IF NOT EXISTS journal_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
-        `CREATE TABLE IF NOT EXISTS events (
-          seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL,
-          kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL,
-          occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL, producer_kind TEXT NOT NULL,
-          producer_account_id TEXT, producer_key TEXT, producer_host_epoch INTEGER,
-          operation_id TEXT, causation_id TEXT, correlation_id TEXT,
-          prev_hash TEXT NOT NULL, hash TEXT NOT NULL
-        )`,
-        `CREATE TABLE IF NOT EXISTS scope_revisions (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL)`,
-        `CREATE TABLE IF NOT EXISTS projections (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, state_json TEXT NOT NULL, checkpoint_seq INTEGER NOT NULL)`,
-        `CREATE TABLE IF NOT EXISTS entities (
-          kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
-          state_json TEXT NOT NULL, checkpoint_seq INTEGER NOT NULL, updated_at INTEGER,
-          PRIMARY KEY(kind, id)
-        )`,
-        `CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, event_seq INTEGER NOT NULL, state TEXT NOT NULL)`,
-        `CREATE TABLE IF NOT EXISTS producer_receipts (producer_kind TEXT NOT NULL, producer_key TEXT NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY(producer_kind, producer_key))`,
-        `CREATE TABLE IF NOT EXISTS handoff_native_cursors (
-          conversation_id TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, cursor INTEGER NOT NULL,
-          PRIMARY KEY(conversation_id, engine, session_id)
-        )`,
-        `CREATE TABLE IF NOT EXISTS operations (
-          operation_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
-          request_hash TEXT NOT NULL, request_json TEXT NOT NULL,
-          receipt_json TEXT NOT NULL, event_seq INTEGER NOT NULL, orphaned_since INTEGER,
-          UNIQUE(conversation_id, idempotency_key)
-        )`,
-        `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
-        `CREATE TABLE IF NOT EXISTS delivery_operation_actions (
-          operation_id TEXT PRIMARY KEY,
-          winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
-          claimed_at INTEGER NOT NULL
-        )`,
-        `CREATE TABLE IF NOT EXISTS consumer_cursors (
-          consumer TEXT PRIMARY KEY, completed_seq INTEGER NOT NULL
-        )`,
-        `CREATE TABLE IF NOT EXISTS consumer_checkpoints (
-          event_id TEXT NOT NULL, consumer TEXT NOT NULL, completed_at INTEGER NOT NULL,
-          PRIMARY KEY(event_id, consumer)
-        )`,
-        `CREATE TABLE IF NOT EXISTS viewer_deployments (
-          deployment_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
-          request_hash TEXT NOT NULL, status_json TEXT NOT NULL,
-          active INTEGER NOT NULL, updated_at INTEGER NOT NULL
-        )`,
-        `CREATE TABLE IF NOT EXISTS viewer_deployment_refusals (
-          idempotency_key TEXT PRIMARY KEY, requested_revision TEXT NOT NULL
-        )`,
-        `CREATE TABLE IF NOT EXISTS viewer_deployment_requests (
-          idempotency_key TEXT PRIMARY KEY, deployment_id TEXT NOT NULL,
-          requested_revision TEXT NOT NULL, request_hash TEXT NOT NULL
-        )`,
-      ]) this.db.exec(statement);
-      installDeploymentListIndex(this.db);
-      this.db.exec(`INSERT OR IGNORE INTO viewer_deployment_requests(idempotency_key, deployment_id, requested_revision, request_hash)
-        SELECT idempotency_key, deployment_id, json_extract(status_json, '$.requestedRevision'), request_hash FROM viewer_deployments`);
-      journalDeploymentIndexes.install(this.db, dirname(filename));
-      this.migrateOperationIdempotencyScope();
-      this.migrateOperationOrphanedSince();
-      this.migrateOperationProjectionPending();
-      operationRetryIndexes.install(this.db, dirname(filename));
-      this.migrateLegacyEvents();
-      this.migrateEntityUpdatedAt();
-      installEntityWriteSchema(this.db, dirname(filename));
+      if (startup) this.installSchema(filename);
+      installEntityWriteSchema(this.db, directory);
       markOwnSessionEvents(this.db);
-      this.retainLegacyStopAdmissions();
-      journalEventIndexes.install(this.db, dirname(filename));
-      this.metaSetDefault("schema_version", String(RUNTIME_SCHEMA_VERSION));
-      this.metaSetDefault("seq", "0");
-      this.metaSetDefault("published_seq", this.metaOr("seq", "0"));
-      this.metaSetDefault("hash", "0".repeat(64));
-      this.metaSetDefault("anchor_seq", "0");
-      this.metaSetDefault("anchor_hash", "0".repeat(64));
-      this.metaSetDefault("host_epoch", "1");
-      this.metaSetDefault("health", "ready");
-      this.metaSetDefault("files_revision", "0");
       this.sessionHostMetadata = new SessionHostMetadata(this.db);
       this.liveTurnCompaction = new IdleLiveTurnCompaction(this.db);
       this.prepareEntityReads();
-      this.initialization = this.initialize();
+      this.initialization = this.initialize(startup);
     } catch (error) {
       this.db.close();
       throw runtimeJournalOpenRefusal(error, filename);
@@ -814,17 +739,113 @@ export class RuntimeJournal {
     }
   }
 
-  private *initialize(): Generator<void> {
+  private installSchema(filename: string): void {
+    if (filename !== ":memory:") {
+      for (const candidate of [filename, `${filename}-wal`, `${filename}-shm`]) {
+        if (fs.existsSync(candidate)) fs.chmodSync(candidate, 0o600);
+      }
+    }
+    /* One statement per exec, as above: a table creation refused for a
+       peer's lock must not be replaced by a later statement's outcome. */
+    if (this.db.query("SELECT 1 FROM sqlite_master WHERE type='index' AND name='deployment_list_recent'").get()) {
+      const version = this.db.query<{ version: string }, []>("SELECT sqlite_version() AS version").get()!.version.split(".").map(Number);
+      if (version[0] === 3 && version[1]! < 42) {
+        assertStateStartupMutation(dirname(filename), "runtime journal date-index compatibility");
+        this.db.exec("DROP INDEX IF EXISTS deployment_list_recent");
+      }
+    }
+    for (const statement of [
+      `CREATE TABLE IF NOT EXISTS journal_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY, event_id TEXT NOT NULL, scope TEXT NOT NULL, revision INTEGER NOT NULL,
+        kind TEXT NOT NULL, payload_json TEXT NOT NULL, created_at INTEGER NOT NULL,
+        occurred_at TEXT NOT NULL, recorded_at TEXT NOT NULL, producer_kind TEXT NOT NULL,
+        producer_account_id TEXT, producer_key TEXT, producer_host_epoch INTEGER,
+        operation_id TEXT, causation_id TEXT, correlation_id TEXT,
+        prev_hash TEXT NOT NULL, hash TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS scope_revisions (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS projections (scope TEXT PRIMARY KEY, revision INTEGER NOT NULL, state_json TEXT NOT NULL, checkpoint_seq INTEGER NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS entities (
+        kind TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL,
+        state_json TEXT NOT NULL, checkpoint_seq INTEGER NOT NULL, updated_at INTEGER,
+        PRIMARY KEY(kind, id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, event_seq INTEGER NOT NULL, state TEXT NOT NULL)`,
+      `CREATE TABLE IF NOT EXISTS producer_receipts (producer_kind TEXT NOT NULL, producer_key TEXT NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY(producer_kind, producer_key))`,
+      `CREATE TABLE IF NOT EXISTS handoff_native_cursors (
+        conversation_id TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, cursor INTEGER NOT NULL,
+        PRIMARY KEY(conversation_id, engine, session_id)
+      )`,
+      `CREATE TABLE IF NOT EXISTS operations (
+        operation_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
+        request_hash TEXT NOT NULL, request_json TEXT NOT NULL,
+        receipt_json TEXT NOT NULL, event_seq INTEGER NOT NULL, orphaned_since INTEGER,
+        UNIQUE(conversation_id, idempotency_key)
+      )`,
+      `CREATE TABLE IF NOT EXISTS delivery_operation_actions (
+        operation_id TEXT PRIMARY KEY,
+        winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
+        claimed_at INTEGER NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS consumer_cursors (
+        consumer TEXT PRIMARY KEY, completed_seq INTEGER NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS consumer_checkpoints (
+        event_id TEXT NOT NULL, consumer TEXT NOT NULL, completed_at INTEGER NOT NULL,
+        PRIMARY KEY(event_id, consumer)
+      )`,
+      `CREATE TABLE IF NOT EXISTS viewer_deployments (
+        deployment_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+        request_hash TEXT NOT NULL, status_json TEXT NOT NULL,
+        active INTEGER NOT NULL, updated_at INTEGER NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS viewer_deployment_refusals (
+        idempotency_key TEXT PRIMARY KEY, requested_revision TEXT NOT NULL
+      )`,
+      `CREATE TABLE IF NOT EXISTS viewer_deployment_requests (
+        idempotency_key TEXT PRIMARY KEY, deployment_id TEXT NOT NULL,
+        requested_revision TEXT NOT NULL, request_hash TEXT NOT NULL
+      )`,
+    ]) this.db.exec(statement);
+    installDeploymentListIndex(this.db);
+    this.db.exec(`INSERT OR IGNORE INTO viewer_deployment_requests(idempotency_key, deployment_id, requested_revision, request_hash)
+      SELECT idempotency_key, deployment_id, json_extract(status_json, '$.requestedRevision'), request_hash FROM viewer_deployments`);
+    journalDeploymentIndexes.install(this.db, dirname(filename));
+    this.migrateOperationIdempotencyScope();
+    this.migrateOperationOrphanedSince();
+    this.migrateOperationProjectionPending();
+    journalOperationIndexes.install(this.db, dirname(filename));
+    this.migrateLegacyEvents();
+    this.migrateEntityUpdatedAt();
+    this.retainLegacyStopAdmissions();
+    journalEventIndexes.install(this.db, dirname(filename));
+    this.metaSetDefault("schema_version", String(RUNTIME_SCHEMA_VERSION));
+    this.metaSetDefault("seq", "0");
+    this.metaSetDefault("published_seq", this.metaOr("seq", "0"));
+    this.metaSetDefault("hash", "0".repeat(64));
+    this.metaSetDefault("anchor_seq", "0");
+    this.metaSetDefault("anchor_hash", "0".repeat(64));
+    this.metaSetDefault("host_epoch", "1");
+    this.metaSetDefault("health", "ready");
+    this.metaSetDefault("files_revision", "0");
+  }
+
+  private *initialize(startup: boolean): Generator<void> {
     this.startupProgress("schema", 1, 1);
     yield;
-    yield* this.reconcileCheckpointOrphans();
-    yield* this.backfillProducerReceipts();
+    if (startup) {
+      yield* this.reconcileCheckpointOrphans();
+      yield* this.backfillProducerReceipts();
+    }
     yield* this.verify();
     if (!this.fault) {
       sessionArtifactIndexes.install(this.db, dirname(this.db.filename));
       if (this.structuredHosts) this.installStartupEffectRevision();
-      this.sessionHostMetadata.start();
-      this.liveTurnCompaction.start();
+      if (startup) {
+        this.sessionHostMetadata.start();
+        this.liveTurnCompaction.start();
+      }
     }
   }
 
@@ -4332,7 +4353,7 @@ export class RuntimeJournal {
       this.startupProgress("hash-chain", total, total);
     } catch (error) {
       this.fault = error instanceof Error ? error.message : "runtime journal verification failed";
-      this.metaSet("health", "read_only_fault");
+      if (mayRunStateStartupMutation(dirname(this.filename))) this.metaSet("health", "read_only_fault");
     }
   }
 

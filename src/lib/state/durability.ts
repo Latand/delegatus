@@ -1173,7 +1173,7 @@ export function backupsDue(stateDirectory: string, lastRevisions: ReadonlyMap<st
 export interface BackupWorkerRequest {
   stateDirectory: string;
   lastRevisions: [string, string][];
-  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs";
+  operation?: "activation" | "checkpoint" | "retirement-guard" | "worktree-recovery" | "waiting-form-refs" | "state-indexes";
   fence?: Pick<HotStateAuthority, "epoch" | "releaseRevision">;
   revision?: string;
   owner?: import("@/lib/processIdentity").ProcessIdentity;
@@ -1186,6 +1186,7 @@ export interface BackupWorkerResponse {
   worktreeRecoveryFinished?: true;
   worktreeRecovery?: { folded: number; leftAlone: number };
   waitingFormRefsFinished?: true;
+  stateIndexesFinished?: true;
   checkpoint?: import("./hotStateAuthority").HotStateCheckpoint["revisions"];
   checkpointFailure?: string;
 }
@@ -1341,6 +1342,12 @@ export async function migrateWaitingFormRefsInWorker(stateDirectory: string, sig
   if (response.waitingFormRefsFinished !== true) throw new Error("the Waiting form reference migration worker returned no verdict");
 }
 
+export async function repairStateIndexesInWorker(stateDirectory: string, signal?: AbortSignal): Promise<void> {
+  assertStateStartupMutation(stateDirectory, "state index repair");
+  const response = await runDurabilityWorker({ stateDirectory, lastRevisions: [], operation: "state-indexes" }, { signal, timeoutMs: 30_000 });
+  if (!response.stateIndexesFinished) throw new Error("state index worker returned no completion verdict");
+}
+
 async function runDurabilityWorker(
   request: BackupWorkerRequest,
   options: {
@@ -1358,7 +1365,7 @@ async function runDurabilityWorker(
   options.signal?.throwIfAborted();
   // Readiness waits for the activation verdict, so that worker inherits the
   // Viewer's scheduling priority. Background backups can yield CPU.
-  const useNice = request.operation !== "activation" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
+  const useNice = request.operation !== "activation" && request.operation !== "state-indexes" && request.operation !== "waiting-form-refs" && fs.existsSync("/usr/bin/nice");
   const started = performance.now();
   const absoluteDeadline = options.deadline ?? Infinity;
   const timeoutMs = Math.min(options.timeoutMs ?? BACKUP_WORKER_TIMEOUT_MS, Math.floor(absoluteDeadline - started));

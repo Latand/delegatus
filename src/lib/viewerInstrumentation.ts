@@ -26,7 +26,7 @@ import {
   readHotStateAuthority,
   type HotStateAuthority,
 } from "@/lib/state/hotStateAuthority";
-import { initializeStateCollectionsAsync as initializeStateCollections, markStateSqliteCutoverReady } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollectionsAsync as initializeStateCollections, markStateSqliteCutoverReady, stateIndexRepairNeeded } from "@/lib/state/sqliteStateStore";
 import { openStateMutationActivation } from "@/lib/state/stateMutationBarrier";
 import { markStructuredHostStartupFailed, markStructuredHostStartupReady, markStructuredHostStartupRetryStarted } from "@/lib/runtime/startupStatus";
 import { StructuredRuntimeRequirementError } from "@/lib/proc/darwinIdentity";
@@ -445,15 +445,24 @@ export async function completeViewerReleaseDemotion(
   exit(0);
 }
 
+export async function prepareStateIndexesAtStartup(directory: string, signal?: AbortSignal): Promise<void> {
+  if (!stateIndexRepairNeeded(path.join(directory, "state.sqlite"))) return;
+  const { repairStateIndexesInWorker } = await import("./state/durability");
+  await viewerLoopMonitor.run("state.index-repair", () => repairStateIndexesInWorker(directory, signal));
+}
+
 export async function initializeHotStateStoresAtStartup(
   boundary: HotStateCutoverBoundary = { authority: null, reimportLegacy: false },
   options: { afterCollectionImport?: (collection: string) => void; signal?: AbortSignal; onStep?: () => void } = {},
 ): Promise<HotStateAuthority | null> {
-  const [flows, pipelines, workflows] = await Promise.all([
+  await prepareStateIndexesAtStartup(path.dirname(statePath("state.sqlite")), options.signal);
+  const [flows, pipelines, workflows, relay] = await Promise.all([
     import("@/lib/flows/store"),
     import("@/lib/pipelines/store"),
     import("@/lib/workflows/store"),
+    import("@/lib/externalRelay/store"),
   ]);
+  relay.prepareRelayCustodyIndex();
   await initializeStateCollections(statePath("state.sqlite"), [
     flows.flowStateCollectionSeed(),
     ...pipelines.pipelineStateCollectionSeeds(),
@@ -669,7 +678,11 @@ export async function startCurrentReleaseControllers(
     const tempSweep = await loaded(loaders.loadTempSweep?.());
     if (tempSweep) {
       const { AttemptTempStore } = await import("./runtime/attemptTempRetention");
+      const { TemporaryDataStore } = await import("./runtime/temporaryDataStore");
+      const { prepareAttemptProtectionInventories } = await import("./runtime/attemptProtectionInventory");
+      await prepareAttemptProtectionInventories();
       new AttemptTempStore().close();
+      new TemporaryDataStore().close();
       options.onStep?.();
     }
     tempSweep?.startTempSweep();
@@ -1367,7 +1380,7 @@ export async function registerViewerRuntime(): Promise<void> {
     const { startRoleHistoryDrain } = await import("@/lib/memory/roleHistoryDrain");
     startRoleHistoryDrain();
     stateStep();
-    const authority = await initializeHotStateStoresAtStartup(boundary, { signal: startupAbort.signal, onStep: stateStep });
+    const authority = await startupBarrier.run(() => initializeHotStateStoresAtStartup(boundary, { signal: startupAbort.signal, onStep: stateStep }));
     /* Kept out of initializeHotStateStoresAtStartup, which the candidate
        rehearsal times against a five-second line: the one-time compaction of
        an older receipts file can take longer and belongs to the release that

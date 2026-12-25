@@ -32,7 +32,7 @@ import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
 import { forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
-import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, type PipelineControllerSelection } from "./pipelineControllerIndex";
+import { installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, provisioningIndexes, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
 import { databaseFileIdentity, databaseSwapMarker, databaseSwapInProgress, DatabaseReplacedError, openCurrentDatabase } from "./currentDatabase";
@@ -580,11 +580,13 @@ export function stateWriterSynchronousForTests(filename: string): number | null 
 function connectRawDatabase(filename: string): Database {
   return stateLockAttempt("state.connection", () => {
     const checkpoint = checkpointFenceFor(filename);
-    if (!checkpoint) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    const create = !checkpoint && mayRunStateStartupMutation(path.dirname(filename));
+    if (create) fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    else if (!checkpoint && !fs.existsSync(filename)) assertStateStartupMutation(path.dirname(filename), "state database creation");
     /* The call site is read when each write transaction begins: a kept
        connection serves many operations. */
     const db = observeRegistryWriter(
-      observeSqlite(new (sqliteDatabase())(filename, { readwrite: true, create: !checkpoint, strict: true }), "state"),
+      observeSqlite(new (sqliteDatabase())(filename, { readwrite: true, create, strict: true }), "state"),
       filename, () => viewerLoopMonitor.current() ?? "state database write",
     );
     try {
@@ -988,10 +990,29 @@ function backfillRuleSnapshotHashes(db: Database): void {
   }
 }
 
+const requiredStateObjects = [...stateSchemaNames,
+  "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
+  "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"];
+
+/** Viewer startup can move a missing-index build off the serving loop.
+ * The regular opener still verifies the actual file after the worker exits. */
+export function stateIndexRepairNeeded(filename: string): boolean {
+  if (!fs.existsSync(filename) || !mayRunStateStartupMutation(path.dirname(filename))) return false;
+  const db = sharedStateReadonlyDatabase(filename);
+  const names = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type IN ('table','index','trigger')").all().map(row => row.name));
+  return names.has("state_rows") && (!requiredStateObjects.every(name => names.has(name))
+    || !operatorDecisionSchemaNames.every(name => names.has(name))
+    || !Object.keys(roleViewIndexes).every(name => names.has(name))
+    || !provisioningIndexes.ready(names) || !pipelineControllerScheduleIndexes.ready(names)
+    || !pipelineObservationIndexes.ready(names) || !pipelineHandoffWaitIndex.ready(names)
+    || !pipelineControllerReferencesReady(db, names) || !pipelineControllerReferenceIndexesCurrent(db)
+    || !pipelineEvidenceIndexReady(db) || !pipelineTaskMembershipReady(names));
+}
+
 function openRawDatabase(filename: string): Database {
   const db = connectRawDatabase(filename);
   try {
-    stateLockAttempt("state.schema", () => {
+    stateLockAttempt("state.schema", function initializeSchema(locked = false): void {
       try {
         // Existing collections are read without acquiring SQLite's writer lock.
         // Missing schema still follows the fenced initialization path below.
@@ -1017,14 +1038,12 @@ function openRawDatabase(filename: string): Database {
             db.exec("COMMIT");
           }
         };
-        if ([...stateSchemaNames,
-          "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
-          "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
+        if (requiredStateObjects.every(name => names.has(name))
           && pipelineControllerScheduleIndexes.ready(names)
           && (pipelineObservationIndexes.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
+          && ((names.has("pipeline_provision_wait_update") && names.has("pipeline_provision_slot_update"))
+            || !mayRunStateStartupMutation(path.dirname(filename)))
           && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db))
             || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
@@ -1036,15 +1055,33 @@ function openRawDatabase(filename: string): Database {
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
           && db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all().some(row => row.name === "change_floor")
-          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return installRoleViews();
+          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) {
+          if (locked) db.exec("ROLLBACK");
+          // Repair a lost lookup without replaying the state schema migration.
+          const directory = path.dirname(filename);
+          if (!provisioningIndexes.ready(names) && mayRunStateStartupMutation(directory)) {
+            assertSqliteInitializationAuthority(filename);
+            db.exec("BEGIN IMMEDIATE");
+            provisioningIndexes.install(db, directory);
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(directory, "provisioning index publication");
+            db.exec("COMMIT");
+          }
+          return installRoleViews();
+        }
         // The readiness check above is read-only. Any path below can mutate
         // the shared database, so an older or partial schema may only be
         // repaired by the release that currently owns SQLite writes.
         assertSqliteInitializationAuthority(filename);
         assertStateStartupMutation(path.dirname(filename), "state database schema");
-        db.exec("PRAGMA journal_mode = WAL");
-        db.exec("PRAGMA auto_vacuum = INCREMENTAL");
-        db.exec("BEGIN IMMEDIATE");
+        if (!locked) {
+          db.exec("PRAGMA journal_mode = WAL");
+          db.exec("PRAGMA auto_vacuum = INCREMENTAL");
+          db.exec("BEGIN IMMEDIATE");
+          // A peer may have completed the upgrade since the read-only probe.
+          // Recompute every migration decision from the locked schema.
+          return initializeSchema(true);
+        }
         db.exec("DROP INDEX IF EXISTS state_rows_interruption_recipient_v2");
         db.exec("DROP INDEX IF EXISTS legatus_capacity_queue");
         if (names.has("state_rows")) installTaskTimes(db);
@@ -1071,6 +1108,7 @@ function openRawDatabase(filename: string): Database {
         installPipelineControllerIndex(db, path.dirname(filename));
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
+        provisioningIndexes.install(db, path.dirname(filename));
         // Only a policy upgrade resets the scheduler. Missing indexes repair
         // in place without changing existing queue clocks or cursors.
         installPipelineControllerSchedule(db, path.dirname(filename), provisioningUpgrade || !pipelineControllerReferencesCurrent(db));
