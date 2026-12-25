@@ -7,11 +7,21 @@
  */
 
 export const MERGE_BATCH_BRANCH_PREFIX = "merge-batch/";
+export const BATCH_BRANCH_PREFIX = "batch/";
 
 const TITLE_PREFIX = "Merge batch: ";
+const RUN_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
+
+/** Generated merger branches as stored in run state, without refs/heads/. */
+export function isMergeBatchRunBranch(branch: unknown): branch is string {
+  return typeof branch === "string"
+    && (branch.startsWith(BATCH_BRANCH_PREFIX) || branch.startsWith(MERGE_BATCH_BRANCH_PREFIX))
+    && RUN_ID.test(branch.slice(branch.indexOf("/") + 1));
+}
 
 export function isMergeBatchHead(headRefName: string): boolean {
-  return headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX);
+  // Historical receipts also refer to named merge-batch heads.
+  return headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) || isMergeBatchRunBranch(headRefName);
 }
 
 /** `Merge batch: #2699, #2708`. */
