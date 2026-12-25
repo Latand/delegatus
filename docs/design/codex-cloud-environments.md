@@ -104,6 +104,16 @@ in place. Lockfile bodies are never read, so correcting a lockfile alone leaves
 the script as it was; selecting the environment, letting it validate and clearing
 the selection makes the approval due again.
 
+**The declarations can change while an approval runs.** The operation of the
+earlier script is still waited for, and its success is completed. However else it
+ends (a failed setup, an operation that cannot be found, a missing GitHub
+connection, the end of its window), its receipt is dropped at once and nothing is
+remembered against the new script. The ready version is published if it carries
+the current root setup, its reason names the steps that wait for their approval,
+and the next preparation starts one approval for the new script. The receipt of a
+completed approval never serves a later one either, also when a renewed sign-in or
+a failed read has withdrawn the version it made.
+
 **An approval can also end without a verdict on the script.** It is then postponed
 instead of failed: the ready version is published, the reason names the steps and
 the cause, and the receipt is kept, so the approval resumes where it stopped.
@@ -121,9 +131,15 @@ background validation a day later. A resumed approval has one try, and a failure
 publishes the same version again within that visit. A version that could not be
 read back is published on the next visit.
 
+A failed read of the repository's files, or a provider that cannot be reached at
+all, says nothing about the approval and never uses up its last try. It is retried
+after two seconds, with three tries of its own before the cooldown. The visit after
+it publishes the ready version, and the one after that resumes the approval.
+
 A new environment, or one whose root pin changed, has no ready version to return
 to. After the full script fails there, the next attempt approves the root setup
-alone, under the same three tries and cooldown.
+alone, under the same three tries and cooldown. That holds too when the setup has
+failed while its operation still says `RUNNING`.
 
 What a script sets up is never judged by its checksum or by matching its text.
 `readGeneratedSetup` reads the declarations back out of the script and derives

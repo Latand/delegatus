@@ -77,15 +77,26 @@ test("authority withdrawn while the ready version is read back publishes nothing
 });
 
 // Without a ready version that carries the current root setup, the root setup is approved alone.
-for (const origin of ["a new environment", "a changed root pin"] as const) test(`${origin} beside a failing nested lockfile becomes ready on the root setup alone`, async () => {
+for (const running of [false, true]) for (const origin of ["a new environment", "a changed root pin"] as const) test(`${origin} beside a nested lockfile that fails ${running ? "while its operation says RUNNING" : "its operation"} becomes ready on the root setup alone`, async () => {
   const root = origin === "a new environment" ? { ...bunRoot } : { ...bunRoot, ".bun-version": "1.4.1" }, setupFiles = { ...root, ...web };
-  const f = fixture({ setupFiles, failedApprovals: 1, ...(origin === "a new environment" ? { create: true } : { installScript: rootScript }) });
+  const options: Options = { setupFiles, ...(running ? { pending: true, operationPhaseFailed: true } : { failedApprovals: 1 }), ...(origin === "a new environment" ? { create: true } : { installScript: rootScript }) };
+  const f = fixture(options);
   expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("approval_failed") });
-  f.advance(2000);
+  expect(approvals(f)).toBe(1); Object.assign(options, { pending: false, operationPhaseFailed: false }); f.advance(2000);
   for (let visit = 0; visit < 2; visit++) {
     expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
     expect(script(f)).toBe(deriveRepositorySetup(root).installScript); expect(approvals(f)).toBe(2); expect(binding(f).reason).toBe(leftOut);
   }
+});
+
+test("a changed root pin whose approval never ends gets the root setup alone after the cooldown", async () => {
+  const root = { ...bunRoot, ".bun-version": "1.4.1" }, options: Options = { setupFiles: { ...root, ...web }, installScript: rootScript, pending: true };
+  const f = fixture(options);
+  expect(await f.prepare()).toMatchObject({ state: "pending" }); f.advance(10 * minute);
+  expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("setup_deadline_exceeded") });
+  options.pending = false; f.advance(15 * minute);
+  expect(await f.prepare()).toMatchObject({ state: "ready", environmentId });
+  expect(script(f)).toBe(deriveRepositorySetup(root).installScript); expect(approvals(f)).toBe(2); expect(binding(f).reason).toBe(leftOut);
 });
 
 test("a changed root pin whose approvals all fail keeps the three tries and the cooldown", async () => {

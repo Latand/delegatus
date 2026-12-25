@@ -89,6 +89,49 @@ test("a ready version that could not be read back after the last try is publishe
   await keptBecause("github_connector_not_configured", 1);
 });
 
+// What fails before the provider can be read says nothing about the approval.
+const unreadable = {
+  "snapshot read": f => { const read = f.backend.dependencies.repositorySetup; f.backend.dependencies.repositorySetup = async () => { throw new Error("provider unavailable"); };
+    return () => { f.backend.dependencies.repositorySetup = read; }; },
+  "sign-in check": f => { const authenticate = f.backend.dependencies.authenticate; f.backend.dependencies.authenticate = async () => { throw new Error("provider unavailable"); };
+    return () => { f.backend.dependencies.authenticate = authenticate; }; },
+} satisfies Record<string, (f: ReturnType<typeof fixture>) => () => void>;
+/** A postponed approval that resumed and runs again. */
+async function resumed() {
+  const due = await repairDue(), { f, options, twoTries, keptBecause } = due; options.missingConnector = true;
+  await twoTries("github_connector_not_configured"); await keptBecause("github_connector_not_configured", 1);
+  Object.assign(options, { missingConnector: false, pending: true }); f.advance(15 * minute);
+  expect(await f.prepare()).toMatchObject({ state: "pending" }); f.advance(2000);
+  return due;
+}
+for (const [name, fail] of Object.entries(unreadable)) test(`one failed ${name} during a resumed approval is retried within seconds`, async () => {
+  const { f, options, keptBecause, installed } = await resumed(), recover = fail(f);
+  expect(await f.prepare()).toMatchObject({ state: "unavailable" });
+  expect(binding(f).retryAt - f.input.now()).toBe(2000); f.advance(2000); recover();
+  await keptBecause("github_connector_not_configured", 1);
+  options.pending = false; await installed(1);
+}, 30_000);
+
+test("reads that keep failing during a resumed approval have three tries and the cooldown", async () => {
+  const { f } = await resumed(); unreadable["snapshot read"](f);
+  for (const wait of [2000, 4000, 15 * minute]) {
+    expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("repository_setup_unavailable") });
+    expect(binding(f).retryAt - f.input.now()).toBe(wait); f.advance(wait);
+  }
+}, 30_000);
+
+test("a failed read in place of an approval's third try does not cool the ready version down", async () => {
+  const { f, options, twoTries, keptBecause, installed } = await repairDue(); options.missingConnector = true;
+  await twoTries("github_connector_not_configured"); const recover = unreadable["snapshot read"](f);
+  expect(await f.prepare()).toMatchObject({ state: "unavailable", reason: expect.stringContaining("repository_setup_unavailable") });
+  expect(binding(f).retryAt - f.input.now()).toBe(2000); f.advance(2000); recover();
+  // What stopped the approval is named, not the read that failed after it.
+  expect(await restart(f)).toMatchObject({ state: "ready", environmentId });
+  expect(binding(f).reason).toContain("github_connector_not_configured"); expect(approvals(f)).toBe(1);
+  await keptBecause("github_connector_not_configured", 1);
+  options.missingConnector = false; f.advance(15 * minute); await installed(1);
+}, 30_000);
+
 test("an operator's draft is named while it blocks, and one approval starts once it is gone", async () => {
   const { config, keptBecause, installed } = await repairDue();
   const draft = { id: "draft-fixture", revision: 1, base_version_id: "version-two", install_script: "echo operator-draft\n" };
