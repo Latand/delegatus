@@ -641,7 +641,7 @@ test("a child read before a contradictory seat cannot retain its Telegram grant"
   expect(registry.settleSpawn(receipt!.launchId, { key: { engine: "claude", sessionId: sid },
     artifactPath, cwd, accountId: "claude-test", status: "idle", host: null,
     claimEpoch: 0, claimOwner: null, pendingAction: null }).kind).toBe("settled");
-  const file = structuredClone(registry.readOnlySnapshot());
+  const file = registry.snapshot();
   const childId = receipt!.conversationId;
   file.conversations = { [childId]: file.conversations[childId]!, [seatId]: file.conversations[seatId]! };
   file.lineageEdges[seatId] = { ...file.lineageEdges[childId]!,
