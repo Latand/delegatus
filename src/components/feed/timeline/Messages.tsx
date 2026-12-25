@@ -191,9 +191,13 @@ export function MessageRow({ item }: { item: MessageItem }) {
   const record = item.entry?.item;
   const source = record ? resolveDeliveredItem(record, provenance) : null;
   if (item.from === "agent") return <AgentMessageRow item={item} source={source?.kind === "tmsg" ? source : null} />;
+  /* A picture sent without words names its delivery on the entry alone. */
+  const delivery = item.entry?.submissionDedup ? provenance.submissionFor(item.entry.submissionDedup)
+    : item.entry?.deliveryId ? provenance.messageFor?.(item.entry.deliveryId)?.submissionId : null;
+  const sender = (record ? provenance.senderFor(record) : null) ?? provenance.senderForSubmission(delivery);
   const memory = record ? provenance.memoryOn?.(record) : undefined;
   return (
-    <UserMessageRow text={item.text} at={item.at} pictures={[...item.pictures, ...item.files]} sender={record ? provenance.senderFor(record) : null}
+    <UserMessageRow text={item.text} at={item.at} pictures={[...item.pictures, ...item.files]} sender={sender}
       selectedContext={source?.kind === "user" ? source.selectedContext ?? null : null}
       spoken={source?.kind === "tmsg" && source.voiceRelay ? t("render.voiceDelegatusLabel") : undefined}
       below={memory && (memory.added.length || memory.none) ? <MemoryOnMessage memory={memory} mobile={phone} /> : undefined} />

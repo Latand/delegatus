@@ -1,13 +1,15 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterAll, afterEach, expect, test } from "bun:test";
 import crypto from "node:crypto";
 import { Window } from "happy-dom";
 import type { ReactNode } from "react";
-import { flushSync } from "react-dom";
+import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
 import { structuredUserReference } from "@/lib/runtime/codexStructuredUserText";
 import { deliveryDedupToken, nativeQueueDeliveryKey } from "@/lib/runtime/deliveryDedup";
 import type { MessageSender } from "@/lib/team/contract";
+import type { FileEntry } from "@/lib/types";
+import { installActEnv } from "@/test-helpers/actEnv";
 
 import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "./messageProvenance";
@@ -32,13 +34,36 @@ Object.assign(globalThis, {
   Event: dom.Event,
   MouseEvent: dom.MouseEvent,
   localStorage: dom.localStorage,
+  sessionStorage: dom.sessionStorage,
+  CustomEvent: dom.CustomEvent,
+  MutationObserver: dom.MutationObserver,
+  ResizeObserver: class { observe() {} disconnect() {} unobserve() {} },
+  requestAnimationFrame: dom.requestAnimationFrame.bind(dom),
+  cancelAnimationFrame: dom.cancelAnimationFrame.bind(dom),
 });
+installActEnv();
 
+const { LogFeed } = await import("../LogFeed");
+const { setLogFeedDependenciesForTests } = await import("../logFeedDependencies");
+const { setRuntimeUiEnabledForTests } = await import("@/hooks/runtimeBus");
+const { setTeamViewForTests } = await import("../team/teamClient");
+const { OperatorMessageRow } = await import("../conversation/OperatorMessageRow");
+const { resetMessageProvenanceCacheForTests } = await import("./messageProvenance");
+const { clockTime } = await import("../utils");
+
+const realFetch = globalThis.fetch;
 let root: Root | null = null;
-afterEach(() => {
-  if (root) flushSync(() => root!.unmount());
+afterEach(async () => {
+  if (root) await act(async () => root!.unmount());
   root = null;
+  document.body.replaceChildren();
+  globalThis.fetch = realFetch;
+  setTeamViewForTests(null);
+  setLogFeedDependenciesForTests(null);
+  setRuntimeUiEnabledForTests(null);
+  resetMessageProvenanceCacheForTests();
 });
+afterAll(() => dom.close());
 
 const MIRA: MessageSender = { memberId: "m_mira", name: "Mira Koval", color: "violet", initials: "MK" };
 const OLEH: MessageSender = { memberId: "m_oleh", name: "Oleh", color: "teal", initials: "OL" };
@@ -48,7 +73,7 @@ function render(node: ReactNode): HTMLElement {
   const container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  flushSync(() => root!.render(node));
+  act(() => root!.render(node));
   return container as unknown as HTMLElement;
 }
 
@@ -107,4 +132,88 @@ test("an agent's relay keeps its internal card and names no person", () => {
   const container = render(<MessageProvenanceProvider value={lookup}><TimelineItem item={item} /></MessageProvenanceProvider>);
   expect(container.textContent).toContain("Reviewer");
   expect(senderOf(container)).toBeNull();
+});
+
+/* ---------- the name before the words, and when it was sent ---------- */
+
+const CARD = "conversation_sender_line";
+const AT = Date.parse(TS);
+const settle = async (fn: () => void) => act(async () => {
+  fn();
+  for (let turn = 0; turn < 8; turn += 1) await new Promise((resolve) => setTimeout(resolve, 1));
+});
+/** The person's row: its name, its words, and what it says of its time or its delivery. */
+const rowOf = (container: HTMLElement) => {
+  const body = [...container.querySelectorAll(".tl-own-body")].at(-1)!;
+  return {
+    first: body.firstElementChild?.hasAttribute("data-message-sender") ? body.firstElementChild.textContent : null,
+    time: body.querySelector(".tl-own-time, .tl-own-status time")?.textContent ?? null,
+    words: body.querySelector(".tl-own-status [data-delivery-line] > span")?.textContent ?? null,
+  };
+};
+
+for (const [name, entry, state, words] of [
+  ["being sent", { state: "delivering" }, null, null],
+  ["waiting for the turn", { state: "delivered", operationId: "op" }, { state: "accepted", wait: "awaiting-turn" }, "Waiting for the current turn to finish"],
+  ["accepted", { state: "delivered", operationId: "op" }, { state: "accepted" }, "Accepted"],
+  ["unconfirmed", { state: "delivered", operationId: "op" }, { state: "unknown" }, "Delivery unconfirmed"],
+  ["failed", { state: "failed", operationId: "op" }, { state: "lost", proof: "journal-fence" }, null],
+  ["delivered live", { state: "delivered", operationId: "op" }, { state: "confirmed", proof: "claude-input" }, null],
+] as const) test(`a message ${name} shows its sender first and its time`, async () => {
+  setTeamViewForTests({ mode: "team", me: { id: MIRA.memberId, name: MIRA.name, color: MIRA.color, role: "owner", status: "active", telegram: null }, members: [], methods: {} } as never);
+  globalThis.fetch = (async (input: RequestInfo | URL) => String(input).startsWith("/api/runtime/delivery-progress") && state
+    ? Response.json({ operatorMessages: [{ conversationId: CARD, submissionId: "key", operationId: "op", ...state }] })
+    : new Response("{}", { status: 404 })) as typeof fetch;
+  const container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await settle(() => root!.render(<OperatorMessageRow conversationId={CARD} submissionId="key" canonical={null}
+    entry={{ id: "key", text: "Review the auth seam again", at: AT, images: 0, ...entry }} />));
+  const row = rowOf(container);
+  expect(row.first).toBe("Mira Koval");
+  expect(row.time).toContain(new Date(AT).getMinutes().toString().padStart(2, "0"));
+  expect(row.time).toMatch(/\d\d:\d\d/);
+  if (words) expect(row.words).toBe(words);
+  if (state?.state === "lost") expect(row.words).toBeTruthy();
+});
+
+/* After a reload only the transcript is left. A message Claude took through the
+   SDK keeps its time beside its engine id, and a picture has none of its own. */
+const PNG = "iVBORw0KGgo=";
+const TOKEN = "9f".repeat(32);
+const claudeRecord = (content: unknown) => JSON.stringify({ type: "user", uuid: "uuid-1", timestamp: TS, promptSource: "sdk", message: { role: "user", content } });
+const codexRecord = (text: string, picture = false) => JSON.stringify({ type: "response_item", timestamp: TS, payload: { type: "message", role: "user", content: [
+  { type: "input_text", text: `<!-- llv:structured-user dedup=${TOKEN} origin=operator -->\n${text}` },
+  ...(picture ? [{ type: "input_image", image_url: `data:image/png;base64,${PNG}` }] : []),
+] } });
+/* The ledger is asked for a message that has words; the picture's comes in the same answer. */
+const claudeWords = claudeRecord("Review the auth seam again").replace("uuid-1", "uuid-0");
+const claudePicture = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
+for (const [name, engine, ...lines] of [
+  ["Claude words", "claude", claudeRecord("Review the auth seam again")],
+  ["Claude words with a picture", "claude", claudeRecord([{ type: "text", text: "Review the auth seam again" }, claudePicture])],
+  ["a Claude picture alone", "claude", claudeWords, claudeRecord([claudePicture])],
+  ["Codex words", "codex", codexRecord("Review the auth seam again")],
+  ["a Codex picture alone", "codex", codexRecord("", true)],
+] as const) test(`${name} read back after a reload shows its sender first and its time`, async () => {
+  setRuntimeUiEnabledForTests(false);
+  setLogFeedDependenciesForTests({ useLogTail: () => ({
+    lines, linesStart: 0, size: lines.length, loading: false, error: null, tickTime: null, paused: false, setPaused() {}, clear() {},
+    hasMore: false, loadingOlder: false, loadOlder: async () => 0, prependGen: 0,
+  }) });
+  globalThis.fetch = (async (input: RequestInfo | URL) => String(input).startsWith("/api/log/provenance")
+    ? Response.json({ messages: { "uuid-0": { origin: "operator", submissionId: "sub-0" }, "uuid-1": { origin: "operator", submissionId: "sub-1" } }, occurrences: [], submissions: { [TOKEN]: "sub-1" }, senders: { "sub-1": MIRA } })
+    : String(input).startsWith("/api/runtime/delivery-progress")
+      ? Response.json({ operatorMessages: [{ conversationId: CARD, submissionId: "sub-1", state: "confirmed", proof: "claude-transcript" }] })
+      : new Response("{}", { status: 404 })) as typeof fetch;
+  const file = { path: `/${engine}-sender.jsonl`, root: engine === "claude" ? "claude-projects" : "codex-sessions", name: "sender.jsonl", project: "viewer", engine, kind: "session",
+    fmt: engine, parent: null, conversationId: CARD, generation: 1, activity: "idle", mtime: 1 } as unknown as FileEntry;
+  const feed = () => <LogFeed file={file} showSvc={false} lineFilter="" onStatus={() => {}} paused={false} follow={false} setFollow={() => {}} />;
+  const container = document.createElement("div");
+  document.body.append(container);
+  root = createRoot(container);
+  await settle(() => root!.render(feed()));
+  await settle(() => root!.render(feed()));
+  expect(container.querySelectorAll(".tl-own-body")).toHaveLength(lines.length);
+  expect(rowOf(container)).toEqual({ first: "Mira Koval", time: clockTime(TS), words: null });
 });

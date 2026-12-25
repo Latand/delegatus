@@ -336,6 +336,9 @@ export interface FeedEntry {
       the delivery ledger can say whose message (or batch part) it belongs to
       (`splitInboxBatchFeed`). */
   deliveryId?: string;
+  /** On a picture: when the record that carried it was written; the picture
+      itself holds no time. */
+  recordedAt?: unknown;
   /** The transcript line that created the row. Set only for conversation items. */
   src?: number;
 }
@@ -1546,6 +1549,8 @@ interface StoredEntry {
   /** The engine id of the message record that produced this row, whatever
       kind the row has; two records naming one id are one delivery. */
   deliveryId?: string;
+  /** See {@link FeedEntry.recordedAt}. */
+  recordedAt?: unknown;
   /** The Claude message that made this row. Every call of one is answered
       before the next one begins. */
   answerId?: string;
@@ -1935,6 +1940,8 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   /** The engine id of the Claude message record being rendered, stamped on
       every row its text and pictures push. */
   let recordDeliveryId: string | undefined;
+  /** The time on the record being rendered. */
+  let recordTime: unknown;
   /** The id of the Claude answer being rendered, stamped the same way. */
   let recordAnswerId: string | undefined;
   /** Absolute index just past the last consumed line; null before first feed. */
@@ -2020,6 +2027,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
     const seq = nextPushSeq();
     const entry = { seq, bornSrc: curSrc, src: curSrc, item,
       ...(submissionDedup ? { submissionDedup } : {}), ...(recordDeliveryId ? { deliveryId: recordDeliveryId } : {}),
+      ...(recordTime && (item.kind === "image" || item.kind === "inbox-image") ? { recordedAt: recordTime } : {}),
       ...(recordAnswerId ? { answerId: recordAnswerId } : {}) };
     if (storedRows) { storedRows.set(String(seq), entry); history!.emitted(); }
     else { entries.push(entry); pushSeq += 1; }
@@ -3948,6 +3956,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
   };
   const consume = (line: string, decoded?: { obj: unknown; native: string; malformed?: boolean }) => {
     emittedThisRecord.length = 0;
+    recordTime = undefined;
     nativeRecordKey = decoded?.native ?? (cfg.fmt === "claude" || cfg.fmt === "codex" ? `native:${messageTextDigest(line)}` : undefined);
     if (lineFilter && !line.toLowerCase().includes(lineFilter)) return;
     if (jsonl) {
@@ -3962,6 +3971,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       try {
         if (obj && typeof obj === "object" && !Array.isArray(obj)) {
           const record = obj as Record<string, unknown>;
+          recordTime = record.timestamp;
           const tracksTurns = cfg.fmt === "claude" || cfg.fmt === "codex";
           const facts = tracksTurns ? normalize("turn", record, () => classifyTurnRecord(record, cfg.fmt === "codex")) : null;
           if (facts) {
@@ -4291,6 +4301,7 @@ function createReducerSession(cfg: FeedSessionConfig, history: CodexHistory | nu
       ...(unanswered.has(entry) ? { unanswered: true as const } : {}),
       ...(entry.submissionDedup ? { submissionDedup: entry.submissionDedup } : {}),
       ...(entry.deliveryId && entry.item.kind === "image" ? { deliveryId: entry.deliveryId } : {}),
+      ...(entry.recordedAt ? { recordedAt: entry.recordedAt } : {}),
       src: entry.bornSrc,
     });
     pendingPlainItems().forEach((item, idx) => out.push({ anchorKey: null, key: "pb" + idx, item }));

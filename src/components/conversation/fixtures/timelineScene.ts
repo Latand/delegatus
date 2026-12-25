@@ -111,6 +111,36 @@ export function timelineSteps(lang: Lang, scene: "work" | "done", pictures: read
     : [...first, ...calls, { id: "t3", run: "bun test src/refunds src/receipts --coverage", out: "48 pass", ms: 14_000 }, { say: text.done }];
 }
 
+const PEOPLE = {
+  en: {
+    short: "Check the totals again.", seen: "This is what I see.",
+    long: "The receipts from last week still show the old totals on the phone, while the desktop already shows the corrected ones. I opened three of them side by side, and the difference is always one cent, always on receipts with two tax rates. Please look at whether the phone keeps a saved copy of the total and never asks for it again. If it does, clear that copy once after the update and leave everything else as it is, because people are using the app right now and nobody should have to sign in again or lose a receipt that has not been sent yet.",
+    lines: "Before you publish:\n- run the receipt tests\n- open one old receipt\n- write down what changed",
+    form: "Rounding of old receipts: keep the saved totals.",
+    agent: "The rounding change is correct. One case is missing: a refund with two tax rates.",
+    tick: "Two tasks are waiting for you. The oldest has not moved for an hour.",
+    reply: "Understood.",
+  },
+  uk: {
+    short: "Перевір підсумки ще раз.", seen: "Ось що я бачу.",
+    long: "Чеки за минулий тиждень на телефоні досі показують старі підсумки, а на комп'ютері вже виправлені. Я відкрив три з них поруч, і різниця завжди одна копійка, завжди в чеках із двома ставками податку. Подивися, будь ласка, чи не зберігає телефон власну копію підсумку, яку більше ніколи не оновлює. Якщо так, один раз очисти цю копію після оновлення, а решту лиши як є, бо люди користуються застосунком просто зараз, і ніхто не має входити знову або втратити чек, який ще не надіслано.",
+    lines: "Перед публікацією:\n- запусти перевірки чеків\n- відкрий один старий чек\n- запиши, що змінилося",
+    form: "Округлення старих чеків: лишити збережені підсумки.",
+    agent: "Зміна округлення правильна. Бракує одного випадку: повернення з двома ставками податку.",
+    tick: "На тебе чекають дві задачі. Найстаріша не рухалася годину.",
+    reply: "Зрозуміло.",
+  },
+} as const;
+
+/** Every kind of message a conversation gets, each with a short answer after it. */
+export function peopleSteps(lang: Lang, picture: string): Step[] {
+  const text = PEOPLE[lang];
+  return [
+    { ask: text.short }, { ask: text.seen, pictures: [picture] }, { ask: "", pictures: [picture] }, { ask: text.long }, { ask: text.lines }, { ask: text.form },
+    { ask: text.agent, by: "reviewer" }, { ask: text.tick, by: "seat-tick" },
+  ].flatMap((step): Step[] => [step, { say: text.reply }]);
+}
+
 /** What each call of `kindSteps` added to the context: one in every band, and the last one red. */
 export const KIND_TOKENS = { k1: 420, k2: 1_360, k3: 180, k4: 3_100, k5: 12_400, k6: 640, k7: 210, k8: 1_590, k9: 30, k10: 27_800 } as const;
 

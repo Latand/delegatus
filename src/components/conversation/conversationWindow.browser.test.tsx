@@ -8,7 +8,7 @@ import type { VisualEvidenceServer } from "@/components/feed/visual/evidence/dri
 
 import { translate } from "@/lib/i18n";
 import { KIND_TOKENS } from "./fixtures/timelineScene";
-import { browserCase, caseChromium as chromium, openFixture, serveEvidenceFixture, ownedBrowserSocketEnvironment } from "@/components/kanban/issue1695BrowserHarness";
+import { browserCase, caseChromium as chromium, caseWebkit, openFixture, serveEvidenceFixture, ownedBrowserSocketEnvironment } from "@/components/kanban/issue1695BrowserHarness";
 
 /*
  * The one rendered-evidence driver for the conversation window. Every case
@@ -35,6 +35,43 @@ const LAUNCH: LaunchOptions = {
   ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}),
 };
 const FIXTURE = "src/components/conversation/conversationWindowEvidence.fixture.tsx";
+
+/** What is wrong with a person's messages on the page: the name stands over the
+    first word on the text's edge with the avatar before it, Copy at the top
+    right, and the time or the state ends a short message or stands under a long one. */
+const senderFaults = (page: import("playwright-core").Page) => page.evaluate(() => {
+  const faults: string[] = [];
+  const messages = [...document.querySelectorAll<HTMLElement>(".tl-own-root")];
+  for (const message of messages) {
+    const body = message.querySelector<HTMLElement>(".tl-own-body")!, block = message.querySelector(".tl-own")!.getBoundingClientRect();
+    const sender = body.querySelector<HTMLElement>("[data-message-sender]"), side = message.querySelector(".tl-own-side")!.getBoundingClientRect();
+    const said = (sender?.nextElementSibling ?? body.firstElementChild)?.textContent?.slice(0, 24);
+    const fault = (what: string) => faults.push(`"${said}": ${what}`);
+    const end = body.querySelector(".tl-own-time, .tl-own-status [data-delivery-line]");
+    if (!end?.textContent?.match(/\d\d:\d\d/)) { fault("no time"); continue; }
+    const lines: DOMRect[] = [];
+    for (const words = document.createTreeWalker(body, NodeFilter.SHOW_TEXT); words.nextNode();) {
+      const text = words.currentNode;
+      if (!text.textContent!.trim() || text.parentElement!.closest("[data-message-sender], .tl-own-time, .tl-own-status, .sr-only, button")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(text);
+      lines.push(...[...range.getClientRects()].filter((line) => line.width > 1));
+    }
+    const edge = body.getBoundingClientRect().left, time = end.getBoundingClientRect(), last = lines.at(-1);
+    if (last) {
+      const long = Boolean(body.querySelector(".tl-own-under"));
+      if (long ? time.top < last.bottom - 1 || Math.abs(time.left - edge) > 1 : time.top > last.bottom + 24 || (time.top < last.bottom - 4 && time.left < last.right)) fault(`the time stands at ${time.left}, ${time.top} after words ending at ${last.right}, ${last.bottom}`);
+    }
+    if (block.right - side.right > 5 || side.top - block.top > 5) fault("Copy is not at the top right");
+    if (!sender) { fault("no name"); continue; }
+    const avatar = sender.querySelector("[data-member-avatar]")!.getBoundingClientRect(), name = sender.querySelector("[data-member-avatar] + span")!.getBoundingClientRect();
+    if (Math.abs(name.left - edge) > 0.5 || (lines[0] && Math.abs(lines[0].left - name.left) > 2)) fault(`the name starts at ${name.left}, the text at ${lines[0]?.left ?? edge}`);
+    if (avatar.right > name.left + 0.5 || avatar.left < block.left - 0.5 || Math.abs((avatar.top + avatar.bottom - name.top - name.bottom) / 2) > 1) fault(`the avatar stands at ${avatar.left}–${avatar.right}, the name at ${name.left}`);
+    if (name.right > side.left + 0.5) fault("the name runs under Copy");
+    if (lines[0] && (name.bottom > lines[0].top + 1 || lines[0].top - name.bottom > 12)) fault(`the name ends at ${name.bottom}, the text starts at ${lines[0].top}`);
+  }
+  return { faults, messages: messages.length };
+});
 
 function fixtureRasterPng(): Buffer {
   const chunk = (type: string, data: Buffer) => {
@@ -7632,7 +7669,7 @@ describe("operator delivery evidence", () => {
             : ["Прийнято", "Доставлено", "Доставку не підтверджено", "Не доставлено"];
           const ready = async () => {
             await page.locator("[data-operator-delivery=lost]").waitFor({ timeout: 5000 });
-            expect(await page.locator("[data-outbox-status]").allTextContents()).toEqual(labels);
+            expect(await page.locator("[data-operator-delivery] [data-outbox-status]").allTextContents()).toEqual(labels);
           };
           await ready();
           await page.reload();
@@ -7661,6 +7698,7 @@ describe("operator delivery evidence", () => {
           });
           measurements.push({ width, theme, lang, reading });
           await page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}.png`) });
+          expect(await senderFaults(page)).toEqual({ faults: [], messages: 5 });
           expect(reading.every(row => row.top >= 0 && row.bottom <= 844 && !row.clipped && !row.overlap && row.contrast >= 4.5)).toBe(true);
           expect(reading).toHaveLength(3);
           for (const row of reading) expect(row.target).toBeGreaterThanOrEqual(width === 390 ? 44 : 24);
@@ -8216,6 +8254,32 @@ describe("the timeline feed", () => {
         claude.forEach((row, at) => { if (row !== codex[at]) faults.push(`${surface}-${scene}-${lang}: Claude reads "${row}", Codex "${codex[at]}"`); });
         if (claude.length !== codex.length) faults.push(`${surface}-${scene}-${lang}: ${claude.length} rows in Claude, ${codex.length} in Codex`);
       }));
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
+
+  /* `LLV_WEBKIT_BIN` draws the same in WebKit. */
+  for (const engineName of ["chromium", ...(process.env.LLV_WEBKIT_BIN ? ["webkit"] : [])]) browserTest(`every kind of message says who sent it and when, in ${engineName}`, async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-timeline-")), FIXTURE);
+    const browser = engineName === "webkit" ? await caseWebkit.launch({ headless: true, executablePath: process.env.LLV_WEBKIT_BIN }) : await chromium.launch(LAUNCH);
+    const faults: string[] = [];
+    try {
+      for (const [place, width, height, query] of [["wide", 1440, 2000, ""], ["column", 900, 2400, "&column=1"], ["phone", 390, 2600, ""]] as const) {
+        for (const [lang, theme] of LOOKS) for (const engine of ["claude", "codex"] as const) {
+          const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&scene=people&engine=${engine}&lang=${lang}${query}`,
+            { width, height }, theme, lang, "reduce", width < 768, 1, NOW);
+          try {
+            const at = `people-${engineName}-${place}-${engine}-${lang}-${theme}`;
+            await page.locator("[data-operator-delivery=confirmed]").first().waitFor({ state: "attached" });
+            await rest(page);
+            const read = await senderFaults(page);
+            faults.push(...read.faults.map((fault) => `${at}: ${fault}`), ...pageErrors.map((error) => `${at}: ${error}`));
+            if (read.messages !== 6) faults.push(`${at}: ${read.messages} messages of a person`);
+            await page.screenshot({ path: path.join(OUT, `${at}.png`) });
+          } finally { await context.close(); }
+        }
+      }
     } finally { await browser.close(); served.stop(); }
     expect(faults).toEqual([]);
   }, 240_000);

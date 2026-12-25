@@ -1,3 +1,4 @@
+import { timestampMilliseconds } from "./duration";
 import type { FeedEntry, Item } from "./parse";
 
 /**
@@ -22,6 +23,15 @@ export function transcriptInstant(item: Item): number | null {
   if (typeof raw !== "string" || !raw) return null;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * When a message was sent, by its own record. A message Claude took through
+ * the SDK parses as a system row that keeps its time beside its engine id, and
+ * a picture keeps it on its entry; read as `item.ts` alone, both have none.
+ */
+export function messageInstant({ item, recordedAt }: Pick<FeedEntry, "item" | "recordedAt">): number | null {
+  return timestampMilliseconds("ts" in item ? item.ts : item.kind === "sysmsg" ? item.deliveredMessage?.ts : recordedAt);
 }
 
 /**

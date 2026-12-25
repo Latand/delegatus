@@ -1153,25 +1153,20 @@ open."); `denied`/`expired` ("This link expired. Try again.").
 ### 6.7 Chat with two named senders
 
 `UserMessageRow` gains a `sender` prop `{ name, color, initials } | null`.
-When present it draws a sender line above the bubble, right-aligned with it:
+When present it draws a sender line at the head of the block: the name starts
+on the text's own left edge, over the first word, and the dot stands before it
+in the margin the block keeps there.
 
 ```
-desktop (feed column)                                    phone (390)
-                                     ● Mira                          ● Mira
-                     ┌─────────────────────────────┐   ┌──────────────────────────────────┐
-                     │ Review the auth seam again  │   │ Review the auth seam again       │
-                     └─────────────────────────────┘   └──────────────────────────────────┘
-  [Delegatus mark] Reviewer · 14:02                    Reviewer · 14:02
-  ┌──────────────────────────────────────────────┐   …
-  │ Looking at proxy.ts now.                     │
-                                     ● Oleh                          ● Oleh
-                     ┌─────────────────────────────┐
-                     │ Check the Host pin too      │
+desktop (feed column)                          phone (390)
+┌────────────────────────────────────────┐    ┌──────────────────────────────────┐
+│ ● Mira                          [copy] │    │● Mira                     [copy] │
+│   Review the auth seam again  14:01    │    │  Review the auth seam again 14:01│
+└────────────────────────────────────────┘    └──────────────────────────────────┘
 ```
 
 The line: a 10 px dot (9 px on the phone) in the member's colour, then the
-name in `--text-label` 600 `--text-secondary`, 4 px gap, 2 px below the line
-the bubble. The line is drawn on every human message in team mode, the
+name in `--text-label` 600 `--text-secondary`, 4 px above the text. The line is drawn on every human message in team mode, the
 viewer's own included. A message with no member (sent before this slice, or
 by a script) draws no line, never "Unknown". Agent relays keep the internal
 card with the role pill; Viewer-authored cards keep the emblem.

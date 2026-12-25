@@ -205,6 +205,10 @@
 .tl-own-main { display: flex; align-items: flex-start; min-width: 0; }
 .tl-own-body { flex: 1 1 0; min-width: 0; padding: 4px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .tl[data-phone] .tl-own-body { padding: 11px 0 0; }
+/* The name over the first word, on the text's edge; the avatar before it, in the block's own margin. */
+.tl-own-sender { position: relative; display: flex; align-items: center; min-width: 0; margin-bottom: 4px; }
+.tl-own-sender > [data-member-avatar] { position: absolute; right: calc(100% + 2px); }
+.tl[data-phone] .tl-own-sender > [data-member-avatar] { right: 100%; }
 .tl-own-side { flex: none; display: inline-flex; align-items: center; min-height: var(--tl-hit); }
 /* The state of a message still on its way, where a delivered one has its time.
    Its press target is taller than its lines, one or more, and the margins hand

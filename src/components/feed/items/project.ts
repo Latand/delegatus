@@ -2,6 +2,7 @@ import type { RuntimeLiveTurnItem } from "@/lib/runtime/liveTurn";
 
 import { splitRound } from "../contextTokens";
 import { timestampMilliseconds } from "../duration";
+import { messageInstant } from "../transcriptOrder";
 import type { FeedEntry, ImageSource, Item, ToolEvent } from "../parse";
 import { editFacts, humanCommand, label, type CallFacts } from "./call";
 import { claudeCall } from "./claude";
@@ -99,9 +100,9 @@ function read(entry: FeedEntry, item: Item, key: string): ConversationItem | nul
     case "image": {
       const { kind: _kind, own, ...source } = item;
       const pictures = [ownPicture(source as ImageSource, item)];
-      return own ? message({ pictures }) : { ...base, kind: "pictures", pictures };
+      return own ? message({ at: messageInstant(entry), pictures }) : { ...base, kind: "pictures", pictures };
     }
-    case "inbox-image": return message({ files: [ownPicture({ name: item.name, path: item.path }, item)] });
+    case "inbox-image": return message({ at: messageInstant(entry), files: [ownPicture({ name: item.name, path: item.path }, item)] });
     /* An engine that gave no readable text gives no thought. */
     case "think": return item.text.trim() ? { ...base, kind: "thought", text: item.text } : null;
     case "tool": return shownFigure(callItem(entry, item, key));

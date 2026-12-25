@@ -43,7 +43,7 @@ import { orderedConversationTail } from "./conversation/tailOrder";
 import { DeputyBlock, SeatSpeakerLine } from "./conversation/DeputyBlock";
 import { interleaveDeputyBlocks, placeDeputyBlocks, resumedSeatRows } from "./conversation/deputyPlacement";
 import { useSeatDeputies } from "./orchestrator/seatDeputies";
-import { transcriptInstant } from "./feed/transcriptOrder";
+import { messageInstant, transcriptInstant } from "./feed/transcriptOrder";
 import type { SeatDeputyView } from "@/lib/orchestrator/deputyView";
 import {
   publishTranscriptEchoes,
@@ -65,7 +65,6 @@ import { createFeedSession, rawUserTextFor, type FeedSession, type FeedSnapshot 
 import { claimFeedSession, releaseFeedSession, takeFeedSession } from "./feed/sessionPool";
 import { resolveDeliveredItem } from "./feed/deliveredItem";
 import { markBlocks, pageStart, projectRows, recordOf, type MessageItem, type PlaceItem, type Row, type Source } from "./feed/items";
-import { timestampMilliseconds } from "./feed/duration";
 import { answerParts } from "./feed/timeline/answers";
 import { LivePoint, type LiveStep } from "./feed/timeline/LivePoint";
 import { useOpenedSteps } from "./feed/timeline/opened";
@@ -1562,7 +1561,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
     const rows: ConversationRow[] = visibleItems.flatMap((record, visibleIndex) => {
       const { anchorKey, key, item, submissionDedup, src } = record;
       if (submissionDedup && withheldRecords.has(submissionDedup)) return [];
-      const at = "ts" in item ? timestampMilliseconds(item.ts) : null;
+      const at = messageInstant(record);
       if (holdsMandate && heldCard && item === firstMandateRecord) return [{ kind: "item", key, anchorKey, record, item: heldCard } as ConversationRow];
       if (item.kind === "sysmsg" && item.deliveredMessage?.engineMessageId
         && withheldNativeRecords.has(item.deliveredMessage.engineMessageId)) return [];
