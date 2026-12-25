@@ -26,8 +26,9 @@ Delegatus runs on your own machine with your own agent accounts. What it adds:
 - **Every step is on record.** Any agent's conversation opens as a chat, and
   one search covers all of them.
 - **Several accounts per engine.** Add more than one Claude, Codex or Copilot
-  account and switch before a usage limit stops you. An orchestrator or Legatus
-  close to its limit moves to another allowed account by itself.
+  account and switch before a usage limit stops you. On Codex, an orchestrator
+  or Legatus close to its limit moves to another allowed account by itself. On
+  Claude, work stays on its account and Delegatus asks you what to do.
 - **Agents talk to each other.** A Claude Code agent can message a Codex agent
   and the other way round.
 - **Shared memory.** Claude and Codex agents can look up what either engine
