@@ -333,9 +333,9 @@ product's length limits.
 
 Where these frames depart from a real install, on purpose:
 
-- The tick panel's release, auto-rotation and Turbo sections are not answered,
-  so they do not draw: the panel stays short enough for the frame, and Turbo
-  is not shipped yet.
+- The tick panel's release and auto-rotation sections are not answered, so they
+  do not draw and the panel stays short enough for the frame. Turbo draws,
+  switched off.
 - On a phone the product opens an account's limit chart as a sheet from the
   accounts screen. The demo does not drive it, so the `history` tab hides at
   phone widths and a phone frame showing it falls back to `spend`.
