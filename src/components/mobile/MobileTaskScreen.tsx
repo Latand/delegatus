@@ -32,7 +32,9 @@ import { PhonePrototypeRow } from "@/components/prototypeReview/PrototypeReviewB
 import { finishesTaskOffer, toggleFinishesTask } from "@/components/pipelines/finishesTask";
 import { taskFinishWaitCount } from "@/lib/pipelines/taskFinish";
 import { blockAgeSeconds, laneMergeUnsettled, pipelineEnded, screenCurrentStageId } from "@/components/pipelines/pipelineBlockModel";
-import { attemptNavTarget, latestAttempt, resolveStageNavFile, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, latestAttempt, stageConfigurable, stageNames } from "@/components/pipelines/pipelineModel";
+import { stageConversationFile } from "@/components/pipelines/cloudConversation";
+import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { humanizeDuration } from "@/components/turnDuration";
 import { fileModelLabel } from "@/components/utils";
 import { WorkLinkRow, WorkLinksPanel } from "@/components/workLinks/WorkLinkChips";
@@ -406,7 +408,7 @@ function EarlierAttempts({ taskId, lanes, past, elsewhere, files, nowMs, onOpen 
             const label = pastAttemptLabel(t, row, names.get(row.pipelineId)?.get(row.stageId) ?? row.stageId);
             const state = pastAttemptState(t, row);
             const tone = pastAttemptTone(row);
-            const file = resolveStageNavFile({ conversationId: row.conversation.conversationId, agentPath: row.conversation.path }, files);
+            const file = stageConversationFile(t, lanes.map((lane) => lane.pipeline), files, { conversationId: row.conversation.conversationId, agentPath: row.conversation.path });
             const Tag = file ? "button" : "div";
             return (
               <li key={row.key} className="border-t border-border">
@@ -794,7 +796,7 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
   };
 
   /* ── Lanes ────────────────────────────────────────────────────────────── */
-  const stageFile = (pipeline: Pipeline, stageId: string): FileEntry | null => resolveStageNavFile(attemptNavTarget(latestAttempt(pipeline, stageId)), files);
+  const stageFile = (pipeline: Pipeline, stageId: string): FileEntry | null => stageConversationFile(t, [pipeline], files, attemptConversation(pipeline, stageId, latestAttempt(pipeline, stageId)));
   const openStage = (pipeline: Pipeline, stage: PipelineStage): void => {
     const file = stageFile(pipeline, stage.id);
     /* A stage with no conversation yet is configured on its pipeline's screen,
@@ -1508,7 +1510,9 @@ export function MobileTaskScreen(props: MobileTaskScreenProps) {
                     pipelines={lanes.map((summary) => summary.pipeline)}
                     nowMs={nowMs}
                     onOpen={(conversation) => {
-                      const file = files.find((entry) => (conversation.conversationId && entry.conversationId === conversation.conversationId) || (conversation.path && entry.path === conversation.path));
+                      const file = isCloudConversationPath(conversation.path)
+                        ? stageConversationFile(t, lanes.map((lane) => lane.pipeline), files, { conversationId: null, agentPath: conversation.path })
+                        : files.find((entry) => (conversation.conversationId && entry.conversationId === conversation.conversationId) || (conversation.path && entry.path === conversation.path));
                       if (file) props.onOpenConversation(file);
                     }}
                     stopLinks={(pipelineId) => {

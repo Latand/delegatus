@@ -162,7 +162,7 @@ export function fakeClaudeCloud(options: {
     }) as typeof fetch,
     readLogin: async account => {
       const login = `subscription-login-${account.accountId}`;
-      return { accessToken: login, organization: "org-fixture", expiresAt: 0 };
+      return { accessToken: login, organization: "org-fixture", accountUuid: "user-fixture", expiresAt: 0 };
     },
     send,
     random: (() => { let n = 0; return () => (++n).toString(16).padStart(32, "0"); })(),

@@ -32,6 +32,35 @@ export function isCloudRuntime(value: unknown): value is CloudRuntime { return v
 /** The provider's name in every operator-visible message. */
 export function cloudLabel(runtime: CloudRuntime): string { return runtime === "claude-cloud" ? "Claude Cloud" : "Codex Cloud"; }
 export function cloudEngine(runtime: CloudRuntime): "claude" | "codex" { return runtime === "claude-cloud" ? "claude" : "codex"; }
+/** How a cloud attempt's conversation is named where a local one names its
+ * transcript file: the reader, the open agents, the Stages window and the
+ * phone's screen all address it by this. No file stands behind it. */
+export function cloudConversationPath(pipelineId: string, stageId: string, attempt: number): string { return `cloud:${pipelineId}:${stageId}:${attempt}`; }
+export function isCloudConversationPath(path: string | null | undefined): boolean { return path?.startsWith("cloud:") === true; }
+/** The lane a cloud conversation belongs to, among these: its name starts with the lane's id. */
+export function cloudConversationLane<T extends { id: string }>(path: string, pipelines: readonly T[]): T | null {
+  return pipelines.find((pipeline) => path.startsWith(`cloud:${pipeline.id}:`)) ?? null;
+}
+/** The attempt a conversation of the cloud stands for, as the board names it. */
+export type CloudAttemptRef = {
+  pipelineId: string;
+  stageId: string;
+  /** The engine's own number of the attempt, which the read names. */
+  attempt: number;
+  runtime: CloudRuntime;
+  /** The account that submitted the task, when the record names one. */
+  accountId: string | null;
+  /** The provider's own page of the task. */
+  taskUrl: string | null;
+  /** The stage was given up with nothing saying how the remote turn ended: it may still be running. */
+  unresolved?: true;
+};
+/** Whether the provider may still add steps to a cloud attempt, by the engine's own last observation. */
+export function cloudTurnRunning(pipeline: { closedAt?: string | null }, attempt: Pick<PipelineStageAttempt, "historical" | "completedAt" | "cloud">): boolean {
+  const { cloud } = attempt;
+  return cloud?.phase === "polling" && !pipeline.closedAt && !attempt.historical && !attempt.completedAt
+    && !cloud.save?.completed && (cloud.observed?.state ?? "pending") === "pending";
+}
 /** Shared result projection, including durable records written before fallback was refused. */
 export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: PipelineStageAttempt | null | undefined) {
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"
@@ -68,6 +97,8 @@ export type CloudThreadReference = { threadId: string; turnId: string;
 export type ClaudeSubmission = {
   nonce: string;
   startedAt: number;
+  /** Digest of the user whose login starts the run, beside the organization `environmentPrincipal` names. Saved before that request. */
+  login?: string;
   sessionId?: string;
   sent: string[];
   sending?: { digest: string; token?: string; final?: boolean };
@@ -149,6 +180,25 @@ export type CloudTaskAccess = {
   assertCurrent: () => void;
 };
 
+/** One read of what a hosted session has recorded, newest first. `before` is the
+ * provider's own continuation, opaque to every caller; null reads the newest. */
+export type CloudTranscriptInput = CloudTaskAccess & {
+  /** The login that submitted the task. A different one is refused before the session is read. */
+  environmentPrincipal?: string;
+  /** Claude's own journal: the submitting user, and the tokens its framing left in the session's text. */
+  claudeSubmission?: Pick<ClaudeSubmission, "nonce" | "login">;
+  before: string | null;
+  limit: number;
+};
+export type CloudTranscriptEntry = { id: string; at: string | null; endedAt?: string | null; payload: Record<string, unknown> };
+export type CloudTranscriptPage = {
+  /** Newest first, as the provider lists them. */
+  entries: CloudTranscriptEntry[];
+  before: string | null;
+  /** Removes this login's token, organization and account ids; the values stay in the transport. */
+  scrub: (text: string) => string;
+};
+
 /** A transport owns authenticated, abortable I/O and removes credentials from
  * every returned value/error. Hosted permissions are danger-full-access and
  * approvalPolicy never. The Legacy CLI cannot satisfy model fidelity. */
@@ -169,6 +219,9 @@ export interface CloudStageClient {
   prepareEnvironment?(input: import("@/lib/projects/codexCloudEnvironments").PrepareCloudEnvironmentInput): Promise<import("@/lib/projects/codexCloudEnvironments").CloudEnvironmentPreparation>;
   /** Read-only stages never request/apply a diff. */
   readDiff(input: CloudTaskAccess): Promise<string>;
+  /** One page of the session's steps, for a person who has its window open.
+   * It never resumes, steers or runs anything in the session. */
+  readTranscript?(input: CloudTranscriptInput): Promise<CloudTranscriptPage>;
 }
 
 export function validCloudThreadReference(value: unknown): value is CloudThreadReference {
@@ -251,6 +304,7 @@ export function validClaudeSubmission(value: unknown): value is ClaudeSubmission
   const digest = (value: unknown) => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
   const token = (value: unknown) => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
   return token(row.nonce) && Number.isSafeInteger(row.startedAt) && Number(row.startedAt) >= 0
+    && (row.login === undefined || digest(row.login))
     && (row.sessionId === undefined || typeof row.sessionId === "string" && /^(?:session|cse)_[A-Za-z0-9_-]{1,150}$/.test(row.sessionId))
     && Array.isArray(row.sent) && row.sent.length <= 100 && row.sent.every(digest)
     && (row.sending === undefined || digest(sending.digest) && (sending.token === undefined || token(sending.token)) && (sending.final === undefined || typeof sending.final === "boolean"))

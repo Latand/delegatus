@@ -153,6 +153,11 @@ export interface FileEntry {
       controls resolve and fence ownership again when the operator acts. */
   controlHost?: { conversationId: string; transport: "structured" };
   path: string;
+  /** Set on a conversation that is a cloud stage attempt: no transcript of this
+      machine stands behind it, its `path` only names it, and its steps are read
+      from the provider while it is on screen. Built by the client from the
+      pipeline record; the scanner never writes it. */
+  cloudAttempt?: import("./pipelines/cloudStage").CloudAttemptRef;
   root: ConversationRoot;
   /** Path relative to its root. */
   name: string;

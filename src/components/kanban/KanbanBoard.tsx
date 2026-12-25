@@ -17,7 +17,7 @@ import { suggestTaskIcon } from "@/lib/tasks/taskIconSuggest";
 import { TASK_PRIORITIES, type BoardTask, type TaskColor, type TaskPriority, type TaskStatus, type TaskHold } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 import { MAX_VISIBLE_PATHS } from "@/lib/view/types";
-import { latestAttempt, pipelineStateLabel, stageAsksOperator, stagePromptExtra } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, latestAttempt, pipelineStateLabel, stageAsksOperator, stagePromptExtra } from "@/components/pipelines/pipelineModel";
 import { conversationSourceFile, ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { conversationRefusalText, useConversationPreview } from "@/components/pipelines/useConversationDraft";
 import { openPrototypeReview } from "@/hooks/usePrototypeReview";
@@ -69,6 +69,9 @@ import { assignmentRefFor, browserAssignmentPorts, dismissUnstartedLaunch, dismi
 import { SeatActionWires } from "./SeatActionWires";
 import { allCards, cardAnchors, cardOnScreen, conversationOwners, cssEscape, kanbanFocusIndex, readerArrived, readerShown } from "./kanbanFocus";
 import { closeReader, followPaths, openReader, ReaderMemory, type OpenReader } from "./readerMemory";
+import { cloudConversationFiles } from "@/components/pipelines/cloudConversation";
+import { useStaleCloudPaths } from "@/hooks/cloudReadStatus";
+import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { ReaderPlacement, ReaderPortals, ReaderSlot, StopHostConfirm, type ReaderOwner, type ReaderStop, type ReaderView } from "./KanbanReaders";
 import { kanbanCardsOpenByDefault } from "./cardOpenDefault";
 import { formAnswerTarget, laneState, type CardState } from "./cardState";
@@ -608,11 +611,14 @@ export function KanbanBoard(props: KanbanBoardProps) {
   tasksById.current = new Map(allTasks.map((task) => [task.id, task] as const));
   const effectiveById = useRef(new Map<string, BoardTask>());
   effectiveById.current = new Map(effectiveTasks.map((task) => [task.id, task] as const));
-  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file] as const)), [files]);
+  /* A cloud attempt is one more conversation the readers can show: built from the pipeline record, held beside the scanned files. */
+  const cloudFiles = useMemo(() => cloudConversationFiles(t, pipelines), [t, pipelines]);
+  const conversationFiles = useMemo(() => (cloudFiles.length ? [...files, ...cloudFiles] : files), [files, cloudFiles]);
+  const filesByPath = useMemo(() => new Map(conversationFiles.map((file) => [file.path, file] as const)), [conversationFiles]);
 
   /* ── Readers: conversations open inside cards ────────────────────────── */
   const cards = useMemo(() => allCards(model), [model]);
-  const owners = useMemo(() => conversationOwners(cards, files), [cards, files]);
+  const owners = useMemo(() => conversationOwners(cards, conversationFiles), [cards, conversationFiles]);
   const anchors = useMemo(() => cardAnchors(cards, owners), [cards, owners]);
   const [placement] = useState(() => new ReaderPlacement());
   /* The agent window (docs/design/agent-window.md): every conversation opened
@@ -657,6 +663,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
     if (!key || isStageDraftAgent(key)) return;
     const file = files.find((entry) => conversationIdentity(entry) === key);
     const path = file?.path ?? openReadersRef.current.find((reader) => reader.key === key)?.path;
+    /* A cloud conversation wrote no address to take back. */
+    if (isCloudConversationPath(path)) return;
     const closed = file ?? (path ? ({ path } as FileEntry) : null);
     if (!closed) return;
     if (props.onReaderClosed) props.onReaderClosed(closed);
@@ -674,7 +682,7 @@ export function KanbanBoard(props: KanbanBoardProps) {
     focusAfterWindow("[data-open-agents-pill]");
   }, [readerClosed, setWindow, focusAfterWindow]);
   const parkRef = useCallback((park: HTMLDivElement | null) => placement.setPark(park), [placement]);
-  const filesByIdentity = useMemo(() => new Map(files.map((file) => [conversationIdentity(file), file] as const)), [files]);
+  const filesByIdentity = useMemo(() => new Map(conversationFiles.map((file) => [conversationIdentity(file), file] as const)), [conversationFiles]);
   /* A conversation that has left this board's files keeps its reader mounted
      on the file it was last seen as, so nothing typed into it is lost. */
   const lastSeenFiles = useRef(new Map<string, FileEntry>());
@@ -698,7 +706,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
     return pipeline.stages.map((stage) => {
       const key = stageDraftKey(pipeline.id, stage.id);
       const shown = shownAttempt(pipeline, stage.id, paneAttempts.get(key) ?? null);
-      const file = shown ? (shown.agentPath ? filesByPath.get(shown.agentPath) : undefined) ?? (shown.conversationId ? filesByConversation.get(shown.conversationId) : undefined) ?? null : null;
+      const target = attemptConversation(pipeline, stage.id, shown);
+      const file = shown ? (target?.agentPath ? filesByPath.get(target.agentPath) : undefined) ?? (shown.conversationId ? filesByConversation.get(shown.conversationId) : undefined) ?? null : null;
       /* One stage is selected at a time, and only its pane mounts a conversation. */
       return { stage, attempts: operationalAttempts(pipeline, stage.id), shown, file, readerKey: file && stage.id === sheet?.selected ? conversationIdentity(file) : null };
     });
@@ -761,7 +770,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const [closing, setClosing] = useState<{ key: string; close: () => void } | null>(null);
   /* The agents open on the board, for the agent window's list: the
      conversations, then the waiting stages' first messages. */
-  const openConversations = useMemo(() => openAgents(t, readerViews, openReaders, props.now), [t, readerViews, openReaders, props.now]);
+  const staleCloud = useStaleCloudPaths();
+  const openConversations = useMemo(() => openAgents(t, readerViews, openReaders, props.now, staleCloud), [t, readerViews, openReaders, props.now, staleCloud]);
   const shownDrafts = useMemo(() => [...openDrafts].flatMap(([key, entry]) => {
     const found = draftStageOf(cards, cardsById, entry);
     return found ? [{ key, ...found }] : [];
@@ -840,7 +850,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const readerPaths = useMemo(() => openReaders.map((reader) => filesByIdentity.get(reader.key)?.path ?? reader.path).join("\n"), [openReaders, filesByIdentity]);
   const readersChanged = useStableCallback((paths: readonly string[]) => props.onReadersChange?.(paths));
   useLayoutEffect(() => {
-    readersChanged(readerPaths ? readerPaths.split("\n") : []);
+    /* The page holds these transcripts in its catalog; a cloud conversation has none to hold. */
+    readersChanged(readerPaths ? readerPaths.split("\n").filter((path) => !isCloudConversationPath(path)) : []);
   }, [readerPaths, readersChanged]);
   /* The cards mark the agents open from them; none of them hosts one. */
   const readerKeysByCard = useMemo(() => {
@@ -1924,6 +1935,12 @@ export function KanbanBoard(props: KanbanBoardProps) {
     const task = card?.task ?? null;
     const ref = task ? assignmentRefFor(task, view.file) : null;
     const name = conversationName(view);
+    /* A cloud attempt's conversation: the provider's own page is all the menu can offer. */
+    const taskUrl = view.file.cloudAttempt?.taskUrl;
+    if (view.file.cloudAttempt) return taskUrl ? {
+      label: t("kanban.readerActions"),
+      items: [{ type: "item", id: "openCloudTask", label: t("pipelineStage.openCloudTask"), onSelect: () => { window.open(taskUrl, "_blank", "noopener,noreferrer"); } }],
+    } : null;
     return {
       label: t("kanban.readerActions"),
       items: [
@@ -2277,6 +2294,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const openRecorded = useCallback((conversation: { path: string | null; conversationId: string | null }) => {
     const file = (conversation.path ? filesByPath.get(conversation.path) : undefined)
       ?? (conversation.conversationId ? files.find((entry) => entry.conversationId === conversation.conversationId) : undefined);
+    /* A cloud attempt the record no longer lists has no conversation to open, and no address either. */
+    if (!file && isCloudConversationPath(conversation.path)) return;
     if (file) {
       openReaderFor(file);
       return;
@@ -2292,7 +2311,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   const openStage = useCallback((pipeline: Pipeline, stage: PipelineStage, cardId?: string) => {
     const attempt = latestAttempt(pipeline, stage.id);
     if (attempt) {
-      openRecorded({ path: attempt.agentPath, conversationId: attempt.conversationId });
+      const target = attemptConversation(pipeline, stage.id, attempt);
+      if (target) openRecorded({ path: target.agentPath, conversationId: target.conversationId });
       return;
     }
     if (!cardId || !stageDraftable(pipeline, stage.id)) return;
@@ -2355,7 +2375,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
       const draft = stageDrafts.get(stageDraftKey(pipeline.id, stage.id));
       if (stageNotStarted(pipeline, stage.id) || (draft && draftOutcome(pipeline, stage.id, draft) !== "included")) continue;
       const attempt = latestAttempt(pipeline, stage.id);
-      const file = attempt ? (attempt.agentPath ? filesByPath.get(attempt.agentPath) : undefined) ?? (attempt.conversationId ? filesByConversation.get(attempt.conversationId) : undefined) : undefined;
+      const target = attemptConversation(pipeline, stage.id, attempt);
+      const file = attempt ? (target?.agentPath ? filesByPath.get(target.agentPath) : undefined) ?? (attempt.conversationId ? filesByConversation.get(attempt.conversationId) : undefined) : undefined;
       /* The attempt's conversation is not on the board yet: the draft waits for it. */
       if (!file) continue;
       promoted.push(file);
@@ -2786,7 +2807,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [menu]);
-  const focusedPath = focusedView?.file.path ?? null;
+  /* Presence names transcripts of this machine; a cloud conversation is none. */
+  const focusedPath = focusedView && !focusedView.file.cloudAttempt ? focusedView.file.path : null;
   /* The bus drops a report that reproduces the current slice, which is what the
      `presenceSignature` memo used to spare this effect; the measurement calls
      straight into it now, so the dedupe stays where it always was. */
@@ -3229,9 +3251,8 @@ export function KanbanBoard(props: KanbanBoardProps) {
   /* The first message the window's reader shows, and the conversation a draft its stage did not take can open. */
   const shownDraft = isStageDraftAgent(shown) ? shownDrafts.find((entry) => entry.key === shown) ?? null : null;
   const shownDraftAttempt = shownDraft ? latestAttempt(shownDraft.pipeline, shownDraft.stage.id) : null;
-  const shownDraftRecorded = shownDraftAttempt && (shownDraftAttempt.agentPath || shownDraftAttempt.conversationId)
-    ? { path: shownDraftAttempt.agentPath, conversationId: shownDraftAttempt.conversationId }
-    : null;
+  const shownDraftTarget = shownDraft ? attemptConversation(shownDraft.pipeline, shownDraft.stage.id, shownDraftAttempt) : null;
+  const shownDraftRecorded = shownDraftTarget ? { path: shownDraftTarget.agentPath, conversationId: shownDraftTarget.conversationId } : null;
   const sheetView = sheet && sheetSummary ? (
     <StagesSheet
       key={`${sheet.cardId}|${sheet.pipelineId}`}

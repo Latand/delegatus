@@ -3806,62 +3806,282 @@ describe("a stage the controller moved off Codex says who moved it and why", () 
   }, 300_000);
 });
 
-describe("Cloud stage task link", () => {
-  browserTest("a stage that ran in the cloud opens its cloud task from its pane, and a stage that moved local offers none, in both languages and themes", async () => {
-    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-task-link");
+describe("a cloud agent beside a local one", () => {
+  /*
+   * One builder lane with the same role, state, account and steps, run here and
+   * run in the cloud. The steps are a provider's rows put through the route's own
+   * converter; the local read answers the same lines. Frames of the agent window,
+   * the Stages pane, the phone's conversation screen and the phone's pipeline
+   * screen, side by side, local on the left; and the states only a cloud
+   * conversation has. Readings and frames go
+   * to $LLV_EVIDENCE_DIR/cloud-pair.
+   */
+  const OPENED = new Date("2026-11-01T12:00:00Z");
+  const at = (second: number) => new Date(OPENED.getTime() - 240_000 + second * 1_000).toISOString();
+  type Row = Record<string, unknown>;
+  const claudeRows = (finished: boolean): Row[] => [
+    { type: "user", message: { role: "user", content: "Input part 1/1\n\nBuild the export of finished lanes. Keep the old column order and add a test for an empty lane." } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "I'll read how lanes are listed today, then add the export beside it." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "grep -rn \"listLanes\" src/lib", description: "Find the lane list" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "src/lib/lanes.ts:41:export function listLanes(\nsrc/lib/board.ts:12:import { listLanes } from \"./lanes\"" }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "The export skips lanes that are still open. Next I'm running its test." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "bun test src/lib/export.test.ts" } }] } },
+    ...(finished ? [
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c3", content: "6 pass\n0 fail" }] } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "All six tests pass." }] } },
+    ] : []),
+  ];
+  const codexRows = (): Row[] => [
+    { type: "userMessage", id: "i0", content: [{ type: "text", text: "Build the export of finished lanes. Keep the old column order." }] },
+    { type: "agentMessage", id: "i2", text: "I'll check the filter first, then the empty lane." },
+    { type: "commandExecution", id: "i3", command: "bun test src/lib/export.test.ts", cwd: "/workspace/project", status: "completed", exitCode: 0, durationMs: 4_100, commandActions: [], aggregatedOutput: "6 pass\n0 fail" },
+    { type: "agentMessage", id: "i4", text: "The filter keeps finished lanes only." },
+  ];
+
+  browserTest("the agent window, the Stages pane and both phone screens draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-pair");
     fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
-      server.stop(); sockets.close(); throw error;
+    const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
+    const stepsOf = async (runtime: "claude-cloud" | "codex-cloud", list: readonly Row[]) => transcriptSteps(runtime, {
+      entries: list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse(), before: null, scrub: (value) => value,
+    });
+    const read = { mode: "ok" as "ok" | "late" | "refused" | "silent", asked: 0, rows: claudeRows(false) as Row[], runtime: "claude-cloud" as "claude-cloud" | "codex-cloud" };
+    const steps = async () => stepsOf(read.runtime, read.mode === "silent" ? read.rows.slice(0, 1) : read.rows);
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        const data = (await steps()).flatMap((step) => step.lines).join("\n") + "\n";
+        const size = new TextEncoder().encode(data).length;
+        return Response.json({ chunks: Object.fromEntries(reqs.map((req) => [req.id, req.path === "/repo/pair-build.jsonl"
+          ? { data: req.offset >= size ? "" : data, start: 0, offset: size, size } : { data: "", start: 0, offset: 0, size: 0 }])) });
+      },
+      "/api/pipelines/lane-cloud-pair/transcript": async () => {
+        read.asked += 1;
+        if (read.mode === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
+        if (read.mode === "late" && read.asked > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
+        const page = await steps();
+        return Response.json({ steps: page, before: null, live: true });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH).catch(error => {
+      server.stop(); throw error;
     });
     const failures: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
-        const key = `${lang}-${theme}-${width}`;
-        const word = lang === "uk" ? "Відкрити хмарну задачу" : "Open cloud task";
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stage-place`, { width, height: 1000 }, theme, lang, "reduce", false);
-        try {
-          await page.click(`${card("t-stage-place")} [data-graph-toggle]`);
-          const link = page.locator('.gsheet .pane[data-stage="implement"] a[data-open-cloud="implement"]');
-          await link.waitFor({ timeout: 10_000 });
-          await link.scrollIntoViewIfNeeded();
-          const read = await link.evaluate((element) => {
-            const pane = element.closest(".pane")!.getBoundingClientRect();
-            const range = document.createRange();
-            range.selectNodeContents(element);
-            const text = range.getBoundingClientRect(), box = element.getBoundingClientRect();
-            return {
-              text: (element as HTMLElement).innerText.trim(), href: element.getAttribute("href"), target: element.getAttribute("target"), rel: element.getAttribute("rel"),
-              aria: element.getAttribute("aria-label"), height: box.height,
-              inside: text.left >= pane.left && text.right <= pane.right && text.top >= pane.top && text.bottom <= pane.bottom && text.bottom <= innerHeight && text.right <= innerWidth,
-              conversationButton: !!element.closest(".pane")!.querySelector("[data-open-conversation]"),
-            };
-          });
-          if (read.text !== word) failures.push(`${key} text «${read.text}»`);
-          if (read.href !== "https://example.com/cloud/tasks/task_7f3a9c21" || read.target !== "_blank" || !read.rel?.includes("noopener")) failures.push(`${key} link ${JSON.stringify(read)}`);
-          if (!/implement/i.test(read.aria ?? "")) failures.push(`${key} aria «${read.aria}»`);
-          if (read.height < 28) failures.push(`${key} target ${read.height}px`);
-          if (!read.inside) failures.push(`${key} the label leaves its pane`);
-          if (read.conversationButton) failures.push(`${key} a cloud stage also draws a conversation button`);
-          /* The stage that moved to this machine has no cloud task to open. */
-          const review = await page.locator('.gsheet .pane[data-stage="review"] [data-open-cloud]').count();
-          if (review !== 0) failures.push(`${key} the moved-local stage offers a cloud link`);
-          await page.screenshot({ path: path.join(out, `${key}-pane.png`) });
-          /* Opening it asks the browser for a new tab and leaves the board where it is. */
-          const popup = context.waitForEvent("page", { timeout: 5_000 }).catch(() => null);
-          await page.route("https://example.com/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>cloud task</title>" }));
-          await link.click();
-          const opened = await popup;
-          if (!opened) failures.push(`${key} the link opened no tab`);
-          else { if (!opened.url().startsWith("https://example.com/cloud/tasks/task_7f3a9c21")) failures.push(`${key} opened ${opened.url()}`); await opened.close(); }
-          if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
-        } finally { await context.close(); }
+    const readings: Record<string, unknown> = {};
+    type Surface = "window" | "stages" | "phone" | "phone-pipeline";
+    const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number, more = "") => {
+      const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}${more}`;
+      const phone = surface === "phone" || surface === "phone-pipeline";
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${query}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2, OPENED);
+      const target = phone ? '[data-phone-card="task:t-cloud-pair"]' : '.card[data-id="task:t-cloud-pair"]';
+      await page.locator(target).waitFor({ timeout: 20_000 });
+      if (surface === "window") await page.click(`${target} [data-stage="implement"]`);
+      else if (surface === "stages") await page.click(`${target} [data-open-stages]`);
+      else if (surface === "phone-pipeline") {
+        /* The card opens its task, and the task's lane ⋯ offers the pipeline screen. */
+        await page.locator(target).click();
+        /* A finished lane is folded under «1 completed». */
+        await page.locator('[data-mobile2-screen="task"] [data-phone-task-lanes]').waitFor();
+        const lane = page.locator('[data-phone-task-lane="lane-cloud-pair"]');
+        if (!await lane.count()) await page.locator("[data-phone-task-ended]").click();
+        await lane.locator("[data-pipeline-menu]").click();
+        await page.locator('[data-phone-task-lane-action="open-pipeline"]').click();
+      } else {
+        /* A running lane's pill opens the agent from the card; a finished lane's card opens the task, where the same lane stands. */
+        const pill = page.locator(`${target} [data-stage-open="implement"]`);
+        if (await pill.count()) await pill.click();
+        else {
+          await page.locator(target).click();
+          /* The task screen's own chronology opens the conversation of an attempt that has ended. */
+          await page.locator("button.chronology-open").first().click();
+        }
       }
-    } finally { await browser.close(); server.stop(); sockets.close(); }
+      const root = surface === "window" ? ".agent-window" : surface === "stages" ? '.gsheet .pane[data-stage="implement"]'
+        : surface === "phone-pipeline" ? '[data-mobile2-pipeline-body] .pane[data-stage="implement"]' : '[data-testid="mobile-chat-shell"]';
+      await page.locator(`${root} [data-feed-key], ${root} [data-feed-notice]`).first().waitFor({ timeout: 20_000 });
+      await page.waitForTimeout(400);
+      return { context, page, pageErrors, root };
+    };
+    /** What a person can read in the header and whether the reader has a composer. */
+    const measure = async (page: Page, surface: Surface) => page.evaluate((surface) => {
+      const pane = document.querySelector('[data-mobile2-pipeline-body] .pane[data-stage="implement"]');
+      /* The phone's pipeline screen draws no reader header: the pane above the conversation stands for it. */
+      const header = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector("[data-mobile2-chat-title]")!
+        : document.querySelector(surface === "window" ? ".agent-window .conv-head" : '.gsheet .pane[data-stage="implement"] .conv-head')!;
+      const reader = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector('[data-testid="mobile-chat-shell"]')!
+        : document.querySelector(surface === "window" ? ".agent-window" : '.gsheet .pane[data-stage="implement"]')!;
+      const label = header.querySelector<HTMLElement>("[data-cloud-label]");
+      const whole = (element: HTMLElement | null) => {
+        if (!element) return null;
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const box = range.getBoundingClientRect();
+        /* Clipped by an ancestor that hides overflow is not read. */
+        let clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.overflowX === "hidden" || style.overflowX === "clip" || style.overflowY === "hidden" || style.overflowY === "clip") {
+            const own = node.getBoundingClientRect();
+            clip = { left: Math.max(clip.left, own.left), top: Math.max(clip.top, own.top), right: Math.min(clip.right, own.right), bottom: Math.min(clip.bottom, own.bottom) };
+          }
+        }
+        return box.width > 0 && box.left >= clip.left - 0.5 && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5;
+      };
+      const copy = header.cloneNode(true) as HTMLElement;
+      copy.querySelector("[data-cloud-label]")?.remove();
+      if (surface === "phone-pipeline") copy.querySelector(".pane-conv")?.remove();
+      /* The phone's header by its lines: the glyph may cost it neither height nor a cell of the second line. A cell
+         of the run that wrapped out of sight stands below the run's one line. */
+      const cell = (selector: string) => {
+        const element = header.querySelector<HTMLElement>(selector);
+        if (!element) return null;
+        const run = header.querySelector("[data-mobile2-chat-state]")!.parentElement!.getBoundingClientRect();
+        const box = element.getBoundingClientRect();
+        return (box.top + box.bottom) / 2 < run.bottom && box.right <= run.right + 0.5;
+      };
+      const glyph = label?.querySelector("svg")?.getBoundingClientRect();
+      return {
+        phone: surface === "phone" ? {
+          height: header.getBoundingClientRect().height,
+          bar: document.querySelector("[data-mobile2-bar]")!.getBoundingClientRect().height,
+          rows: [...header.children].map((row) => row.getBoundingClientRect().height),
+          state: cell("[data-mobile2-chat-state]"),
+          model: cell("[data-mobile2-chat-model]"),
+          stage: cell("[data-mobile2-chat-stage]"),
+          modelText: header.querySelector<HTMLElement>("[data-mobile2-chat-model]")?.innerText ?? null,
+          glyph: glyph ? { width: glyph.width, height: glyph.height, sameLine: Math.abs((glyph.top + glyph.bottom) - (header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().top + header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().bottom)) / 2 } : null,
+          title: label?.getAttribute("title") ?? null,
+          text: label?.textContent ?? null,
+        } : null,
+        header: (header as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
+        withoutLabel: (copy.textContent ?? "").replace(/\s+/g, " ").trim(),
+        /* The phone's header draws the glyph alone, under the same words. */
+        label: label ? label.getAttribute("aria-label") ?? label.innerText.trim() : null,
+        labelWhole: whole(label),
+        composer: reader.querySelector("textarea") !== null,
+        notice: reader.querySelector<HTMLElement>("[data-feed-notice]")?.innerText ?? null,
+        running: reader.querySelectorAll("[data-live-tail-pill], [data-turn-status]").length,
+        feed: (reader.querySelector<HTMLElement>("[data-log-feed-scroller]")?.innerText ?? "").replace(/\s+/g, " ").trim(),
+      };
+    }, surface);
+    const compose = async (name: string, left: Buffer, right: Buffer) => {
+      const [a, b] = await Promise.all([sharp(left).metadata(), sharp(right).metadata()]);
+      await sharp({ create: { width: a.width! + b.width! + 24, height: Math.max(a.height!, b.height!), channels: 3, background: "#ff00ff" } })
+        .composite([{ input: left, left: 0, top: 0 }, { input: right, left: a.width! + 24, top: 0 }]).png().toFile(path.join(out, `${name}.png`));
+    };
+    try {
+      for (const runtime of ["claude-cloud", "codex-cloud"] as const) for (const state of runtime === "claude-cloud" ? ["running", "finished", "failed"] as const : ["running"] as const) {
+        read.runtime = runtime;
+        read.rows = runtime === "claude-cloud" ? claudeRows(state === "finished") : codexRows();
+        const matrix = (runtime === "claude-cloud" && state === "running" ? (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)) : [["en", "light"], ["uk", "dark"]] as const);
+        for (const [lang, theme] of matrix) for (const [surface, width, more] of [["window", 1440, ""], ["window", 768, ""], ["stages", 1440, ""], ["phone", 360, ""], ["phone", 390, ""],
+          ["phone", 360, "&long=1"], ["phone", 390, "&long=1"], ["phone-pipeline", 320, ""], ["phone-pipeline", 360, ""], ["phone-pipeline", 390, ""], ["phone-pipeline", 430, ""]] as const) {
+          if ((width === 768 || surface === "phone-pipeline" && width !== 390) && !(runtime === "claude-cloud" && state === "running")) continue;
+          const key = `${runtime}-${state}-${surface}-${width}-${lang}-${theme}${more ? "-long" : ""}`;
+          const shots: Buffer[] = [];
+          const seen: Record<string, Awaited<ReturnType<typeof measure>>> = {};
+          for (const side of ["local", "cloud"] as const) {
+            read.mode = "ok"; read.asked = 0;
+            const { context, page, pageErrors, root } = await open(surface, side, state, lang, theme, width, more);
+            try {
+              seen[side] = await measure(page, surface);
+              shots.push(await (surface === "phone" || surface === "phone-pipeline" ? page.screenshot() : page.locator(root).screenshot()));
+              /* The phone's ⋯ holds what leads elsewhere and the provider's page, and no control that cannot work. */
+              if (surface === "phone" && side === "cloud" && state === "running" && theme === "light") {
+                await page.click('[data-mobile2-open="menu"]');
+                await page.locator("[data-mobile2-chat-menu]").waitFor();
+                const rows = await page.locator("[data-mobile2-chat-menu] [data-mobile2-menu-row]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-mobile2-menu-row")));
+                await page.screenshot({ path: path.join(out, `${key}-cloud-menu.png`) });
+                if (!rows.includes("cloud-task") || rows.some((row) => ["stop", "compact", "recheck", "rename", "crown", "handoff", "host", "terminal", "close"].includes(row ?? ""))) failures.push(`${key} menu rows ${rows.join(",")}`);
+              }
+              if (pageErrors.length) failures.push(`${key} ${side} page errors: ${pageErrors.join("; ")}`);
+            } finally { await context.close(); }
+          }
+          await compose(key, shots[0]!, shots[1]!);
+          const { local, cloud } = seen as { local: Awaited<ReturnType<typeof measure>>; cloud: Awaited<ReturnType<typeof measure>> };
+          readings[key] = seen;
+          if (local.label !== null) failures.push(`${key} the local header wears the cloud label`);
+          if (cloud.label !== translate(lang, "kanban.identity.inCloud")) failures.push(`${key} label «${cloud.label}»`);
+          if (!cloud.labelWhole) failures.push(`${key} the cloud label is cut or off screen: ${cloud.header}`);
+          if (surface === "phone") {
+            const a = local.phone!, b = cloud.phone!, name = translate(lang, "kanban.identity.inCloud");
+            if (a.height !== b.height || a.bar !== b.bar || a.rows.join() !== b.rows.join()) failures.push(`${key} header height ${a.height}/${b.height}, bar ${a.bar}/${b.bar}, rows ${a.rows.join()}/${b.rows.join()}`);
+            if (b.rows.length !== 2) failures.push(`${key} ${b.rows.length} header rows`);
+            if (b.text !== "" || b.title !== name) failures.push(`${key} the glyph has text «${b.text}» or title «${b.title}»`);
+            if (b.glyph?.width !== 12 || b.glyph.height !== 12 || b.glyph.sameLine > 1) failures.push(`${key} glyph ${JSON.stringify(b.glyph)}`);
+            if (a.state !== b.state || a.model !== b.model || a.stage !== b.stage) failures.push(`${key} second line state/model/stage ${a.state}/${a.model}/${a.stage} → ${b.state}/${b.model}/${b.stage}`);
+          }
+          if (local.withoutLabel !== cloud.withoutLabel) failures.push(`${key} header differs: «${local.withoutLabel}» / «${cloud.withoutLabel}»`);
+          /* The pipeline screen's pane takes an answer only where a stage asks for one, so it may hold no composer. */
+          if (surface !== "phone-pipeline" && !local.composer) failures.push(`${key} the local reader has no composer`);
+          if (cloud.composer) failures.push(`${key} the cloud reader has a composer`);
+          if (local.running !== cloud.running) failures.push(`${key} live marks ${local.running}/${cloud.running}`);
+          if (cloud.notice !== null) failures.push(`${key} a healthy read says «${cloud.notice}»`);
+          if (local.feed !== cloud.feed) failures.push(`${key} feed differs: «${local.feed.slice(0, 200)}» / «${cloud.feed.slice(0, 200)}»`);
+        }
+      }
+      /* Opened from the phone's Overview, a cloud agent stays through a reload as a local one does. */
+      for (const [lang, theme] of [["en", "light"], ["uk", "dark"]] as const) {
+        read.mode = "ok"; read.asked = 0; read.runtime = "claude-cloud"; read.rows = claudeRows(false);
+        const shots: Buffer[] = [];
+        const switchers: Buffer[] = [];
+        const headers: string[] = [];
+        for (const side of ["local", "cloud"] as const) {
+          const { context, page, pageErrors } = await open("phone", side, "running", lang, theme, 390, "&railview=overview");
+          try {
+            await page.reload();
+            await page.locator('[data-testid="mobile-chat-shell"] [data-feed-key]').first().waitFor({ timeout: 20_000 });
+            await page.waitForTimeout(1_000);
+            const key = `reload-overview-phone-390-${lang}-${theme} ${side}`;
+            if ((await page.locator("body").innerText()).includes(translate(lang, "viewer.staleFocusEntry"))) failures.push(`${key} says the conversation is gone`);
+            if (decodeURIComponent(page.url()).includes("cloud:")) failures.push(`${key} address ${page.url()}`);
+            headers.push((await measure(page, "phone")).withoutLabel);
+            shots.push(await page.screenshot());
+            /* The switcher lists the conversation on screen, local or cloud. */
+            await page.click('[data-mobile2-open="switch"]');
+            await page.locator('[data-mobile2-sheet="switch"] [aria-current="true"]').waitFor({ timeout: 10_000 });
+            switchers.push(await page.screenshot());
+            if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+          } finally { await context.close(); }
+        }
+        await compose(`reload-overview-phone-390-${lang}-${theme}`, shots[0]!, shots[1]!);
+        await compose(`reload-overview-switcher-390-${lang}-${theme}`, switchers[0]!, switchers[1]!);
+        if (headers[0] !== headers[1]) failures.push(`reload-overview-phone-390-${lang}-${theme} header differs: «${headers[0]}» / «${headers[1]}»`);
+      }
+      /* What only a cloud conversation has: late, refused, silent and failed. */
+      for (const [mode, state, runtime] of [["late", "running", "claude-cloud"], ["refused", "running", "claude-cloud"], ["silent", "running", "codex-cloud"], ["ok", "failed", "claude-cloud"],
+        ["ok", "unresolved", "codex-cloud"], ["refused", "saving", "codex-cloud"]] as const)
+        for (const [lang, theme] of (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)))
+          for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
+            const key = `state-${mode === "ok" ? state : state === "running" ? mode : `${mode}-${state}`}-${surface}-${width}-${lang}-${theme}`;
+            read.mode = mode; read.asked = 0; read.runtime = runtime; read.rows = runtime === "claude-cloud" ? claudeRows(false) : codexRows();
+            const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
+            try {
+              if (mode === "late") await page.locator(`${root} [data-feed-notice="rate_limited"]`).waitFor({ timeout: 20_000 });
+              const seen = await measure(page, surface);
+              readings[key] = seen;
+              await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
+              if (mode === "late" && (!seen.notice || seen.running)) failures.push(`${key} late steps shown as live: ${seen.running} «${seen.notice}»`);
+              if (mode === "refused" && seen.notice !== translate(lang, "cloudConversation.loginChanged")) failures.push(`${key} notice «${seen.notice}»`);
+              /* A turn whose end is unknown is not said to have stopped or finished. */
+              /* The Stages pane's own head names the stage's state; the reader under it draws none. */
+              if (state === "unresolved" && surface !== "stages" && surface !== "phone-pipeline" && !seen.header.includes(translate(lang, surface === "phone" ? "mobile2.chat.stateWaiting" : "orchPanel.badgeWaiting", { age: "" }).replace(/\s*·\s*$/, ""))) failures.push(`${key} header «${seen.header}»`);
+              /* With no age to tell, no separator stands before nothing. */
+              if (state === "saving" && surface === "phone" && /·\s*(·|$)/.test(await page.locator("[data-mobile2-chat-state]").innerText())) failures.push(`${key} dangling separator`);
+              if (mode === "silent" && !seen.notice?.includes(translate(lang, "kanban.identity.codexCloud"))) failures.push(`${key} notice «${seen.notice}»`);
+              if (state === "failed" && seen.running) failures.push(`${key} a failed stage is drawn as running`);
+              if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);
+              if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+            } finally { await context.close(); }
+          }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ failures, readings }, null, 2));
+      await browser.close(); server.stop();
+    }
     expect(failures).toEqual([]);
-  }, 300_000);
+  }, 1_800_000);
 });
 
 describe("legacy review follow-up navigation", () => {

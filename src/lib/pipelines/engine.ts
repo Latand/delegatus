@@ -12051,7 +12051,9 @@ function startCloudStageJob(pipeline: Pipeline, stage: PipelineStage, attempt: P
           environmentId: cloud.environmentId, branch: cloud.branch, headSha: cloud.headSha, account, signal: abort.signal, assertCurrent };
         const observed = await performanceSpans.wait("controller.job-wait", () => boundedCloudCall(() => { assertCurrent(); return client.poll(access); }, abort.signal));
         assertCurrent();
-        if (runtime === "codex-cloud") cloud.observed = { state: observed.state, at: ports.now() };
+        // Kept for both providers: a turn that completed and whose stage then
+        // failed must not read later as one that stopped or may still run.
+        cloud.observed = { state: observed.state, at: ports.now() };
         cloud.model = observed.model ?? cloud.model;
         if (cloud.model && !modelMatches(cloud.model)) throw new Error(`${label} task model differs from the explicit stage model`);
         // Save the finished turn's diff before anything else can refuse: the

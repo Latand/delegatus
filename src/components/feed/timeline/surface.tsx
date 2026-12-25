@@ -15,6 +15,10 @@ export interface TimelineSurface {
   engine: FeedEngine;
   /** Relative links of the conversation resolve from here. */
   cwd: string | null;
+  /** The steps are only as of an earlier read, with nothing newer known: one
+      that had not ended then is drawn still and in the past tense, because
+      nobody can say that it runs now. */
+  stale?: boolean;
   /** The reader opened or closed steps; `keys` are `b:<call>` for a folded
       block's own calls and `d:<call>` for one call's input and output. */
   toggle: (keys: readonly string[], open: boolean) => void;

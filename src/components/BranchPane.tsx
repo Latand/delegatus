@@ -31,6 +31,7 @@ import { HintScope } from "./Hint";
 import { conversationSpeech } from "./feed/conversationSpeech";
 import { SpeakButton } from "./feed/SpeakButton";
 import { LogFeed } from "./LogFeed";
+import { CloudFeed } from "./pipelines/CloudFeed";
 import { paneState, type PaneState } from "./paneState";
 import { CtxChip, GoalChip, PlanChip } from "./PlanChip";
 import { SessionTitle } from "./session/SessionTitle";
@@ -220,7 +221,8 @@ export function BranchPane(props: Props) {
 }
 
 function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: hideComposer, readOnly: requestedReadOnly = false, banner, headerActions, onToggleExpand, expanded, dormant, autoEditToken, showFavorite, onSpawnRetry, relatedTasks, onOpenTask, titleOverride, composerMount, chrome, composerPrimary, composerPlaceholder, chromeInMenu }: Props) {
-  const readOnly = requestedReadOnly || file.engine === "opencode";
+  /* A cloud attempt takes nothing from here: no composer, no host control, no rename or delete. */
+  const readOnly = requestedReadOnly || file.engine === "opencode" || Boolean(file.cloudAttempt);
   const neverStarted = file.path.startsWith("spawn:") && file.spawn?.state === "failed";
   const noComposer = hideComposer || readOnly;
   const { t } = useLocale();
@@ -250,7 +252,7 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
      conversation is never messaged through the legacy pane-bound delivery
      path (finding 1). */
   const { caps, runtime } = useAgentCapabilities(file);
-  const retiredOrchestrator = useRetiredOrchestrator(file, !dormant && !neverStarted);
+  const retiredOrchestrator = useRetiredOrchestrator(file, !dormant && !neverStarted && !file.cloudAttempt);
   /* `useAgentCapabilities` resolves the card once for every consumer below:
      header, strip, and composer must never tell three liveness stories. */
   const deadHost = !retiredOrchestrator && caps.surface === "dead";
@@ -527,20 +529,24 @@ function BranchPaneBody({ file, tasks, isRoot, onClose, dragHandle, noComposer: 
         <div data-conversation-body="" className="flex min-h-0 min-w-0 flex-1 flex-col">
           <MigrationDivider predecessorLabel={file.predecessorLabel} />
           <div data-composer-yields="" className="flex min-h-0 min-w-0 flex-1 flex-col">
-            <LogFeed
-              readOnly={readOnly}
-              file={file}
-              showSvc={false}
-              lineFilter=""
-              onStatus={noop}
-              paused={feedPaused}
-              follow
-              setFollow={noop}
-              compact
-              sendBlockedReason={retiredOrchestrator ? sendBlockedReason : null}
-              onLaunchRetry={!readOnly && onSpawnRetry && file.spawn ? () => onSpawnRetry(file) : undefined}
-              stepsMount={stepsMount}
-            />
+            {file.cloudAttempt ? (
+              <CloudFeed file={file} pane={paneRef} stepsMount={stepsMount} />
+            ) : (
+              <LogFeed
+                readOnly={readOnly}
+                file={file}
+                showSvc={false}
+                lineFilter=""
+                onStatus={noop}
+                paused={feedPaused}
+                follow
+                setFollow={noop}
+                compact
+                sendBlockedReason={retiredOrchestrator ? sendBlockedReason : null}
+                onLaunchRetry={!readOnly && onSpawnRetry && file.spawn ? () => onSpawnRetry(file) : undefined}
+                stepsMount={stepsMount}
+              />
+            )}
           </div>
           {/* Unified control strip (issue #241), for a pane with no composer —
               a `noComposer` review round still needs Stop. Where the composer
