@@ -133,8 +133,10 @@ the cause, and the receipt is kept, so the approval resumes where it stopped.
 The last two resume on the first visit after fifteen minutes: a stage's, or the
 background validation a day later. A resumed approval has one try, and a failure
 publishes the same version again within that visit. A version that could not be
-read back is published on the next visit. One that stays unreadable keeps the
-ordinary three tries and the cooldown.
+read back is published on the next visit, two seconds later. When the window was
+over by then, that reading gets a window of its own, in which the failed reading is
+the first try, so the background worker makes the next visit without a new demand.
+A version that stays unreadable keeps the ordinary three tries and the cooldown.
 
 A failed read of the repository's files, or a provider that cannot be reached at
 all, says nothing about the approval and never uses up its last try. It is retried
@@ -290,7 +292,7 @@ was lost is recognised by its saved name.
 
 A window opens with the row, with a changed sign-in or choice, when the
 configuration is retired, after a cooldown, when a published row stops being
-ready, and once for the root setup alone when it takes the place of a full
+ready, for reading a ready version back after a window that is over, and once for the root setup alone when it takes the place of a full
 script whose approval failed beside a ready version. A failed approval, a lost reply, a replaced draft, a changed script and a
 version that turns ready all continue the open window.
 

@@ -429,7 +429,7 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
   /** Whether the receipt's script is not the one to approve now. Set, like
    * `keepReady`, once the declarations and the provider can both be read. */
   let superseded: (() => boolean) | undefined;
-  let configurationRead = false, operationRead = false;
+  let keepable = false, operationRead = false;
   const expired = () => saved.state !== "ready" && (saved.deadlineAt <= now() || saved.retries >= 3);
   const lapsed = () => new CloudEnvironmentError(saved.setup.approvalRequired ? "setup_unverified" : "setup_deadline_exceeded");
   try {
@@ -570,12 +570,13 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       guard(); return blocks;
     };
     const consider = async (config: EnvironmentConfiguration): Promise<CloudEnvironmentPreparation | null> => {
-      guard(); configurationRead = true;
+      guard();
       // During an approval the script under approval speaks for an unread
       // declaration; after it, the script the provider runs now does.
       const underApproval = saved.setup.leftOut?.postponed ? saved.setup.leftOut.script : saved.template?.installScript;
       adopt(...approving() ? [underApproval, config.installScript] : [config.installScript, saved.template?.installScript]);
       determined();
+      keepable ||= config.id === saved.setup.configId && carriesRequired(config);
       // An operator's selection needs the root setup; the rest is a recommendation.
       if (choice.environmentId && carriesRequired(config)) return ready(config);
       // The same is enough for an automatic environment while the full script is
@@ -835,10 +836,14 @@ async function prepareCloudEnvironmentSlice(input: PrepareCloudEnvironmentInput,
       ...(safe.code === "setup_script_missing" && !saved.setupReason ? { setupReason: setupText(`Operator draft installScript preserved. Required setup: ${setupSteps.join("; ")}`) } : {}),
       retryAt: now() + (retries >= 3 || safe.code === "setup_deadline_exceeded" || safe.code === "setup_unverified" ? 15 * 60_000 : 2000 * 2 ** (retries - 1)) });
     // What an approval was to add never takes away a version that is still ready.
-    // One that could not be read back is looked for again before any cooldown,
-    // once: a visit that could not read it at all keeps the ordinary budget.
+    // One this visit saw but could not read back is looked for again before any
+    // cooldown. The background worker retries only inside an open window, so a
+    // window that is over is replaced by one for this reading, whose first try
+    // this was. The next visit that reads the version publishes it; a visit that
+    // cannot read it at all spends that window and ends in the cooldown.
     const kept = approving() ? await keepReady?.().catch(async () => {
-      if (configurationRead) await checkpoint({ retryAt: Math.min(saved.retryAt, now() + 2000) });
+      if (keepable) await checkpoint({ retryAt: Math.min(saved.retryAt, now() + 2000),
+        ...(saved.retries >= 3 || saved.deadlineAt <= now() ? { retries: 1, deadlineAt: now() + 10 * 60_000 } : {}) });
       return null;
     }) : null;
     guard();
