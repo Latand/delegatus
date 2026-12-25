@@ -1,0 +1,68 @@
+{
+  "tools": [
+    {
+      "name": "change_chat_rights", "summary": "Change group rights", "mode": "direct", "effect": "action",
+      "parameters": {
+        "type": "object", "required": ["action"], "additionalProperties": false,
+        "properties": {
+          "action": {"enum": ["promote", "demote", "set_title", "restrict", "unrestrict", "set_chat_defaults", "trusted_access"]},
+          "target_user_id": {"type": "string", "pattern": "^u_[0-9a-f]{24}$"},
+          "target_message_id": {"type": "string", "pattern": "^m_[0-9a-f]{24}$"},
+          "rights": {"type": "object", "additionalProperties": {"type": "boolean"}},
+          "permissions": {"type": "object", "additionalProperties": {"type": "boolean"}},
+          "custom_title": {"type": "string", "maxLength": 16},
+          "duration_minutes": {"type": "integer", "minimum": 1, "maximum": 527040},
+          "enabled": {"type": "boolean"},
+          "target_is_this_bot": {"type": "boolean", "default": false}
+        }
+      }
+    },
+    {
+      "name": "get_chat_rights", "summary": "Read group rights", "mode": "direct", "effect": "read",
+      "parameters": {
+        "type": "object", "additionalProperties": false,
+        "properties": {
+          "scope": {"enum": ["administrators", "member", "bot", "chat_defaults"], "default": "administrators"},
+          "target_user_id": {"type": "string", "pattern": "^u_[0-9a-f]{24}$"},
+          "target_message_id": {"type": "string", "pattern": "^m_[0-9a-f]{24}$"}
+        }
+      }
+    }
+  ],
+  "results": {
+    "member": {
+      "call_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "tool": "get_chat_rights", "status": "ok",
+      "output": "{\"status\":\"ok\",\"scope\":\"member\",\"member\":{\"user_id\":\"u_111111111111111111111111\",\"name\":\"Member\",\"username\":null,\"is_bot\":false,\"status\":\"restricted\",\"is_member\":true,\"permissions\":{\"can_send_messages\":false},\"until_date\":null}}",
+      "truncated": false, "effect": "read", "delivered": false, "replayed": false, "calls_remaining": 15
+    },
+    "failed": {
+      "call_id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "tool": "get_chat_rights", "status": "ok",
+      "output": "{\"scope\":\"member\",\"status\":\"failed\",\"reason_code\":\"bot_lacks_rights\",\"reason_text\":\"Insufficient rights\",\"missing_rights\":[\"can_restrict_members\"]}",
+      "truncated": false, "effect": "read", "delivered": false, "replayed": false, "calls_remaining": 15
+    },
+    "completed": {
+      "call_id": "cccccccccccccccccccccccccccccccc", "tool": "change_chat_rights", "status": "ok", "output": "Action completed.",
+      "truncated": false, "effect": "action", "delivered": false, "replayed": false, "calls_remaining": 15
+    },
+    "error": {
+      "call_id": "dddddddddddddddddddddddddddddddd", "tool": "change_chat_rights", "status": "error",
+      "reason_code": "bot_lacks_rights", "reason_text": "Insufficient rights (missing bot rights: can_promote_members, can_pin_messages)",
+      "output": "Insufficient rights (missing bot rights: can_promote_members, can_pin_messages)",
+      "truncated": false, "effect": "action", "delivered": false, "replayed": false, "calls_remaining": 15
+    },
+    "admin": {
+      "call_id": "gggggggggggggggggggggggggggggggg", "tool": "change_chat_rights", "status": "error",
+      "reason_code": "target_is_admin", "reason_text": "The target is an administrator.", "output": "The target is an administrator.",
+      "truncated": false, "effect": "action", "delivered": false, "replayed": false, "calls_remaining": 15
+    },
+    "denied": {
+      "call_id": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", "tool": "change_chat_rights", "status": "denied",
+      "code": "not_permitted", "reason_code": "owner_required", "output": "Not permitted.",
+      "truncated": false, "effect": "action", "delivered": false, "replayed": false, "calls_remaining": 15
+    },
+    "unknown": {
+      "call_id": "ffffffffffffffffffffffffffffffff", "tool": "change_chat_rights", "status": "outcome_unknown", "output": "",
+      "truncated": false, "effect": "action", "delivered": false, "replayed": false, "calls_remaining": 15
+    }
+  }
+}
