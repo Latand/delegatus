@@ -11,7 +11,7 @@ import { buildTaskBands } from "@/components/scheme/taskBands";
 import { projectTaskWorkflows } from "@/components/tasks/taskWorkflowModel";
 
 import { buildProjectSummaries, projectKey } from "./projectModel";
-import { HOSTLESS_WORKING_GRACE_SECONDS, isWorkingAgent, overviewWorkingTotal, workingAgentCount, workingAgentCounts } from "./workingAgents";
+import { HOSTLESS_WORKING_GRACE_SECONDS, isWorkingAgent, workingAgentCount, workingAgentCounts } from "./workingAgents";
 
 /* The sidebar said 38 while the board said 12 for the same project at the same
    moment (2026-10-07). Both now count agents whose turn is running, with one
@@ -139,12 +139,11 @@ test("the sidebar row and the board header of one project read the same number",
   expect(phone.columns.inbox.working).toBe(1);
 });
 
-test("the Overview row is the sum of the rows", () => {
+test("the rows add up to the board's own count", () => {
   const rows = buildProjectSummaries(files, NOW, workflows, [], pipelines, {}, undefined, workingAgentCounts(files, NOW));
   const sum = rows.reduce((total, summary) => total + summary.liveCount, 0);
   expect(sum).toBe(5);
   expect(sum).toBe(workingAgentCount(files, NOW));
-  expect(overviewWorkingTotal(rows, new Set())).toBe(sum);
 });
 
 test("a per-second clock and the board's 15 s clock agree at every second", () => {
@@ -158,25 +157,6 @@ test("a per-second clock and the board's 15 s clock agree at every second", () =
     expect(board(entries, now).totals.working).toBe(row.liveCount);
   }
 });
-
-test("the Overview counts one scope: its top line and the rail's Overview row leave an archived project out", () => {
-  /* One busy agent in an archived project: the Overview page lists only the
-     projects that are not archived, so its top line does not count it, and the
-     rail's Overview row sums the rows the Overview shows. */
-  const ARCHIVED = "repo-archived";
-  const archivedBusy = file("archived-busy", { ...open, project: ARCHIVED, cwd: "/work/archived" });
-  const fleet = [...files, archivedBusy];
-  const archived = new Set([ARCHIVED]);
-  const rows = buildProjectSummaries(fleet, NOW, workflows, [], pipelines, {}, undefined, workingAgentCounts(fleet, NOW));
-  const shown = rows.filter((summary) => !archived.has(summary.project));
-
-  const topLine = overviewWorkingTotal(rows, archived);
-  expect(topLine).toBe(5);
-  expect(shown.reduce((total, summary) => total + summary.liveCount, 0)).toBe(topLine);
-  /* The archived row keeps its own count in the rail's archive section. */
-  expect(rows.find((summary) => summary.project === ARCHIVED)?.liveCount).toBe(1);
-});
-
 
 test("a cached live turn without a host expires at the bound; a verified running host keeps working", () => {
   const stale = file("hostless", { ...open, proc: null, activityReason: "structured_spawn_host_gone_turn_open", mtime: NOW - 15 });

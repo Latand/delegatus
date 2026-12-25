@@ -3,7 +3,7 @@
 import { ChevronRight, Folder, FolderPlus } from "lucide-react";
 import { useState, type MutableRefObject } from "react";
 
-import { CreateProjectForm, type CreateDraft } from "@/components/ProjectRail";
+import { CreateProjectForm, type CreateDraft } from "@/components/CreateProjectForm";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
 import { useLocale } from "@/lib/i18n";
 
