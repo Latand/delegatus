@@ -320,7 +320,16 @@ linux("rewritten browser arguments keep embedded aliases and paths with spaces",
   try {
     expect(clear("")).toBeTrue();
     expect(clear(' --profile="' + alias + '/next"')).toBeFalse();
+    expect(clear(" --profile=" + alias + "/next --other")).toBeFalse();
     expect(clear(" --profile=" + f.scratch)).toBeFalse();
     expect(stat.mock.calls.some(([file]) => String(file).includes("--features="))).toBeFalse();
   } finally { stat.mockRestore(); }
+});
+
+linux("flag-like text in a valid path still protects the destination", () => {
+  const f = fixture(), alias = path.join(f.root, "cache --profile=active");
+  fs.symlinkSync(f.scratch, alias);
+  expect(attemptProcessReferencesClear(f.scratch, f.scratch, { ownNamespace: null, processes: [
+    { pid: 41, namespace: null, stamped: false, paths: [], references: [alias] },
+  ] })).toBeFalse();
 });

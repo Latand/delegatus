@@ -260,12 +260,8 @@ function uninspectableProcess(base: string, pid: number): ScannedProcess | null 
   if (/^[ZXx]/.test(stat.slice(stat.lastIndexOf(")") + 1).trimStart())) return null;
   const references = read("cmdline").split("\0").filter(Boolean);
   return { pid, namespace: null, stamped: false, uninspectable: read("comm").trim(),
-    paths: references.filter(token => token.startsWith("/") && !joinedCommand(token) && processPathWithinLimits(token)), references };
+    paths: references.filter(token => token.startsWith("/") && processPathWithinLimits(token)), references };
 }
-
-/** A rewritten argv contains separate flags in a single NUL-delimited
- * field. Keep that field in references, where embedded inputs are inspected. */
-export const joinedCommand = (text: string) => /\s--[a-zA-Z][\w-]*(?:=|\s|$)/.test(text);
 
 export function processPathWithinLimits(file: string): boolean {
   return Buffer.byteLength(file) < 4096 && file.split(path.sep).every(name => Buffer.byteLength(name) <= 255);
@@ -349,7 +345,7 @@ export function scanProcesses(procRoot = "/proc", extraRoots: readonly string[] 
         references.push(token);
         // A process can rewrite argv as one command line. Keep it as text
         // for argument matching when it cannot be a filesystem path.
-        if (token.startsWith("/") && !joinedCommand(token) && processPathWithinLimits(token)) paths.add(token);
+        if (token.startsWith("/") && processPathWithinLimits(token)) paths.add(token);
       }
       for (const line of fs.readFileSync(path.join(base, "maps"), "utf8").split("\n")) {
         const target = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(\/.*)$/.exec(line)?.[1];
@@ -524,7 +520,7 @@ function* namedPaths(proc: ScannedProcess): Generator<string> {
   };
   for (const value of proc.references ?? []) {
     const argument = /^--?[^=\s]+=([\s\S]*)$/.exec(value)?.[1] ?? value;
-    const whole = argument && !joinedCommand(argument) && !argument.startsWith("-") ? absolute(argument) : null;
+    const whole = argument && !argument.startsWith("-") ? absolute(argument) : null;
     if (whole) yield whole;
     // Split before the embedded matches: a piece may hold spaces they stop at.
     yield* joinedPaths(argument);

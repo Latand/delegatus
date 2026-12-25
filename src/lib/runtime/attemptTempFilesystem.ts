@@ -5,7 +5,7 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { measureTempBytes, joinedCommand, processPathWithinLimits, resolvePhysicalPath, type ProcessScan, isUvCacheMarker } from "@/lib/tempSweep";
+import { measureTempBytes, processPathWithinLimits, resolvePhysicalPath, type ProcessScan, isUvCacheMarker } from "@/lib/tempSweep";
 import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
@@ -856,22 +856,29 @@ export function attemptProcessReferencesClear(original: string, current: string,
       // or a shell command containing quoted/embedded absolute inputs. Keep
       // components in kernel order when expanding relative paths from the
       // cwd the scan recorded.
-      const assignment = /^--?[^=\s]+=([\s\S]*)$/.exec(value)?.[1];
-      const candidates = [...(joinedCommand(value) ? value.split(/\s+(?=--)/) : [value]), ...(assignment === undefined ? [] : [assignment]),
+      // A real filename can contain flag-like text. Also try the intact
+      // value when it fits. Each rewritten flag may itself contain spaces.
+      const fields = value.split(/\s+(?=--[a-zA-Z])/);
+      const assignments = new Set<string>();
+      for (const field of [value, ...fields]) {
+        const assignment = /^--?[^=\s]+=([\s\S]*)$/.exec(field)?.[1];
+        if (assignment) assignments.add(assignment);
+      }
+      const candidates = [value, ...(fields.length > 1 ? fields : []), ...assignments,
         ...[...value.matchAll(/["'](\/[^"']+)["']|\/(?:[^\s\x00'"`=;|&<>])+/g)].map(match => match[1] ?? match[0])];
       return candidates.some(candidate => {
         if (path.isAbsolute(candidate)) return processPathWithinLimits(candidate) && referenced(candidate);
         // A process that refuses inspection has no working directory to read.
         const cwd = process.uninspectable === undefined ? process.cwd : undefined;
         return !!cwd && candidate.length > 0 && !candidate.startsWith("-")
-          && (!/\s/.test(candidate) || candidate === assignment)
+          && (!/\s/.test(candidate) || assignments.has(candidate))
           && processPathWithinLimits(cwd + path.sep + candidate)
           && referenced(cwd + path.sep + candidate);
       });
     };
     return process.paths.some(file => {
       if (held(file)) return true;
-      if (joinedCommand(file) && !processPathWithinLimits(file)) return input(file);
+      if (/\s/.test(file) && !processPathWithinLimits(file)) return input(file);
       return !repeated("path", file) && referenced(file, true);
     }) || process.references?.some(input);
   });
