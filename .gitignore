@@ -20,8 +20,10 @@
 # production
 /build
 /dist
-# The diagram render frame's renderer, built by scripts/build-diagram-frame.ts
-/public/diagram-frame/
+# The diagram render frame's renderer, built by scripts/build-diagram-frame.ts.
+# Keep the output in a directory named dist: an installed updater refuses a
+# release whose build left an ignored path it does not know.
+/public/diagram-frame/dist/
 
 # misc
 .DS_Store

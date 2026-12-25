@@ -6,6 +6,7 @@ import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { LanguageFailure } from "@/components/LanguageGate";
 import { TeamSessionGuard } from "@/components/team/TeamSessionGuard";
 import { ROLE_FRAME_BOOT_SCRIPT } from "@/lib/roleFrames";
+import { EARLY_READER_BOOT_SCRIPT } from "@/lib/client/earlyReader";
 
 const ROLE_AVATAR_DARK_CSS = roleAvatarDarkCss();
 
@@ -34,6 +35,8 @@ export default function RootLayout({
     <html lang="en" className="h-full antialiased" suppressHydrationWarning>
       <head>
         <script dangerouslySetInnerHTML={{ __html: ROLE_FRAME_BOOT_SCRIPT }} />
+        {/* Who is reading, asked before the scripts arrive: a saved board waits for it (src/lib/client/earlyReader.ts). */}
+        <script dangerouslySetInnerHTML={{ __html: EARLY_READER_BOOT_SCRIPT }} />
         {/* The dark theme's role avatars: the costumes without the light drawing's keyline. */}
         <style dangerouslySetInnerHTML={{ __html: ROLE_AVATAR_DARK_CSS }} />
         {/* This document is the app itself, served by a Viewer that has the stream route: over plain HTTP

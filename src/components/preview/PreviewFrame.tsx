@@ -1,24 +1,27 @@
 "use client";
 
-import { useEffect, useLayoutEffect, useRef, useState, type HTMLAttributes, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { above, LAYER } from "@/components/layers";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
-import type { FileLinkTarget } from "@/lib/artifact/linkTarget";
+import { useLocale } from "@/lib/i18n";
 
 import { useModalLayer } from "../modalLayer";
-import { setHostedSheetLeft, useHostedColumnLeft, useHostedWindowLeft, useLeftShellInset } from "../shellLayout";
-import type { FileGrant } from "./artifactResource";
-import type { ArtifactPreviewSource } from "./previewBus";
+import {
+  hostedColumnInset,
+  leftShellInset,
+  setHostedSheetLeft,
+  useHostedColumnLeft,
+  useHostedWindowLeft,
+  useLeftShellInset,
+} from "../shellLayout";
+import type { PreviewFile, PreviewQueue } from "./previewQueue";
 
-/*
- * The document preview's place on the screen: around the sheet, and around its
- * download, so nothing moves when the sheet arrives.
- */
-
-export const WIDTH_KEY = "llvPreviewWidth";
-export const MIN_WIDTH = 380;
+const WIDTH_KEY = "llvPreviewWidth";
+/** The last choice between the whole window and a place beside the conversation. */
+export const WIDE_KEY = "llvPreviewWide";
+const MIN_WIDTH = 380;
 /** Keep at least this much conversation visible beside the desktop sheet. */
 const MIN_CONVERSATION = 320;
 /** Over the agent window the sheet may narrow to this to keep the floor of
@@ -61,18 +64,15 @@ export function hostedSheetWidth(stored: number, viewportWidth: number, columnLe
   return Math.max(MIN_WIDTH, viewportWidth - Math.max(0, windowLeft));
 }
 
-export interface OpenRequest {
-  path: string;
-  /** The file the link names: resolved where the link was rendered, or read
-      from `path` for the `#a=` entry. */
-  target: FileLinkTarget;
-  /** Where the bytes are read from when it is not a local path (a task's
-      committed file); absent, the sheet reads `/api/artifact`. */
-  source?: ArtifactPreviewSource;
-  /** `overlay`: painted above the modal dialog that opened it. */
+export interface OpenRequest extends PreviewQueue {
+  /** `overlay`: painted above the modal dialog that opened it, over the whole window. */
   layer?: "overlay";
-  /** The task the link's feed or document read its files for. */
-  grant?: FileGrant;
+  /** Hears which file was open when the person closed the sheet. */
+  onLeave?: (file: PreviewFile) => void;
+  /** Over the whole window rather than beside the conversation. */
+  wide: boolean;
+  /** The width the person asked for while this sheet was open. */
+  chosen?: boolean;
   /** Bumps on every open so re-opening the same path restarts its load. */
   nonce: number;
   /** The open came from the `#a=` URL fragment (issue #884), not a clicked
@@ -81,15 +81,26 @@ export interface OpenRequest {
   fromFragment?: boolean;
 }
 
-function storedWidth(): number {
+export function stored(key: string): string | null {
   try {
-    const raw = window.localStorage.getItem(WIDTH_KEY);
-    const value = Number(raw);
-    if (Number.isFinite(value) && value >= MIN_WIDTH) return value;
+    return window.localStorage.getItem(key);
+  } catch {
+    /* private mode */
+    return null;
+  }
+}
+
+export function store(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
   } catch {
     /* private mode */
   }
-  return 560;
+}
+
+function storedWidth(): number {
+  const value = Number(stored(WIDTH_KEY));
+  return Number.isFinite(value) && value >= MIN_WIDTH ? value : 560;
 }
 
 /** The viewport width, live while `active`; the CSS-only width of the board
@@ -106,13 +117,13 @@ function useViewportWidth(active: boolean): number {
   return width;
 }
 
-/** The sheet's width: the remembered one, cut to the room beside the shell or in the agent window. */
-export function useSheetBox(mobile: boolean) {
+/** Where the docked sheet stands: its width, and the drag on its left edge. */
+function useDockedWidth(docked: boolean): { inset: number; width: string; resize: () => void } {
   const [width, setWidth] = useState(storedWidth);
   const shellInset = useLeftShellInset();
   const hostedLeft = useHostedColumnLeft();
   const hostedWindowLeft = useHostedWindowLeft();
-  const hosted = !mobile && hostedLeft > 0;
+  const hosted = docked && hostedLeft > 0;
   /* Over the agent window, the floor is measured from the window's conversation
      column; the window covers the sidebar and the dock beside it. */
   const inset = hosted ? hostedLeft : shellInset;
@@ -123,51 +134,99 @@ export function useSheetBox(mobile: boolean) {
     setHostedSheetLeft(hosted ? viewportWidth - hostedWidth : 0);
   }, [hosted, viewportWidth, hostedWidth]);
   useLayoutEffect(() => () => setHostedSheetLeft(0), []);
-  return { mobile, inset, hosted, width, hostedWidth, setWidth };
+
+  /* A drag on the left edge, clamped so the conversation stays visible;
+     persisted so the next preview opens at the same width. */
+  const resize = useCallback(() => {
+    const move = (event: PointerEvent) => {
+      const wanted = Math.max(MIN_WIDTH, window.innerWidth - event.clientX);
+      if (hostedColumnInset() > 0) {
+        /* Where the sheet takes the window whole there is nothing to drag. */
+        const room = hostedRoom(window.innerWidth, hostedColumnInset());
+        if (room !== null) setWidth(Math.min(wanted, room));
+        return;
+      }
+      setWidth(Math.min(wanted, roomForSheet(window.innerWidth, leftShellInset())));
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      setWidth((value) => {
+        store(WIDTH_KEY, String(value));
+        return value;
+      });
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }, []);
+
+  return {
+    inset,
+    /* `max()/min()` in CSS so the viewport term stays live without a resize
+       listener; the inset term re-renders with the dock beside it. */
+    width: hosted ? `${hostedWidth}px` : `max(${MIN_WIDTH}px, min(${width}px, calc(100vw - ${MIN_CONVERSATION + inset}px)))`,
+    resize,
+  };
 }
 
-export function PreviewFrame({ box: { mobile, inset, hosted, width, hostedWidth }, layer, label, onClose, children, ...rest }: {
-  box: ReturnType<typeof useSheetBox>;
-  layer: OpenRequest["layer"];
-  label: string;
-  onClose: () => void;
-  children: ReactNode;
-} & HTMLAttributes<HTMLDivElement> & { [data: `data-${string}`]: string }) {
+export function usePreviewFrame(open: OpenRequest, mobile: boolean, onClose: () => void) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const docked = !mobile && !open.wide;
+  const { inset, width, resize } = useDockedWidth(docked);
   const isTopLayer = useModalLayer({ containerRef, onClose });
   /* Opened over a full-screen conversation, the preview takes Escape before the
      window under it does — but only while no modal dialog sits above it. */
   useOverlayEscape(onClose, true, isTopLayer);
-  const layerZ = layer === "overlay" ? LAYER.overlay : above("reader");
+  return { containerRef, docked, inset, width, resize, isTopLayer };
+}
+
+export function PreviewFrame({ frame, open, mobile, name, state, kind, children }: {
+  frame: ReturnType<typeof usePreviewFrame>;
+  open: OpenRequest;
+  mobile: boolean;
+  name: string;
+  state: string;
+  kind?: string;
+  children: ReactNode;
+}) {
+  const { t } = useLocale();
+  const { containerRef, docked, inset, width, resize } = frame;
+  const layerZ = open.layer === "overlay" ? LAYER.overlay : above("reader");
+
   /* Portal to <body>: feed rows live under transformed board panes, and the
      sheet must anchor to the viewport, not a pane. */
   return createPortal(
-    <>
-      {/* A sheet opened above a modal dims what it covers, as that modal dims the board, so the cut-off text beside it reads as background. */}
-      {layer === "overlay" && !mobile ? <div aria-hidden data-artifact-preview-scrim="" className="fixed inset-0 bg-black/40" style={{ zIndex: layerZ }} onClick={(event) => { event.stopPropagation(); onClose(); }} /> : null}
     <div
       ref={containerRef}
       tabIndex={-1}
       role="dialog"
       aria-modal="true"
-      aria-label={label}
+      aria-label={t("preview.dialogTitle", { name })}
       data-artifact-preview
-      {...rest}
-      className={`fixed flex flex-col border-border bg-card shadow-1 focus-visible:outline-none ${
-        mobile ? "inset-0" : "inset-y-0 right-0 border-l"
+      data-artifact-state={state}
+      data-artifact-kind={kind ?? ""}
+      data-artifact-preview-inset={docked ? inset : undefined}
+      data-preview-wide={mobile ? undefined : open.wide}
+      className={`fixed flex flex-col bg-card focus-visible:outline-none ${
+        docked ? "inset-y-0 right-0 border-l border-border shadow-1" : "inset-0 pt-[env(safe-area-inset-top)] [--sheet-foot:env(safe-area-inset-bottom)]"
       }`}
-      data-artifact-preview-inset={mobile ? undefined : inset}
-      /* `max()/min()` in CSS so the viewport term stays live without a resize
-         listener; the inset term re-renders with the dock beside it. */
-      style={mobile
-        ? { zIndex: layerZ }
-        : hosted
-          ? { zIndex: layerZ, width: `${hostedWidth}px` }
-          : { zIndex: layerZ, width: `max(${MIN_WIDTH}px, min(${width}px, calc(100vw - ${MIN_CONVERSATION + inset}px)))` }}
+      style={docked ? { zIndex: layerZ, width } : { zIndex: layerZ }}
     >
+      {docked ? (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label={t("preview.resize")}
+          title={t("preview.resize")}
+          className="absolute inset-y-0 left-0 z-[4] w-1.5 cursor-col-resize hover:bg-accent/30"
+          onPointerDown={(event) => {
+            event.preventDefault();
+            resize();
+          }}
+        />
+      ) : null}
       {children}
-    </div>
-    </>,
+    </div>,
     document.body,
   );
 }

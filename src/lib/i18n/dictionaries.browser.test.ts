@@ -16,6 +16,10 @@ import { uk } from "./uk";
 test("the browser's dictionaries stand in for the server's, and bring in one language each", async () => {
   const copy: typeof server = browser;
   expect(copy.DICTS).toEqual({ en: bootEn, uk: bootUk });
+  for (const key of ["nav.overview", "rail.overview", "legatus.rail.row", "overview.needs", "overview.inProgress"] as const) {
+    expect(copy.DICTS.en[key]).toBe(en[key]);
+    expect(copy.DICTS.uk[key]).toBe(uk[key]);
+  }
   expect(copy.dictionaryReady("uk")).toBe(false);
   const first = copy.loadDictionary("uk");
   expect(copy.loadDictionary("uk")).toBe(first);

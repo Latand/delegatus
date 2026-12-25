@@ -8,12 +8,13 @@ import { PIPELINES_CHANGED_EVENT, PIPELINES_PATCHED_EVENT } from "@/components/p
 import { SESSION_TITLES_CHANGED_EVENT } from "@/components/session/sessionTitleApi";
 import { TASKS_CHANGED_EVENT } from "@/components/tasks/taskApi";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { readTeamAuthority, subscribeTeamAuthority } from "@/components/team/teamClient";
-import { readConfirmedWorkspaces, subscribeConfirmedWorkspaces } from "@/components/team/workspacesClient";
+import { readTeamAuthority, refreshTeamView, sameReader, subscribeTeamAuthority } from "@/components/team/teamClient";
+import { readConfirmedWorkspaces, readWorkspacesAsked, refreshWorkspaces, subscribeConfirmedWorkspaces, workspacesOvertaken } from "@/components/team/workspacesClient";
+import { noteServedReader } from "@/lib/client/readerEvidence";
 import { FILES_BUILT_HEADER, filesBuiltBefore, filesBuiltSuperseded, parseFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
 import { applyBoardDelta, BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER, type BoardDelta } from "@/lib/boardDelta";
 import { applyFilesDelta, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER, type FilesDelta } from "@/lib/filesDelta";
-import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
+import { FILES_AUTHORITY_HEADER, filesAuthorityStamp, SOLO_AUTHORITY, workspacesAuthority } from "@/lib/filesAuthority";
 import { documentHidden, hiddenTrafficSuspended } from "@/lib/client/hiddenTraffic";
 import { createRuntimeFilesStatusProjection } from "@/lib/client/runtimeFilesStatus";
 import { FILES_CHANGED_EVENT, requestFilesRefresh } from "@/lib/filesEvents";
@@ -54,14 +55,27 @@ const EMPTY_CREATION_IDS: readonly string[] = [];
 const servedTo = (catalog: { served?: string }, authority: CreationAuthority | null): boolean =>
   Boolean(authority && catalog.served === filesAuthorityStamp(authority.owner, authority.signature));
 
-export function browserCreationAuthority(): CreationAuthority | null {
+/** Whether a catalog was served to another reader after the workspaces were
+    asked for: they stand for nobody until they are asked again. */
+function readerUnsettled(): boolean {
   const { view, signInRequired } = readTeamAuthority();
-  if (signInRequired || !view) return null;
-  if (view.mode === "solo") return { owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY };
   const workspaces = readConfirmedWorkspaces();
-  if (!view.me || workspaces?.mode !== "team") return null;
-  return { owner: view.me.id, signature: memberAuthoritySignature({ memberId: view.me.id, role: view.me.role,
-    canManage: workspaces.canManage, managedWorkspaceIds: workspaces.managedWorkspaceIds ?? [], workspaces: workspaces.workspaces, reach: workspaces.reach ?? "" }) };
+  return Boolean(view && !signInRequired && workspaces && workspacesOvertaken(workspaces, readWorkspacesAsked()));
+}
+
+/** Who is reading, with everything they read, from one answer: the workspaces
+    name both (`workspacesAuthority`). The team's answer only confirms them, and
+    where it names another member the later of the two is right: later
+    workspaces stand alone, and later team news leaves nobody confirmed. */
+export function browserCreationAuthority(): CreationAuthority | null {
+  const { view, signInRequired, asked } = readTeamAuthority();
+  if (signInRequired || !view) return null;
+  const workspaces = readConfirmedWorkspaces();
+  const teamIsLater = asked > readWorkspacesAsked();
+  if (view.mode === "solo" && (!workspaces || teamIsLater)) return { owner: SOLO_AUTHORITY, signature: SOLO_AUTHORITY };
+  if (!workspaces || readerUnsettled()) return null;
+  if (!teamIsLater) return workspacesAuthority(workspaces);
+  return workspaces.mode === "team" && workspaces.reader?.id === view.me?.id ? workspacesAuthority(workspaces, view.me?.role) : null;
 }
 /** Debounce after a `files.revision` event before the pure GET fires. */
 const FILES_DEBOUNCE_MS = 400;
@@ -129,6 +143,9 @@ export interface FilesData {
       the network in this one. `loaded` stays false meanwhile, so everything
       that ACTS on data keeps waiting; only rendering reads `loaded || cached`. */
   cached?: boolean;
+  /** These rows are the browser's saved board. A `304` confirms them and keeps
+      this; an answer with a body replaces both (`src/lib/client/phoneOpen.ts`). */
+  restored?: true;
   /** While `catalogFailures` is above zero: when the first failure of this
       streak happened, and when the last good answer landed (epoch ms, null
       if none in this document). They date the reconnecting state (#2071);
@@ -452,7 +469,12 @@ function restoreNotModified(current: FilesData, representation: FilesData, reque
 /** Session-wide stale-while-revalidate cache over the global scan snapshot. */
 export function createFilesClientCache(
   fetcher: FilesFetcher,
-  hooks: { accessDenied?: (owner?: string) => void; authority?: () => CreationAuthority | null; creationStore?: () => FilesSnapshotStore | null } = {},
+  hooks: { accessDenied?: (owner?: string) => void; authority?: () => CreationAuthority | null;
+    /** A catalog names the reader it was served to, whether or not it is painted. */
+    served?: (stamp: string) => void;
+    /** `authority` is null only until the reader is asked again: nobody signed out. */
+    unsettled?: () => boolean;
+    creationStore?: () => FilesSnapshotStore | null } = {},
 ): FilesClientCache {
   let snapshot = EMPTY;
   // Write health describes the machine now, independently of a scope's row stamp.
@@ -491,6 +513,9 @@ export function createFilesClientCache(
      earlier state, in any scope, paints nothing: the board only moves
      forward. Unknown means nothing to compare against. */
   let shownBuilt: FilesBuilt | undefined;
+  /* The reader the server named with the answer `snapshot` was painted from.
+     A restored board has none. */
+  let shownServed: string | undefined;
   let requestQueue: Promise<void> = Promise.resolve();
   /* The catalog reads on the wire. One runs at a time and every other waits in
      `requestQueue` behind it, so a read whose reader was replaced is cancelled
@@ -540,6 +565,9 @@ export function createFilesClientCache(
   const refreshCreationAuthority = () => {
     const next = hooks.authority?.() ?? null;
     if (authority?.signature === next?.signature) return;
+    /* The newer catalog already stands. What the earlier reader owns is let go
+       once the server says who replaced them. */
+    if (!next && hooks.unsettled?.()) return;
     const old = authority;
     authority = next;
     authorityGeneration++;
@@ -563,12 +591,19 @@ export function createFilesClientCache(
       taskOverlays.clear();
       clearHydrated();
       spawnedOverlays.clear();
-      serverPipelines = [];
-      serverTasks = [];
-      serverWorkLinks = EMPTY.workLinks;
-      snapshot = { ...EMPTY };
-      representations.clear();
-      shownBuilt = undefined;
+      if (next && shownServed === filesAuthorityStamp(next.owner, next.signature)) {
+        /* The server served this very reader these rows already. */
+        for (const [url, held] of representations) if (held.served !== shownServed) representations.delete(url);
+        composeTasks();
+      } else {
+        serverPipelines = [];
+        serverTasks = [];
+        serverWorkLinks = EMPTY.workLinks;
+        snapshot = { ...EMPTY };
+        representations.clear();
+        shownBuilt = undefined;
+        shownServed = undefined;
+      }
     }
     if (restoration && next) {
       if (restoration.owner === next.owner) for (const locator of restoration.entries) {
@@ -1382,6 +1417,7 @@ export function createFilesClientCache(
     const protocol = response.headers.get(BOARD_PROTOCOL_HEADER);
     if (protocol !== null && protocol !== "2") throw new FilesDeltaMismatch("unsupported board protocol");
     const served = response.headers.get(FILES_AUTHORITY_HEADER) ?? undefined;
+    if (served && (response.ok || response.status === 304)) hooks.served?.(served);
     if (response.status === 304) {
       if (!representation) throw new Error("files request returned 304 without a cached representation");
       if (generation < appliedGeneration) return snapshot;
@@ -1415,6 +1451,7 @@ export function createFilesClientCache(
       }
       appliedGeneration = generation;
       shownBuilt = built;
+      shownServed = served;
       rememberRepresentation(url, snapshot, representation.etag, representation.raw, built, served);
       settleServerPipelines(logicalGeneration ?? generation, !generationIncomplete);
       /* A confirmed body of another scope can name another omitted set: an
@@ -1448,6 +1485,7 @@ export function createFilesClientCache(
       serverWorkLinks = EMPTY.workLinks;
       snapshot = { ...EMPTY };
       shownBuilt = undefined;
+      shownServed = undefined;
       representations.clear();
       publish(undefined, "urgent");
     }
@@ -1519,6 +1557,7 @@ export function createFilesClientCache(
     snapshot = patchFilesData(snapshot, scopedIncoming);
     appliedGeneration = generation;
     shownBuilt = built;
+    shownServed = served;
     const raw = Array.isArray(parsed) ? undefined
       : scopedIncoming === incoming ? rawSharingRows(parsed as unknown as RawFilesResponse, snapshot) : parsed as unknown as RawFilesResponse;
     if (url === filesApiUrl() && etag && raw && deltaBase === null && text.length <= FILES_SNAPSHOT_MAX_BYTES) {
@@ -1978,7 +2017,7 @@ export function createFilesClientCache(
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
     if ("boardProtocol" in parsed && parsed.boardProtocol !== 2) return false;
-    const data: FilesData = { ...parsedFilesData(parsed as FilesResponse, url), loaded: false, cached: true, scopeCertified: false };
+    const data: FilesData = { ...parsedFilesData(parsed as FilesResponse, url), loaded: false, cached: true, restored: true, scopeCertified: false };
     snapshot = data;
     serverPipelines = data.pipelines;
     serverTasks = data.tasks;
@@ -2079,6 +2118,17 @@ const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
    that read (bounded), so it can ask conditionally. */
 const RESTORE_WAIT_MS = 1_500;
 let snapshotStore: FilesSnapshotStore | null = typeof window === "undefined" ? null : indexedDbFilesSnapshotStore();
+/* The record is some 10 MB and its first read starts before the reader is
+   confirmed. The first confirmed reader takes that read instead of a second
+   one. Who may see the record is still decided when it is used. */
+const OPENING_READ_MS = 10_000;
+let openingRead = startOpeningRead();
+function startOpeningRead(): ReturnType<FilesSnapshotStore["read"]> | null {
+  if (!snapshotStore) return null;
+  const read = snapshotStore.read();
+  setTimeout(() => { if (openingRead === read) openingRead = null; }, OPENING_READ_MS);
+  return read;
+}
 let persistedEtag: string | null = null;
 let snapshotEpoch = 0;
 let snapshotSignature = browserCreationAuthority()?.signature;
@@ -2089,10 +2139,19 @@ let firstPersistDone = false;
 function newFilesClientCache(): FilesClientCache {
   return createFilesClientCache(defaultFilesFetcher, {
     authority: browserCreationAuthority,
+    unsettled: readerUnsettled,
+    /* The catalog is newer than the answers that named the reader: they are
+       asked again, and until then nothing saved is drawn for them. */
+    served: (stamp) => {
+      noteServedReader(stamp);
+      const workspaces = readConfirmedWorkspaces();
+      if (workspaces && workspacesOvertaken(workspaces, readWorkspacesAsked())) void refreshWorkspaces();
+    },
     creationStore: () => snapshotStore,
     accessDenied: (owner) => {
       snapshotEpoch++;
       persistedEtag = null;
+      openingRead = null;
       void snapshotStore?.clear(owner);
     },
   });
@@ -2102,7 +2161,9 @@ function restoreFilesSnapshot(cache: FilesClientCache, store: FilesSnapshotStore
   if (!store) return Promise.resolve();
   const before = browserCreationAuthority();
   const epoch = snapshotEpoch;
-  const read = store.read().then((record) => {
+  const stored = openingRead ?? store.read();
+  if (before) openingRead = null;
+  const read = stored.then((record) => {
     if (!record || epoch !== snapshotEpoch) return;
     if (record.creations) cache.restoreCreations(record.creations);
     const current = browserCreationAuthority();
@@ -2125,7 +2186,23 @@ function startSnapshotRestore(): void {
 }
 startSnapshotRestore();
 
+/* The team and the workspaces name two readers: the older answer is asked for
+   again. A server that keeps disagreeing with itself is asked this often. */
+const READER_ROUNDS = 3;
+let readerRounds = 0;
+function settleReader(): void {
+  const { view, signInRequired, asked } = readTeamAuthority();
+  const workspaces = readConfirmedWorkspaces();
+  if (signInRequired || !view || !workspaces || (workspaces.mode === "team" && !workspaces.reader)) return;
+  if (sameReader(view, workspaces)) { readerRounds = 0; return; }
+  if (readerRounds >= READER_ROUNDS) return;
+  readerRounds += 1;
+  void (asked > readWorkspacesAsked() ? refreshWorkspaces() : refreshTeamView());
+}
+
 const creationAuthorityChanged = () => {
+  settleReader();
+  if (readerUnsettled()) return;
   const next = browserCreationAuthority();
   const signature = next?.signature;
   const changed = signature !== snapshotSignature;
@@ -2257,6 +2334,7 @@ export function resetFilesClientCacheForTests(store: FilesSnapshotStore | null =
   snapshotSignature = browserCreationAuthority()?.signature;
   snapshotOwner = browserCreationAuthority()?.owner;
   snapshotStore = store;
+  openingRead = startOpeningRead();
   persistedEtag = null;
   persistScheduled = false;
   firstPersistDone = false;

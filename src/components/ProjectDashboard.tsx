@@ -10,6 +10,7 @@ import { usePipelineCreationCards } from "@/hooks/useFiles";
 import { Archive, Bot, Check, GitMerge, Users, EyeOff, Info, LayoutGrid, ListTodo, ListTree, MessageSquarePlus, Network, PanelRight, Search, UserRound } from "lucide-react";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
+import { SidebarRestore } from "./navigation/SidebarRestore";
 import { queueColumnOpen, useBoardState } from "@/hooks/useBoardState";
 import { FavoritesProvider, type FavoritesApi } from "./favorites/FavoritesContext";
 import { resolveFavoriteRows } from "./favorites/favoriteRows";
@@ -39,7 +40,7 @@ import { onOrchestratorDraftRequest, takePendingBoardView } from "./orchestrator
 import { deriveOrchestratorPanelState, resolveSeatFile, retiredSeatPaths, seatDeputyPaths, seatRefsOf } from "./orchestrator/seatState";
 import { ConversationList } from "./ConversationList";
 import { DesktopConversations } from "./DesktopConversations";
-import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
+import { clearDraftStorage, draftBand, draftCwd, draftParentConversationId, draftSrc, newDraftId, resolveSystemDraftCwd, setDraftBand, setDraftCwd, setDraftSrc, setDraftText } from "./DraftAgentPane";
 import { useOrchestratorSeat } from "./orchestrator/useOrchestratorSeat";
 import { useSeatHostClaimed } from "./orchestrator/useSeatSurface";
 import { seatOnlyTask, type SeatRefs } from "@/lib/tasks/groupHide";
@@ -70,6 +71,8 @@ import { useMobileBoardRowActions } from "./mobile/MobileRowActions";
 import { attentionKey } from "./mobile/phoneKanbanModel";
 import { laneFocusId } from "./attention/attentionQueue";
 import { MobileFocusView } from "./mobile/MobileFocusView";
+import { cloudConversationFiles } from "./pipelines/cloudConversation";
+import { useOpenedCloudConversations } from "./pipelines/openedCloud";
 import { MobileHostSheet } from "./mobile/MobileHostSheet";
 import { MobileSeatCard } from "./mobile/MobileSeatCard";
 import { HeaderMenuSheet } from "./headerMenu/HeaderMenu";
@@ -281,6 +284,12 @@ export function pendingFocusTarget(pending: string | null, files: readonly FileE
     settled arrangement. */
 export function boardFirstPaintReady(scanLoaded: boolean, boardLoaded: boolean): boolean {
   return scanLoaded && boardLoaded;
+}
+
+/** `list` with the files the phone's conversation screen needs and the board does not hold; the same list when it holds them all. */
+function withExtraFiles(list: FileEntry[], extra: readonly FileEntry[]): FileEntry[] {
+  const missing = extra.filter((file) => !list.some((entry) => entry.path === file.path));
+  return missing.length ? [...list, ...missing] : list;
 }
 
 /* Kept outside the component: the React Compiler's immutability check flags
@@ -1390,9 +1399,6 @@ function ProjectDashboardView({
     });
   }, [isMobile, project]);
 
-  /* randomUUID needs a secure context; LAN http access gets the fallback. */
-  const newDraftId = () =>
-    typeof crypto.randomUUID === "function" ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
   /* The «+ Agent» flow: a draft conversation lands on the scheme as a full
      pane and the camera glides to it — engine, directory and the first prompt
      are picked right inside that pane. */
@@ -1404,10 +1410,10 @@ function ProjectDashboardView({
     persistDrafts([...drafts, id]);
     pendingFocusRef.current = "draft::" + id;
   };
-  /* The sidebar's «New agent» lands here as the board's own new draft. */
+  /* The phone sheet's «New agent» lands here as the board's own new draft. */
   const newAgentNonce = useNewAgentRequest();
   useEffect(() => {
-    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sidebar's press opens one draft here */
+    /* eslint-disable-next-line react-hooks/set-state-in-effect -- the sheet's press opens one draft here */
     if (loaded && takeNewAgentRequest()) addDraft();
     // eslint-disable-next-line react-hooks/exhaustive-deps -- one request opens one draft
   }, [newAgentNonce, loaded]);
@@ -1711,6 +1717,12 @@ function ProjectDashboardView({
      pinned round trip. The focus it records types the screen's own entry
      (#2105): one gesture, one history entry. */
   const openBoardRow = (file: FileEntry) => {
+    /* A cloud conversation is no file of the board: nothing to place, mark seen or put in the address. */
+    if (file.cloudAttempt) {
+      onUserNavigate?.();
+      showMobileConversation(file.path);
+      return;
+    }
     openSwitchboardFile(file);
     showMobileConversation(file.path);
   };
@@ -1857,7 +1869,16 @@ function ProjectDashboardView({
   const mobileSeatTranscript = openedSeatTranscript?.project === project && openedSeatTranscript.file.path === mobileConversationKey
     ? files.find((file) => file.path === mobileConversationKey) ?? openedSeatTranscript.file
     : null;
-  const mobileExtraFile = mobilePendingLaunch ?? mobileSeatTranscript;
+  /* A cloud conversation is no node of the board, so the phone keeps the ones
+     opened in this tab: the switcher lists them and a swipe comes back to one,
+     as for a local agent. */
+  const openedCloud = useOpenedCloudConversations(mobileConversationKey);
+  const mobileCloudConversations = useMemo(() => (mobileConversationKey === null ? []
+    : cloudConversationFiles(t, pipelines).filter((file) => file.path === mobileConversationKey
+      || file.project === project && openedCloud.includes(file.path))), [t, pipelines, project, openedCloud, mobileConversationKey]);
+  const mobileCloudConversation = mobileCloudConversations.find((file) => file.path === mobileConversationKey) ?? null;
+  const mobileExtraFiles = useMemo(() => [mobilePendingLaunch ?? mobileSeatTranscript, ...mobileCloudConversations]
+    .filter((file): file is FileEntry => file !== null), [mobilePendingLaunch, mobileSeatTranscript, mobileCloudConversations]);
   useEffect(() => {
     if (!mobileLaunchSuccessor) return;
     mobileNav.replace({ kind: "chat", id: mobileLaunchSuccessor.path });
@@ -2189,6 +2210,7 @@ function ProjectDashboardView({
      Undo and redo left the header (#1801; a kanban undo is #1856). */
   const barLead = () => (
     <>
+      <SidebarRestore />
       <h1 className="min-w-12 truncate text-[13.5px] font-bold" title={knownProjectName ?? undefined}>{projectTitleNode}</h1>
       <ProjectAccounts project={project} appearance="bar" />
     </>
@@ -2546,13 +2568,13 @@ function ProjectDashboardView({
                   onShown={reportMobileKanbanShown}
                   onHiddenCount={setMobileHiddenCount}
                 />
-              ) : mobileSeatTranscript || (projectView === "scheme" && schemeAvailable) ? (
+              ) : mobileSeatTranscript || mobileCloudConversation || (projectView === "scheme" && schemeAvailable) ? (
                 <MobileFocusView
                   project={project}
                   projectName={projectName}
                   groups={layoutGroups}
-                  manual={mobileExtraFile && !layoutManual.some((file) => file.path === mobileExtraFile.path) ? [...layoutManual, mobileExtraFile] : layoutManual}
-                  files={mobileExtraFile && !files.some((file) => file.path === mobileExtraFile.path) ? [...files, mobileExtraFile] : files}
+                  manual={withExtraFiles(layoutManual, mobileExtraFiles)}
+                  files={withExtraFiles(files, mobileExtraFiles)}
                   flows={flows}
                   reviewGroups={directReviewGroups}
                   pipelines={pipelines}

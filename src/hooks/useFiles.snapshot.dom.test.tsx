@@ -235,7 +235,7 @@ for (const held of [false, true]) for (const phase of ["headers", "body"] as con
       const team = (id: string): TeamView => ({ mode: "team", me: {
         id, name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
       }, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
-      const workspaces = (project: string): WorkspacesView => ({ mode: "team", canManage: false,
+      const workspaces = (project: string, id = "member-a"): WorkspacesView => ({ mode: "team", reader: { id, role: "member" }, canManage: false,
         workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: [project] }] });
       setTeamViewForTests(transition.endsWith("confirmation") ? null : team("member-a"));
       setWorkspacesForTests(workspaces("atlas"));
@@ -249,6 +249,8 @@ for (const held of [false, true]) for (const phase of ["headers", "body"] as con
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         if (init?.method === "HEAD") return new Response(null);
         expect(init?.method ?? "GET").toBe("GET");
+        // The reader is asked for beside the catalog; this case names them itself.
+        if (!String(input).startsWith("/api/files")) return new Response(null, { status: 503 });
         requests.push(String(input));
         if (requests.length === 1) {
           firstSignal = init?.signal;
@@ -291,7 +293,8 @@ for (const held of [false, true]) for (const phase of ["headers", "body"] as con
         else if (transition === "rescope") setWorkspacesForTests(workspaces("harbor"));
         else setTeamViewForTests(team(transition === "replacement" ? "member-b" : "member-a"));
         // A confirmed refresh with the same signature owes no additional read.
-        setWorkspacesForTests(workspaces(transition === "rescope" ? "harbor" : "atlas"));
+        setWorkspacesForTests(transition === "solo confirmation" ? { mode: "solo" }
+          : workspaces(transition === "rescope" ? "harbor" : "atlas", transition === "replacement" ? "member-b" : "member-a"));
         if (!held) answer();
         await Promise.race([currentPainted, new Promise<never>((_, reject) => {
           deadline = setTimeout(() => reject(new Error("authority replacement did not repaint the board")), 1500);
@@ -786,7 +789,7 @@ test("a receipt-free catalog never paints after an owner switch while network an
   const root = createRoot(host as unknown as Element);
   try {
     flushSync(() => root.render(<Probe />));
-    setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [
+    setWorkspacesForTests({ mode: "team", reader: { id: "member-b", role: "member" }, canManage: false, workspaces: [
       { id: "second", name: "Other", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: ["other"] },
     ] });
     setTeamViewForTests({ mode: "team", me: {
@@ -809,7 +812,7 @@ test("a receipt-free catalog never paints after an owner switch while network an
 const memberView = (id: string): TeamView => ({ mode: "team", me: {
   id, name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null,
 }, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
-const memberWorkspaces = (project: string, reach?: string): WorkspacesView => ({ mode: "team", canManage: false, workspaces: [
+const memberWorkspaces = (project: string, reach?: string, id = "member-a"): WorkspacesView => ({ mode: "team", reader: { id, role: "member" }, canManage: false, workspaces: [
   { id: `space-${project}`, name: "Space", color: "sky", createdAt: "2030-01-01T00:00:00Z", projects: [project] },
 ], ...(reach === undefined ? {} : { reach }) });
 const memberStamp = (id: string, project: string, reach = "") => filesAuthorityStamp(id, memberAuthoritySignature({
@@ -943,7 +946,11 @@ test("a change of reach asks for the new catalog without waiting for storage, an
     setWorkspacesForTests(memberWorkspaces("atlas"));
     resetFilesClientCacheForTests(store);
     let requests = 0;
-    globalThis.fetch = (async () => { requests += 1; return Response.json(BODY, { headers: { ETag: ETAG } }); }) as unknown as typeof fetch;
+    globalThis.fetch = (async (url: string) => {
+      if (!url.startsWith("/api/files")) return new Response(null, { status: 503 });
+      requests += 1;
+      return Response.json(BODY, { headers: { ETag: ETAG } });
+    }) as unknown as typeof fetch;
     flushSync(() => root.render(<Probe />));
     await turns();
     expect(reads).toBe(1);
@@ -957,6 +964,7 @@ test("a change of reach asks for the new catalog without waiting for storage, an
     // Another member may have a board saved here: that read is awaited.
     requests = 0;
     setTeamViewForTests(memberView("member-b"));
+    setWorkspacesForTests(memberWorkspaces("harbor", undefined, "member-b"));
     await turns();
     expect({ reads, requests }).toEqual({ reads: 2, requests: 0 });
     release();

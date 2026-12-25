@@ -597,6 +597,8 @@ function curatorDisclosureResult(tool: string, args: McpToolArgs, authority: Mcp
 export type McpToolBinding = ((args: McpToolArgs, context?: McpToolCallContext) => Promise<McpToolPayload>) & {
   /** Server-derived caller and project, captured before consulting a receipt. */
   receiptIdentity?: () => string;
+  /** A saved answer can outlive the caller's authority over its lane. */
+  currentPublicationChallenge?: (pipelineId: string, sha?: string) => string | undefined;
   /** Pin a project selected by this tool, including an implicit selection. */
   captureReceiptTarget?: (args: McpToolArgs) => McpReceiptAccess;
   captureBoardRead?: (args: McpToolArgs, context: McpToolCallContext) => McpBoardRead;
@@ -3114,8 +3116,8 @@ function recoveryAnswer(
   return { ...shared, ok: true, toolName, clientRequestId: requestId, replayed };
 }
 
-/** Generic board replies cannot expose task-private review history. */
-function withoutPrototypeTaskFields<T>(value: T): T {
+/** Omit task-private review history and recheck challenges in retained replies. */
+function publicAnswerFields<T>(value: T, currentChallenge?: McpToolBinding["currentPublicationChallenge"], sha?: string): T {
   const seen = new WeakMap<object, unknown>();
   const visit = (item: unknown): unknown => {
     if (!item || typeof item !== "object") return item;
@@ -3131,6 +3133,10 @@ function withoutPrototypeTaskFields<T>(value: T): T {
     const copy: Record<string, unknown> = {}; seen.set(item, copy);
     for (const [key, child] of Object.entries(record)) {
       if (task && ["prototypeReviews", "prototypeReviewReplica", "prototypeReview", "prototypeReviewEvictions", "prototypeReviewHistoryTruncated"].includes(key)) continue;
+      if (key === "publicationRetryChallenge" && currentChallenge) {
+        const id = record.pipelineId ?? record.id;
+        if (typeof id !== "string" || typeof child !== "string" || child !== currentChallenge(id, sha)) continue;
+      }
       Object.defineProperty(copy, key, { value: visit(child), enumerable: true, writable: true, configurable: true });
     }
     return copy;
@@ -3188,7 +3194,8 @@ export function createMcpToolService(
           throw new McpToolRefusal(scopeError, scopeRefusal);
         }
       });
-      let result = withoutPrototypeTaskFields({ ...record.result, replayed: true });
+      let result = publicAnswerFields({ ...record.result, replayed: true }, bindings[tool].currentPublicationChallenge,
+        typeof effective.publicationRetrySha === "string" ? effective.publicationRetrySha : undefined);
       if (effective.full !== true && tool !== "relay_clones") result = shortIdsInAnswer(result);
       return result;
     },
@@ -3275,7 +3282,8 @@ export function createMcpToolService(
         const imageGuard = relayImageGuard(result);
         const imageNote = relayImageNote(result);
         if (!result.replayed) result = bindMcpPageCursorResult(typedTool, result, pageCaller);
-        result = withoutPrototypeTaskFields(result);
+        result = publicAnswerFields(result, binding.currentPublicationChallenge,
+          typeof effectiveArgs.publicationRetrySha === "string" ? effectiveArgs.publicationRetrySha : undefined);
         if (!isOriginalKeyLookupResult(result)) {
           context.assertResult?.(result);
         }
@@ -4666,7 +4674,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "`project` defaults to your own on a list, and is required to add or remove.",
   ].join(" "),
   claude_cloud_task: "Read saved Claude Cloud task readiness per allowed account without contacting the provider. prepare queues automatic discovery, repair and creation on every allowed account, or accountId, and returns immediately. Read again for the result and relay each localized step with its link. Only the operator, root or this project’s designated seat may prepare. Requires a GitHub repository; the project account pool is the off switch.",
-  codex_cloud_environment: "Read saved per-account Codex Cloud environment readiness for a project, or set/clear an account's manual override with expectedRevision and clientRequestId. Automatic preparation discovers matching GitHub repositories and creates private environments. Reads contact no provider. Only the operator or this project's designated seat sets overrides. Clearing reveals the legacy project override or automatic selection. nextCursor is supplied as after for another page.",
+  codex_cloud_environment: "Read saved per-account Codex Cloud environment readiness for a project, or set/clear an account's manual override with expectedRevision and clientRequestId. expectedRevision is the override revision: overrideRevision on every read row (0 before any override exists), not the binding revision, which automatic preparation keeps advancing; a stale one answers conflict with the current overrideRevision. A set override reads discovering, then ready or unavailable with a code and reason by its deadlineAt. Automatic preparation discovers matching GitHub repositories and creates private environments. Reads contact no provider. Only the operator or this project's designated seat sets overrides. Clearing reveals the legacy project override or automatic selection. nextCursor is supplied as after for another page.",
   role_presets: [
     "workerLimit reads the machine default and each project's own worker limit, with current running counts; detail:true adds overrides and the newest 20 changes. Set workerLimit {value: 1..64 or null, project?: project, reason: required text up to 300 characters} to change the machine default or one project's limit; running seats read it at their next wake. Do not combine workerLimit with overrides; expectedRevision applies only to overrides.",
     "Read — and change — which engine, model and effort each role runs on (builder, reviewer, verifier, architect, orchestrator, cleaner, prod-auditor, deployer, maintainer, and the builder and reviewer variants such as `trivial`, `frontend` or `apply-fixes`), the mapping the Settings agent mapping edits and `PUT /api/roles` writes.",
@@ -5074,6 +5082,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   send_message: z.object({
     clientRequestId: clientRequestIdSchema,
+    urgent: z.boolean().optional().describe("Project seat only. For a stop or urgent instruction, request delivery during the current turn at the next supported boundary. Otherwise the message waits for the next turn."),
     conversationId: z.string().optional(),
     transcriptPath: z.string().optional(),
     text: z.string().min(1),
@@ -5198,6 +5207,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
       comparison: z.boolean().optional(),
     }).optional().describe("Delivery target, using the PR head repository remote and full branch. The canonical repository plus branch has one Delegatus publisher. A competing creation becomes an internal comparison lane and names its owner; host Git/gh tools remain unchanged."),
     task: z.string().min(1).describe("Board title for the pipeline, in the operator's language."),
+    mergeHold: z.boolean().optional().describe("Keep the lane PR in draft and hold automatic merge until pipeline_action set-merge-hold releases it. Defaults to false."),
     prTitle: z.string().trim().min(1).max(120).regex(/^[^\r\n]+$/).optional().describe("English public PR title, separate from the board title. When omitted, derives an English title from the task or stage report."),
     taskIds: z.array(z.string()).optional()
       .describe("Board tasks this pipeline's work belongs to (#1720), recorded durably on the pipeline. EVERY stage launch — run, review-loop, retry, fail branch — reads this list at launch time and joins those tasks, so passing it in the create call is what keeps one product outcome on one card; a pipeline created without it is given a placeholder task of its own. Each id must name an existing task in the pipeline's project. pipeline_action \"link-task\" adds one afterwards, for the stages that have not started yet."),
@@ -5218,9 +5228,11 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     ),
     src: z.string().optional().describe("Optional for an authenticated exact caller generation; otherwise required. Creator transcript path (.jsonl) under the shared Claude transcript store or a Codex sessions root; a native ~/.claude/projects path is normalized to its shared-store mirror when that file exists."),
     autoStart: z.boolean().optional().describe("false creates a draft for the operator to start from the board."),
+    requirePublicationRetryGrant: z.boolean().optional().describe("After publication fails, wait for a fresh owner publish decision for each retry."),
     publication: z.enum(["internal", "remote-branch"]).optional().describe("Omitted: publish when the owner delivery target has a remote, local-only when it has none. internal: never push while the lane runs. remote-branch: requires a remote, pushes every accepted revision and fences reviews on the delivery branch. Without baseRef, the controller fetches origin/<baseBranch> time-bounded, or resolves local <baseBranch> when origin is absent."),
   }).passthrough(),
   pipeline_action: z.object({
+    mergeHold: z.boolean().optional().describe("Required for set-merge-hold. The lane creator, current project seat or operator can hold automatic readiness and merge (true) or resume normal readiness checks and the merge queue (false). Marking a PR ready on GitHub leaves the hold in place."),
     repeatReason: repeatReasonSchema.optional().describe("Why retry-stage or resolve-decision repeats the stage. Omitted stays unknown unless the controller knows the cause."),
     src: z.string().optional().describe("set-src: creator transcript path; required for this action."),
     overwrite: z.boolean().optional().describe("set-src: true authorizes replacing existing creator lineage; defaults to false."),
@@ -5266,7 +5278,8 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     expectedOwner: z.string().optional(),
     expectedEpoch: z.number().int().positive().optional(),
     reason: z.string().optional(),
-    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: supply the full 40-character commit SHA. The controller accepts it only on the clean lane checkout at that commit or by fast-forward. If needed it fetches the owned delivery branch. Poll get_pipeline remoteCheck for the result. Omit to use the current checkout under the original skip rules. publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
+    publicationRetryChallenge: z.string().regex(/^[0-9a-f]{64}$/).optional().describe("publish: copy the current get_pipeline publicationRetryChallenge and supply full acceptedSha to authorize one gated retry."),
+    acceptedSha: z.string().regex(/^[0-9a-f]{7,40}$/i).optional().describe("skip-stage: supply the full 40-character commit SHA. The controller accepts it only on the clean lane checkout at that commit or by fast-forward. If needed it fetches the owned delivery branch. Poll get_pipeline remoteCheck for the result. Omit to use the current checkout under the original skip rules. publish: requires a delivery remote. With none, add a remote and run set-delivery-remote first. Exact SHA to publish. A parked passed stage in committing can accept a moved head only when its worktree is clean, HEAD equals this SHA, its previously passed commit is an ancestor and all added work is verified clean integration of origin's configured main branch. Additional lane work or merge resolutions require a fresh review. A lane parked on a read-write stage attempt that did not pass (for example a Cloud builder that ended partial) also accepts its clean committed worktree HEAD here, from the lane's creator, its project's seat or the operator: it publishes that head so the next Cloud retry can start from it, never counts it as passed or reviewed, and keeps the accepted head and the attempt's verdict; run retry-stage after the publication settles (it is refused before that). It answers 409 while that attempt still holds its Cloud task or a submission with an unknown outcome, and the refusal names the way on. A known task: run retry-stage first, so the original task is collected; after an override-stage to another runtime that retry abandons the task instead, so return the stage to its original runtime before collecting. A Codex Cloud submission without a task id cannot be collected or retried: look for it in Codex Cloud, then leave the stage with skip-stage or close. A stage parked because its commit custody was refused (stateDetail starting «settling the stage push:» or «stage push refused:») instead accepts its reviewed clean HEAD in place, from the lane's creator, its project's seat or the operator, with no integration proof, once the stage's turn has ended. That HEAD may replace commits the stage amended or rebased before they were published; it must keep every commit already on the delivery branch. Preserves pass and reviewed provenance, updates lastPassedCommit and advances automatically after publication. Omit to retry its existing accepted commit, including a settled failed publication; no takeover is needed. Deferred skip-stage, review retry-stage and takeover are refused when the serving controller cannot handle them."),
     link: z.union([z.string(), z.number(), z.array(z.union([z.string(), z.number()]))]).optional()
       .describe("attach-link and detach-link (#2059): a PR or issue as \"#123\", \"123\", \"PR 123\", \"owner/repo#123\" or a github.com URL, or a list. A bare number means the pipeline's delivery repository. Attach what discovery cannot see: the pipeline's lane and delivery branches, its delivery.pr and the PR its stages reported are found without it. Allowed in every state; detach removes only links attached by hand. The answer carries workLinks, the resolved links."),
     part: z.boolean().optional().describe("attach-link only. True marks partial issue delivery. False authorizes closure when the lane lands. Omission preserves the stored intent."),
@@ -5274,13 +5287,18 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     taskId: z.string().min(1).optional().describe("link-task and unlink-task: the board task. unlink-task also clears finishes for it."),
     finishes: z.boolean().optional().describe("link-task only (#2187): whether this pipeline finishes the task. An upsert: on a task already linked it only sets or clears the flag; absent leaves it as it is. A marked lane's task moves to Done when the lane completes (merge setting off) or its PR merges (on), once no other started pipeline on the task is open."),
   }).passthrough().superRefine((args, ctx) => {
+    if (args.action === "set-merge-hold" && args.mergeHold === undefined) {
+      ctx.addIssue({ code: "custom", path: ["mergeHold"], message: "set-merge-hold requires mergeHold" });
+    }
     if (args.action !== "resolve-decision") return;
     for (const field of ["answer", "expectedStageId", "expectedRevision"] as const) {
       if (typeof args[field] !== "string" || !args[field].trim()) ctx.addIssue({ code: "custom", path: [field], message: `resolve-decision requires ${field}; read get_pipeline and retry the corrected request` });
     }
     if (!Number.isSafeInteger(args.expectedAttempt) || (args.expectedAttempt ?? 0) < 1) ctx.addIssue({ code: "custom", path: ["expectedAttempt"], message: "resolve-decision requires positive expectedAttempt from get_pipeline" });
     if (args.clientRequestId.length > 200) ctx.addIssue({ code: "custom", path: ["clientRequestId"], message: textLengthError("clientRequestId", args.clientRequestId.length, 200, "UTF-16 code units") });
-  }).meta({ allOf: [{ if: { properties: { action: { const: "resolve-decision" } }, required: ["action"] }, then: { required: ["answer", "expectedStageId", "expectedAttempt", "expectedRevision"], properties: { expectedAttempt: { minimum: 1 }, clientRequestId: { maxLength: 200, "x-length-unit": "UTF-16 code units" } } } }] }),
+  }).meta({ allOf: [
+    { if: { properties: { action: { const: "set-merge-hold" } }, required: ["action"] }, then: { required: ["mergeHold"] } },
+    { if: { properties: { action: { const: "resolve-decision" } }, required: ["action"] }, then: { required: ["answer", "expectedStageId", "expectedAttempt", "expectedRevision"], properties: { expectedAttempt: { minimum: 1 }, clientRequestId: { maxLength: 200, "x-length-unit": "UTF-16 code units" } } } }] }),
   recorded_check: recordedCheckInput.extend({ clientRequestId: clientRequestIdSchema }).strict(),
   stage_report: z.object({
     frames: renderedFrames.optional().describe("On a pass that checked rendered screens: the final screenshots you looked at, for the pull request. Path relative to LLV_EVIDENCE_DIR, SHA-256 of the file, viewport width in pixels, language and theme. Optional: a pass without frames stands."),
@@ -5431,6 +5449,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   }).passthrough(),
   get_pipeline: z.object({
     full: z.boolean().optional().describe("true returns the complete pipeline, including prompts, transcripts, delivery and work links."),
+    publicationRetrySha: z.string().regex(/^[0-9a-f]{40}$/).optional().describe("Request publicationRetryChallenge for this exact clean HEAD on the current attempt, including a merged or new continuation. Supply the same full SHA as acceptedSha on publish."),
     clientRequestId: clientRequestIdSchema.optional(),
     pipelineId: entityIdSchema,
     stageId: z.string().min(1).optional()
@@ -5730,7 +5749,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     accountId: z.string().regex(/^[A-Za-z0-9_-]{1,100}$/).optional(), clientRequestId: clientRequestIdSchema.optional() }).strict(),
   codex_cloud_environment: z.object({ action: z.enum(["read", "set"]), project: z.string().trim().min(1).max(256),
     accountId: z.string().regex(/^[A-Za-z0-9_~-]{1,200}$/).optional(), environmentId: z.string().max(200).nullable().optional(),
-    expectedRevision: z.number().int().nonnegative().optional(), after: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).optional(),
+    expectedRevision: z.number().int().nonnegative().optional().describe("For set: the override revision (overrideRevision on a read row, 0 before any override exists), not the binding revision."), after: z.string().max(1024).optional(), limit: z.number().int().min(1).max(100).optional(),
     clientRequestId: clientRequestIdSchema.optional() }).strict(),
   account_project_binding: z.object({
     clientRequestId: clientRequestIdSchema,

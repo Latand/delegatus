@@ -4553,7 +4553,7 @@ test("publishPipelineBranch refuses a dirty worktree and preserves the uncommitt
 
     expect(await publishPipelineBranch(box.subject, realExec, { acceptedSha: passed })).toEqual({
       ok: false,
-      error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying review",
+      error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying",
     });
     expect((await git(box.subject.worktreeDir, "status", "--porcelain"))).toBe("?? in-progress.txt");
     expect(fs.readFileSync(path.join(box.subject.worktreeDir, "in-progress.txt"), "utf8")).toBe("unfinished\n");

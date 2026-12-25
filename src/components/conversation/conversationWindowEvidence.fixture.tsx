@@ -81,9 +81,9 @@ import { OWN_STEPS_TOTAL, ownStepsArrival, ownStepsTranscript, type OwnStepsArri
 import { OwnMessageStepControl, readStepState, type OwnSteps } from "./OwnMessageSteps";
 import { UnconfirmedMessageRows } from "./UnconfirmedMessageRows";
 import { UnconfirmedCounter } from "./UnconfirmedCounter";
-import { engineLines, engineRecord, recordedTurn, type Engine, stepEnd } from "@/components/feed/__fixtures__/engineRecords";
+import { engineLines, engineRecord, recordedTurn, type Engine, type Step, stepEnd } from "@/components/feed/__fixtures__/engineRecords";
 import { projectRuntimeLiveTurnItem, type RuntimeLiveTurn } from "@/lib/runtime/liveTurn";
-import { KIND_TOKENS, kindSteps, REVIEWER, timelineSteps } from "./fixtures/timelineScene";
+import { KIND_TOKENS, kindSteps, LATE, orderSteps, peopleSteps, pictureSteps, REVIEWER, timelineSteps } from "./fixtures/timelineScene";
 import { OperatorMessageRow } from "./OperatorMessageRow";
 import { OutboxBubblesView } from "./OutboxBubbles";
 import {
@@ -1286,6 +1286,9 @@ function inventedGrid(width: number, height: number, hue: number, label: string)
 
 const PANE_META = { name: "capture.png", kind: "image", mime: "image/png", size: 1, mtimeMs: 1, etag: '"capture"' } as const;
 
+/** The pane stands without the sheet that would step, close or read its size. */
+const paneAlone = () => {};
+
 function ImageViewersFixture() {
   const pane = params.get("viewer") === "pane";
   const phone = useIsMobile();
@@ -1298,7 +1301,7 @@ function ImageViewersFixture() {
   return (
     <div data-evidence-case="image-viewers" data-viewer-closed={closed ? "" : undefined} data-pane-failure={failure ?? undefined} className="bg-canvas text-primary">
       <div className="flex h-dvh flex-col">
-        {pane ? <ImagePane path="/w/capture.png" meta={PANE_META} mobile={phone} onFailure={setFailure} /> : null}
+        {pane ? <ImagePane path="/w/capture.png" meta={PANE_META} mobile={phone} onFailure={setFailure} onStep={paneAlone} onClose={paneAlone} onZoom={paneAlone} onFacts={paneAlone} /> : null}
       </div>
       <div className="h-[60dvh]" />
       {pane || closed ? null : (
@@ -2367,6 +2370,30 @@ export interface TimelineControls {
   arrive(kind: "answer" | "end"): void;
 }
 
+/** What the server knows of the messages in `steps`: who sent each, and that it arrived. */
+function installDeliveredMessages(conversationId: string, steps: readonly Step[], lang: "en" | "uk"): void {
+  const members = [
+    { memberId: "member-a", name: lang === "uk" ? "Олена" : "Olena", color: "teal", initials: "O" },
+    { memberId: "member-b", name: lang === "uk" ? "Олександра-Вікторія Вигадана-Довгопрізвищенко" : "Alexandria-Victoria Longsurname-Inventedbury", color: "violet", initials: "AV" },
+  ];
+  const sent = steps.flatMap((step, n) => "ask" in step && step.sent ? [{ n, token: step.sent, by: step.by, nobody: step.nobody, id: `timeline-message-${n}` }] : []);
+  const own = sent.filter(({ by }) => !by);
+  const evidence = {
+    messages: Object.fromEntries(sent.map(({ n, by, id }) => [`u-${n}`, by ? { origin: "agent", senderRole: by } : { origin: "operator", submissionId: id }])),
+    occurrences: [],
+    submissions: Object.fromEntries(own.map(({ token, id }) => [token, id])),
+    senders: Object.fromEntries(own.filter(({ nobody }) => !nobody).map(({ id }, index) => [id, members[index % members.length]])),
+  };
+  const answer = window.fetch;
+  window.fetch = (async (input, init) => {
+    const url = new URL(String(input instanceof Request ? input.url : input), location.href);
+    if (url.pathname === "/api/log/provenance") return Response.json(evidence);
+    const asked = url.searchParams.getAll("submissionId");
+    if (url.pathname !== "/api/runtime/delivery-progress" || !asked.some((id) => own.some((message) => message.id === id))) return answer(input, init);
+    return Response.json({ operatorMessages: asked.map((submissionId) => ({ conversationId, submissionId, state: "confirmed", proof: "claude-transcript" })) });
+  }) as typeof fetch;
+}
+
 function mountTimeline(root: HTMLElement): void {
   const engine: Engine = params.get("engine") === "codex" ? "codex" : "claude";
   const lang = params.get("lang") === "uk" ? "uk" : "en";
@@ -2374,12 +2401,21 @@ function mountTimeline(root: HTMLElement): void {
   const conversationId = "conversation_timeline";
   const gap = 4000;
   const pictures = [inventedFrame(390, 640, 210, "184.20"), inventedFrame(1280, 800, 150, "184.19")];
-  const steps = scene === "kinds" ? kindSteps(lang, pictures[0]!) : timelineSteps(lang, scene === "done" ? "done" : "work", pictures);
+  /* Every message of the conversation went through Delegatus and has a sender,
+     as an installation with members records it. */
+  const steps = (scene === "kinds" ? kindSteps(lang, pictures[0]!) : scene === "people" ? peopleSteps(lang, pictures)
+    : scene === "picture" ? pictureSteps(lang, pictures[0]!) : scene === "order" ? orderSteps(lang)
+    : timelineSteps(lang, scene === "done" ? "done" : "work", pictures))
+    .map((step, n) => "ask" in step ? { ...step, sent: deliveryDedupToken(`timeline-${n}`) } : step);
   /* The last step began a few seconds ago. */
   const start = Date.now() - steps.slice(0, -1).reduce((at, step) => stepEnd(step, at) + gap, 0) - 9_000;
   let lines = engineLines(engine, scene === "live" ? steps.slice(0, 7) : steps, start, gap, scene === "kinds" ? KIND_TOKENS : undefined);
+  if (scene === "order") lines = lines.map((line) => {
+    const record = JSON.parse(line) as { timestamp: string };
+    return line.includes('"id":"late"') ? JSON.stringify({ ...record, timestamp: new Date(Date.parse(record.timestamp) - LATE).toISOString() }) : line;
+  });
   let liveTurn: RuntimeLiveTurn | null = null;
-  let running = scene !== "done" && scene !== "kinds";
+  let running = !["done", "kinds", "people", "picture", "order"].includes(scene ?? "");
   let revision = 1;
   const listeners = new Set<() => void>();
   const store = emptyStore();
@@ -2417,6 +2453,7 @@ function mountTimeline(root: HTMLElement): void {
   });
   setLogFeedDependenciesForTests({ useLogTail: () => useSyncExternalStore(subscribe, () => tail, () => tail) });
   installFakeComposerHost();
+  installDeliveredMessages(conversationId, steps, lang);
   if (params.get("agent") !== "starting") publishConversationAvailability(new Set([REVIEWER]), new Map([["native-1", REVIEWER]]));
   /* `owed=1`: a message nobody could confirm. `refuse=1`: the server refuses the next send. */
   if (params.has("owed")) {
@@ -2489,7 +2526,7 @@ function mountTimeline(root: HTMLElement): void {
   const surface = params.get("surface") === "orchestrator" ? "orchestrator" : "pane";
   const reactRoot = createRoot(root);
   const render = () => reactRoot.render(<>
-    <FinishedAgentView file={file()} surface={surface} wide />
+    <FinishedAgentView file={file()} surface={surface} width={params.has("column") ? "max-w-[420px]" : ""} />
     {params.has("voice") ? <VoiceCompanionHost project="demo" mobile={window.innerWidth < 768} /> : null}
   </>);
   render();
@@ -2501,7 +2538,7 @@ const timelineStepsLast = (lang: "en" | "uk") => { const last = timelineSteps(la
    On the phone both are what `MobileFocusView` mounts: the shell's bar with
    `ChatBarTitle` over a `BranchPane` with its chrome in the menu, the seat
    with its own placeholder. */
-function FinishedAgentView({ file, surface, wide = false }: { file: FileEntry; surface: "pane" | "orchestrator"; wide?: boolean }) {
+function FinishedAgentView({ file, surface, width = "max-w-[720px]" }: { file: FileEntry; surface: "pane" | "orchestrator"; width?: string }) {
   const { t } = useLocale();
   const phone = useIsMobile();
   const taken = useKeyboardInset();
@@ -2538,7 +2575,7 @@ function FinishedAgentView({ file, surface, wide = false }: { file: FileEntry; s
   }
   return (
     <main data-evidence-case="finished-agent" className="flex h-dvh min-h-0 flex-col bg-canvas p-3 text-primary">
-      <div className={`mx-auto flex min-h-0 w-full flex-1 ${wide ? "" : "max-w-[720px]"}`}>
+      <div className={`mx-auto flex min-h-0 w-full flex-1 ${width}`}>
         {seat ? (
           <div data-link-path={file.path} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden rounded-[10px] border border-border bg-card">
             <OrchestratorConversation file={file} projectName="delegatus" />
@@ -2714,16 +2751,19 @@ else if (root && requested === "operator-delivery") {
       ...records[Number(submissionId.slice(5))] })) });
   }) as typeof fetch;
   const texts = params.get("lang") === "uk"
-    ? ["Перевір чергу", "Покажи звіт", "Перевір, будь ласка, чому зникла кнопка зупинки. Додаю скриншот із телефона.", "Перевір збірку"]
-    : ["Check the queue", "Show the report", "Please check why the stop button disappeared. I attached a screenshot from my phone.", "Check the build"];
+    ? ["Перевір чергу", "Покажи звіт", "Перевір, будь ласка, чому зникла кнопка зупинки. Додаю скриншот із телефона.", "Перевір збірку", "Дякую"]
+    : ["Check the queue", "Show the report", "Please check why the stop button disappeared. I attached a screenshot from my phone.", "Check the build", "Thanks"];
+  const at = Date.parse("2026-12-10T12:00:00Z");
+  setTeamViewForTests({ mode: "team", me: { id: "member-a", name: params.get("lang") === "uk" ? "Олександра-Вікторія Вигадана-Довгопрізвищенко" : "Alexandria-Victoria Longsurname-Inventedbury", color: "teal", role: "owner", status: "active", telegram: null }, members: [], methods: {} } as never);
   createRoot(root).render(<main className="min-h-dvh bg-canvas text-primary"><TimelineBox>
     {texts.map((text, index) => {
       const id = "item-" + index;
       return <OperatorMessageRow key={id} conversationId={conversationId} submissionId={id}
-        entry={index === 1 ? null : { id, text, at: 1, images: index === 2 ? 1 : 0, operationId: id, state: index === 3 ? "failed" : "delivered",
+        entry={index === 1 ? null : { id, text, at, images: index === 2 ? 1 : 0, ...(index === 4 ? {} : { operationId: id }), state: index === 3 ? "failed" : index === 4 ? "delivering" : "delivered",
           deliveryReceipt: index === 3 ? { conversationId, operationId: id, idempotencyKey: id, kind: "send", status: "failed",
             revision: 2, at: "2026-12-10T12:00:00Z", resend: "safe" } : undefined }}
-        canonical={index === 1 ? { text } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {},
+        at={index === 1 ? at : undefined}
+        canonical={index === 1 ? { text, at } : null} actions={{ onCancel() {}, onRetry() {}, onRetryOperation() {},
           async onInterruptQueue() {
             root.dataset.interrupted = id;
             records[0] = { state: "confirmed", proof: "claude-input" };

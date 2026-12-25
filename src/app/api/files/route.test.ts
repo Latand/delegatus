@@ -43,6 +43,7 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "./projectionQueue";
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
+import { createWorkspaceFilesResponder } from "@/lib/team/workspaceFilesResponse";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { emptyAgentStateMetrics } from "@/lib/agentState/model";
@@ -4467,17 +4468,49 @@ test.each([1, 4, 8])("board v2 shares a changed poll across %s tabs with exact f
   expect(await reset.json()).toEqual(expected);
 });
 
-/* Next drops a route response's own `content-encoding` and encodes the answer
-   itself (its compression layer, which skips a response that already names an
-   encoding). A route that gzips its body is therefore encoded twice behind one
-   label, and the browser reads gzip bytes where it expects JSON. Every board
-   answer leaves the route unencoded, whatever the caller accepts. */
-test("board bodies leave the route unencoded for a caller that accepts gzip", async () => {
+/* Next drops a route response's own `content-encoding`, so a route that only
+   gzips its body is encoded twice behind one label. The route marks its answer
+   instead, and the Node response names the encoding (gzipResponse.ts). */
+test("a board body reaches the Node response as the gzip its build made, and stays plain where nothing names the encoding", async () => {
+  const { ServerResponse } = await import("node:http");
+  const { gunzipSync } = await import("node:zlib");
   scannedFiles = retainedHistory(500);
-  const plain = await (await GET(new Request("http://127.0.0.1/api/files?view=summary"))).text();
-  const response = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "accept-encoding": "gzip, deflate, br" } }));
-  expect(response.headers.get("content-encoding")).toBeNull();
-  expect(await response.text()).toBe(plain);
+  const url = "http://127.0.0.1/api/files?view=summary";
+  const accepting = () => GET(new Request(url, { headers: { "accept-encoding": "gzip, deflate, br" } }));
+  const send = async (response: Response) => {
+    const node = new ServerResponse({ method: "GET", headers: {} } as never);
+    response.headers.forEach((value, name) => { node.setHeader(name, value); });
+    return { encoding: node.getHeader("content-encoding"), vary: String(node.getHeader("vary")), etag: node.getHeader("etag"), bytes: Buffer.from(await response.arrayBuffer()) };
+  };
+  const first = await GET(new Request(url));
+  const plain = await first.text();
+  const unnamed = await accepting();
+  expect(unnamed.headers.get("content-encoding")).toBeNull();
+  expect(await unnamed.text()).toBe(plain);
+
+  const [one, two] = [await send(await accepting()), await send(await accepting())];
+  expect(one.encoding).toBe("gzip");
+  expect(one.vary).toContain("accept-encoding");
+  expect(one.etag).toBe(first.headers.get("etag")!);
+  expect(gunzipSync(one.bytes).toString()).toBe(plain);
+  expect(two.bytes.equals(one.bytes)).toBe(true);
+  for (const accept of ["br", "gzip;q=0"]) {
+    const refused = await send(await GET(new Request(url, { headers: { "accept-encoding": accept } })));
+    expect(refused.encoding).toBeUndefined();
+    expect(refused.bytes.toString()).toBe(plain);
+  }
+  const unchanged = await GET(new Request(url, { headers: { "accept-encoding": "gzip", "if-none-match": first.headers.get("etag")! } }));
+  expect(unchanged.status).toBe(304);
+  expect(await unchanged.text()).toBe("");
+
+  // A changed board is never sent under the bytes of the one before it.
+  scannedFiles = retainedHistory(500, 3);
+  await currentFileScan({ fresh: true });
+  let changed = await send(await accepting());
+  // A read may answer the held board while its successor builds.
+  for (let attempt = 0; attempt < 200 && changed.etag === one.etag; attempt++) { await Bun.sleep(20); changed = await send(await accepting()); }
+  expect(changed.etag).not.toBe(one.etag);
+  expect(gunzipSync(changed.bytes).toString()).toContain("9999");
 });
 
 test("#1994: deltas are negotiated only within the exact summary scope that certified the base", async () => {
@@ -4960,6 +4993,38 @@ test("a persisted v2 summary bootstraps exact bytes before the current board ref
   expect((await refined.json()).boardProtocol).toBe(2);
 });
 
+test("a board read does not wait for a slow directory walk, and the next one sees what it found", async () => {
+  const url = "http://127.0.0.1/api/files?view=summary";
+  setFileCatalogMembershipProbeForTests(async () => "before");
+  await (await GET(new Request(url), () => undefined)).text();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const settled = await GET(new Request(url), () => undefined);
+    await settled.body?.cancel();
+    if (settled.headers.get("x-llv-files-generation") === settled.headers.get("x-llv-files-target-generation")
+      && settled.headers.get("x-llv-files-projection-cache") === "hit") break;
+    await Bun.sleep(20);
+  }
+  let finish!: (membership: string) => void;
+  let walks = 0;
+  setFileCatalogMembershipProbeForTests(() => { walks++; return new Promise(resolve => { finish = resolve; }); });
+  const generation = async () => {
+    const response = await GET(new Request(url), () => undefined);
+    expect(response.status).toBe(200);
+    expect((await response.json()).readProjection).toBe("board-summary");
+    return [Number(response.headers.get("x-llv-files-generation")), Number(response.headers.get("x-llv-files-target-generation"))];
+  };
+  const [served, target] = await generation();
+  expect(target).toBe(served);
+  // Readers share the walk that is still running.
+  await generation();
+  expect(walks).toBe(1);
+  finish("after");
+  await Bun.sleep(0);
+  setFileCatalogMembershipProbeForTests(async () => "after");
+  const [, next] = await generation();
+  expect(next).toBeGreaterThan(served!);
+});
+
 test("a large saved summary yields to queued work while its body is consumed", async () => {
   const saved = JSON.parse(await seedSummaryBootstrap());
   const body = JSON.stringify({ ...saved, padding: "x".repeat(4 * 1024 * 1024) });
@@ -5049,6 +5114,131 @@ for (const headers of bootstrapRequiredHeaders) {
 }
 
 
+
+describe("a browser's first board read after the server's own readers built the plain board", () => {
+  const boardRequest = (headers: Record<string, string> = {}) => new Request("http://127.0.0.1/api/files?view=summary", {
+    headers: { "x-llv-board-protocol": "2", ...headers },
+  });
+  const inflight = () => (globalThis as typeof globalThis & { __llvFilesProjectionInflight: Map<string, Promise<unknown>> }).__llvFilesProjectionInflight;
+  const plainScope = JSON.stringify([null, "summary"]);
+
+  test("it is answered with that board, marked stale, and its own board follows", async () => {
+    scannedFiles = [file("/sessions/current.jsonl")];
+    await seedSummaryBootstrap();
+    const plain = await operatorBoardRepresentation();
+    const work: Array<() => Promise<void>> = [];
+    const first = await GET(boardRequest(), callback => { work.push(callback); });
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("stale");
+    // The plain body has no board marker, so a header claiming one would be refused by the browser.
+    expect(first.headers.get("x-llv-board-protocol")).toBeNull();
+    expect(parseFilesBuilt(first.headers.get(FILES_BUILT_HEADER))).toBeDefined();
+    expect(await first.json()).toEqual(plain as never);
+    expect(work).toHaveLength(1);
+    await work[0]!();
+    const own = await GET(boardRequest({ "if-none-match": first.headers.get("etag")!, "x-llv-files-delta": "1" }));
+    expect(own.headers.get("x-llv-board-protocol")).toBe("2");
+    expect(own.headers.get("x-llv-files-projection-cache")).toBe("hit");
+    expect(own.headers.get("x-llv-files-delta-base")).toBeNull();
+    expect((await own.json()).boardProtocol).toBe(2);
+  });
+
+  test("without a saved copy it joins the running build", async () => {
+    let release!: () => void;
+    scanGates = [new Promise<void>(resolve => { release = resolve; })];
+    const preparing = operatorBoardRepresentation();
+    const reading = GET(boardRequest(), () => undefined);
+    release();
+    const plain = await preparing;
+    const first = await reading;
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("stale");
+    expect(await first.json()).toEqual(plain as never);
+  });
+
+  test("a read ahead of the startup build keeps its place", async () => {
+    let release!: () => void;
+    scanGates = [new Promise<void>(resolve => { release = resolve; })];
+    const before = scans;
+    const sequence = (globalThis as { __llvFilesProjectionSequence?: number }).__llvFilesProjectionSequence ?? 0;
+    const reading = GET(boardRequest(), () => undefined);
+    // The read must be the first one waiting for the scan.
+    while (scans === before) await Bun.sleep(1);
+    const preparing = prepareBoardSummary(true);
+    release();
+    const first = await reading;
+    await preparing;
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect(parseFilesBuilt(first.headers.get(FILES_BUILT_HEADER))!.sequence).toBe(sequence + 1);
+  });
+
+  test("a failed build of the plain board leaves the ordinary read", async () => {
+    const failed = Promise.reject(new Error("fixture build failed"));
+    failed.catch(() => undefined);
+    inflight().set(plainScope, failed);
+    const first = await GET(boardRequest());
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect((await first.json()).boardProtocol).toBe(2);
+  });
+
+  test.each([
+    ["an agent", "?view=summary", { [VIEWER_SPAWN_CAPABILITY_HEADER]: "fixture-agent" }],
+    ["a pinned read", "?view=summary&path=/fixture/pinned.jsonl", {}],
+    ["a required revision", "?view=summary", { "x-llv-files-revision": "1" }],
+    ["a completion read", "?view=summary", { "x-llv-files-generation": "1" }],
+  ] as [string, string, Record<string, string>][])("%s never gets it", async (_name, query, headers) => {
+    await operatorBoardRepresentation();
+    const response = await GET(new Request(`http://127.0.0.1/api/files${query}`, { headers: { "x-llv-board-protocol": "2", ...headers } }));
+    expect(response.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect((await response.json()).boardProtocol).toBe(2);
+  });
+
+  test("a full disk is reported by an ordinary read", async () => {
+    await operatorBoardRepresentation();
+    noteStateDiskFull("fixture write failure");
+    const response = await GET(boardRequest());
+    expect((await response.json()).systemHealth.storage.writes.state).toBe("disk-full");
+  });
+});
+
+test.each(["missing", "damaged", "foreign"])("a %s saved copy falls back to the current board", async (kind) => {
+  scannedFiles = [file("/sessions/saved.jsonl")];
+  await seedSummaryBootstrap();
+  const copy = path.join(stateDir, "board-summary-bootstrap.bin");
+  const bytes = fs.readFileSync(copy);
+  if (kind === "missing") fs.rmSync(copy);
+  if (kind === "damaged") { bytes[bytes.readUInt32BE(0) + 20]! ^= 1; fs.writeFileSync(copy, bytes); }
+  if (kind === "foreign") fs.writeFileSync(copy, Buffer.from(bytes.toString("latin1").replace("operator-global-summary", "another-server-summary!"), "latin1"));
+  scannedFiles = [file("/sessions/current.jsonl")];
+  fs.rmSync(path.join(stateDir, "files-scan-snapshot.json"), { force: true });
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const response = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "x-llv-board-protocol": "2" } }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect((await response.json()).files.map((entry: FileEntry) => entry.path)).toEqual(["/sessions/current.jsonl"]);
+  } finally { warn.mockRestore(); }
+});
+
+test("a member's first read of the saved copy carries only their own project", async () => {
+  scannedFiles = [{ ...file("/sessions/own.jsonl"), project: "dir-own" }, { ...file("/sessions/foreign.jsonl"), project: "dir-foreign" }];
+  const saved = await seedSummaryBootstrap();
+  expect(saved).toContain("dir-foreign");
+  const own = (project: string | null | undefined) => project === "dir-own";
+  const scope = { memberId: "member", owner: false, manager: false, projectFilter: { allowed: ["dir-own"] }, workspaces: [],
+    role: () => "member", canAct: own, canReadFile: own, access: (project: string | null | undefined) => own(project) ? "member" : "none" } as unknown as Parameters<ReturnType<typeof createWorkspaceFilesResponder>>[1];
+  const sources: string[] = [];
+  const respond = createWorkspaceFilesResponder(async (request, after) => {
+    const response = await GET(request, after);
+    sources.push(response.headers.get("x-llv-files-projection-cache")!);
+    return response;
+  }, () => scope);
+  const response = await respond(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "x-llv-board-protocol": "2" } }), scope, () => undefined);
+  const text = await response.text();
+  expect(text).toContain("/sessions/own.jsonl");
+  expect(text).not.toContain("foreign");
+  expect(sources).toEqual(["bootstrap"]);
+});
 
 async function refinedBootstrapSummary(): Promise<Response> {
   // The ordinary scan protocol can answer generation zero while the shared

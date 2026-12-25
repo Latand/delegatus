@@ -6,6 +6,10 @@
  */
 export const bootEn = {
   "rail.overview": "Overview",
+  "overview.inProgress": "In progress",
+  "overview.needs": "Needs you",
+  "legatus.rail.row": "Legatus",
+  "nav.overview": "Overview",
   "dash.loadingBoard": "Loading the board…",
   "mobile2.board.orchestrator": "Orchestrator",
   "mobile2.board.working": "Working",
@@ -23,6 +27,10 @@ export const bootEn = {
 
 export const bootUk: Record<keyof typeof bootEn, string> = {
   "rail.overview": "Огляд",
+  "overview.inProgress": "У роботі",
+  "overview.needs": "Потрібні ви",
+  "legatus.rail.row": "Легат",
+  "nav.overview": "Огляд",
   "dash.loadingBoard": "Завантаження дошки…",
   "mobile2.board.orchestrator": "Оркестратор",
   "mobile2.board.working": "У роботі",

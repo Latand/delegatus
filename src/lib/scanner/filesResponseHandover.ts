@@ -77,16 +77,16 @@ function admit(resultDirectory: string, bytes: number, env?: Readonly<Record<str
 const WRITE = { encoding: "utf8", mode: 0o600, flag: "wx" } as const;
 
 /** Write one body for the other process and return the path it was given. */
-export function writeHandoverSync(resultDirectory: string, name: string, text: string, env?: Readonly<Record<string, string | undefined>>): string {
-  const memory = admit(resultDirectory, Buffer.byteLength(text), env);
+export function writeHandoverSync(resultDirectory: string, name: string, body: string | Uint8Array, env?: Readonly<Record<string, string | undefined>>): string {
+  const memory = admit(resultDirectory, Buffer.byteLength(body), env);
   if (memory) {
     const file = path.join(memory, name);
-    try { fs.writeFileSync(file, text, WRITE); return file; }
+    try { fs.writeFileSync(file, body, WRITE); return file; }
     catch { fs.rmSync(file, { force: true }); }
   }
   fs.mkdirSync(resultDirectory, { recursive: true, mode: 0o700 });
   const file = path.join(resultDirectory, name);
-  fs.writeFileSync(file, text, WRITE);
+  fs.writeFileSync(file, body, WRITE);
   return file;
 }
 

@@ -2202,10 +2202,10 @@ test("retry-stage accepts a gone host without waiting for its busy transcript to
     error: "confirmed stalled attempt was stopped for retry" });
 });
 
-test("a usage-guard hold survives a controller process restart, then one replacement passes (#3158)", () => {
+test("the paid-credit guard survives restart and reset until fresh headroom admits one replacement (#3158)", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-guard-restart-"));
   // Each phase is a fresh controller process reading the same SQLite store.
-  // The quota observation ages while the four-hour reset remains in the future.
+  // Account A has paid credits and has not authorized spending them.
   const program = `
     import { test } from "bun:test";
     const { harness, create, tickPipelines, loadPipelines, savePipelines, expect } = await import(${JSON.stringify(path.resolve("src/lib/pipelines/engine.fixture.ts"))});
@@ -2216,7 +2216,7 @@ test("a usage-guard hold survives a controller process restart, then one replace
     const phase = Number(process.env.GUARD_PHASE);
     const h = harness();
     const start = 1_000_000, reset = start + 4 * 3_600_000;
-    let now = phase === 0 ? start : phase === 1 ? start + 10 * 60_000 : reset + 60_000;
+    let now = phase === 0 ? start : phase === 1 ? start + 10 * 60_000 : reset + 15 * 60_000;
     h.ports.now = () => new Date(now).toISOString();
     const spawn = h.ports.spawnAgent;
     h.ports.spawnAgent = async (input, reserved) => ({ ...await spawn(input, reserved), paneId: null });
@@ -2232,7 +2232,9 @@ test("a usage-guard hold survives a controller process restart, then one replace
     const observation = { engine: "codex", accountId: "account-a", authenticated: true,
       authCheckedAt: new Date(phase === 2 ? now : start).toISOString(), observedAt: new Date(phase === 2 ? now : start).toISOString(), bootId: "fixture",
       provenance: { source: "live", reason: null, staleSince: null },
-      limits: { session: null, weekly: { usedPercent: phase === 2 ? 20 : 100, resetsAt: reset / 1000 },
+      limits: { session: null, weekly: { usedPercent: phase === 2 ? 20 : 100,
+          resetsAt: (phase === 2 ? reset + 7 * 86_400_000 : reset) / 1000 },
+        credits: { hasCredits: true, balance: "1", unlimited: false },
         plan: "pro", capturedAt: (phase === 2 ? now : start) / 1000 } };
     h.ports.allowedAccountIds = () => ["account-a"];
     h.ports.accountQuota = (_engine, id, model) => accountQuotaVerdict([observation], id, now, model);
@@ -2240,14 +2242,18 @@ test("a usage-guard hold survives a controller process restart, then one replace
     h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { engine: "codex", accountId: "account-a", kind: "managed",
       home: process.env.GUARD_STATE, transcriptRoot: process.env.GUARD_STATE, env: {} } });
     const first = loadPipelines()[0].runs[0].attempts[0];
+    if (phase === 1) expect(first.suspension?.hold).toMatchObject({
+      accountId: "account-a", observedAt: observation.observedAt, resetsAt: reset / 1000,
+    });
     h.durableTurns.set(first.agentPath, { turn: "busy", message: null, lastRecordAt: start });
     if (phase < 2) {
       for (let tick = 0; tick < (phase === 0 ? 1 : 80); tick++) {
         await tickPipelines([], h.ports);
         const lane = loadPipelines()[0];
         expect(lane.runs[0].attempts).toHaveLength(1);
-        now += 120_000;
+        now += 3 * 60_000;
       }
+      if (phase === 1) expect(now - 3 * 60_000).toBeGreaterThan(reset);
       expect(h.spawnInputs).toHaveLength(phase === 0 ? 1 : 0);
     } else {
       // Restarting the fixture also resets its fake launch counter. Reserve

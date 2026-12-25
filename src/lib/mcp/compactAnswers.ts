@@ -11,7 +11,7 @@
  * without `compact` for a liveness row.
  */
 import { createHash } from "node:crypto";
-import { liveFreshObservation } from "@/lib/accounts/accountProjection";
+import { freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
 import type { AccountProjectBinding } from "@/lib/accounts/projectBindings";
@@ -21,7 +21,7 @@ import { latestOperationalStageAttempt } from "@/lib/pipelines/attemptSelection"
 import { boundedStageExecution, clampChars, clampLine, cloudAttemptRead } from "@/lib/pipelines/listProjection";
 import { graphDigest, stageDigests } from "@/lib/pipelines/stageDigest";
 import { attemptAccountPin, currentRuntimeSeat } from "@/lib/pipelines/runtimeSwitch";
-import type { Pipeline, PipelineStage, PipelineStageAttempt, PipelineStageReport } from "@/lib/pipelines/types";
+import { withMergeHoldDetail, type Pipeline, type PipelineStage, type PipelineStageAttempt, type PipelineStageReport } from "@/lib/pipelines/types";
 import { launchRuntimeLabel, variantForParams } from "@/lib/roles/paramConfig";
 import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
 import { modelTierWindows, type LimitWindow } from "@/lib/types";
@@ -34,12 +34,14 @@ const SUMMARY_CHARS = 2_000;
 export function pipelineCheckFields(pipeline: Pipeline) {
   const result = pipeline.delivery?.operation?.result;
   return {
+    ...(pipeline.publicationRetryGate ? { requirePublicationRetryGrant: true } : {}),
+    ...(pipeline.mergeHeldBy ? { mergeHeldBy: pipeline.mergeHeldBy } : {}),
     ...(pipeline.remoteAction ? { remoteCheck: { id: pipeline.remoteAction.id, action: pipeline.remoteAction.action,
       state: pipeline.remoteAction.state, ...(pipeline.remoteAction.acceptedSha ? { acceptedSha: pipeline.remoteAction.acceptedSha } : {}),
       ...(pipeline.remoteAction.error ? { error: clampChars(pipeline.remoteAction.error, ERROR_CHARS) } : {}) } } : {}),
     ...(pipeline.publicationAdmission ? { publicationAdmission: { id: pipeline.publicationAdmission.id, state: pipeline.publicationAdmission.state,
       ...(pipeline.publicationAdmission.error ? { error: clampChars(pipeline.publicationAdmission.error, ERROR_CHARS) } : {}) } } : {}),
-    ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id,
+    ...(pipeline.delivery?.operation ? { publicationCheck: { id: pipeline.delivery.operation.id, origin: pipeline.delivery.operation.origin,
       state: pipeline.delivery.operation.state, sha: pipeline.delivery.operation.sha,
       ...(result ? { result: result.ok ? { ok: true, remote: result.remote, sha: result.sha,
         ...(result.detail ? { detail: clampChars(result.detail, ERROR_CHARS) } : {}),
@@ -58,7 +60,7 @@ export function pipelineAcknowledgement(pipeline: Pipeline) {
   return {
     pipelineId: pipeline.id,
     state: pipeline.state,
-    stateDetail: clampChars(pipeline.stateDetail, ACK_DETAIL_CHARS),
+    stateDetail: clampChars(withMergeHoldDetail(pipeline).stateDetail, ACK_DETAIL_CHARS),
     cursor: pipeline.cursor ? { stageId: pipeline.cursor.stageId, state: pipeline.cursor.state } : null,
     closedAt: pipeline.closedAt ?? null,
     ...pipelineCheckFields(pipeline),
@@ -251,6 +253,7 @@ export function pipelineStageRead(pipeline: Pipeline, stageId: string, attempt?:
         serviceTierSource: selected.effectiveRole.serviceTierSource ?? null,
       } : null),
       accountPin: attemptAccountPin(stage, selected),
+      ...(selected.fallbackAccountId && selected.fallbackAccountId === selected.accountId ? { fallbackAccount: selected.fallbackAccountId } : {}),
       roleParams: selected.definition?.role?.params ?? null,
       access: selected.effectiveRole?.access ?? null,
       promptMetadata: promptMetadata(selected.definition?.prompt),
@@ -432,7 +435,7 @@ export function accountLimitRows(input: AccountLimitsInput) {
           ...(nextChosenId ? { nextChosen: nextChosenId === account.accountId } : {}),
           /* Whether the observation is recent enough for launch selection to
              act on — the same test the accounts panel draws "stale" from. */
-          fresh: liveFreshObservation(observation, input.now),
+          fresh: freshQuotaObservation(observation, input.now),
           plan: limits?.plan ?? null,
           session: windowRow(limits?.session),
           weekly: windowRow(limits?.weekly),

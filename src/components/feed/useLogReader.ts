@@ -1,6 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
+import type { LogTailState } from "@/hooks/useLogTail";
 import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { conversationIdentity, isLaunchPlaceholder } from "@/lib/accounts/identity";
 import type { FileEntry } from "@/lib/types";
@@ -35,10 +36,11 @@ export function rememberScroll(key: string, memory: ScrollMemory): void {
 
 /** The open pane owns one subscription while its renderer downloads and
     afterwards. Switching the file or pausing uses the same tail throughout. */
-export function useLogReader({ file, paused, compact, follow }: {
-  file: FileEntry | null; paused: boolean; compact?: boolean; follow: boolean;
+export function useLogReader({ file, paused, compact, follow, tail: suppliedTail }: {
+  file: FileEntry | null; paused: boolean; compact?: boolean; follow: boolean; tail?: LogTailState;
 }) {
-  const memoryKey = file ? conversationIdentity(file) : null;
+  /* A cloud window owns its lines only while open. It has no local scroll history. */
+  const scrollKey = !suppliedTail && file ? conversationIdentity(file) : null;
   /* Live streaming text: `delta` events from the structured host render the
      in-flight assistant reply immediately, ahead of the transcript flush. The
      host is resolved by conversation identity FIRST (round-1 P1#3): during
@@ -46,13 +48,13 @@ export function useLogReader({ file, paused, compact, follow }: {
      artifact-only lookup would miss the live host and drop the first deltas; the
      transcript path stays a fallback for subagents that carry no bus id. */
   const runtimeSession = useRuntimeSessionForConversation(
-    file?.conversationId ?? null,
-    file?.path ?? null,
+    suppliedTail ? null : file?.conversationId ?? null,
+    suppliedTail ? null : file?.path ?? null,
   )?.session ?? null;
   /* The scroll magnet lives per feed instance, so each column remembers its
      own state across polls: glued to the live tail, or released by the user.
      A remount inherits the transcript's remembered state. */
-  const [magnet, setMagnetState] = useState(() => (memoryKey ? (scrollMemory.get(memoryKey)?.magnet ?? follow) : follow));
+  const [magnet, setMagnetState] = useState(() => (scrollKey ? (scrollMemory.get(scrollKey)?.magnet ?? follow) : follow));
   /* The transcript the tail reads (issue #1100): while the board still
      projects the launch placeholder `spawn:<launchId>` — a path nothing can
      read — the matching runtime session already names the canonical artifact
@@ -64,7 +66,7 @@ export function useLogReader({ file, paused, compact, follow }: {
      unchanged, so nothing re-subscribes, re-parses or resets the reader's
      position. A placeholder whose host has not named an artifact yet still
      reads nothing; the late flip itself stays the board's concern (#1108).
-     Conversation identity (`memoryKey`: outbox, claims, scroll memory) keeps
+     Local scroll memory (`scrollKey`) keeps
      keying on the card; only the transcript-stream state below keys on
      `tailPath`. */
   const launchArtifactPath = file && isLaunchPlaceholder(file) ? runtimeSession?.artifactPath ?? null : null;
@@ -75,10 +77,10 @@ export function useLogReader({ file, paused, compact, follow }: {
   const tailPath = tailFile?.path ?? null;
   /* Released reader must never lose lines above the viewport: the tail cap
      applies only while the magnet holds the bottom in view anyway. */
-  const tail = logFeedDependencies().useLogTail(
-    tailFile,
+  const fileTail = logFeedDependencies().useLogTail(
+    suppliedTail ? null : tailFile,
     paused,
     magnet ? (compact ? TAIL_CAP : FOCUS_CAP) : 0,
   );
-  return { runtimeSession, magnet, setMagnetState, tailPath, tail };
+  return { runtimeSession, scrollKey, magnet, setMagnetState, tailPath, tail: suppliedTail ?? fileTail };
 }

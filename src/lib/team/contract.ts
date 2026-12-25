@@ -339,6 +339,10 @@ export type WorkspacesView =
   | { mode: "solo" }
   | {
     mode: "team";
+    /** Whose answer this is. The browser compares a saved board with this
+        member and the lists below, taken from this one answer, and refuses an
+        answer that names nobody. */
+    reader?: { id: string; role: MemberRole };
     /** Only the owner creates, renames and deletes workspaces. */
     canManage: boolean;
     /** Workspaces this person may invite into and manage membership in. */

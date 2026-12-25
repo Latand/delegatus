@@ -14,6 +14,7 @@ import { translate } from "@/lib/i18n";
 const dom = installOnboardingDom();
 installActEnv();
 dom.setRoute((url) => {
+  if (url === "/api/accounts") return jsonResponse({ codex: { active: "primary", accounts: [] } });
   if (url.startsWith("/api/telegram/bot")) return jsonResponse({ bot: { connected: false, bot: null, receiving: "stopped", lastUpdateAt: null, lastCheckedAt: null, chats: [], limits: [] } });
   if (url.startsWith("/api/telegram")) return jsonResponse({ telegram: { phase: "disconnected", login: null, identity: null, error: null, health: null, lastCheckedAt: null } });
   if (url.startsWith("/api/task-album?")) return jsonResponse({ tasks: { "task-1": { count: 3, newCount: 0, newestAt: 3 } } });
@@ -28,6 +29,8 @@ mock.module("@/lib/client/part", () => ({
   part: () => ({ load: () => current.load(), state: () => current.state(), subscribe: (listener: () => void) => current.subscribe(listener) }),
 }));
 const { createRoot } = await import("react-dom/client");
+const { EngineAccountLines } = await import("@/components/navigation/EngineAccountLines");
+const { TelegramLine } = await import("@/components/navigation/TelegramLine");
 const { TelegramFooterRow } = await import("@/components/TelegramConnect");
 const { ArtifactPreviewHost } = await import("@/components/preview/ArtifactPreviewHost");
 const { openArtifactPreview } = await import("@/components/preview/previewBus");
@@ -59,7 +62,7 @@ afterEach(async () => { await act(async () => { root?.unmount(); }); root = null
 const WINDOWS: { name: string; label: string; page: ReactNode; open: () => Promise<void>; close: string }[] = [
   {
     name: "the Telegram panel", label: en("telegram.title"), close: en("telegram.close"),
-    page: <TelegramFooterRow density="line" />,
+    page: <TelegramFooterRow />,
     open: () => press("button[aria-haspopup=dialog]"),
   },
   {
@@ -73,6 +76,16 @@ const WINDOWS: { name: string; label: string; page: ReactNode; open: () => Promi
       <CardAlbumButton taskId="task-1" title="Task" pipelines={[]} files={[]} />
     </article>,
     open: async () => { await until(() => document.querySelector("[data-album-button]") !== null); await press("[data-album-button]"); cardPresses = []; },
+  },
+  {
+    name: "the sidebar Telegram panel", label: en("telegram.title"), close: en("telegram.close"),
+    page: <TelegramLine host={document.body} />,
+    open: () => press("[data-telegram-line]"),
+  },
+  {
+    name: "the sidebar accounts panel", label: en("accounts.titleFor", { engine: "Codex" }), close: en("accounts.close"),
+    page: <EngineAccountLines engine="codex" label="Codex" host={document.body} limits={{ data: null, at: 0, now: 0, reload() {} }} />,
+    open: () => press("[data-account-open]"),
   },
 ];
 

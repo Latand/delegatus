@@ -24,6 +24,7 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
     const scope = workspaceScope(store, authed.live.member.id);
     const view: WorkspacesView = {
       mode: "team",
+      reader: { id: authed.live.member.id, role: authed.live.member.role },
       canManage: authed.live.member.role === "owner",
       managedWorkspaceIds: managedWorkspaceIds(scope),
       workspaces: scope.workspaces,

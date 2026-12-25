@@ -1491,3 +1491,51 @@ test("Show on an older finished task whose group was hidden stands its card in D
     board.restore();
   }
 });
+
+test("the board's first card on the screen is reported once per page, by its own frame alone", async () => {
+  const { PHONE_OPEN_PATH, watchPhoneOpen } = await import("@/lib/client/phoneOpen");
+  const originalFetch = globalThis.fetch;
+  const originalFrame = globalThis.requestAnimationFrame;
+  const originalBox = dom.HTMLElement.prototype.getBoundingClientRect;
+  const bodies: unknown[] = [];
+  const frames: FrameRequestCallback[] = [];
+  const frame = () => { for (const work of frames.splice(0)) work(0); };
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (input === PHONE_OPEN_PATH) bodies.push(JSON.parse(String(init?.body)));
+    return new Response("{}");
+  }) as unknown as typeof fetch;
+  globalThis.requestAnimationFrame = (work) => frames.push(work);
+  /* A phone's geometry: the open column fills the screen, the others stand beside it. */
+  dom.HTMLElement.prototype.getBoundingClientRect = function box(this: Element) {
+    const column = this.closest("[data-phone-kanban-column]");
+    const active = this.closest("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active");
+    const shown = column !== null && this.isConnected && !this.closest(".hidden");
+    const left = column?.getAttribute("data-phone-kanban-column") === active ? 0 : 5_000;
+    return (shown ? { left, top: 0, width: 300, height: 100, right: left + 300, bottom: 100, x: left, y: 0 }
+      : { left: 0, top: 0, width: 0, height: 0, right: 0, bottom: 0, x: 0, y: 0 }) as DOMRect;
+  } as unknown as typeof originalBox;
+  try {
+    watchPhoneOpen();
+    const { host, render } = mount({ files: [], tasks: [] });
+    frame();
+    /* The board opens on Assigned and stays there: nobody taps a tab here. */
+    const active = host.querySelector("[data-phone-kanban]")!.getAttribute("data-phone-kanban-active") as TaskStatus;
+    const beside = active === "done" ? "assigned" : "done";
+    // Its card is mounted in a column nobody has opened.
+    render([task("elsewhere", beside)]);
+    expect(host.querySelectorAll("[data-phone-card-title]")).toHaveLength(1);
+    frame();
+    expect(bodies).toEqual([]);
+    render([task("one", active)]);
+    frame();
+    // The first card alone made the row; a second one adds nothing.
+    expect(bodies).toEqual([{ schemaVersion: 1, saved: false, ms: expect.any(Number), hidden: false }]);
+    render([task("one", active), task("two", active)]);
+    frame();
+    expect(bodies).toHaveLength(1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.requestAnimationFrame = originalFrame;
+    dom.HTMLElement.prototype.getBoundingClientRect = originalBox;
+  }
+});

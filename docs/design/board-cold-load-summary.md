@@ -360,6 +360,53 @@ The build rebases over whichever lands first. With `git merge-tree --write-tree`
 - Remaining finished tasks page in: on scroll in the two surfaces that list them.
 - Under 1 MB: not met by this stage (about 1.56 MB gzip, 8.1 MB decoded predicted). The compact-row slice and its numbers are below.
 
+## A saved board is fetched, and its reader asked for, before the scripts
+
+A saved board is drawn only after the server has confirmed the reader. The application used to ask for that in two steps, `GET /api/team` and then `GET /api/team/workspaces`, once its scripts had started and drawn, and it read the saved record, some 10 MB, from the browser's disk twice: once as its modules loaded, which was thrown away because nobody was confirmed yet, and once after the confirmation.
+
+On every visible open of `/` the page head now asks `/api/team` and reads the record while the scripts download (`src/lib/client/earlyReader.ts`, `EARLY_RECORD_BOOT_SCRIPT` in `src/lib/client/filesSnapshotStore.ts`). As its modules load, the application sends the one request that decides, `/api/team/workspaces`. The catalog itself is still asked for by the application.
+
+- **Who sees the record.** Whoever that one answer names, and nobody before it. The answer carries the member (`reader`) beside the lists they read, so the two can never be about two people, and the application asked for it itself, after the scripts arrived. The record's owner and signature must equal the ones computed from it (`browserCreationAuthority`, `restoreFilesSnapshot` in `src/hooks/useFiles.ts`). The document's own answer is as old as the download of the scripts, so it never lets a board onto the screen: a person who signed out, another account or a withdrawn project in that time is seen first.
+- **What the document's answer is for.** It stands in for the application's `/api/team` when both name the same member with the same role, so the page needs no third request. When they differ, the older of the two is asked for again.
+- **A catalog that says otherwise.** Every catalog names the reader it was served to. One that names somebody else after the workspaces were asked for makes them count for nobody until they are asked again, a late answer included. Its rows stay on the screen: they are the newest the server said.
+- **Only a usable 200 is used.** A refusal, a failure, a body that is cut short, or one that names no reader is asked for again by the application. A bad later answer leaves the last good one standing.
+- **A request that hangs.** Two seconds after the document's request, or half a second after its answer while the workspaces are still out, the application asks `/api/team` as well, and the first usable answer wins.
+- **Age.** The document's answer is not used 10 s after its request, however late it arrived, and an unused record is let go after 10 s.
+- **The disk.** The document undoes its open when there is no database yet, and the application creates it as before. When the document's read fails the application reads at once; when it stays silent the application also reads after half a second, and the first record wins. The list waits for the disk 1.5 s at most, as before.
+- **Solo.** An installation without a team answers the same request with `mode: "solo"`: one small request more per open.
+
+### Measured
+
+Opens measured on 25 December 2026: Chromium at a phone's size, 4x CPU slowdown, 20 ms, 5 MB/s, a synthetic board of 9.9 MB, a signed-in owner. Each pair starts from an empty browser profile, opens once, closes the browser fully and opens again. "Before" is the same tree without this change. Nine pairs, load 1.9 to 4.6 on 16 cores. Seconds to the first card, median (range):
+
+| | Before | After | Median paired difference |
+|---|---|---|---|
+| Reopen with a saved board | 1.47 (1.38-1.55) | 1.18 (1.14-1.23) | -0.28, faster in 9 of 9 |
+| First open | 2.95 (2.81-3.21) | 2.79 (2.67-2.99) | -0.24, faster in 8 of 9 |
+
+With a server that stops for 400 ms of every 600 ms, a model of a busy main process, a reopen went from 1.92 (1.86-1.96) to 1.76 (1.69-1.93) in 8 pairs: 0.15 less, faster in 8 of 8. The gain is smaller there because a saved board waits for the workspaces answer, which the application asks for once its modules have loaded. An earlier version drew the board on the document's answers alone and gained 0.36, but it could show one reader's board to the next. That is a model; the gain on a real installation shows in `phone-opens.jsonl` below.
+
+### What is left of a reopen
+
+Medians of the same nine reopens on a calm server, at the 4x slowdown. The time of the parse comes from the opens on the busy server:
+
+| Until | s | What happens |
+|---|---|---|
+| 0.03 | 0.03 | the document |
+| 0.48 | 0.45 | the scripts start, the reader is confirmed at 0.30, and the record arrives from the disk |
+| 0.55 | 0.07 | the record is parsed |
+| 1.18 | 0.63 | the board is worked out and drawn in one piece |
+
+A CPU profile of the last row, taken on the earlier version (two opens, 1.04 and 1.07 s with the profiler on; the drawing itself has not changed since): 0.41 s goes into the board's derivations in `useMemo` (bands, membership, lane states, for every task and lane of the project), 0.13 s into the first layout, and most of the rest into React and the 55 cards of all four columns, 17 of them in the column on the screen.
+
+The next single change is to take those derivations out of the first draw, by saving their result beside the record or computing them in a worker. At most 0.4 s of a reopen on this scale (an upper bound from the profile, not a measurement).
+
+## What a phone open really was
+
+The first card a person can see on a phone's board reports one row to `POST /api/view/phone-open`, once per page: `saved` (its rows came from the browser's saved board), `ms` (from the start of the navigation to the card's frame) and `hidden` (the page was in the background for a part of it). A card counts when its title stands inside the open column and the screen in that frame; one in another column, behind the timeline, under the fold or on a board taken down before the frame leaves the report to the next. The server adds the time and `owner` (yes or no) and keeps the newest 500 rows in `phone-opens.jsonl` in the state directory, about 40 KB. Opens that arrive while the file is being written share one write, so a burst loses none. No project, address, title, device or member is written, and nothing sends the file anywhere. An open that starts on a conversation or a task is not counted, and one abandoned before its first card leaves no row.
+
+To read it: `jq -s 'map(select(.owner and (.hidden | not))) | group_by(.saved) | map({saved: .[0].saved, opens: length, medianMs: (map(.ms) | sort | .[length / 2 | floor])})' phone-opens.jsonl`
+
 ## Deferred — not currently justified
 
 - **Compact card rows for tasks** (first line of the text, no assignments). This needs the board model, search, timeline and needs-you to accept compact rows and to hydrate. Lanes have theirs, see [Compact lane rows](#compact-lane-rows).

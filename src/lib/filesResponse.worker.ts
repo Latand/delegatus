@@ -12,6 +12,7 @@ import { stateDir, statePath } from "@/lib/configDir";
 import { projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { DELTA_BASE_LIMITS, DeltaBases, HeldBoard, deltaBaseOfBody, encodeFilesBody, parseDeltaBase, type DeltaBase } from "@/lib/filesDeltaBase";
 import { BoardEncoder } from "@/lib/boardEncoding";
+import { gzipBody } from "@/lib/http/gzipBody";
 import { dropHandover, isHandoverFile, writeHandover, writeHandoverSync } from "@/lib/scanner/filesResponseHandover";
 import type { FilesResponseWorkerRequest, SeatSourceWorkerRequest } from "@/lib/scanner/filesResponseWorker";
 import type { StateWriteHealth } from "@/lib/state/diskFull";
@@ -209,6 +210,13 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   });
   const body = encoded?.body ?? plain?.body ?? await response.text();
   const etag = response.headers.get("etag") ?? "";
+  const url = new URL(request.url);
+  const summary = url.searchParams.get("view") === "summary";
+  /* Every reader of this body gets these bytes, so the Viewer compresses no
+     board. They are made on the zlib pool while the files below are written.
+     A body the parent already holds keeps the bytes made for it. */
+  const compressing = summary && certified?.etag !== etag ? gzipBody(body) : undefined;
+  compressing?.catch(() => undefined); // awaited below, after work that may throw first
   const bodyFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, body);
   let delta: Record<string, string> = {};
   const changes = encoded?.delta ?? plain?.delta;
@@ -216,11 +224,10 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
     const deltaFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.delta.json`, changes.body);
     delta = { deltaFile, deltaBase: changes.base };
   }
-  const url = new URL(request.url);
   const stateWrites = ((encoded ? encoded.stateWrites : plain ? plain.stateWrites : JSON.parse(body).systemHealth?.storage?.writes) as StateWriteHealth | undefined)
     ?? { state: "ok", since: null, freeBytes: null };
   const bootstrapCopy = `bootstrap:${request.deltaScope ?? ""}`;
-  if (url.searchParams.get("view") === "summary" && !url.searchParams.get("path")?.trim()
+  if (summary && !url.searchParams.get("path")?.trim()
     && !new Headers(request.headers).has(VIEWER_SPAWN_CAPABILITY_HEADER)
     && !request.secretRequestNotices?.length
     && stateWrites.state === "ok"
@@ -228,7 +235,7 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
     try {
       const board = bootstrapBoard(body, health);
       if (persisted.get(bootstrapCopy)?.board !== board) {
-        await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined);
+        await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined, compressing);
       }
       persisted.set(bootstrapCopy, { at: Date.now(), etag, board });
     } catch { console.warn("[board bootstrap] cache write failed; live response remains available"); }
@@ -237,8 +244,11 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
     keepDeltaBase(resultDirectory, request.deltaScope, plain.base);
     if (request.holdBoard) heldBoard.hold(request.deltaScope, plain.base, plain.pieces!, fs.statSync(bodyFile).size);
   }
+  // The Viewer compresses a body that arrives without its gzip, so losing these bytes loses no answer.
+  const gzipFile = await compressing?.then(bytes => writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, bytes)).catch(() => undefined);
   return {
     bodyFile,
+    ...(gzipFile ? { gzipFile } : {}),
     stateWritesJson: JSON.stringify(stateWrites),
     livenessJson: JSON.stringify(liveness),
     contentType: response.headers.get("content-type") ?? "application/json",

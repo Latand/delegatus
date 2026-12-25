@@ -614,7 +614,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   if (options.serviceTier) args.push("-c", `service_tier=${options.serviceTier === "standard" ? "default" : options.serviceTier}`);
   else if (options.fast != null) args.push("-c", `service_tier=${options.fast ? "priority" : "standard"}`);
   if (options.readOnly) args.push("--sandbox", "read-only");
-  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, true));
+  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, { codexHome: home }));
   args.push(...codexProcessCleanupArgs(home));
   if (options.operatorDecisionForms) args.push(...codexOperatorQuestionPolicy(home).args);
   const command = args.map(shellQuote).join(" ") + (mcp.viewerMcpArgs ? ` ${mcp.viewerMcpArgs}` : "");
@@ -780,10 +780,12 @@ export function resumeSpecForSession(
   else if (options.fast != null) command += ` -c ${shellQuote(`service_tier=${options.fast ? "priority" : "standard"}`)}`;
   const codexSandbox = launchProfileCodexSandbox(options);
   if (codexSandbox) command += ` --sandbox ${codexSandbox}`;
-  if (options.permissionMode && ["untrusted", "on-request", "never"].includes(options.permissionMode)) {
-    command += ` --ask-for-approval ${shellQuote(options.permissionMode)}`;
-  }
-  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, true).join(" ")}`;
+  const approvalPolicy = options.permissionMode && ["untrusted", "on-request", "never"].includes(options.permissionMode)
+    ? options.permissionMode : null;
+  if (approvalPolicy) command += ` --ask-for-approval ${shellQuote(approvalPolicy)}`;
+  // The reviewer comes from the account's config file; plain flags stay readable.
+  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, { codexHome: home, approvalPolicy })
+    .map((arg) => /^[\w.=-]+$/.test(arg) ? arg : shellQuote(arg)).join(" ")}`;
   command += ` ${codexProcessCleanupArgs(home).map(shellQuote).join(" ")}`;
   if (options.operatorDecisionForms) command += ` ${codexOperatorQuestionPolicy(home).args.map(shellQuote).join(" ")}`;
   // Publication must stay with the other global options before resume.

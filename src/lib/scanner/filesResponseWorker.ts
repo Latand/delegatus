@@ -36,6 +36,8 @@ export type FilesResponseRepresentation = {
   stateWrites?: StateWriteHealth;
   stateDataWrites?: StateWriteHealth;
   body: string;
+  /** The same body as gzip. Absent when the build repeated the parent's base. */
+  gzip?: Uint8Array;
   contentType: string;
   etag: string;
   timing: string;
@@ -102,8 +104,9 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "body" | "delta" | "snapshotRead" | "liveness"> & {
+type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "body" | "gzip" | "delta" | "snapshotRead" | "liveness"> & {
   bodyFile: string;
+  gzipFile?: string;
   stateWritesJson?: string;
   livenessJson?: string;
   deltaFile?: string;
@@ -115,6 +118,7 @@ type FilesResponseWorkerWireRepresentation = Omit<FilesResponseRepresentation, "
 function representation(value: unknown): FilesResponseWorkerWireRepresentation | null {
   if (!record(value)
     || typeof value.bodyFile !== "string"
+    || (value.gzipFile !== undefined && typeof value.gzipFile !== "string")
     || typeof value.contentType !== "string"
     || typeof value.etag !== "string"
     || typeof value.timing !== "string"
@@ -334,7 +338,7 @@ function answer(worker: ResidentWorker, frame: string): void {
     worker.abandoned.delete(parsed.id);
     worker.stderr = "";
     const late = parsed.ok === true ? representation(parsed.result) : null;
-    for (const file of [late?.bodyFile, late?.deltaFile]) {
+    for (const file of [late?.bodyFile, late?.gzipFile, late?.deltaFile]) {
       if (file && isHandoverFile(worker.resultDirectory, file, worker.env)) fs.rm(file, { force: true }, () => undefined);
     }
     return;
@@ -361,7 +365,7 @@ function answer(worker: ResidentWorker, frame: string): void {
     pending.reject(new Error(`files response worker emitted an invalid representation${detail ? `: ${detail}` : ""}`));
     return;
   }
-  for (const file of [result.bodyFile, result.deltaFile]) if (file) worker.answered.add(path.resolve(file));
+  for (const file of [result.bodyFile, result.gzipFile, result.deltaFile]) if (file) worker.answered.add(path.resolve(file));
   pending.resolve(result);
 }
 
@@ -515,11 +519,19 @@ function askWorker(
   });
 }
 
-async function readBody(worker: ResidentWorker, file: string): Promise<string> {
+function answeredFile(worker: ResidentWorker, file: string): string {
   if (!isHandoverFile(worker.resultDirectory, file, worker.env)) {
     throw new Error("files response worker returned an invalid body path");
   }
-  return fs.promises.readFile(file, "utf8");
+  return file;
+}
+
+async function readBody(worker: ResidentWorker, file: string): Promise<string> {
+  return fs.promises.readFile(answeredFile(worker, file), "utf8");
+}
+
+async function readGzip(worker: ResidentWorker, file: string): Promise<Uint8Array> {
+  return fs.promises.readFile(answeredFile(worker, file));
 }
 
 /** Read or not, a file the worker answered with is finished with here. */
@@ -566,7 +578,7 @@ async function dispatch(
       result = await askWorker(worker, request, filesResponseWorkerTimeoutMs(request, runtime), callerDeadlineMs);
     }
     answered = result;
-    const { bodyFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, livenessJson, ...metadata } = result;
+    const { bodyFile, gzipFile, deltaFile, deltaBase, snapshotEpoch, snapshotGeneration, stateWritesJson, livenessJson, ...metadata } = result;
     const stateWrites = stateWritesJson ? JSON.parse(stateWritesJson) as StateWriteHealth : undefined;
     if (stateWrites && (!record(stateWrites)
       || !["ok", "disk-full"].includes(stateWrites.state)
@@ -575,6 +587,7 @@ async function dispatch(
       throw new Error("files response worker emitted invalid write health");
     }
     const body = await readBody(worker, bodyFile);
+    const gzip = gzipFile ? await readGzip(worker, gzipFile) : undefined;
     const delta = deltaFile && deltaBase ? { base: deltaBase, body: await readBody(worker, deltaFile) } : undefined;
     const generation = snapshotGeneration !== undefined && /^\d+$/.test(snapshotGeneration) ? Number(snapshotGeneration) : undefined;
     const snapshotRead = snapshotEpoch && generation !== undefined && Number.isSafeInteger(generation)
@@ -586,9 +599,9 @@ async function dispatch(
       if (/^"[0-9a-f]{40}"$/.test(metadata.etag)) worker.deltaBases.set(deltaScope, metadata.etag);
       else worker.deltaBases.delete(deltaScope);
     }
-    return { ...metadata, body, ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(liveness ? { liveness } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
+    return { ...metadata, body, ...(gzip ? { gzip } : {}), ...(stateWrites ? { stateWrites, stateDataWrites: stateWrites } : {}), ...(delta ? { delta } : {}), ...(liveness ? { liveness } : {}), ...(snapshotRead ? { snapshotRead } : {}) };
   } finally {
-    if (answered) await releaseAnswer(worker, [answered.bodyFile, answered.deltaFile]);
+    if (answered) await releaseAnswer(worker, [answered.bodyFile, answered.gzipFile, answered.deltaFile]);
     if (previousFile) await fs.promises.rm(previousFile, { force: true }).catch(() => undefined);
     if (!worker.retired) holdEventLoop(worker, false);
   }

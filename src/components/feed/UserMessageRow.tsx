@@ -120,6 +120,9 @@ export function UserMessageRow({
   /* The time follows the last word; a block of markdown has no last line to
      follow, so it stands under it. */
   const inline = Boolean(text) && !attachment && !long && !/\n|[#>|`]|^\s*[-*\d]/.test(text);
+  /* Under a name the drawn lines decide: words that fit one line have the time
+     after them, words that wrap have it under them (`.tl-own-line`). */
+  const oneParagraph = Boolean(sender) && Boolean(text) && !attachment && !long && !/\n|^\s*(\||```|~~~)|!\[/.test(text.trim());
   const side = (
     <span className="tl-own-side" data-mobile-message-actions={isMobile ? "" : undefined}>
       {indicated ? null : sign}
@@ -146,8 +149,8 @@ export function UserMessageRow({
             {tasks?.length ? <TaskChipBadges tasks={tasks} project={selectedContext?.project} className="mb-1.5" /> : null}
             {attachment ? (
               text ? <span data-text-excerpt className="line-clamp-2 break-words">{text}</span> : null
-            ) : inline ? <span>{mdBlocks(text)}</span> : text ? mdBlocks(long && !whole ? `${text.slice(0, SHOWN).trimEnd()}…` : text) : null}
-            {inline ? clock : null}
+            ) : oneParagraph ? <div className="tl-own-line"><div>{mdBlocks(text.trim())}</div>{clock ? <div>{clock}</div> : null}</div> : inline ? <span>{mdBlocks(text)}</span> : text ? mdBlocks(long && !whole ? `${text.slice(0, SHOWN).trimEnd()}…` : text) : null}
+            {inline && !oneParagraph ? clock : null}
             {long ? (
               <button type="button" className="tl-text-button block" data-closes-above="" aria-expanded={whole} onClick={() => setWhole(!whole)}>
                 {t(whole ? "conversation.message.short" : "conversation.message.whole")}
@@ -179,7 +182,7 @@ export function UserMessageRow({
                 </a>
               </span>
             ) : pictures?.length ? null : bubbleFooter}
-            {inline ? null : clock ? <div className="tl-own-under">{clock}</div> : null}
+            {inline || oneParagraph ? null : clock ? <div className="tl-own-under">{clock}</div> : null}
           </div>
           {side}
         </div>

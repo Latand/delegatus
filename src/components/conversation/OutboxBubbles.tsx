@@ -97,8 +97,10 @@ function affordanceClass(coarse: boolean): string {
  */
 export interface CanonicalMessage {
   text: string;
-  /** When the record says it was sent. */
+  /** When the record says it was sent, as the feed orders it. */
   at?: number | null;
+  /** The same for the clock on the row, where the order has no time to go by. */
+  sentAt?: number | null;
   selectedContext?: SelectedContextPreview | null;
 }
 

@@ -87,13 +87,14 @@ const DESKTOP = { width: 1440, height: 896 };
 /* In progress holds the wide share, so a whole Done column and a stage chain
    on one line need more room. */
 const WIDE = { width: 1728, height: 944 };
-/* A phone frame at 416 × 848 px: Chrome printed a 390 × 844 px page as
+/* A phone frame at 416 × 896 px: Chrome printed a 390 × 844 px page as
    293.04 × 633.12 pt instead of 292.5 × 633, so its vector drew the frame a
    fraction smaller than its PNG. Sizes in multiples of 8 px print exact. At
    392 px the conversation bar's meta line («done · 30m ago · Opus 5.5 · high»)
    ran 16 px past its cell and the bar cut the reasoning tier to «h». 416 px,
-   the nearest multiple of 8 above a common 412 px phone, draws it whole. */
-const PHONE = { width: 416, height: 848 };
+   the nearest multiple of 8 above a common 412 px phone, draws it whole.
+   896 px holds a test run and the answer after it together. */
+const PHONE = { width: 416, height: 896 };
 
 /* The card the seat-tick monitor files in Inbox when it finds the demo seat's
    Viewer MCP unavailable. A board that shows it has a second Inbox task the
@@ -456,7 +457,8 @@ export const SHOTS: ReadmeShot[] = [
     prepare: async (page) => {
       await foldOrchestrator(page);
       await page.waitForTimeout(500);
-      await clickLabel(page, "Claude accounts — switch or add");
+      /* Every account has a line of its own in the sidebar, and any of them opens the engine's panel. */
+      await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
       await page.waitForSelector('[role="dialog"][aria-label="Claude accounts"]');
     },
     crop: cropTo('[role="dialog"][aria-label="Claude accounts"]'),
@@ -470,13 +472,14 @@ export const SHOTS: ReadmeShot[] = [
     requiredText: ["Idempotency-Key", "4 pass"],
     prepare: async (page) => {
       await openCalls(page, ["Run the refunds tests"]);
-      /* The shot is the test run: scroll its call to the top of the feed, as
-         a reader would; the phone then rests the call on the feed's edge. */
-      await page.getByText("bun test src/refunds", { exact: false }).first().evaluate((element) => {
-        const call = element.closest("[data-call]");
-        call?.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
-        call?.scrollIntoView({ block: "start" });
-      });
+      /* The shot is the test run and the answer after it: press the way back
+         to the feed's end, as a reader would. Away from the end the feed fades
+         its last lines under that button with a CSS mask, which Chrome's print
+         drops. */
+      const wayBack = page.locator("[data-feed-jump-pill]").first();
+      if (await wayBack.isVisible()) await wayBack.click();
+      await wayBack.waitFor({ state: "hidden" });
+      await page.waitForTimeout(500);
     },
     description: "The same conversation on a phone screen, its test run expanded.",
   },

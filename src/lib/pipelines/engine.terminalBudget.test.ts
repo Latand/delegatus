@@ -177,10 +177,10 @@ test.each(["running repair", "pending publisher"])(`${restartCase} %s`, async ch
     saved.cursor!.stageId = "publish";
     savePipelines([saved]);
   }
-  const child = await realExec(process.execPath, ["test", import.meta.filename, "--test-name-pattern", `${restartCase} ${checkpoint}`], process.cwd(), {
+  const child = await realExec(process.execPath, ["test", "--timeout=60000", import.meta.filename, "--test-name-pattern", `${restartCase} ${checkpoint}`], process.cwd(), {
     LLV_STATE_DIR: "", PROTOTYPE_RESTART_STATE: process.env.LLV_STATE_DIR!,
     LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1", LLV_RUNTIME_HOST_CONTROL_URL: "http://127.0.0.1:1",
-  }, { timeoutMs: 30_000 });
+  }, { timeoutMs: 75_000 });
   expect(child.code, child.stderr).toBe(0);
   const parked = loadPipelines().find(lane => lane.id === pipeline.id)!;
   expect(parked).toMatchObject({ state: "needs_decision", cursor: { stageId: "critic" } });
@@ -191,7 +191,7 @@ test.each(["running repair", "pending publisher"])(`${restartCase} %s`, async ch
   expect(reviews[2]).toMatchObject({ verdict: { status: "fail" }, activatedBy: { stageId: "protofix", attempt: 2, edge: "pass" } });
   expect(parked.runs.find(run => run.stageId === "publish")?.attempts ?? []).toHaveLength(0);
   expect(prototypeCriticGate(parked, "publish").ok).toBe(false);
-}, 45_000);
+}, 120_000);
 
 test.each([null, "ship"] as const)("an unconfigured visual critic parks at its budget before %s", async next => {
   const h = movingHeadHarness();

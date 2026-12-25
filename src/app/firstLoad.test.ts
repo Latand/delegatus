@@ -29,6 +29,7 @@ const LATE: Record<string, readonly string[]> = {
   ],
   telegram: [
     "src/components/TelegramPanel.tsx",
+    "src/components/TelegramAccount.tsx",
     "src/components/TelegramReports.tsx",
     "src/components/settings/TelegramSection.tsx",
   ],

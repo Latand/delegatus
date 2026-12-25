@@ -91,10 +91,11 @@ creator, its project's seat or the operator reviews the head and calls
 `src/lib/pipelines/engine.ts` (`custodyAcceptance`) then accepts it in place.
 That includes a HEAD that is still the passed commit, as when a refused
 foreign push parked an otherwise unchanged lane. It requires a custody park,
-the exact HEAD, a clean worktree and the previous passed commit as an
-ancestor. It records a `recovery` entry in the delivery journal, completes the
-pass, publishes it and advances, with no successor lane. Without
-`acceptedSha`, `publish` still retries the proof.
+the exact HEAD, a clean worktree, a producer turn that has ended and every
+commit already published on the delivery branch. The HEAD may replace a passed
+commit that was never published. It records a `recovery` entry in the delivery
+journal, completes the pass, publishes it and advances, with no successor lane.
+Without `acceptedSha`, `publish` still retries the proof.
 
 The builder work rules (`src/lib/roles/defaults.ts`), which builders and fix
 rounds both carry, send suites, typecheck and builds through the
