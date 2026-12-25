@@ -70,6 +70,7 @@ import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestrat
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
+import { StartupReceiptProgress } from "./startupReceiptProgress";
 import { readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
@@ -579,6 +580,7 @@ async function projectLostTerminalAcknowledgement(
 
 type TerminalCandidate = ReturnType<typeof terminalDeliveryPage>[number];
 interface DeliveryHistory {
+  startup?: StartupReceiptProgress;
   pending: Map<string, TerminalCandidate>;
   ready?: () => void;
   scanned?: boolean;
@@ -665,7 +667,10 @@ async function reconcileTerminalDeliveries(
       page.push(next.value);
     }
     if (!page.length) break;
-    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map() };
+    const progress = deferred ? undefined : await history.startup?.page(client);
+    authorize();
+    const codexAbsent = new Set<string>();
+    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map(), codexAbsent };
     const outcomes = (await Promise.all(page.map(async (delivery) => {
       const { operationId } = delivery;
       try {
@@ -675,7 +680,10 @@ async function reconcileTerminalDeliveries(
         const held = snapshot.heldDeliveries[delivery.id];
         if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
           || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
-        const evidence = held?.error !== SEND_DISCARDED_REASON
+        const saved = await progress?.(snapshot, delivery.id, operationId);
+        authorize();
+        if (saved?.complete) return null;
+        const evidence = !saved?.sameRecipient && held?.error !== SEND_DISCARDED_REASON
           ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
         if (!isCurrent()) return null;
         if (evidence) {
@@ -701,7 +709,10 @@ async function reconcileTerminalDeliveries(
           operationId,
         });
         if (!outcome) return null;
-        if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
+        if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) {
+          saved?.finish(codexAbsent.has(operationId));
+          return null;
+        }
         return outcome;
       } catch (error) {
         retry.add(operationId);
@@ -3004,12 +3015,14 @@ export async function bindStructuredDeliveryQueue(
       }
       publishedFallbacks.clear();
       await phase("reconciling terminal delivery receipts");
+      history.startup ??= new StartupReceiptProgress();
       await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, history, failureCutoff());
       await phase("draining startup delivery queue");
       assertActive();
       startupPending = false;
       startupRecipientGuards.clear();
       await queue.drain();
+      if (isCurrent()) history.startup = undefined;
       if (isCurrent() && history.ready && history.pending.size) void state.reconcileOlderFailures?.(history.ready);
     });
     return completion;

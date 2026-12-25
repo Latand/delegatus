@@ -14053,8 +14053,12 @@ async function tickRunStage(
   }
   // A persisted provider wait owns recovery even when startup restores an idle
   // host behind a stale open-turn scan. Let its controller inspect durable progress.
-  if (!attempt.providerWait && restored !== "terminal" && !survivingNativeHost && entry && structuredActive !== false && paneActive !== false
-    && scanProjectsOpenTurn && !hostUnavailablePastGrace && !(attempt.report && !reportBelongsToTurn(attempt, null))) return;
+  const projectedLive = !attempt.providerWait && restored !== "terminal" && !survivingNativeHost && entry && structuredActive !== false && paneActive !== false
+    && scanProjectsOpenTurn && !hostUnavailablePastGrace && !(attempt.report && !reportBelongsToTurn(attempt, null));
+  // A reattached engine and the scanner can both retain the pre-restart
+  // open turn. Only positive completion evidence can override that hold.
+  if (projectedLive && (attempt.paneId || attempt.report || !attempt.conversationId
+    || unixMs(attemptEvidenceFloor(attempt)) >= (ports.restartRecoveryBootStartedAt?.() ?? 0))) return;
 
   if (!canSpendRecoveryCheck()) return;
 
@@ -14065,6 +14069,14 @@ async function tickRunStage(
      gone. A busy turn is mid-work: its messages are never verdict candidates. */
   const durable = await ports.durableTurnEvidence(attempt.effectiveRole.engine, attempt.agentPath, attempt.report?.at, attemptEvidenceFloor(attempt), undefined,
     attempt.providerWait?.turnTs ?? attempt.controllerWait?.providerCutAt);
+  const overridingOpenTurn = projectedLive || restored === "terminal" && scanProjectsOpenTurn;
+  if (overridingOpenTurn) {
+    if (durable?.turn !== "terminal" || !durable.nativeFinalAnswer || stageTurnEvidenceCurrent(durable) !== true
+      || durable.terminalProviderMessage || !durable.message
+      || durable.message.ts <= unixMs(attemptEvidenceFloor(attempt))) return;
+    const final = parsePipelineStageVerdict(durable.message.text);
+    if (!final || !("verdict" in final)) return;
+  }
   const unregisteredHostDeath = structuredActive === true || restartCutLiveHost
     ? null
     : await unregisteredStageHostDeathEvidence(attempt, {
@@ -14228,7 +14240,7 @@ async function tickRunStage(
     && structuredActive !== true && paneActive !== true;
   if (!hostUnavailablePastGrace && !restartCut && (durable?.turn !== "busy" || backgroundTurnOwed)
     && await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist) !== "none") return;
-  if (restored === "terminal" && durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return;
+  if ((overridingOpenTurn || restored === "terminal" && durable?.snapshot) && stageTurnEvidenceCurrent(durable) !== true) return;
   const durableTerminal = durable?.turn === "terminal" && durable.message !== null && durable.message.ts > unixMs(attemptEvidenceFloor(attempt));
   if (durable && durableTerminal) {
     const fenced = parsePipelineStageVerdict(durable.message!.text);

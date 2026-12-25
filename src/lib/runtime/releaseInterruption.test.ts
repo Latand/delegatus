@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
@@ -1357,7 +1357,7 @@ test("one published host failing its health probe does not cut short the other h
   }
 });
 
-test("a submitted continuation whose reservation was compacted away is resolved, and no later boot sends it again", async () => {
+test.each(["delivered", "missing", "foreign", "wrong key", "owed"])("compacted continuation needs destination proof and never repeats (%s)", async mode => {
   const journal = new RuntimeJournal(path.join(directory, "runtime.sqlite"), { structuredHosts: true });
   try {
     const cut = incumbentConversation("claude", cutSessionId(18), deadEngine(2_000_001_118));
@@ -1371,12 +1371,23 @@ test("a submitted continuation whose reservation was compacted away is resolved,
     expect(submitted?.state).toBe("submitted");
     await bindStructuredDeliveryQueue([], { registry: new AgentRegistry(cut.registryFile), client: null });
 
+    if (mode === "owed") {
+      // Simulate a cut after the queue wrote its owner but before the
+      // obligation recorded the admission.
+      interruptionObligationStore(interruptionObligationDirectory(cut.registryFile)).update(submitted!.id, {
+        state: "owed", operationId: null, attempts: 0,
+      });
+    }
     /* Later sends push the settled reservation out of the per-conversation
        window, and compaction drops it. */
     const registry = new AgentRegistry(cut.registryFile) as unknown as {
-      mutate<T>(fn: (file: { heldDeliveries: Record<string, { clientMessageId: string | null }> }) => T): T;
+      mutate<T>(fn: (file: import("@/lib/agent/registry").RegistryFile) => T): T;
     };
     registry.mutate((file) => {
+      const owner = file.deliveryOperationOwners[submitted!.operationId!]!;
+      if (mode === "missing") delete file.deliveryOperationOwners[submitted!.operationId!];
+      if (mode === "foreign") owner.conversationId = "conversation_another";
+      if (mode === "wrong key") owner.clientMessageId = "other-request";
       for (const [id, delivery] of Object.entries(file.heldDeliveries)) {
         if (delivery.clientMessageId === submitted!.id) delete file.heldDeliveries[id];
       }
@@ -1387,7 +1398,10 @@ test("a submitted continuation whose reservation was compacted away is resolved,
     expect(next.error).toBeNull();
     await settle(() => again.writes.length > 0, 150);
     expect(again.writes).toEqual([]);
-    expect(obligationsFor(cut.registryFile)[0]).toMatchObject({ id: submitted!.id, state: "delivered" });
+    expect(obligationsFor(cut.registryFile)[0]).toMatchObject({
+      id: submitted!.id, state: mode === "delivered" || mode === "owed" ? "delivered" : "failed",
+    });
+    if (mode === "owed" || mode === "missing") expect((await bootDirectChild(cut)).writes).toEqual([]);
   } finally {
     journal.close();
   }
@@ -2050,7 +2064,7 @@ test("an orderly release resumes an idle Claude agent waiting on background work
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
     expect(new AgentRegistry(cut.registryFile).readOnlySnapshot().entries[cut.hostKey]!.status).toBe("unhosted");
-    expect(obligationsFor(cut.registryFile)).toMatchObject([{
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject([{
       conversationId: cut.conversationId, reason: "viewer-release", state: "owed", turnRef: null,
       checkpoint: { lastEventKind: "assistant-message", backgroundTasks: ["background task gatetask1"] },
     }]);
@@ -2084,7 +2098,7 @@ test("an orderly release of an idle Claude agent with nothing in the background 
     await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(obligationsFor(cut.registryFile)).toEqual([]);
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toEqual([]);
     const ledger = createFakeDeliveryLedger();
     expect((await successorBoot(cut.registryFile, journal, ledger)).error).toBeNull();
     await settle(() => ledger.writes.length > 0, 150);
@@ -2728,7 +2742,7 @@ test.each([{ followUp: "open", records: 1 }, { followUp: "finished", records: 0 
       await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
       await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
       await bindStructuredDeliveryQueue([], { registry, client: null });
-      expect(obligationsFor(cut.registryFile)).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
+      expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
 
       const ledger = createFakeDeliveryLedger();
       for (const index of [1, 2]) {
@@ -3037,7 +3051,7 @@ test.each([
     await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(obligationsFor(cut.registryFile)).toMatchObject(expected === 0 ? [] : [{
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject(expected === 0 ? [] : [{
       reason: "viewer-release", state: "owed", checkpoint: { backgroundTasks: ["background task gatetask1"] },
     }]);
 
@@ -3214,7 +3228,7 @@ test("an orderly release of an idle Claude host whose background records read co
     await bindStructuredDeliveryQueue([{ key, host }] as never, { registry, client: journalClient(journal) });
     await releaseStructuredDeliveryHostsForDemotion({ boundary: "viewer-release:test-deploy" });
     await bindStructuredDeliveryQueue([], { registry, client: null });
-    expect(obligationsFor(cut.registryFile)).toEqual([]);
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toEqual([]);
   });
 });
 
@@ -3382,7 +3396,7 @@ test.each([
     }
     await bindStructuredDeliveryQueue([], { registry, client: null });
     expect(transcriptOpens).toBeGreaterThanOrEqual(2);
-    expect(obligationsFor(cut.registryFile)).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
+    expect(await readInterruptionObligations(interruptionObligationDirectory(cut.registryFile))).toMatchObject(expected === 0 ? [] : [{ reason: "viewer-release", state: "owed" }]);
     const ledger = createFakeDeliveryLedger();
     expect((await successorBoot(cut.registryFile, journal, ledger, { viewer: OTHER_VIEWER(243) })).error).toBeNull();
     await settle(() => ledger.writes.length > 0, expected > 0 ? 400 : 150);
@@ -3673,9 +3687,9 @@ test.each((["codex", "claude"] as const).flatMap(engine =>
 
 /** Drive every admitted send to a durable outcome, including sends whose fake
     host is held across later turns. The runner's parent bounds a hung test. */
-async function completeDirectDeliveries(journal: RuntimeJournal): Promise<void> {
+async function completeDirectDeliveries(journal: RuntimeJournal, probeRounds = Infinity): Promise<void> {
   for (;;) {
-    const probes = scheduledProbes.splice(0);
+    const probes = probeRounds-- > 0 ? scheduledProbes.splice(0) : [];
     for (const probe of probes) await probe.callback();
     await kickStructuredDeliveryQueue(true);
     await new Promise<void>(resolve => setImmediate(resolve));
@@ -3685,7 +3699,7 @@ async function completeDirectDeliveries(journal: RuntimeJournal): Promise<void> 
       const status = journal.operationResult(id)?.receipt.status;
       return status === "pending" || status === "queued" || status === "delivering";
     });
-    if (!pending && scheduledProbes.length === 0) return;
+    if (!pending && (scheduledProbes.length === 0 || probeRounds <= 0)) return;
   }
 }
 
@@ -3715,23 +3729,7 @@ test.each([
   const entry = registry.readOnlySnapshot().entries[cut.hostKey];
   registry.upsert({ ...entry, status, structuredHost: { ...entry.structuredHost!, process: null } });
   registry.close();
-  const fixtureFile = path.join(directory, "direct-cut-fixture.json");
-  const resultFile = path.join(directory, "direct-cut-result.json");
-  fs.writeFileSync(fixtureFile, JSON.stringify({ registryFile: cut.registryFile,
-    journalFile: path.join(directory, "runtime.sqlite"), state: process.env.LLV_STATE_DIR, result: resultFile }));
-  const bootChild = async () => {
-    const child = Bun.spawn([process.execPath, "test", "--timeout=20000", "--test-name-pattern", "^direct deploy cut subprocess boot$", import.meta.path], {
-      env: { ...process.env, LLV_DIRECT_CUT_FIXTURE: fixtureFile }, stdin: "ignore", stdout: "ignore", stderr: "pipe",
-    });
-    const errors = new Response(child.stderr).text();
-    const timer = setTimeout(() => child.kill("SIGTERM"), 25_000);
-    try {
-      const code = await child.exited;
-      const stderr = await errors;
-      expect({ code, error: code === 0 ? "" : stderr }).toEqual({ code: 0, error: "" });
-      return JSON.parse(fs.readFileSync(resultFile, "utf8")) as { writes: string[]; cuts: string[] };
-    } finally { clearTimeout(timer); }
-  };
+  const bootChild = () => bootDirectChild(cut);
   const first = await bootChild();
   expect(first.writes).toHaveLength(1);
   expect(first.writes[0]).toContain("Viewer restarted and severed your structured host mid-turn.");
@@ -3740,3 +3738,193 @@ test.each([
   expect(second.writes).toEqual([]);
   expect(second.cuts).toEqual(first.cuts);
 });
+
+const stoppedShell = {
+  type: "user", origin: { kind: "task-notification" }, promptSource: "system", rowSource: "harness",
+  queueTranscriptOnly: true, message: { role: "user", content:
+    "<task-notification><task-id>gatetask1</task-id><status>stopped</status></task-notification>" },
+};
+
+const BACKGROUND_BOOT = Date.parse("2026-12-25T13:00:00Z");
+async function withBackgroundBoot(run: (journal: RuntimeJournal) => Promise<void>) {
+  setSystemTime(BACKGROUND_BOOT);
+  try { await withJournal(run); }
+  finally { setSystemTime(); }
+}
+
+test("a transcript-only shell notice preserves idle and active turn states on resume", async () => {
+  const { turnStateFromRecords } = await import("@/lib/agentState/nativeTurnState");
+  const prior = waitingOnBackgroundTranscript();
+  for (const authoritative of [false, true]) {
+    const read = (...records: Record<string, unknown>[]) => turnStateFromRecords(records, "claude", authoritative).state;
+    expect(read(...prior, stoppedShell)).toBe("terminal");
+    expect(read(...prior.slice(0, -1), stoppedShell)).toBe("busy");
+    expect(read(...prior, { ...stoppedShell, origin: { kind: "human" } })).toBe("busy");
+    expect(read(...prior, { ...stoppedShell, queueTranscriptOnly: false })).toBe("busy");
+  }
+});
+
+test.each(["idle", "active", "stopped", "answered", "paused stage", "recent failure"])("standalone background recovery with an unverified send (%s)", async mode => {
+  await withBackgroundBoot(async journal => {
+    const cut = incumbentConversation("claude", cutSessionId(190), deadEngine(2_000_001_390), waitingOnBackgroundTranscript());
+    markHosted(cut, "idle");
+    const registry = new AgentRegistry(cut.registryFile);
+    const id = "unverified-send";
+    try {
+      setSystemTime(Date.now() - (mode === "recent failure" ? 1_000 : 120_000));
+      const row = registry.holdDelivery(cut.conversationId, "prior message", id, "text", [], null,
+        { operationId: id, kind: "send", policy: "queue", turnId: null });
+      registry.beginDeliveryAttempt(row.id, row.generationId!);
+      registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+    } finally { setSystemTime(BACKGROUND_BOOT); registry.close(); }
+    const ledger = createFakeDeliveryLedger();
+    const client = journalClient(journal);
+    if (mode === "stopped") completedInterrupt(client, cut, new Date().toISOString());
+    const boot = await successorBoot(cut.registryFile, journal, ledger, { client,
+      ...(mode === "active" ? { survivingEngine: { process: captureProcessIdentity(process.pid), activeTurnRef: "real-work" } } : {}),
+      duringAdoption: async updated => {
+        appendTranscript(cut, [{ ...stoppedShell, timestamp: new Date().toISOString() }]);
+        if (mode === "answered") appendTranscript(cut, [{ type: "assistant", timestamp: new Date().toISOString(),
+          message: { stop_reason: "end_turn", content: [{ type: "text", text: "The gate stopped." }] } }]);
+        if (mode === "paused stage") {
+          updated.rememberMembership(cut.conversationId, {
+            kind: "pipeline", containerId: "paused", role: "builder", slot: "build:1",
+            stageId: "build", stageOrder: 0, round: 1, parentConversationId: null,
+          });
+        }
+      },
+    });
+    expect(boot.error).toBeNull();
+    await completeDirectDeliveries(journal, 1);
+    expectBackgroundAdmission(cut, ledger, mode === "idle");
+    if (mode === "idle") {
+      expect(continuationsIn(ledger)[0]).toContain("background task gatetask1");
+      expect((await successorBoot(cut.registryFile, journal, ledger)).error).toBeNull();
+      await completeDirectDeliveries(journal);
+      expectBackgroundAdmission(cut, ledger, true);
+    }
+  });
+});
+
+function expectBackgroundAdmission(cut: CutConversation, ledger: FakeDeliveryLedger, expected: boolean) {
+  const registry = new AgentRegistry(cut.registryFile);
+  try {
+    const owners = Object.values(registry.readOnlySnapshot().deliveryOperationOwners)
+      .filter(row => row.conversationId === cut.conversationId && row.clientMessageId !== "unverified-send");
+    expect(owners.map(row => row.terminalState)).toEqual(expected ? ["delivered"] : []);
+    if (expected) expect(owners[0]!.clientMessageId).toBe(restartCuts(cut.registryFile)[0]!.id);
+    expect(ledger.writes).toHaveLength(expected ? 1 : 0);
+  } finally { registry.close(); }
+}
+
+function completedInterrupt(client: RuntimeHostClient, cut: CutConversation, at: string) {
+  const effects = client.effectBatch.bind(client);
+  const status = client.operationStatus.bind(client);
+  const conversationId = cut.conversationId;
+  client.effectBatch = async (kinds, ...args) => kinds?.includes("runtime.interrupt-boundary")
+    ? [{ id: "stop-effect", eventSeq: 1, kind: "runtime.interrupt-boundary", payload: { conversationId, operationId: "stop",
+      admittedAt: at, origin: "operator", originAuthenticated: true } }]
+    : effects(kinds, ...args);
+  client.operationStatus = async (operationId, options) => operationId === "stop"
+    ? { operationId, replayed: false, receipt: { operationId, conversationId, idempotencyKey: operationId, revision: 1,
+      status: "interrupted", kind: "interrupt", at } } : status(operationId, options);
+}
+
+test.each(["waiting", "answered", "stopped", "second job stopped"])("background notice before census (%s)", async mode => {
+  await withBackgroundBoot(async journal => {
+    const records = waitingOnBackgroundTranscript();
+    const reply = records.at(-1)!;
+    const at = (delta: number) => new Date(Date.parse(String(reply.timestamp)) + delta).toISOString();
+    if (mode === "second job stopped") records.splice(-1, 0,
+      { ...records[2], toolUseResult: { backgroundTaskId: "gatetask2" } });
+    records.push({ ...stoppedShell, timestamp: at(2000) });
+    if (mode === "answered") records.push({ ...reply, timestamp: at(3000) });
+    const cut = incumbentConversation("claude", cutSessionId(191), deadEngine(2_000_001_391), records);
+    markHosted(cut, "idle");
+    const client = journalClient(journal);
+    if (mode.endsWith("stopped")) completedInterrupt(client, cut, at(1000));
+    const ledger = createFakeDeliveryLedger();
+    for (const pid of [2_000_001_004, 2_000_001_005]) {
+      const boot = await successorBoot(cut.registryFile, journal, ledger, { client, viewer: { pid, startIdentity: "successor" } });
+      expect(boot.error).toBeNull();
+      await completeDirectDeliveries(journal);
+      expectBackgroundAdmission(cut, ledger, mode === "waiting");
+    }
+    if (mode === "waiting") expect(continuationsIn(ledger)[0]).toContain("background task gatetask1");
+    if (mode === "second job stopped") expect(restartCuts(cut.registryFile)[0]?.checkpoint.lastEventAt).toBe(Date.parse(String(reply.timestamp)));
+  });
+});
+
+test.each(["idle", "stopped"])("background continuation retries an unreadable writer (%s)", async mode => {
+  await withBackgroundBoot(async journal => {
+    const cut = incumbentConversation("claude", cutSessionId(192), deadEngine(2_000_001_392), waitingOnBackgroundTranscript());
+    markHosted(cut, "idle");
+    const client = journalClient(journal);
+    const ledger = createFakeDeliveryLedger();
+    const effects = client.effectBatch.bind(client);
+    let admitting = false;
+    client.effectBatch = async (kinds, ...args) => {
+      if (kinds?.includes("runtime.interrupt-boundary")) admitting = true;
+      return effects(kinds, ...args);
+    };
+    client.readSession = async identity => {
+      if (admitting) {
+        admitting = false;
+        throw new Error("temporary session read error");
+      }
+      return journal.readSession(identity);
+    };
+    const first = await successorBoot(cut.registryFile, journal, ledger, { client, viewer: OTHER_VIEWER(192) });
+    expect(String(first.error)).toContain("temporary session read error");
+    const owed = restartCuts(cut.registryFile)[0]!;
+    expect(owed.state).toBe("owed");
+    expectBackgroundAdmission(cut, ledger, false);
+    const retry = journalClient(journal);
+    if (mode === "stopped") completedInterrupt(retry, cut, new Date().toISOString());
+    expect((await successorBoot(cut.registryFile, journal, ledger, { client: retry })).error).toBeNull();
+    await completeDirectDeliveries(journal);
+    expect(restartCuts(cut.registryFile).map(row => row.id)).toEqual([owed.id]);
+    expectBackgroundAdmission(cut, ledger, mode === "idle");
+  });
+});
+
+test("background continuation stays single while dispatch is held", async () => {
+  await withBackgroundBoot(async journal => {
+    const cut = incumbentConversation("claude", cutSessionId(193), deadEngine(2_000_001_393), waitingOnBackgroundTranscript());
+    markHosted(cut, "idle");
+    const ledger = createFakeDeliveryLedger();
+    const entered = Promise.withResolvers<void>();
+    const held = Promise.withResolvers<void>();
+    const boot = successorBoot(cut.registryFile, journal, ledger, { beforeDelivery: async () => {
+      entered.resolve();
+      await held.promise;
+    } });
+    try {
+      await entered.promise;
+      expect(ledger.writes).toEqual([]);
+      expect(restartCuts(cut.registryFile)).toHaveLength(1);
+      held.resolve();
+      expect((await boot).error).toBeNull();
+      await completeDirectDeliveries(journal);
+      expectBackgroundAdmission(cut, ledger, true);
+    } finally { held.resolve(); await boot; }
+  });
+});
+
+async function bootDirectChild(cut: CutConversation) {
+  const fixtureFile = path.join(directory, "direct-cut-fixture.json");
+  const resultFile = path.join(directory, "direct-cut-result.json");
+  fs.writeFileSync(fixtureFile, JSON.stringify({ registryFile: cut.registryFile,
+    journalFile: path.join(directory, "runtime.sqlite"), state: process.env.LLV_STATE_DIR, result: resultFile }));
+  const child = Bun.spawn([process.execPath, "test", "--timeout=20000", "--test-name-pattern", "^direct deploy cut subprocess boot$", import.meta.path], {
+    env: { ...process.env, LLV_DIRECT_CUT_FIXTURE: fixtureFile }, stdin: "ignore", stdout: "ignore", stderr: "pipe",
+  });
+  const errors = new Response(child.stderr).text();
+  const timer = setTimeout(() => child.kill("SIGTERM"), 25_000);
+  try {
+    const code = await child.exited;
+    const stderr = await errors;
+    expect({ code, error: code === 0 ? "" : stderr }).toEqual({ code: 0, error: "" });
+    return JSON.parse(fs.readFileSync(resultFile, "utf8")) as { writes: string[]; cuts: string[] };
+  } finally { clearTimeout(timer); }
+}

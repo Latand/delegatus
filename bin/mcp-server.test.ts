@@ -1359,3 +1359,32 @@ runDrainTest(`launcher drains an admitted call before ${teardown} teardown`, asy
   }
 }, 45_000);
 }
+
+test.each([false, true])("bounded release handshake holds an unadmitted call once (second hangs %s)", async hangs => {
+  const { root, launcher, pointer, release, env } = selfUpdateFixture(mcpBundle("old"));
+  const events = path.join(root, "events");
+  const next = release("successor", `
+    import fs from "node:fs";
+    const file = process.env.LLV_TEST_EVENTS;
+    const first = !fs.existsSync(file);
+    fs.appendFileSync(file, "start\\n");
+    if (first || ${hangs}) setInterval(() => {}, 1000);
+    else {
+      ${mcpBundle("new").replace('const result =', 'if (request.method === "tools/call") fs.appendFileSync(file, request.id + "\\n"); const result =')}
+    }
+  `);
+  const session = stdioSession(process.execPath, launcher, root, { ...env, LLV_TEST_EVENTS: events, LLV_MCP_HANDSHAKE_MS: "700" });
+  try {
+    expect((await session.call(1, "initialize")).error).toBeUndefined();
+    fs.writeFileSync(pointer, JSON.stringify(next));
+    const reply = await session.call(2, "tools/call", { name: "check" });
+    if (hangs) {
+      expect(reply.result.isError).toBe(true);
+      expect(reply.result.content[0]!.text).toContain("timed out");
+    } else expect(reply.result.content[0]!.text).toBe("new");
+    expect(fs.readFileSync(events, "utf8")).toBe(hangs ? "start\nstart\n" : "start\nstart\n2\n");
+  } finally {
+    session.process.stdin.end();
+    if (session.process.exitCode === null) await new Promise<void>(resolve => session.process.once("close", () => resolve()));
+  }
+}, 15_000);

@@ -90,7 +90,7 @@ import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { INTERRUPTED_CODEX_CONTINUATION_OPERATION_PREFIX, INTERRUPTED_CODEX_CONTINUATION_TEXT, RECOVERY_NOTICE_ORIGIN } from "./recoveryNotices";
 import { ownedDeliveryProgressStore, type DeliveryProgressRecord } from "./deliveryProgress";
 import { admissionRecordStanding, recordDirectWait, stillAtStep, stillOwnsRecord } from "./recordWait";
-import { sendReceiptFor } from "./sendSettlement";
+import { lookupOriginalSend, sendReceiptFor } from "./sendSettlement";
 import { structuredContentDigest } from "./structuredContent";
 import { STRUCTURED_DELIVERY_TIMING } from "./structuredDeliveryQueue";
 import { delegatusOriginForRecipient } from "./agentMessageAuthor";
@@ -376,6 +376,7 @@ interface StructuredStartupSignals {
   admittedMessages: ReadonlyMap<string, readonly {
     idempotencyKey: string;
     deliveredAt: number | null;
+    failedAt?: number;
     pending: boolean;
   }[]>;
   evidenceIsCurrent?: () => Promise<boolean>;
@@ -1009,7 +1010,8 @@ async function restartCutTargets(
       ? await backgroundWorkAwaitedAtCut(conversation.engine, generation.path, evidence, now, host.state === "closed")
       : { state: "read" as const, names: [] };
     assertStartupReadActive(hostKey);
-    const backgroundTasks = background.state === "read" ? background.names : [];
+    const backgroundTasks = background.state === "read"
+      ? [...background.names, ...(!stage ? background.restartStopped ?? [] : [])] : [];
     const turnWord = live ? entry.structuredHost.activeTurnRef ?? null : null;
     const decided = restartCutDecision({
       host,
@@ -1284,8 +1286,7 @@ function interruptionObligationDischarge(
   const recordedAt = Date.parse(obligation.recordedAt);
   const maxAge = obligation.boundary.startsWith(CHECKOUT_MERGER_BOUNDARY) ? CHECKOUT_MERGER_WINDOW_MS : INTERRUPTION_OBLIGATION_MAX_AGE_MS;
   if (now - recordedAt > maxAge) return "the interruption is too old to resume unattended";
-  /* An admitted continuation is replayed under its own key until it reports
-     arrival; a later message cannot un-send it. */
+  /* The queue owns an admitted continuation until settlement. */
   if (obligation.state !== "owed") return null;
   if (obligation.reason === "account-guard") return null; // The live credit guard owns its migration and continuation.
   /* A stage's cut is its controller's to answer with one fresh attempt,
@@ -1302,8 +1303,15 @@ function interruptionObligationDischarge(
   return newerDelivered ? "a newer message already resumed the conversation" : null;
 }
 
-/** Pending and ambiguous sends hold the cut regardless of admission time;
-    only positively timed post-cut delivery discharges it. */
+function standaloneBackgroundCut(obligation: InterruptionObligation): boolean {
+  return obligation.engine === "claude" && !obligation.stage && !obligation.seat
+    && obligation.reason !== "account-guard" && obligation.boundary !== ORPHAN_STOP_BOUNDARY
+    && !!obligation.checkpoint.backgroundTasks?.length;
+}
+
+/** Pending sends hold the cut. For a standalone background task a failure
+    already terminal before the last assistant reply cannot resume that work.
+    Its delivery stays unverified and is never retried here. */
 function newerInterruptionMessages(
   registry: AgentRegistry,
   obligation: InterruptionObligation,
@@ -1313,6 +1321,10 @@ function newerInterruptionMessages(
   const conversationId = registry.canonicalConversationId(obligation.conversationId);
   const recordedAt = Date.parse(obligation.recordedAt);
   const conversationIds = conversationIdsResolvingTo(snapshot, conversationId);
+  const answeredAt = standaloneBackgroundCut(obligation) && obligation.checkpoint.lastEventKind === "assistant-message"
+    ? obligation.checkpoint.lastEventAt ?? 0 : 0;
+  const blockingFailure = (receipt: ReturnType<typeof sendReceiptFor>) =>
+    receipt?.resend !== "safe" && !(receipt?.state === "failed" && Date.parse(receipt.settledAt ?? "") < answeredAt);
   const held = registryRowsMatching(snapshot, "heldDeliveries", "conversationId", conversationIds).filter(delivery =>
     (delivery.command.kind === "send" || delivery.command.kind === "steer")
       && delivery.clientMessageId !== obligation.id);
@@ -1323,14 +1335,14 @@ function newerInterruptionMessages(
   return [
     ...journal.map(message => ({
       delivered: message.deliveredAt !== null && message.deliveredAt > recordedAt,
-      pending: message.pending,
+      pending: message.pending && !(message.failedAt !== undefined && message.failedAt < answeredAt),
     })),
     ...held.map(delivery => {
       const deliveredAt = delivery.deliveredAt ? Date.parse(delivery.deliveredAt) : NaN;
       return {
         delivered: delivery.state === "delivered" && Number.isFinite(deliveredAt) && deliveredAt > recordedAt,
         pending: delivery.state !== "delivered"
-          && !(delivery.state === "failed" && sendReceiptFor(snapshot, delivery.command.operationId)?.resend === "safe"),
+          && (delivery.state !== "failed" || blockingFailure(sendReceiptFor(snapshot, delivery.command.operationId))),
       };
     }),
     ...owners.map(owner => {
@@ -1338,7 +1350,7 @@ function newerInterruptionMessages(
       const settledAt = owner.settledAt ? Date.parse(owner.settledAt) : NaN;
       return {
         delivered: owner.terminalState === "delivered" && Number.isFinite(settledAt) && settledAt > recordedAt,
-        pending: receipt?.state !== "delivered" && receipt?.resend !== "safe",
+        pending: receipt?.state !== "delivered" && blockingFailure(receipt),
       };
     }),
   ];
@@ -1349,11 +1361,8 @@ function newerInterruptionMessages(
  * admitted as: arrival or refusal of that reservation is the obligation's own.
  *
  * The queue reports a first admission as queued; nothing in that send comes
- * back to say it arrived, so a later boot is where it is read. A reservation
- * whose row is gone was compacted after it settled — compaction drops only
- * settled rows — so the continuation went out and is never sent again: a
- * replay under its key would find no reservation to answer it and mint a
- * second one. Returns what stays unresolved.
+ * back to say it arrived. If a pass stopped after admission and before
+ * recording it, recover the original operation by recipient and key.
  */
 function settleSubmittedInterruptionObligations(
   registry: AgentRegistry,
@@ -1361,9 +1370,25 @@ function settleSubmittedInterruptionObligations(
   obligations: readonly InterruptionObligation[],
 ): InterruptionObligation[] {
   const unresolved: InterruptionObligation[] = [];
-  for (const obligation of obligations) {
-    const snapshot = typeof registry.livenessConversationSnapshot === "function"
-      ? registry.livenessConversationSnapshot(obligation.conversationId) : startupSnapshot(registry);
+  for (const row of obligations) {
+    let obligation = row;
+    const snapshot = typeof registry.deliverySnapshotForMessageKey === "function"
+      ? registry.deliverySnapshotForMessageKey(row.conversationId, row.id) : startupSnapshot(registry);
+    if (row.state === "owed" && row.reason !== "account-guard" && !row.boundary.startsWith(CHECKOUT_MERGER_BOUNDARY)) {
+      const prior = lookupOriginalSend(snapshot, { conversationId: row.conversationId, clientMessageId: row.id });
+      if (prior.kind === "found") {
+        // A live reservation can precede command admission. Let the queue
+        // reconcile or retry it under its original operation and key.
+        if (prior.reservationState === null || prior.reservationState === "delivered" || prior.reservationState === "failed") {
+          obligation = store.update(row.id, { state: "submitted", operationId: prior.operationId, attempts: row.attempts + 1 }) ?? row;
+        }
+      } else if (prior.kind !== "absent" || Object.values(snapshot.deliveryEvidenceCompactions).some(record =>
+        Date.parse(record.lastAt) >= Date.parse(row.recordedAt))) {
+        store.update(row.id, { state: "failed", resolvedAt: new Date().toISOString(),
+          resolution: "continuation admission unverified: missing or conflicting delivery evidence" });
+        continue;
+      }
+    }
     const outcome = obligation.state === "submitted"
       ? submittedContinuationOutcome(obligation, snapshot, (id) => registry.canonicalConversationId(id))
       : null;
@@ -1447,7 +1472,7 @@ export async function deliverInterruptionContinuations(
     const update = (patch: Parameters<InterruptionObligationStore["update"]>[1]) => admit(store => {
       store.update(obligation.id, patch, current => current.state === obligation.state && current.attempts === obligation.attempts);
     });
-    if (obligation.reason === "account-guard") return;
+    if (obligation.state !== "owed" || obligation.reason === "account-guard") return;
     const checkout = checkoutMergers.get(obligation.hostKey);
     const merger = obligation.boundary.startsWith(CHECKOUT_MERGER_BOUNDARY);
     if (merger ? checkout?.boundary !== obligation.boundary : !publishedHostKeys.has(obligation.hostKey)) return;
@@ -1495,6 +1520,34 @@ export async function deliverInterruptionContinuations(
     const conversation = snapshot.conversations[registry.canonicalConversationId(obligation.conversationId)];
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return;
+    // The resumed CLI can append a transcript-only task notice without
+    // opening a model turn. Fence the continuation on the live writer and
+    // revision through dispatch, including a stop during adoption.
+    let checkedTranscript: string | undefined;
+    const idleContinuationAllowed = standaloneBackgroundCut(obligation) ? async () => {
+      const since = obligation.checkpoint.lastEventAt;
+      const version = transcriptIdentity(obligation.path);
+      if (since && version !== checkedTranscript) {
+        const tail = await readStableTailRecords(obligation.path);
+        assertActive();
+        if (tail.integrity !== "complete") throw new Error("background continuation transcript unavailable");
+        const work = transcriptCutEvidenceFromRecords(tail.records, "claude").lastWork;
+        if (work && work.at > since) return false;
+        checkedTranscript = version;
+      }
+      if (await hasRuntimeSwitchKill(client, conversation.id,
+        since ? new Date(since).toISOString() : obligation.recordedAt, [], true, true)) return false;
+      assertActive();
+      if (version !== transcriptIdentity(obligation.path)) throw new Error("background continuation transcript changed");
+      const latest = registry.livenessConversationSnapshot(conversation.id);
+      const entry = latest.entries[obligation.hostKey];
+      const current = latest.conversations[conversation.id];
+      return !!entry?.structuredHost && entry.pendingAction === null && entry.status === "idle"
+        && !entry.structuredHost.activeTurnRef && !entry.structuredHost.pendingAttention.length
+        && current?.generations.at(-1)?.path === obligation.path && !current.supersededBy
+        && !interruptionStageOf(latest.memberships, conversation.id)
+        && !newerInterruptionMessages(registry, obligation, latest, new Map()).some(message => message.pending || message.delivered);
+    } : undefined;
     const result = await enqueueStructuredMessage({
       path: generation.path,
       conversationId: conversation.id,
@@ -1513,6 +1566,7 @@ export async function deliverInterruptionContinuations(
       registry: () => registry,
       interruptionContinuation: true,
       authorizeDispatch: checkoutAuthority,
+      idleContinuationAllowed,
     });
     if (result?.ok) {
       await update({
@@ -2099,7 +2153,7 @@ async function admittedRuntimeMessages(
   registry: AgentRegistry,
   runtime: StartupRuntimeRead,
 ): Promise<StructuredStartupSignals["admittedMessages"]> {
-  const admittedMessages = new Map<string, { idempotencyKey: string; deliveredAt: number | null; pending: boolean }[]>();
+  const admittedMessages = new Map<string, { idempotencyKey: string; deliveredAt: number | null; failedAt?: number; pending: boolean }[]>();
   let snapshot: RegistryFile | undefined;
   for (const receipt of [...runtime.recentOperations, ...runtime.sessions.flatMap((session) => session.recentReceipts ?? [])]) {
     if (receipt.kind !== "send" && receipt.kind !== "steer") continue;
@@ -2119,6 +2173,7 @@ async function admittedRuntimeMessages(
     messages.push({
       idempotencyKey: receipt.idempotencyKey,
       deliveredAt: Number.isFinite(arrival) ? arrival : null,
+      ...(receipt.status === "failed" ? { failedAt: Date.parse(receipt.at) } : {}),
       pending: !delivered && !safeFailure,
     });
     admittedMessages.set(conversationId, messages);
@@ -3669,7 +3724,7 @@ async function adoptStructuredHostsPass(
   };
   const settleInterruptions = async (include: (row: InterruptionObligation) => boolean = interruptionObligationUnresolved) => {
     const rows = (await readInterruptions()).filter(include);
-    if (!rows.some(row => row.state === "submitted")) return rows;
+    if (!rows.length) return rows;
     return admitInterruptions(store => settleSubmittedInterruptionObligations(registry, store, store.list().filter(include)));
   };
   const addConversationWork = (snapshot: RegistryFile, id: string) => {

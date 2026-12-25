@@ -197,6 +197,40 @@ let closing = false;
 let protocolProbe = null;
 let protocolProbeTimer = null;
 let initializationTimer = null;
+// One discovery window includes target selection, backoff and one replacement.
+// Keep it below the client's request deadline even if the target disappears.
+const handshakeMs = Math.min(25_000, Math.max(500, Number(process.env.LLV_MCP_HANDSHAKE_MS) || 25_000));
+let discoveryTimer = null;
+let starts = 0;
+let startFailure = null;
+let waitingCall = null;
+
+function finishDiscovery(failure = null) {
+  if (discoveryTimer) clearTimeout(discoveryTimer);
+  discoveryTimer = null;
+  starts = 0;
+  startFailure = failure;
+  if (!failure) return;
+  if (restartTimer) clearTimeout(restartTimer);
+  restartTimer = null;
+  if (!initializationComplete && initialization) {
+    unavailable(initialization, failure);
+    initialization = null;
+  }
+  if (waitingCall) unavailable(waitingCall, failure);
+  waitingCall = null;
+}
+
+function beginDiscovery() {
+  if (discoveryTimer || closing) return;
+  startFailure = null;
+  discoveryTimer = setTimeout(() => {
+    const detail = "Viewer MCP initialization deadline exceeded";
+    finishDiscovery(detail);
+    if (child) disconnect(child, detail);
+    else logMcpLifecycle("discovery-failed", { detail });
+  }, 55_000);
+}
 const PROTOCOL_PROBE_INTERVAL_MS = 30_000;
 const PROTOCOL_PROBE_TIMEOUT_MS = 10_000;
 const CHILD_SHUTDOWN_GRACE_MS = 1_000;
@@ -238,6 +272,7 @@ function shutdown(signal = null) {
   }
   logMcpLifecycle(signal ? "signal" : "stdio-eof", { signal, pendingCalls: pending.size, pendingClaims: pendingClaimDiagnostics() });
   closing = true;
+  finishDiscovery("Viewer MCP launcher is shutting down");
   stopWatchingOwner?.();
   clearInterval(heartbeatTimer);
   if (protocolProbeTimer) clearInterval(protocolProbeTimer);
@@ -310,7 +345,7 @@ function unavailable(request, detail = "Viewer MCP is reconnecting after a relea
   }
 }
 function scheduleRestart() {
-  if (closing) return;
+  if (closing || startFailure) return;
   if (restartTimer) clearTimeout(restartTimer);
   const delay = retryDelayMs;
   nextStartAt = Date.now() + delay;
@@ -360,6 +395,10 @@ function disconnect(current, detail, planned = false) {
     }
   }
   pending.clear();
+  if (!closing && !startFailure && initialization) {
+    beginDiscovery();
+    if (starts >= 2) finishDiscovery(detail);
+  }
   scheduleRestart();
   heartbeat();
   for (const request of interrupted) if (request.method !== "initialize") unavailable(request, detail);
@@ -367,12 +406,14 @@ function disconnect(current, detail, planned = false) {
 }
 function sendInitialization(current) {
   if (!initialization || replayId !== null) return;
+  beginDiscovery();
+  starts++;
   replayId = initializationComplete ? `llv-reinitialize-${process.pid}-${Date.now()}` : initialization.id;
   writeChild(current, `${JSON.stringify({ ...initialization, id: replayId })}\n`);
   if (child !== current) return;
   initializationTimer = setTimeout(() => {
     disconnect(current, "Viewer MCP initialization timed out");
-  }, 30_000);
+  }, handshakeMs);
 }
 function start(selected) {
   const env = { ...process.env };
@@ -431,17 +472,31 @@ function start(selected) {
           initializationComplete = true;
           reply(message);
         }
+        finishDiscovery();
         ready = true;
         if (!transportUnverified) unreadySince = null;
         retryDelayMs = 200;
         if (initialized) writeChild(current, `${JSON.stringify(initialized)}\n`);
         if (child !== current) return;
         reply({ jsonrpc: "2.0", method: "notifications/tools/list_changed" });
+        // Transfer ownership before writing. A pipe error now belongs to
+        // pending and must never cause a replay on the next child.
+        if (waitingCall) {
+          const request = waitingCall;
+          waitingCall = null;
+          const error = ensureChild();
+          if (error || current !== child) unavailable(request, error?.message);
+          else {
+            pending.set(JSON.stringify(request.id), request);
+            writeChild(current, JSON.stringify(request) + "\n");
+          }
+        }
       } else {
         if (!initializationComplete) {
           reply({ jsonrpc: "2.0", id: message.id,
             error: { code: -32002, message: startupError(message.error?.message || "initialization failed") } });
           initialization = null;
+          finishDiscovery("Viewer MCP initialization failed");
         }
         disconnect(current, "Viewer MCP initialization failed");
       }
@@ -533,11 +588,26 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
   if (closing) return;
   let request;
   try { request = JSON.parse(line); } catch { request = null; }
-  if (request?.method === "initialize") initialization = request;
+  if (request?.method === "initialize") {
+    initialization = request;
+    if (!ready) beginDiscovery();
+  }
+  if (startFailure) {
+    // No unattended restart loop. A new explicit call can try again.
+    if (initializationComplete && request?.method === "tools/call") beginDiscovery();
+    else {
+      if (request) unavailable(request, startFailure);
+      return;
+    }
+  }
+  if (request?.method === "notifications/cancelled" && waitingCall && request.params?.requestId === waitingCall.id) {
+    waitingCall = null;
+    return;
+  }
   if (request?.method === "notifications/initialized") initialized = request;
   const error = ensureChild();
   if (request?.method === "initialize") {
-    if (error && !error.recoverable) unavailable(request, startupError(error.message));
+    if (error && !error.recoverable) finishDiscovery(startupError(error.message));
     if (!error && child) {
       if (!ready) sendInitialization(child);
       else {
@@ -554,6 +624,10 @@ const input = createInterface({ input: process.stdin }).on("line", (line) => {
     return;
   }
   if (error || !child || !ready) {
+    if (!error && discoveryTimer && initializationComplete && !waitingCall && request?.method === "tools/call" && request.id != null) {
+      waitingCall = request;
+      return;
+    }
     if (request) unavailable(request, error ? startupError(error.message) : "Viewer MCP child is starting");
     return;
   }
