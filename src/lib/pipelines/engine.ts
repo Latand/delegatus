@@ -7919,13 +7919,13 @@ async function settlePublicationRepairWithCustody(
     const head = await currentPipelineBranchHead(pipeline, ports.exec, true);
     if (head.ok && head.sha === repair.sha) {
       const latest = await readRepairProducerEvidence(pipeline, stage, attempt, ports, true);
-      const ended = latest?.active === false && latest.confirmedIdle;
+      if (!latest?.durable || liveBackgroundTasks(latest.durable.backgroundTasks ?? [], unixMs(ports.now())).length) return false;
+      const ended = latest.active === false && latest.confirmedIdle;
       if (ended && latest.conversationId && latest.conversationId === worker?.attempt.conversationId
         && latest.repairIdentity === publicationRepairIdentity(pipeline, attempt)
         && latest.delivery?.state !== "in-flight" && latest.delivery?.state !== "unavailable"
         && !ports.conversationDeliveryOutstanding?.(latest.conversationId)
         && !publicationRepairDeclined(repair, latest.durable)
-        && !liveBackgroundTasks(latest.durable?.backgroundTasks ?? [], unixMs(ports.now())).length
         && version === controllerPipelineVersionNow(pipeline.id) && runningPassWithPublishedHead(pipeline)) {
         repair.settledAt ??= ports.now();
         if (pipeline.stateDetail === PUBLICATION_REPAIR_DETAIL) pipeline.stateDetail = null;

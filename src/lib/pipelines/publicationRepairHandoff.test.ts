@@ -1051,7 +1051,7 @@ test.each(["committed", "dirty tail", "refused hook", "restart before ref", "res
     } finally { f.close(); }
   });
 
-test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight"] as const)(
+test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "revived", "in-flight", "unreadable"] as const)(
   "a confirmed branch update during producer repair requires a settled worker (%s)", async mode => {
     const f = await fixture();
     try {
@@ -1073,16 +1073,33 @@ test.each(["idle", "gone", "active", "queued", "blocked", "dirty", "unknown", "r
       if (mode === "dirty") fs.appendFileSync(path.join(f.lane(), "file.txt"), "pending edit");
       let reads = 0;
       ports.conversationTurnInterrupted = async () => "idle";
+      let transcriptReads = 0;
+      ports.durableTurnEvidence = async () => {
+        if (mode === "unreadable" && ++transcriptReads === 2) throw new Error("transcript busy");
+        return { turn: "terminal", message: null, backgroundTasks: transcriptReads === 1
+          ? [{ id: "repair-command", kind: "command", startedAt: Date.parse(ports.now()), expiresAt: null }] : [] };
+      };
+      if (mode === "unreadable") {
+        ports.conversationHostProcess = async () => ({ state: "alive", pid: process.pid });
+        ports.stageRepairDelivery = async () => ({ state: "delivered", safeToReplace: false, operationId: "repair" });
+      }
       if (mode === "in-flight") ports.stageRepairDelivery = async () =>
         ({ state: "in-flight", safeToReplace: false, operationId: "pending" });
       ports.publicationRepairProducerState = async () => {
         if (mode === "revived") return reads++ ? "active" : "idle";
-        if (mode === "queued" || mode === "dirty" || mode === "in-flight") return "idle";
+        if (mode === "queued" || mode === "dirty" || mode === "in-flight" || mode === "unreadable") return "idle";
         return mode;
       };
       ports.conversationDeliveryOutstanding = () => mode === "queued";
       await tickPipelines([], ports);
       const updated = current();
+      if (mode === "unreadable") {
+        expect(updated.runs[0]!.attempts[0]!.publicationRepair?.settledAt).toBeUndefined();
+        expect(updated.cursor?.stageId).toBe("build");
+        await tickPipelines([], ports);
+        expect(current().cursor?.stageId).toBe("review");
+        return;
+      }
       const advance = mode === "gone" || mode === "idle";
       expect(updated.cursor?.stageId).toBe(advance ? "review" : "build");
       expect(updated.lastPassedCommit).toBe(sha);
