@@ -135,7 +135,7 @@ function completedLane(id: string): Pipeline {
   } as unknown as Pipeline;
 }
 
-test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
+test.each(["released", "replaced", "advanced", "rescheduled", "lost-reply"] as const)("a deferred review-pass refresh handles %s", async scenario => {
   resetAutoMergeForTests();
   const { ensureStagePullRequest } = await import("@/lib/pipelines/stagePullRequest");
   const lane = missingPrLane("deferred-review-pass");
@@ -168,6 +168,11 @@ test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pa
     if (command === "gh" && args[0] === "pr" && args[1] === "view") {
       if (!available) return { code: 1, stdout: "", stderr: "forge unavailable" };
       calls.push("view");
+      if (scenario === "rescheduled") {
+        const current = loadPipelines();
+        current.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh!.nextAttemptAt = iso(T0 + 300_000);
+        savePipelines(current);
+      }
       if (scenario === "replaced" && !takeoverStarted) {
         takeoverStarted = true;
         const takeover = await takeoverPipelineDelivery("new-review-owner", lane.id, epoch, "continue delivery", null);
@@ -205,23 +210,33 @@ test.each(["released", "replaced", "lost-reply"] as const)("a deferred review-pa
         repoDir: released.repoDir, stages: released.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
       assignPipelineDelivery(comparison, target, true);
       savePipelines([released, comparison]);
+    } else if (scenario === "advanced") {
+      released.lastPassedCommit = "c".repeat(40);
+      savePipelines([released]);
     }
     available = true;
-    const ports = productionAutoMergePorts({ now: () => T0, loadPipelines, exec, cachedState: () => null,
+    let now = T0;
+    const ports = productionAutoMergePorts({ now: () => now, loadPipelines, exec, cachedState: () => null,
       pullRequestOf: () => ({ repository: REPO, number: target.pr }),
       setting: () => ({ enabled: false, changedAt: null, changedBy: null }), log: () => undefined,
       run: async () => { throw new Error("unexpected merge read"); } });
     await sweepAutoMerge(ports);
     const rows = loadPipelines();
     const pending = rows.find(row => row.id === lane.id)!.delivery!.pendingPullRequestRefresh;
-    if (scenario === "replaced") {
-      expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
-      expect(calls).toEqual(["view"]);
-      expect(body).toBe(original);
-      expect(pending).toEqual(released.delivery!.pendingPullRequestRefresh);
+    now += 60_000;
+    await sweepAutoMerge(ports);
+    if (scenario === "rescheduled") {
+      expect(pending).toEqual({ ...released.delivery!.pendingPullRequestRefresh!, nextAttemptAt: iso(T0 + 300_000) });
     } else {
       expect(pending).toBeUndefined();
-      await sweepAutoMerge(ports);
+    }
+    if (scenario === "replaced") {
+      expect(rows.find(row => row.id === "new-review-owner")!.delivery).toMatchObject({ active: true, epoch: epoch + 1 });
+    }
+    if (scenario === "replaced" || scenario === "advanced" || scenario === "rescheduled") {
+      expect(calls).toEqual(scenario === "advanced" ? [] : ["view"]);
+      expect(body).toBe(original);
+    } else {
       expect(calls).toEqual(["view", "patch", "view"]);
       expect(body).toBe(refreshed);
     }

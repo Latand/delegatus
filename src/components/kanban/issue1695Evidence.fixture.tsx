@@ -1,4 +1,5 @@
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
+import { LimitsFooter } from "@/components/LimitsFooter";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import type { Flow as ArchivedReview } from "@/lib/reviewHistory/types";
@@ -2004,6 +2005,41 @@ const stagePlacePipelines: Pipeline[] = STAGE_PLACE ? [pipeline("lane-stage-plac
     { stageId: "review", attempts: [attempt(1, "running", null, { definition: { runtime: "claude-cloud" }, cloud: { phase: "failed", fallback: { at: iso(5 * MIN), reason: "Claude Cloud session can write to GitHub; read-only access was not proven, so no assignment was sent. Connect GitHub read-only for this account (docs/design/claude-code-cloud.md, setup step 2)" } } })] },
   ],
   { stageId: "review", state: "running", input: null, activatedBy: null })] : [];
+/* `?scenario=cloud-pair&side=local|cloud&runtime=<runtime>&state=<state>&last=<seconds>`: one lane whose builder
+   ran here or in the cloud, with the same role, state and account, so the two conversations can be framed side by
+   side. The driver answers the log read and the transcript read with the same steps; `last` is the newest one's age. */
+const CLOUD_PAIR = SCENARIO === "cloud-pair";
+const PAIR = new URLSearchParams(location.search);
+const PAIR_RUNTIME = PAIR.get("runtime") === "codex-cloud" ? "codex-cloud" : "claude-cloud";
+const PAIR_STATE = PAIR.get("state") ?? "running";
+/* `&long=1`: a title and a model name far wider than a phone's header. */
+const PAIR_LONG = PAIR.has("long");
+const PAIR_TASK = PAIR_LONG
+  ? L("Export finished lanes with every column in the old order and a row for each empty lane", "Експорт завершених смуг з усіма стовпцями в старому порядку та рядком для кожної порожньої")
+  : L("Export finished lanes", "Експорт завершених смуг");
+const cloudPairPipelines: Pipeline[] = CLOUD_PAIR ? (() => {
+  const engine = PAIR_RUNTIME === "codex-cloud" ? "codex" : "claude";
+  const running = PAIR_STATE === "running";
+  /* `failed`: the turn itself failed. `unresolved`: the stage was given up with the turn's end unknown.
+     `saving`: the turn completed and the lane is still saving it, so the attempt has no end yet. */
+  const unresolved = PAIR_STATE === "unresolved", saving = PAIR_STATE === "saving";
+  const state = running ? "running" : PAIR_STATE === "failed" || unresolved ? "failed" : saving ? "committing" : "passed";
+  const effectiveRole = { ...role("builder", engine), model: PAIR_LONG ? (engine === "claude" ? "claude-opus-5-5-extended-preview-20261224" : "gpt-5.6-codex-max-extended-preview") : engine === "claude" ? "opus" : "gpt-5.6" };
+  const over = { effectiveRole, startedAt: iso(4 * MIN), completedAt: running || saving ? null : iso(Number(PAIR.get("last") ?? 60)), accountId: "default",
+    ...(state === "passed" ? { verdict: { status: "pass", findings: [] } } : {}) };
+  const file = PAIR.get("side") === "local" ? add(conversation("pair-build", `Implement · ${PAIR_TASK}`, {
+    engine, fmt: engine, root: engine === "claude" ? "claude-projects" : "codex-sessions", model: effectiveRole.model, effort: "high", mtime: now - Number(PAIR.get("last") ?? 60),
+    ...(running ? { activity: "live", proc: "running", pid: 4_402, authoritativeTurn: { state: "busy", source: "lifecycle", terminalAt: null }, lastTurn: { startedAt: (now - 4 * MIN) * 1_000, endedAt: null } }
+      : { activity: "idle", proc: state === "failed" ? "killed" : null, pid: null, lastTurn: { startedAt: (now - 4 * MIN) * 1_000, endedAt: state === "failed" ? null : (now - Number(PAIR.get("last") ?? 60)) * 1_000 } }),
+  })) : null;
+  const cloud = { definition: { runtime: PAIR_RUNTIME }, cloud: { phase: running || saving ? "polling" : state === "failed" ? "failed" : "completed", taskId: "session_fixture",
+    ...(PAIR_STATE === "failed" ? { failureConfirmed: true } : {}), ...(saving ? { save: { completed: true, failures: 0, nextAt: iso(0) } } : {}),
+    taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn_fixture" }, accountId: "default", model: null } };
+  return [pipeline("lane-cloud-pair", PAIR_TASK, "t-cloud-pair", running || saving ? "running" : state === "failed" ? "needs_decision" : "completed",
+    [stage("implement", "builder", "review", file ? {} : { runtime: PAIR_RUNTIME, effectiveRole }), stage("review", "reviewer", null)],
+    [{ stageId: "implement", attempts: [attempt(1, state, file, { ...over, ...(file ? {} : cloud) })] }],
+    { stageId: "implement", state, input: null, activatedBy: null })];
+})() : [];
 /* `?scenario=codex-refusal-move`: Codex refused the review stage twice as a cybersecurity risk, so the
    controller moved the stage to Claude Opus; its third attempt runs there and the card says why. */
 const CODEX_REFUSAL_MOVE = SCENARIO === "codex-refusal-move";
@@ -2058,6 +2094,7 @@ const shapeTasks = (): BoardTask[] => stageShapeLanes.map((entry, index) => task
 const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
+  ...cloudPairPipelines,
   ...codexRefusalPipelines,
   ...laneQuestionPipelines,
   ...cloudChecksPipelines,
@@ -2455,6 +2492,7 @@ const tasks: BoardTask[] = [
   ] : []),
   ...(LANE_QUESTION ? [task("t-lane-question", "assigned", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "", 12 * MIN)] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
+  ...(CLOUD_PAIR ? [task("t-cloud-pair", "assigned", PAIR_TASK, "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
   ...(ARCS ? [task("t-arcs", "assigned", "Draw a fail edge as a return arc under the row", "An edge at rest, one fired once, a spent budget in flight, a lane parked on a spent budget, and two edges into one stage.", 3 * MIN)] : []),
@@ -4870,11 +4908,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   const url = new URL(String(input), location.origin);
   if (url.pathname === "/api/activity/year") return serverFetch(input, init);
+  if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
     || ["/api/files", "/api/team", "/api/tasks", "/api/tasks/accepted-control-task"].includes(url.pathname))) return serverFetch(input, init);
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
-    && ["/api/files", "/api/tasks", "/api/board/work-time"].includes(url.pathname)) return serverFetch(input, init);
+    && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
@@ -6398,7 +6437,7 @@ function SpendCreditsScene() {
   </main>;
 }
 
-/* The account row on the surface the case names (`surface=dialog|phone`, `engine=claude|codex`): the real panel or the real
+/* The account row on the surface the case names (`surface=dialog|phone|footer`, `engine=claude|codex`): the real panel or the real
    phone screen over the real store, answered by the case's own routes (`accountRowFrames.ts`). */
 function AccountRowScene() {
   const params = new URLSearchParams(location.search);
@@ -6406,6 +6445,9 @@ function AccountRowScene() {
   const codex = useEngineAccounts("codex");
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
+  if (params.get("surface") === "footer") {
+    return <main className="flex min-h-screen items-end bg-canvas text-primary"><aside className="w-72 bg-card"><LimitsFooter density="line" /></aside></main>;
+  }
   if (params.get("surface") === "phone") {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
   }

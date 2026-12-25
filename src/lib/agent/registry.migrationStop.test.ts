@@ -630,7 +630,7 @@ test("a view prepared before the stop committed is not read as the sweep's own",
   const registry = open(fixture);
   try {
     /* A view of the registry as it was before the stop: the intent still drains in it. */
-    const earlier = structuredClone(await registry.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false }));
+    const earlier = await registry.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false });
     const stampedAt = await stopWithoutSweep(registry, fixture);
     const prepare = registry.prepareReadOnlySnapshot.bind(registry);
 
@@ -1189,7 +1189,7 @@ test("rollback selects live deliveries before reading payloads from concentrated
   const seeded = open(fixture);
   const id = fixture.sourceConversationIds.at(-1)! as ConversationId;
   const terminal = seeded.holdDelivery(id, "retained cancellation payload", "rollback-terminal-template");
-  const state = structuredClone(seeded.readOnlySnapshot());
+  const state = seeded.snapshot();
   const row = state.heldDeliveries[terminal.id]!;
   row.state = "failed";
   row.error = "migration cancellation";

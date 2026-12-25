@@ -14,13 +14,17 @@ import { bridgeReportLogSignature } from "@/lib/bridge/store";
 import { stateDir, statePath } from "@/lib/configDir";
 import { isDiskFullError, noteStateCommit, noteStateDiskFull, stateWriteHealth, STATE_DISK_FULL_FLOOR_BYTES, type StateWriteHealth } from "@/lib/state/diskFull";
 import { FILES_BUILT_HEADER, formatFilesBuilt, type FilesBuilt } from "@/lib/filesBuilt";
+import { livenessWitnessHolds, newLivenessWitness, type LivenessWitness } from "@/lib/runtime/livenessWitness";
 import { diffFilesBodies, FILES_DELTA_ACCEPT_HEADER, FILES_DELTA_BASE_HEADER } from "@/lib/filesDelta";
 import { BOARD_PROTOCOL_HEADER, BOARD_SCOPE_HEADER } from "@/lib/boardDelta";
 import { BoardEncoder, boardCursorScope } from "@/lib/boardEncoding";
 import { BoardHistory } from "@/lib/boardHistory";
-import { readStateCollectionRevision, readStateCollectionRevisions } from "@/lib/state/sqliteStateStore";
+import { acceptsGzip, gzipBody } from "@/lib/http/gzipBody";
+import { byteStream, gzipResponse } from "@/lib/http/gzipResponse";
+import { readStateCollectionRevision, readStateCollectionRevisions, stateRevisionsOutside } from "@/lib/state/sqliteStateStore";
 import { ensureEmptyTaskBoardVisibilityMigration } from "@/lib/tasks/boardVisibilityMigration";
 import { markBoardViewed } from "@/lib/links/boardPresence";
+import { linkedContextSignature } from "@/lib/links/linked";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import { keysOwnerGate } from "@/lib/keys/access";
 import { secretRequestNotices } from "@/lib/secretRequests/operatorRead";
@@ -44,6 +48,9 @@ type CachedScan = Awaited<ReturnType<typeof cachedFileScan>>;
 type ProjectionRepresentation = {
   body: string;
   bytes?: number;
+  /** The body as gzip, made once by the worker that built it and sent to every
+      reader. A body made here compresses on the zlib pool at its first use. */
+  gzip?: Uint8Array | Promise<Uint8Array>;
   contentType: string;
   etag: string;
   timing: string;
@@ -54,6 +61,8 @@ type ProjectionRepresentation = {
   /** The state this body was built from, sent with it whenever it is served,
       a stale answer included (#2072). */
   built?: FilesBuilt;
+  /** What the rows' activity was read from. */
+  liveness?: LivenessWitness;
 };
 type ProjectionResult = {
   representation: ProjectionRepresentation;
@@ -66,6 +75,8 @@ type CachedProjection = {
   representation: ProjectionRepresentation;
   /** The key without the registry revision and transaction count. */
   inputs?: string;
+  /** Every input that has an identity; see `ProjectionKeys`. */
+  reads?: string;
   /** When the build that produced this body settled, on the coalescing clock. */
   settledAt?: number;
 };
@@ -85,6 +96,8 @@ const PROJECTION_CACHE_MAX = 32;
     so a second open scope does not evict the first on every request. */
 export const PROJECTION_CACHE_BYTES = 192 * 1024 * 1024;
 const PROJECTION_STALE_WAIT_MS = 100;
+/** How long a board read waits to learn whether a transcript appeared or left. */
+const MEMBERSHIP_WAIT_MS = 100;
 const PERSISTED_PROJECTION_META_FILE = "files-response-cache.json";
 const PERSISTED_PROJECTION_BODY_PREFIX = "files-response-cache-";
 const PERSISTED_PROJECTION_KEY_PREFIX = "persisted:";
@@ -150,14 +163,27 @@ function registryRebuildFloorMs(coalescing: FilesProjectionCoalescing, reader: P
 }
 
 /** The scope's body when only the registry advanced since it settled, and the
-    floor for this reader has not passed yet. */
-function coalescedProjection(cached: CachedProjection | undefined, inputs: string, reader: ProjectionReader): ProjectionRepresentation | undefined {
+    floor for this reader has not passed yet, or when nothing the body was
+    built from moved at all.
+
+    The second case is most registry writes: an agent's state journal and its
+    metrics, and the revision every transaction rewrites. The body carries two
+    of those counters, which no reader of the board uses, so while a view was
+    open each one bought a rebuild of a board that had not changed. The body is
+    kept only as long as the idle floor even then: a quota window that resets, a
+    form whose timer runs out and an answer that turns 15 minutes old follow the
+    clock, and a transcript no live host owns is probed only by a build. Those
+    have no identity to compare, so the build every 30 s stays for them. */
+function coalescedProjection(cached: CachedProjection | undefined, { inputs, reads }: ProjectionKeys, reader: ProjectionReader): ProjectionRepresentation | undefined {
   if (!cached || cached.inputs !== inputs || cached.settledAt === undefined) return undefined;
   if (projectionCacheStore.__llvFilesWorkerWriteFailedSince) return undefined;
   const coalescing = projectionCoalescing();
   if (!coalescing) return undefined;
   const now = coalescing.now();
-  return now - cached.settledAt < registryRebuildFloorMs(coalescing, reader, now) ? cached.representation : undefined;
+  const age = now - cached.settledAt;
+  if (age < registryRebuildFloorMs(coalescing, reader, now)) return cached.representation;
+  return age < FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS && cached.reads === reads && livenessWitnessHolds(cached.representation.liveness)
+    ? cached.representation : undefined;
 }
 
 /** The next build in this process's order, taken when a build reads the
@@ -169,8 +195,24 @@ function nextProjectionSequence(): number {
 
 function projectionCache(): Map<string, CachedProjection> {
   projectionCacheStore.__llvFilesProjectionCache ??= new MeasuredCache("projections", "files/operatorProjection",
-    value => value.representation.bytes ?? Buffer.byteLength(value.representation.body), "encoded-json");
+    value => heldBytes(value.representation), "encoded-json-and-gzip");
   return projectionCacheStore.__llvFilesProjectionCache;
+}
+
+/** What a held representation retains: its body and its gzip bytes. */
+function heldBytes(representation: ProjectionRepresentation): number {
+  const { gzip } = representation;
+  return (representation.bytes ??= Buffer.byteLength(representation.body)) + (gzip instanceof Uint8Array ? gzip.byteLength : 0);
+}
+
+const encoder = new TextEncoder();
+
+function gzipOf(representation: ProjectionRepresentation): Uint8Array | Promise<Uint8Array> {
+  if (representation.gzip) return representation.gzip;
+  const made = gzipBody(representation.body);
+  representation.gzip = made;
+  made.then(bytes => { representation.gzip = bytes; }, () => { representation.gzip = undefined; });
+  return made;
 }
 
 function boardHistory(): BoardHistory {
@@ -328,21 +370,36 @@ export const FILES_PROJECTION_IMMEDIATE_REGISTRY_COLLECTIONS = [
   "heldDeliveries", "conversations", "conversationAliases", "migrationIntents", "memberships", "lineageEdges",
 ] as const;
 
+/** Registry collections `buildFilesResponse` never reads; a test holds it to that. */
+export const FILES_PROJECTION_UNREAD_REGISTRY_COLLECTIONS = ["agentStates", "agentStateJournal", "agentStateMetrics"] as const;
+
+/** State collections the build never reads, of the ones that change while
+    agents work; every other collection counts. A test holds the build to it. */
+export const FILES_PROJECTION_UNREAD_STATE_COLLECTIONS = [
+  "forge-app-connect", "lifecycle", "link_messages", "seat-channel", "seat-tick-v3", "seat_tick_runs", "send_failure_notices",
+] as const;
+
 /** `key` names every input of the body; `inputs` is the same without the
     registry's revision and transaction count, which coalesce (see above).
     `inputs` keeps the journal position of the immediate collections; a
     registry without a journal keeps its whole revision there and never
-    coalesces. */
-type ProjectionKeys = { key: string; inputs: string };
+    coalesces. `reads` replaces the registry's own counter with the newest
+    change to anything the body reads, and adds the stores the base key leaves
+    out: a pull request link or a linked board joins a build, and forces none. */
+type ProjectionKeys = { key: string; inputs: string; reads: string };
 
 function projectionKeys(baseKey: string, suffix = ""): ProjectionKeys {
   const registry = agentRegistry();
   const registryDiagnostics = registry.storageDiagnostics();
   const registryPart = `${registryDiagnostics.revision ?? "json"}:${registryDiagnostics.transactionCount}`;
   const immediate = registry.latestChangeIn(FILES_PROJECTION_IMMEDIATE_REGISTRY_COLLECTIONS);
+  const read = registry.latestChangeOutside(FILES_PROJECTION_UNREAD_REGISTRY_COLLECTIONS);
+  const stores = [stateRevisionsOutside(statePath("state.sqlite"), FILES_PROJECTION_UNREAD_STATE_COLLECTIONS),
+    linkedContextSignature(), stateFileSignature("operator-settings.json")].join("|");
   return {
     key: `${baseKey}:${registryPart}${suffix}`,
     inputs: `${baseKey}:${immediate === null ? `whole:${registryPart}` : `immediate:${immediate}`}${suffix}`,
+    reads: `${baseKey}:${read === null ? `whole:${registryPart}` : `read:${read}`}:${stores}${suffix}`,
   };
 }
 
@@ -410,23 +467,22 @@ async function projectionWithinBudget(
   }
 }
 
-export function rememberProjection(scopeKey: string, key: string, representation: ProjectionRepresentation, inputs?: string): void {
+export function rememberProjection(scopeKey: string, key: string, representation: ProjectionRepresentation, inputs?: string, reads?: string): void {
   const cache = projectionCache();
   cache.delete(scopeKey);
   // Measure the actual body at admission, including disk and worker replies.
   // The newest body is always kept, whatever its size: coalesced registry
   // advances answer from it, and a full board can exceed the whole budget.
   // Older scopes and their delta history leave first.
-  const bytes = Buffer.byteLength(representation.body);
-  representation.bytes = bytes;
-  let retained = bytes;
-  for (const { representation: held } of cache.values()) retained += (held.bytes ??= Buffer.byteLength(held.body));
+  representation.bytes = Buffer.byteLength(representation.body);
+  let retained = heldBytes(representation);
+  for (const { representation: held } of cache.values()) retained += heldBytes(held);
   const settledAt = inputs === undefined ? undefined : (projectionCoalescing() ?? productionCoalescing).now();
-  cache.set(scopeKey, { key, representation, ...(inputs === undefined ? {} : { inputs, settledAt }) });
+  cache.set(scopeKey, { key, representation, ...(inputs === undefined ? {} : { inputs, reads, settledAt }) });
   while (cache.size > PROJECTION_CACHE_MAX || (retained > PROJECTION_CACHE_BYTES && cache.size > 1)) {
     const oldest = cache.keys().next().value as string | undefined;
     if (oldest === undefined) break;
-    retained -= cache.get(oldest)!.representation.bytes!;
+    retained -= heldBytes(cache.get(oldest)!.representation);
     cache.delete(oldest);
     boardHistory().forget(oldest);
   }
@@ -512,7 +568,7 @@ function schedulePersistProjection(representation: ProjectionRepresentation): vo
 
 async function projectionFor(
   scopeKey: string,
-  { key, inputs }: ProjectionKeys,
+  keys: ProjectionKeys,
   request: Request,
   scan: CachedScan,
   summary: boolean,
@@ -520,9 +576,10 @@ async function projectionFor(
   notices?: SecretRequestNotice[],
   reader: ProjectionReader = "request",
 ): Promise<ProjectionResult> {
+  const { key, inputs } = keys;
   const cached = projectionCache().get(scopeKey);
   if (cached?.key === key && !projectionCacheStore.__llvFilesWorkerWriteFailedSince) return { representation: cached.representation, cacheStatus: "hit" };
-  const coalesced = coalescedProjection(cached, inputs, reader);
+  const coalesced = coalescedProjection(cached, keys, reader);
   if (coalesced) return { representation: coalesced, cacheStatus: "coalesced" };
 
   const current = projectionInflight().get(scopeKey);
@@ -548,7 +605,9 @@ async function projectionFor(
       scan.cloneDurationMs += performance.now() - cloneStartedAt;
       const built: FilesBuilt = { epoch, generation: scan.generation, sequence: nextProjectionSequence() };
       let encoded: ReturnType<BoardEncoder["encode"]> | undefined;
+      const liveness = newLivenessWitness();
       const response = await buildFilesResponse(new Request(request.url, { headers }), {
+        liveness,
         listFilesWithProjectCatalog: async () => ownedSnapshot,
         secretRequestNotices: notices,
         ...(board ? { encode: (data: import("@/lib/types").FilesResponse) => {
@@ -564,11 +623,13 @@ async function projectionFor(
         timing: response.headers.get("server-timing") ?? "",
         ...(encoded ? { delta: encoded.delta, stateWrites: encoded.stateWrites as StateWriteHealth, stateDataWrites: encoded.stateWrites as StateWriteHealth } : {}),
         built,
+        liveness,
       };
     };
     let representation: ProjectionRepresentation;
     let cacheKey = key;
     let cacheInputs: string | undefined = inputs;
+    let cacheReads: string | undefined = keys.reads;
     if (filesResponseWorkerEnabled() && !filesystemExhausted()) {
       try {
         representation = await performanceSpans.wait("files.queue", () => queueProjectionWorker(async () => {
@@ -621,10 +682,13 @@ async function projectionFor(
         // A retained body still represents the input that built it.
         cacheKey = cached?.key ?? key;
         cacheInputs = cached ? cached.inputs : inputs;
+        cacheReads = cached ? cached.reads : keys.reads;
       }
     } else {
       representation = await inlineProjection();
     }
+    // An unchanged body comes back without a second compression.
+    if (!representation.gzip && previous?.etag === representation.etag) representation.gzip = previous.gzip;
     representation = withCurrentWriteHealth(representation);
     if (summary && !board && previous && previous.etag !== representation.etag
       && representation.delta?.base !== previous.etag) representation.delta = {
@@ -636,7 +700,7 @@ async function projectionFor(
       /* The link holds the delta; the cached representation need not. */
       representation = { ...representation, delta: undefined };
     }
-    rememberProjection(scopeKey, cacheKey, representation, cacheInputs);
+    rememberProjection(scopeKey, cacheKey, representation, cacheInputs, cacheReads);
     if (scopeKey === projectionScopeKey(undefined) && currentWriteHealth().state === "ok") {
       schedulePersistProjection(representation);
     }
@@ -683,7 +747,7 @@ function withCurrentWriteHealth(representation: ProjectionRepresentation): Proje
   const system = parsed!.systemHealth as { storage?: { incidents?: unknown[] } } | undefined;
   parsed!.systemHealth = { ...system, storage: { incidents: [], ...system?.storage, writes } };
   const body = performanceSpans.sync("files.encode", () => JSON.stringify(parsed));
-  return { ...representation, body, bytes: Buffer.byteLength(body), stateWrites: writes,
+  return { ...representation, body, bytes: Buffer.byteLength(body), gzip: undefined, stateWrites: writes,
     etag: `"${createHash("sha1").update(body).digest("hex")}"`, delta: undefined };
 }
 
@@ -792,28 +856,15 @@ export async function prepareBoardSummary(buildIfMissing = false): Promise<void>
   await response.body?.cancel();
 }
 
-/** Bound each network write and yield between chunks. A single multi-MB
- * Response buffer otherwise keeps copying and flushing in one Viewer turn. */
-function bootstrapBody(bytes: Uint8Array): ReadableStream<Uint8Array> {
-  let offset = 0;
-  return new ReadableStream({
-    async pull(controller) {
-      const end = Math.min(offset + 256 * 1024, bytes.length);
-      controller.enqueue(bytes.subarray(offset, end));
-      offset = end;
-      if (offset === bytes.length) controller.close();
-      else await new Promise<void>(resolve => { setImmediate(resolve); });
-    },
-  });
-}
-
 async function bootstrapResponse(request: Request, afterResponse: AfterFilesResponse): Promise<Response | null> {
   const scope = projectionScopeKey(undefined, true, false);
-  if (projectionCache().has(scope)) return null;
+  const own = projectionScopeKey(undefined, true, false, request.headers.get(BOARD_PROTOCOL_HEADER) === "2");
+  const built = () => projectionCache().has(scope) || projectionCache().has(own);
+  if (built()) return null;
   const bootstrap = boardBootstrap();
   const saved = await bootstrap.read;
   // A normal read may have completed while validation was awaiting disk.
-  if (!saved || projectionCache().has(scope) || currentWriteHealth().state !== "ok") return null;
+  if (!saved || built() || currentWriteHealth().state !== "ok") return null;
   if (!bootstrap.refining) {
     bootstrap.refining = true;
     afterResponse(async () => {
@@ -828,7 +879,7 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
       }
     });
   }
-  return new Response(bootstrapBody(saved.body), { headers: {
+  const headers = {
     "content-type": "application/json",
     "cache-control": "no-store",
     etag: saved.etag,
@@ -840,7 +891,8 @@ async function bootstrapResponse(request: Request, afterResponse: AfterFilesResp
     "x-llv-files-target-generation": "1",
     [FILES_BUILT_HEADER]: formatFilesBuilt({ epoch: fileScanBootstrapEpoch(), generation: 0, sequence: 0 }),
     "server-timing": 'files-bootstrap;dur=0;desc="persisted summary; refinement pending"',
-  } });
+  };
+  return acceptsGzip(request) ? gzipResponse(saved.gzip, () => saved.body, headers) : new Response(byteStream(() => saved.body), { headers });
 }
 
 async function getFiles(request: Request, skipBootstrap = false, afterResponse: AfterFilesResponse = nextTurn): Promise<Response> {
@@ -871,7 +923,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     Date.now(),
     requiredRevision,
     requiredGeneration,
-    { copySnapshot: false },
+    { copySnapshot: false, membershipWaitMs: MEMBERSHIP_WAIT_MS },
   ));
 
   /* One-time, in the long-lived server process rather than in the per-request
@@ -890,8 +942,8 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   const previousEtag = request.headers.get("if-none-match");
   const summary = url.searchParams.get("view") === "summary";
   const agent = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER);
-  const board = summary && request.headers.get(BOARD_PROTOCOL_HEADER) === "2";
-  const scopeKey = performanceSpans.sync("files.key", () => projectionScopeKey(pinnedPath, summary, agent, board, hasNotices));
+  const boardAsked = summary && request.headers.get(BOARD_PROTOCOL_HEADER) === "2";
+  const scopeKey = performanceSpans.sync("files.key", () => projectionScopeKey(pinnedPath, summary, agent, boardAsked, hasNotices));
   const waiting = projectionCache().get(scopeKey)?.representation;
   if (!hasNotices && requiredGeneration !== undefined && scan.generation < scan.targetGeneration && previousEtag
     && currentWriteHealth().state === "ok" && waiting && withCurrentWriteHealth(waiting).etag === previousEtag) {
@@ -899,7 +951,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
       status: 304,
       headers: {
         ETag: previousEtag,
-        ...(board ? { [BOARD_PROTOCOL_HEADER]: "2" } : {}),
+        ...(boardAsked ? { [BOARD_PROTOCOL_HEADER]: "2" } : {}),
         vary,
         "server-timing": `files-generation-wait;dur=0.0;desc="generation ${scan.generation} of ${scan.targetGeneration}"`,
       },
@@ -913,15 +965,33 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
   /* The persisted body is the operator's. */
   if (!summary && !agent && !hasNotices) warmPersistedProjection(scopeKey, pinnedPath, scan.epoch ?? "0");
   const cached = projectionCache().get(scopeKey)?.representation;
-  const projected: ProjectionResult = filesystemExhausted() && cached
-    ? { representation: cached, cacheStatus: "stale" }
+  /* The startup readers build the operator's plain board first, which ends the
+     saved copy's turn, and a browser's first board-protocol read then waited for
+     a second whole build. It gets the plain board instead, marked stale, while
+     its own is built after the answer; its completion read names a generation
+     and waits for that build. A plain build still running is joined: a second
+     one would only queue behind it. With none running nothing may yield here,
+     or the startup build takes this read's turn in the queue. */
+  const plainScope = projectionScopeKey(undefined, true, false);
+  const first = scopeKey === projectionScopeKey(undefined, true, false, true) && requiredRevision === undefined && requiredGeneration === undefined;
+  const ownCold = () => first && !projectionCache().has(scopeKey);
+  const running = ownCold() && !projectionCache().has(plainScope) ? projectionInflight().get(plainScope) : undefined;
+  if (running) await running.catch(() => undefined);
+  const meanwhile = ownCold() && currentWriteHealth().state === "ok" ? projectionCache().get(plainScope)?.representation : undefined;
+  // The plain body carries no board marker, so the answer must not claim one.
+  const board = boardAsked && !meanwhile;
+  const projected: ProjectionResult = meanwhile || (filesystemExhausted() && cached)
+    ? { representation: (meanwhile ?? cached)!, cacheStatus: "stale" }
     : await projectionFor(scopeKey, keys, request, scan, summary, board, hasNotices ? notices : undefined);
+  if (meanwhile) afterResponse(async () => {
+    await projectionFor(scopeKey, keys, request, scan, true, true).catch(() => undefined);
+  });
   if (hasNotices) {
     const refusal = keysOwnerGate(browser);
     if (refusal) return refusal;
   }
   const refreshed = withCurrentWriteHealth(projected.representation);
-  if (refreshed.etag !== projected.representation.etag && summary && !board) boardHistory().record(scopeKey,
+  if (refreshed.etag !== projected.representation.etag && summary && !boardAsked) boardHistory().record(scopeKey,
     projected.representation.etag, refreshed.etag,
     diffFilesBodies(projected.representation.body, refreshed.body, projected.representation.etag, refreshed.etag));
   projected.representation = refreshed;
@@ -941,6 +1011,7 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
     ...(projected.representation.built ? { [FILES_BUILT_HEADER]: formatFilesBuilt(projected.representation.built) } : {}),
   };
   let body: string | null = null;
+  let gzip: Uint8Array | undefined;
   const fullBytes = projected.representation.bytes ??= Buffer.byteLength(projected.representation.body);
   if (!notModified) {
     /* A client that certified an earlier representation of this scope, and
@@ -962,11 +1033,16 @@ async function getFiles(request: Request, skipBootstrap = false, afterResponse: 
           ? cursorScope.split(".")[0] !== currentScope.split(".")[0] ? "epoch" : "scope"
           : result?.reason ?? (base ? "unsupported" : "cold");
       }
+      if (acceptsGzip(request) && fullBytes >= 1024) {
+        gzip = await gzipOf(projected.representation);
+        const refusal = hasNotices ? keysOwnerGate(browser) : null;
+        if (refusal) return refusal;
+      }
     }
     headers["cache-control"] = "no-store";
   }
-  headers["x-llv-files-bytes"] = String(body === null ? 0 : Buffer.byteLength(body));
-  const response = new Response(body as BodyInit | null, {
+  headers["x-llv-files-bytes"] = String(body === null ? 0 : body === projected.representation.body ? fullBytes : Buffer.byteLength(body));
+  const response = gzip ? gzipResponse(gzip, () => encoder.encode(projected.representation.body), headers) : new Response(body as BodyInit | null, {
     status: notModified ? 304 : 200,
     headers,
   });

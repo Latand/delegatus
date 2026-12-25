@@ -1,8 +1,8 @@
 # Claude input during a running turn
 
 Send the decision and follow-ups through the existing composer. Delegatus admits two pending
-inputs during a foreground turn on Claude Code **2.1.325**, **2.1.334** and
-**2.1.354** (`CLAUDE_NATIVE_DELIVERY_VERSIONS`).
+inputs during a foreground turn on Claude Code **2.1.325**, **2.1.334**,
+**2.1.354** and **2.1.358** (`CLAUDE_NATIVE_DELIVERY_VERSIONS`).
 Both follow-ups reach stdin during the turn and its next supported tool
 boundary reads them in submission order. The existing seat inbox composer
 retains its member manifest, original operations and image ranges; arrivals
@@ -36,7 +36,7 @@ byte-identical scratch copy of the installed 2.1.325 executable, retaining its
 version and digest with the check receipts. Version 2.1.323 observations below
 remain historical. Linux CI uses the same loopback fixture on the newest
 admitted version for native queued inputs, missing membership and process
-restart. The 2.1.337 cases exercise contained delivery.
+restart. The contained cases run on 2.1.358 as well.
 
 ## Check a new CLI version
 
@@ -59,6 +59,18 @@ Until that edit ships, a new CLI version takes messages after the turn. The
 delivery receipt of a waiting message says so: `Claude Code <version> is not
 verified to take a message during a turn`. A message waiting for a seat carries
 the same words. The CLI version itself is the `protocolVersion` of the host.
+
+## Claude Code 2.1.358, checked 2026-12-25
+
+Linux x64 binary, SHA-256
+`b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5`, Bun 1.4.0,
+run as an unprivileged user. 103 cases passed, none failed or were skipped, and
+all eleven conditions in the table below are proven. The same command gave the
+same result on 2.1.354. The limits stated for 2.1.354 hold here too: a turn
+answered by the real provider was not exercised.
+
+As root the CLI refuses bypass permissions, so a container that runs the check
+as root reports failures on every version. Run it as another user.
 
 ## Claude Code 2.1.354, checked 2026-12-22
 

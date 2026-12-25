@@ -13,8 +13,9 @@ export type RailFooterDensity = "full" | "line" | "detail";
 /** The drawings of a block only the desktop sidebar mounts: the limits and Copilot lines. */
 export type SidebarFooterDensity = Exclude<RailFooterDensity, "full">;
 
-/** Where a footer line starts: the left edge the rail's project names and section labels share. */
-export const LINE_EDGE = "pl-[19px] pr-3";
+/** A footer line's side edges: on the rail, the left edge its project names and section labels
+    share. A host with other edges (the phone's Projects sheet) sets the two variables. */
+export const LINE_EDGE = "pl-[var(--line-edge-start,19px)] pr-[var(--line-edge-end,12px)]";
 
 /**
  * The share a footer line draws. A limit or account line draws what is left,

@@ -74,6 +74,30 @@ export async function retireStageGitGuard(launchId: string | null | undefined): 
   } finally { await fs.rm(pending, { force: true }); }
 }
 
+/** A publication repair asks a finished producer for one more turn. Its receipt
+ * takes commits again until that repair settles, and only while the worktree
+ * still names this launch: a later attempt's binding is never taken back.
+ * False means a commit by this launch would be refused or leave no receipt. */
+export async function reopenStageGitGuard(launchId: string, worktree: string, exec: ExecPort): Promise<boolean> {
+  const directory = stageGitReceiptDirectory(launchId);
+  let start: { launchId?: string; worktree?: string };
+  try { start = JSON.parse(await fs.readFile(path.join(directory, "start.json"), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
+  if (start.launchId !== launchId || start.worktree !== worktree
+    || gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) return false;
+  const ownerFile = path.join(gitDirectory.stdout.trim(), "delegatus-stage-owner");
+  try { if (await fs.readFile(ownerFile, "utf8") !== directory) return false; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  if (!await stageGitGuardIsRetired(launchId)) return true;
+  const pending = path.join(directory, `owner-reopening-${crypto.randomUUID()}`);
+  try {
+    await fs.writeFile(pending, ownerFile, { flag: "wx", mode: 0o600 });
+    await fs.rename(pending, path.join(directory, "owner"));
+  } finally { await fs.rm(pending, { force: true }); }
+  return true;
+}
+
 export async function stageGitGuardIsRetired(launchId: string): Promise<boolean> {
   try { return await fs.readFile(path.join(stageGitReceiptDirectory(launchId), "owner"), "utf8") === RETIRED_STAGE_OWNER; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
@@ -312,6 +336,9 @@ stage_binding_retired() {
   [ "$(cat "$receipt/owner" 2>/dev/null)" = '${RETIRED_STAGE_OWNER}' ]
 }
 stage_owner_check() {
+  # The history guard proved this directory is not a repository yet, so it
+  # cannot be the lane this stage owns.
+  [ -z "\${unfinished_git_dir:-}" ] || return 0
   # Only lane mutations need the fence. Fetches and unrelated fixture repos
   # retain their repository hooks and ordinary argv/stdin.
   if [ "$hook" = pre-push ] || { [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && printf '%s\\n' "$input" | grep -Eq ' (HEAD|refs/heads/[^ ]+)$'; }; then

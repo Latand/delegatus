@@ -29,7 +29,25 @@ export function successfulCommand(args: string[]) {
   return args[2] === "bun" && args[3] === "test" ? testResult(args[4]!.replace(/^\.\//, "")) : { code: 0, output: "" };
 }
 
+const GIT_IDENTITY = ["GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"];
+let callerIdentity: [string, string | undefined][] | undefined;
+
+/** Git prefers these variables to the fixture repository's own user.name and user.email. */
+function clearCallerIdentity() {
+  callerIdentity ??= GIT_IDENTITY.map(key => [key, process.env[key]]);
+  for (const key of GIT_IDENTITY) delete process.env[key];
+}
+
+function restoreCallerIdentity() {
+  for (const [key, value] of callerIdentity ?? []) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  callerIdentity = undefined;
+}
+
 export function fixture() {
+  clearCallerIdentity();
   const root = fixtureRoot("merge-batch-test-");
   const remote = join(root, "origin.git"), repo = join(root, "repo");
   mkdirSync(repo);
@@ -387,6 +405,7 @@ export function fixtureRoot(prefix: string) {
 }
 
 export function cleanupBatchFixtures() {
+  restoreCallerIdentity();
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 }
 

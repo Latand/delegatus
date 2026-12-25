@@ -716,3 +716,21 @@ test.each(["personal", "safe"] as const)("rule 4: a workflow pull request counts
     }
   } finally { f.close(); }
 });
+
+test("a conversation host in a folder with an unfinished .git starts with the identity a plain folder gets", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "unfinished-identity-"));
+  try {
+    const identity = async (name: string, build: (gitDir: string) => void) => {
+      const cwd = path.join(root, name);
+      fs.mkdirSync(cwd);
+      build(path.join(cwd, ".git"));
+      return agentPublicationIdentityEnv(await repositoryPublicationSource(cwd, { ...process.env, HOME: root }));
+    };
+    const plain = await identity("plain", () => {});
+    expect(await identity("empty", gitDir => fs.mkdirSync(gitDir))).toEqual(plain);
+    expect(await identity("aborted", gitDir => {
+      fs.mkdirSync(path.join(gitDir, "refs", "heads"), { recursive: true });
+      fs.writeFileSync(path.join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n");
+    })).toEqual(plain);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});

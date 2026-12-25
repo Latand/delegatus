@@ -173,6 +173,35 @@ describe("durable Codex callbacks", () => {
     } finally { await host.release(); }
   });
 
+  // Codex 0.179.0 asks again before retrying a denied command outside the
+  // sandbox: same command item, its own approvalId.
+  test("a sandbox retry on the same command item needs its own answer", async () => {
+    const thread = "sandbox-retry";
+    const server = new FakeAppServer(thread);
+    const store = new FileRuntimeEventStore(metadataState);
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: store, spawnProcess: fakeSpawn(server), readProtocolVersion: () => "0.179.0" });
+    const replies = (id: number) => server.requests.filter(message => message.id === id && "result" in message).map(message => message.result);
+    try {
+      server.request(21, method, { itemId: "command", approvalId: null, availableDecisions: ["accept", "decline"] });
+      const initial = (await host.health()).pendingAttention[0]!;
+      await host.answer(initial, response);
+      expect(replies(21)).toEqual([response]);
+      server.request(22, method, { itemId: "command", approvalId: "retry-one", availableDecisions: ["accept", "decline"] });
+      const pending = (await host.health()).pendingAttention;
+      expect(pending).toHaveLength(1);
+      expect(pending[0]).not.toBe(initial);
+      // A late repeat of the first approval must not approve the retry.
+      await host.answer(initial, response);
+      expect(replies(22)).toEqual([]);
+      expect((await host.health()).pendingAttention).toEqual(pending);
+      await host.answer(pending[0]!, { decision: "decline" });
+      expect(replies(22)).toEqual([{ decision: "decline" }]);
+      expect(replies(21)).toHaveLength(1);
+      const identities = rows(new FileRuntimeEventStore(metadataState), thread).filter(event => event.kind === "attention-resolved").map(event => event.codexReceipt?.identity);
+      expect(identities).toMatchObject([{ itemId: "command", approvalId: null }, { itemId: "command", approvalId: "retry-one" }]);
+    } finally { await host.release(); }
+  });
+
   test("resolution before the answer and repeated late notifications have one durable terminal", async () => {
     const server = new FakeAppServer("automatic-resolution");
     const store = new FileRuntimeEventStore(metadataState);

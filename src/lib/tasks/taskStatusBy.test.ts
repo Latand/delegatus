@@ -82,6 +82,15 @@ describe("task statusBy", () => {
     expect("statusBy" in stored).toBe(false);
   });
 
+  test("a cloud start is stored with its task and a malformed one loads as absent", () => {
+    const filePath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "llv-cloud-start-")), "tasks.json");
+    const cloudStarts: BoardTask["cloudStarts"] = [{ key: "cloud-attempt", from: "inbox" }];
+    saveTasks([task({ status: "assigned", cloudStarts })], filePath);
+    expect(loadTasks(filePath)[0]!.cloudStarts).toEqual(cloudStarts);
+    saveTasks([task({ cloudStarts: [{ key: "", from: "elsewhere" }] } as unknown as Partial<BoardTask>)], filePath);
+    expect("cloudStarts" in loadTasks(filePath)[0]!).toBe(false);
+  });
+
   test("a malformed record loads as absent", () => {
     const filePath = tmpFile();
     saveTasks([task({ statusBy: { actor: { kind: "somebody" }, from: "inbox", at: "now" } as unknown as BoardTask["statusBy"] })], filePath);

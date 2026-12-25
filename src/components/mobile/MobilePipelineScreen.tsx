@@ -27,11 +27,12 @@ import { laneAnswerItems, menuAnswers } from "../kanban/laneAnswerMenu";
 import { browserPipelinePorts, type PipelinePorts } from "../kanban/pipelinePorts";
 import { currentStageId, pipelineActionOptions, shownAttempt, type PipelineActionKind } from "../kanban/stagesModel";
 import { usePipelineActions, type PipelineActionIntent } from "../kanban/usePipelineActions";
+import { stageConversationFile } from "../pipelines/cloudConversation";
+import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import {
-  attemptNavTarget,
+  attemptConversation,
   patchPipeline,
   pipelineLinkedTasks,
-  resolveStageNavFile,
   stageAsksOperator,
   stageAttempts,
   stageConfigurable,
@@ -49,6 +50,7 @@ import type { StageSlot } from "../scheme/layout";
 import { humanizeDuration } from "../turnDuration";
 import { pipelineHiddenFromBoard } from "./mobileBoardModel";
 import { RECEIPT_MS, showReceipt, type ReceiptTimers } from "./MobileReceipt";
+import { useTasksByIds } from "@/hooks/useTasksByIds";
 import { WorkLinksPanel } from "@/components/workLinks/WorkLinkChips";
 import { LaneReviewPhoneSheet } from "@/components/laneReview/LaneReviewPhoneSheet";
 import { useWorkLinks } from "@/components/workLinks/workLinksContext";
@@ -517,10 +519,10 @@ export function MobilePipelineScreen({
   const [picks, setPicks] = useState<ReadonlyMap<string, number>>(() => new Map());
   const panes = useMemo<SheetPane[]>(() => pipeline.stages.map((stage) => {
     const shown = shownAttempt(pipeline, stage.id, picks.get(stage.id) ?? null);
-    const target = shown ? attemptNavTarget(shown) : null;
-    const file = target ? resolveStageNavFile(target, files) : null;
+    const target = attemptConversation(pipeline, stage.id, shown);
+    const file = stageConversationFile(t, [pipeline], files, target);
     return { stage, attempts: operationalAttempts(pipeline, stage.id), shown, file, readerKey: file && stage.id === selected ? conversationIdentity(file) : null };
-  }), [pipeline, picks, files, selected]);
+  }), [t, pipeline, picks, files, selected]);
   const [placement] = useState(() => new ReaderPlacement());
   const parkRef = useCallback((park: HTMLDivElement | null) => placement.setPark(park), [placement]);
   const chosenPane = panes.find((pane) => pane.readerKey && pane.file);
@@ -559,11 +561,25 @@ export function MobilePipelineScreen({
   };
   const dismissed = pipelineHiddenFromBoard(pipeline);
   const openAttempt = (target: StageNavTarget): void => {
-    const file = resolveStageNavFile(target, files);
+    const file = stageConversationFile(t, [pipeline], files, target);
     if (file) onOpenConversation(file);
-    else window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
+    else if (!isCloudConversationPath(target.agentPath)) window.location.hash = formatConversationHash({ conversationId: target.conversationId ?? undefined, path: target.agentPath ?? "" });
   };
-  const linked = pipelineLinkedTasks(pipeline, tasks, [...flows], files).filter((task) => task.id !== cameFromTask);
+  /* The board summary leaves out tasks finished long ago, but the lane still
+     names them: its menu reads those by id (the same scoped read a card open
+     makes) so the relationship and the task opener survive. A lane that names
+     no task is linked by its conversations, and the summary names the
+     left-out tasks they link (`boardLinkedTaskIds`); the ids a lane names
+     itself come first. */
+  const boardLinked = pipelineLinkedTasks(pipeline, tasks, [...flows], files);
+  const presentTaskIds = new Set(tasks.map((task) => task.id));
+  const namedTaskIds = pipeline.taskIds?.length ? pipeline.taskIds : Object.values(pipeline.boardLinkedTaskIds ?? {}).flat();
+  const missingTaskIds = namedTaskIds.filter((id) => id !== cameFromTask && !presentTaskIds.has(id));
+  const olderLinked = useTasksByIds(`${pipeline.project}\n${pipeline.id}`, missingTaskIds, navState.sheet === "menu");
+  const linked = [...boardLinked, ...olderLinked.rows].filter((task) => task.id !== cameFromTask);
+  /* Until the read answers, and after it failed, the row counts the tasks the
+     lane names: only an answer can say that fewer of them are left. */
+  const linkedCount = linked.length + (olderLinked.state === "done" ? 0 : missingTaskIds.length);
   const past = usePastRows(pipeline, flows, flowsById, files, names, t);
 
   const sheets: SheetRenderer = (name, close) => {
@@ -650,11 +666,11 @@ export function MobilePipelineScreen({
               onSelect={() => nav.openSheet("links")}
               attrs={{ "data-mobile2-menu-row": "links" }}
             />
-            {linked.length ? (
+            {linkedCount ? (
               <MobileSheetRow
                 icon={<ClipboardList className="h-[18px] w-[18px]" aria-hidden />}
                 label={t("mobile2.pipeline.linkedTasks")}
-                trailing={<><span className="text-caption font-semibold tabular-nums text-muted">{linked.length}</span><ChevronRight className="h-4 w-4" aria-hidden /></>}
+                trailing={<><span className="text-caption font-semibold tabular-nums text-muted">{linkedCount}</span><ChevronRight className="h-4 w-4" aria-hidden /></>}
                 onSelect={() => setMenuFace("tasks")}
                 attrs={{ "data-mobile2-menu-row": "tasks" }}
               />
@@ -684,6 +700,17 @@ export function MobilePipelineScreen({
               attrs={{ "data-mobile2-menu-row": "back" }}
             />
             <MobileSheetDivider />
+            {olderLinked.state === "failed" ? (
+              <div role="alert" data-mobile2-linked-failed="" className="flex min-h-14 items-center gap-3 px-4 py-2">
+                <span className="min-w-0 flex-1 text-label text-danger">{t("kanban.taskReadFailed")}</span>
+                <button type="button" onClick={olderLinked.retry}
+                  className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-full border border-border bg-card px-3.5 text-ui font-semibold text-accent active:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40">
+                  {t("kanban.retry")}
+                </button>
+              </div>
+            ) : olderLinked.state === "loading" ? (
+              <p role="status" aria-busy="true" data-mobile2-linked-loading="" className="m-0 px-4 py-2 text-label text-muted">{t("common.loadingCap")}</p>
+            ) : null}
             {linked.map((task) => {
               const label = task.text.split("\n", 1)[0]?.trim() || task.id;
               return (
@@ -694,6 +721,8 @@ export function MobilePipelineScreen({
                   trailing={<span className="text-caption text-muted">{t(`tasks.status.${task.status}`)}</span>}
                   disabled={!onOpenTask}
                   onSelect={() => {
+                    /* A row read by id opens only while its answer still stands. */
+                    if (olderLinked.rows.includes(task) && !olderLinked.current()) return;
                     close();
                     onOpenTask?.(task);
                   }}
@@ -870,7 +899,7 @@ function usePastRows(pipeline: Pipeline, flows: readonly Flow[], flowsById: Read
           state: pastAttemptState(t, row),
           tone: pastAttemptTone(row),
           atMs: row.atMs,
-          file: resolveStageNavFile({ conversationId: row.conversation.conversationId, agentPath: row.conversation.path }, files),
+          file: stageConversationFile(t, [pipeline], files, { conversationId: row.conversation.conversationId, agentPath: row.conversation.path }),
         };
       }),
       ...pipeline.stages.flatMap((stage) => reviewTranscripts(pipeline, stage, flows, files)

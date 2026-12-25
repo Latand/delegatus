@@ -507,7 +507,7 @@ test("a completed lane refreshes its deferred PR body after a process restart", 
     fs.rmSync(replaceMarker, { force: true });
     expect(refused.code, refused.stderr).toBe(0);
     expect(JSON.parse(refused.stdout.trim())).toMatchObject({ state: "completed", owner: deferred.id,
-      publish: "disabled", epoch: deferred.delivery!.epoch, pending: { sha: deferred.publishedCommit },
+      publish: "disabled", epoch: deferred.delivery!.epoch, pending: null,
       successor: { state: "provisioning", owner: "d3e1beef", publish: "enabled", active: true,
         epoch: deferred.delivery!.epoch + 1 } });
     expect(JSON.parse(fs.readFileSync(prFile, "utf8")).patches).toBe(0);

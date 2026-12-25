@@ -50,6 +50,8 @@ import { legatusReviewTask } from "@/lib/prototypeReview/legatusDecisions";
 import { findSeatRound, issueReportConsent, mutateSeatRound } from "@/lib/prototypeReview/seatRounds";
 import type { DecidePrototypeInput, PrototypeReviewRound, PrototypeRoundRead } from "@/lib/prototypeReview/types";
 import { setFormDeadlineBinding } from "./formDeadlineTool";
+import { seatOrders } from "@/lib/decisions/orderReads";
+import { recordOperatorDecisionBinding } from "./operatorDecisionTool";
 import { deliverPrototypeDecision } from "@/lib/prototypeReview/deliveryWorker";
 import { findPrototypeRound } from "@/lib/prototypeReview/store";
 import { acknowledgePrototypeDelivery, PrototypeAcknowledgementError } from "@/lib/prototypeReview/acknowledgement";
@@ -58,6 +60,7 @@ import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveCo
 import { endedTurbo, turboActive, turboMandate, turboNeedsPlan, turboProgress } from "@/lib/monitor/turbo";
 import { turboChangeContext } from "@/lib/monitor/turboRuntime";
 import { autoRotateMaxAgeHours, changeSeatTickSettings, markAutonomyReported, markAutonomyDecisionReview } from "@/lib/monitor/seatTickSettings";
+import { publicationChallengeFor } from "@/lib/pipelines/publicationGrant";
 import { pipelinePublishesRemoteBranch } from "@/lib/pipelines/publication";
 import { recordSeatProjectSuccessions, seatLaunchCwd } from "@/lib/orchestrator/seatProjectIdentity";
 import { namedProjectDirectory, projectsNamed, resolveNamedProject, ProjectNameRefusal, type NamedProjectDirectory } from "@/lib/projects/nameResolution";
@@ -74,6 +77,7 @@ import { autoRotationCompactionAnswer, autoRotationFailureAnswer } from "@/lib/m
 import { readBridgeReportLog } from "@/lib/bridge/store";
 import { archiveConversationPaths } from "@/lib/board/archivePlacement";
 import { readDeliveryProgress, type DeliveryProgressRecord } from "@/lib/runtime/deliveryProgress";
+import { assignmentClosure, type ClosureEvidence } from "@/lib/boardMaintenance/closure";
 import { maintainerCallerOf, maintainerTaskWriteRefusal, maintenanceChange, retiredSeatTask, type MaintainerCaller } from "@/lib/boardMaintenance/guard";
 import { recordMaintenanceChange, recordMaintenanceLogGap } from "@/lib/boardMaintenance/store";
 import { maintenanceLaneIsOpen } from "@/lib/boardMaintenance/evidence";
@@ -123,6 +127,7 @@ import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_AUTONOMOUS_SPAWN_HEADER } from "@/lib/agent/capabilityHeader";
 import { existingInternalServiceHeaders, INTERNAL_SERVICE_HEADER } from "@/lib/agent/callerClaims";
 import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
+import { readVisualCall } from "@/lib/visual/tool";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { currentMcpHttpCaller, resolveMcpCallerValue, runWithMcpCallerResolution } from "./callerContext";
 import { mcpPageCursorCaller } from "./pageCursors";
@@ -164,6 +169,7 @@ import {
   livenessRecordIsLive,
   productionLivenessSources,
   DEFAULT_EVIDENCE_DEADLINE_MS,
+  type AgentLivenessRecord,
   type AgentLivenessSources,
 } from "@/lib/lifecycle/liveness";
 import { refreshLifecycleJournal } from "@/lib/lifecycle/projector";
@@ -260,11 +266,13 @@ import { completedScanForMcp } from "./completedScan";
 import { readCachedResourceSessions, readResources, readResourcesWithDiagnostic } from "@/lib/resources";
 import { thermalPolicySection } from "@/lib/runtime/thermalPolicy";
 import { adoptLiveRootSession, conversationRole, type RootSessionSource } from "@/lib/root/adopt";
-import { changedMappingRows, type RoleMappingAuditRow, roleLaunchChoices, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
+import { roleLaunchChoices, roleMappingRow, roleMappingViolations, roleRegistryAnswer } from "@/lib/roles/mcpMapping";
 import { listRoles, resolveSpawnRole } from "@/lib/roles/registry";
 import { spawnSizingRefusal } from "@/lib/roles/sizing";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { changeRoleMapping, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, type RoleMappingChange } from "@/lib/roles/store";
+import { changeProjectRoleMapping, changeRoleMapping, loadRoleDefinitions, loadRoleRegistrySnapshotOrDefaults, parseRoleMappingPatch, RoleStoreError, type RoleMappingChange } from "@/lib/roles/store";
+import { projectRoleRows } from "@/lib/roles/projectRows";
+import { plannedStagesNamingAnotherRuntime } from "@/lib/pipelines/tableRuntime";
 import { conversationRuntime } from "@/lib/agent/conversationRuntime";
 import type { RoleDefinition, RoleParameter } from "@/lib/roles/types";
 import { conversationAgentRole, isSpawnDeniedRole, readSpawnAdmissionFence, reviewerOriginSpawnGuidance, spawnTaskProjectError, type SpawnAdmissionFence } from "@/lib/agent/spawnAdmission";
@@ -671,8 +679,10 @@ async function postViewerControl(
   if (pathname === "/api/projects/cloud-environments" && response.status === 409 && result.ok === false && result.conflict === true
     && (result.binding === null || objectRecord(result.binding))) {
     // CAS conflicts are answered domain results. Preserve the saved binding
-    // so the tool caller can read its revision and choose a new request.
-    return { conflict: true, binding: result.binding };
+    // so the tool caller can read its revision and choose a new request. With
+    // no override row the binding is null, and only overrideRevision and the
+    // reason tell the caller which revision the next request needs.
+    return { conflict: true, binding: result.binding, overrideRevision: result.overrideRevision, reason: result.reason };
   }
   if (deployment && result.code === "deploy_not_admitted" && response.status === 409) {
     throw new McpToolRefusal("Deployment was not admitted; this request key is permanently closed. A new key is permitted.", {
@@ -1725,7 +1735,7 @@ function validateExplicitMcpLaunchModel(args: McpToolArgs, fallbackRole?: string
   if (!model) return;
   if (args.engine !== undefined && args.engine !== "claude" && args.engine !== "codex" && args.engine !== "copilot" && args.engine !== "antigravity") return;
   const roleId = text(args.role) || fallbackRole;
-  const role = roleId ? resolveSpawnRole({ role: roleId, roleParams: args.roleParams, confirm: args.confirm }) : null;
+  const role = roleId ? resolveSpawnRole({ role: roleId, roleParams: args.roleParams, confirm: args.confirm, project: args.project, cwd: args.cwd }) : null;
   let engine: "claude" | "codex" | "copilot" | "antigravity" | null = null;
   if (args.engine === "claude" || args.engine === "codex" || args.engine === "copilot" || args.engine === "antigravity") engine = args.engine;
   else if (role?.ok && role.value) engine = role.value.config.engine;
@@ -1884,7 +1894,7 @@ export function requestAttentionOperationKey(clientRequestId: string): string {
 function refuseMcpSpawnSizing(args: McpToolArgs, dependencies: Pick<ViewerMcpDomainDependencies, "callerAttribution" | "attentionAuthority" | "registrySnapshot">): void {
   const roleId = text(args.role);
   const role = roleId
-    ? resolveSpawnRole({ role: roleId, roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams, confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort })
+    ? resolveSpawnRole({ role: roleId, roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams, confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort, project: args.project, cwd: args.cwd })
     : null;
   /* An unresolvable role is the route's to refuse, with its own words. */
   if (role && !role.ok) return;
@@ -1935,7 +1945,7 @@ function requireMcpDeployerConfirmation(args: McpToolArgs): void {
   if (text(args.role) !== "deployer") return;
   const role = resolveSpawnRole({
     role: "deployer", roleParams: defaultMcpSpawnRoleParams(args) ?? args.roleParams,
-    confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort,
+    confirm: args.confirm, engine: args.engine, model: args.model, effort: args.effort, project: args.project, cwd: args.cwd,
   });
   if (!role.ok) throw new McpToolRefusal(role.error, { status: 400 });
 }
@@ -2074,6 +2084,7 @@ async function sendMessage(
       text: message,
       images: [],
       policy: "steer-or-queue",
+      ...(args.urgent === true && !orchestratorRelayProject ? { urgent: true } : {}),
       /* #1117: an MCP send is inter-agent traffic by definition; the sender role
          is the server's own caller attribution, so the feed can say WHO relayed. */
       origin: mcpSenderOrigin(dependencies),
@@ -2081,7 +2092,7 @@ async function sendMessage(
       ...(orchestratorRelayProject && context?.binding?.sendPayload?.requesterRequestId
         ? { requesterRequestId: context.binding.sendPayload.requesterRequestId } : {}),
     };
-    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(!orchestratorRelayProject),
+    outcome = await withNativeRelayHandoff(body, nativeOrchestratorRelayCaller(!orchestratorRelayProject && args.urgent !== true),
       headers => dispatchControl(control)(orchestratorRelayProject ? "/api/orchestrator/message" : "/api/conversation-host", body,
         { ...callerCapabilityHeaders(), ...headers }));
   } catch (error) {
@@ -2124,7 +2135,11 @@ async function sendMessage(
     settled: settledOutcome === "delivered",
     deliveryConfirmed: settledOutcome === "delivered",
     ...(settledOutcome !== "delivered" ? {
-      notice: typeof outcome.detail === "string" ? outcome.detail : "Accepted for delivery; arrival is unconfirmed.",
+      notice: args.urgent === true && !orchestratorRelayProject
+        ? (outcome.waitReason === "awaiting-turn" || !["codex", "claude"].includes(conversation?.engine ?? "")
+          ? "Accepted. The message will wait for the next turn. Arrival is unconfirmed."
+          : "Urgent delivery requested. If the running turn cannot accept input, the message will wait for the next turn. Arrival is unconfirmed.")
+        : typeof outcome.detail === "string" ? outcome.detail : "Accepted for delivery; arrival is unconfirmed.",
       ...(typeof outcome.waitReason === "string" ? { waitReason: outcome.waitReason } : {}),
       ...(typeof outcome.deadlineAt === "string" ? { deadlineAt: outcome.deadlineAt } : {}),
     } : {}),
@@ -2222,9 +2237,9 @@ function maintenanceCaller(dependencies: ViewerMcpDomainDependencies): Maintaine
   if (!conversationId || !dependencies.registrySnapshot) return null;
   return maintainerCallerOf(conversationId, dependencies.registrySnapshot());
 }
-function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolArgs, task?: BoardTask, create = false, openPipeline?: string, liveAgent?: string, retiredSeat = false): void {
+function assertMaintenanceWrite(caller: MaintainerCaller | null, args: McpToolArgs, task?: BoardTask, create = false, openPipeline?: string, evidence?: ClosureEvidence, retiredSeat = false): void {
   if (!caller) return;
-  const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, liveAgent, retiredSeat });
+  const refusal = maintainerTaskWriteRefusal({ caller, args, task, create, openPipeline, ...evidence, retiredSeat });
   if (refusal) throw new McpToolRefusal(refusal.error, { code: refusal.code, field: refusal.field, status: 403 });
 }
 function logMaintenanceWrite(caller: MaintainerCaller | null, tool: "create_task" | "update_task", before: BoardTask | undefined, after: BoardTask, fields: string[]): void {
@@ -2782,37 +2797,43 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   let changedFields: string[] = [];
   let prior: BoardTask | undefined;
   let updated: BoardTask | undefined;
-  let liveAgent: string | undefined;
-  const checkedAssignments = new Set<string>();
-  const assignmentKey = (a: BoardTask["assignments"][number]) => JSON.stringify([a.conversationId, a.launchId, a.path, a.state]);
   const closingOrHiding = args.status === "done" || args.hide === true || args.board === "hidden";
+  const allowExit = args.status === "done" && args.hide !== true && args.board !== "hidden";
+  const checked: { row?: AgentLivenessRecord; probe: AgentLivenessSources["probe"] }[] = [];
+  let checkedAssignments: string | undefined;
   if (maintainer && closingOrHiding) {
     const task = loadTasks().find(t => t.id === taskId);
-    for (const assignment of task?.assignments ?? []) {
-      checkedAssignments.add(assignmentKey(assignment));
-      const id = assignment.conversationId;
-      const transcriptPath = assignment.path;
-      if (!id && !transcriptPath) {
-        liveAgent = assignment.launchId ?? "an assignment without a resolvable identity";
-        continue;
-      }
-      const snapshot = await agentLivenessSnapshot({ ...(id ? { conversationId: id } : { transcriptPath: transcriptPath! }), limit: 1 }, dependencies.livenessSources());
-      const record = snapshot.conversations[0];
-      // Use agent_activity's lifecycle verdict. An expired unhosted transcript
-      // can be gone with an unknown host; a live idle host is still an agent.
-      // Only a freshly read settled transcript permits closure. Missing or
-      // budget-degraded evidence remains a refusal.
-      if (!record || record.lifecycle !== "gone" || record.turnState !== "idle" || record.evidenceSource !== "transcript") liveAgent = id ?? transcriptPath ?? "an unconfirmed assignment";
+    checkedAssignments = JSON.stringify(task?.assignments);
+    for (const { conversationId, path } of task?.assignments ?? []) {
+      const sources = dependencies.livenessSources();
+      const snapshot = conversationId || path ? await agentLivenessSnapshot({
+        ...(conversationId ? { conversationId } : { transcriptPath: path! }), limit: 1,
+      }, sources) : undefined;
+      checked.push({ row: snapshot?.conversations[0], probe: sources.probe });
     }
   }
   const mutate = (tasks: BoardTask[]) => {
+    const exitNotes: string[] = [];
     prior = readMutationTask(tasks, taskId);
     assertWorkspaceMcpCall(prior?.project);
     const pipelines = maintainer ? dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [] : [];
     const open = pipelines.find(p => p.taskIds?.includes(taskId) && maintenanceLaneIsOpen(p));
-    if (maintainer && closingOrHiding && prior?.assignments.some(a => !checkedAssignments.has(assignmentKey(a)))) liveAgent = "a new assignment whose liveness has not been checked";
-    const retiredSeat = !!maintainer && closingOrHiding && !!prior && !!dependencies.registrySnapshot && retiredSeatTask(prior, dependencies.registrySnapshot());
-    assertMaintenanceWrite(maintainer ? maintenanceCaller(dependencies) : null, args, prior, false, open?.id, liveAgent, retiredSeat);
+    const evidence: ClosureEvidence = {};
+    let retiredSeat = false;
+    const currentCaller = maintainer ? maintenanceCaller(dependencies) : null;
+    if (maintainer && closingOrHiding && prior) {
+      const registry = dependencies.registrySnapshot();
+      retiredSeat = retiredSeatTask(prior, registry);
+      if (JSON.stringify(prior.assignments) !== checkedAssignments) evidence.unresolved = "assignments changed during liveness checks";
+      else prior.assignments.forEach((assignment, index) => {
+        const { row, probe } = checked[index];
+        const verdict = assignmentClosure(assignment, row, registry, probe, allowExit);
+        evidence.liveAgent ??= verdict.liveAgent;
+        evidence.unresolved ??= verdict.unresolved;
+        if (verdict.note) exitNotes.push(verdict.note);
+      });
+    }
+    assertMaintenanceWrite(currentCaller ?? maintainer, args, prior, false, open?.id, evidence, retiredSeat);
     const before = fieldValues(prior);
     const member = actionMember();
     const noteAuthor = member ? { kind: "operator" as const } : caller.kind === "manager"
@@ -2822,6 +2843,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
       workLinks: taskWorkLinkContext(() => dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? []),
       dueStepLane: dueStepLaneOf(dependencies) });
     if (outcome.ok) {
+      if (exitNotes.length) outcome.notes = [...outcome.notes ?? [], ...exitNotes];
       changedFields = changedFieldNames(before, outcome.task);
       updated = outcome.task;
     }
@@ -3027,6 +3049,7 @@ async function createPipeline(args: McpToolArgs, context?: McpToolCallContext, d
   if (result.queued) {
     return redactPayload({
       ...pipelineAcknowledgement(result.pipeline),
+      ...retryChallengeFields(result.pipeline, dependencies),
       memoryCaps: pipelineMemoryCaps(result.pipeline),
       ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
       queued: true,
@@ -3042,6 +3065,7 @@ async function createPipeline(args: McpToolArgs, context?: McpToolCallContext, d
      had just sent them — a median 10 KB per create. get_pipeline reads it. */
   return redactPayload({
     ...pipelineAcknowledgement(result.pipeline),
+    ...retryChallengeFields(result.pipeline, dependencies),
     memoryCaps: pipelineMemoryCaps(result.pipeline),
     ...(result.repositoryInitialization ? { repositoryInitialization: result.repositoryInitialization } : {}),
     ...(result.pipeline.delivery ? { delivery: deliveryAcknowledgement(result.pipeline) } : {}),
@@ -3202,6 +3226,7 @@ async function pipelineAction(args: McpToolArgs, dependencies: ViewerMcpDomainDe
   /* The pipeline itself is acknowledged, not echoed (#1845): get_pipeline reads it. */
   return redactPayload({
     ...pipelineActionAcknowledgement(result.pipeline, fullAnswer(args) || PIPELINE_GRAPH_EDIT_ACTIONS.has(action)),
+    ...retryChallengeFields(result.pipeline, dependencies),
     ...briefWarningAnswer(result),
     revision: recordRevision(result.pipeline),
     changedFields: changedFieldNames(beforeFields, result.pipeline),
@@ -3276,6 +3301,7 @@ async function pipelineDismissal(pipelineId: string, action: "dismiss" | "undism
   if (!after) throw new McpToolRefusal("pipeline not found", { code: "PIPELINE_NOT_FOUND", status: 404, retryable: false });
   return redactPayload({
     ...pipelineActionAcknowledgement(after, fullAnswer(args)),
+    ...retryChallengeFields(after, dependencies),
     revision: recordRevision(after),
     changedFields: changedFieldNames(beforeFields, after),
     taskIds: after.taskIds,
@@ -4145,6 +4171,19 @@ function conversationEngineForRoot(rootName: PinnedTranscript["rootName"]): "cla
   if (rootName === "copilot-sessions") return "copilot";
   if (rootName === "antigravity-sessions") return "antigravity";
   return null;
+}
+
+/** The newest messages the conversation's own agent wrote, within one page of the
+    bounded transcript read; none when the transcript cannot be read. */
+function conversationAgentTexts(conversationId: string, dependencies: Pick<ViewerMcpDomainDependencies, "pinnedTranscript">): Array<{ text: string; at: string | null }> {
+  const pathname = agentRegistry().conversation(conversationId as `conversation_${string}`)?.generations.at(-1)?.path;
+  const pinned = pathname ? (dependencies.pinnedTranscript ?? openPinnedTranscript)(pathname) : undefined;
+  if (!pinned) return [];
+  try {
+    const engine = conversationEngineForRoot(pinned.rootName);
+    return engine ? readMessagesPage({ descriptor: pinned.descriptor, size: pinned.stat.size, engine },
+      { kinds: new Set(["message"]), roles: new Set(["assistant"]), limit: 200, maxChars: 16_000 }).records.map(record => ({ text: record.text, at: record.ts })) : [];
+  } finally { fs.closeSync(pinned.descriptor); }
 }
 
 function conversationMessageSet<T extends string>(
@@ -5606,6 +5645,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const conversation = registry.conversation(active.conversationId as `conversation_${string}`);
   const generation = conversation?.generations.at(-1);
   const transcriptPath = generation?.path ?? active.path;
+  const seat = { ...active, path: transcriptPath };
   /* During the boot window the spawn receipt already exists while the registry
      conversation still has no settled generation. The seat intent carries the
      receipt's client key, so the same registry source supplies the launch
@@ -5670,7 +5710,7 @@ async function getOrchestrator(args: McpToolArgs, dependencies: ViewerMcpDomainD
   return redactPayload({
     ...base,
     designated: true,
-    seat: full ? active : compactOrchestratorSeat(active),
+    seat: full ? seat : compactOrchestratorSeat(seat),
     seatEpoch: active.seatEpoch,
     conversationId: active.conversationId,
     ...(deputies.length ? { deputies } : {}),
@@ -6004,6 +6044,8 @@ async function seatTickSettingsTool(args: McpToolArgs, project: string, dependen
     /* The stored note is an explicit read; its length acknowledges a write. The wake shows
        only a marked preview of a long note; this is the whole of it. */
     ...(echoPrompt ? { monitorPrompt: storedPrompt } : {}),
+    /* Every order in force now, whole; null says the list could not be read. */
+    ...(verbose ? { operatorOrders: seatOrders(project) } : {}),
     monitorPromptLength: storedPrompt?.length ?? 0,
     revision: recordRevision(settings),
     ...(changed ? { changedFields: Object.keys(change) } : {}),
@@ -6137,6 +6179,10 @@ function seatTickFenceAnswer(project: string, wakeIntervalMs: number, now: numbe
  *   the launch catalogue, a shape the store would refuse, or a stale
  *   `expectedRevision`. The refusal names the valid choices, or carries the
  *   current registry, and nothing is written.
+ * - **Whose row.** With `project` the write sets or clears that project's own
+ *   rows, optionally until a date; without it, the machine's.
+ * - **What it does not reach.** A planned stage whose creator named a runtime
+ *   keeps it; the answer lists those stages for `override-stage`.
  * - **What is recorded.** Every write appends who wrote it and each row's before
  *   and after to `role-presets-audit.jsonl` beside role-presets.json.
  */
@@ -6157,12 +6203,16 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   };
   if (args.overrides === undefined && args.workerLimit === undefined) {
     if (args.expectedRevision !== undefined) throw new Error("expectedRevision applies to a write; send it with overrides");
+    if (args.until !== undefined) throw new Error("until ends a project's row; send it with overrides and project");
     const detail = args.detail === true;
     const { own, counts } = workerContext();
     const stored = readWorkerLimits();
     const machine = effectiveWorkerLimit("");
     const project = own ? canonicalOrchestratorProject(own) : null;
-    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(), { detail }), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
+    const named = text(args.project) ? await resolveOrchestratorToolProject(text(args.project), dependencies, false) : "";
+    /* Without a project the roles are the machine's; the rows of the caller's own project are named beside them. */
+    const ownRows = !named && project ? projectRowsAnswer(project) : null;
+    return redactPayload({ ...roleRegistryAnswer(loadRoleRegistrySnapshotOrDefaults(named), { detail }), ...(ownRows ? { projectRows: ownRows } : {}), ...(detail ? { choices: roleLaunchChoices() } : {}), workerLimit: {
       machine: { value: machine.machine, source: stored.machine ? "machine" : "default", changedAt: stored.machine?.changedAt ?? null, changedBy: stored.machine?.changedBy ?? null },
       here: project ? { project, value: projectWorkerLimit(project, stored)?.value ?? null, effective: effectiveWorkerLimit(project).value, source: effectiveWorkerLimit(project).source, running: counts.byProject.get(project) ?? 0 } : null,
       runningMachine: counts.machine, bounds: [1, 64],
@@ -6201,6 +6251,11 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
     );
   }
 
+  if (args.until != null && (typeof args.until !== "string" || !Number.isFinite(Date.parse(args.until)))) throw new Error("until must be an ISO date and time, or null for no end");
+  if (args.project !== undefined && !text(args.project)) throw new Error("project must be non-empty");
+  const project = args.project === undefined ? null : await resolveOrchestratorToolProject(text(args.project), dependencies, false);
+  if (project === null && args.until !== undefined) throw new Error("until ends a project's row; name the project");
+
   const confirmedAntigravity = args.confirmAntigravity;
   if (confirmedAntigravity !== undefined && (!Array.isArray(confirmedAntigravity) || confirmedAntigravity.some((row) => typeof row !== "string" || !row.trim() || row.length > 64))) {
     throw new Error("confirmAntigravity must be a list of row keys such as builder or builder:frontend");
@@ -6213,11 +6268,13 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
   };
   let change: RoleMappingChange;
   try {
-    change = changeRoleMapping(patch, {
+    const options = {
       ...(expectedRevision !== undefined ? { expectedRevision } : {}),
       writer: { actor, clientRequestId: text(args.clientRequestId) || null },
       ...(confirmedAntigravity !== undefined ? { confirmedAntigravity: confirmedAntigravity as string[] } : {}),
-    });
+    };
+    change = project === null ? changeRoleMapping(patch, options)
+      : changeProjectRoleMapping(project, patch, { ...options, until: args.until == null ? null : new Date(args.until as string).toISOString() });
   } catch (error) {
     if (error instanceof RoleStoreError || error instanceof FileTransactionBusyError) throw error;
     /* The store rolled the SQLite transaction back when the record failed. */
@@ -6226,6 +6283,7 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_audit_unavailable" },
     );
   }
+  if (change.state === "invalid") throw new McpToolRefusal(change.error, { code: "role_presets_invalid" });
   if (change.state === "antigravity_unconfirmed") {
     const named = change.rows.map((row) => row.row);
     throw new McpToolRefusal(
@@ -6239,14 +6297,50 @@ async function rolePresetsTool(args: McpToolArgs, dependencies: ViewerMcpDomainD
       { code: "role_presets_stale_revision", ...roleRegistryAnswer(change.current, { detail: true }), choices: roleLaunchChoices() },
     );
   }
-  const rows: RoleMappingAuditRow[] = changedMappingRows(change.before.roles, change.merged);
+  const { rows } = change;
   return redactPayload({
     changed: rows.length > 0,
+    ...(project !== null ? { project, projectRows: change.after.projectRows ?? {} } : {}),
     revision: change.after.revision,
     previousRevision: change.before.revision,
     health: change.after.health,
     rows,
+    ...plannedStagesAnswer(new Set(Object.entries(patch).flatMap(([id, entry]) => [
+      ...(entry?.config !== undefined ? [id] : []), ...Object.keys(entry?.variants ?? {}).map((variant) => `${id}:${variant}`)])), project, dependencies),
   });
+}
+
+/** A project's own rows as an agent reads them. An unreadable file reads as unknown. */
+function projectRowsAnswer(project: string): Record<string, unknown> {
+  try {
+    return { project, rows: Object.fromEntries(Object.entries(projectRoleRows(project)).map(([row, { changedBy: _by, ...held }]) => [row, held])) };
+  } catch (error) {
+    return { project, rows: null, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const PLANNED_STAGES_SHOWN = 50;
+
+/** The planned stages a write does not reach, because their creator named
+    another runtime: override-stage changes each. The table is already written,
+    so a board that cannot be read is said here and refuses nothing. */
+function plannedStagesAnswer(rows: ReadonlySet<string>, project: string | null, dependencies: ViewerMcpDomainDependencies): Record<string, unknown> {
+  if (!rows.size) return {};
+  try {
+    const pipelines = (dependencies.listPipelineRecords?.() ?? dependencies.getPipelines().pipelines)
+      .filter((pipeline) => project === null || canonicalProject(pipeline.project) === canonicalProject(project));
+    const tables = new Map<string, { roles: RoleDefinition[]; own: ReadonlySet<string> }>();
+    const stages = plannedStagesNamingAnotherRuntime(pipelines, rows, (laneProject, row) => {
+      const key = canonicalProject(laneProject);
+      if (!tables.has(key)) tables.set(key, { roles: loadRoleDefinitions(key), own: new Set(Object.keys(projectRoleRows(key))) });
+      const table = tables.get(key)!;
+      /* A machine row does not reach a project that holds its own. */
+      return project === null && table.own.has(row) ? null : roleMappingRow(table.roles, row);
+    });
+    return { plannedStages: stages.slice(0, PLANNED_STAGES_SHOWN), plannedStagesTotal: stages.length };
+  } catch (error) {
+    return { plannedStages: null, plannedStagesError: error instanceof Error ? error.message : String(error) };
+  }
 }
 
 /**
@@ -7000,6 +7094,16 @@ function readPipelineById(dependencies: ViewerMcpDomainDependencies, pipelineId:
     : dependencies.getPipelines?.().pipelines.find(row => row.id === pipelineId) ?? null;
 }
 
+function retryChallengeFields(pipeline: Pipeline, dependencies?: ViewerMcpDomainDependencies, sha?: string) {
+  const publicationRetryChallenge = publicationChallengeFor(pipeline, () => {
+    if (!dependencies) return null;
+    assertWorkspaceMcpCall(pipeline.project);
+    if (actionMember()) return { kind: "operator" };
+    return pauseResumeActorOf(dependencies);
+  }, sha);
+  return publicationRetryChallenge ? { publicationRetryChallenge } : {};
+}
+
 async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDependencies = productionDomainDependencies, context: McpToolCallContext = {}): Promise<McpToolPayload> {
   const pipelineId = required(args, "pipelineId");
   const pipeline = readPipelineById(dependencies, pipelineId);
@@ -7017,9 +7121,11 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   }
   /* Stage conclusions and graph guards stay reachable without retained bodies. */
   const stageId = text(args.stageId);
+  const retrySha = typeof args.publicationRetrySha === "string" ? args.publicationRetrySha : undefined;
+  const retry = retryChallengeFields(pipeline, dependencies, retrySha);
   if (stageId) {
     const attempt = typeof args.attempt === "number" ? args.attempt : undefined;
-    return redactPayload({ ...pipelineStageRead(projectReadText(pipeline, context), stageId, attempt), task: pipeline.task, revision: recordRevision(pipeline) });
+    return redactPayload({ ...pipelineStageRead(projectReadText(pipeline, context), stageId, attempt), ...retry, task: pipeline.task, revision: recordRevision(pipeline) });
   }
   if (!fullAnswer(args)) {
     const compact = pipelineCompactRow(projectReadText(pipeline, context));
@@ -7031,6 +7137,7 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
       stages: compact.stages.map(stage => ({ ...stage, kind: definitions.get(stage.id)?.kind ?? null,
         roleId: definitions.get(stage.id)?.effectiveRole?.roleId ?? null })),
       ...pipelineCheckFields(pipeline),
+      ...retry,
       revision: recordRevision(pipeline),
       taskIds: pipeline.taskIds,
       stageDigests: stageDigests(pipeline.stages),
@@ -7045,7 +7152,7 @@ async function getPipeline(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     attempts: run.attempts.map(attempt => ({ ...attempt, execution: stageExecution(definitions.get(run.stageId) ?? {}, attempt) })),
   })) };
   /* The digests a guarded graph edit names as expectedStageDigest. */
-  return { ...redactPayload({ pipelineId, pipeline: projected, briefWarnings: briefWarnings(pipeline) }), revision: recordRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages), workLinks: pipelineWorkLinks(pipeline) };
+  return { ...redactPayload({ pipelineId, ...(pipeline.publicationRetryGate ? pipelineCheckFields(pipeline) : {}), ...retry, pipeline: projected, briefWarnings: briefWarnings(pipeline) }), revision: recordRevision(pipeline), stageDigests: stageDigests(pipeline.stages), graphDigest: graphDigest(pipeline.stages), workLinks: pipelineWorkLinks(pipeline) };
 }
 
 /** Filter and page original records, then scrub only the selected source before
@@ -7394,7 +7501,7 @@ async function listPipelines(
     if (args.full === true) return { ...pipeline, workLinks: pipelineWorkLinks(pipeline), mergeOnReview: mergeOnReviewEnabled(pipeline.project), bridgeReports: bridgeReportsEnabled(pipeline.project) };
     if (args.compact === false) return { ...pipelineListRow(pipeline), workLinks: pipelineWorkLinks(pipeline), ...mergeFields(pipeline) };
     const { stages, ...status } = pipelineCompactRow(pipeline);
-    return { ...(args.statusOnly === true ? status : { ...status, stages }), ...pipelineCheckFields(pipeline), ...compactPullRequest(pipeline), ...compactMergeFields(pipeline) };
+    return { ...(args.statusOnly === true ? status : { ...status, stages }), ...pipelineCheckFields(pipeline), ...retryChallengeFields(source, dependencies), ...compactPullRequest(pipeline), ...compactMergeFields(pipeline) };
   };
   const page = source ? boardSelection(source.filename, "pipelines", includeArchived).page(source, scope, args.cursor,
     Math.max(1, Math.min(200, integer(args.limit, PIPELINE_LIST_DEFAULT_LIMIT))), project)
@@ -9411,6 +9518,13 @@ function resolveRemoteSeatMachine(machine: string, project: string, dependencies
   }
 }
 
+/** Checks a figure for its writer. The feed draws the call itself, so there is nothing to keep. */
+function showVisual(args: McpToolArgs): McpToolPayload {
+  const read = readVisualCall(args);
+  if (!read.ok) throw new McpToolRefusal(read.error, { code: "visual_invalid", retryable: false });
+  return { shown: read.visual.kind === "mermaid" ? "Shown. Its syntax is read when it is drawn." : "Shown." };
+}
+
 /** The Viewer binds this ordinary agent to one live owner request. */
 function ownerRelayCaller(dependencies: ViewerMcpDomainDependencies, project?: string): boolean {
   const caller = attributionOf(dependencies);
@@ -10065,7 +10179,7 @@ export function viewerMcpRecoverableTools(
         const pipeline = pipelineDeliveryLookup({ requestKey: binding.downstreamKey });
         if (!pipeline) return { outcome: "unknown", evidence: "pipeline-row", reason: RECOVERY_ABSENT_REASON, ids: {} };
         return { outcome: "settled", evidence: "pipeline-row", reason: null,
-          ids: { pipelineId: pipeline.id }, facts: { ...pipelineAcknowledgement(pipeline), memoryCaps: pipelineMemoryCaps(pipeline), delivery: deliveryAcknowledgement(pipeline) } };
+          ids: { pipelineId: pipeline.id }, facts: { ...pipelineAcknowledgement(pipeline), ...retryChallengeFields(pipeline, domainDependencies), memoryCaps: pipelineMemoryCaps(pipeline), delivery: deliveryAcknowledgement(pipeline) } };
       },
     },
     spawn_agent: {
@@ -10159,6 +10273,14 @@ export function viewerMcpBindings(
   domainDependencies: ViewerMcpDomainDependencies = productionDomainDependencies,
 ): McpToolBindings {
   const reads = viewerReadTools(domainDependencies, controlDependencies);
+  const currentPublicationChallenge = (id: string, sha?: string) => {
+    try {
+      const pipeline = readPipelineById(domainDependencies, id);
+      return pipeline ? retryChallengeFields(pipeline, domainDependencies, sha).publicationRetryChallenge : undefined;
+    } catch {
+      return undefined;
+    }
+  };
   const browserAccess = async (args: McpToolArgs, write: boolean) => {
     const requireSeat = (): AgentBrowserSeat => {
       // Use the authenticated caller itself: a deputy's folded attribution
@@ -10208,11 +10330,11 @@ export function viewerMcpBindings(
     }),
     create_pipeline: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => unadmittedBeforeMutation(async () => (await createPipeline(args, context, domainDependencies))),
-      { prepareAdmission: (args: McpToolArgs) => assertExplicitPipelineSource(args, domainDependencies) },
+      { currentPublicationChallenge, prepareAdmission: (args: McpToolArgs) => assertExplicitPipelineSource(args, domainDependencies) },
     ),
     pipeline_action: Object.assign(
       (args: McpToolArgs, context?: McpToolCallContext) => unadmittedBeforeMutation(() => pipelineAction(args, domainDependencies, context)),
-      { canonicalizeReceiptArgs: (args: McpToolArgs) => {
+      { currentPublicationChallenge, canonicalizeReceiptArgs: (args: McpToolArgs) => {
         if (args.action !== "resolve-decision" || typeof args.expectedRevision !== "string") return args;
         const id = required(args, "pipelineId");
         const pipeline = domainDependencies.readPipelineRecord
@@ -10367,9 +10489,9 @@ export function viewerMcpBindings(
         scope: args.scope, execution: args.execution, stageId: args.stageId,
       }, {}, context);
     },
-    get_pipeline: reads.get_pipeline,
+    get_pipeline: Object.assign(reads.get_pipeline, { currentPublicationChallenge }),
     board_snapshot: (args) => boardSnapshot(args, domainDependencies),
-    list_pipelines: Object.assign(reads.list_pipelines, { captureBoardRead: (args: McpToolArgs, context: McpToolCallContext) => captureBoardRead(args, domainDependencies, context) }),
+    list_pipelines: Object.assign(reads.list_pipelines, { currentPublicationChallenge, captureBoardRead: (args: McpToolArgs, context: McpToolCallContext) => captureBoardRead(args, domainDependencies, context) }),
     list_tasks: Object.assign(reads.list_tasks, { captureBoardRead: (args: McpToolArgs, context: McpToolCallContext) => captureBoardRead(args, domainDependencies, context) }),
     get_task: reads.get_task,
     operator_snapshot: (args) => operatorSnapshot(args, domainDependencies),
@@ -10448,6 +10570,15 @@ export function viewerMcpBindings(
       },
     }),
     set_form_deadline: setFormDeadlineBinding(() => authorityOf(domainDependencies)),
+    record_operator_decision: recordOperatorDecisionBinding({
+      authority: () => domainDependencies.attentionAuthority(),
+      seatProject: id => (domainDependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources(), id))
+        .find(seat => seat.conversationId === id)?.project ?? null,
+      conversationProject: id => conversationProject(agentRegistry().conversation(id as `conversation_${string}`)),
+      deliveries: id => agentRegistry().recentTerminalDeliveryOwners(id as `conversation_${string}`),
+      agentMessages: id => conversationAgentTexts(id, domainDependencies),
+      resolveProject: named => resolveOrchestratorToolProject(named, domainDependencies, false),
+    }),
     bridge_report: (args, context) => bridgeReport(args, domainDependencies, viewerControlForCall(controlDependencies, context)),
     bridge_directive: orchestratorProjectBinding(domainDependencies, (args, context) => bridgeDirective(args, viewerControlForCall(controlDependencies, context), domainDependencies), true),
     get_orchestrator: orchestratorProjectBinding(domainDependencies, async (args, context) => {
@@ -10499,6 +10630,7 @@ export function viewerMcpBindings(
     auto_updates: (args, context) => autoUpdatesTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
     voice_tools: (args, context) => voiceTools(args, viewerControlForCall(controlDependencies, context), attributionOf(domainDependencies).conversationId ?? null),
     account_limits: async (args) => accountLimitsTool(args, domainDependencies),
+    show_visual: async (args) => showVisual(args),
     create_orchestrator: orchestratorProjectBinding(domainDependencies, (args, context) => createOrchestrator(args, viewerControlForCall(controlDependencies, context)), false, false),
     send_message_to_orchestrator: async (args, context) => {
       const attribution = attributionOf(domainDependencies);

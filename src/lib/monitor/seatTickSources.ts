@@ -3,6 +3,9 @@ import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, r
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import type { SeatOrderPorts } from "./seatTickOrders";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -39,6 +42,7 @@ import { maintenanceRunIsLive, type MaintenanceRun } from "@/lib/boardMaintenanc
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
@@ -553,7 +557,7 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
   });
 }
 
-export interface SeatTickSources {
+export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -868,6 +872,11 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
+    operatorOrders: project => readOrdersInForce(project),
+    seatCompaction: (conversationId) => {
+      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
+      return generation ? compactionMark(generation.path) : null;
+    },
     seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);
@@ -1422,7 +1431,7 @@ function pauseInputs(pipelines: readonly Pipeline[], seat: SeatTickSeatInput | n
         }
         const observation = observations.get(condition.engine)?.find(row => row.engine === condition.engine && row.accountId === condition.accountId);
         const window = observation?.limits?.[condition.window];
-        pauseConditionMet = liveFreshObservation(observation, now) && !!window
+        pauseConditionMet = !!observation && liveFreshObservation(observation, now) && !!window && !quotaWindowExpired(window, now, Date.parse(observation.observedAt))
           && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < condition.belowPercent;
       }
       return [pipeline.id, { pausedBy: by, pausedAt: pipeline.pausedAt ?? pipeline.createdAt,

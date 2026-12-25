@@ -1006,6 +1006,36 @@ test("the controller keeps unpaid report reminders after the delivered agenda dr
   expect(rig.written.at(-1)!.reportsOwed).toEqual([]);
 });
 
+test("a coversOwed report settles named completions even when their agenda bullets were cropped", async () => {
+  const { scopedReportId } = await import("@/lib/bridge/store");
+  const lanes = Array.from({ length: 5 }, (_, i) => ({ ...settledLane, id: `finish-${i}-${"x".repeat(90)}` }));
+  const log: import("@/lib/bridge/types").BridgeReportV1[] = [];
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "cropped-report-")), "tick.json");
+  const tick = async (now: number) => {
+    const rig = harness({ now, stateFile,
+      pipelines: lanes.map(lane => ({ ...lane, movedAt: new Date(now - MINUTE).toISOString() })),
+      settings: { ...defaultSeatTickSettings(PROJECT), monitorPrompt: "Standing note ".padEnd(7_622, "n"), reason: "Instructions ".padEnd(500, "i") },
+    });
+    rig.deps.sources!.reports = reportPort(() => log);
+    await runSeatTickCheck(PROJECT, rig.deps);
+    return rig.sent[0]!.text;
+  };
+  const first = await tick(NOW);
+  const key = first.match(/File one report with key (wake-report:[^ ]+)/)![1]!;
+  for (const lane of lanes) expect(first).toContain(`lane ${lane.id.slice(0, 8)} completed`);
+  expect(readSeatTickState(PROJECT, stateFile).announcedLanes.length).toBeLessThan(lanes.length);
+  const at = new Date(NOW + MINUTE).toISOString();
+  log.push({ id: scopedReportId(PROJECT, key), key, seq: 1, at, coversOwedAt: at,
+    class: "completed", body: "Completed lanes reviewed", project: PROJECT,
+    origin: { kind: "manager", conversationId: CONVERSATION, role: "orchestrator" },
+  });
+  const later = await tick(NOW + 70 * MINUTE);
+  expect(later).not.toContain("Report owed");
+  const state = readSeatTickState(PROJECT, stateFile);
+  expect(state.reportsOwed).toEqual([]);
+  expect(state.reportsAcknowledged?.slice().sort()).toEqual(lanes.map(lane => `lane:${lane.id}:completed`));
+});
+
 test("a recorded wake report settles its delivered set and its key is skipped on later wakes", async () => {
   const { setSystemTime } = await import("bun:test");
   const { readBridgeReportLog, scopedReportId } = await import("@/lib/bridge/store");
@@ -1355,7 +1385,8 @@ describe("seat authentication recovery through production seams", () => {
       expect(req.url).toBe("/api/relay/v1/targets/first/send");
       cloneSends.push(body as typeof cloneSends[number]);
       if (sendError === "chat_not_allowed") return { status: 403, body: { error: { code: sendError, key_state: "unused" } } };
-      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 2 } } };
+      // A retry beyond the transport deadline leaves the next attempt to the seat tick.
+      if (sendError === "rate_limited") return { status: 429, body: { error: { code: sendError, key_state: "unused", retry_after_s: 60 } } };
       if (sendError === "telegram_unavailable") return { status: 503, body: { error: { code: sendError, key_state: "unused" } } };
       if (sendError) return { status: 409, body: { error: { code: sendError, key_state: "uncertain" } } };
       return { body: cloneReceipt(cloneSends.length) };
@@ -1425,8 +1456,7 @@ describe("seat authentication recovery through production seams", () => {
       const beforeFailure = new Date(AUTH_TS - MINUTE);
       fs.utimesSync(credentials, beforeFailure, beforeFailure);
     }
-    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT,
-      ...(account.id === b.id ? { fallback: true } : {}) })) };
+    const binding = { schemaVersion: 1, bindings: (allowed ? [a, b] : [a]).map((account) => ({ engine, accountId: account.id, project: PROJECT, createdAt: AUTH_AT })) };
     seedAccountSource(BINDINGS_SOURCE, binding);
     // The current account migration tombstones the legacy JSON path. Both
     // that directory and the durable binding rows must remain untouched.
@@ -2335,7 +2365,19 @@ describe("seat authentication recovery through production seams", () => {
     }, "codex");
   });
 
-  test("authentication recovery activates an allowed fallback at 97% usage", async () => {
+  test("authentication recovery parks when the only other account is fallback-only", async () => {
+    await authFixture(true, async f => {
+      const { bindAccountToProject } = await import("@/lib/accounts/projectBindings");
+      expect(bindAccountToProject("claude", f.b.id, PROJECT, () => AUTH_AT, true).ok).toBe(true);
+      await f.check();
+      expect(f.row().authIncident?.rotation.state).toBe("none-allowed");
+      expect(f.spawns).toHaveLength(0);
+      expect(f.seat().seatEpoch).toBe(f.original.seatEpoch);
+      expect(f.reports().map(report => report.class)).toEqual(["blocked"]);
+    });
+  });
+
+  test("authentication recovery activates an eligible alternate at 97% usage", async () => {
     await authFixture(true, async f => {
       f.capacity(f.b.id, 97);
       await f.check();

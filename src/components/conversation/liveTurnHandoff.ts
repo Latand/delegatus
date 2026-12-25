@@ -8,6 +8,7 @@ import { useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import {
   LIVE_TURN_ITEM_LIMIT,
   LIVE_TURN_OVERFLOW_LIMIT,
+  liveRecordId,
   runtimeLiveTurnItems,
   type RuntimeLiveTurn,
   type RuntimeLiveTurnItem,
@@ -32,18 +33,15 @@ function sourceIdOf({ item }: FeedEntry): string | null {
     : null;
 }
 
-/** The engine call ids a canonical row carries: one for a tool row, every
-    member of a folded run (issue #1100). A live tool row is claimed by this
+/** The engine call id a canonical row carries (issue #1100). A live tool row is claimed by this
     identity exactly as a prose row is claimed by its response id. */
 function toolIdsOf({ item }: FeedEntry): string[] {
   if (item.kind === "tool") return item.id ? [item.id] : [];
-  if (item.kind === "cmd-group") return item.ids.filter((id) => typeof id === "string" && id.length > 0);
   return [];
 }
 
 /** Every durable identity a canonical row can claim a live row with. */
 function claimIdsOf(entry: FeedEntry): string[] {
-  if (entry.item.kind === "think" && entry.item.members) return entry.item.members.map((member) => member.sourceId);
   const sourceId = sourceIdOf(entry);
   return [...(sourceId ? [sourceId] : []), ...toolIdsOf(entry)];
 }
@@ -142,9 +140,6 @@ function canonicalAssistantItems(feed: readonly FeedEntry[]): CanonicalAssistant
   return feed.flatMap((entry) => {
     const { item } = entry;
     const sourceId = sourceIdOf(entry);
-    if (item.kind === "think" && item.members) {
-      return item.members.map((member) => ({ sourceId: member.sourceId, text: member.text, at: null }));
-    }
     if (item.kind === "prose") {
       return [{
         sourceId,
@@ -152,9 +147,9 @@ function canonicalAssistantItems(feed: readonly FeedEntry[]): CanonicalAssistant
         at: timestamp(item.ts),
       }];
     }
-    /* A tool row (or each call of a folded run) claims the live tool row that
+    /* A tool row claims the live tool row that
        carries the same engine call id; the transcript row now shows the call. */
-    if (item.kind === "tool" || item.kind === "cmd-group") {
+    if (item.kind === "tool") {
       return toolIdsOf(entry).map((id) => ({ sourceId: id, text: "", at: null }));
     }
     if (!sourceId) return [];
@@ -177,7 +172,7 @@ interface ViewedPathClaim {
     the file they opened. `at` is when the exec's result landed: a live view
     that started after it belongs to a later call. */
 function viewedPathClaims(feed: readonly FeedEntry[]): ViewedPathClaim[] {
-  const calls = feed.flatMap(({ item }): ToolEvent[] => item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []);
+  const calls = feed.flatMap(({ item }): ToolEvent[] => item.kind === "tool" ? [item] : []);
   return calls.flatMap((call) => call.status === "run" || !call.viewedPaths
     ? []
     : call.viewedPaths.map((path) => ({ path, at: timestamp(call.endTs) })));
@@ -192,7 +187,7 @@ function claimedByViewedPath(live: RuntimeLiveTurnItem, claims: readonly ViewedP
   return claims.some((claim) => claim.path === path && (claim.at === null || startedAt === null || claim.at >= startedAt));
 }
 
-/** Enrich only matching canonical reasoning members, in their original slots.
+/** Enrich only matching canonical thoughts, in their original slots.
  * The caller may retain its previous projection while an empty transcript echo
  * outlives the live buffer. That projection is pane-scoped, never global state.
  * Native populated text remains authoritative; unrelated overlays are untouched.
@@ -205,31 +200,22 @@ export function enrichCanonicalReasoning(
   const exposed = new Map(runtimeLiveTurnItems(liveTurn)
     .filter((item) => item.itemId && !item.tool && item.text.trim())
     .map((item) => [item.itemId!, item.text.trim()]));
-  const retained = new Map(previous.flatMap(({ item }) => item.kind === "think"
-    ? (item.members ?? []).map((member) => [member.sourceId, member] as const) : []));
+  const retained = new Map(previous.flatMap((entry) => entry.item.kind === "think" && entry.item.sourceId ? [[entry.item.sourceId, entry] as const] : []));
   let changed = false;
   const enriched = feed.map((entry) => {
-    if (entry.item.kind !== "think" || !entry.item.members) return entry;
-    const item = entry.item;
-    let memberChanged = false;
-    const members = item.members!.map((member) => {
-      if (member.text) return member;
-      const old = retained.get(member.sourceId);
-      const text = exposed.get(member.sourceId)
-        || (old?.anchorKey === member.anchorKey ? old.text : "");
-      if (!text) return member;
-      memberChanged = true;
-      return { ...member, text, availability: "available" as const };
-    });
-    if (!memberChanged) return entry;
+    const { item } = entry;
+    if (item.kind !== "think" || !item.sourceId || item.text) return entry;
+    const old = retained.get(item.sourceId);
+    const text = exposed.get(item.sourceId)
+      || (old?.item.kind === "think" && old.anchorKey === entry.anchorKey ? old.item.text : "");
+    if (!text) return entry;
     changed = true;
-    return { ...entry, item: { ...item, members, availability: "available" as const,
-      text: members.map((member) => member.text).filter(Boolean).join("\n\n") } };
+    return { ...entry, item: { ...item, text, availability: "available" as const } };
   });
   return changed ? enriched : feed;
 }
 
-/** Retain exposed text only for the mounted pane's current canonical members.
+/** Retain exposed text only for the mounted pane's current canonical thoughts.
  * Update the retained projection after commit so abandoned renders cannot
  * publish text into a different conversation or mutate the pooled parser.
  */
@@ -262,8 +248,7 @@ export function visibleRuntimeLiveTurnItems(
   if (!overlay.length) return overlay;
   const canonical = canonicalAssistantItems(feed);
   const currentClaims = new Set(canonical.flatMap((item) => item.sourceId ? [item.sourceId] : []));
-  const reasoningClaims = new Set(feed.flatMap(({ item }) => item.kind === "think"
-    ? (item.members ?? []).map((member) => member.sourceId) : []));
+  const reasoningClaims = new Set(feed.flatMap(({ item }) => item.kind === "think" && item.sourceId ? [item.sourceId] : []));
   const transcriptAt = newestTranscriptInstant(feed);
   const pathClaims = viewedPathClaims(feed);
   const claimed = new Set<number>();
@@ -273,10 +258,10 @@ export function visibleRuntimeLiveTurnItems(
     return transcriptAt !== null && liveAt !== null && liveAt <= transcriptAt;
   };
   return overlay.filter((live) => {
-    // A projected reasoning member already displays this delta in source order.
+    // A projected thought already displays this delta in source order.
     if (live.itemId && reasoningClaims.has(live.itemId)) return false;
     if (live.phase === "streaming") return sessionTurn !== "idle" || !transcriptMovedPast(live);
-    if (live.itemId && (persistedClaims.has(live.itemId) || currentClaims.has(live.itemId))) return false;
+    if (live.itemId && [live.itemId, liveRecordId(live.itemId)].some((id) => persistedClaims.has(id) || currentClaims.has(id))) return false;
     if (claimedByViewedPath(live, pathClaims)) return false;
     let owner = live.itemId
       ? canonical.findIndex((item, index) => !claimed.has(index) && item.sourceId === live.itemId)
