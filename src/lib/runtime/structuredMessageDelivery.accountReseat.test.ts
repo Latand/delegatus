@@ -9,6 +9,7 @@ import { AgentRegistry } from "@/lib/agent/registry";
 import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { emptyLaunchProfile, type SuccessorProviderPort, type TurnState } from "@/lib/accounts/migration/contracts";
 import { projectLaunchConversations } from "@/lib/agent/spawnProjection";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import type { RuntimeHostClient } from "./client";
 import type { RuntimeSnapshot, RuntimeTurnAxis } from "./contracts";
 import { runtimeImageCapability } from "./runtimeImageStore";
@@ -681,6 +682,87 @@ test.each(["none", "lazy", "manual", "started"] as const)("idle host with migrat
     else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = prior;
     registry.close();
   }
+});
+
+test.each(["first", "shared"] as const)("a dead seat resumes once and receives its waiting sends in order as the %s user of a routing intent", async mode => {
+  const { registry, conversation } = registryWithConversation("account-a", "codex", "busy");
+  const { id } = conversation;
+  const source = conversation.generations.at(-1)!;
+  const seat = { project: `waiting-seat-${mode}`, clientRequestId: `seat-${mode}`, now: "2026-07-21T00:00:00.000Z" };
+  beginOrchestratorSeatIntent({ ...seat, mode: "existing", mandate: "coordinate work" });
+  expect(completeOrchestratorSeatIntent({ ...seat, conversationId: id, path: artifactPath }).kind).toBe("activated");
+  registry.setEngineRouting("codex", "account-b");
+  // The engine reuses the intent created for the first conversation on this route.
+  const other = registry.ensureConversation("codex", "/sessions/other.jsonl", "account-a");
+  const first = registry.requestConversationMigrationToActiveAccount(mode === "shared" ? other.id : id);
+  const migration = registry.requestConversationMigrationToActiveAccount(id).migration!;
+  expect(migration).toMatchObject({ phase: "waiting-turn", intentId: first.migration!.intentId });
+  const sends = ["first", "second"].map(text => registry.holdDelivery(id, text, `${mode}-${text}`));
+  for (const send of sends) expect(send).toMatchObject({ state: "held", fencedBy: migration.operationId });
+  const ended = "2026-07-21T00:01:00.000Z";
+  registry.reconcileConversations([{ engine: "codex", path: artifactPath, accountId: "account-a",
+    launchProfile: source.launchProfile, observedAt: ended, turn: { state: "terminal", source: "lifecycle", terminalAt: ended } }]);
+  registry.upsert({ key: { engine: "codex", sessionId: source.id }, artifactPath, cwd: source.launchProfile.cwd,
+    accountId: source.accountId, launchProfile: source.launchProfile, status: "dead", host: null, structuredHost: null,
+    claimEpoch: 1, claimOwner: null, pendingAction: null });
+  registry.close();
+
+  const restarted = new AgentRegistry(registry.filename);
+  try {
+    expect(restarted.conversation(id)?.turn.state).toBe("terminal");
+    const resumes: string[] = [];
+    const commands: string[] = [];
+    const client = deliveredClient(id, () => {});
+    client.readSession = sessionReader(async () => snapshot(id, "codex", resumes.length ? "hosted" : "dead"));
+    client.operationStatus = async () => null;
+    const dispatch = client.command;
+    client.command = async command => {
+      commands.push(command.operationId);
+      return dispatch(command);
+    };
+    const drain = new HeldDeliveryDrain(restarted, createMigrationDeliveryPort({
+      progress: null,
+      structuredDelivery: request => deliverHeldStructuredMessage(request, {
+        enabled: () => true, registry: () => restarted, client: () => client, kick: () => {}, progress: null,
+        recover: async input => {
+          resumes.push(input.operationId!);
+          recordStructuredOwner(restarted, conversation);
+          return { target: null, path: artifactPath, conversationId: id, spawned: true };
+        },
+      }),
+    }));
+    await drain.tick();
+    expect(resumes).toEqual([sends[0]!.command.operationId]);
+    expect(restarted.conversation(id)?.migration?.phase).toBe("rolled-back");
+    await drain.tick();
+    await drain.tick();
+    expect(resumes).toHaveLength(1);
+    expect(commands).toEqual(sends.map(send => send.command.operationId));
+    for (const send of sends) {
+      expect(restarted.deliverySnapshotForOperation(send.command.operationId).heldDeliveries[send.id])
+        .toMatchObject({ state: "delivered", generationId: source.id });
+    }
+  } finally { restarted.close(); }
+});
+
+test("a manual engine switch taking over a lazy intent keeps its held send", async () => {
+  const { registry, conversation: { id } } = registryWithConversation("account-a", "codex", "busy");
+  try {
+    registry.setEngineRouting("codex", "account-b");
+    const lazy = registry.requestConversationMigrationToActiveAccount(id).migration!;
+    operatorSwitch(registry, "codex", "account-c");
+    const manual = registry.conversation(id)!.migration!;
+    expect(manual).toMatchObject({ intentId: lazy.intentId, phase: "waiting-turn", targetId: "account-c" });
+    const held = registry.holdDelivery(id, "after the switch", "manual-takeover");
+    const commands: string[] = [];
+    await new HeldDeliveryDrain(registry, { async deliver({ delivery }) {
+      commands.push(delivery.command.operationId);
+      return "delivered" as const;
+    } }).tick();
+    expect(commands).toEqual([]);
+    expect(registry.conversation(id)?.migration).toEqual(manual);
+    expect(registry.pendingDeliveries(id)).toMatchObject([{ id: held.id, state: "held", fencedBy: manual.operationId }]);
+  } finally { registry.close(); }
 });
 
 test("a live structured send starts an active-account reseat and holds the operator message", async () => {

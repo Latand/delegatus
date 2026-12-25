@@ -16031,9 +16031,11 @@ export class AgentRegistry {
       const held = registryOpenDeliveryKeys(file, current.id, ["held"], "", 100)
         .map(key => file.heldDeliveries[key]!).filter(row => row.fencedBy === pending.operationId);
       if (!held.length) return false;
-      // Lazy routing records a manual engine intent with a generated request key.
+      // Lazy routing shares one engine intent across conversations. Its only
+      // key names the first conversation. An explicit switch appends its own
+      // key when it takes over that intent, so the old key no longer suffices.
       const automatic = engineScopedIntent(intent) && (intent.origin === "auto"
-        || intent.requestIds.some(key => key.startsWith("lazy:") && key.endsWith(`:${current.id}`)));
+        || (intent.requestIds.length === 1 && /^lazy:\d+:conversation_[\w-]+$/.test(intent.requestIds[0]!)));
       if (current.reconfigure?.status === "applying") return false;
       if (automatic && !pending.creditGuard) {
         this.rollbackConversationMigrationInFile(file, current.id, pending.revision);
