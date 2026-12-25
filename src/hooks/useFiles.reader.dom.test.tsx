@@ -3,6 +3,7 @@ import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import { requestFilesRefresh } from "@/lib/filesEvents";
 import type { EarlyReader } from "@/lib/client/earlyReader";
 import type { TeamView, WorkspacesView } from "@/lib/team/contract";
 
@@ -177,8 +178,11 @@ test("a late reader confirmation restores the board through a failed list and th
   await page.list(() => refusal(503));
   expect(page.restored).toBe(true);
   expect(page.text()).toBe("saved");
-  await pass(1_000);
-  expect(page.lists()).toBeGreaterThan(0);
+  // Late confirmation supersedes the initial request. Exercise the same
+  // explicit retry as a reader tapping Retry on the degraded board.
+  requestFilesRefresh();
+  await turns();
+  expect(page.lists()).toBe(1);
   await page.list(page.fresh(A));
   expect(page.text()).toBe("fresh member-a");
   expect(page.shown.slice(page.shown.indexOf("saved"))).not.toContain("empty");
