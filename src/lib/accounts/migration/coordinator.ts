@@ -1444,7 +1444,7 @@ export async function drainHeldDeliveries(
 ): Promise<void> {
   const conversation = registry.conversation(conversationId);
   const current = conversation?.generations.at(-1);
-  if (!current) return;
+  if (!conversation || !current) return;
   const candidates = registry.openDeliveries(conversationId, ["assigned", "delivery-uncertain"], { advance: true });
   if (options.orphanedDeliveryReason) {
     // Preflight exactly the page that can act, before even reconciling an
