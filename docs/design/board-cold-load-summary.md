@@ -278,7 +278,33 @@ The page head now does all three at once on every visible open of `/`, while the
 - **No database yet, or a failed read.** The document undoes its open and the application reads, and creates the database, as before.
 - **Solo.** An installation without a team answers the second request with `mode: "solo"`: one small request more per open.
 
-The two requests alone gave nothing on a calm server (8 pairs): the answers take a few milliseconds there, and the disk read and the drawing decide. On a busy server they remove two waits in a row.
+### Measured
+
+Opens measured on 25 December 2026: Chromium at a phone's size, 4x CPU slowdown, 20 ms, 5 MB/s, a synthetic board of 9.9 MB, a signed-in owner. Each pair starts from an empty browser profile, opens once, closes the browser fully and opens again. Both sides carry the board sent as ready gzip. Nine pairs, load 3.8 to 8.9 on 16 cores. Seconds to the first card, median (range):
+
+| | Before | After | Paired difference |
+|---|---|---|---|
+| Reopen with a saved board | 1.70 (1.47-2.25) | 1.43 (1.26-2.44) | -0.21, faster in 8 of 9 |
+| First open | 3.12 (2.90-4.09) | 3.08 (2.77-3.63) | -0.07, no change |
+
+With a server that stops for 400 ms of every 600 ms, a model of a busy main process, a reopen went from 1.93 (1.85-2.12) to 1.56 (1.49-1.75) in 8 pairs, load 3.9 to 7.2: 0.36 less, faster in 8 of 8. The reader is confirmed about 0.6 s earlier there. That is a model; the gain on a real installation shows in `phone-opens.jsonl` below.
+
+The two requests alone, without the early record, gave nothing on a calm server (8 pairs, 1.55 before and 1.72 after): the answers take a few milliseconds there, and the disk read and the drawing decide.
+
+### What is left of a reopen
+
+Medians of the same reopens on a calm server, at the 4x slowdown:
+
+| Until | s | What happens |
+|---|---|---|
+| 0.03 | 0.03 | the document |
+| 0.55 | 0.52 | the scripts start, and the record arrives from the disk; the reader is confirmed at 0.10 |
+| 0.63 | 0.08 | the record is parsed |
+| 1.43 | 0.80 | the board is worked out and drawn in one piece |
+
+A CPU profile of the last row (two opens, 1.04 and 1.07 s with the profiler on): 0.41 s goes into the board's derivations in `useMemo` (bands, membership, lane states, for every task and lane of the project), 0.13 s into the first layout, and most of the rest into React and the 55 cards of all four columns, 17 of them in the column on the screen.
+
+The next single change is to take those derivations out of the first draw, by saving their result beside the record or computing them in a worker. At most 0.4 s of a reopen on this scale (an upper bound from the profile, not a measurement).
 
 ## What a phone open really was
 
