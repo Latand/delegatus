@@ -52,7 +52,7 @@ import { cpuPriorityEnv } from "./cpuPriority";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { CodexAppServerHost } from "./codexAppServerHost";
-import { codexHostLaunchProfile, codexReconnectAccess, CodexReconnectPolicyError } from "./codexLaunchAccess";
+import { codexHostLaunchProfile, codexReconnectAccess, codexResumeReviewer, CodexReconnectPolicyError } from "./codexLaunchAccess";
 import { claudeApiRequestHasTerminalReceipt } from "./claudeStreamBrokerHost";
 import { hostProviderRetryAt } from "@/lib/limitsThrottle";
 import { processLaunchedAt } from "./liveness";
@@ -899,6 +899,7 @@ async function recoverCandidate(
       if (!entry || entry.artifactPath !== current.path)
         throw new CodexReconnectPolicyError("Cannot resume Codex without a saved launch for this conversation.");
       current.spec.launchProfile = codexHostLaunchProfile(registry, entry, current.spec.launchProfile);
+      codexResumeReviewer(current.spec.launchProfile);
       current.spec.cwd = current.spec.launchProfile.cwd;
     }
     /* #1279: a resume whose conversation RECORDS an account continues on it —

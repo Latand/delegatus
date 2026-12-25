@@ -10793,6 +10793,7 @@ export class AgentRegistry {
     entry: Omit<AgentRegistryEntry, "updatedAt">,
     completionMode: NonNullable<SpawnReceipt["completionMode"]>,
     finalize = true,
+    reviewer?: LaunchProfile["codexApprovalsReviewer"],
   ): SpawnSettlement {
     const receipt = file.receipts[launchId];
     if (!receipt) throw new Error("unknown spawn receipt");
@@ -10857,6 +10858,13 @@ export class AgentRegistry {
         this.mcpGrantPolicy,
       );
       receipt.queuedPinnedSpawn = null;
+    }
+
+    // A queued launch restores its spec just above. Record the choice that
+    // actually reached the process before copying the profile to either owner.
+    if (receipt.engine === "codex" && receipt.purpose === "launch" && receipt.launchProfile.allowSubagents
+      && receipt.launchProfile.permissionMode && receipt.launchProfile.permissionMode !== "never" && reviewer) {
+      receipt.launchProfile.codexApprovalsReviewer = reviewer;
     }
 
     // The structured launcher supplies the host's account at staging; the
@@ -11063,15 +11071,10 @@ export class AgentRegistry {
     return this.mutateHostExit(entry.key, (file) => {
       const paths = new Set([entry.artifactPath]);
       const signature = migrationReadinessSignature(file, entry.key.engine, paths);
-      const receipt = file.receipts[launchId];
-      if (receipt?.engine === "codex" && receipt.purpose === "launch" && receipt.launchProfile.allowSubagents
-        && receipt.launchProfile.permissionMode && receipt.launchProfile.permissionMode !== "never" && reviewer) {
-        receipt.launchProfile.codexApprovalsReviewer = reviewer;
-      }
       const staged = this.settleSpawnInFile(file, launchId, {
         ...entry,
         structuredHostOperationId: launchId,
-      }, "route-completed", false);
+      }, "route-completed", false, reviewer);
       advanceMigrationScopeRevision(file, entry.key.engine, signature, paths);
       return staged;
     });

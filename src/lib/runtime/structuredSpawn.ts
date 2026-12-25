@@ -2813,10 +2813,11 @@ export async function defaultStartHost(
     ? () => { admittedStructuredLaunchInput(input); }
     : undefined;
   const resumeSessionId = structuredResumeSessionId(input);
+  let approvalsReviewer: LaunchProfile["codexApprovalsReviewer"];
   if (resumeSessionId && input.engine === "codex") {
     assertCodexLaunchProfile(profile, input.spec.cwd);
+    approvalsReviewer = codexResumeReviewer(profile);
   }
-  const approvalsReviewer = resumeSessionId && input.engine === "codex" ? codexResumeReviewer(profile) : undefined;
   const initialEventCursor = resumeSessionId
     ? startupHostSnapshot(input.registry, { engine: input.engine, sessionId: resumeSessionId }).entries[sessionKeyId({ engine: input.engine, sessionId: resumeSessionId })]?.structuredHost?.eventCursor
     : undefined;

@@ -8075,7 +8075,7 @@ test.each(["absent", "conflicting"] as const)("a reopened %s receipt profile can
   } finally { registry.close(); }
 });
 
-test.each(["full", "restricted", "handoff", "missing", "empty-reply", "changed-reply"] as const)("a settled Codex message recovers the saved %s access before dispatch", async sandbox => {
+test.each(["full", "restricted", "handoff", "missing", "unknown-reviewer", "empty-reply", "changed-reply"] as const)("a settled Codex message recovers the saved %s access before dispatch", async sandbox => {
   const cwd = metadataState;
   const sessionId = ["aaaaaaaa", "aaaa", "4aaa", "8aaa", "aaaaaaaaaaaa"].join("-");
   const artifactPath = path.join(cwd, sessionId + ".jsonl");
@@ -8085,6 +8085,7 @@ test.each(["full", "restricted", "handoff", "missing", "empty-reply", "changed-r
   const key = { engine: "codex" as const, sessionId };
   const launchProfile = sandbox === "missing" ? undefined : emptyLaunchProfile({
     cwd, sandbox: sandbox === "full" ? "full" : "restricted", ownerRelayHandoffOnly: sandbox === "handoff",
+    allowSubagents: sandbox === "unknown-reviewer",
     permissionMode: sandbox === "handoff" ? "never" : "on-request", serviceTier: "default", title: "Recover settled thread",
   });
   registry.upsert({ key, artifactPath, cwd, accountId: "default", launchProfile,
@@ -8111,8 +8112,8 @@ test.each(["full", "restricted", "handoff", "missing", "empty-reply", "changed-r
       await expect(recovery).rejects.toThrow("access settings could not be verified");
       expect(server.requests.some(r => r.method === "thread/resume")).toBeTrue();
       expect(server.requests.filter(r => r.method === "turn/start" || r.method === "thread/queue/start")).toHaveLength(0);
-    } else if (sandbox === "missing") {
-      await expect(recovery).rejects.toThrow("original access settings are missing or invalid");
+    } else if (sandbox === "missing" || sandbox === "unknown-reviewer") {
+      await expect(recovery).rejects.toThrow(sandbox === "missing" ? "original access settings are missing or invalid" : "original approval reviewer");
       expect(spawns).toBe(0);
       expect(registry.readOnlySnapshot().receipts).toEqual({});
     } else {

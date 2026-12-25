@@ -6681,7 +6681,7 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised
   fs.writeFileSync(artifactPath, JSON.stringify({ sessionId }) + "\n");
   /* A seat the operator started: the grant on its row is a real one. */
   const begun = beginLegacySpawnFixture(registry, { engine, cwd: directory, role: "orchestrator",
-    origin: { kind: "operator" }, launchProfile: { mcpServers: ["viewer", "telegram"] } });
+    origin: { kind: "operator" }, launchProfile: { readOnly: false, mcpServers: ["viewer", "telegram"] } });
   if (begun.kind !== "created") throw new Error("seat reservation failed");
   if (registry.settleSpawn(begun.receipt.launchId, { key: { engine, sessionId }, artifactPath, cwd: directory,
     accountId: "account", status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null,

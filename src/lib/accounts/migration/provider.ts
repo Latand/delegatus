@@ -2121,7 +2121,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         sandbox,
         approvalsReviewer,
         verifyAccess: response => assertResumedCodexAccess({
-          cwd: profile.cwd, sandbox, approvalPolicy, approvalsReviewer, cleaner: false,
+          cwd: profile.cwd, sandbox, approvalPolicy, approvalsReviewer: approvalsReviewer ?? null, cleaner: false,
         }, response),
         assertCurrent: assertLeaseOwned,
       });

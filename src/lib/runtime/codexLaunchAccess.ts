@@ -183,7 +183,7 @@ export function newProcessCodexAccess(options: {
   const reply = object(configRead);
   if (!reply || !options.permissionProfileConfig) throw new CodexReconnectPolicyError();
   let cli: Record<string, unknown>;
-  try { cli = Bun.TOML.parse(options.permissionProfileConfig); }
+  try { cli = Bun.TOML.parse(options.permissionProfileConfig) as Record<string, unknown>; }
   catch { throw new CodexReconnectPolicyError(); }
   return { ...base, ...verifiedNamedProfile(id, id === "llv-stage" ? ":workspace" : ":read-only", cli, reply) };
 }

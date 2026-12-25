@@ -466,7 +466,7 @@ export class FakeAppServer extends EventEmitter {
 export function fakeSpawn(server: FakeAppServer, captured?: { args?: string[]; options?: SpawnOptionsWithoutStdio }) {
   return (_command: string, args: string[], options: SpawnOptionsWithoutStdio) => {
     const profile = args.find(arg => arg.startsWith("permissions."));
-    if (profile) server.permissions = Bun.TOML.parse(profile).permissions as typeof server.permissions;
+    if (profile) server.permissions = (Bun.TOML.parse(profile) as Pick<FakeAppServer, "permissions">).permissions;
     if (captured) {
       captured.args = args;
       captured.options = options;

@@ -442,7 +442,7 @@ test.each(["codex", "claude"] as const)("%s migration keeps an undesignated pipe
   const registry = new AgentRegistry(path.join(base, "provider-registry.json"));
   const begun = beginLegacySpawnFixture(registry, {
     engine, cwd: base, role: "orchestrator", explicitProject: "pipeline-project",
-    launchProfile: { cleanMemory: true, learnedRules: { project: "pipeline-project", roleId: "builder" } },
+    launchProfile: { readOnly: false, cleanMemory: true, learnedRules: { project: "pipeline-project", roleId: "builder" } },
     memberships: [{ kind: "pipeline", containerId: "pipeline-run", role: "orchestrator", slot: "review:1",
       stageId: "review", stageOrder: 1, round: 1, parentConversationId: null }],
   });
@@ -1276,7 +1276,8 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} migration r
   fs.chmodSync(target.transcriptRoot, 0o775);
   const provider = new RegisteredSuccessorProvider({ ...fixture.dependencies,
     accounts: { resolveTranscriptOwner: () => source, resolveSpawn: () => target } });
-  await expect(provider.create({ ...fixture.input, engine, source: { ...fixture.input.source, path: sourcePath }, targetAccountId: "unsafe-target" }))
+  await expect(provider.create({ ...fixture.input, engine, source: { ...fixture.input.source, path: sourcePath,
+    launchProfile: { ...fixture.input.source.launchProfile, readOnly: false } }, targetAccountId: "unsafe-target" }))
     .rejects.toThrow("target transcript root failed safety checks");
   expect(fs.statSync(target.home).mode & 0o777).toBe(0o700);
   expect(fs.statSync(target.transcriptRoot).mode & 0o777).toBe(0o775);

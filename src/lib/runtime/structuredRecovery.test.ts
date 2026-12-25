@@ -833,7 +833,7 @@ test("ordinary recovery prefers the durable generation title over stale entry ti
     fs.writeFileSync(artifactPath, "");
     const filename = path.join(directory, "registry.json");
     let registry = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
-    const profile = emptyLaunchProfile({ cwd, title: "Durable issue #913 title" });
+    const profile = emptyLaunchProfile({ cwd, readOnly: false, title: "Durable issue #913 title" });
     const begun = registry.beginSpawnRequest({
       engine: "codex",
       cwd,
@@ -1211,7 +1211,7 @@ test("Codex and Claude worker and root recovery retain their original lineage sh
       const parentPath = path.join(cwd, "parent.jsonl");
       const parent = registry.ensureConversation(engine, parentPath, `${engine}-account`);
       const profile = emptyLaunchProfile({
-        cwd,
+        cwd, readOnly: false,
         parentConversationId: role === "worker" ? parent.id : null,
         role,
         title: `Recover ${engine} ${role} lineage`,
