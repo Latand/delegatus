@@ -1815,8 +1815,8 @@ export function dirtyPipelineWorktree(error: string): boolean {
 
 /** Returns the clean checked-out SHA only when this worktree still owns its
     persisted branch. Review evidence must name this exact revision. */
-export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPort): Promise<PipelineGitResult> {
-  const checkout = await cleanPipelineCheckout(pipeline, exec);
+export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPort, exact = false): Promise<PipelineGitResult> {
+  const checkout = await cleanPipelineCheckout(pipeline, exec, exact);
   return checkout.ok ? { ok: true, sha: checkout.sha } : checkout;
 }
 

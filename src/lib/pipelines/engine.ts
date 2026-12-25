@@ -8401,9 +8401,27 @@ async function commitPassedStage(
   const parkStage = (reason: string) => park(pipeline, afterCommitRepair(attempt,
     /^(?:settling the stage push:|stage push refused:)/.test(reason) ? `${reason}\n${CUSTODY_ACCEPTANCE_RECOVERY}` : reason), attempt);
   const pushRefusal = await stageAttemptPushRefusal(attempt.launchId);
-  if (pushRefusal !== null) { await parkStage(pushRefusal); return; }
   const allowCommit = stage.kind === "run" && attempt.effectiveRole.access === "read-write";
   const protectedHead = stage.kind === "run" && !allowCommit ? pipeline.lastPassedCommit : null;
+  if (pushRefusal !== null) {
+    // The guard can fail before resolving a commit. Only a no-op review
+    // can finish in that case. No new output or publication is authorized.
+    const delivery = pipeline.delivery;
+    const proof = protectedHead && settledPublicationForHead(pipeline, protectedHead);
+    if (pushRefusal !== "stage push refused: commit unknown was not created in the attempt worktree during this attempt; commit in the lane worktree and let Delegatus publish"
+      || !protectedHead || pipeline.publishedCommit !== protectedHead || !proof || !proof.ok || proof.uncertain
+      || !delivery?.active || delivery.disposition !== "owner" || delivery.publish !== "enabled"
+      || !delivery.target.remote || !publishesRemoteBranch(pipeline) || delivery.operation?.executor && delivery.operation.executor.finished !== true
+      || pipeline.publicationAdmission?.state === "pending" || pipeline.remoteAction?.state === "pending") {
+      await parkStage(pushRefusal);
+      return;
+    }
+    const local = await currentPipelineBranchHead(pipeline, ports.exec, true);
+    if (!local.ok || local.sha !== protectedHead || await stageAttemptPushRefusal(attempt.launchId) !== pushRefusal) {
+      await parkStage(pushRefusal);
+      return;
+    }
+  }
   const repair = attempt.commitRepair;
   const commitControl = repair ? {
     recoveryHead: repair.recommit?.head,
@@ -8417,7 +8435,8 @@ async function commitPassedStage(
       attempt.branchAdoption = intent;
       await persist();
     }, ports.stageBranchProtections?.get(pipeline.id), ports.stageCommitReceiptFile, commitControl, attempt, ports.now())
-    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, attemptStage(stage, attempt).outputs, protectedHead, ports.stageCommitReceiptFile, commitControl);
+    : await commitPipelineStage(pipeline, stage.id, false, ports.exec, pushRefusal === null ? attemptStage(stage, attempt).outputs : [],
+      protectedHead, ports.stageCommitReceiptFile, commitControl);
   if (!result.ok) {
     if (result.commitTimeout || result.commitCancelled) {
       const failures = (attempt.stageCommitWait?.failures ?? 0) + 1;
