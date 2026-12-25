@@ -1904,7 +1904,14 @@ unchanged, and so does the privacy-publication gate.
    moved by the credited wait. A later step's deadline includes the waits
    already credited earlier in the plan. Its privacy scan uses that same
    deadline. Any new wait for privacy admission also moves the first launch.
-   The wrapper enforces queue expiry locally if the runner goes silent.
+   Shared scans wait up to 30 minutes for the privacy slot. Each follower
+   credits the overlap between its own wait and the owner's measured slot
+   wait. The scan itself consumes each caller's own scan allowance.
+
+   The local queue timer starts at the slot request. Only elapsed queue time
+   confirmed by progress or admission records counts toward wait credit.
+   Setup and silence spend execution time. Cancellation and expiry drain
+   the client and its detached transport under the step cleanup bound.
    Without a ledger the wait cannot be
    credited, so the queue comes out of the deadline and leaves the step's
    execution reserve (types 8 minutes, touched tests and Linux tests 6,
@@ -1916,6 +1923,9 @@ unchanged, and so does the privacy-publication gate.
    the runner's last queue position.
 5. **The verdict.** The exit status is the command's own, taken from dg-run's
    result record and only after the remote side said the command started.
+   The result must match the initial job, project and snapshot, and the
+   client's exit must agree. Each hook attempt requires a fresh matching
+   success report before it can record a reusable pass.
    The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
    queued <n>s, exit <n>, status <line>`. The queued seconds come from the
    receipt's `queue_seconds`.

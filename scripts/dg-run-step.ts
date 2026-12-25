@@ -82,14 +82,15 @@
  * status line, the seconds queued, the trees, the left-out paths and, without
  * a verdict, its kind and cause, or the privacy gate's refusal.
  */
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { copyFileSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { findTree, privacy, ship, type Shipment, type Tree } from "./gate-runner/client";
 import { cpuBudgetTimer, cpuInheritedWaitMs } from "../src/lib/runtime/cpuAdmissionBudget";
-import { cpuWaitRoots, reportCpuWait } from "../src/lib/runtime/cpuWaitReporter";
+import { cpuWaitRoots, cpuWaitWriter } from "../src/lib/runtime/cpuWaitReporter";
+import { STEP_TOKEN, stopStep } from "./local-gate";
 import { cpuOwnerIdentity, cpuOwnerStatus } from "../src/lib/runtime/signalSandboxContext";
 
 /** Arguments the remote side replaces: the pinned Bun, the Codex executable
@@ -130,15 +131,15 @@ export const TRANSFER = ".delegatus-gate";
 
 export type NoVerdictKind = "remote-runner-unavailable" | "remote-runner-queue-timeout" | "remote-runner-deadline";
 export type SlotClass = "regular" | "light";
-export interface Receipt { job?: string; exit?: number; status?: string; queueSeconds?: number; queueTimeout?: number; timeout?: number; tree?: string; headTree?: string; baseTree?: string;
+export interface Receipt { request?: string; project?: string; runnerProject?: string; job?: string; exit?: number; status?: string; queueSeconds?: number; queueTimeout?: number; timeout?: number; tree?: string; headTree?: string; baseTree?: string;
   /** What the queue budget was derived from, and whether the wait was credited to the caller's ledgers. */
   queueBasis?: string; queueCredited?: boolean;
   kind?: NoVerdictKind; cause?: string; privacy?: string; attempts: number; leftOut?: string[] }
-export interface Options { dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[];
+export interface Options { request?: string; dgRun: string; project: string; light: boolean; report: string; base?: string; deadline?: number; reserveMs: number; pauses: number[]; command: string[];
   bun?: string; codex?: string; build?: { mode: BuildMode; token: string } }
 type PrivacyVerdict = { ok: true } | { ok: false; line: string; unfinished?: true };
 export interface Dependencies {
-  privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv): Promise<PrivacyVerdict>;
+  privacy(tree: Tree, shipment: Shipment, env: NodeJS.ProcessEnv, signal: AbortSignal): Promise<PrivacyVerdict>;
   /** The clock the budgets and the deadline stop read; tests inject one. */
   now?: () => number;
   /** The interval between progress lines while queued; tests shorten it. */
@@ -164,7 +165,7 @@ export function parseArguments(argv: readonly string[]): Options {
   // `--pauses` shortens the retry pauses; only tests set it.
   const pauses = value("--pauses")?.split(",").map(Number) ?? RETRY_PAUSES_MS;
   if (pauses.some(pause => !Number.isFinite(pause) || pause < 0)) throw new Error("--pauses takes milliseconds");
-  return { dgRun, project, light: flags.includes("--light"), report, ...(base ? { base } : {}), ...(deadline !== undefined ? { deadline } : {}), reserveMs, pauses, command,
+  return { request: value("--receipt-id"), dgRun, project, light: flags.includes("--light"), report, ...(base ? { base } : {}), ...(deadline !== undefined ? { deadline } : {}), reserveMs, pauses, command,
     ...(bun ? { bun } : {}), ...(codex ? { codex } : {}), ...(buildMatch ? { build: { mode: buildMatch[1] as BuildMode, token: buildMatch[2]! } } : {}) };
 }
 
@@ -331,14 +332,15 @@ exit $status
 
 /** dg-run's `--json` receipt records arrive on stderr beside the command's
     own stderr; a record names its job, project and tree. */
-export function receiptRecord(line: string): { id: string; message: string; tree?: string; exit?: number; queueSeconds?: number } | null {
+export function receiptRecord(line: string): { id: string; project: string; message: string; tree: string; exit?: number; queueSeconds?: number } | null {
   if (!line.startsWith("{")) return null;
   try {
     const value = JSON.parse(line);
-    if (typeof value?.id !== "string" || typeof value.message !== "string" || typeof value.project !== "string") return null;
-    return { id: value.id, message: value.message, ...(typeof value.tree === "string" ? { tree: value.tree } : {}),
-      ...(typeof value.queue_seconds === "number" ? { queueSeconds: value.queue_seconds } : {}),
-      ...(Number.isInteger(value.exit) && value.action === "run" ? { exit: value.exit } : {}) };
+    if (typeof value?.id !== "string" || typeof value.message !== "string" || typeof value.project !== "string" || typeof value.tree !== "string"
+      || !value.id.trim() || !value.project.trim() || !value.tree.trim()) return null;
+    return { id: value.id, project: value.project, message: value.message, tree: value.tree,
+      ...(Number.isFinite(value.queue_seconds) && value.queue_seconds >= 0 ? { queueSeconds: value.queue_seconds } : {}),
+      ...(Number.isInteger(value.exit) && value.exit >= 0 && value.exit <= 255 && value.action === "run" ? { exit: value.exit } : {}) };
   } catch { return null; }
 }
 
@@ -465,67 +467,62 @@ const TIMEOUT_LINE = /^dg-run: job (\S+): \S+ queue timeout after (\d+)s/;
     across attempts: it moves the deadline every later attempt reads. */
 interface Credit { ms: number }
 
-/** Starts recording a queue wait in the caller's CPU wait ledgers, or
-    returns undefined when there are none or the record cannot be written. */
-function creditWait(env: NodeJS.ProcessEnv): (() => void) | undefined {
-  try { return cpuWaitRoots(env).length ? reportCpuWait(env) : undefined; }
-  catch { return undefined; }
-}
-
 async function attempt(options: Options, copy: string, trees: { head: string; base?: string }, env: NodeJS.ProcessEnv, attempts: number, out: (text: string) => void, err: (text: string) => void, now: () => number,
-  credit: Credit, dependencies: Dependencies, launched: (child: ChildProcess) => void): Promise<Attempt> {
+  credit: Credit, dependencies: Dependencies, signal: AbortSignal): Promise<Attempt> {
   const receipt: Receipt = { attempts, headTree: trees.head, ...(trees.base ? { baseTree: trees.base } : {}) };
   const slotClass: SlotClass = options.light ? "light" : "regular";
   const queue = queueBudget(runnerLoad(readStatus(options, env, STATUS_TIMEOUT_MS).record, options.light), options.light);
-  // The wait is recorded from before the budgets are fixed until the job runs
-  // or ends, so no enclosing deadline counts a moment the job spent queued.
-  const endWait = creditWait(env);
-  const waitStart = Date.now();
-  let waitEnd: number | undefined;
-  const stopWaiting = () => { if (waitEnd !== undefined) return; waitEnd = Date.now(); endWait?.(); };
-  const waited = () => (waitEnd ?? Date.now()) - waitStart;
   const deadline = options.deadline === undefined ? undefined : options.deadline + credit.ms;
-  const budgets = launchBudgets({ deadline, reserveMs: options.reserveMs }, queue, !!endWait, now());
-  if ("cause" in budgets) {
-    stopWaiting();
-    return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline", cause: budgets.cause } };
-  }
+  const budgets = launchBudgets({ deadline, reserveMs: options.reserveMs }, queue, cpuWaitRoots(env).length > 0, now());
+  if ("cause" in budgets) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline", cause: budgets.cause } };
   receipt.queueTimeout = budgets.queueSeconds; receipt.timeout = budgets.timeoutSeconds; receipt.queueBasis = budgets.basis; receipt.queueCredited = budgets.credited;
   err(`gate-runner: dg-run budgets: queue up to ${budgets.queueSeconds}s for a ${slotClass} slot (${budgets.basis}), run up to ${budgets.timeoutSeconds}s; `
     + `${budgets.credited ? "the queue wait is excluded from the execution budget" : "no wait ledger, so the queue wait comes out of the deadline"}; `
     + `a caller's own timeout must exceed ${budgets.queueSeconds + budgets.timeoutSeconds}s\n`);
-  const launchedAt = Date.now();
   const marker = `dg-run-step:${randomUUID()}`;
   const args = ["-C", copy, "-p", options.project, "--json", "--tracked-only", "--net", "--cache", "node_modules", ...(options.light ? ["--light"] : []),
     "--queue-timeout", String(budgets.queueSeconds), "--timeout", String(budgets.timeoutSeconds),
     "--", "bash", "-c", REMOTE_SCRIPT, "dg-run-step", marker, trees.head, trees.base ?? "", options.base ?? "", options.bun ?? "", options.codex ?? "",
     options.build ? `${options.build.mode}:${options.build.token}` : "", ...options.command];
-  const child = spawn(options.dgRun, args, { env, stdio: ["ignore", "pipe", "pipe"] });
-  launched(child);
-  let started = false, setupFailure: string | undefined, running = false, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined, position: string | undefined;
-  // The deadline holds even if dg-run's own clocks would let the job go on.
-  // A credited queue wait moved it, as it moved every enclosing deadline.
-  let forceStop: ReturnType<typeof setTimeout> | undefined;
+  const token = randomUUID();
+  const child = spawn(options.dgRun, args, { env: { ...env, [STEP_TOKEN]: [env[STEP_TOKEN], token].filter(Boolean).join(",") }, stdio: ["ignore", "pipe", "pipe"] });
+  let started = false, setupFailure: string | undefined, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined;
+  let queueTimer: ReturnType<typeof setTimeout> | undefined, requestedAt: number | undefined, waitedMs = 0;
+  const writeWait = cpuWaitWriter(env);
+  // Only the runner can confirm time in its queue. Snapshotting, connection
+  // setup and gaps without a progress record all spend execution time.
+  const confirmWait = (seconds: number) => {
+    if (requestedAt === undefined || runningAt !== undefined || stopped) return;
+    const elapsed = Math.min(Date.now() - requestedAt, seconds * 1000, budgets.queueSeconds * 1000);
+    if (elapsed <= waitedMs) return;
+    if (budgets.credited) writeWait(requestedAt, requestedAt + elapsed, true);
+    waitedMs = elapsed;
+  };
+  let cleaned!: (code: null) => void;
+  const cleanup = new Promise<null>(resolve => { cleaned = resolve; });
+  let leak: string | null = null;
   const interrupt = () => {
     if (stopped) return;
     stopped = true;
-    stopWaiting();
-    // SIGINT lets dg-run close its SSH session; the runner then drops the job.
-    child.kill("SIGINT");
-    forceStop = setTimeout(() => child.kill("SIGKILL"), 5_000);
+    clearTimeout(queueTimer);
+    // dg-run starts SSH in a separate session. The inherited attempt token
+    // also finds a reparented transport when the client has already exited.
+    const pid = child.exitCode === null && !child.signalCode ? child.pid : undefined;
+    if (pid) child.kill("SIGINT");
+    void stopStep(pid, token).then(problem => {
+      leak = problem;
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      if (problem) child.unref();
+      cleaned(null);
+    });
   };
-  // A silent transport might never report either admission or queue expiry.
-  // End the wait ledger locally too, so no enclosing timer pauses forever.
-  const queueTimer = (dependencies.queueTimer ?? setTimeout)(() => {
-    if (waitEnd !== undefined) return;
-    queueTimedOut = true;
-    receipt.queueSeconds = budgets.queueSeconds;
-    interrupt();
-  }, budgets.queueSeconds * 1000);
-  const stopTimer = budgets.stopAt === undefined ? undefined : cpuBudgetTimer(Math.max(0, budgets.stopAt - now()), () => budgets.credited ? waited() : 0, interrupt);
+  const stopTimer = cpuBudgetTimer(budgets.stopAt === undefined ? EXECUTION_LIMIT_MS : Math.max(0, budgets.stopAt - now()),
+    () => budgets.credited ? waitedMs : 0, interrupt);
+  signal.addEventListener("abort", interrupt, { once: true });
   const progress = setInterval(() => {
-    if (running || waitEnd !== undefined) return;
-    err(`gate-runner: queued ${Math.round(waited() / 1000)}s of up to ${budgets.queueSeconds}s for a ${slotClass} slot (${budgets.basis} at launch; last: ${position ?? last ?? "no answer yet"})\n`);
+    if (runningAt !== undefined || requestedAt === undefined || stopped) return;
+    err(`gate-runner: queued ${Math.round(waitedMs / 1000)}s of up to ${budgets.queueSeconds}s for a ${slotClass} slot (${budgets.basis} at launch; last: ${last})\n`);
   }, dependencies.progressMs ?? PROGRESS_MS);
   const lines = (stream: NodeJS.ReadableStream, onLine: (line: string) => void) => {
     let pending = "";
@@ -543,38 +540,82 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   });
   const flushErr = lines(child.stderr!, line => {
     const timedOut = TIMEOUT_LINE.exec(line);
-    if (timedOut) { queueTimedOut = true; receipt.job ??= timedOut[1]; receipt.queueSeconds = Number(timedOut[2]); err(`gate-runner: ${line}\n`); return; }
+    if (timedOut && timedOut[1] === receipt.job && runningAt === undefined) {
+      queueTimedOut = true;
+      receipt.queueSeconds = Number(timedOut[2]);
+      confirmWait(receipt.queueSeconds);
+      err(`gate-runner: ${line}\n`);
+      return;
+    }
     const record = receiptRecord(line);
-    if (!record) { err(`${line}\n`); return; }
-    receipt.job ??= record.id;
-    if (record.tree) receipt.tree = record.tree;
-    if (record.queueSeconds !== undefined) receipt.queueSeconds = record.queueSeconds;
+    if (!record || stopped) { err(`${line}\n`); return; }
+    // The client has checked the opaque project and snapshot ids against
+    // its request. Command stderr can include other dg-run jobs after this.
+    if (!receipt.job && /^(requesting |waiting |running on )/.test(record.message) && record.exit === undefined) {
+      receipt.job = record.id;
+      receipt.runnerProject = record.project;
+      receipt.tree = record.tree;
+    }
+    if (record.id !== receipt.job || record.tree !== receipt.tree || record.project !== receipt.runnerProject) {
+      err(`${line}\n`);
+      return;
+    }
     last = record.message;
-    const queuedFor = /waited (\d+)s/.exec(record.message);
-    if (queuedFor && !running) receipt.queueSeconds = Number(queuedFor[1]);
-    if (/^waiting/.test(record.message)) position = record.message;
-    if (record.exit !== undefined) { stopWaiting(); receipt.exit = record.exit; receipt.status = record.message; }
-    else if (record.message.startsWith("running on ")) {
-      stopWaiting();
-      running = true; runningAt = Date.now();
-      if (record.queueSeconds === undefined) receipt.queueSeconds = Math.round((runningAt - launchedAt) / 1000);
+    if (record.exit !== undefined) {
+      if (receipt.exit !== undefined || runningAt === undefined) setupFailure = "unexpected dg-run terminal record";
+      receipt.exit = record.exit;
+      receipt.status = record.message;
+    } else if (runningAt !== undefined) {
+      err(`${line}\n`);
+      return;
+    } else if (record.message.startsWith("running on ")) {
+      clearTimeout(queueTimer);
+      if (record.queueSeconds !== undefined) confirmWait(record.queueSeconds);
+      runningAt = Date.now();
+      receipt.queueSeconds = record.queueSeconds ?? waitedMs / 1000;
       err(`gate-runner: dg-run: ${record.message}\n`);
-    } else if (/^(?:waiting|requesting)/.test(record.message)) err(`gate-runner: dg-run: ${record.message}\n`);
+    } else if (/^(?:waiting|requesting) /.test(record.message)) {
+      if (requestedAt === undefined) {
+        requestedAt = Date.now();
+        queueTimer = (dependencies.queueTimer ?? setTimeout)(() => {
+          if (runningAt !== undefined || stopped) return;
+          queueTimedOut = true;
+          receipt.queueSeconds = Math.round((Date.now() - requestedAt!) / 1000);
+          interrupt();
+        }, budgets.queueSeconds * 1000);
+      }
+      const queuedFor = /waited (\d+)s/.exec(record.message);
+      if (queuedFor) confirmWait(Number(queuedFor[1]));
+      err(`gate-runner: dg-run: ${record.message}\n`);
+    }
   });
-  const code = await new Promise<number | null>(resolve => {
-    child.on("error", error => { setupFailure ??= `dg-run could not start: ${error.message}`; resolve(null); });
-    child.on("close", status => resolve(status));
+  let drain: ReturnType<typeof setTimeout> | undefined;
+  const closed = new Promise<number | null>(resolve => {
+    child.once("error", error => { setupFailure ??= `dg-run could not start: ${error.message}`; resolve(null); });
+    child.once("exit", () => {
+      // A detached descendant can keep a pipe open after the client exits.
+      if (!stopped) drain = setTimeout(() => {
+        setupFailure = "the transport kept the client pipes open after exit";
+        interrupt();
+      }, 1_000);
+    });
+    child.once("close", resolve);
   });
-  stopTimer?.(); clearInterval(progress); clearTimeout(queueTimer); clearTimeout(forceStop);
+  if (signal.aborted) interrupt();
+  const code = await Promise.race([closed, cleanup]);
+  if (stopped) await cleanup;
+  signal.removeEventListener("abort", interrupt);
+  stopTimer(); clearInterval(progress); clearTimeout(queueTimer); clearTimeout(drain);
   flushOut(); flushErr();
-  stopWaiting();
-  if (budgets.credited) credit.ms += waited();
-  if (receipt.exit !== undefined && started && !stopped) return { verdict: true, receipt };
+  if (budgets.credited) credit.ms += waitedMs;
   const unavailable = (cause: string, retry = false): Attempt => ({ verdict: false, retry, receipt: { ...receipt, kind: "remote-runner-unavailable", cause } });
+  if (leak) throw new Error(`dg-run cleanup failed: ${leak}`);
+  if (receipt.exit !== undefined && code === receipt.exit && started && !stopped && !setupFailure && !queueTimedOut) return { verdict: true, receipt };
   if (queueTimedOut) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-queue-timeout", cause: `waited ${receipt.queueSeconds}s for a slot (queue budget ${budgets.queueSeconds}s; ${budgets.basis} at launch)` } };
-  if (stopped) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline",
-    cause: running ? `the publication deadline arrived after ${Math.round((Date.now() - runningAt!) / 1000)}s running (queued ${receipt.queueSeconds ?? 0}s)` : `the publication deadline arrived after ${receipt.queueSeconds ?? 0}s queued` } };
   if (setupFailure) return unavailable(setupFailure);
+  if (stopped) return { verdict: false, retry: false, receipt: { ...receipt, kind: "remote-runner-deadline",
+    cause: runningAt !== undefined ? `the publication deadline arrived after ${Math.round((Date.now() - runningAt) / 1000)}s running (queued ${receipt.queueSeconds ?? 0}s)` : `the publication deadline arrived after ${receipt.queueSeconds ?? 0}s queued` } };
+  if (started && receipt.exit !== undefined) return unavailable(`dg-run exited ${code ?? "on a signal"} but job ${receipt.job} reported exit ${receipt.exit}`);
   if (receipt.exit !== undefined) return unavailable(`the job ended with exit ${receipt.exit} before the command started (${receipt.status})`);
   return unavailable(`dg-run exited ${code ?? "on a signal"} without a result record (last: ${last ?? "no answer"})`, true);
 }
@@ -596,12 +637,14 @@ function readStatus(options: Options, env: NodeJS.ProcessEnv, timeout: number): 
 const runnerStatus = (options: Options, env: NodeJS.ProcessEnv) => readStatus(options, env, 60_000).line;
 
 export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = process.env, cwd = process.cwd(),
-  dependencies: Dependencies = { privacy: (tree, shipment, scanEnv) => privacy(tree, shipment, scanEnv) }): Promise<number> {
+  dependencies: Dependencies = { privacy }): Promise<number> {
   const out = (text: string) => process.stdout.write(text), err = (text: string) => process.stderr.write(text);
   const options = parseArguments(argv);
   const now = dependencies.now ?? Date.now;
   let leftOut: string[] | undefined;
   const finish = (receipt: Receipt, code: number) => {
+    receipt.project = options.project;
+    receipt.request = options.request;
     writeFileSync(options.report, `${JSON.stringify(leftOut ? { ...receipt, leftOut } : receipt)}\n`);
     if (receipt.privacy) err(`gate-runner: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}\n`);
     else if (receipt.cause) err(`gate-runner: no verdict: ${receipt.kind ?? "remote-runner-unavailable"}: ${receipt.cause}\n`);
@@ -612,15 +655,10 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
   const parent = env.TMPDIR || tmpdir();
   removeAbandonedCopies(parent);
   const scratch = mkdtempSync(path.join(parent, "dg-run-step-"));
-  // A stop signal ends this process before any finally block runs.
-  let job: ChildProcess | undefined;
-  const stopped = (signal: NodeJS.Signals) => {
-    job?.kill("SIGINT");
-    rmSync(scratch, { recursive: true, force: true });
-    process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGHUP" ? 1 : 15));
-  };
+  const cancellation = new AbortController();
+  const stopped = (signal: NodeJS.Signals) => cancellation.abort(signal);
   const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
-  for (const signal of signals) process.once(signal, stopped);
+  for (const signal of signals) process.on(signal, stopped);
   try {
     try { writeFileSync(path.join(scratch, COPY_OWNER), JSON.stringify(cpuOwnerIdentity(process.pid))); }
     catch { /* without the record the copy goes with this process or its parent directory */ }
@@ -639,7 +677,8 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
       // this step's ledger move the first launch, never the scan's own work.
       const beforeScan = cpuInheritedWaitMs(env);
       const scanned = await dependencies.privacy(tree, shipment, options.deadline === undefined ? env
-        : { ...env, LLV_GATE_PUSH_DEADLINE: String(options.deadline) });
+        : { ...env, LLV_GATE_PUSH_DEADLINE: String(options.deadline) }, cancellation.signal);
+      if (cancellation.signal.aborted) return NO_VERDICT;
       credit.ms = Math.max(0, cpuInheritedWaitMs(env) - beforeScan);
       if (credit.ms) err(`gate-runner: waited ${credit.ms} ms for privacy admission before the scan (excluded from execution)\n`);
       if (!scanned.ok && !scanned.unfinished) return finish({ attempts: 0, privacy: scanned.line }, PRIVACY_REFUSED);
@@ -669,18 +708,30 @@ export async function main(argv: readonly string[], env: NodeJS.ProcessEnv = pro
     let result!: Attempt;
     for (let attempts = 1; ; attempts++) {
       result = await attempt(options, prepared.copy, { head: prepared.headTree, ...(prepared.baseTree ? { base: prepared.baseTree } : {}) }, env, attempts, out, err, now,
-        credit, dependencies, child => { job = child; });
+        credit, dependencies, cancellation.signal);
+      if (cancellation.signal.aborted) return NO_VERDICT;
       if (result.verdict) return finish(result.receipt, result.receipt.exit!);
       const status = runnerStatus(options, env);
       err(`gate-runner: dg-run attempt ${attempts} had no verdict: ${result.receipt.cause}; ${status}\n`);
       result.receipt.cause = `${result.receipt.cause}; ${status}`;
       if (!result.retry || attempts > options.pauses.length) break;
-      await Bun.sleep(options.pauses[attempts - 1]!);
+      const pause = options.pauses[attempts - 1]!;
+      if (options.deadline !== undefined && now() + pause >= options.deadline + credit.ms) break;
+      await new Promise<void>(resolve => {
+        const resume = () => { clearTimeout(timer); cancellation.signal.removeEventListener("abort", resume); resolve(); };
+        const timer = setTimeout(resume, pause);
+        cancellation.signal.addEventListener("abort", resume, { once: true });
+      });
+      if (cancellation.signal.aborted) return NO_VERDICT;
     }
     return finish(result.receipt, NO_VERDICT);
   } finally {
     for (const signal of signals) process.removeListener(signal, stopped);
     rmSync(scratch, { recursive: true, force: true });
+    if (cancellation.signal.aborted) {
+      const signal = cancellation.signal.reason;
+      process.exit(128 + (signal === "SIGINT" ? 2 : signal === "SIGHUP" ? 1 : 15));
+    }
   }
 }
 
