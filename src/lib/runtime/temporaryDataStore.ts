@@ -25,13 +25,21 @@ export class TemporaryDataStore {
   constructor(readonly filename = statePath("temporary-data.sqlite")) {
     assertRetentionTestPath(filename);
     assertNotOperatorStateUnderTest(path.dirname(filename), "temporary data retention");
-    if (!fs.existsSync(filename)) assertStateStartupMutation(path.dirname(filename), "temporary data retention initialization");
-    fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    const create = !fs.existsSync(filename);
+    if (create) {
+      assertStateStartupMutation(path.dirname(filename), "temporary data retention initialization");
+      fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    }
     const sqlite = process.getBuiltinModule("bun:sqlite") as typeof import("bun:sqlite");
-    this.db = new sqlite.Database(filename, { create: true });
+    this.db = new sqlite.Database(filename, { readwrite: true, create });
     try {
-      temporaryDataIndexes.assertRepairAuthority(this.db, path.dirname(filename));
-      this.db.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL");
+      this.db.exec("PRAGMA busy_timeout=0");
+      const tables = this.db.query<{ n: number }, []>("SELECT count(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('candidates','namespaces','agent_bindings','metadata')").get();
+      const indexes = this.db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type='index'").all();
+      if (tables?.n === 4 && temporaryDataIndexes.ready(new Set(indexes.map(row => row.name)))
+        && this.db.query("SELECT 1 FROM pragma_journal_mode WHERE journal_mode='wal'").get()) return;
+      assertStateStartupMutation(path.dirname(filename), "temporary data retention schema");
+      this.db.exec("PRAGMA journal_mode=WAL");
       this.db.exec(`CREATE TABLE IF NOT EXISTS candidates (
         directory TEXT PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, owner TEXT NOT NULL,
         identity TEXT NOT NULL, adoptedAt REAL NOT NULL, checkedAt REAL NOT NULL, bytes REAL NOT NULL, reason TEXT NOT NULL);

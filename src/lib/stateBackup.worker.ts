@@ -14,6 +14,21 @@ process.stdin.on("end", async () => {
     await runManagedRetirementGuard(request.stateDirectory, request.revision!, request.owner!);
     return;
   }
+  if (request.operation === "state-indexes") {
+    const { statePath } = await import("./configDir");
+    const { initializeStateCollectionsAsync, markStateSqliteCutoverReady } = await import("./state/sqliteStateStore");
+    const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
+    // Map repeated scans only in this short-lived Linux repair process.
+    if (process.platform === "linux" && !process.env.LLV_SQLITE_MMAP_MB) {
+      process.env.LLV_SQLITE_MMAP_MB = "1024";
+      (await import("./sqliteMemoryMap")).enableSqliteMemoryMap();
+    }
+    const filename = statePath("state.sqlite");
+    markStateSqliteCutoverReady(filename);
+    await withStateMutationActivation(() => initializeStateCollectionsAsync(filename, []));
+    process.stdout.write(JSON.stringify({ outcomes: [], stateIndexesFinished: true }) + "\n");
+    return;
+  }
   if (request.operation === "worktree-recovery") {
     const { withStateMutationActivation } = await import("./state/stateMutationBarrier");
     const { runWorktreeRecoveryAtStartup } = await import("./projects/worktreeBackfill");

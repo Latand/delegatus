@@ -19,7 +19,7 @@ import type { Database as BunDatabase, SQLQueryBindings } from "bun:sqlite";
 
 import { yieldToRuntime } from "@/lib/cooperative";
 import { deepFreeze } from "@/lib/deepFreeze";
-import { assertStateStartupMutation } from "@/lib/stateOwnership";
+import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
 import { databaseFileIdentity, DatabaseReplacedError, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { recordBlockingWait, type BlockingWaitCorrelation } from "@/lib/blockingWaits";
 import { normalizeProjectOwnership, type HeldDelivery, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -2198,7 +2198,9 @@ export class SqliteAgentRegistryStore {
   }
 
   constructor(readonly filename: string, private readonly options: SqliteRegistryStoreOptions) {
-    fs.mkdirSync(path.dirname(filename), { recursive: true, mode: 0o700 });
+    const directory = path.dirname(filename);
+    const restricted = !options.readOnly && !options.existingWriter && !mayRunStateStartupMutation(directory);
+    if (restricted && !fs.existsSync(filename)) assertStateStartupMutation(directory, "agent registry creation");
     const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
     if (!sqlite) throw new Error("SQLite registry modes require the Bun runtime");
     const { Database } = sqlite;
@@ -2217,15 +2219,38 @@ export class SqliteAgentRegistryStore {
     this.onRowPayloadParse = options.onRowPayloadParse;
     this.onRevisionQuery = options.onRevisionQuery;
     this.mcpGrantPolicy = options.mcpGrantPolicy;
-    if (options.readOnly || options.existingWriter) {
+    if (options.readOnly || options.existingWriter || restricted) {
+      // Use the existing-file writer for non-owners. Validate each new
+      // handle, including one rebound after a fallback restore.
+      const writable = options.existingWriter || restricted;
       /* Bound to the file at its name like the writer below, so a preview
          held across a fallback restore reads the registry that now carries it. */
       this.db = openCurrentDatabase(filename, () => {
-        const db = observeSqlite(new Database(filename, options.existingWriter
+        const db = observeSqlite(new Database(filename, writable
           ? { readwrite: true, create: false, strict: true }
           : { readonly: true, strict: true }), "registry");
         db.exec("PRAGMA busy_timeout = 0");
-        if (options.existingWriter) {
+        if (restricted) {
+          try {
+            const names = new Set(db.query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type IN ('table','index')").all().map(row => row.name));
+            const meta = (key: string) => names.has("registry_meta")
+              ? db.query<{ value: string }, [string]>("SELECT value FROM registry_meta WHERE key=?").get(key)?.value : undefined;
+            const full = options.allowArchiveMigration !== false;
+            const required = [registryRowIndexes, registryLookupIndexes(full), registryLivenessIndexes,
+              registryConversationPathIndexes, registryInventoryIndexes, registryFailureRepairIndexes];
+            if (names.has("registry_generation_identities")) required.push(registryGenerationIndexes);
+            if (names.has("registry_caller_roots")) required.push(registryCallerIndexes);
+            if (meta("termination_projection_version") === "4") required.push(registryTerminationIndexes);
+            if (meta("native_caller_artifacts_revision") === NATIVE_CALLER_ARTIFACTS_REVISION) required.push(nativeCallerIndexes);
+            if (full) required.push(registryLaunchSetupIndexes, registryEvidenceIndexes, registryArchiveCwdIndexes,
+              registryCallerIndexes, registryGenerationIndexes, registryTerminationIndexes, nativeCallerIndexes);
+            if (!required.every(group => group.ready(names)) || (full && !registryArchiveSchemaInstalled(db, Database))) {
+              assertStateStartupMutation(directory, "agent registry schema");
+            }
+            applySqliteMemoryMap(db);
+          } catch (error) { db.close(); throw error; }
+        }
+        if (writable) {
           db.exec("PRAGMA synchronous = FULL");
           db.exec("PRAGMA foreign_keys = ON");
           return observeRegistryWriter(db, filename);
@@ -2247,6 +2272,7 @@ export class SqliteAgentRegistryStore {
         return;
       } catch (error) { this.db.close(); throw error; }
     }
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
     /* Bound to the file at its name: a registry the activation fallback
        replaced is reopened, never written through the moved handle. */
     this.db = openCurrentDatabase(filename, () => {

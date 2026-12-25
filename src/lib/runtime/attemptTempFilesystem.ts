@@ -1274,12 +1274,12 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
     if (attemptTempRemaining(until - performance.now()) <= 0) throw new AttemptTempBudgetDeferred("attempt protection snapshot budget exceeded");
   };
   let inventory = AttemptProtectionInventory.exists(directory, original) || directory !== original && AttemptProtectionInventory.exists(original)
-    ? new AttemptProtectionInventory(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget) : undefined;
+    ? AttemptProtectionInventory.forSweep(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget) : undefined;
   let checkpointed = inventory !== undefined;
   const checkpoint = () => {
     if (!inventory) {
       checkpointed = true;
-        inventory = new AttemptProtectionInventory(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget);
+      inventory = AttemptProtectionInventory.forSweep(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget);
       inventory.seed(directories, readableDirectories, markerFiles, pending);
     }
   };

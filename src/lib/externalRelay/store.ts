@@ -3,6 +3,7 @@ import { yieldToRuntime } from "@/lib/cooperative";
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { statePath } from "@/lib/configDir";
 import { procBackend } from "@/lib/proc";
 import type { ExternalRelayAnswer, ExternalRelayCompletion, ExternalRelayOwner, ExternalRelayTarget } from "./protocol";
@@ -235,15 +236,31 @@ function ledgerIdentity(filename: string): string {
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(":");
 }
 
-function custodyDatabase(file: string, readonly = false): Database {
+function custodyDatabase(file: string, readonly = false, create = true): Database {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) throw new Error("Relay custody requires Bun SQLite");
-  return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create: true });
+  return new sqlite.Database(file, readonly ? { readonly: true } : { readwrite: true, create });
+}
+
+const custodyIndexes = declaredIndexes(["CREATE INDEX IF NOT EXISTS by_conversation ON custody(conversation)"]);
+
+// A full publication replaces the projection. Incremental writers retain it,
+// so repair the matching file itself before starting relay controllers.
+export function prepareRelayCustodyIndex(): void {
+  const ledger = externalRelayFile("runs");
+  const file = ledger + ".custody.sqlite";
+  if (!fs.existsSync(ledger) || !fs.existsSync(file)) return;
+  const db = custodyDatabase(file, false, false);
+  try {
+    if (db.query("SELECT 1 FROM source WHERE identity=?").get(ledgerIdentity(ledger))) {
+      custodyIndexes.install(db, path.dirname(file));
+    }
+  } finally { db.close(); }
 }
 
 const custodySchema = `CREATE TABLE source(identity TEXT NOT NULL);
   CREATE TABLE custody(request TEXT PRIMARY KEY, conversation TEXT NOT NULL, entry TEXT NOT NULL);
-  CREATE INDEX by_conversation ON custody(conversation)`;
+  ${custodyIndexes.statements.join(";")}`;
 
 type CustodyChange = { requestId: string; run?: RunRecord };
 

@@ -426,12 +426,26 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
       try { await store.open(filename); } catch { /* explicit refusal */ }
       expect(indexes(filename).some(row => row.name === index.name), index.name).toBe(false);
       expect(data(filename)).toBe(before);
-      if (store.name === "temporary-data") {
+      if (store.name === "temporary-data" || store.name === "attempt-protection") {
         process.env.LLV_STATE_OWNER = "tool";
         await expect(store.open(filename)).rejects.toBeInstanceOf(StateStartupMutationRefused);
+        if (store.name === "attempt-protection") {
+          const { AttemptProtectionInventory } = await import("@/lib/runtime/attemptProtectionInventory");
+          expect(() => AttemptProtectionInventory.forSweep(directory, "fixture", directory, () => {})).toThrow(StateStartupMutationRefused);
+        }
+        expect(indexes(filename).some(row => row.name === index.name)).toBe(false);
         expect(data(filename)).toBe(before);
       }
-      process.env.LLV_STATE_OWNER = store.name === "attempt-protection" ? "tool" : "viewer";
+      process.env.LLV_STATE_OWNER = "viewer";
+      if (store.name === "attempt-protection") {
+        const { prepareAttemptProtectionInventories, AttemptProtectionInventory } = await import("@/lib/runtime/attemptProtectionInventory");
+        await prepareAttemptProtectionInventories();
+        expect(indexes(filename)).toEqual(declared);
+        process.env.LLV_STATE_OWNER = "tool";
+        const traversal = AttemptProtectionInventory.forSweep(directory, "fixture", directory, () => {});
+        try { expect(traversal.pending()).toBe(directory); } finally { traversal.close(); }
+        process.env.LLV_STATE_OWNER = "viewer";
+      }
       await store.open(filename);
       expect(indexes(filename).find(row => row.name === index.name)).toEqual(index);
     }
@@ -444,26 +458,169 @@ test.each(otherStores)("$name fences every missing index in operator-shaped stat
   }
 });
 
-test("publishing the relay ledger replaces its custody index even after index loss", async () => {
-  const { externalRelayFile, writeRelayFile } = await import("@/lib/externalRelay/store");
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "relay-index-"));
-  const previous = process.env.LLV_STATE_DIR;
-  process.env.LLV_STATE_DIR = root;
+function operatorFixture() {
+  const sandbox = ownershipSandbox();
+  const directory = path.join(sandbox.home, ".config", "delegatus", "state");
+  fs.mkdirSync(directory, { recursive: true });
+  const run = (owner: string, source: string, expected = 0) => {
+    const child = Bun.spawnSync({
+      cmd: [process.execPath, "--preload", OWNERSHIP_PRELOAD, "-e", `
+        try { ${source} } catch (error) {
+          if (error.name !== "StateStartupMutationRefused") throw error;
+          process.exit(7);
+        }`],
+      cwd: path.resolve(import.meta.dir, "../../.."),
+      env: { ...sandbox.environment(), LLV_STATE_DIR: directory, LLV_STATE_OWNER: owner }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(expected);
+    return child.stdout.toString().trim();
+  };
+  return { directory, run, release: sandbox.release };
+}
+
+function versions(db: Database) {
+  return [db.query("PRAGMA schema_version").get(), db.query("PRAGMA data_version").get()];
+}
+
+test("a peer completes task list repair before writer admission", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "peer-index-"));
+  const file = path.join(root, "state.sqlite");
+  const open = () => initializeStateCollections(file, [{ collection: "fixture", schemaVersion: 1, migrationId: "fixture",
+    key: (row: { id: string }) => row.id, loadRecords: () => [] }]);
+  const exec = Database.prototype.exec;
   try {
-    const ledger = externalRelayFile("runs");
-    const file = ledger + ".custody.sqlite";
-    const publish = () => writeRelayFile(ledger, { v: 1, runs: [] });
-    publish();
+    open();
+    using observer = new Database(file);
+    observer.exec("DROP INDEX state_rows_task_list_v1");
+    let peer: ReturnType<typeof versions> | undefined;
+    let entered = false, builds = 0;
+    Database.prototype.exec = function (this: Database, sql: string) {
+      if (this.filename === file) {
+        if (sql === "BEGIN IMMEDIATE" && !entered) {
+          entered = true;
+          open();
+          peer = versions(observer);
+        }
+        if (/CREATE INDEX IF NOT EXISTS state_rows_task_list_v1 /.test(sql)) builds++;
+      }
+      return exec.call(this, sql);
+    };
+    open();
+    expect(builds).toBe(1);
+    expect(versions(observer)).toEqual(peer);
+  } finally { Database.prototype.exec = exec; fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("relay startup repairs the current projection in place before incremental writes", () => {
+  const { directory, run, release } = operatorFixture();
+  const source = `
+    const { externalRelayFile, writeRelayFile, prepareRelayCustodyIndex, custodyForConversation } = await import("./src/lib/externalRelay/store");
+    const file = externalRelayFile("runs");
+    const record = {requestId:"fixture",relayId:"relay",targetId:"target",conversationId:"conversation",ownerTurn:{entry:"fixture"}};
+    const read = () => console.log(custodyForConversation("conversation").length);
+  `;
+  try {
+    run("viewer", source + "writeRelayFile(file,{v:1,runs:[record]})");
+    const ledger = path.join(directory, "external-relay/runs.json"), file = ledger + ".custody.sqlite";
+    const original = [fs.statSync(ledger).ino, fs.statSync(file).ino, fs.readFileSync(ledger,"utf8"), data(file)];
     const declared = indexes(file);
     expect(declared.map(index => index.name)).toEqual(["by_conversation"]);
-    const db = new Database(file);
-    try { db.exec("DROP INDEX by_conversation"); } finally { db.close(); }
-    publish();
+    using observer = new Database(file);
+    observer.exec("DROP INDEX by_conversation");
+    const before = versions(observer);
+    expect(run("mcp", source + "read()")).toBe("1");
+    run("mcp", source + "prepareRelayCustodyIndex()", 7);
+    expect(versions(observer)).toEqual(before);
+    run("viewer", source + "prepareRelayCustodyIndex()");
+    const repaired = versions(observer);
     expect(indexes(file)).toEqual(declared);
-  } finally {
-    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
-    fs.rmSync(root, { recursive: true, force: true });
-  }
+    run("viewer", source + "prepareRelayCustodyIndex()");
+    expect(versions(observer)).toEqual(repaired);
+    expect([fs.statSync(ledger).ino, fs.statSync(file).ino, fs.readFileSync(ledger,"utf8"), data(file)]).toEqual(original);
+    expect(run("viewer", source + 'writeRelayFile(file,{v:1,runs:[]},{requestId:"fixture"});read()')).toBe("0");
+    expect(indexes(file)).toEqual(declared);
+    expect(fs.statSync(file).ino).toBe(original[1]);
+  } finally { release(); }
+});
+
+test("temporary data requires startup authority for missing tables and journal mode", () => {
+  const { directory, run, release } = operatorFixture();
+  const open = 'const {TemporaryDataStore}=await import("./src/lib/runtime/temporaryDataStore"); new TemporaryDataStore().close()';
+  try {
+    run("viewer", open);
+    const file = path.join(directory, "temporary-data.sqlite");
+    using observer = new Database(file);
+    for (const sql of ["DROP TABLE metadata", "PRAGMA journal_mode=DELETE"]) {
+      observer.exec(sql);
+      const before = versions(observer);
+      for (const owner of ["mcp", "tool"]) run(owner, open, 7);
+      expect(versions(observer)).toEqual(before);
+      const mode = () => observer.query("PRAGMA journal_mode").get();
+      expect(mode()).toEqual({journal_mode: sql.startsWith("DROP") ? "wal" : "delete"});
+      run("viewer", open);
+      expect(mode()).toEqual({journal_mode:"wal"});
+      expect(observer.query("SELECT * FROM metadata").all()).toEqual([]);
+      run("tool", open);
+    }
+  } finally { release(); }
+});
+
+test("journal opens preserve current holds and fence stale holds and restored files", () => {
+  const { directory, run, release } = operatorFixture();
+  const source = `
+    const { RuntimeJournal } = await import("./src/runtime-host/journal");
+    const file = process.env.LLV_STATE_DIR+"/journal.sqlite";
+    const options = {structuredHosts:true, now:()=>0};
+  `;
+  const open = source + "(await RuntimeJournal.open(file,options)).close()";
+  const direct = source + "new RuntimeJournal(file,options).close()";
+  try {
+    for (const probe of [open, direct]) run("mcp", probe, 7);
+    expect(fs.readdirSync(directory)).toEqual([]);
+    run("runtime-host", source + `
+      const {Database}=await import("bun:sqlite");
+      const {SessionHostMetadata}=await import("./src/runtime-host/journalSessionMetadata");
+      const {parseRuntimeCommand}=await import("./src/lib/runtime/commands");
+      const journal=await RuntimeJournal.open(file,options);
+      using db=new Database(file);
+      new SessionHostMetadata(db).step();
+      const conversationId="conversation_compacted";
+      journal.append({scope:"session:"+conversationId,kind:"session-status",payload:{conversationId,sessionKey:{engine:"codex",sessionId:"thread-compacted"},hostKind:"codex-app-server",host:"hosted",turn:"running",activeTurnId:"active-a",accountId:"account-a",capabilities:{steer:true,structuredAttention:true,nativeQueue:true}}});
+      journal.executeOperation(parseRuntimeCommand("send",{conversationId,operationId:"op-mapped",idempotencyKey:"key-op-mapped",text:"message",policy:"queue"}));
+      journal.close();
+    `);
+    const file = path.join(directory, "journal.sqlite");
+    const restored = path.join(directory, "restored.sqlite");
+    using db = new Database(file);
+    const holds = () => db.query("SELECT * FROM native_queue_operation_holds").all();
+    const expected = holds();
+    expect(expected).toHaveLength(1);
+    const before = versions(db);
+    for (const owner of ["runtime-host","mcp"]) {
+      run(owner, open);
+      expect(versions(db)).toEqual(before);
+    }
+    db.exec("UPDATE native_queue_operation_holds SET entry_id='stale'");
+    const stale = versions(db);
+    run("mcp", open, 7);
+    expect(versions(db)).toEqual(stale);
+    expect(holds()).not.toEqual(expected);
+    run("runtime-host", open);
+    expect(holds()).toEqual(expected);
+    const declared = indexes(file);
+    db.exec("DROP INDEX native_queue_conversation");
+    db.query("VACUUM INTO ?").run(restored);
+    const snapshot = () => [fs.readdirSync(directory).sort(), fs.readFileSync(restored), indexes(restored), data(restored)];
+    const original = snapshot();
+    const restore = open.replace("journal.sqlite", "restored.sqlite");
+    for (const probe of [restore, direct.replace("journal.sqlite", "restored.sqlite")]) {
+      run("mcp", probe, 7);
+      expect(snapshot()).toEqual(original);
+    }
+    run("runtime-host", restore);
+    expect(indexes(restored)).toEqual(declared);
+    expect(data(restored)).toEqual(original[3]);
+  } finally { release(); }
 });
 
 test("every persistent index declaration has a reopen fixture", () => {
@@ -636,6 +793,10 @@ test("restricted registry opens refuse required repairs and leave migrations to 
     env: { ...sandbox.environment(), LLV_STATE_DIR: directory, LLV_STATE_OWNER: owner }, stdout: "pipe", stderr: "pipe",
   });
   try {
+    const absent = run("mcp", "restricted");
+    expect(absent.exitCode).toBe(7);
+    expect(absent.stderr.toString()).toContain("StateStartupMutationRefused");
+    expect(fs.existsSync(filename)).toBe(false);
     const seeded = run("viewer", "full");
     expect(seeded.exitCode, seeded.stderr.toString()).toBe(0);
     // A restricted connection skips archive and launch migrations. Exercise
@@ -658,6 +819,11 @@ test("restricted registry opens refuse required repairs and leave migrations to 
     for (const index of declared) {
       const db = new Database(filename);
       try { db.exec(`DROP INDEX "${index.name}"`); } finally { db.close(); }
+      if (index.name === "registry_caller_native_host_artifact") {
+        using restore = new Database(filename);
+        restore.exec("PRAGMA journal_mode=DELETE");
+      }
+      const bytes = index.name === "registry_caller_native_host_artifact" ? fs.readFileSync(filename) : undefined;
       const missing = data(filename);
       const deferred = index.name.startsWith("registry_archive_") || migrationOnly.has(index.name);
       if (deferred) {
@@ -671,6 +837,7 @@ test("restricted registry opens refuse required repairs and leave migrations to 
       expect(refused.stderr.toString()).toContain("StateStartupMutationRefused");
       expect(indexes(filename).some(row => row.name === index.name), index.name).toBe(false);
       expect(data(filename)).toBe(missing);
+      if (bytes) expect(fs.readFileSync(filename)).toEqual(bytes);
       const repaired = run("viewer", "full");
       expect(repaired.exitCode, repaired.stderr.toString()).toBe(0);
       expect(indexes(filename).find(row => row.name === index.name)).toEqual(index);
@@ -686,10 +853,16 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "index-startup-"));
   const seed = path.join(root, "seed.sqlite");
   const specs = [{ collection: "tasks", schemaVersion: 1, migrationId: "fixture", key: (row: { id: string }) => row.id, loadRecords: () => [] }];
-  const source = `import { initializeStateCollections } from "./src/lib/state/sqliteStateStore";
+  const source = `import { initializeStateCollectionsAsync } from "./src/lib/state/sqliteStateStore";
+    import { prepareStateIndexesAtStartup } from "./src/lib/viewerInstrumentation";
     const start=performance.now();
-    initializeStateCollections(process.argv[1], [{collection:"tasks",schemaVersion:1,migrationId:"fixture",key:r=>r.id,loadRecords:()=>[]}]);
-    console.log(JSON.stringify({ms:performance.now()-start}));`;
+    let last=start, maxGap=0, ticks=0;
+    const tick=()=>{const now=performance.now();maxGap=Math.max(maxGap,now-last);last=now;ticks++};
+    const timer=setInterval(tick,10);
+    await prepareStateIndexesAtStartup(process.env.LLV_STATE_DIR);
+    await initializeStateCollectionsAsync(process.argv[1], [{collection:"tasks",schemaVersion:1,migrationId:"fixture",key:r=>r.id,loadRecords:()=>[]}]);
+    clearInterval(timer);tick();
+    console.log(JSON.stringify({ms:performance.now()-start,maxGap,ticks}));`;
   try {
     initializeStateCollections(seed, specs);
     const db = new Database(seed);
@@ -723,11 +896,13 @@ test.skipIf(process.env.LLV_INDEX_REPAIR_BENCHMARK !== "1")("index repair startu
 function measureStartup(root: string, seed: string, source: string, selected?: readonly string[]) {
   const declared = indexes(seed);
   const dropped = selected ? declared.filter(index => selected.includes(index.name)) : declared;
-  const samples: { completeMs: number; repairedMs: number }[] = [];
+  const samples: { completeMs: number; repairedMs: number; maxGap?: number; ticks?: number }[] = [];
   for (let round = 0; round < 3; round++) {
     const times: number[] = [];
+    let loop = {};
     for (const repair of [false, true]) {
-      const file = path.join(root, `sample-${round}-${repair}.sqlite`);
+      const directory = fs.mkdtempSync(path.join(root, "sample-"));
+      const file = path.join(directory, "state.sqlite");
       fs.copyFileSync(seed, file);
       if (repair) {
         const db = new Database(file);
@@ -737,13 +912,20 @@ function measureStartup(root: string, seed: string, source: string, selected?: r
         } finally { db.close(); }
       }
       const child = Bun.spawnSync({cmd:[process.execPath,"-e",source,file],cwd:path.resolve(import.meta.dir,"../../.."),
-        env:{...process.env,LLV_STATE_DIR:root,LLV_VIEWER_CONTROL_URL:"http://127.0.0.1:1"},stdout:"pipe",stderr:"pipe"});
+        env:{...process.env,LLV_STATE_DIR:directory,LLV_VIEWER_CONTROL_URL:"http://127.0.0.1:1"},stdout:"pipe",stderr:"pipe"});
       expect(child.exitCode,child.stderr.toString()).toBe(0);
-      times.push((JSON.parse(child.stdout.toString()) as {ms:number}).ms);
+      const result = JSON.parse(child.stdout.toString()) as {ms:number; maxGap?:number; ticks?:number};
+      times.push(result.ms);
+      if (repair && result.maxGap !== undefined) {
+        loop = {maxGap:result.maxGap,ticks:result.ticks};
+        expect(result.ticks).toBeGreaterThan(1);
+        expect(result.maxGap).toBeLessThan(1000);
+        expect(result.ms).toBeLessThan(30_000);
+      }
       expect(indexes(file)).toEqual(declared);
-      fs.unlinkSync(file);
+      fs.rmSync(directory, {recursive:true,force:true});
     }
-    samples.push({completeMs:times[0]!,repairedMs:times[1]!});
+    samples.push({completeMs:times[0]!,repairedMs:times[1]!,...loop});
   }
   return {indexes:dropped.length,samples};
 }
