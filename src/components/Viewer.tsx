@@ -318,7 +318,7 @@ function ViewerApp() {
   /* The link that has waited long enough to be announced, held by identity: a
      new link starts its own wait. */
   const [pendingNoticeFor, setPendingNoticeFor] = useState<ConversationHash | null>(null);
-  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
+  const { systemHealth, files: polledFiles, pinOverlayPaths, requestScope, projectCatalog: polledProjectCatalog, projectAliases, projectDisplayNames: polledProjectDisplayNames, crownedProjects: serverCrownedProjects, archivedProjects: serverArchivedProjects, projectCwds, flows: polledFlows, pipelines: polledPipelines, pipelinesError, workflows, tasks: polledTasks, boardWindow, seatDecisions, secretRequestNotices, conversationAliases, launchRoutes, workLinks, loaded, cached = false, restored = false, scopeCertified, catalogFailures, failingSince, lastSuccessAt } = useFiles(project, filesRequestPin(pendingHash, retainedCatalogPin(catalogPin), wantsHashPin));
   /* A dismissal is drawn the moment a card's Dismiss is clicked: layered over
      the polled rows here, the one place they are read, so the cards, the
      phone's ⚠ count and the queue stop flagging it in the same frame
@@ -1921,7 +1921,8 @@ function ViewerApp() {
   ) : null;
 
   const shell = (
-    <div className="flex h-full">
+    /* `data-saved-board`: the rows below are the browser's saved board (src/lib/client/phoneOpen.ts). */
+    <div className="flex h-full" data-saved-board={restored ? "" : undefined}>
       {isMobile ? null : shellNotices}
       {isMobile || railHidden ? null : (
         <ProjectRail onHide={toggleRail} files={files} projectCatalog={railCatalog} projectDisplayNames={projectDisplayNames} pipelines={pipelines} workflows={workflows} archivedProjects={archivedProjects} crownedProjects={crownedProjects} selected={project} now={clock} needsYouCounts={needsYouByProject} loaded={loaded} catalogFailures={catalogFailures} onSelect={selectProject} onToggleCrown={toggleCrown} onCreateProject={createProject} workspace={workspaceState} actions={projectRowActions} projectCwds={projectCwds} system={railSystem} />

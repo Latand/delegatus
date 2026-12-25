@@ -82,6 +82,8 @@ const { receipts } = await import("./mobile/MobileReceipt");
 const { getMobileNav, resetMobileNavForTests } = await import("./mobile/mobileNav");
 const { resetPhoneKanbanPlaces } = await import("./mobile/phoneKanbanPlace");
 const { resetOrchestratorSeatCacheForTests } = await import("./orchestrator/useOrchestratorSeat");
+const { memoryFilesSnapshotStore } = await import("@/lib/client/filesSnapshotStore");
+const { PHONE_OPEN_PATH, watchPhoneOpen } = await import("@/lib/client/phoneOpen");
 const { transcriptFocusHash } = await import("./search/GlobalSearch");
 
 const NOW = Math.floor(Date.now() / 1000);
@@ -290,6 +292,43 @@ const FEED = "[data-feed-state], [data-feed-key]";
 const inlineConversation = (host: HTMLElement) =>
   host.querySelector("[data-kanban-reader], [data-reader-slot], [data-kanban-board]")
   ?? [...host.querySelectorAll("[data-phone-card]")].find((card) => card.querySelector(`${FEED}, [data-mobile2-conversation]`));
+
+test("a phone open is reported as saved while the browser's own board stands, and as the server's once the list replaced it", async () => {
+  const { setTeamViewForTests } = await import("@/components/team/teamClient");
+  const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+  const box = dom.HTMLElement.prototype.getBoundingClientRect;
+  const answer = globalThis.fetch;
+  const reports: Array<{ saved: boolean }> = [];
+  let release = () => {};
+  const list = new Promise<void>((resolve) => { release = resolve; });
+  const saved = await (await answer("/api/files")).text();
+  globalThis.fetch = (async (input: string, init?: RequestInit) => {
+    if (input === PHONE_OPEN_PATH) { reports.push(JSON.parse(String(init?.body)) as { saved: boolean }); return Response.json({ recorded: true }); }
+    if (String(input).startsWith("/api/files")) await list;
+    return answer(input, init);
+  }) as unknown as typeof fetch;
+  dom.HTMLElement.prototype.getBoundingClientRect = (() => ({ left: 0, top: 0, width: 300, height: 100, right: 300, bottom: 100, x: 0, y: 0 })) as unknown as typeof box;
+  try {
+    setTeamViewForTests({ mode: "solo", me: null, members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
+    setWorkspacesForTests({ mode: "solo" });
+    resetFilesClientCacheForTests(memoryFilesSnapshotStore({ authority: { owner: "solo", signature: "solo" }, version: 1, savedAt: Date.now() - 60_000, etag: '"saved"', text: saved }));
+    watchPhoneOpen();
+    const host = await mountOverview();
+    await until(() => reports.length === 1);
+    expect(reports.map((report) => report.saved)).toEqual([true]);
+    expect(cardTitled(host, "Reconcile the ledger export")).toBeTruthy();
+
+    // The same page as an open of its own, now on the server's list.
+    watchPhoneOpen();
+    release();
+    await until(() => reports.length === 2);
+    expect(reports.map((report) => report.saved)).toEqual([true, false]);
+  } finally {
+    release();
+    dom.HTMLElement.prototype.getBoundingClientRect = box;
+    await act(async () => { setTeamViewForTests(null); setWorkspacesForTests(null); });
+  }
+});
 
 test("on the phone the Overview is the phone kanban over every project, each card naming its project", async () => {
   const host = await mountOverview();
@@ -555,7 +594,7 @@ test("a conversation's link to an older task reads its record and opens the task
     await act(async () => {
       setTeamViewForTests({ mode: "team", me: { id: "member-a", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
         members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
-      setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
+      setWorkspacesForTests({ mode: "team", reader: { id: "member-a", role: "member" }, canManage: false, workspaces: [{ id: "workspace-a", name: "Workspace", color: "sky", createdAt: iso(7_200), projects: [LEDGER, MESH] }] });
     });
     expect(readBoardAuthority()).not.toBe(reader);
     await until(() => !notice());

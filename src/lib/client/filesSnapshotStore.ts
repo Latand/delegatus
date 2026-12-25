@@ -29,6 +29,45 @@ const DB_NAME = "delegatus-boot";
 const STORE = "snapshot";
 const KEY = "files";
 
+type EarlyWindow = { __llvEarlyRecord?: Promise<unknown> };
+/** Part of the page head's script (`earlyReader.ts`): the record is some 10 MB,
+    so the browser fetches it from its disk while the scripts download. It stays
+    in memory; the application's first `read()` takes it and applies every check
+    below. With no database yet the open is undone, so the application creates
+    it as before. Any failure answers undefined and the application reads. */
+export const EARLY_RECORD_BOOT_SCRIPT = `if(window.indexedDB)window.__llvEarlyRecord=new Promise(function(y){try{
+var o=indexedDB.open(${JSON.stringify(DB_NAME)},1);o.onupgradeneeded=function(){o.transaction.abort()};o.onerror=o.onblocked=function(){y()};
+o.onsuccess=function(){var b=o.result,e=function(){y();b.close()};try{var g=b.transaction(${JSON.stringify(STORE)}).objectStore(${JSON.stringify(STORE)}).get(${JSON.stringify(KEY)});
+g.onsuccess=function(){y(g.result);b.close()};g.onerror=e}catch(x){e()}}}catch(x){y()}});`;
+/** How long the application's first read waits for the document's before it
+    also reads for itself. Less than a restore may take (`RESTORE_WAIT_MS` in
+    `src/hooks/useFiles.ts`), so a healthy disk still answers within that. */
+export const EARLY_RECORD_WAIT_MS = 500;
+function takeEarlyRecord(): Promise<unknown> | undefined {
+  const holder = globalThis.window as unknown as EarlyWindow | undefined;
+  const held = holder?.__llvEarlyRecord;
+  if (held) delete holder!.__llvEarlyRecord;
+  return held;
+}
+
+/** The document's record, or the application's own read when that one failed or
+    stays silent. Whichever has a record first answers, once. */
+function firstRecord(early: Promise<unknown>, own: () => Promise<unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let asked = false;
+    const ask = () => {
+      if (asked) return;
+      asked = true;
+      own().then(resolve, reject);
+    };
+    const timer = setTimeout(ask, EARLY_RECORD_WAIT_MS);
+    early.catch(() => undefined).then((record) => {
+      clearTimeout(timer);
+      if (record) resolve(record); else ask();
+    });
+  });
+}
+
 export const CREATION_RECEIPT_LIMIT = 8;
 export const CREATION_LOCATORS_MAX_BYTES = 64 * 1024;
 export interface CreationLocator {
@@ -140,7 +179,9 @@ export function indexedDbFilesSnapshotStore(): FilesSnapshotStore | null {
   return {
     async read() {
       try {
-        const record = await run("readonly", (store) => store.get(KEY) as IDBRequest<unknown>);
+        const own = () => run("readonly", (store) => store.get(KEY) as IDBRequest<unknown>);
+        const early = takeEarlyRecord();
+        const record = await (early ? firstRecord(early, own) : own());
         if (usableSnapshot(record, Date.now())) return record;
         const creations = (record as FilesSnapshotRecord | null)?.creations;
         return usableCreationLocators(creations) ? { version: FILES_SNAPSHOT_VERSION, savedAt: Date.now(), text: "", etag: "", creations } : null;
