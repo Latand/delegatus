@@ -230,9 +230,10 @@ import { mergeOnReviewEnabled } from "@/lib/projects/settings";
 import { ensurePipelineForTask, isTaskSpawnPipelineParams, type TaskPipelineSpawnParams, type TaskSpawnPipelineParams } from "./taskBinding";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
 import { MAX_DECISION_ANSWER_CHARS, PIPELINE_CONTROLLER_ROLE } from "./types";
+import { indexMergeSuccessors, mergeWithdrawalReason } from "./mergeSuccessor";
 import { lanePullRequest, mergeAdmission, mergeEligible, nudgeAutoMerge } from "@/lib/forge/autoMerge";
 import { forgeCacheView, nudgeForgeSweep } from "@/lib/forge/cache";
-import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
+import { cachedKindOf, canonicalRepository, indexMergeHolds, pipelineRepository, recordedLanePullRequest } from "@/lib/forge/resolve";
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
@@ -19001,6 +19002,9 @@ async function admitPipelineFromRequest(
   const task = typeof req.task === "string" ? req.task.trim() : "";
   if (!task) violations.push({ field: "task", message: "task is required", expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
   else if (task.length > MAX_TASK_LENGTH) violations.push({ field: "task", message: `task exceeds ${MAX_TASK_LENGTH} characters`, expected: `non-empty string up to ${MAX_TASK_LENGTH} characters` });
+  if (req.mergeHold !== undefined && typeof req.mergeHold !== "boolean") {
+    violations.push({ field: "mergeHold", message: "mergeHold must be a boolean", expected: "boolean" });
+  }
   if (req.prTitle !== undefined && (typeof req.prTitle !== "string" || !req.prTitle.trim() || req.prTitle.length > 120 || /[\r\n]/.test(req.prTitle))) {
     violations.push({ field: "prTitle", message: "prTitle must be one non-empty line up to 120 characters", expected: "English publication title" });
   }
@@ -19175,7 +19179,8 @@ async function admitPipelineFromRequest(
   const inventedTasks = declaredTasks.filter(task => task.proactive && !proactiveCandidateDecision(task).adopted);
   if (inventedTasks.length && !options.creationRequest) {
     const key = `proactive:${inventedTasks.map(task => task.id).sort().join(":")}`;
-    options = { ...options, creationRequest: { key, digest: crypto.createHash("sha256").update(JSON.stringify({ task, spec, stages: normalized.stages, taskIds })).digest("hex") } };
+    const intent = { task, spec, stages: normalized.stages, taskIds, ...(req.mergeHold ? { mergeHold: true } : {}) };
+    options = { ...options, creationRequest: { key, digest: crypto.createHash("sha256").update(JSON.stringify(intent)).digest("hex") } };
   }
   const pipeline = buildPipeline({
     taskClass: req.taskClass !== undefined ? taskClass.data : (() => {
@@ -19203,6 +19208,7 @@ async function admitPipelineFromRequest(
     ...(req.publication === "internal" || req.publication === "remote-branch" ? { publication: req.publication } : {}),
   });
   if (req.requirePublicationRetryGrant) pipeline.publicationRetryGate = {};
+  if (req.mergeHold) pipeline.mergeHeldBy = options.briefer?.kind === "operator" ? "operator" : "creator";
   const workspace = resolveWorkspace();
   if (workspace && !workspacePrincipalAllows(workspace, project)) return { error: "workspace access denied", code: "workspace_forbidden", status: 403 };
   if (workspace) pipeline.workspace = workspace;
@@ -20689,7 +20695,7 @@ async function applyPipelinePatch(
   if (hasRetiredStage([req.stage])) return STAGE_RETIREMENT;
   // A retained definition can be read/previewed/converted, never restarted or copied back into execution.
   const legacyAction = (pipeline: Pipeline | null) => hasRetiredStage(pipeline?.stages)
-    && !["preview-legacy-review", "convert-legacy-review", "revert-legacy-review", "remove-stage", "attach-link", "detach-link"].includes(req.action);
+    && !["preview-legacy-review", "convert-legacy-review", "revert-legacy-review", "remove-stage", "attach-link", "detach-link", "set-merge-hold"].includes(req.action);
   if (req.action !== "close" && legacyAction(await withViewerOperation("pipelines.revalidate", () => waitForStateLock("pipelines.retired-definition", () => findPipelineRecord(id))))) return STAGE_RETIREMENT;
   let draftRepository: string | undefined;
   if (req.action === "update-draft" && typeof req.repoDir === "string" && req.repoDir.trim()) {
@@ -21223,6 +21229,47 @@ async function applyPipelinePatch(
       const result = continueReview(pipeline, req, actor);
       if (result.pipeline && !result.replayed) await persist();
       return result;
+    }
+    if (req.action === "set-merge-hold") {
+      const guardShape = stageGuardShapeError(req);
+      if (guardShape) return guardShape;
+      if (typeof req.mergeHold !== "boolean") return { error: "set-merge-hold requires a boolean mergeHold", status: 400 };
+      if (!mayAnswerPipelineDecision(pipeline, actor, "decision")) {
+        return { error: "only the lane creator, current project seat or operator can change the merge hold", status: 403 };
+      }
+      if (req.mergeHold === Boolean(pipeline.mergeHeldBy)) return { pipeline };
+      const merge = pipeline.merge;
+      if (req.mergeHold) {
+        const withdrawal = mergeWithdrawalReason(pipeline, indexMergeSuccessors(pipelines, true));
+        if (withdrawal) return { error: withdrawal, status: 409 };
+        if (merge?.state === "merged") return { error: "lane has already merged", status: 409 };
+        if (merge?.state === "merging" || merge?.effectUncertain) {
+          return { error: "merge already dispatched or reserved; wait for its outcome", status: 409 };
+        }
+        if (merge?.state === "refreshing" || merge?.refresh?.pipelineId) {
+          return { error: "delivery is being refreshed; set the hold on the refresh lane", status: 409 };
+        }
+        pipeline.mergeHeldBy = actor.kind === "operator" ? "operator"
+          : actor.conversationId === pipeline.srcConversationId ? "creator" : "project seat";
+      } else {
+        const heldByThisLane = indexMergeHolds([pipeline]);
+        delete pipeline.mergeHeldBy;
+        const releasedAt = ports.now();
+        for (const owner of pipelines) {
+          if (owner !== pipeline && (owner.state !== "completed" || owner.mergeHeldBy
+            || owner.delivery?.disposition === "comparison" || !heldByThisLane(owner))) continue;
+          if (owner.state === "completed") owner.mergeReleasedAt = releasedAt;
+          if (owner.merge && owner.merge.state !== "merging" && !owner.merge.effectUncertain) {
+            owner.merge.nextReadAt = null;
+            owner.merge.headSeenAt = null;
+          }
+        }
+      }
+      // Invalidate outstanding queue reads even if both changes occur in one tick.
+      if (merge) merge.updatedAt = new Date(Math.max(Date.parse(ports.now()), (Date.parse(merge.updatedAt) || 0) + 1)).toISOString();
+      await persist();
+      nudgeAutoMerge();
+      return { pipeline };
     }
     if (req.action === "retry-merge") {
       const refused = retryMerge(pipeline, ports.now(), pipelines);
@@ -23058,6 +23105,8 @@ function upsertCloseLaunchNote(report: PipelineCloseReport, target: PipelineStag
  * runner would cancel it again at once.
  */
 function retryMerge(pipeline: Pipeline, now: string, pipelines: readonly Pipeline[], visited = new Set<string>()): PipelinePatchResult | null {
+  const holder = indexMergeHolds(pipelines)(pipeline);
+  if (holder) return { error: `merge held by ${holder}`, status: 409 };
   if (visited.has(pipeline.id)) return { error: "refresh lineage contains a cycle", status: 409 };
   visited.add(pipeline.id);
   if (!pipeline.merge) {

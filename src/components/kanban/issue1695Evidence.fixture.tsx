@@ -1563,6 +1563,12 @@ const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
   ];
 })() : [];
 
+if (MERGE_STATES && new URLSearchParams(location.search).has("hold")) {
+  const held = mergeStatePipelines[0]!;
+  held.mergeHeldBy = "project seat";
+  delete held.merge;
+}
+
 if (AUTO_REFRESH) {
   const parent = mergeStatePipelines[0]!;
   parent.merge!.state = "refreshing";

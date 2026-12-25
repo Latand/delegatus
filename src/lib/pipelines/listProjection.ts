@@ -1,3 +1,4 @@
+import { withMergeHoldDetail } from "./types";
 import { provisioningStepView } from "./provisioningRecord";
 import { cloudEngine, hasCloudDiff, cloudWaitLimit, isCloudRuntime, stageExecution } from "./cloudStage";
 import { hardenedRedact } from "@/lib/view/compactText";
@@ -115,6 +116,7 @@ export type PipelineListRow = {
   /** Effective visibility of the current decision, as on the board. */
   hiddenFromBoard: boolean;
   pausedState: Pipeline["pausedState"];
+  mergeHeldBy?: Pipeline["mergeHeldBy"];
   /** Clamped. */
   stateDetail: string | null;
   provisioningStep?: Pipeline["provisioningStep"];
@@ -325,7 +327,8 @@ export function pipelineListRow(record: Pipeline): PipelineListRow {
     dismissedAt: pipeline.dismissedAt ?? null,
     hiddenFromBoard: pipelineHiddenFromBoard(pipeline),
     pausedState: pipeline.pausedState ?? null,
-    stateDetail: clampText(withDeliveryPublicationDetail(pipeline).stateDetail),
+    ...(pipeline.mergeHeldBy ? { mergeHeldBy: pipeline.mergeHeldBy } : {}),
+    stateDetail: clampText(withMergeHoldDetail(withDeliveryPublicationDetail(pipeline)).stateDetail),
     ...(pipeline.provisioningJob ? { provisioningStep: provisioningStepView(pipeline) } : {}),
     hasSpec: typeof pipeline.spec === "string" && pipeline.spec.length > 0,
     createdAt: pipeline.createdAt,
@@ -354,6 +357,7 @@ export type PipelineCompactRow = {
   /** Effective visibility of the current decision, as on the board. */
   hiddenFromBoard: boolean;
   cursor: { stageId: string; state: PipelineCursorState } | null;
+  mergeHeldBy?: Pipeline["mergeHeldBy"];
   /** Clamped. */
   stateDetail: string | null;
   provisioningStep?: Pipeline["provisioningStep"];
@@ -391,7 +395,8 @@ export function pipelineCompactRow(record: Pipeline): PipelineCompactRow {
     dismissedAt: pipeline.dismissedAt ?? null,
     hiddenFromBoard: pipelineHiddenFromBoard(pipeline),
     cursor: pipeline.cursor ? { stageId: pipeline.cursor.stageId, state: pipeline.cursor.state } : null,
-    stateDetail: clampChars(withDeliveryPublicationDetail(pipeline).stateDetail, COMPACT_DETAIL_CHARS),
+    ...(pipeline.mergeHeldBy ? { mergeHeldBy: pipeline.mergeHeldBy } : {}),
+    stateDetail: clampChars(withMergeHoldDetail(withDeliveryPublicationDetail(pipeline)).stateDetail, COMPACT_DETAIL_CHARS),
     ...(pipeline.provisioningJob ? { provisioningStep: provisioningStepView(pipeline) } : {}),
     ...reviewField(pipeline),
     stages: (pipeline.stages ?? []).map((stage) => {
