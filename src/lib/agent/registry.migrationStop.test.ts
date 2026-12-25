@@ -4,12 +4,14 @@ import path from "node:path";
 import { Database } from "bun:sqlite";
 import { afterAll, afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { emptyLaunchProfile, type HeldDelivery, type ProviderReceipt, type SuccessorProviderPort } from "@/lib/accounts/migration/contracts";
 import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
 import { MIGRATION_INTENT_PROGRESS_TIMEOUT_MS } from "@/lib/accounts/migration/intentLiveness";
 import { terminalizeStaleUndeliverableHeldDeliveries } from "@/lib/reaperRuntime";
 
 import { AgentRegistry, MIGRATION_STOP_SLICE_ROWS, type RegistryFile } from "./registry";
+import { SWEEP_ROWS_PER_WRITE } from "./registry.migrationStop.incident.fixture";
 import {
   buildMigrationStopFixture,
   MIGRATION_STOP_INCIDENT_SHAPE,
@@ -240,6 +242,7 @@ test("until the sweep reaches a conversation, the stop's opt-out is read from th
     expect(later.createdAt > stampedAt).toBe(true);
 
     /* A send to an unswept conversation does not follow routing onto the stopped target. */
+    recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
     expect(registry.requestConversationMigrationToActiveAccount(unswept as typeof later.id).migration).toBeNull();
     expect(registry.requestConversationMigrationToActiveAccount(later.id).migration).toMatchObject({ targetId: MIGRATION_STOP_TARGET, phase: "requested" });
 
@@ -330,72 +333,6 @@ test("a stale revision refuses the stop before anything is written", async () =>
 });
 
 /*
- * The recurrence test for section 4.1, at the size of the incident: 14 000
- * conversations on one engine and 27 000 deliveries. The hygiene pass stops
- * the stale intent in a process of its own, as the account-migration helper
- * does, while this process keeps admitting deliveries. On the code before the
- * fix that pass holds one write transaction for the whole stop and the first
- * delivery write made meanwhile is refused.
- */
-test("a stale intent is stopped at incident size without holding other writers out", async () => {
-  const fixture = incidentCopy();
-  const directory = path.dirname(fixture.filename);
-  const ready = path.join(directory, "ready");
-  const release = path.join(directory, "release");
-  const result = path.join(directory, "result.json");
-  const registry = open(fixture, { sqliteWriterDeadlineMs: 1_000 });
-  /* A conversation holds a bounded number of deliveries, so the admissions go round the ones on the target. */
-  const target = (index: number) =>
-    fixture.targetConversationIds[index % fixture.targetConversationIds.length]! as Parameters<AgentRegistry["holdDelivery"]>[0];
-  const child = Bun.spawn([
-    process.execPath, path.join(import.meta.dir, "registry.migrationStop.child.ts"),
-    fixture.filename, fixture.intentUpdatedAt, ready, release, result,
-  ], { stdout: "ignore", stderr: "inherit", env: { ...process.env, NODE_ENV: "test" } });
-  const admissions: Array<{ acquired: boolean; waitedMs: number; duringStop: boolean }> = [];
-  try {
-    registry.readOnlySnapshot();
-    while (!fs.existsSync(ready)) {
-      if (child.exitCode !== null) throw new Error(`the stopping process ended early with ${child.exitCode}`);
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    fs.writeFileSync(release, "go");
-    while (!fs.existsSync(result) && child.exitCode === null) {
-      const duringStop = fs.existsSync(`${ready}.started`);
-      const startedAt = performance.now();
-      const written = await registry.deliveryWrite({ label: "delivery.admit" },
-        () => registry.holdDelivery(target(admissions.length), `admitted during the stop ${admissions.length}`, `during-stop-${admissions.length}`));
-      admissions.push({ acquired: written.acquired, waitedMs: performance.now() - startedAt, duringStop: duringStop && !fs.existsSync(result) });
-      /* One refusal is the defect; waiting out the rest of a minutes-long hold proves nothing more. */
-      if (!written.acquired) break;
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    const refused = admissions.filter(admission => !admission.acquired);
-    expect(refused).toEqual([]);
-    expect(await child.exited).toBe(0);
-    const pass = JSON.parse(fs.readFileSync(result, "utf8")) as { transactions: Array<{ label: string; heldMs: number; rows: number }> };
-    /* The bound that does not depend on the machine: no transaction writes more than the stop's own rows or one slice. */
-    expect(Math.max(...pass.transactions.map(transaction => transaction.rows))).toBeLessThanOrEqual(MIGRATION_STOP_SLICE_ROWS * 2);
-    /* And in time. Measured, the longest hold is 93 to 204 ms; a commit that the
-       scheduler or a checkpoint delays on a loaded machine may pass 250 ms, so
-       one in a hundred may, and none may reach the one second a writer waits. */
-    const held = pass.transactions.map(transaction => transaction.heldMs).sort((left, right) => left - right);
-    expect(held[Math.floor(held.length * 0.99) - 1]!).toBeLessThan(250);
-    expect(held.at(-1)!).toBeLessThan(1_000);
-    const during = admissions.filter(admission => admission.duringStop);
-    expect(during.length).toBeGreaterThan(0);
-    expect(Math.max(...during.map(admission => admission.waitedMs))).toBeLessThan(1_000);
-    const stopped = registryRowsForComparison(fixture.filename) as unknown as RegistryFile;
-    expect(stopped.migrationIntents[fixture.intentId]).toMatchObject({ state: "stopped" });
-    expect(stopped.migrationIntents[fixture.intentId]!.stopSweep).toBeUndefined();
-    expect(optedOut(stopped, fixture.sourceConversationIds)).toHaveLength(MIGRATION_STOP_INCIDENT_SHAPE.sourceConversations);
-  } finally {
-    if (child.exitCode === null) child.kill();
-    await child.exited;
-    registry.close();
-  }
-}, 600_000);
-
-/*
  * The order of decisions (section 12.7). A stop decides the engine-wide
  * opt-out at its own time and its sweep writes it later. Whatever is decided
  * for a conversation in between is the newer decision and has to stand,
@@ -433,6 +370,7 @@ test("a stop resumed after a later stop of another target leaves the later opt-o
       }
       /* A send does not follow routing onto the target that was just stopped. */
       step(5);
+      recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
       expect(registry.requestConversationMigrationToActiveAccount(id).migration).toBeNull();
     } finally {
       registry.close();
@@ -536,6 +474,7 @@ for (const [name, decide] of laterDecisions) {
         /* What a send then does with three of the conversations: a pinned one, a plain one, the one a reseat named. */
         clock(7);
         for (const index of [0, 20, 40]) {
+          recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
           registry.requestConversationMigrationToActiveAccount(fixture.sourceConversationIds[index]! as ConversationId);
         }
         outcome.push(decisions(registry));
@@ -634,6 +573,7 @@ test("a completion decided from a reading older than the stop does not end a swe
     /* The coordinator read the intent while it drained and writes its completion after the stop. */
     const completed = registry.setMigrationIntentState(fixture.intentId, "complete");
     expect(completed).toMatchObject({ state: "stopped", stopSweep: { stampedAt, optOut: true } });
+    recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
     expect(registry.requestConversationMigrationToActiveAccount(fixture.sourceConversationIds[5]! as ConversationId).migration).toBeNull();
 
     expect(await registry.continueMigrationStop(fixture.intentId)).toBe(true);
@@ -690,7 +630,7 @@ test("a view prepared before the stop committed is not read as the sweep's own",
   const registry = open(fixture);
   try {
     /* A view of the registry as it was before the stop: the intent still drains in it. */
-    const earlier = structuredClone(await registry.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false }));
+    const earlier = await registry.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false });
     const stampedAt = await stopWithoutSweep(registry, fixture);
     const prepare = registry.prepareReadOnlySnapshot.bind(registry);
 
@@ -741,8 +681,8 @@ test("the loop gets a turn between every two transactions of a stop", async () =
     observed.mockRestore();
     registry.close();
   }
-  /* The stop, a slice for every 32 conversations, and the last transaction that ends the sweep. */
-  expect(startedOnTurn.length).toBe(1 + Math.ceil(SHAPE.sourceConversations / MIGRATION_STOP_SLICE_ROWS) + 1);
+  /* The stop, the sweep slices, and the transaction that clears its marker. */
+  expect(startedOnTurn.length).toBe(1 + Math.ceil(SHAPE.sourceConversations / SWEEP_ROWS_PER_WRITE) + 1);
   for (let index = 1; index < startedOnTurn.length; index += 1) {
     expect(startedOnTurn[index]!).toBeGreaterThan(startedOnTurn[index - 1]!);
   }
@@ -1210,6 +1150,7 @@ test("stops decided in one instant keep the order they were made in, across a re
     /* The next send does not restart the migration that was just stopped. */
     for (const id of [fixture.sourceConversationIds[0]!, fixture.sourceConversationIds.at(-1)!] as ConversationId[]) {
       registry.clearRolledBackConversationMigration(id, later.id);
+      recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
       expect(registry.requestConversationMigrationToActiveAccount(id).migration).toBeNull();
     }
     /* Same time on both stops; the place each took is what tells them apart. */
@@ -1241,6 +1182,37 @@ test("an older stop's unfinished sweep, resumed in the instant of a newer stop, 
   } finally {
     registry.close();
   }
+});
+
+test("rollback selects live deliveries before reading payloads from concentrated terminal history", () => {
+  const fixture = fixtureCopy();
+  const seeded = open(fixture);
+  const id = fixture.sourceConversationIds.at(-1)! as ConversationId;
+  const terminal = seeded.holdDelivery(id, "retained cancellation payload", "rollback-terminal-template");
+  const state = seeded.snapshot();
+  const row = state.heldDeliveries[terminal.id]!;
+  row.state = "failed";
+  row.error = "migration cancellation";
+  row.text = "retained payload ".repeat(128);
+  for (let index = 0; index < 5_000; index += 1) {
+    const key = `rollback-terminal-${index.toString().padStart(5, "0")}`;
+    state.heldDeliveries[key] = { ...structuredClone(row), id: key,
+      command: { ...row.command, operationId: `rollback-terminal-op-${index}` } };
+  }
+  seeded.close();
+  for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${fixture.sqliteFilename}${suffix}`, { force: true });
+  fs.writeFileSync(fixture.filename, JSON.stringify(state));
+  let deliveryPayloadReads = 0;
+  const registry = new AgentRegistry(fixture.filename, undefined, undefined, { sqliteMode: "sqlite",
+    onSqliteRowPayloadRead: (collection, count) => { if (collection === "heldDeliveries") deliveryPayloadReads += count; } });
+  try {
+    const migration = registry.requestConversationReseat(id, LATER_TARGET).migration;
+    expect(migration).not.toBeNull();
+    deliveryPayloadReads = 0;
+    expect(registry.rollbackConversationMigration(id, migration!.revision).migration?.phase).toBe("rolled-back");
+    expect(deliveryPayloadReads).toBeLessThanOrEqual(1);
+    expect(registry.readOnlySnapshot().heldDeliveries[terminal.id]?.state).toBe("failed");
+  } finally { registry.close(); }
 });
 
 test("a withdrawal and a stop made in one instant are told apart in both orders", async () => {
@@ -1337,6 +1309,7 @@ test("a clock set back across the creation of its conversations leaves a stop's 
       /* The rolled-back migration is spent and the hygiene pass clears it: the next send starts no migration. */
       for (const id of [fixture.sourceConversationIds[0]! as ConversationId, last]) {
         expect(registry.clearRolledBackConversationMigration(id, fixture.intentId)).toBe(true);
+        recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
         expect(registry.requestConversationMigrationToActiveAccount(id).migration).toBeNull();
       }
     } finally {
@@ -1411,6 +1384,7 @@ for (const [name, change, expected] of changesBehindTheClock) {
         expect(registry.readOnlySnapshot().migrationIntents[fixture.intentId]!.stopSweep).toBeUndefined();
         const swept = registry.conversationForPath(pathname)!;
         clock(3);
+        recordFullAccount(registry, "codex", swept.generations.at(-1)!.accountId!);
         const sent = registry.requestConversationMigrationToActiveAccount(swept.id).migration;
         expect({
           deferred,
@@ -1471,6 +1445,7 @@ test("a conversation that takes over one the scanner found before a stop keeps t
     expect(await registry.continueMigrationStop(fixture.intentId)).toBe(true);
     expect(registry.conversation(begun.receipt.conversationId)!.migrationOptOut).toMatchObject({ targetId: MIGRATION_STOP_TARGET, updatedAt: at(5) });
     clock(8);
+    recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
     expect(registry.requestConversationMigrationToActiveAccount(begun.receipt.conversationId).migration).toBeNull();
   } finally {
     registry.close();
@@ -1513,6 +1488,7 @@ for (const firstSweepPending of [false, true]) {
         else expect((await registry.stopMigrationIntent(later.id)).acquired).toBe(true);
         clock(3);
         registry.setEngineRouting("codex", MIGRATION_STOP_TARGET);
+        recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
         const sent = registry.requestConversationMigrationToActiveAccount(id);
         answers.push({ laterSweepPending, target: sent.migration?.targetId ?? null });
       } finally {
@@ -1534,6 +1510,7 @@ test("a message admitted while two stops are unswept follows routing by the opt-
   const [banned, free] = fixture.sourceConversationIds.slice(-2) as ConversationId[];
   try {
     clock(0);
+    recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
     await stopWithoutSweep(registry, fixture);
     /* Routed to the stopped target, with its opt-out on the way: the message is admitted and nothing moves. */
     expect(registry.holdDelivery(banned!, "sent after the stop", "sent-after-the-stop", "text", [], null, {}, { reseatToActiveAccount: {} }).state).toBe("assigned");
@@ -1553,6 +1530,7 @@ test("a message admitted while two stops are unswept follows routing by the opt-
 
     clock(3);
     registry.setEngineRouting("codex", MIGRATION_STOP_TARGET);
+    recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
     /* Routed back to the first target, whose opt-out the second stop replaced: the message waits for the move. */
     expect(registry.holdDelivery(free!, "sent after routing came back", "sent-after-routing-came-back", "text", [], null, {}, { reseatToActiveAccount: {} }).state).toBe("held");
     expect(registry.conversation(free!)!.migration).toMatchObject({ targetId: MIGRATION_STOP_TARGET, phase: "requested" });
@@ -1602,6 +1580,7 @@ test("a send orders an opt-out stored without a place against an unswept stop as
       else expect((await registry.stopMigrationIntent(later.id)).acquired).toBe(true);
       clock(3);
       registry.setEngineRouting("codex", MIGRATION_STOP_TARGET);
+      recordFullAccount(registry, "codex", MIGRATION_STOP_SOURCE);
       const target = (id: ConversationId) => registry.requestConversationMigrationToActiveAccount(id).migration?.targetId ?? null;
       answers.push({ sweepPending, older: target(older!), sameInstant: target(sameInstant!) });
     } finally {

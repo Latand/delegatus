@@ -40,13 +40,21 @@ for (const pool of [false, true]) {
     const due = pool ? originalReset : expectedReset;
     expect(wait.resumeAt).toBe(new Date(due * 1_000 + 60_000).toISOString());
     expect(wait.stageRetry?.detail).toBe(loadPipelines()[0]!.stateDetail!);
-    // Source selection sees its own reset even if the spare named a later one.
-    f.h.ports.resolveProjectSpawn = () => f.now() >= due * 1_000 + 60_000
-      ? { kind: "available", account: { engine: "claude", accountId: LIMITED_ACCOUNT, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
-      : { kind: "exhausted", resetsAt: due, allowedAccountIds: pool ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT] };
-    while (f.now() < due * 1_000 + 120_000) { f.advance(30_000); await tickPipelines([], f.h.ports); }
+    /* A Claude stage resumes on the account it was cut on (operator decision,
+       2026-12-19): in the pool that is the spare, at the spare's own reset,
+       even though the source's earlier window has reopened. */
+    const own = pool ? SPARE_ACCOUNT : LIMITED_ACCOUNT;
+    const resumeAt = expectedReset * 1_000 + 60_000;
+    f.h.ports.resolveProjectSpawn = (_engine, request) => f.now() >= resumeAt
+      ? { kind: "available", account: { engine: "claude", accountId: request.requestedId ?? own, kind: "managed", home: "/account", transcriptRoot: "/account/sessions", env: { NODE_ENV: "test" } } }
+      : { kind: "exhausted", resetsAt: expectedReset, allowedAccountIds: pool ? [LIMITED_ACCOUNT, SPARE_ACCOUNT] : [LIMITED_ACCOUNT] };
+    for (const at of [f.now() + 30_000, due * 1_000 + 60_000, resumeAt - 60_000, resumeAt - 1, resumeAt, resumeAt + 30_000, resumeAt + 60_000, resumeAt + 15 * 60_000]) {
+      if (at <= f.now()) continue;
+      f.advance(at - f.now());
+      await tickPipelines([], f.h.ports);
+      if (at < resumeAt) expect(f.h.spawnInputs).toHaveLength(1);
+    }
     expect(f.h.spawnInputs).toHaveLength(2);
-    // Several hundred controller passes cover the full reset window; let them
-    // finish before the next fixture replaces their shared isolated store.
+    expect(f.h.spawnInputs[1]!.requestedAccountId).toBe(own);
   }, 60_000);
 }

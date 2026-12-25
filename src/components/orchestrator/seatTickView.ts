@@ -22,10 +22,9 @@ import type { SeatTickWakeReasonKind } from "@/lib/monitor/types";
  * from a missing instant.
  */
 
-export type SeatTickStateKind = "healthy" | "stale" | "blocked" | "paused" | "unknown";
-/** The dot beside the chip face: success, warning, muted for off, hollow for
-    a state nothing has recorded. */
-export type SeatTickTone = "ok" | "warn" | "muted" | "unknown";
+export type SeatTickStateKind = "healthy" | "confirming" | "stale" | "blocked" | "paused" | "unknown";
+/** The dot distinguishes a normal wait for a receipt from success and warnings. */
+export type SeatTickTone = "ok" | "pending" | "warn" | "muted" | "unknown";
 
 export interface SeatTickReading {
   state: SeatTickStateKind;
@@ -45,9 +44,15 @@ export interface SeatTickReading {
       detail line under it (last and next wake, or the blocker once, or the
       clause that explains a stale reading). */
   status: { headline: string; detail: string | null };
+  /** The wake as one line for a surface that gives it only one: the next wake
+      and the schedule while the tick is healthy, what holds the next wake back,
+      the schedule alone while a sent wake awaits its confirmation, else the headline, which says why nothing is due. */
+  wakeLine: string;
   /** The last delivery the journal holds, for Details. */
   lastDelivery: string;
-  /** What holds the next wake back, in one clause, or null. */
+  /** What holds the next wake back, in one clause, or null. A sent wake whose
+      delivery nobody confirmed is not one: the tick settles it by itself, so
+      it stays in the tick's journal and is named on no surface. */
   blocker: string | null;
   /** The record departs from the default, so Restore default has something to
       restore and a reason is owed for the next change. */
@@ -58,6 +63,7 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "lane-event": "seatTick.reason.laneEvent",
   "unmerged-pr": "seatTick.reason.unmergedPr",
   stalled: "seatTick.reason.stalled",
+  "stopped-lane": "seatTick.reason.stoppedLane",
   "autonomy-idle": "seatTick.reason.autonomyIdle",
   "autonomy-ended": "seatTick.reason.autonomyEnded",
   "unstarted-task": "seatTick.reason.unstartedTask",
@@ -72,15 +78,20 @@ const REASONS: Record<SeatTickWakeReasonKind, MessageKey> = {
   "permission-request": "seatTick.reason.permissionRequest",
   "worker-ask": "seatTick.reason.workerAsk",
   "disk-pressure": "seatTick.reason.diskPressure",
+  "disk-cleaner": "seatTick.reason.diskCleaner",
+  "legatus-question": "seatTick.reason.legatusQuestion",
+  "capacity-critical": "seatTick.reason.capacityCritical",
+  "operator-launch": "seatTick.reason.operatorLaunch",
+  "legatus-message": "seatTick.reason.legatusMessage",
+  "seat-wakes": "seatTick.reason.seatWakes",
 };
 
 /** Every reason key, so the parity test can hold all of them in both locales. */
 export const SEAT_TICK_REASON_KEYS: readonly MessageKey[] = Object.values(REASONS);
 
-const DISPATCH: Record<"active" | "refused" | "returned", MessageKey> = {
+const DISPATCH: Record<"active" | "refused", MessageKey> = {
   active: "seatTick.dispatch.active",
   refused: "seatTick.dispatch.refused",
-  returned: "seatTick.dispatch.returned",
 };
 
 /** The delivery outcomes the tick's journal actually writes. Anything else is
@@ -145,18 +156,25 @@ function outcomeWord(outcome: string, t: TFunction): string {
   return key ? t(key) : outcome;
 }
 
+/** The last wake was sent and its delivery has no confirmation yet. Nothing
+    names it, and nothing promises when the next wake is due while it stands. */
+function wakeUnconfirmed(answer: SeatTickSettingsAnswer): boolean {
+  return answer.state?.outstandingWake?.dispatch === "returned";
+}
+
 /** Repeated check failures take precedence over retained source diagnostics.
  * Otherwise show the outstanding send, retry guard, source or accounting gap. */
-function blockerOf(answer: SeatTickSettingsAnswer, now: number, t: TFunction): string | null {
+function blockerOf(answer: SeatTickSettingsAnswer, confirming: boolean, now: number, t: TFunction): string | null {
   if (answer.checkErrorAlarm) {
     const since = seatTickAge(answer.checkErrorAlarm.since, now, t) ?? t("seatTick.unknown");
     return t("seatTick.blocker.checkErrors", { since });
   }
   const state = answer.state;
   if (!state) return null;
-  if (state.outstandingWake) {
-    const age = seatTickAge(state.outstandingWake.preparedAt, now, t) ?? t("seatTick.unknown");
-    const dispatch = state.outstandingWake.dispatch;
+  const outstanding = state.outstandingWake;
+  if (outstanding && !confirming && outstanding.dispatch !== "returned") {
+    const age = seatTickAge(outstanding.preparedAt, now, t) ?? t("seatTick.unknown");
+    const dispatch = outstanding.dispatch;
     return dispatch
       ? t("seatTick.blocker.unresolvedDispatch", { age, dispatch: t(DISPATCH[dispatch]) })
       : t("seatTick.blocker.unresolved", { age });
@@ -198,15 +216,17 @@ function checksStopped(answer: SeatTickSettingsAnswer, now: number): boolean | n
   return stale === null || now - at > stale * 60_000;
 }
 
-function stateKind(answer: SeatTickSettingsAnswer, blocker: string | null, stopped: boolean | null): SeatTickStateKind {
+function stateKind(answer: SeatTickSettingsAnswer, blocker: string | null, stopped: boolean | null, confirming: boolean): SeatTickStateKind {
   if (!answer.effective.enabled) return "paused";
   if (blocker) return "blocked";
   if (stopped === null) return "unknown";
-  return stopped ? "stale" : "healthy";
+  if (stopped) return "stale";
+  return confirming ? "confirming" : "healthy";
 }
 
 const TONE: Record<SeatTickStateKind, SeatTickTone> = {
   healthy: "ok",
+  confirming: "pending",
   stale: "warn",
   blocked: "warn",
   paused: "muted",
@@ -286,8 +306,9 @@ function statusDetail(
     const every = answer.policy.checkIntervalMinutes;
     return every === null ? t("seatTick.status.checksOff") : t("seatTick.status.staleHint", { every });
   }
-  if (kind === "paused") return null;
+  if (kind === "paused" || kind === "confirming") return null;
   const last = t("seatTick.status.lastWake", { value: lastWakeValue(answer, now, t) });
+  if (wakeUnconfirmed(answer)) return last;
   return `${last} · ${t("seatTick.status.nextWake", { value: nextWakeValue(answer, blocker, now, t) })}`;
 }
 
@@ -320,6 +341,8 @@ function sentenceOf(
     }
     case "blocked":
       return t("seatTick.sentence.blocked", { blocker: blocker ?? t("seatTick.unknown") });
+    case "confirming":
+      return t("seatTick.sentence.confirming");
     case "stale": {
       const every = answer.policy.checkIntervalMinutes;
       if (every === null) return t("seatTick.sentence.staleChecksOff");
@@ -355,6 +378,7 @@ export function seatTickReading(
       line: t("seatTick.line", { summary }),
       sentence: summary,
       status: { headline: t("seatTick.status.wakes", { summary }), detail: null },
+      wakeLine: t("seatTick.status.wakes", { summary }),
       lastDelivery: t("seatTick.unknown"),
       blocker: null,
       offDefault: false,
@@ -362,9 +386,13 @@ export function seatTickReading(
   }
   const answer = read.answer;
   const { effective } = answer;
-  const blocker = blockerOf(answer, now, t);
+  // A cached answer can outlive its confirmation window while the panel is open.
+  const wake = answer.state?.outstandingWake;
+  const confirming = wake?.dispatch === "returned" && !answer.state?.deliveryAlarm
+    && Date.parse(wake.preparedAt ?? "") <= now && now < Date.parse(wake.confirmingUntil ?? "");
+  const blocker = blockerOf(answer, confirming, now, t);
   const stopped = checksStopped(answer, now);
-  const kind = stateKind(answer, blocker, stopped);
+  const kind = stateKind(answer, blocker, stopped, confirming);
   const interval = seatTickIntervalWord(effective.wakeIntervalMinutes, t);
 
   /* The face: the SCHEDULE, in as few characters as the incumbent row can
@@ -384,20 +412,20 @@ export function seatTickReading(
   /* A paused tick whose checks have stopped says so on the closed line too:
      the summary is the only thing most readings are ever read from. */
   const staleClause = checkAge ? t("seatTick.line.stale", { age: checkAge }) : t("seatTick.line.staleNoCheck");
-  const actual = kind === "blocked"
-    ? t("seatTick.line.blocked", { blocker: blocker ?? t("seatTick.unknown") })
-    : kind === "stale" || (kind === "paused" && stopped === true)
-      ? staleClause
-      : kind === "unknown"
-        ? t("seatTick.line.unknown")
-        : checkAge ? t("seatTick.line.lastCheck", { age: checkAge }) : t("seatTick.line.unknown");
+  const quiet = checkAge ? t("seatTick.line.lastCheck", { age: checkAge }) : t("seatTick.line.unknown");
+  let actual = quiet;
+  if (kind === "blocked") actual = t("seatTick.line.blocked", { blocker: blocker ?? t("seatTick.unknown") });
+  else if (kind === "confirming") actual = t("seatTick.line.confirming", { age: seatTickAge(wake?.preparedAt ?? null, now, t) ?? t("seatTick.unknown") });
+  else if (kind === "stale" || (kind === "paused" && stopped === true)) actual = staleClause;
+  else if (kind === "unknown") actual = t("seatTick.line.unknown");
 
   const summary = t("seatTick.summary", { configured, actual });
   const sentence = sentenceOf(answer, kind, blocker, stopped, now, t);
   /* A blocked tick names its blocker once, in the detail line; the headline
      keeps the plain last-check clause. */
-  const quiet = checkAge ? t("seatTick.line.lastCheck", { age: checkAge }) : t("seatTick.line.unknown");
   const headlineSummary = kind === "blocked" ? t("seatTick.summary", { configured, actual: quiet }) : summary;
+  const headline = t("seatTick.status.wakes", { summary: headlineSummary });
+  const detail = statusDetail(answer, kind, blocker, stopped, sentence, now, t);
   return {
     state: kind,
     tone: toneOf(kind, stopped),
@@ -406,7 +434,11 @@ export function seatTickReading(
     summary,
     line: t("seatTick.line", { summary }),
     sentence,
-    status: { headline: t("seatTick.status.wakes", { summary: headlineSummary }), detail: statusDetail(answer, kind, blocker, stopped, sentence, now, t) },
+    status: { headline, detail },
+    wakeLine: kind === "healthy" && !wakeUnconfirmed(answer)
+      ? t("seatTick.status.wakeLine", { value: nextWakeValue(answer, blocker, now, t), every: interval })
+      : kind === "blocked" && detail ? detail
+        : kind === "confirming" ? t("seatTick.status.wakes", { summary: t("seatTick.summary", { configured, actual: quiet }) }) : headline,
     lastDelivery: lastDeliveryOf(answer, now, t),
     blocker,
     offDefault: !effective.isDefault,

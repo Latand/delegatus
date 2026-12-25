@@ -1,8 +1,59 @@
 import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+
+export function ownerIntentFixture(root: string, seatHandoff: boolean, capture?: string): string {
+  const command = path.join(root, seatHandoff ? "route-seat-handoff" : "route-ordinary-answer");
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require('fs'), args = process.argv.slice(2);
+const prompt = await Bun.stdin.text();
+${capture ? `fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ cwd: process.cwd(), prompt }));` : ""}
+const output = { seat_handoff: ${seatHandoff} };
+const outputFile = args[args.indexOf('--output-last-message') + 1];
+if (args.includes('--output-last-message')) fs.writeFileSync(outputFile, JSON.stringify(output));
+else {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', tools: ['StructuredOutput'], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: output }));
+}
+`, { mode: 0o700 });
+  return command;
+}
+
+/** A deterministic intent-model result for exercising the production routing path. */
+export function ownerIntentDecisionFixture(root: string, seatHandoff: boolean, capture?: string): string {
+  const command = path.join(root, "route-seat-handoff-verdict");
+  fs.writeFileSync(command, `#!${process.execPath}
+const fs = require('fs');
+const args = process.argv.slice(2);
+const prompt = await Bun.stdin.text();
+${capture ? `fs.writeFileSync(${JSON.stringify(capture)}, JSON.stringify({ prompt }));` : ""}
+const output = { seat_handoff: ${seatHandoff} };
+const outputFile = args[args.indexOf('--output-last-message') + 1];
+if (args.includes('--output-last-message')) fs.writeFileSync(outputFile, JSON.stringify(output));
+else {
+  console.log(JSON.stringify({ type: 'system', subtype: 'init', tools: ['StructuredOutput'], mcp_servers: [] }));
+  console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: output }));
+}
+`, { mode: 0o700 });
+  return command;
+}
+
+export function ownerAnswerFixture(root: string, answer: Record<string, unknown>): string {
+  const command = path.join(root, "route-ordinary-guest-answer");
+  fs.writeFileSync(command, `#!${process.execPath}
+const args = process.argv.slice(2);
+await Bun.stdin.text();
+const tools = args[args.indexOf('--tools') + 1] === 'WebSearch' ? ['StructuredOutput', 'WebSearch'] : ['StructuredOutput'];
+console.log(JSON.stringify({ type: 'system', subtype: 'init', tools, mcp_servers: [] }));
+console.log(JSON.stringify({ type: 'result', subtype: 'success', structured_output: ${JSON.stringify(answer)} }));
+`, { mode: 0o700 });
+  return command;
+}
 export async function startTestRelay(
   handler: (
     req: http.IncomingMessage,
     body: unknown,
+    raw?: Buffer,
   ) =>
     | {
         status?: number;
@@ -26,7 +77,8 @@ export async function startTestRelay(
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const raw = Buffer.concat(chunks);
       const text = raw.toString("utf8");
-      const answer = await handler(req, req.headers["content-type"]?.startsWith("application/json") ? text ? JSON.parse(text) : null : raw.length ? raw : null);
+      const body = req.headers["content-type"]?.startsWith("application/json") ? text ? JSON.parse(text) : null : raw.length ? raw : null;
+      const answer = await handler(req, body, raw);
       if (answer.drop) {
         res.destroy();
         return;

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { emptyLaunchProfile, type ProviderReceipt, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
 import { AgentRegistry, type AgentRegistrySqliteMode, type ConversationObservation } from "./registry";
@@ -457,6 +458,7 @@ test("an explicit account pin stays outside an active engine drain while an unpi
   if (settled.kind !== "settled") throw new Error("expected fallback launch settlement");
 
   store.setEngineRouting("codex", "next-selected");
+  recordFullAccount(store, "codex", "reselected");
   expect(store.requestConversationMigrationToActiveAccount(settled.conversation.id).migration).toMatchObject({
     targetId: "next-selected",
   });
@@ -466,6 +468,8 @@ for (const mode of ["off", "sqlite"] as const) {
   test(`${mode === "off" ? "JSON" : "SQLite"}: a settling launch keeps the account the pool chose for its own first message, and nothing else does (#2051)`, () => {
     const store = new AgentRegistry(registryFile(), undefined, undefined, { sqliteMode: mode });
     store.setEngineRouting("codex", "routed");
+    /* Without room on its account, only the launch's own choice holds a message there. */
+    recordFullAccount(store, "codex", "pooled");
     const launch = (name: string) => {
       const begun = beginLegacySpawnFixture(store, {
         engine: "codex",
@@ -734,6 +738,28 @@ test("repeat reseat clicks never mint a second successor operation", () => {
     phase: "successor-starting",
     operationId: inFlight.migration!.operationId,
   });
+});
+
+test("a terminal turn observation re-arms a stopped credit-guard reseat without timestamp noise", () => {
+  const { store, id } = seededRegistry("off", registryFile());
+  const initial = store.conversation(id)!;
+  const source = initial.generations.at(-1)!;
+  store.upsert({ key: { engine: "codex", sessionId: source.id }, artifactPath: source.path,
+    cwd: source.launchProfile.cwd, accountId: source.accountId!, launchProfile: source.launchProfile,
+    status: "dead", host: null, structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null });
+  const first = store.requestConversationReseat(id, "healthy", undefined, undefined, true, "cut-id");
+  const intent = store.snapshot().migrationIntents[first.migration!.intentId]!;
+  store.setMigrationIntentState(intent.id, "stopped", intent.revision);
+  store.clearRolledBackConversationMigration(id, intent.id);
+  const repeated = store.requestConversationReseat(id, "healthy", undefined, undefined, true, "cut-id");
+  expect(repeated.migration).toBeNull();
+
+  store.reconcileConversations([{ ...observation(source.path, source.accountId!),
+    turn: { state: "idle", source: "lifecycle", terminalAt: "2026-11-18T00:00:00.000Z" },
+    observedAt: "2026-11-18T00:00:01.000Z" }]);
+  const rearmed = store.requestConversationReseat(id, "healthy", undefined, undefined, true, "cut-id");
+  expect(rearmed.migration).toMatchObject({ targetId: "healthy", phase: "requested" });
+  expect(rearmed.migration!.intentId).not.toBe(intent.id);
 });
 
 test("a stale successor cannot commit through a same-revision retarget", () => {

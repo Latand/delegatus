@@ -1,5 +1,6 @@
 import { createInterface } from "node:readline";
 import { learnedRulesForLaunchProfile, memoryStartIdentity, roleMemoryProfileForIdentity } from "@/lib/memory/roleLaunch";
+import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import { stageGitEnvironment } from "@/lib/runtime/stageGitEnvironment";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import crypto from "node:crypto";
@@ -28,6 +29,7 @@ import { importStateCollection, readStateImport, recordStateImportMirror, Sqlite
 import { assertStateMutationAllowed } from "@/lib/state/stateMutationBarrier";
 import { ClaudeStreamBrokerHost } from "@/lib/runtime/claudeStreamBrokerHost";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
+import { assertCodexLaunchProfile } from "@/lib/runtime/codexLaunchAccess";
 import { CodexAppServerHost } from "@/lib/runtime/codexAppServerHost";
 import { StructuredHostAdoptionCleanupError } from "@/lib/runtime/engineHost";
 import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
@@ -424,6 +426,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
   if (input.ownsOperation && !await input.ownsOperation()) return async () => {};
   input.assertCurrent?.();
   if (!structuredHostsEnabled()) return async () => {};
+  assertCodexLaunchProfile(input.profile, input.profile.cwd);
   const key = sessionKey("codex", input.receipt.nativeId);
   if (!key) throw new Error("successor Codex thread identity is invalid");
   if (hasStructuredDeliveryHost(key)) return async () => { await releaseStructuredDeliveryHost(key); };
@@ -495,10 +498,7 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     }
   };
 
-  const approvalPolicy = input.profile.permissionMode
-    && ["never", "on-request", "untrusted"].includes(input.profile.permissionMode)
-    ? input.profile.permissionMode
-    : undefined;
+  const approvalPolicy = input.profile.permissionMode ?? "never";
   let host: CodexAppServerHost | null = null;
   let stopPersistence = () => {};
   let unregister = async () => {};
@@ -507,13 +507,14 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
   try {
     identity = await successorCapability(input, "codex");
     assertAdoptionCurrent();
+    const guard = await stageGitEnvironment(input.registry, input.conversationId, input.receipt.operationId, input.profile.cwd);
     access = await materializeOwnedStructuredHostAccess(
       structuredHostAccessPolicy(input.profile),
-      { ...input.target.env, ...await stageGitEnvironment(input.registry, input.conversationId, input.receipt.operationId, input.profile.cwd) },
+      { ...input.target.env, ...guard },
       identity.capability,
       () => {
         assertAdoptionCurrent();
-        return tempOwnerForConversation(input.registry, input.conversationId, input.receipt.nativeId);
+        return tempOwnerForConversation(input.registry, input.conversationId, input.receipt.nativeId, guard.LLV_STAGE_GIT_RECEIPT);
       },
     );
   } catch (error) {
@@ -528,7 +529,8 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     // source profile, so its memories feature follows that denied policy.
     assertAdoptionCurrent();
     const nativeMemoryEnabled = await codexNativeMemoryEnabled(input.target.home, false, input.profile.cleanMemory === true);
-    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled });
+    let memoryDelivery: MemoryDeliveryReceipt | undefined;
+    const developerInstructions = await learnedRulesForLaunchProfile(input.profile, { engine: "codex", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, nativeMemoryEnabled }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     assertAdoptionCurrent();
@@ -570,6 +572,8 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
       claimed.claimOwner,
       claimed.claimEpoch,
     );
+    assertAdoptionCurrent();
+    await confirmMemoryDelivery(memoryDelivery);
     assertAdoptionCurrent();
     unregister = await publishStructuredDeliveryHost({ key, host }, input.ownsOperation);
     assertAdoptionCurrent();
@@ -693,14 +697,16 @@ async function publishClaudeSuccessorHost(
       return async () => {};
     }
     identity = await successorCapability(input, "claude");
+    const guard = await stageGitEnvironment(input.registry, input.conversationId, input.receipt.operationId, input.profile.cwd);
     access = await materializeOwnedStructuredHostAccess(
       structuredHostAccessPolicy(input.profile),
-      { ...input.target.env, ...await stageGitEnvironment(input.registry, input.conversationId, input.receipt.operationId, input.profile.cwd) },
+      { ...input.target.env, ...guard },
       identity.capability,
-      () => tempOwnerForConversation(input.registry, input.conversationId, input.receipt.nativeId),
+      () => tempOwnerForConversation(input.registry, input.conversationId, input.receipt.nativeId, guard.LLV_STAGE_GIT_RECEIPT),
     );
     const launchPaths = claudeHostLaunchPaths(input.target);
-    const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) });
+    let memoryDelivery: MemoryDeliveryReceipt | undefined;
+    const appendSystemPrompt = await learnedRulesForLaunchProfile(input.profile, { engine: "claude", ...memoryStartIdentity(input.registry, input.conversationId, input.receipt.path), cwd: input.profile.cwd, home: input.target.home, env: access.env, claudeSettingsPath: launchPaths.spawnPolicyBaseSettingsPath, providerAccount: Boolean(input.target.claudeProvider) }, receipt => { memoryDelivery = receipt; });
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     host = await ClaudeStreamBrokerHost.adopt(input.receipt.nativeId, {
@@ -739,6 +745,9 @@ async function publishClaudeSuccessorHost(
       claimed.claimOwner,
       claimed.claimEpoch,
     );
+    if (input.ownsOperation && !await input.ownsOperation()
+      || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during host adoption");
+    await confirmMemoryDelivery(memoryDelivery);
     unregister = await publishStructuredDeliveryHost({ key, host }, input.ownsOperation);
   } catch (error) {
     if (!host && error instanceof StructuredHostAdoptionCleanupError
@@ -1628,6 +1637,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       }
     };
     if (input.engine === "codex") {
+      assertCodexLaunchProfile(input.source.launchProfile, input.source.launchProfile.cwd);
       await preflightCodexSource(input.source, this.dependencies.accounts, assertCurrent);
       assertCurrent();
     }
@@ -1708,7 +1718,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       const conversation = input.conversationId
         ? registry.conversation(input.conversationId as ViewerConversationId)
         : null;
-      const memoryRole = conversation?.agentRole === "orchestrator" || conversation?.agentRole === "maintainer"
+      const memoryRole = conversation?.agentRole === "orchestrator" || conversation?.agentRole === "maintainer" || conversation?.agentRole === "legatus"
         ? conversation.agentRole
         : null;
       const seatMembership = conversation
@@ -2081,9 +2091,8 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
       const account = await targetClient.readAccount();
       if (!account.account) throw new MigrationTargetUnavailableError("not-authenticated", "target Codex account is not authenticated");
       assertLeaseOwned();
-      const approvalPolicy = profile.permissionMode && ["never", "on-request", "untrusted"].includes(profile.permissionMode)
-        ? profile.permissionMode
-        : null;
+      // Even the short-lived metadata client must not inherit target defaults.
+      const approvalPolicy = profile.permissionMode ?? "never";
       const resumed = await targetClient.resumeThread(fork.id, {
         ...skillsOptions(),
         path: copied.path,
@@ -2093,7 +2102,7 @@ export class RegisteredSuccessorProvider implements SuccessorProviderPort {
         fast: profile.fast,
         ...(profile.serviceTier ? { serviceTier: profile.serviceTier } : {}),
         approvalPolicy,
-        sandbox: launchProfileCodexSandbox(profile),
+        sandbox: launchProfileCodexSandbox(profile) ?? "danger-full-access",
         assertCurrent: assertLeaseOwned,
       });
       assertLeaseOwned();

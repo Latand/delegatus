@@ -6,6 +6,7 @@ import path from "node:path";
 import { appendBridgeReports, readBridgeChannel, bridgeReportComplete } from "@/lib/bridge/store";
 import { stateDir } from "@/lib/configDir";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
+import { brokenGitMetadataMessage, gitMetadataState, namesBrokenGitMetadata } from "@/lib/git/unfinishedRepository";
 import { directoryProjectId, localRepositoryProjectId } from "@/lib/projects/identity";
 import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/succession";
 import { globalCache } from "@/lib/scanner/caches";
@@ -17,6 +18,7 @@ import { AUTHORIZATION_HEADER, BEARER_TOKEN, COOKIE_HEADER, JWT_PATTERN, TOKEN_F
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { realExec } from "@/lib/workflows/provision";
 
+import { CONTROLLER_ARTIFACT_DIRECTORY } from "./controllerArtifacts";
 import { preflightPipelineRepo } from "./preflight";
 import type { PipelineRepoPreflight, RepositoryInitialization } from "./types";
 
@@ -34,8 +36,12 @@ const SECRET_PATTERNS = [AUTHORIZATION_HEADER, BEARER_TOKEN, COOKIE_HEADER, JWT_
   .map(pattern => new RegExp(pattern === AUTHORIZATION_HEADER || pattern === COOKIE_HEADER
     ? pattern.source.replaceAll("\\s", "[\\t ]") : pattern.source, pattern.flags.replace("g", "")));
 const MARKER = "delegatus-initialization.json";
+/** Where a finished repository keeps the metadata of the init that never finished. */
+const UNFINISHED_METADATA = "delegatus-unfinished-git";
 const INITIALIZED_MESSAGE = "Delegatus initialized a local Git repository on main and created its first baseline commit.";
 const inside = (child: string, parent: string) => child === parent || child.startsWith(parent + path.sep);
+// These carry private text and ignore themselves, so they are listed, never read.
+const controllerHandoffs = (relative: string) => ("/" + relative).endsWith("/" + CONTROLLER_ARTIFACT_DIRECTORY);
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 // Refusal needs a boolean; avoid the display redactor's per-character decoded
 // copies and unbounded assignment-prefix backtracking on source files.
@@ -63,7 +69,7 @@ async function canonical(value: string): Promise<string> {
 
 /** This guard runs on real paths before any project mutation. */
 async function assertNoRepositoryAncestor(candidate: string): Promise<void> {
-  for (let ancestor = candidate; ; ancestor = path.dirname(ancestor)) {
+  for (let ancestor = path.dirname(candidate); ; ancestor = path.dirname(ancestor)) {
     try {
       await fs.lstat(path.join(ancestor, ".git"));
       throw new Error("initialization refused inside an existing repository's working tree; select its repository root");
@@ -72,6 +78,17 @@ async function assertNoRepositoryAncestor(candidate: string): Promise<void> {
     }
     if (ancestor === path.dirname(ancestor)) return;
   }
+}
+
+/** The folder's own .git, which may only be missing or an init that never
+ * finished. The stamp changes when anybody else completes or replaces it. */
+async function ownMetadata(candidate: string): Promise<string | null> {
+  const entry = path.join(candidate, ".git");
+  const state = await gitMetadataState(entry);
+  if (state === "absent") return null;
+  if (state === "may-hold-history") throw new Error(await brokenGitMetadataMessage(candidate));
+  const stat = await fs.lstat(entry);
+  return [stat.dev, stat.ino, stat.mtimeMs].join(":");
 }
 
 async function safeRoot(candidate: string): Promise<void> {
@@ -126,6 +143,8 @@ async function snapshot(root: string) {
     directories.push({ relative: directory, ino: stat.ino, dev: stat.dev });
     const entries = await fs.opendir(path.join(root, directory));
     for await (const entry of entries) {
+      // The caller admitted the folder's own metadata; it is never content.
+      if (!directory && entry.name === ".git") continue;
       if (++count > maxFiles) throw new Error("project exceeds the initial commit file-count bound");
       const relative = directory ? directory + "/" + entry.name : entry.name;
       if (/[\x00-\x1f\x7f]/.test(relative)) throw new Error("project contains a path with control characters");
@@ -133,7 +152,7 @@ async function snapshot(root: string) {
       if (pathBytes > 4_000) throw new Error("project exceeds the initial commit path-list bound");
       if (secret(relative)) throw new Error("project contains a path matching secret patterns; initialization refused");
       if (entry.name === ".gitignore" && !entry.isFile()) throw new Error("existing gitignore cannot be merged safely; initialization refused");
-      if (OMIT_NAME.test(entry.name)) { ignored.push(relative); continue; }
+      if (OMIT_NAME.test(entry.name) || controllerHandoffs(relative)) { ignored.push(relative); continue; }
       if (entry.isDirectory()) {
         try { await fs.lstat(path.join(root, relative, ".git")); ignored.push(relative); continue; }
         catch (error) { if (!missing(error)) throw error; }
@@ -244,7 +263,13 @@ export async function preparePipelineRepository(
       if (previous) { await report(admission.repoDir, previous); return { ...admission, repositoryInitialization: previous }; }
       return admission;
     }
-    if (admission.code !== "not_git") return admission;
+    if (admission.code !== "not_git") {
+      // A .git file that leads nowhere has its own wording in some Git versions.
+      if (admission.code !== "probe_failed" || !namesBrokenGitMetadata(admission.detail ?? "")) return admission;
+      const folder = await canonical(admission.path);
+      if (await gitMetadataState(path.join(folder, ".git")) !== "may-hold-history") return admission;
+      return { ok: false, code: "initialization_refused", path: folder, detail: await brokenGitMetadataMessage(folder) };
+    }
     const candidate = await fs.realpath(admission.path);
     let temporary: string | undefined;
     let directory: Awaited<ReturnType<typeof fs.open>> | undefined;
@@ -264,8 +289,7 @@ export async function preparePipelineRepository(
         if (!current.isDirectory() || current.dev !== initialRoot.dev || current.ino !== initialRoot.ino || held.dev !== initialRoot.dev || held.ino !== initialRoot.ino) throw new Error("project directory identity changed during initialization; retry");
       };
       await assertRoot();
-      try { await fs.lstat(path.join(candidate, ".git")); throw new Error("Git metadata already exists; initialization refused"); }
-      catch (error) { if (!missing(error)) throw error; }
+      const unfinished = await ownMetadata(candidate);
       try {
         const ignore = await fs.lstat(path.join(candidate, ".gitignore"));
         if (!ignore.isFile() || ignore.nlink !== 1 || ignore.size > limit("LLV_PIPELINE_INIT_MAX_FILE_BYTES", 2 * 1024 * 1024)) throw new Error("existing gitignore cannot be merged safely; initialization refused");
@@ -339,9 +363,11 @@ export async function preparePipelineRepository(
         }
         const finalProbe = await preflightPipelineRepo(candidate);
         if (finalProbe.ok || finalProbe.code !== "not_git") throw new Error("repository identity changed during initialization; retry");
-        // An existing .git entry of any kind belongs to somebody else.
-        try { await fs.lstat(path.join(candidate, ".git")); throw new Error("Git metadata appeared during initialization; retry"); }
-        catch (error) { if (!missing(error)) throw error; }
+        // A .git entry that was not there, or not like this, belongs to somebody else.
+        const assertMetadata = async () => {
+          if (await ownMetadata(candidate) !== unfinished) throw new Error("Git metadata changed during initialization; retry");
+        };
+        await assertMetadata();
         await assertRoot();
         await assertNoRepositoryAncestor(candidate);
         for (const file of selected.filter(file => file.relative !== ".gitignore" && path.basename(file.relative) === ".gitignore")) {
@@ -351,7 +377,23 @@ export async function preparePipelineRepository(
         else await fs.writeFile(path.join(stableRoot, ".gitignore"), ignore, { flag: "wx" });
         await assertRoot();
         await assertNoRepositoryAncestor(candidate);
-        await fs.rename(path.join(prepared, ".git"), path.join(stableRoot, ".git"));
+        await assertMetadata();
+        const live = path.join(stableRoot, ".git"), aside = path.join(prepared, ".git", UNFINISHED_METADATA);
+        if (unfinished) await fs.rename(live, aside);
+        try {
+          // Judge it again where nobody else writes: a commit may have landed
+          // between the last look and the move.
+          if (unfinished && await gitMetadataState(aside) !== "unfinished") throw new Error("Git metadata changed during initialization; retry");
+          await fs.rename(path.join(prepared, ".git"), live);
+        } catch (error) {
+          if (unfinished) {
+            // Until it is back in place, the cleanup below must not take it.
+            temporary = undefined;
+            await fs.rename(aside, live);
+            temporary = prepared;
+          }
+          throw error;
+        }
         await assertRoot();
         await report(candidate, initialization);
         const ready = await preflightPipelineRepo(candidate);

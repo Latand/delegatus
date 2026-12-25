@@ -2,9 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { ArrowRight, FileText, ImageIcon, Loader2, Paperclip, RotateCw, Trash2, X } from "@/components/icons";
-import { useIsMobile } from "@/hooks/useIsMobile";
-import { getLocale, translate, useLocale } from "@/lib/i18n";
+import { ImageIcon, Paperclip } from "@/components/icons";
+import { getLocale, translate } from "@/lib/i18n";
 /* The refusal contract has ONE home, consumed by every composer (#1224): the
    tray screens an intake here and renders the whole gesture's refusals with the
    same words the task composer uses. */
@@ -147,7 +146,7 @@ function readImage(file: File): Promise<DecodedImage> {
       const base64 = dataUrl.slice(comma + 1);
       resolve({ base64, mime: file.type || "image/png", dataUrl });
     };
-    reader.onerror = () => reject(reader.error ?? new Error(translate(getLocale(), "img.readFailed")));
+    reader.onerror = () => reject(new Error(translate(getLocale(), "img.readFailed")));
     reader.onabort = () => reject(new Error(translate(getLocale(), "img.readAborted")));
     reader.readAsDataURL(file);
   });
@@ -198,6 +197,8 @@ export function useImageAttachments(handlers: {
   onAdded?: () => void;
   imageCapability?: RuntimeImageCapability | null;
   acceptFiles?: boolean;
+  /** The project a streamed upload is made for. */
+  uploadProject?: string;
 }) {
   const [attachments, setAttachments] = useState<PendingAttachment[]>([]);
   const attachmentsRef = useRef<PendingAttachment[]>([]);
@@ -258,12 +259,14 @@ export function useImageAttachments(handlers: {
       uploads.current.set(id, controller);
       void uploadComposerFile(file, controller.signal, percent => {
         if (uploads.current.get(id) === controller) patch(id, attachment => ({ ...attachment, uploadPercent: percent }));
-      }).then(upload => {
+      }, handlers.uploadProject).then(upload => {
         if (uploads.current.get(id) !== controller) return;
         patch(id, attachment => ({ ...attachment, status: "ready", base64: "", upload, uploadPercent: undefined }));
       }, error => {
         if (uploads.current.get(id) !== controller) return;
-        patch(id, attachment => ({ ...attachment, status: "error", error: error instanceof Error ? error.message : translate(getLocale(), "attach.error") }));
+        patch(id, attachment => ({ ...attachment, status: "error", error: refusalStatusText([{
+          name: attachment.name, reason: error instanceof Error ? error.message : translate(getLocale(), "attach.error"),
+        }]) }));
       }).finally(() => { if (uploads.current.get(id) === controller) uploads.current.delete(id); });
       return;
     }
@@ -556,249 +559,6 @@ export function useImageAttachments(handlers: {
 
 export type UseImageAttachmentsReturn = ReturnType<typeof useImageAttachments>;
 
-/** The composer's pending-attachment tray: a bounded, touch-scroll horizontal
-    strip on the phone (persistent 44px removes, per-item spinner/error, retry,
-    and a clear-all once two or more are staged) and a compact hover grid on
-    desktop. Progressive: `reading` slots show a spinner, `error` slots a retry,
-    `ready` slots the thumbnail — all in selection order, never blocking typing.
-    A non-image slot shows its filename instead of a thumbnail, because the name
-    is the only thing that identifies it (#1224). */
-export function ImagePreviewStrip({
-  attachments,
-  onRemove,
-  onRetry,
-  onClearAll,
-}: {
-  attachments: PendingAttachment[];
-  onRemove: (id: string) => void;
-  onRetry: (id: string) => void;
-  onClearAll: () => void;
-}) {
-  const { t } = useLocale();
-  const isMobile = useIsMobile();
-  if (!attachments.length) return null;
-  const readyCount = attachments.filter((attachment) => attachment.status === "ready").length;
-  /* The copy follows what is actually staged: "2 images" while they are images,
-     "2 attachments" the moment one of them is not (#1224). */
-  const hasFiles = attachments.some((attachment) => attachment.kind === "file");
-  const countKey = hasFiles ? "composer.attachmentsCount" : "composer.imagesCount";
-  const countLabel = t(countKey, { count: readyCount || attachments.length });
-
-  const clearAll = attachments.length >= 2 ? (
-    <button
-      type="button"
-      onClick={onClearAll}
-      aria-label={t(hasFiles ? "attach.clearAllAria" : "img.clearAllAria")}
-      className={`inline-flex shrink-0 items-center gap-1 rounded-full border border-border bg-canvas font-semibold text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
-        isMobile ? "h-11 px-3 text-[11px]" : "h-6 px-2 text-[10.5px]"
-      }`}
-    >
-      <Trash2 className="h-3.5 w-3.5" aria-hidden /> {t("img.clearAll")}
-    </button>
-  ) : null;
-
-  const hint = (
-    <span className="inline-flex shrink-0 items-center gap-1 text-[10.5px] font-semibold text-muted">
-      {countLabel} <ArrowRight className="h-3 w-3" aria-hidden /> {t("img.deliveryHint")}
-    </span>
-  );
-
-  if (isMobile) {
-    /* One bounded, horizontally scrolling first row (issue #440). Compact
-       thumbnails and in-row actions keep every slot reachable while the
-       transcript retains the remaining height. */
-    return (
-      <div
-        data-testid="attachment-tray"
-        aria-label={countLabel}
-        className="no-scrollbar flex max-h-16 min-w-0 max-w-full items-center gap-2 overflow-x-auto overscroll-x-contain px-2 pb-1 pt-2"
-      >
-        {attachments.map((attachment, idx) => (
-          <MobileAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
-        ))}
-        {clearAll}
-      </div>
-    );
-  }
-  return (
-    <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5" data-testid="attachment-tray">
-      {attachments.map((attachment, idx) => (
-        <DesktopAttachmentTile key={attachment.id} attachment={attachment} index={idx} onRemove={onRemove} onRetry={onRetry} />
-      ))}
-      {hint}
-      {clearAll}
-    </div>
-  );
-}
-
-/** Per-slot copy, so a file's controls never say "image" (#1224). The file
-    variants name the file, which is the only thing that tells two apart. */
-function slotLabels(attachment: PendingAttachment, t: ReturnType<typeof useLocale>["t"], index: number) {
-  if (attachment.kind === "file") {
-    return {
-      reading: t("attach.readingAria", { name: attachment.name }),
-      remove: t("attach.removeAria", { name: attachment.name }),
-      retry: t("attach.retryAria", { name: attachment.name }),
-    };
-  }
-  return {
-    reading: t("img.readingAria", { n: index + 1 }),
-    remove: t("img.removeAria", { n: index + 1 }),
-    retry: t("img.retryAria", { n: index + 1 }),
-  };
-}
-
-function statusBadge(attachment: PendingAttachment, t: ReturnType<typeof useLocale>["t"], index: number) {
-  if (attachment.status === "reading") {
-    if (attachment.uploadPercent !== undefined) return (
-      <span className="absolute inset-0 flex items-center justify-center rounded bg-canvas text-[9px] font-bold text-secondary"
-        role="progressbar" aria-valuemin={0} aria-valuemax={100} aria-valuenow={attachment.uploadPercent}
-        aria-label={t("attach.uploading", { name: attachment.name, percent: attachment.uploadPercent })}>
-        {attachment.uploadPercent}%
-      </span>
-    );
-    return (
-      <span className="absolute inset-0 flex items-center justify-center rounded bg-canvas/70" aria-label={slotLabels(attachment, t, index).reading}>
-        <Loader2 className="h-4 w-4 animate-spin text-muted" aria-hidden />
-      </span>
-    );
-  }
-  if (attachment.status === "error") {
-    return (
-      <span className="absolute inset-0 flex items-center justify-center rounded bg-danger/10" role="status" aria-label={attachment.error} title={attachment.error}>
-        <span className="text-[10px] font-bold uppercase text-danger">!</span>
-      </span>
-    );
-  }
-  return null;
-}
-
-function Thumb({ attachment, index }: { attachment: PendingAttachment; index: number }) {
-  const { t } = useLocale();
-  if (attachment.kind === "file") {
-    return (
-      <span className="flex h-full w-full items-center justify-center rounded border border-border bg-sunken text-muted" aria-hidden>
-        <FileText className="h-4 w-4" />
-      </span>
-    );
-  }
-  if (attachment.status === "ready" && attachment.preview) {
-    /* eslint-disable-next-line @next/next/no-img-element */
-    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover" />;
-  }
-  if (attachment.preview) {
-    /* eslint-disable-next-line @next/next/no-img-element */
-    return <img src={attachment.preview} alt={t("img.previewAlt", { n: index + 1 })} className="h-full w-full rounded border border-border object-cover opacity-60" />;
-  }
-  return <span className="flex h-full w-full items-center justify-center rounded border border-border bg-sunken text-muted" aria-hidden><ImageIcon className="h-4 w-4" /></span>;
-}
-
-function MobileAttachmentTile({ attachment, index, onRemove, onRetry }: { attachment: PendingAttachment; index: number; onRemove: (id: string) => void; onRetry: (id: string) => void }) {
-  const { t } = useLocale();
-  const labels = slotLabels(attachment, t, index);
-  return (
-    <div
-      className={`relative flex h-12 shrink-0 flex-col ${attachment.kind === "file" ? "w-auto max-w-[10rem]" : "w-12"}`}
-      data-testid="attachment-tile"
-      data-status={attachment.status}
-      data-kind={attachment.kind}
-    >
-      <span className={`relative flex h-12 items-center gap-1.5 ${attachment.kind === "file" ? "min-w-0 rounded border border-border bg-sunken pl-1.5 pr-7" : "w-12"}`}>
-        <span className={`relative shrink-0 ${attachment.kind === "file" ? "h-8 w-8" : "h-12 w-12"}`}>
-          <Thumb attachment={attachment} index={index} />
-          {statusBadge(attachment, t, index)}
-        </span>
-        {attachment.kind === "file" ? (
-          <span className="min-w-0 truncate text-[11px] font-semibold text-secondary" title={attachment.name}>{attachment.name}</span>
-        ) : null}
-      </span>
-      {/* Persistent 44px remove target (touch has no hover): a 24px visual chip
-          with an inset-inflated hit area. */}
-      <button
-        type="button"
-        onClick={() => onRemove(attachment.id)}
-        aria-label={labels.remove}
-        className="absolute right-0.5 top-0.5 flex h-6 w-6 items-center justify-center rounded-full border border-border bg-card text-muted shadow-1 before:absolute before:-inset-2.5 before:content-[''] hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-      >
-        <X className="h-3 w-3" aria-hidden />
-      </button>
-      {attachment.status === "error" ? (
-        <button
-          type="button"
-          onClick={() => onRetry(attachment.id)}
-          aria-label={labels.retry}
-          className="absolute inset-x-0 bottom-0 mx-auto flex h-5 items-center justify-center gap-0.5 rounded-full border border-border bg-card px-1.5 text-[9px] font-bold text-warning before:absolute before:-inset-3 before:content-[''] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-        >
-          <RotateCw className="h-3 w-3" aria-hidden /> {t("img.retry")}
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
-function DesktopAttachmentTile({ attachment, index, onRemove, onRetry }: { attachment: PendingAttachment; index: number; onRemove: (id: string) => void; onRetry: (id: string) => void }) {
-  const { t } = useLocale();
-  const labels = slotLabels(attachment, t, index);
-  if (attachment.kind === "file") {
-    return (
-      <div
-        className="group/img relative flex h-10 max-w-[12rem] items-center gap-1.5 rounded border border-border bg-sunken pl-1.5 pr-2"
-        data-testid="attachment-tile"
-        data-status={attachment.status}
-        data-kind="file"
-      >
-        <span className="relative h-6 w-6 shrink-0">
-          <Thumb attachment={attachment} index={index} />
-          {statusBadge(attachment, t, index)}
-        </span>
-        <span className="min-w-0 truncate text-[10.5px] font-semibold text-secondary" title={attachment.name}>{attachment.name}</span>
-        {attachment.status === "error" ? (
-          <button
-            type="button"
-            onClick={() => onRetry(attachment.id)}
-            aria-label={labels.retry}
-            className="shrink-0 text-warning focus-visible:outline-none"
-          >
-            <RotateCw className="h-3 w-3" aria-hidden />
-          </button>
-        ) : null}
-        <button
-          type="button"
-          onClick={() => onRemove(attachment.id)}
-          aria-label={labels.remove}
-          className="shrink-0 text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-        >
-          <X className="h-3 w-3" aria-hidden />
-        </button>
-      </div>
-    );
-  }
-  return (
-    <div className="group/img relative h-10 w-10" data-testid="attachment-tile" data-status={attachment.status} data-kind="image">
-      <Thumb attachment={attachment} index={index} />
-      {statusBadge(attachment, t, index)}
-      <button
-        type="button"
-        onClick={() => onRemove(attachment.id)}
-        aria-label={labels.remove}
-        className="absolute -right-1 -top-1 hidden h-4 w-4 items-center justify-center rounded-full border border-border bg-card text-muted shadow-1 hover:text-danger group-hover/img:flex focus-visible:flex focus-visible:outline-none"
-      >
-        <X className="h-2.5 w-2.5" aria-hidden />
-      </button>
-      {attachment.status === "error" ? (
-        <button
-          type="button"
-          onClick={() => onRetry(attachment.id)}
-          aria-label={labels.retry}
-          className="absolute -bottom-1 left-1/2 flex h-4 -translate-x-1/2 items-center justify-center rounded-full border border-border bg-card px-1 text-[8px] font-bold text-warning focus-visible:outline-none"
-        >
-          <RotateCw className="h-2.5 w-2.5" aria-hidden />
-        </button>
-      ) : null}
-    </div>
-  );
-}
-
 /** Hidden file input plus its trigger button, wired to a picker ref it owns
     internally. Shared by the pane composer and the spawn dialog.
 
@@ -836,7 +596,7 @@ export function ImagePickerButton({
         }}
       />
       <button type="button" aria-label={ariaLabel} title={disabledReason} disabled={disabled} onClick={() => fileRef.current?.click()} className={className}>
-        {acceptFiles ? <Paperclip className="h-4 w-4" aria-hidden /> : <ImageIcon className="h-4 w-4" aria-hidden />}
+        {acceptFiles ? <Paperclip aria-hidden /> : <ImageIcon aria-hidden />}
       </button>
     </>
   );

@@ -20,10 +20,13 @@ test.skipIf(process.platform !== "linux")("the ordinary automatic owner retires 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "automatic-attempt-")); roots.push(root);
   const before = { ...process.env }, state = path.join(root, "state"), scratch = path.join(state, "scratch");
   fs.mkdirSync(scratch, { recursive: true }); process.env.LLV_STATE_DIR = state;
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(path.join(repo, ".git"), { recursive: true });
   const ended = finishedLane(root, "2020-01-01T00:00:00Z");
   const running = (id: string, launchId: string) => {
-    const lane = finishedLane(root, "2020-01-01T00:00:00Z");
+    const lane = finishedLane(repo, "2020-01-01T00:00:00Z");
     lane.id = id; Object.assign(lane, pipelineIdentity(id, lane.task, lane.repoDir)); lane.state = "running"; lane.closedAt = null;
+    fs.mkdirSync(path.join(lane.worktreeDir!, ".git"), { recursive: true });
     lane.cursor = { stageId: "build", state: "running", input: null, activatedBy: null };
     lane.runs[0]!.attempts.push({ n: 1, state: "running", launchId, effectiveRole: lane.stages[0]!.effectiveRole,
       conversationId: "fixture", sessionId: null, agentPath: null, paneId: null, flowId: null,
@@ -60,7 +63,7 @@ test.skipIf(process.platform !== "linux")("the ordinary automatic owner retires 
   } finally { store.close(); restoreEnvironment(before); }
 }, 120000);
 
-test.skipIf(process.platform !== "linux")("the ordinary persisted cursor measures zero-cache roots beyond a protected prefix", async () => {
+test.skipIf(process.platform !== "linux")("the ordinary expiry schedule measures zero-cache roots beyond a protected prefix", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "zero-cache-attempt-")); roots.push(root);
   const before = { ...process.env }, state = path.join(root, "state"), scratch = path.join(state, "scratch");
   fs.mkdirSync(scratch, { recursive: true }); process.env.LLV_STATE_DIR = state;
@@ -78,18 +81,16 @@ test.skipIf(process.platform !== "linux")("the ordinary persisted cursor measure
     const config = path.join(root, "fixture.json");
     fs.writeFileSync(config, JSON.stringify({ now: NOW, freeBytes: 1e12, realClock: true, measureCost: 0 }));
     process.env.LLV_PRESSURE_FIXTURE = config; process.env.LLV_TEMP_SWEEP = "on"; process.env.LLV_ATTEMPT_TEMP_CAP_BYTES = "0";
-    let removed = 0, observedUncachedMeasurement = false, complete = false;
-    for (let tick = 0; tick < 8; tick++) {
-      // A fresh real helper must resume the same inventory rather than
-      // restarting on the known-size protected prefix.
+    const expired = count - prefix - 1;
+    let removed = 0, observedMeasuredRemoval = false;
+    for (let tick = 0; tick < 8 && removed < expired; tick++) {
+      // A fresh helper honors earlier holds and reaches the unmeasured suffix.
       const report = await realParentPass(true); expect(report.errors).toBe(0); removed += report.removed;
-      observedUncachedMeasurement ||= report.outcomes.some(row => directories.slice(prefix + 1).includes(row.directory)
-        && row.disposition === "removed" && row.bytes > 0 && row.allocation !== "recorded");
-      if (report.pass?.ended === "complete") {
-        expect(report.pass.total).toBe(count); complete = true; break;
-      }
+      observedMeasuredRemoval ||= report.outcomes.some(row => directories.slice(prefix + 1).includes(row.directory)
+        && row.disposition === "removed" && row.bytes > 0);
+      expect(report).toMatchObject({ pressure: false, pass: null, rootPageLimit: 32 });
     }
-    expect(complete).toBeTrue(); expect(removed).toBe(count - prefix - 1); expect(observedUncachedMeasurement).toBeTrue();
+    expect(removed).toBe(expired); expect(observedMeasuredRemoval).toBeTrue();
     expect(store.owner(directories[prefix]!)!.bytes).toBeGreaterThan(0);
     for (let n = 0; n < count; n++) {
       if (n <= prefix) expect(fs.readFileSync(path.join(directories[n]!, "data"))).toEqual(Buffer.alloc(4096, n));
@@ -145,7 +146,7 @@ test.skipIf(process.platform !== "linux")("24h boundaries upgrade legacy schedul
     const { recordedRootHeld } = await import("../recordedChecks/store"); expect(recordedRootHeld(directories[2]!)).toBeTrue();
     const reopened = await attemptScratchAuthority(store.owner(directories[1]!)!, undefined, () => NOW + 1);
     fs.unlinkSync(path.join(directories[1]!, ".delegatus-keep"));
-    lane.state = "paused"; lane.closedAt = null; savePipelines([lane]);
+    lane.state = "paused"; lane.closedAt = null; fs.mkdirSync(path.join(lane.worktreeDir!, ".git"), { recursive: true }); savePipelines([lane]);
     expect(reopened.isCurrent()).toBeFalse();
     expect((await attemptScratchAuthority(store.owner(directories[1]!)!, undefined, () => NOW + 1)).state).toBe("unknown");
     const resumed = await realParentPass(true); expect(resumed.removed).toBe(0);

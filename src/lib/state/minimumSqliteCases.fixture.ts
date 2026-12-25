@@ -17,6 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { buildPipeline } from "@/lib/pipelines/store";
+import { parseViewerDeploymentListCursor } from "@/lib/runtime/contracts";
 import { minimumSqliteLibrary, minimumSqliteModule } from "./minimumSqlite.fixture";
 
 const sqlite = minimumSqliteModule(minimumSqliteLibrary());
@@ -51,7 +52,7 @@ const pipelines = { collection: "pipelines", schemaVersion: 1, busyMessage: "bus
   decode: (raw: unknown) => raw as Pipeline, clone: (row: Pipeline) => structuredClone(row) };
 
 /** Writes `filename` on Bun's own SQLite in a child, as a newer SQLite leaves it. */
-function seed(filename: string, mode: "legacy" | "foreign" | "journal" | "journal-foreign", row: Pipeline): void {
+function seed(filename: string, mode: "legacy" | "foreign" | "journal" | "journal-foreign" | "journal-julianday", row: Pipeline): void {
   const child = Bun.spawnSync([process.execPath, SEED, filename, mode, JSON.stringify(row)], { stdout: "pipe", stderr: "pipe" });
   if (child.exitCode !== 0) throw new Error(`seed child failed: ${child.stderr.toString()}`);
 }
@@ -414,17 +415,171 @@ test("a set-aside database is left alone when it is really damaged, or when the 
   expect(digest(usedAside)).toBe(asideDigest);
 });
 
-test("the runtime journal's deployment list orders by start time on the minimum SQLite", async () => {
+test("the runtime journal pages exact millisecond start times on the minimum SQLite", async () => {
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { root } = sandbox();
   const journal = new RuntimeJournal(path.join(root, "journal.sqlite"));
   try {
     const db = (journal as unknown as { db: InstanceType<typeof sqlite.Database> }).db;
     const insert = db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment', ?, 1, ?, ?, 1)");
-    for (const [index, [id, createdAt]] of [["deployment-b", "2026-10-21T11:00:00.250Z"], ["deployment-a", "2026-10-21T12:00:00.750Z"], ["deployment-c", "2026-10-20T12:00:00.000Z"]].entries()) {
+    const timestamps = [
+      ["deployment-z", "2026-10-11T04:58:01.000Z"],
+      ["deployment-a", "2026-10-11T04:58:01.001Z"],
+      ["deployment-b", "2026-10-11T05:58:01.001+01:00"],
+      ["deployment-c", "2026-10-11T04:58:00.999Z"],
+    ] as const;
+    for (const [index, [id, createdAt]] of timestamps.entries()) {
       insert.run(id, JSON.stringify({ deploymentId: id, idempotencyKey: id, createdAt, updatedAt: createdAt, phase: "succeeded", terminal: true }), index + 1);
     }
-    expect(journal.listViewerDeployments({ limit: 3 }).deployments.map(row => row.deploymentId)).toEqual(["deployment-a", "deployment-b", "deployment-c"]);
+    const expected = [timestamps[2], timestamps[1], timestamps[0], timestamps[3]];
+    expect(journal.listViewerDeployments({ limit: 4 }).deployments.map(row => row.deploymentId)).toEqual(expected.map(([id]) => id));
+    let cursor: string | undefined;
+    for (const [index, [id, startedAt]] of expected.entries()) {
+      const page = journal.listViewerDeployments({ limit: 1, cursor, compact: index % 2 === 1 });
+      expect(page.deployments.map(row => row.deploymentId)).toEqual([id]);
+      const hasMore = index < expected.length - 1;
+      expect(page.hasMore).toBe(hasMore);
+      expect(parseViewerDeploymentListCursor(page.nextCursor ?? undefined)).toEqual(hasMore ? [Date.parse(startedAt), id, false, false] : null);
+      cursor = page.nextCursor ?? undefined;
+    }
+  } finally { journal.close(); }
+});
+
+const deploymentIndexSchema = "SELECT sql FROM sqlite_master WHERE name = 'deployment_list_started'";
+const oldDeploymentList = `SELECT id FROM entities INDEXED BY deployment_list_started WHERE kind = 'deployment'
+  ORDER BY COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+    CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) DESC, id DESC LIMIT 25`;
+
+test("deployment index migration backs up committed WAL rows and lets an older reader and writer keep using the journal", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { filename } = sandbox();
+  seed(filename, "journal-julianday", pipeline("fixture"));
+  const oldReader = new sqlite.Database(filename, { readonly: true });
+  const oldWriter = new sqlite.Database(filename);
+  const backup = `${filename}.before-deployment-list-millis.sqlite`;
+  try {
+    oldReader.exec("BEGIN");
+    const legacyIndex = oldReader.query(deploymentIndexSchema).get();
+    const legacyPage = oldReader.query(oldDeploymentList).all();
+    expect(legacyPage).toHaveLength(2);
+    const insert = oldWriter.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment',?,1,?,1,1)");
+    const add = (deploymentId: string, createdAt: string) => insert.run(deploymentId, JSON.stringify({ deploymentId, createdAt }));
+    add("deployment-wal", "2026-10-11T04:58:00.500Z");
+
+    const journal = new RuntimeJournal(filename);
+    try {
+      expect(journal.listViewerDeployments().deployments.map(row => row.deploymentId)).toEqual(["deployment-a", "deployment-z", "deployment-wal"]);
+      expect(oldReader.query(deploymentIndexSchema).get()).toEqual(legacyIndex);
+      expect(oldReader.query(oldDeploymentList).all()).toEqual(legacyPage);
+      oldReader.exec("COMMIT");
+      expect(oldReader.query(deploymentIndexSchema).get()).not.toEqual(legacyIndex);
+      expect(oldReader.query(oldDeploymentList).all()).toHaveLength(3);
+      expect(rows(backup, deploymentIndexSchema)).toEqual([legacyIndex]);
+      expect(rows(backup, oldDeploymentList)).toHaveLength(3);
+      expect(rows(backup, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
+
+      add("deployment-old-writer", "2026-10-11T04:58:01.002Z");
+      expect(journal.listViewerDeployments({ limit: 1 }).deployments[0]?.deploymentId).toBe("deployment-old-writer");
+      expect(rows(filename, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
+    } finally { journal.close(); }
+
+    const backupDigest = digest(backup);
+    const schemaVersion = rows(filename, "PRAGMA schema_version");
+    const reopened = new RuntimeJournal(filename);
+    try { expect(reopened.listViewerDeployments().deployments[0]?.deploymentId).toBe("deployment-old-writer"); }
+    finally { reopened.close(); }
+    expect(digest(backup)).toBe(backupDigest);
+    expect(rows(filename, "PRAGMA schema_version")).toEqual(schemaVersion);
+  } finally { oldWriter.close(); oldReader.close(); }
+});
+
+test("a v1 deployment cursor requires pagination restart after SQLite 3.39 index migration", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { filename } = sandbox();
+  seed(filename, "journal-julianday", pipeline("fixture"));
+  const db = new sqlite.Database(filename);
+  try {
+    db.exec("DROP INDEX deployment_list_started");
+    db.exec(`CREATE INDEX deployment_list_started ON entities(
+      COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+        CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) DESC, id DESC)
+      WHERE kind='deployment'`);
+    db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment','deployment-c',1,?,3,1)")
+      .run(JSON.stringify({ deploymentId: "deployment-c", createdAt: "2026-10-11T04:58:00.999Z", updatedAt: "2026-10-11T04:58:00.999Z" }));
+    const oldOrder = `COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+      CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000)`;
+    const oldFirstPage = db.query(`SELECT id, ${oldOrder} AS started_at FROM entities
+      INDEXED BY deployment_list_started WHERE kind='deployment' ORDER BY started_at DESC, id DESC LIMIT 1`).all() as Array<{ id: string; started_at: number }>;
+    expect(oldFirstPage.map(row => row.id)).toEqual(["deployment-z"]);
+    const oldContinuation = db.query(`SELECT id FROM entities INDEXED BY deployment_list_started
+      WHERE kind='deployment' AND (${oldOrder} < ? OR (${oldOrder} = ? AND id < ?))
+      ORDER BY ${oldOrder} DESC, id DESC LIMIT 1`).get(oldFirstPage[0]!.started_at, oldFirstPage[0]!.started_at, oldFirstPage[0]!.id) as { id: string } | null;
+    expect(oldContinuation?.id).toBe("deployment-a");
+  } finally { db.close(); }
+  const firstPageKey: number = (() => {
+    const old = new sqlite.Database(filename, { readonly: true });
+    try {
+      return Number((old.query(`SELECT COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER),
+        CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000) AS started_at
+        FROM entities INDEXED BY deployment_list_started WHERE kind='deployment' AND id='deployment-z'`).get() as { started_at: number }).started_at);
+    } finally { old.close(); }
+  })();
+  const oldCursor = Buffer.from(JSON.stringify([1, firstPageKey, "deployment-z"])).toString("base64url");
+  const journal = new RuntimeJournal(filename);
+  try {
+    expect(parseViewerDeploymentListCursor(oldCursor)).toEqual([firstPageKey, "deployment-z", false, true]);
+    expect(() => journal.listViewerDeployments({ limit: 1, cursor: oldCursor })).toThrow("restart pagination");
+    expect(journal.listViewerDeployments({ limit: 3 }).deployments.map(row => row.deploymentId))
+      .toEqual(["deployment-a", "deployment-z", "deployment-c"]);
+  } finally { journal.close(); }
+});
+
+test("deployment index migration leaves the old schema usable after a backup refusal and an interrupted rebuild", async () => {
+  const { RuntimeJournal } = await import("@/runtime-host/journal");
+  const { root, filename } = sandbox();
+  seed(filename, "journal-julianday", pipeline("fixture"));
+  const legacyIndex = rows(filename, deploymentIndexSchema);
+  const legacyPage = rows(filename, oldDeploymentList);
+  const backup = `${filename}.before-deployment-list-millis.sqlite`;
+  fs.mkdirSync(backup);
+  expect(() => new RuntimeJournal(filename)).toThrow(/rename/);
+  expect(rows(filename, deploymentIndexSchema)).toEqual(legacyIndex);
+  expect(rows(filename, oldDeploymentList)).toEqual(legacyPage);
+  fs.rmdirSync(backup);
+
+  const childFile = path.join(root, "interrupt-index-migration.test.ts");
+  fs.writeFileSync(childFile, `
+    import { expect, test } from "bun:test";
+    import { Database } from "bun:sqlite";
+    import { RuntimeJournal } from ${JSON.stringify(path.join(import.meta.dir, "../../runtime-host/journal.ts"))};
+    test("interrupt the minimum-SQLite writer after the DDL", () => {
+      const probe = new Database(":memory:");
+      expect(probe.query("SELECT sqlite_version() AS v").get()).toEqual({ v: "3.39.4" });
+      probe.close();
+      const exec = Database.prototype.exec;
+      Database.prototype.exec = function (sql, ...args) {
+        const result = exec.call(this, sql, ...args);
+        if (sql.startsWith("CREATE INDEX deployment_list_started ")) process.exit(73);
+        return result;
+      };
+      new RuntimeJournal(${JSON.stringify(filename)}).close();
+    });
+  `);
+  const interrupted = Bun.spawnSync([process.execPath, "test", "--preload", path.join(import.meta.dir, "minimumSqlite.preload.ts"),
+    childFile], { stdout: "pipe", stderr: "pipe" });
+  if (interrupted.exitCode !== 73) throw new Error(`index rebuild child exited ${interrupted.exitCode}: ${interrupted.stderr.toString()}`);
+  expect(rows(filename, deploymentIndexSchema)).toEqual(legacyIndex);
+  expect(rows(filename, oldDeploymentList)).toEqual(legacyPage);
+  expect(rows(backup, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
+
+  const partial = `${backup}.partial`;
+  fs.mkdirSync(partial);
+  fs.writeFileSync(path.join(partial, "journal.sqlite"), "incomplete copy");
+  const journal = new RuntimeJournal(filename);
+  try {
+    expect(journal.listViewerDeployments().deployments.map(row => row.deploymentId)).toEqual(["deployment-a", "deployment-z"]);
+    expect(rows(filename, "PRAGMA integrity_check")).toEqual([{ integrity_check: "ok" }]);
+    expect(fs.existsSync(partial)).toBe(false);
   } finally { journal.close(); }
 });
 
@@ -457,4 +612,47 @@ test("the runtime host names an incompatible journal schema without classifying 
   expect((caught as Error).message).toContain("SQLite 3.39.4 cannot compile: foreign_runtime_view");
   expect(runtimeDataCorruptionCode(caught)).toBeUndefined();
   expect(digest(filename)).toBe(before);
+});
+
+test("operator decisions: the projection triggers and the import run on the minimum SQLite", async () => {
+  const { importOperatorDecisions } = await import("@/lib/decisions/import");
+  const { at, decisionRows, fixtureDecision, fixtureRound, putRow, roundId, scratchState } = await import("@/lib/decisions/decisions.fixture");
+  const { closeStateWriterConnections } = await import("./sqliteStateStore");
+  const { root, file, db } = scratchState(owned);
+  try {
+    expect(db.query("SELECT sqlite_version() AS v").get()).toEqual({ v: "3.39.4" });
+    const answers = [{ questionId: "place", options: [1] }, { questionId: "scope", options: [0] }];
+    // Live writes through the triggers: a seat round and a task round.
+    putRow(db, "seat-decisions", roundId(1), fixtureRound(1));
+    putRow(db, "seat-decisions", roundId(1), { ...fixtureRound(1), decision: fixtureDecision(at(1), { kind: "operator" }, answers) });
+    // An amendment at another time through the same raw UPSERT an older release uses.
+    const amended = { ...fixtureRound(1), decision: fixtureDecision(at(9), { kind: "operator" },
+      [{ questionId: "place", options: [0] }, { questionId: "scope", options: [1] }], { revision: 2 }) };
+    putRow(db, "seat-decisions", roundId(1), amended);
+    expect(JSON.parse(db.query<{ v: string }, [string]>("SELECT value_json AS v FROM state_rows WHERE collection = 'seat-decisions' AND row_key = ?").get(roundId(1))!.v)).toEqual(amended);
+    putRow(db, "tasks", "t:task-a", { id: "task-a", project: "project-a", prototypeReviews: [
+      { ...fixtureRound(2, { taskId: "task-a" }), decision: fixtureDecision(at(2), { kind: "agent", conversationId: "conversation_seat" }, answers) }] });
+    putRow(db, "tasks", "t:task-a", { id: "task-a", project: "project-a", status: "done", prototypeReviews: [
+      { ...fixtureRound(2, { taskId: "task-a" }), decision: fixtureDecision(at(2), { kind: "agent", conversationId: "conversation_seat" }, answers) }] });
+    // A Legatus log row for an evicted round, imported at startup.
+    db.query(`INSERT INTO legatus_decision_log(review_id, at, project, task_id, subject, author, answers, questions)
+      VALUES (?, ?, 'project-a', NULL, 'Evicted', ?, ?, ?)`).run(roundId(3), at(3),
+      JSON.stringify({ kind: "legatus", conversationId: "conversation_legatus" }), JSON.stringify(answers), JSON.stringify(fixtureRound(3).questions));
+    const report = await importOperatorDecisions({ filename: file, snapshotDir: path.join(root, "none"), transcriptIndex: path.join(root, "none.sqlite") });
+    expect(report.sources.find(source => source.source === "legatus-log")!.run.revisions.inserted).toBe(2);
+    expect(decisionRows(db).map(row => [row.decision_key.slice(-6), row.source, row.answered_by, row.choice_json])).toEqual([
+      ["/place", "form", "operator", '["New window"]'], ["/place", "form", "operator", '["Existing review"]'],
+      ["/scope", "form", "operator", '["Desktop"]'], ["/scope", "form", "operator", '["Phone"]'],
+      ["/place", "form", "seat", '["New window"]'], ["/scope", "form", "seat", '["Desktop"]'],
+      ["/place", "migrated-legatus-log", "legatus", '["New window"]'], ["/scope", "migrated-legatus-log", "legatus", '["Desktop"]'],
+    ]);
+    expect(() => db.query("UPDATE operator_decision_revisions SET outcome = 'x'").run()).toThrow("append-only");
+    // Removing both rows runs the delete triggers and keeps every revision.
+    db.query("DELETE FROM state_rows WHERE (collection = 'seat-decisions' AND row_key = ?) OR (collection = 'tasks' AND row_key = 't:task-a')").run(roundId(1));
+    expect(db.query("SELECT count(*) AS n FROM state_rows WHERE row_key IN (?, 't:task-a')").get(roundId(1))).toEqual({ n: 0 });
+    expect(decisionRows(db)).toHaveLength(8);
+  } finally {
+    db.close();
+    closeStateWriterConnections();
+  }
 });

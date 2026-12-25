@@ -3,6 +3,7 @@ import path from "node:path";
 
 import { listCodexAccounts, UnknownAccountError, type CodexAccount } from "./codex";
 import { accountProbeIdentity, accountProbeSnapshot, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "./accountMutation";
+import { showAccountAfterSignIn, signedInAccountIsHidden } from "./inactiveAccounts";
 import { statePath } from "../configDir";
 import { accountsCollectionRevision, CODEX_ACCOUNTS_SOURCE, CODEX_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
 import {
@@ -156,13 +157,15 @@ export class ManagedCodexRuntime {
   private recordDrain: Promise<void> | null = null;
   private recordRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private recordRetryAttempt = 0;
-  private readonly startClient: (home: string) => Promise<CodexAppServerClient>;
+  private readonly startClient: (home: string, profile?: "quota") => Promise<CodexAppServerClient>;
   private readonly now: () => number;
   private readonly observeSignedIn: (accountId: string) => Promise<void>;
   private readonly stateFile: string;
 
   constructor(options: ManagedCodexRuntimeOptions = {}) {
-    this.startClient = options.startClient ?? ((home) => CodexAppServerClient.start({ home }));
+    const start = options.startClient;
+    this.startClient = start ? home => start(home)
+      : (home, protocolProfile) => CodexAppServerClient.start({ home, protocolProfile });
     this.observeSignedIn = options.observeSignedIn ?? (async (accountId) => {
       const { refreshAccountLimits } = await import("@/lib/accounts/liveLimits");
       await refreshAccountLimits("codex", accountId, { phase: "login-complete" });
@@ -257,6 +260,8 @@ export class ManagedCodexRuntime {
   }
 
   private async completeSignedIn(attempt: ActiveAttempt): Promise<void> {
+    /* A hidden account signed in from the «Неактивні» group returns to work at once. */
+    if (signedInAccountIsHidden("codex", attempt.accountId)) await showAccountAfterSignIn("codex", attempt.accountId);
     try { await this.observeSignedIn(attempt.accountId); }
     catch { console.warn("Codex login completed, but its account observation failed"); }
     if (this.owns(attempt)) this.settle(attempt, "completed", null, true);
@@ -418,7 +423,7 @@ export class ManagedCodexRuntime {
   private async probeQuotaUnlocked(account: CodexAccount): Promise<CodexQuotaProbe> {
     const active = this.active.get(canonicalHome(account.home));
     if (active?.client) return this.probeQuotaFrom(active.client);
-    const client = await this.startClient(account.home);
+    const client = await this.startClient(account.home, "quota");
     try { return await this.probeQuotaFrom(client); }
     finally { client.close(); }
   }

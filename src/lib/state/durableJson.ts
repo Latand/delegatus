@@ -1,11 +1,17 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import type { FileHandle } from "node:fs/promises";
 import path from "node:path";
 
 export interface DurableWriteOptions {
   /** Indentation passed to `JSON.stringify`; `0` writes one compact line.
       Defaults to 2, the shape every durable record has used. */
   space?: number;
+  /** `false` replaces the file whole but skips both disk syncs. A process crash
+      still leaves the old or the new file; a power loss can also leave an empty
+      or torn one. Only for a record that describes live processes, which a
+      power loss ends too, and whose reader discards a file it cannot parse. */
+  sync?: boolean;
 }
 
 /**
@@ -19,7 +25,28 @@ export interface DurableWriteOptions {
  */
 export function writeJsonDurably(target: string, value: unknown, options: DurableWriteOptions = {}): void {
   const space = options.space ?? 2;
-  writeTextDurably(target, `${space > 0 ? JSON.stringify(value, null, space) : JSON.stringify(value)}\n`);
+  writeTextDurably(target, `${space > 0 ? JSON.stringify(value, null, space) : JSON.stringify(value)}\n`, options.sync);
+}
+
+/** Flush the temporary file off-loop, then check authority immediately before
+ * publishing its name. The caller serializes competing writers. */
+export async function writeJsonDurablyIfCurrent(target: string, value: unknown, current: () => boolean,
+  flush = (file: FileHandle) => file.sync()) {
+  const temp = target + "." + crypto.randomUUID() + ".tmp";
+  const handle = await fs.promises.open(temp, "wx", 0o600);
+  try {
+    try {
+      await handle.writeFile(JSON.stringify(value) + "\n");
+      await flush(handle);
+    } finally { await handle.close(); }
+    if (!current()) return false;
+    fs.renameSync(temp, target);
+    if (process.platform !== "win32") {
+      const directory = await fs.promises.open(path.dirname(target), "r");
+      try { await directory.sync(); } finally { await directory.close(); }
+    }
+    return true;
+  } finally { await fs.promises.rm(temp, { force: true }); }
 }
 
 /** fsync one file by path, for a writer that owns its own temp-and-rename steps.
@@ -34,18 +61,19 @@ export function fsyncPath(filename: string, platform: NodeJS.Platform = process.
 }
 
 /** The same durable write for a body that is already serialized. */
-export function writeTextDurably(target: string, text: string): void {
+export function writeTextDurably(target: string, text: string | Iterable<string>, sync = true): void {
   fs.mkdirSync(path.dirname(target), { recursive: true });
   const temp = path.join(path.dirname(target), `.${path.basename(target)}.${process.pid}.${crypto.randomUUID()}.tmp`);
   let descriptor: number | null = null;
   try {
     descriptor = fs.openSync(temp, "wx", 0o600);
-    fs.writeFileSync(descriptor, text, "utf8");
-    fs.fsyncSync(descriptor);
+    if (typeof text === "string") fs.writeFileSync(descriptor, text, "utf8");
+    else for (const chunk of text) fs.writeFileSync(descriptor, chunk, "utf8");
+    if (sync) fs.fsyncSync(descriptor);
     fs.closeSync(descriptor);
     descriptor = null;
     fs.renameSync(temp, target);
-    fsyncPath(path.dirname(target));
+    if (sync) fsyncPath(path.dirname(target));
   } finally {
     if (descriptor !== null) fs.closeSync(descriptor);
     fs.rmSync(temp, { force: true });

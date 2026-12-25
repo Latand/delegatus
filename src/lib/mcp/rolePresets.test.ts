@@ -78,7 +78,8 @@ test("a read answers every role's config and variants, the revision, the health 
   const registry = await read();
   expect(registry.revision).toStartWith("roles-");
   expect(registry.health).toEqual({ state: "healthy" });
-  expect(registry.roles.map((role) => role.id)).toEqual(["orchestrator", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "deployer", "merger", "maintainer", "curator", "issue-reporter", "visual-critic"]);
+  expect(registry.roles.find(role => role.id === "legatus")).toMatchObject({ config: { engine: "codex", effort: "high" } });
+  expect(registry.roles.map((role) => role.id)).toEqual(["orchestrator", "legatus", "reviewer", "verifier", "builder", "architect", "cleaner", "prod-auditor", "deployer", "merger", "maintainer", "curator", "issue-reporter", "visual-critic"]);
   const builder = registry.roles.find((role) => role.id === "builder")!;
   expect(builder.config).toEqual(builder.shipped.config);
   expect(Object.keys(builder.variants!)).toContain("frontend");
@@ -187,11 +188,11 @@ test("an unknown model is refused with the valid choices and nothing is written,
 test("a model of the other engine, and a family the store would accept but the catalogue lacks, are refused", async () => {
   for (const config of [
     { engine: "claude", model: "gpt-6.1-sol", effort: "high" },
-    { engine: "claude", model: "claude-opus-5-5", effort: "high" },
+    { engine: "claude", model: "claude-opus-5-7", effort: "high" },
   ]) {
     const refused = await refusal(tools(SEAT).role_presets({ clientRequestId: `bad-${config.model}`, overrides: { builder: { config } } }));
     expect(refused.details.code).toBe("role_presets_invalid");
-    expect(refused.message).toContain("claude-sonnet-5-5");
+    expect(refused.message).toContain("claude-sonnet-5-6");
   }
 });
 
@@ -272,6 +273,37 @@ test("expectedRevision without overrides is refused as a misuse, not silently re
   await expect(tools(SEAT).role_presets({ clientRequestId: "misuse", expectedRevision: "roles-1-x" })).rejects.toThrow("expectedRevision applies to a write");
 });
 
+const AGY = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
+
+test("no write moves a row onto Antigravity unless the operator's confirmation names that row, and the refusal says which rows", async () => {
+  const before = await read();
+  const overrides = { builder: { config: AGY, variants: { frontend: AGY } } };
+  const refused = await refusal(tools(SEAT).role_presets({ clientRequestId: "agy-1", overrides }));
+  expect(refused.details.code).toBe("role_presets_antigravity_unconfirmed");
+  expect(refused.message).toContain("builder, builder:frontend");
+  expect(refused.message).toContain("Antigravity (Gemini)");
+  expect(refused.details.rows).toEqual([expect.objectContaining({ row: "builder" }), expect.objectContaining({ row: "builder:frontend" })]);
+  /* A gateway (the operator's own session) is held to the same rule, and one row named is not both. */
+  await refusal(tools(GATEWAY).role_presets({ clientRequestId: "agy-2", overrides }));
+  await refusal(tools(SEAT).role_presets({ clientRequestId: "agy-3", overrides, confirmAntigravity: ["builder"] }));
+  await expect(tools(SEAT).role_presets({ clientRequestId: "agy-4", overrides, confirmAntigravity: "builder" })).rejects.toThrow("confirmAntigravity must be a list");
+  expect(hasRoleOverrides()).toBe(false);
+  expect((await read()).revision).toBe(before.revision);
+  expect(auditLines()).toEqual([]);
+
+  const written = await tools(SEAT).role_presets({ clientRequestId: "agy-5", overrides, confirmAntigravity: ["builder", "builder:frontend"] }) as { changed: boolean; rows: { row: string }[] };
+  expect(written.changed).toBe(true);
+  expect(written.rows.map((row) => row.row)).toEqual(["builder", "builder:frontend"]);
+  expect(auditLines()).toMatchObject([{ clientRequestId: "agy-5", antigravityMoves: ["builder", "builder:frontend"] }]);
+});
+
+test("moves between Claude and Codex are written without a confirmation", async () => {
+  await tools(SEAT).role_presets({ clientRequestId: "plain-1", overrides: { builder: { config: SONNET }, reviewer: { config: SOL } } });
+  /* Audit rows follow the registry's role order, whatever order the request named them in. */
+  expect(auditLines()).toMatchObject([{ clientRequestId: "plain-1", rows: [{ row: "reviewer" }, { row: "builder" }] }]);
+  expect(auditLines()[0].antigravityMoves).toBeUndefined();
+});
+
 test("a write whose audit record cannot be stored is refused and leaves the registry as it was", async () => {
   const before = await read();
   fs.mkdirSync(stateFile("role-presets-audit.jsonl"));
@@ -289,7 +321,7 @@ test("a write whose audit record cannot be stored is refused and leaves the regi
   expect(JSON.stringify(loadRoleOverrides())).toBe(file);
 });
 
-test("a second process that writes between the read and the write makes the stale write refuse and leaves its row and no audit entry", async () => {
+test("a second process that writes between the read and the write makes the stale write refuse and leaves its row and only its own audit entry", async () => {
   const before = await read();
   const child = Bun.spawn(["bun", path.join(import.meta.dir, "../roles/registryLock.fixture.ts")], { stdout: "pipe", stderr: "inherit", env: { ...process.env } });
   const reader = child.stdout.getReader();
@@ -305,7 +337,8 @@ test("a second process that writes between the read and the write makes the stal
   await child.exited;
   expect(refused.details.code).toBe("role_presets_stale_revision");
   expect((await read()).roles.find((role) => role.id === "builder")!.config).toEqual({ engine: "claude", model: "opus", effort: "high" });
-  expect(auditLines()).toEqual([]);
+  /* The other process's write is recorded by that process; the refused write adds nothing. */
+  expect(auditLines()).toMatchObject([{ actor: { kind: "lock-fixture" }, rows: [{ row: "builder" }] }]);
 });
 
 test("role_presets validates catalog-backed Codex tiers and persists a reviewer default", async () => {
@@ -325,4 +358,59 @@ test("role_presets validates catalog-backed Codex tiers and persists a reviewer 
   const saved = loadRoleOverrides();
   expect(saved.schemaVersion).toBeLessThan(5);
   expect(JSON.stringify(saved)).not.toContain("serviceTier");
+});
+
+/* One project's rows: the operator's order for one project, with the planned stages it does not reach. */
+const planned = (id: string, project: string, config: Record<string, string>, over: Record<string, unknown> = {}) => ({
+  id, project, state: "running", runs: [], stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Do it", next: null, ...config,
+    effectiveRole: { roleId: "builder", ...config, access: "read-write", promptScaffold: "" } }], ...over,
+});
+function projectTools(attribution: Attribution = SEAT, pipelines: unknown[] = []) {
+  return viewerMcpBindings(undefined, undefined, {
+    callerAttribution: () => attribution, callerProject: () => "one", listPipelineRecords: () => pipelines,
+    authorizedSeats: () => [{ project: "one", conversationId: "seat-1" }, { project: "two", conversationId: "seat-2" }],
+  } as never);
+}
+type ProjectRows = Record<string, { until: string | null } & Record<string, unknown>>;
+const builderOf = (answer: unknown) => (answer as Registry).roles.find((role) => role.id === "builder")!.config;
+
+test("a project write holds for that project, ends when asked, and clears back to the machine's row", async () => {
+  const machine = builderOf(await read());
+  const until = new Date(Date.now() + 86_400_000).toISOString();
+  const written = await projectTools().role_presets({ clientRequestId: "order", project: "one", until, overrides: { builder: { config: SOL } } });
+  expect(written).toMatchObject({ changed: true, project: "one", projectRows: { builder: { until } }, rows: [{ row: "builder", before: machine, after: SOL }], plannedStages: [], plannedStagesTotal: 0 });
+  expect(hasRoleOverrides()).toBe(false);
+  const own = await projectTools(WORKER).role_presets({ clientRequestId: "own", project: "one" });
+  expect(builderOf(own)).toEqual(SOL);
+  expect((own as { projectRows: ProjectRows }).projectRows.builder!.until).toBe(until);
+  expect(builderOf(await projectTools(WORKER).role_presets({ clientRequestId: "other", project: "two" }))).toEqual(machine);
+  /* A read that names no project answers the machine's roles and says which rows the caller's project holds itself. */
+  const plain = await projectTools(WORKER).role_presets({ clientRequestId: "plain" });
+  expect(builderOf(plain)).toEqual(machine);
+  expect((plain as unknown as { projectRows: { project: string; rows: ProjectRows } }).projectRows).toMatchObject({ project: "one", rows: { builder: { ...SOL, until } } });
+  expect(auditLines()).toMatchObject([{ project: "one", clientRequestId: "order", actor: { kind: "manager", conversationId: "seat-1" } }]);
+
+  expect(await projectTools().role_presets({ clientRequestId: "clear", project: "one", overrides: { builder: { config: null } } })).toMatchObject({ changed: true, projectRows: {} });
+  expect(builderOf(await projectTools().role_presets({ clientRequestId: "after", project: "one" }))).toEqual(machine);
+});
+
+test("a write answers the planned stages whose creator named another runtime, in the projects it reaches", async () => {
+  const pipelines = [planned("p-one", "one", SONNET), planned("p-two", "two", SONNET), planned("p-same", "one", SOL), planned("p-closed", "one", SONNET, { state: "closed" })];
+  const stages = async (args: Record<string, unknown>) => ((await projectTools(SEAT, pipelines).role_presets(args as never)) as unknown as { plannedStages: { pipelineId: string; named: string[] }[] }).plannedStages;
+  expect(await stages({ clientRequestId: "one", project: "one", overrides: { builder: { config: SOL } } })).toMatchObject([{ pipelineId: "p-one", stageId: "build", row: "builder", ...SONNET, named: ["engine", "model"] }]);
+  /* A repeat of the order still answers what is left to change. */
+  expect((await stages({ clientRequestId: "again", project: "one", overrides: { builder: { config: SOL } } })).map((stage) => stage.pipelineId)).toEqual(["p-one"]);
+  /* The machine's row does not reach a project that holds its own. */
+  expect((await stages({ clientRequestId: "machine", overrides: { builder: { config: SOL } } })).map((stage) => stage.pipelineId)).toEqual(["p-two"]);
+});
+
+test("a project write needs the same authority, a known project and an end in the future", async () => {
+  const order = { overrides: { builder: { config: SOL } } };
+  expect((await refusal(projectTools(WORKER).role_presets({ clientRequestId: "worker", project: "one", ...order }))).details.code).toBe("role_presets_write_refused");
+  await refusal(projectTools().role_presets({ clientRequestId: "unknown", project: "no-such-project", ...order }));
+  expect((await refusal(projectTools().role_presets({ clientRequestId: "past", project: "one", until: "2020-01-01T00:00:00.000Z", ...order }))).details.code).toBe("role_presets_invalid");
+  await expect(projectTools().role_presets({ clientRequestId: "loose", until: "2099-01-01T00:00:00.000Z", ...order })).rejects.toThrow();
+  await expect(projectTools().role_presets({ clientRequestId: "read-until", project: "one", until: "2099-01-01T00:00:00.000Z" })).rejects.toThrow();
+  expect(fs.existsSync(stateFile("role-project-rows.json"))).toBe(false);
+  expect(auditLines()).toEqual([]);
 });

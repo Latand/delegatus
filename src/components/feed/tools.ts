@@ -16,7 +16,7 @@ import { boundedToolArguments, SENSITIVE_RECORD_KEY } from "./toolRedaction";
 /** The engines a rendered row can be attributed to. Background-task job logs
     render Codex-shaped rows under the `shell` engine, so `shell` is not a
     member: every row this taxonomy produces belongs to one of these. */
-export type FeedEngine = "claude" | "codex" | "openclaw" | "copilot";
+export type FeedEngine = "claude" | "codex" | "openclaw" | "copilot" | "antigravity" | "opencode";
 
 export type ToolFamily = "shell" | "read" | "write" | "edit" | "search" | "web" | "spawn" | "plan" | "mcp" | "other";
 
@@ -362,9 +362,8 @@ export function summarizeTool(
   }
 
   /* Harness self-scheduling tools (issue #161): render a human summary so their
-     arguments read as prose and never as a raw JSON blob. ScheduleWakeup gets a
-     dedicated countdown card upstream (see WakeupCard); this summary is its
-     collapsed/fallback line and the whole treatment for CronCreate/Monitor. */
+     arguments read as prose and never as a raw JSON blob. ScheduleWakeup,
+     CronCreate and Monitor all read by this one line. */
   const harness = harnessKind(tool);
   if (harness) {
     if (harness === "wakeup") {

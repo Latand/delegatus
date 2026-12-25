@@ -16,15 +16,20 @@ export function fmtAge(mtime: number): string {
 
 /** `fmtAge` for a wait already measured in seconds, against a clock the caller holds. */
 export function fmtAgeSeconds(s: number): string {
+  return fmtAgeWith((key, params) => translate(getLocale(), key, params), s);
+}
+
+/** The same age in the caller's own translator, so a row and the chat bar read one string. */
+export function fmtAgeWith(t: (key: "time.agoSec" | "time.agoMin" | "time.agoHour" | "time.agoDay", params: { n: number }) => string, s: number): string {
   if (!Number.isFinite(s)) return "";
-  const locale = getLocale();
-  if (s < 90) return translate(locale, "time.agoSec", { n: Math.round(s) });
-  if (s < 5400) return translate(locale, "time.agoMin", { n: Math.round(s / 60) });
-  if (s < 129600) return translate(locale, "time.agoHour", { n: Math.round(s / 3600) });
-  return translate(locale, "time.agoDay", { n: Math.round(s / 86400) });
+  if (s < 90) return t("time.agoSec", { n: Math.round(s) });
+  if (s < 5400) return t("time.agoMin", { n: Math.round(s / 60) });
+  if (s < 129600) return t("time.agoHour", { n: Math.round(s / 3600) });
+  return t("time.agoDay", { n: Math.round(s / 86400) });
 }
 
 const TIME_FORMATS: Partial<Record<Locale, Intl.DateTimeFormat>> = {};
+const CLOCK_FORMATS: Partial<Record<Locale, Intl.DateTimeFormat>> = {};
 
 export function hhmm(ts: unknown): string {
   if (typeof ts !== "string" && typeof ts !== "number") return "";
@@ -34,6 +39,17 @@ export function hhmm(ts: unknown): string {
   const formatter = TIME_FORMATS[locale] ??= new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-US", {
     hour: "numeric", minute: "numeric", second: "numeric", hour12: false,
   });
+  return formatter.format(d);
+}
+
+/** The clock of a message: hours and minutes. */
+export function clockTime(ts: unknown): string {
+  if (typeof ts !== "string" && typeof ts !== "number") return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const locale = getLocale();
+  // One formatter a language: a long conversation asks for a clock per message, and making one costs more than drawing the row.
+  const formatter = CLOCK_FORMATS[locale] ??= new Intl.DateTimeFormat(locale === "uk" ? "uk-UA" : "en-US", { hour12: false, hour: "2-digit", minute: "2-digit" });
   return formatter.format(d);
 }
 
@@ -47,8 +63,8 @@ export function activityDot(activity: FileEntry["activity"]): string {
 
 export type ModelTint = { color: string; soft: string };
 
-/* Engine base identity: Codex blue, Claude orange, OpenClaw magenta. Model families shift the
-   hue so sibling agents on different models are tellable apart at a glance.
+/* Engine base identity: Codex blue, Claude orange, OpenClaw magenta, Antigravity neon cyan.
+   Model families shift the hue so sibling agents on different models are tellable apart at a glance.
 
    Only the identity `color` is stored — a saturated hue that reads on any
    surface, so it feeds inline styles, SVG, and canvas unchanged. The pale chip
@@ -61,6 +77,7 @@ const ENGINE_COLORS: Record<string, string> = {
   claude: "#d97757",
   openclaw: "#b3407a",
   copilot: "#1a7f37",
+  antigravity: "#006482",
 };
 const NEUTRAL_COLOR = "#9a9aa4";
 const CLAUDE_MODEL_COLORS: [RegExp, string][] = [
@@ -108,7 +125,7 @@ function modelBaseHex(file: FileEntry): string {
   const model = (file.model ?? "").toLowerCase();
   /* OpenClaw runs other vendors' models through its own provider layer, so no
      model-family table applies: its cards keep the flat engine identity. */
-  if (file.engine === "openclaw") return base;
+  if (file.engine === "openclaw" || file.engine === "antigravity") return base;
   for (const [re, color] of file.engine === "codex" ? CODEX_MODEL_COLORS : CLAUDE_MODEL_COLORS) {
     if (re.test(model)) return color;
   }
@@ -212,7 +229,7 @@ export function engineEdge(file: FileEntry): { backgroundColor: string } {
 }
 
 export function engineBadgeFor(engine: string) {
-  const label = { codex: "Codex", claude: "Claude", shell: "Bash", openclaw: "OpenClaw" }[engine] ?? engine;
+  const label = { codex: "Codex", claude: "Claude", antigravity: "Antigravity", shell: "Bash", openclaw: "OpenClaw", opencode: "OpenCode" }[engine] ?? engine;
   const tint = tintOf(ENGINE_COLORS[engine] ?? NEUTRAL_COLOR);
   return { label, style: { backgroundColor: tint.soft, color: tint.color } };
 }

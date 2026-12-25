@@ -1,3 +1,4 @@
+import { serviceUnitFromComponent } from "../../../bin/launcher-service-proof.mjs";
 import { systemBootEpoch } from "@/lib/processIdentity";
 import type { AgentScopeIdentity } from "./agentScope";
 import { hostExitProcess, recordHostStop } from "./hostExit";
@@ -12,7 +13,7 @@ import { assertAgentMemoryMax, type AgentMemoryScopes, type AgentMemoryCap } fro
 import { descendantPids, parsePsMemory } from "@/lib/proc/memory";
 
 import { GIB, type AgentMemoryKill, type HostMemoryState } from "./agentMemoryState";
-import { cpuScopeProperties, invalidateCpuContainmentProbe, type AgentCpuPlan } from "./cpuPlacement";
+import { agentScopeLimitProperties, agentScopeLimits, cpuScopeProperties, invalidateCpuContainmentProbe, type AgentCpuPlan, type AgentScopeLimits } from "./cpuPlacement";
 export { GIB, normalizeHostMemory, memoryKillText, type AgentMemoryKill, type HostMemoryState } from "./agentMemoryState";
 export type MemoryMode = "auto" | "scope" | "watchdog" | "off";
 export type MemoryRunner = (command: string, args: string[]) => string;
@@ -49,7 +50,7 @@ export function viewerUnitFromCgroup(text: string): string | null {
   const entry = text.split("\n").find((line) => line.startsWith("0::"));
   if (!entry || !/\/user@\d+\.service\//.test(entry)) return null;
   const unit = entry.slice(3).split("/").pop()!;
-  return /^(?:[a-zA-Z0-9_:@.-]|\\x[0-9a-fA-F]{2})+\.service$/.test(unit) ? unit : null;
+  return serviceUnitFromComponent(unit);
 }
 export function agentOomScore(viewerScore: number): number { return Math.min(1000, Math.max(500, viewerScore + 300)); }
 export interface AgentMemoryPlan {
@@ -69,6 +70,9 @@ export interface AgentMemoryPlan {
   viewerUnit: string | null;
   systemdVersion: number;
   cpu?: AgentCpuPlan | null;
+  /** Runaway bounds the scope carries whatever its CPU placement. Plans
+      built before this field existed carry none. */
+  limits?: AgentScopeLimits;
 }
 /** Apply only at the final engine exec, after resident supervisors fork. */
 function wrapAgentWorkloadCommand(plan: AgentMemoryPlan | null, command: string, args: string[]): { command: string; args: string[] } {
@@ -86,6 +90,7 @@ function wrapAgentResourceCommand(plan: AgentMemoryPlan | null, command: string,
     `--unit=${plan.unit}`, `--slice=${plan.cpu?.slice ?? plan.slice}`, "--description=Delegatus agent", "-p", "Delegate=yes",
     ...(plan.mechanism === "scope" ? ["-p", `MemoryMax=${plan.limitBytes}`, "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue"] : []),
     ...(plan.cpu ? cpuScopeProperties(plan.cpu) : []),
+    ...(plan.limits ? agentScopeLimitProperties(plan.limits, plan.cpu?.quotaPercent) : []),
     ...(plan.viewerUnit ? ["-p", `BindsTo=${plan.viewerUnit}`, "-p", `After=${plan.viewerUnit}`] : []), "--", command, ...args] };
 }
 export function wrapAgentCommand(plan: AgentMemoryPlan | null, command: string, args: string[]): { command: string; args: string[] } {
@@ -128,11 +133,11 @@ function agentScopeUnit(engine: string, sessionKey: string): string {
   return `delegatus-agent-${engine}-${createHash("sha256").update(sessionKey + randomUUID()).digest("hex").slice(0,12)}.scope`;
 }
 /** A scope that carries only CPU placement: memory is off or cannot be measured. */
-function cpuOnlyPlan(input: { engine: string; sessionKey: string; cpu?: AgentCpuPlan | null }, mode: MemoryMode, totalBytes = 0): AgentMemoryPlan | null {
+function cpuOnlyPlan(input: { engine: string; sessionKey: string; cpu?: AgentCpuPlan | null }, mode: MemoryMode, env: Readonly<Record<string, string | undefined>>, totalBytes = 0): AgentMemoryPlan | null {
   if (!input.cpu) return null;
   return { mechanism: "none", mode, platform: process.platform, limitBytes: 0, budgetBytes: 0, reserveBytes: 0, totalBytes, score: 0,
     unit: agentScopeUnit(input.engine, input.sessionKey), slice: "delegatus-agents.slice", viewerUnit: viewerUnitFromCgroup(read("/proc/self/cgroup")),
-    systemdVersion: input.cpu.systemdVersion, cpu: input.cpu };
+    systemdVersion: input.cpu.systemdVersion, cpu: input.cpu, limits: agentScopeLimits(env) };
 }
 /** `input.cpu` comes from planAgentCpu; CPU placement is independent of the memory mode. */
 export function planAgentMemory(input: { engine: string; sessionKey: string; liveAgents: number; cpu?: AgentCpuPlan | null; memoryScopes?: AgentMemoryScopes }, env: Readonly<Record<string, string | undefined>> = process.env, ports: MemoryPorts = testMemoryPorts ?? {}): AgentMemoryPlan | null {
@@ -142,11 +147,11 @@ export function planAgentMemory(input: { engine: string; sessionKey: string; liv
   const mode: MemoryMode = ["auto", "scope", "watchdog", "off"].includes(raw) ? raw as MemoryMode : "auto";
   if (raw !== mode) diagnostic("mode", "Invalid agent memory mode; using auto.");
   if (process.platform === "win32") return null;
-  if (mode === "off") return cpuOnlyPlan(input, mode);
+  if (mode === "off") return cpuOnlyPlan(input, mode, env);
   const config = { LLV_AGENT_MEMORY_MAX: env.DELEGATUS_AGENT_MEMORY_MAX ?? env.LLV_AGENT_MEMORY_MAX, LLV_AGENT_MEMORY_RESERVE: env.DELEGATUS_AGENT_MEMORY_RESERVE ?? env.LLV_AGENT_MEMORY_RESERVE };
   for (const [name, value] of Object.entries(config)) if (value !== undefined && parseMemorySize(value) === null) diagnostic(name, `Invalid ${name}; using the default.`);
   const totalBytes = ports.totalBytes ?? procBackend.systemMemory()?.ramTotal;
-  if (!totalBytes) { diagnostic("total", "Agent memory limits unavailable: cannot read system memory."); return cpuOnlyPlan(input, mode); }
+  if (!totalBytes) { diagnostic("total", "Agent memory limits unavailable: cannot read system memory."); return cpuOnlyPlan(input, mode, env); }
   if (!cachedMechanism) {
     const version = mode === "watchdog" ? null : ports.probe ? ports.probe() : probeAgentScopes({ platform: process.platform, cgroupRoot: "/sys/fs/cgroup", uid: process.getuid?.() ?? -1, runner: run, docker: fs.existsSync("/.dockerenv") || env.LLV_DOCKER_NSENTER_SHIMS === "1" });
     cachedMechanism = { mechanism: version ? "scope" : "watchdog", version: version ?? 253 };
@@ -159,7 +164,8 @@ export function planAgentMemory(input: { engine: string; sessionKey: string; liv
     score: agentOomScore(Number(read("/proc/self/oom_score_adj")) || 0),
     unit: mechanism === "scope" || input.cpu ? agentScopeUnit(input.engine, input.sessionKey) : null,
     slice: "delegatus-agents.slice", viewerUnit: viewerUnitFromCgroup(read("/proc/self/cgroup")),
-    systemdVersion: mechanism === "scope" ? cachedMechanism.version : input.cpu?.systemdVersion ?? cachedMechanism.version, cpu: input.cpu ?? null };
+    systemdVersion: mechanism === "scope" ? cachedMechanism.version : input.cpu?.systemdVersion ?? cachedMechanism.version, cpu: input.cpu ?? null,
+    limits: agentScopeLimits(env) };
   if (mechanism === "scope" && !sliceConfigured) {
     try { (ports.runner ?? run)("systemctl", ["--user", "set-property", "--runtime", plan.slice, `MemoryMax=${limits.budgetBytes}`]); sliceConfigured = true; }
     catch { diagnostic("slice", "Cannot set the shared agent memory budget; per-agent ceilings still apply."); }

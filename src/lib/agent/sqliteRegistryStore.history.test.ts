@@ -2,15 +2,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { fullGC } from "bun:jsc";
+import { Database, type SQLQueryBindings } from "bun:sqlite";
 
 import { reboundAssembledMcpGrants } from "./mcpAllowlist";
 import { normalizeRegistry, readOnlyConversationLookupFromSnapshot, type RegistryFile } from "./registry";
 import { buildRegistryPerformanceDataset, scaledRegistryPerformanceShape } from "./registryPerformanceDataset";
 import { OWNER_ENDINGS_CURSOR } from "./registryEndings";
+import { emptyAgentStateMetrics } from "@/lib/agentState/model";
 import {
-  registryRowsMatching, archivedOwnersEndedSince, hotRegistryRows, registryConversationsForEntryKey, registryConversationsForPath, registryRowProjection,
+  registryRowsMatching, archivedOwnersEndedSince, hotRegistryRows, registryConversationsForEntryKey, registryConversationsForPath, registryRowProjection, registryRetiredHostRows,
   SqliteAgentRegistryStore, type RegistryRowProjector,
 } from "./sqliteRegistryStore";
 
@@ -46,17 +46,82 @@ function history() {
   return { dataset, open };
 }
 
-test("mixed foreign writes release superseded history views while keeping lazy archive reads", async () => {
+test("hot registry startup accepts pre-Antigravity agent-state metrics and rejects malformed buckets", () => {
+  const { open } = history();
+  const store = open();
+  const normalizeHotRowsSteps = (agentStateMetrics: Record<string, unknown>) => {
+    const reader = store as unknown as {
+      normalizeHotRowsSteps(input: Record<string, unknown>): Generator<void, RegistryFile>;
+    };
+    const steps = reader.normalizeHotRowsSteps({ version: 2, entries: {}, receipts: {}, agentStateMetrics });
+    let result = steps.next();
+    while (!result.done) result = steps.next();
+    return result.value;
+  };
+  const legacy = emptyAgentStateMetrics();
+  delete (legacy.stuckByEngine as Partial<typeof legacy.stuckByEngine>).antigravity;
+
+  const loaded = normalizeHotRowsSteps({ current: legacy });
+  expect(Object.keys(loaded.agentStateMetrics.current?.stuckByEngine ?? {}).sort()).toEqual(["claude", "codex", "copilot"]);
+
+  expect(() => normalizeHotRowsSteps({ current: {
+    ...legacy,
+    stuckByEngine: { ...legacy.stuckByEngine, codex: null },
+  } })).toThrow("invalid agent-state row");
+});
+
+function observeColdReceipt(reader: SqliteAgentRegistryStore) {
+  // Launch 19 has only the baseline grant and no lineage edge naming it as an attestor.
+  const key = "performance-launch-19";
+  const db = (reader as unknown as { db: Database }).db;
+  const cold = db.query<{ archive_id: number; attempt: string }, [string]>(`SELECT c.archive_id,
+      json_extract(a.value_json, '$.clientAttemptId') AS attempt
+    FROM registry_cold c JOIN registry_archive a ON a.id=c.archive_id
+    WHERE c.collection='receipts' AND c.row_key=?
+      AND json_extract(a.value_json, '$.launchProfile.mcpServers')='["viewer"]'`).get(key);
+  if (!cold) throw new Error(`Expected an archived baseline receipt for ${key}`);
+  expect(cold.attempt).toBe("performance-attempt-19");
+
+  // Grant resolution and lazy access both fetch by archive id. Attestor
+  // reads use the collection and key. Wrap each cached statement only once.
+  const query = db.query.bind(db);
+  const observed = new WeakSet<object>();
+  let reads = 0;
+  db.query = ((sql: string) => {
+    const statement = query<{ value_json?: string }, SQLQueryBindings[]>(sql);
+    if (!observed.has(statement) && sql.includes("value_json")) {
+      observed.add(statement);
+      const archive = sql.includes("registry_archive");
+      const get = statement.get.bind(statement);
+      statement.get = (...bindings) => {
+        const row = get(...bindings);
+        const target = (archive && bindings[0] === cold.archive_id) || (bindings[0] === "receipts" && bindings[1] === key);
+        if (target && row?.value_json !== undefined) reads++;
+        return row;
+      };
+    }
+    return statement;
+  }) as typeof db.query;
+  return { key, attempt: cold.attempt, reads: () => reads };
+}
+
+function exerciseHistoryViews(observer: FinalizationRegistry<void>) {
   const { dataset, open } = history();
   const writer = open();
-  const reader = open();
+  const metrics = { reads: 0 };
+  const reader = open(metrics);
+  const cold = observeColdReceipt(reader);
+  expect(dataset.grantSubjects.some(subject => subject.collection === "receipts" && subject.key === cold.key)).toBe(false);
   const conversationKeys = writer.read((file) => Object.keys(file.conversations).slice(-24));
   const deliveryKeys = writer.read((file) => Object.keys(file.heldDeliveries));
   const views: WeakRef<RegistryFile>[] = [];
   const read = () => {
     const file = reader.readOnlySnapshot().file;
     expect(file).not.toBe(views.at(-1)?.deref());
+    const before = metrics.reads;
     for (const collection of ["entries", "receipts", "conversations", "heldDeliveries"] as const) Object.keys(file[collection]);
+    expect(metrics.reads).toBe(before);
+    observer.register(file, undefined, views);
     views.push(new WeakRef(file));
   };
   read();
@@ -72,13 +137,54 @@ test("mixed foreign writes release superseded history views while keeping lazy a
     }, false);
     read();
   }
-  // WeakRef targets stay alive until this job ends. Collect in later jobs
-  // so the read's stack and job no longer keep a prior view alive.
-  await Bun.sleep(0);
-  fullGC();
-  await Bun.sleep(0);
-  fullGC();
+  return { views, reader, metrics, cold };
+}
+
+test("mixed foreign writes release superseded history views while keeping lazy archive reads", async () => {
+  let finalized = 0;
+  const observer = new FinalizationRegistry<void>(() => { finalized++; });
+  const { views, reader, metrics, cold } = exerciseHistoryViews(observer);
+  expect(views).toHaveLength(37);
+
+  // Dereferencing between collections would pin the targets for that job.
+  // Give Bun both an immediate and a timer turn, and count only callbacks.
+  const nextTask = () => new Promise<void>(resolve => setImmediate(resolve));
+  const deadline = performance.now() + 10_000;
+  const waitForRelease = async (maxRounds: number) => {
+    let rounds = 0;
+    while (views.length - finalized > 2 && rounds < maxRounds && performance.now() < deadline) {
+      rounds++;
+      await nextTask();
+      await new Promise<void>(resolve => setTimeout(resolve, 1));
+      Bun.gc(true);
+      await nextTask();
+    }
+    return { released: views.length - finalized <= 2, rounds };
+  };
+
+  // The same barrier must exhaust a short budget with three real roots held.
+  const held = views.slice(-3).map(view => view.deref()).filter(file => file !== undefined);
+  expect(await waitForRelease(2)).toEqual({ released: false, rounds: 2 });
+  expect(new Set(held).size).toBe(3);
+  held.length = 0;
+  const result = await waitForRelease(100);
+  observer.unregister(views);
+  if (!result.released) {
+    throw new Error(`Finalized ${finalized}/${views.length} history views after ${result.rounds} rounds, expected at least ${views.length - 2}`);
+  }
   expect(views.filter((view) => view.deref()).length).toBeLessThanOrEqual(2);
+
+  const file = reader.readOnlySnapshot().file;
+  const latest = views.at(-1)?.deref();
+  expect(latest).toBeDefined();
+  expect(file).toBe(latest!);
+  const before = metrics.reads;
+  expect(Object.keys(file.receipts)).toContain(cold.key);
+  expect(metrics.reads).toBe(before);
+  expect(cold.reads()).toBe(0);
+  expect(file.receipts[cold.key]?.clientAttemptId).toBe(cold.attempt);
+  expect(cold.reads()).toBe(1);
+  expect(metrics.reads).toBe(before + 1);
 }, 30_000);
 
 type Grantable = "entries" | "receipts" | "conversations";
@@ -162,6 +268,23 @@ test("a grant-bearing write is decided once and serialized without assembling th
   expect(stored.updatedAt).toBe("2026-10-11T21:00:00.000Z");
   expect(stored.launchProfile?.cwd).toBe("/repo/rewritten");
   expect([stored.launchProfile?.mcpServers]).toEqual(expected!);
+});
+
+test("retired-host selection refuses a peer revision newer than its held census snapshot", () => {
+  const { open } = history();
+  const reader = open();
+  const writer = open();
+  const key = Object.keys(reader.snapshot().file.entries)[0]!;
+  const exited = { pid: 7654, startIdentity: "7654:1", stop: {
+    path: "deploy-cut", at: "2026-11-10T12:00:00.000Z",
+  } };
+  writer.mutate(file => {
+    file.entries[key]!.hostExitProcess = exited;
+  }, false);
+  const held = reader.readOnlySnapshot().file;
+  writer.mutate(file => { delete file.entries[key]!.hostExitProcess; }, false);
+  expect(() => registryRetiredHostRows(held, 200, "2026-11-10T11:59:00.000Z"))
+    .toThrow("registry view changed during retired-host selection");
 });
 
 test("a decision inside a mutation reads the attestors that mutation rewrote", () => {

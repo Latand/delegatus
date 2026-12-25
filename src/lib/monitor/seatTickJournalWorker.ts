@@ -5,6 +5,7 @@ import { isMainThread, SHARE_ENV, Worker } from "node:worker_threads";
 import { attachReadAttributionWorker } from "@/lib/readAttribution";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 
+import type { SeatTickJournalAppendOptions } from "./journalStore";
 import type { SeatTickRunRecord } from "./types";
 
 /*
@@ -31,16 +32,20 @@ import type { SeatTickRunRecord } from "./types";
 
 const ANSWER_TIMEOUT_MS = 10_000;
 const MAX_CONSECUTIVE_FAILURES = 3;
+let answerTimeoutMs = ANSWER_TIMEOUT_MS;
+let repliesToDrop = 0;
+let testEntry: string | undefined;
 
-type Pending = { resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
+type Pending = { post(): void; resolve(): void; reject(error: Error): void; timer: ReturnType<typeof setTimeout> };
 interface Held {
   worker: Worker;
+  ready: boolean;
   pending: Map<number, Pending>;
   next: number;
   detach(): void;
 }
 
-type Done = { type: "seat-tick-journal-done"; id: number; ok: boolean; error?: { message: string; busy: boolean } };
+type Done = { type: "seat-tick-journal-done"; id: number; ok: boolean; error?: { name: string; message: string; busy: boolean } };
 
 let held: Held | null = null;
 let consecutiveFailures = 0;
@@ -76,14 +81,21 @@ function settle(state: Held, message: Done): void {
   clearTimeout(pending.timer);
   if (state.pending.size === 0) state.worker.unref();
   consecutiveFailures = 0;
-  if (message.ok) pending.resolve();
-  else pending.reject(message.error?.busy ? new FileTransactionBusyError(message.error.message) : new Error(message.error?.message ?? "seat tick journal append failed"));
+  if (message.ok) {
+    pending.resolve();
+    return;
+  }
+  const error = message.error?.busy
+    ? new FileTransactionBusyError(message.error.message)
+    : new Error(message.error?.message ?? "seat tick journal append failed");
+  if (message.error) error.name = message.error.name;
+  pending.reject(error);
 }
 
 function worker(): Held | null {
   if (held) return held;
   if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) return null;
-  const entry = seatTickJournalWorkerPath();
+  const entry = testEntry ?? seatTickJournalWorkerPath();
   if (!entry) return null;
   let created: Worker;
   try {
@@ -95,9 +107,20 @@ function worker(): Held | null {
   }
   started += 1;
   created.unref();
-  const state: Held = { worker: created, pending: new Map(), next: 0, detach: attachReadAttributionWorker(created, "seat-tick-journal") };
+  const state: Held = { worker: created, ready: false, pending: new Map(), next: 0, detach: attachReadAttributionWorker(created, "seat-tick-journal") };
   created.on("message", (message: unknown) => {
-    if (message && typeof message === "object" && (message as Done).type === "seat-tick-journal-done") settle(state, message as Done);
+    // Other listeners may already consume messages while the journal loads.
+    // Startup stays within each pending request's original timeout.
+    if (message && typeof message === "object" && "type" in message && message.type === "seat-tick-journal-ready") {
+      if (state.ready || held !== state) return;
+      state.ready = true;
+      for (const pending of state.pending.values()) pending.post();
+      return;
+    }
+    if (message && typeof message === "object" && (message as Done).type === "seat-tick-journal-done") {
+      if (repliesToDrop > 0) { repliesToDrop--; return; }
+      settle(state, message as Done);
+    }
   });
   created.on("error", (error) => {
     consecutiveFailures += 1;
@@ -115,7 +138,9 @@ function worker(): Held | null {
  * Hand one record to the journal worker. Null when no worker runs here: the
  * caller appends on its own thread.
  */
-export function appendThroughSeatTickJournalWorker(record: SeatTickRunRecord, filePath: string): Promise<void> | null {
+export function appendThroughSeatTickJournalWorker(
+  record: SeatTickRunRecord, filePath: string, options: SeatTickJournalAppendOptions,
+): Promise<void> | null {
   const state = worker();
   if (!state) return null;
   const id = ++state.next;
@@ -124,27 +149,39 @@ export function appendThroughSeatTickJournalWorker(record: SeatTickRunRecord, fi
       if (!state.pending.delete(id)) return;
       consecutiveFailures += 1;
       // A worker that stopped answering is replaced; what it held is rejected.
-      retire(state, new FileTransactionBusyError("the seat tick journal worker did not answer"));
-      reject(new FileTransactionBusyError("the seat tick journal worker did not answer"));
-    }, ANSWER_TIMEOUT_MS);
+      // A worker may have committed before losing its reply. This is distinct
+      // from a busy store, where the append never committed.
+      const error = new Error("the seat tick journal worker did not answer");
+      retire(state, error);
+      reject(error);
+    }, answerTimeoutMs);
     timer.unref?.();
     // A pending append keeps the process alive until it is answered.
     if (state.pending.size === 0) state.worker.ref();
-    state.pending.set(id, { resolve, reject, timer });
-    try {
-      state.worker.postMessage({ type: "seat-tick-journal-append", id, record, filePath });
-    } catch (error) {
-      state.pending.delete(id);
-      clearTimeout(timer);
-      retire(state, error instanceof Error ? error : new Error(String(error)));
-      reject(error instanceof Error ? error : new Error(String(error)));
-    }
+    const post = () => {
+      try {
+        state.worker.postMessage({ type: "seat-tick-journal-append", id, record, filePath, options });
+      } catch (error) {
+        retire(state, error instanceof Error ? error : new Error(String(error)));
+      }
+    };
+    state.pending.set(id, { post, resolve, reject, timer });
+    if (state.ready) post();
   });
 }
 
 /** Test seam: how many journal workers this process started. */
 export function seatTickJournalWorkersStartedForTests(): number {
   return started;
+}
+
+/** Test seam for delayed startup and a missing reply after commit. */
+export function configureSeatTickJournalWorkerForTests(options: { timeoutMs?: number; dropReplies?: number; entry?: string }): () => void {
+  const previous = { answerTimeoutMs, repliesToDrop, testEntry };
+  if (options.entry !== undefined) testEntry = options.entry;
+  if (options.timeoutMs !== undefined) answerTimeoutMs = options.timeoutMs;
+  if (options.dropReplies !== undefined) repliesToDrop = options.dropReplies;
+  return () => { answerTimeoutMs = previous.answerTimeoutMs; repliesToDrop = previous.repliesToDrop; testEntry = previous.testEntry; };
 }
 
 /** Test seam: stop the worker and forget its failures. */

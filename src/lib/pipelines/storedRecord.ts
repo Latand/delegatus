@@ -10,7 +10,7 @@ import path from "node:path";
 import { isDismissedBy } from "@/lib/attention/dismissalTypes";
 import { effortScale } from "@/lib/agent/efforts";
 import { validAgentMemoryMax, normalizeAgentMemoryCap } from "@/lib/runtime/agentMemoryConfig";
-import { normalizeClaudeLaunchModel } from "@/lib/agent/models";
+import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 import { MAX_SCAFFOLD_LENGTH } from "@/lib/roles/limits";
 import { MAX_FAIL_EDGE_ROUNDS, MAX_PIPELINE_GRAPH_EDITS, MAX_PIPELINE_STAGE_REPORTS, MAX_PIPELINE_STAGES, MAX_STAGE_OUTPUTS, MAX_STAGE_RESULT_CHARS } from "./limits";
 import { isLegacyReviewLoopStage, legacyReviewLoopReachable, legacyReviewLoopShapeValid, MAX_LEGACY_REVIEW_CONVERSIONS } from "./legacyReviewShape";
@@ -25,13 +25,14 @@ export const PIPELINE_ROLE_IDS = ["orchestrator", "reviewer", "verifier", "build
 export function isEffectiveRole(value: unknown): value is EffectivePipelineRole {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const role = value as Partial<EffectivePipelineRole>;
-  if (role.engine !== "claude" && role.engine !== "codex") return false;
+  if (role.engine !== "claude" && role.engine !== "codex" && role.engine !== "antigravity") return false;
   if (role.serviceTier !== undefined && (role.engine !== "codex" || typeof role.serviceTier !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(role.serviceTier))) return false;
   if (role.preferredServiceTier !== undefined && (role.engine !== "codex" || typeof role.preferredServiceTier !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(role.preferredServiceTier))) return false;
   if (role.serviceTierSource !== undefined && role.serviceTierSource !== "explicit" && role.serviceTierSource !== "role-default") return false;
   if (role.model !== null && typeof role.model !== "string") return false;
   if (role.model && role.engine === "claude" && !normalizeClaudeLaunchModel(role.model)) return false;
   if (role.model && role.engine === "codex" && (role.model.length > 128 || !role.model.startsWith("gpt-") || /[\u0000-\u001f\u007f]/.test(role.model))) return false;
+  if (role.model && role.engine === "antigravity" && "error" in validateLaunchModel("antigravity", role.model)) return false;
   if (role.effort !== null && (typeof role.effort !== "string" || !effortScale(role.engine, role.model)!.includes(role.effort))) return false;
   return (
     (role.roleId === null || PIPELINE_ROLE_IDS.includes(role.roleId as typeof PIPELINE_ROLE_IDS[number])) &&
@@ -137,8 +138,10 @@ function isProviderWait(value: unknown): boolean {
     && (wait.resetsAt === null || Number.isSafeInteger(wait.resetsAt) && Number(wait.resetsAt) > 0)
     && (wait.actionAt === undefined || dated(wait.actionAt))
     && (wait.continuationRequestedAt === undefined || dated(wait.continuationRequestedAt))
+    && (wait.receiptWaitStartedAt === undefined || dated(wait.receiptWaitStartedAt))
     && (wait.capacityProbes === undefined || Number.isSafeInteger(wait.capacityProbes) && Number(wait.capacityProbes) >= 0)
     && (wait.retryCancelled === undefined || typeof wait.retryCancelled === "boolean")
+    && (wait.hostRetirementBlockedBy === undefined || typeof wait.hostRetirementBlockedBy === "string" && wait.hostRetirementBlockedBy.length <= 300)
     && (wait.stageRetry === undefined || (
       wait.stageRetry !== null && typeof wait.stageRetry === "object" && !Array.isArray(wait.stageRetry)
       && isNullableString((wait.stageRetry as Record<string, unknown>).controlGeneration)
@@ -163,7 +166,7 @@ function isRuntimeSwitches(value: unknown): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value) || value.length > 8) return false;
   const textOrNull = (item: unknown) => item === null || typeof item === "string";
-  const seat = (item: Record<string, unknown> | undefined) => !!item && ["claude", "codex"].includes(String(item.engine))
+  const seat = (item: Record<string, unknown> | undefined) => !!item && ["claude", "codex", "antigravity"].includes(String(item.engine))
     && textOrNull(item.model) && textOrNull(item.effort) && textOrNull(item.serviceTier) && textOrNull(item.accountId);
   let open = 0;
   return value.every((item, index) => item && typeof item.id === "string" && item.id.length > 0 && Number.isSafeInteger(item.seq) && item.seq > 0
@@ -181,12 +184,14 @@ function isRuntimeSwitches(value: unknown): boolean {
     && seat(item.from) && seat(item.to)
     && typeof item.from.conversationId === "string" && textOrNull(item.from.launchId) && textOrNull(item.from.sessionId) && textOrNull(item.from.agentPath)
     && typeof item.to.accountId === "string" && typeof item.to.accountPinned === "boolean"
+    && (item.to.accountFallback === undefined || item.to.accountFallback === true)
     && ["cutAt", "continuedAt", "settledAt", "stopDispatchedAt"].every(key => item[key] === undefined || typeof item[key] === "string" && Number.isFinite(Date.parse(item[key])))
     && (item.reconfigureNoop === undefined || typeof item.reconfigureNoop === "boolean")
     && (item.retry === undefined || item.retry && typeof item.retry.reason === "string" && item.retry.reason.length <= 2000
       && typeof item.retry.requestedAt === "string" && Number.isFinite(Date.parse(item.retry.requestedAt))
       && (item.retry.completedAt === undefined || typeof item.retry.completedAt === "string" && Number.isFinite(Date.parse(item.retry.completedAt)))
       && (item.retry.operatorStoppedAt === undefined || typeof item.retry.operatorStoppedAt === "string" && Number.isFinite(Date.parse(item.retry.operatorStoppedAt)))
+      && (item.retry.blockedAt === undefined || typeof item.retry.blockedAt === "string" && Number.isFinite(Date.parse(item.retry.blockedAt)))
       && (item.retry.pendingReason === undefined || typeof item.retry.pendingReason === "string" && item.retry.pendingReason.length <= 2000))
     && (item.rollback === undefined || typeof item.rollback === "boolean")
     && (item.continuationKey === undefined || typeof item.continuationKey === "string")
@@ -208,6 +213,7 @@ function isStageSuspension(value: unknown): boolean {
     && (suspension.stoppedAt === undefined || dated(suspension.stoppedAt))
     && (suspension.stopRevision === undefined || Number.isSafeInteger(suspension.stopRevision) && (suspension.stopRevision as number) >= 0)
     && (suspension.operatorStoppedAt === undefined || dated(suspension.operatorStoppedAt))
+    && (suspension.hostResident === undefined || suspension.hostResident === true)
     && (suspension.retryRequestedAt === undefined || dated(suspension.retryRequestedAt))
     && (suspension.hold === undefined || isSuspensionHold(suspension.hold));
 }
@@ -220,6 +226,20 @@ function isSuspensionHold(value: unknown): boolean {
     && (hold.observedAt === null || typeof hold.observedAt === "string" && Number.isFinite(Date.parse(hold.observedAt)));
 }
 
+/** The continuation custody a failed attempt records when its head is published,
+    with the head published before it when there was one. */
+function isHeadContinuation(value: unknown, nested = false): boolean {
+  if (value === undefined) return true;
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const row = value as Record<string, unknown>;
+  return ["sha", "parentSha"].every(key => typeof row[key] === "string" && /^[0-9a-f]{40}$/i.test(row[key] as string))
+    && typeof row.at === "string" && Number.isFinite(Date.parse(row.at))
+    && (row.by === "operator" || row.by === "agent")
+    && (row.conversationId === undefined || typeof row.conversationId === "string")
+    && (row.parkedReason === undefined || typeof row.parkedReason === "string")
+    && (row.published === undefined || !nested && isHeadContinuation(row.published, true));
+}
+
 /** New optional cleanup checkpoints keep legacy repair rows readable. */
 function isPublicationRepairCheckpoint(value: unknown): boolean {
   if (value === undefined) return true;
@@ -228,7 +248,8 @@ function isPublicationRepairCheckpoint(value: unknown): boolean {
   const sha = (item: unknown) => typeof item === "string" && /^[0-9a-f]{40}$/.test(item);
   const paths = (items: unknown) => Array.isArray(items) && items.every(item => typeof item === "string"
     && item.length > 0 && !item.includes("\0") && !path.isAbsolute(item) && !item.split("/").includes(".."));
-  return (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
+  return (repair.retainedHead === undefined || sha(repair.retainedHead))
+    && (repair.cleanHead === undefined || !!repair.cleanHead && sha(repair.cleanHead.sha)
       && typeof repair.cleanHead.branch === "string" && !!repair.cleanHead.branch
       && (repair.cleanHead.ignoredPaths === undefined || paths(repair.cleanHead.ignoredPaths)))
     && (repair.rollback === undefined || !!repair.rollback && [repair.rollback.index, repair.rollback.tree, repair.rollback.afterTree].every(sha)
@@ -277,6 +298,12 @@ function isSetupResult(value: unknown): boolean {
     && typeof setup.stderr === "string" && setup.stderr.length <= 16_000;
 }
 
+function isCloudTaskSync(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const sync = value as Record<string, unknown>;
+  return (sync.state === "started" || sync.state === "returned") && Array.isArray(sync.taskIds) && sync.taskIds.every(id => typeof id === "string");
+}
+
 function isAttempt(value: unknown, index: number): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const attempt = value as Record<string, unknown>;
@@ -285,6 +312,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && (attempt.n === 1 || (attempt.accounting as import("./accounting").AttemptAccounting).repeatReason !== null)) &&
     attempt.n === index + 1 && isSetupResult(attempt.setup) &&
     (attempt.cloud === undefined || isCloudStageAttempt(attempt.cloud)) &&
+    (attempt.cloudTaskSync === undefined || isCloudTaskSync(attempt.cloudTaskSync)) &&
     (attempt.executionRuntime === undefined || ["local", "cloud", "cloud-then-local"].includes(String(attempt.executionRuntime))) &&
     (attempt.decisionAnswerId === undefined || (typeof attempt.decisionAnswerId === "string" && attempt.decisionAnswerId.length > 0 && attempt.decisionAnswerId.length <= 200)) &&
     (attempt.historical === undefined || typeof attempt.historical === "boolean") &&
@@ -307,7 +335,7 @@ function isAttempt(value: unknown, index: number): boolean {
         && !Array.isArray(limited)
         && typeof limited.accountId === "string"
         && limited.accountId.length > 0
-        && (limited.engine === undefined || limited.engine === "claude" || limited.engine === "codex")
+        && (limited.engine === undefined || limited.engine === "claude" || limited.engine === "codex" || limited.engine === "antigravity")
         && (limited.resetsAt === null || (Number.isSafeInteger(limited.resetsAt) && limited.resetsAt >= 0))
         && (limited.limitedAt === undefined || limited.limitedAt === null || isEvidenceTimestamp(limited.limitedAt))
         && (limited.turnId === undefined || (typeof limited.turnId === "string" && limited.turnId.length > 0 && limited.turnId.length <= 100))
@@ -321,7 +349,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && Number.isSafeInteger((attempt.providerRecoveryBudget as Record<string, unknown>).tries)
       && Number((attempt.providerRecoveryBudget as Record<string, unknown>).tries) >= 0
       && ((attempt.providerRecoveryBudget as Record<string, unknown>).engine === undefined
-        || ["claude", "codex", "copilot"].includes(String((attempt.providerRecoveryBudget as Record<string, unknown>).engine)))
+        || ["claude", "codex", "copilot", "antigravity"].includes(String((attempt.providerRecoveryBudget as Record<string, unknown>).engine)))
       && ((attempt.providerRecoveryBudget as Record<string, unknown>).triedAccounts === undefined
         || isStringList((attempt.providerRecoveryBudget as Record<string, unknown>).triedAccounts))
       && ((attempt.providerRecoveryBudget as Record<string, unknown>).failedAccounts === undefined
@@ -331,6 +359,8 @@ function isAttempt(value: unknown, index: number): boolean {
     )) &&
     isProviderWait(attempt.providerWait) &&
     isRestoreContinuation(attempt.restoreContinuation) &&
+    isRefusedStageReport(attempt.refusedReport) &&
+    isLostWorkContinuations(attempt.lostWorkContinuations) &&
     isProviderRecoveries(attempt.providerRecoveries) &&
     isNullableString(attempt.flowId) &&
     (attempt.expectedReviewHeadSha === undefined || isNullableString(attempt.expectedReviewHeadSha)) &&
@@ -341,6 +371,7 @@ function isAttempt(value: unknown, index: number): boolean {
       && ["passedSha", "acceptedSha", "mainSha"].every((key) => typeof (attempt.publicationIntegration as Record<string, unknown>)[key] === "string"
         && /^[0-9a-f]{40}$/i.test((attempt.publicationIntegration as Record<string, string>)[key]))
     )) &&
+    isHeadContinuation(attempt.headContinuation) &&
     isPublicationRepairCheckpoint(attempt.publicationRepair) &&
     isPublicationTextRepair(attempt.publicationTextRepair) &&
     isTerminalOutputPublication(attempt.terminalOutputPublication) &&
@@ -350,6 +381,15 @@ function isAttempt(value: unknown, index: number): boolean {
       && typeof (attempt.publicationRepairFrom as Record<string, unknown>).stageId === "string"
       && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationRepairFrom as Record<string, unknown>)[key])
         && Number((attempt.publicationRepairFrom as Record<string, unknown>)[key]) > 0)
+    )) &&
+    (attempt.publicationMetadataRewrite === undefined || (
+      attempt.publicationMetadataRewrite !== null && typeof attempt.publicationMetadataRewrite === "object"
+      && !Array.isArray(attempt.publicationMetadataRewrite)
+      && typeof (attempt.publicationMetadataRewrite as Record<string, unknown>).stageId === "string"
+      && ["attempt", "round"].every(key => Number.isSafeInteger((attempt.publicationMetadataRewrite as Record<string, unknown>)[key])
+        && Number((attempt.publicationMetadataRewrite as Record<string, unknown>)[key]) > 0)
+      && typeof (attempt.publicationMetadataRewrite as Record<string, unknown>).publishedSha === "string"
+      && /^[0-9a-f]{40}$/i.test((attempt.publicationMetadataRewrite as Record<string, string>).publishedSha)
     )) &&
     (attempt.publicationRetry === undefined || (
       attempt.publicationRetry !== null && typeof attempt.publicationRetry === "object"
@@ -374,7 +414,9 @@ function isAttempt(value: unknown, index: number): boolean {
     isStageSuspension(attempt.suspension) &&
     (attempt.accountHolds === undefined || Array.isArray(attempt.accountHolds) && attempt.accountHolds.every(isSuspensionHold)) &&
     (attempt.runtimeEvidenceSince === undefined || typeof attempt.runtimeEvidenceSince === "string" && Number.isFinite(Date.parse(attempt.runtimeEvidenceSince))) &&
+    (attempt.fallbackAccountId === undefined || typeof attempt.fallbackAccountId === "string") &&
     (attempt.runtimeAccountPin === undefined || isNullableString(attempt.runtimeAccountPin)) &&
+    (attempt.claudeAccountKept === undefined || typeof attempt.claudeAccountKept === "string") &&
     (attempt.memoryCap === undefined || normalizeAgentMemoryCap(attempt.memoryCap) !== null) &&
     isAttemptDefinition(attempt.definition) &&
     isSpawnActivation(attempt.activation) &&
@@ -386,6 +428,7 @@ function isAttempt(value: unknown, index: number): boolean {
     isRoleMemoryDelivery(attempt.roleMemoryDelivery) &&
     (attempt.fencedMessageRetries === undefined || typeof attempt.fencedMessageRetries === "number"
       && Number.isSafeInteger(attempt.fencedMessageRetries) && attempt.fencedMessageRetries >= 0) &&
+    (attempt.spawnWriterRetried === undefined || attempt.spawnWriterRetried === true) &&
     isUnresolvedTermination(attempt.unresolvedTermination) &&
     isPriorWriterStop(attempt.priorWriterStop) &&
     (attempt.priorWriterStops === undefined || Array.isArray(attempt.priorWriterStops)
@@ -404,6 +447,8 @@ function isRestoreContinuation(value: unknown): boolean {
     && ["conversationId", "transcriptPath"].every(key => typeof record[key] === "string" && record[key].length > 0)
     && (record.acceptedAt === undefined || timestamp(record.acceptedAt))
     && (record.promptBoundary === null || Number.isSafeInteger(record.promptBoundary) && Number(record.promptBoundary) >= 0)
+    && (record.lostTasks === undefined || typeof record.lostTasks === "string")
+    && (record.decisionAnswerId === undefined || typeof record.decisionAnswerId === "string" && record.decisionAnswerId.length > 0)
     && Number.isSafeInteger(record.count) && Number(record.count) >= 1 && Number(record.count) <= 3
     && typeof record.clientMessageId === "string" && record.clientMessageId.length > 0 && record.clientMessageId.length <= 300;
 }
@@ -547,6 +592,28 @@ function isStageReport(value: unknown): boolean {
     && Number.isSafeInteger(report.calls) && (report.calls as number) >= 1;
 }
 
+function isRefusedStageReport(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const report = value as Record<string, unknown>;
+  return typeof report.at === "string" && Number.isFinite(Date.parse(report.at))
+    && (report.turnStartedAt === undefined || report.turnStartedAt === null || Number.isFinite(report.turnStartedAt))
+    && isActor(report.actor)
+    && stageVerdictFrom(report.verdict, { allowLegacySeverityOnly: true }) !== null
+    && isNullableString(report.summary)
+    && (report.result === undefined || typeof report.result === "string")
+    && (report.taskSummary === undefined || isTaskSummaryContent(report.taskSummary))
+    && (report.worktree === undefined || isNullableString(report.worktree));
+}
+
+function isLostWorkContinuations(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const spent = value as Record<string, unknown>;
+  return Number.isSafeInteger(spent.count) && Number(spent.count) >= 1
+    && typeof spent.at === "string" && Number.isFinite(Date.parse(spent.at));
+}
+
 function isStageReportEntry(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const entry = value as Record<string, unknown>;
@@ -575,6 +642,8 @@ function isGraphEdit(value: unknown): boolean {
     && (edit.effect === "applied" || edit.effect === "pending-next-attempt")
     && (edit.appliesFromAttempt === null || (Number.isSafeInteger(edit.appliesFromAttempt) && (edit.appliesFromAttempt as number) >= 1))
     && (edit.accountOverride === undefined || isNullableString(edit.accountOverride))
+    // A cause a later release adds still reads; the board names only causes it knows.
+    && (edit.cause === undefined || typeof edit.cause === "string")
     && typeof edit.summary === "string";
 }
 
@@ -644,6 +713,8 @@ function isUnconfirmedHost(value: unknown): value is PipelineUnconfirmedHost {
     && isNullableString(host.conversationId)
     && isNullableString(host.agentPath)
     && (host.paneId === undefined || isNullableString(host.paneId))
+    && (host.launchId === undefined || isNullableString(host.launchId))
+    && (host.parkedRefusal === undefined || host.parkedRefusal === true)
     && isNullableString(host.operationId)
     && typeof host.detail === "string"
     && typeof host.at === "string";
@@ -712,7 +783,7 @@ function isStage(value: unknown): value is PipelineStage {
     (stage.next === null || typeof stage.next === "string") &&
     isFailEdge(stage.onFail) &&
     (role === undefined || Boolean(role && typeof role === "object" && !Array.isArray(role) && (PIPELINE_ROLE_IDS as readonly unknown[]).includes((role as { roleId?: unknown }).roleId))) &&
-    (stage.engine === undefined || stage.engine === "claude" || stage.engine === "codex") &&
+    (stage.engine === undefined || stage.engine === "claude" || stage.engine === "codex" || stage.engine === "antigravity") &&
     (stage.model === undefined || stage.model === null || typeof stage.model === "string") &&
     (stage.effort === undefined || stage.effort === null || typeof stage.effort === "string") &&
     (stage.serviceTier == null || typeof stage.serviceTier === "string") &&
@@ -816,10 +887,21 @@ function isPublicationCommand(value: unknown): boolean {
     && typeof command.waitRoot === "string" && command.waitRoot.length > 0;
 }
 
+function isPublicationOrigin(origin: import("./types").PublicationOrigin | undefined): boolean {
+  if (origin === undefined) return true;
+  if (!origin || typeof origin !== "object") return false;
+  if (origin.source === "automatic-recovery") return origin.decisionId === null;
+  return origin.source === "owner-action" && isActor(origin.actor)
+    && typeof origin.decisionId === "string" && !!origin.decisionId
+    && (origin.memberId === undefined || typeof origin.memberId === "string" && !!origin.memberId)
+    && (origin.retry === undefined || Boolean(origin.retry && typeof origin.retry.after === "string"
+      && origin.retry.after && typeof origin.retry.challenge === "string" && /^[0-9a-f]{64}$/.test(origin.retry.challenge)));
+}
+
 function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> {
   if (!value || typeof value !== "object") return false;
   const delivery = value as NonNullable<Pipeline["delivery"]>;
-  if (!isPublicationCommand(delivery.operation?.executor?.command)) return false;
+  if (!isPublicationOrigin(delivery.operation?.origin) || !isPublicationCommand(delivery.operation?.executor?.command)) return false;
   const runLock = delivery.operation?.executor?.runLock;
   if (runLock !== undefined && (!runLock || typeof runLock.path !== "string" || !runLock.path
     || typeof runLock.identity !== "string" || !/^\d+:\d+$/.test(runLock.identity))) return false;
@@ -851,7 +933,14 @@ function isDelivery(value: unknown): value is NonNullable<Pipeline["delivery"]> 
       && /^[0-9a-f]{40}$/i.test(delivery.pendingPullRequestRefresh.sha)
       && Number.isSafeInteger(delivery.pendingPullRequestRefresh.number) && delivery.pendingPullRequestRefresh.number > 0
       && typeof delivery.pendingPullRequestRefresh.summary === "string" && delivery.pendingPullRequestRefresh.summary.length <= 60 * 1024
-      && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))));
+      && (delivery.pendingPullRequestRefresh.kind === undefined || delivery.pendingPullRequestRefresh.kind === "review-pass"
+        || delivery.pendingPullRequestRefresh.kind === "fix-review")
+      && (delivery.pendingPullRequestRefresh.nextAttemptAt === undefined || Number.isFinite(Date.parse(delivery.pendingPullRequestRefresh.nextAttemptAt)))))
+    && (delivery.pendingFirstPullRequest === undefined || Boolean(delivery.pendingFirstPullRequest
+      && Number.isSafeInteger(delivery.pendingFirstPullRequest.epoch) && delivery.pendingFirstPullRequest.epoch === delivery.epoch
+      && /^[0-9a-f]{40}$/i.test(delivery.pendingFirstPullRequest.sha)
+      && typeof delivery.pendingFirstPullRequest.stageId === "string" && delivery.pendingFirstPullRequest.stageId.length > 0
+      && Number.isSafeInteger(delivery.pendingFirstPullRequest.attempt) && delivery.pendingFirstPullRequest.attempt > 0));
 }
 
 /** #1938: the needs_review record and its continue-review grants. */
@@ -930,6 +1019,7 @@ function isDecisionAnswer(value: unknown): boolean {
     && Number.isSafeInteger(answer.nextAttempt) && (answer.nextAttempt as number) > (answer.attempt as number)
     && typeof answer.question === "string"
     && typeof answer.answer === "string" && answer.answer.trim().length > 0 && answer.answer.length <= MAX_DECISION_ANSWER_CHARS
+    && (answer.sameConversation === undefined || answer.sameConversation === true)
     && isActor(answer.actor) && typeof answer.at === "string";
 }
 
@@ -956,10 +1046,14 @@ function isMergeRefresh(value: unknown): boolean {
 }
 
 /** The merge runner's record (#2187 §4.4). */
-function isPipelineMerge(value: unknown): boolean {
+export function isPipelineMerge(value: unknown): boolean {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const merge = value as Record<string, unknown>;
+  const retry = merge.authorRetry as Record<string, unknown> | undefined;
   return MERGE_STATES.has(String(merge.state))
+    && (retry === undefined || Boolean(retry && typeof retry.repository === "string" && retry.repository
+      && Number.isSafeInteger(retry.prNumber) && Number(retry.prNumber) > 0
+      && typeof retry.head === "string" && Number.isSafeInteger(retry.attempt)))
     && (merge.effectUncertain === undefined || typeof merge.effectUncertain === "boolean")
     && (merge.gitOnly === undefined || merge.gitOnly === true)
     && (merge.refresh === undefined || isMergeRefresh(merge.refresh))
@@ -976,7 +1070,9 @@ function isPipelineMerge(value: unknown): boolean {
     && Array.isArray(merge.updates) && merge.updates.every((update) => Boolean(update) && typeof update === "object"
       && typeof (update as Record<string, unknown>).requestedAt === "string" && isNullableString((update as Record<string, unknown>).head)
       && [(update as Record<string, unknown>).commit, (update as Record<string, unknown>).base]
-        .every(sha => sha === undefined || (typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha))))
+        .every(sha => sha === undefined || (typeof sha === "string" && /^[0-9a-f]{40}$/i.test(sha)))
+      && ((update as Record<string, unknown>).attempt === undefined
+        || (Number.isSafeInteger((update as Record<string, unknown>).attempt) && ((update as Record<string, unknown>).attempt as number) >= 0)))
     && isStringList(merge.seenChecks)
     && (merge.optionalFailedChecks === undefined || isStringList(merge.optionalFailedChecks))
     && isNullableString(merge.head) && isNullableString(merge.headSeenAt)
@@ -1053,6 +1149,9 @@ function isPipelineShape(value: unknown): value is Pipeline {
     isCloseCustody(pipeline) &&
     (pipeline.activationCloseRequested === undefined || typeof pipeline.activationCloseRequested === "boolean") &&
     (pipeline.delivery === undefined || (isDelivery(pipeline.delivery) && (!pipeline.delivery.active || pipeline.delivery.ownerId === pipeline.id))) &&
+    (pipeline.publicationRetryGate === undefined || (pipeline.publicationRetryGate !== null
+      && typeof pipeline.publicationRetryGate === "object" && !Array.isArray(pipeline.publicationRetryGate)
+      && (pipeline.publicationRetryGate.after === undefined || typeof pipeline.publicationRetryGate.after === "string" && !!pipeline.publicationRetryGate.after))) &&
     isPublicationRecovery(pipeline.publicationRecovery) &&
     (pipeline.creationRequest === undefined || (typeof pipeline.creationRequest.key === "string" && !!pipeline.creationRequest.key && typeof pipeline.creationRequest.digest === "string")) &&
     (pipeline.refreshOf === undefined || isRefreshOf(pipeline.refreshOf)) &&
@@ -1067,6 +1166,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
     typeof pipeline.project === "string" &&
     typeof pipeline.repoDir === "string" &&
     typeof pipeline.worktreeDir === "string" &&
+    (pipeline.checkoutVerified === undefined || pipeline.checkoutVerified === true) &&
     typeof pipeline.branch === "string" &&
     typeof pipeline.baseBranch === "string" &&
     typeof pipeline.baseRef === "string" &&
@@ -1114,6 +1214,7 @@ function isPipelineShape(value: unknown): value is Pipeline {
       && pipeline.legacyReviewConversions.length <= MAX_LEGACY_REVIEW_CONVERSIONS && pipeline.legacyReviewConversions.every(isLegacyReviewConversion))) &&
     (pipeline.graphEdits === undefined || (Array.isArray(pipeline.graphEdits) && pipeline.graphEdits.length <= MAX_PIPELINE_GRAPH_EDITS && pipeline.graphEdits.every(isGraphEdit))) &&
     (pipeline.publicationAdmission === undefined || (Boolean(pipeline.publicationAdmission && typeof pipeline.publicationAdmission === "object")
+      && isPublicationOrigin(pipeline.publicationAdmission.origin)
       && typeof pipeline.publicationAdmission.id === "string" && /^[0-9a-f]{40}$/i.test(pipeline.publicationAdmission.sha)
       && /^[0-9a-f]{64}$/.test(pipeline.publicationAdmission.fence) && ["pending", "settled"].includes(pipeline.publicationAdmission.state)
       && (pipeline.publicationAdmission.error === undefined || typeof pipeline.publicationAdmission.error === "string"))) &&

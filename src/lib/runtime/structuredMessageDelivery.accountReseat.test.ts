@@ -4,6 +4,7 @@ import path from "node:path";
 
 import { afterAll, expect, test } from "bun:test";
 
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { advanceConversationMigration, drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { emptyLaunchProfile, type SuccessorProviderPort, type TurnState } from "@/lib/accounts/migration/contracts";
@@ -14,8 +15,12 @@ import { runtimeImageCapability } from "./runtimeImageStore";
 import type { StructuredImageRef } from "./structuredContent";
 import { StructuredDeliveryControllerUnavailableError } from "./structuredDeliveryController";
 
-import { sendReceiptFor } from "./sendSettlement";
-import { enqueueStructuredMessage } from "./structuredMessageDelivery";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { HeldDeliveryDrain } from "@/lib/accounts/migration/heldDeliveryDrain";
+import { createMigrationDeliveryPort } from "@/lib/accounts/migration/deliveryPort";
+import { readSendFailureNotice } from "./sendFailureNotice";
+import { resolveSendReceipt, sendReceiptFor } from "./sendSettlement";
+import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "./structuredMessageDelivery";
 
 const artifactPath = "/sessions/native-source.jsonl";
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-account-reseat-"));
@@ -39,7 +44,17 @@ function registryWithConversation(
     turn: { state: turnState, source: turnSource, terminalAt: null },
     observedAt: "2026-07-21T00:00:00.000Z",
   }]);
+  /* These suites follow a message through an account move. For Codex a message
+     starts one when the conversation's own account is full; a Claude
+     conversation stays there until the operator switches the engine. */
+  recordFullAccount(registry, engine, accountId);
   return { registry, conversation: registry.conversationForPath(artifactPath)! };
+}
+
+/** The operator's engine-wide switch: this inactive conversation moves with its next message. */
+function operatorSwitch(registry: AgentRegistry, engine: "codex" | "claude", targetId: string): void {
+  registry.commitMigrationIntent({ engine, targetId, origin: "manual", scope: "active",
+    requestId: `switch-${engine}-${targetId}`, expectedRevision: registry.engineRouting(engine).revision });
 }
 
 function snapshot(
@@ -598,6 +613,76 @@ test("a send held behind a busy turn's reseat names the wait for the turn on its
     .toMatchObject({ state: "in-flight", reason: "switch-after-turn" });
 });
 
+test.each(["none", "lazy", "manual", "started"] as const)("idle host with migration disabled and %s switch", async mode => {
+  const prior = process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+  const { registry, conversation } = registryWithConversation("account-a", "codex", "busy");
+  const id = conversation.id;
+  const sender = registry.ensureConversation("codex", "/sessions/sender.jsonl", "account-a");
+  registry.setEngineRouting("codex", "account-b");
+  if (mode === "manual") registry.requestConversationReseat(id, "account-b");
+  if (mode === "lazy" || mode === "started") registry.requestConversationMigrationToActiveAccount(id);
+  const migration = registry.conversation(id)?.migration;
+  if (mode !== "none") expect(migration?.phase).toBe("waiting-turn");
+  recordStructuredOwner(registry, conversation);
+  const entry = registry.hostEntry({ engine: "codex", sessionId: conversation.generations.at(-1)!.id })!;
+  const hostTurn = (activeTurnRef: string | null) => registry.upsert({ ...entry,
+    structuredHost: { ...entry.structuredHost!, process: captureProcessIdentity(process.pid), activeTurnRef } });
+  hostTurn(null);
+  let commands = 0;
+  const client = deliveredClient(id, () => { commands++; });
+  client.operationStatus = async () => null;
+  const dependencies = { enabled: () => true, registry: () => registry, client: () => client, kick: () => {}, progress: null };
+  const drain = new HeldDeliveryDrain(registry, createMigrationDeliveryPort({
+    progress: null, structuredDelivery: request => deliverHeldStructuredMessage(request, dependencies),
+  }));
+  try {
+    process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = "1";
+    const ticks: (() => Promise<void>)[] = [];
+    const result = await enqueueStructuredMessage({
+      path: artifactPath, conversationId: id, clientMessageId: `idle-send-${mode}`, text: "start the next turn",
+      origin: { kind: "agent", role: "orchestrator", conversationId: sender.id },
+    }, { ...dependencies, requestMigrationTick: () => ticks.push(() => drain.tick()) });
+    if (!result?.ok) throw new Error("expected an admitted send");
+    if (mode === "none") {
+      expect(result.outcome).toBe("delivered");
+      expect(registry.conversation(id)?.migration).toBeNull();
+      expect(commands).toBe(1);
+      return;
+    }
+    expect(result).toMatchObject({ outcome: "held", waitReason: "switch-after-turn" });
+    expect(ticks).toHaveLength(1);
+    if (mode === "started") registry.transitionConversationMigration(id, migration!.revision, ["waiting-turn"], { phase: "preparing" });
+    if (mode === "manual") hostTurn("running");
+    await ticks[0]!();
+    const receipt = () => resolveSendReceipt(result.operationId, { registry, client: null, progress: null });
+    if (mode === "manual") {
+      expect(await receipt()).toMatchObject({ state: "in-flight" });
+      hostTurn(null);
+    }
+    await drain.tick();
+    if (mode === "lazy") {
+      expect(registry.conversation(id)?.migration?.phase).toBe("rolled-back");
+      expect(await receipt()).toMatchObject({ state: "delivered", resend: "not-needed" });
+      expect(commands).toBe(1);
+    } else if (mode === "manual") {
+      expect(await receipt()).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe",
+        primaryFailure: { reason: expect.stringContaining("account switch") } });
+      expect(readSendFailureNotice(result.operationId)).toMatchObject({ senderConversationId: sender.id, resend: "safe",
+        reason: expect.stringContaining("account switch") });
+      registry.rollbackConversationMigration(id);
+      await drain.tick();
+      expect(commands).toBe(0);
+    } else {
+      expect(registry.conversation(id)?.migration?.phase).toBe("preparing");
+      expect(commands).toBe(0);
+    }
+  } finally {
+    if (prior === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = prior;
+    registry.close();
+  }
+});
+
 test("a live structured send starts an active-account reseat and holds the operator message", async () => {
   const { registry, conversation } = registryWithConversation();
   registry.setEngineRouting("codex", "seat-active");
@@ -792,7 +877,7 @@ test("synchronization terminal replays leave mismatched-account migration state 
 
 test("a dead structured send is durable before predecessor recovery", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  registry.setEngineRouting("claude", "seat-active");
+  operatorSwitch(registry, "claude", "seat-active");
   const imageRef: StructuredImageRef = { sha256: "d".repeat(64), mime: "image/png", bytes: 67 };
   let republishes = 0;
   let recoveries = 0;
@@ -845,7 +930,7 @@ test("a dead structured send is durable before predecessor recovery", async () =
 
 test("runtime synchronization without published ownership durably admits a selected-account handoff", async () => {
   const { registry, conversation } = registryWithConversation("seat-source", "claude");
-  registry.setEngineRouting("claude", "seat-active");
+  operatorSwitch(registry, "claude", "seat-active");
   let migrationTicks = 0;
 
   const result = await enqueueStructuredMessage({
@@ -1295,7 +1380,8 @@ test("restart preserves one Viewer conversation and delivers its held input once
 test("controller startup retry publishes one selected-account successor and delivers held input once for both engines", async () => {
   for (const engine of ["claude", "codex"] as const) {
     const { registry, conversation } = registryWithConversation("seat-source", engine);
-    registry.setEngineRouting(engine, "seat-active");
+    if (engine === "claude") operatorSwitch(registry, engine, "seat-active");
+    else registry.setEngineRouting(engine, "seat-active");
     const clientMessageId = `${engine}-controller-startup-reseat`;
     expect(await enqueueStructuredMessage({
       path: artifactPath,

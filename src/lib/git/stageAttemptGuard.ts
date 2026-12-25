@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
@@ -9,6 +10,81 @@ import { FORGE_PUSH_BASE, parseRepository } from "../../../bin/forge-app-token.m
 
 export function stageGitReceiptDirectory(launchId: string): string {
   return statePath("pipeline-git-attempts", crypto.createHash("sha256").update(launchId).digest("hex"));
+}
+
+/** One merge batch whose gate passed inside this attempt: the branch it may be
+ * pushed to, the main it was built on and its members in commit order. */
+export type StageBatchGate = { branch: string; main: string; tip: string; members: { number: number; head: string }[] };
+
+const stageBatchGateFile = (directory: string, tip: string) => path.join(directory, "batches", tip);
+
+/** Written by scripts/merge-batch.ts when a gate passes, or when that same
+ * membership is rebuilt on a newer main. The pre-push guard below reads it and
+ * recomputes the batch from the remote; the receipt alone admits nothing. */
+export function recordStageBatchGate(directory: string, batch: StageBatchGate): void {
+  const file = stageBatchGateFile(directory, batch.tip);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const pending = `${file}.${crypto.randomUUID()}`;
+  writeFileSync(pending, [`branch ${batch.branch}`, `main ${batch.main}`,
+    ...batch.members.map(({ number, head }) => `member ${number} ${head}`)].join("\n") + "\n", { flag: "wx", mode: 0o600 });
+  renameSync(pending, file);
+}
+
+export function stageBatchGateRecorded(directory: string, tip: string): boolean {
+  return existsSync(stageBatchGateFile(directory, tip));
+}
+
+// Already installed hooks read this backpointer. Keep it present and make
+// its target incapable of naming an owner. Leave the worktree pointer and
+// commit receipts in place for missing-binding diagnostics and settlement.
+const RETIRED_STAGE_OWNER = "/dev/null";
+
+export async function retireStageGitGuard(launchId: string | null | undefined): Promise<void> {
+  if (!launchId) return;
+  const directory = stageGitReceiptDirectory(launchId);
+  const owner = path.join(directory, "owner");
+  try {
+    if (await fs.readFile(owner, "utf8") === RETIRED_STAGE_OWNER) return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    // A launch without a receipt directory never prepared a binding.
+    try { await fs.access(directory); }
+    catch (missing) { if ((missing as NodeJS.ErrnoException).code === "ENOENT") return; throw missing; }
+  }
+  const pending = path.join(directory, `owner-retiring-${crypto.randomUUID()}`);
+  try {
+    await fs.writeFile(pending, RETIRED_STAGE_OWNER, { flag: "wx", mode: 0o600 });
+    await fs.rename(pending, owner);
+  } finally { await fs.rm(pending, { force: true }); }
+}
+
+/** A publication repair asks a finished producer for one more turn. Its receipt
+ * takes commits again until that repair settles, and only while the worktree
+ * still names this launch: a later attempt's binding is never taken back.
+ * False means a commit by this launch would be refused or leave no receipt. */
+export async function reopenStageGitGuard(launchId: string, worktree: string, exec: ExecPort): Promise<boolean> {
+  const directory = stageGitReceiptDirectory(launchId);
+  let start: { launchId?: string; worktree?: string };
+  try { start = JSON.parse(await fs.readFile(path.join(directory, "start.json"), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
+  if (start.launchId !== launchId || start.worktree !== worktree
+    || gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) return false;
+  const ownerFile = path.join(gitDirectory.stdout.trim(), "delegatus-stage-owner");
+  try { if (await fs.readFile(ownerFile, "utf8") !== directory) return false; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  if (!await stageGitGuardIsRetired(launchId)) return true;
+  const pending = path.join(directory, `owner-reopening-${crypto.randomUUID()}`);
+  try {
+    await fs.writeFile(pending, ownerFile, { flag: "wx", mode: 0o600 });
+    await fs.rename(pending, path.join(directory, "owner"));
+  } finally { await fs.rm(pending, { force: true }); }
+  return true;
+}
+
+export async function stageGitGuardIsRetired(launchId: string): Promise<boolean> {
+  try { return await fs.readFile(path.join(stageGitReceiptDirectory(launchId), "owner"), "utf8") === RETIRED_STAGE_OWNER; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
 }
 
 /** Rehost the original attempt without claiming or refreshing its start head.
@@ -24,7 +100,9 @@ export async function restoreStageGitGuard(launchId: string | null | undefined, 
   const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
   if (gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) throw new Error("stage Git rehost cannot read the worktree Git directory");
   const ownerFile = path.join(gitDirectory.stdout.trim(), "delegatus-stage-owner");
-  if (await fs.readFile(path.join(directory, "owner"), "utf8") !== ownerFile
+  const owner = await fs.readFile(path.join(directory, "owner"), "utf8");
+  if (owner === RETIRED_STAGE_OWNER) throw new Error("stage Git rehost binding is retired");
+  if (owner !== ownerFile
     || await fs.readFile(ownerFile, "utf8") !== directory) throw new Error("stage Git rehost was superseded by another attempt");
   return { LLV_STAGE_GIT_RECEIPT: directory, LLV_STAGE_GIT_WORKTREE: worktree };
 }
@@ -96,7 +174,14 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
     await assertActivation();
     const current = await readOwner();
     if (current !== directory && current !== (start.previousOwner ?? null)) throw new Error("stage Git guard was superseded by another attempt");
-    await fs.writeFile(path.join(directory, "owner"), ownerFile, { mode: 0o600 });
+    const binding = path.join(directory, "owner");
+    try { await fs.writeFile(binding, ownerFile, { flag: "wx", mode: 0o600 }); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      const recorded = await fs.readFile(binding, "utf8");
+      if (recorded === RETIRED_STAGE_OWNER) throw new Error("stage Git guard binding is retired");
+      if (recorded !== ownerFile) throw new Error("stage Git guard owner does not match the worktree");
+    }
     await handle.writeFile(directory);
     await handle.close();
     await fs.rename(lock, ownerFile);
@@ -111,6 +196,17 @@ export function stageAttemptGuardScript(): string {
   return `
 stage_owner_check() { :; }
 stage_release_binding_check() { :; }
+stage_binding_refuse() {
+  echo "stage Git guard $1 for lane \${2##*/} (hook $hook). For new work, run or retry the stage. If the stage is awaiting a decision, skip-stage accepts an existing head. Do not set LLV_STAGE_GIT_RECEIPT or LLV_STAGE_GIT_WORKTREE by hand." >&2
+  exit 1
+}
+stage_written_marker=
+stage_guard_exit() {
+  status=$?
+  if [ "$status" -ne 0 ] && [ -n "$stage_written_marker" ]; then rm -f "$stage_written_marker"; fi
+  return "$status"
+}
+trap stage_guard_exit EXIT
 stage_receipt=\${LLV_STAGE_GIT_RECEIPT:-}
 stage_worktree=\${LLV_STAGE_GIT_WORKTREE:-}
 if [ -z "$stage_receipt" ] || [ -z "$stage_worktree" ]; then
@@ -123,10 +219,10 @@ if [ -z "$stage_receipt" ] || [ -z "$stage_worktree" ]; then
     [ -n "$stage_receipt" ] || missing="LLV_STAGE_GIT_RECEIPT"
     [ -n "$stage_worktree" ] || missing="$missing LLV_STAGE_GIT_WORKTREE"
     case "$diagnostic_receipt" in /*)
-      printf '%s\\n' "hook=$hook missing=$missing" > "$diagnostic_receipt/binding-diagnostics" || exit 1 ;;
+      { printf '%s\\n' "hook=$hook missing=$missing" > "$diagnostic_receipt/binding-diagnostics"; } 2>/dev/null || : ;;
     esac
-    echo "stage Git guard missing binding:$missing (hook $hook)" >&2
-    exit 1
+    diagnostic_lane=$(git rev-parse --show-toplevel 2>/dev/null) || diagnostic_lane=$(pwd -P)
+    stage_binding_refuse "missing binding:$missing" "$diagnostic_lane"
   fi
 fi
 if [ -n "$stage_receipt" ] || [ -n "$stage_worktree" ]; then
@@ -146,6 +242,55 @@ stage_refuse() {
   cat "$receipt/refused" >&2
   exit 1
 }
+# The branch, main and members come from the gate receipt. Everything a remote
+# or an object can answer is recomputed here: main and every PR head are read
+# from origin, and each commit must hold the exact tree Git produces by merging
+# that PR head into its parent. The receipt is still a file of the same user,
+# so "the gate passed" is attested by it and proved by the hosted checks.
+stage_batch_refuse() {
+  printf '%s\\n' "stage push refused: commit $new is not a gated merge batch of this attempt: $1" > "$receipt/refused"
+  cat "$receipt/refused" >&2
+  exit 1
+}
+# The remote moved or could not be read. That proves nothing against the batch,
+# so the push stops without marking the attempt refused.
+stage_batch_retry() {
+  echo "stage batch push stopped: $1; run land again to rebuild and retry" >&2
+  exit 1
+}
+stage_batch_check() {
+  batch_file=$receipt/batches/$new
+  [ "$1" = "$lane_url" ] || stage_batch_refuse 'the destination is not the lane repository'
+  [ -f "$batch_file" ] || stage_batch_refuse 'no passing gate receipt for this tip; build it with scripts/merge-batch.ts in this stage, pass gate --local, then land'
+  batch_branch=$(sed -n 's/^branch //p' "$batch_file")
+  batch_main=$(sed -n 's/^main //p' "$batch_file")
+  batch_members=$(sed -n 's/^member //p' "$batch_file")
+  [ "$remote_ref" = "refs/heads/$batch_branch" ] || stage_batch_refuse 'its gate receipt names another branch'
+  printf '%s\\n' "$batch_branch" | grep -Eqx 'merge-batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || stage_batch_refuse 'the branch is not merge-batch/<uuid>'
+  printf '%s\\n' "$batch_main" | grep -Eqx '[0-9a-f]{40}' || stage_batch_refuse 'its gate receipt is malformed'
+  if [ -z "$batch_members" ] || printf '%s\\n' "$batch_members" | grep -Evqx '[1-9][0-9]* [0-9a-f]{40}'; then stage_batch_refuse 'its gate receipt is malformed'; fi
+  set -- refs/heads/main
+  for number in $(printf '%s\\n' "$batch_members" | cut -d' ' -f1); do set -- "$@" "refs/pull/$number/head"; done
+  # A transport can read stdin, which here still holds the other pushed refs.
+  batch_remote=$(lane_git ls-remote --refs origin "$@" </dev/null) || stage_batch_retry 'origin cannot be read'
+  printf '%s\\n' "$batch_remote" | grep -qxF "$(printf '%s\\t%s' "$batch_main" refs/heads/main)" || stage_batch_retry 'main moved after this tip was built'
+  set -- $(git --no-replace-objects rev-list --topo-order --reverse "$batch_main..$new")
+  batch_parent=$batch_main
+  while read -r number head; do
+    printf '%s\\n' "$batch_remote" | grep -qxF "$(printf '%s\\t%s' "$head" "refs/pull/$number/head")" || stage_batch_retry "the head of #$number moved"
+    [ "$#" -gt 0 ] || stage_batch_refuse "it has no commit for #$number"
+    made=$1
+    shift
+    [ "$(git --no-replace-objects rev-list --parents -n 1 "$made")" = "$made $batch_parent" ] || stage_batch_refuse 'it is not one commit per member on top of main'
+    [ -f "$receipt/commits/$made" ] || stage_batch_refuse "commit $made was not created in this attempt"
+    squashed=$(git --no-replace-objects merge-tree --write-tree --name-only --no-messages "$batch_parent" "$head") || stage_batch_refuse "#$number does not merge cleanly at $made"
+    [ "$squashed" = "$(git --no-replace-objects rev-parse "$made^{tree}")" ] || stage_batch_refuse "commit $made differs from the reviewed head of #$number"
+    batch_parent=$made
+  done <<EOF
+$batch_members
+EOF
+  [ "$#" = 0 ] && [ "$batch_parent" = "$new" ] || stage_batch_refuse 'it carries commits outside its members'
+}
 stage_tag_refuse() {
   printf '%s\\n' "stage tag push refused: $1" > "$receipt/refused"
   cat "$receipt/refused" >&2
@@ -155,7 +300,13 @@ stage_release_mode_check() {
   reason=$(cat "$receipt/release-mode") || stage_tag_refuse 'release binding unavailable'
   [ -z "$reason" ] || stage_tag_refuse "$reason"
 }
+stage_binding_retired() {
+  [ "$(cat "$receipt/owner" 2>/dev/null)" = '${RETIRED_STAGE_OWNER}' ]
+}
 stage_owner_check() {
+  # The history guard proved this directory is not a repository yet, so it
+  # cannot be the lane this stage owns.
+  [ -z "\${unfinished_git_dir:-}" ] || return 0
   # Only lane mutations need the fence. Fetches and unrelated fixture repos
   # retain their repository hooks and ordinary argv/stdin.
   if [ "$hook" = pre-push ] || { [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && printf '%s\\n' "$input" | grep -Eq ' (HEAD|refs/heads/[^ ]+)$'; }; then
@@ -172,6 +323,9 @@ stage_owner_check() {
         [ -z "$release_owner" ] || stage_tag_refuse 'release worktree ownership proof unavailable'
         stage_refuse
       }
+      [ "$owner_file" != '${RETIRED_STAGE_OWNER}' ] || stage_binding_refuse 'binding is retired' "$lane"
+      # Recognize the retired owner sentinel before treating it as a successor.
+      [ "$owner_file" != /dev/null ] || stage_binding_refuse 'binding is retired' "$lane"
       if [ -n "$release_owner" ]; then
         owned_gitdir=$(lane_git rev-parse --absolute-git-dir) || stage_tag_refuse 'release worktree repository unavailable'
         [ -z "$stage_release_common" ] || [ "$(pwd -P)" = "$stage_release_cwd" ] || stage_tag_refuse 'release worktree repository changed during publication'
@@ -181,9 +335,11 @@ stage_owner_check() {
         [ -z "$release_owner" ] || stage_tag_refuse 'release worktree ownership proof unavailable'
         owner=
       }
+      # The receipt points at the worktree owner file; retirement is written
+      # inside that file, so diagnose its contents before successor handling.
+      [ "$owner" != '${RETIRED_STAGE_OWNER}' ] || stage_binding_refuse 'binding is retired' "$lane"
       if [ "$owner" != "$receipt" ]; then
-        echo 'stage Git mutation refused: a successor owns this worktree; new work requires a new stage and review' >&2
-        exit 1
+        stage_binding_refuse 'a successor owns this worktree' "$lane"
       fi
       [ -z "$release_owner" ] || stage_release_mode_check
     fi
@@ -212,26 +368,31 @@ invocation() {
   [ -n "$started" ] || return 1
   printf '%s-%s\\n' "$PPID" "$started"
 }
-if [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && process=$(invocation) && [ -f "$receipt/intents/$process" ]; then
-  # The commit or merge invocation whose prepare-commit-msg recorded this
-  # intent is now moving a branch, before the ref update and before any kill
-  # can skip post-commit or post-merge. Only the commit it is writing, with
-  # exactly the intent's tree and parents, gets a receipt. An invocation that
-  # aborted (editor, commit-msg, author check) never reaches this point, and
-  # a later reset, update-ref or unguarded commit is another process.
-  # Each line of the intent is one parent set Git may record for it.
-  intent=$(cat "$receipt/intents/$process") || intent=
-  if [ -n "$intent" ]; then
+if [ "$hook" = reference-transaction ] && process=$(invocation); then
+  intent_file=$receipt/intents/$process
+  if [ "\${1:-}" = aborted ]; then
+    rm -f "$intent_file"
+  elif [ -f "$intent_file" ]; then
+    intent=$(cat "$intent_file") || intent=
     printf '%s\\n' "$input" | while read -r old new ref; do
       case "$ref" in HEAD|refs/heads/*) ;; *) continue ;; esac
       case "$new" in *[!0-9a-f]*|'') continue ;; esac
       [ "\${#new}" = 40 ] || continue
       made=$(git show -s --no-show-signature --format='%T %P' "$new" 2>/dev/null) || continue
       printf '%s\\n' "$intent" | grep -qxF "$(printf '%s' "\${made% }" | tr ' ' '-')" || continue
-      mkdir -p "$receipt/commits" && : > "$receipt/commits/$new"
-      # One intent proves one commit.
-      rm -f "$receipt/intents/$process"
-    done
+      if [ "\${1:-}" = prepared ]; then
+        # Do not credit a prepared ref update. The repository hook and this
+        # guard's final ownership check can still abort it after this point.
+        if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
+      elif [ "\${1:-}" = committed ]; then
+        marker="$receipt/commits/$new"
+        mkdir -p "$receipt/commits" && : > "$marker" || exit 1
+        stage_written_marker="$marker"
+      fi
+    done || exit 1
+    case "\${1:-}" in
+      committed|aborted) rm -f "$intent_file" ;;
+    esac
   fi
 fi
 if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-applypatch ] || [ "$hook" = post-rewrite ] || [ "$hook" = prepare-commit-msg ]; then
@@ -246,10 +407,11 @@ if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-app
       case "$producer/" in "$scratch/"*) owned=true ;; esac
     fi
     if [ "$owned" = true ] && [ "$hook" = prepare-commit-msg ]; then
+      if stage_binding_retired; then stage_binding_refuse 'binding is retired' "$lane"; fi
       # Commit and merge run this before the commit object and the ref update
       # exist, --no-verify included, and the same process later runs the
       # reference-transaction hook above. Record the tree and parents it is
-      # about to commit under that process. Never refuse the commit here.
+      # about to commit under that process.
       index=\${GIT_INDEX_FILE:-$(git rev-parse --git-path index)}
       if process=$(invocation) && mkdir -p "$receipt/intents" && copy=$(mktemp "$receipt/intents/.index-XXXXXX"); then
         if cp "$index" "$copy" && tree=$(GIT_INDEX_FILE=$copy git write-tree 2>/dev/null); then
@@ -272,7 +434,7 @@ if [ "$hook" = post-commit ] || [ "$hook" = post-merge ] || [ "$hook" = post-app
         fi
         rm -f "$copy"
       fi
-    elif [ "$owned" = true ]; then
+    elif [ "$owned" = true ] && ! stage_binding_retired; then
       mkdir -p "$receipt/commits"
       if [ "$hook" = post-rewrite ]; then
         printf '%s\\n' "$input" | while read -r old made rest; do
@@ -340,7 +502,38 @@ if [ "$hook" = pre-push ]; then
     fi
     case "$remote_ref" in refs/tags/*) stage_tag_refuse 'tag publication requires a release-mode deployer stage' ;; esac
     case "$new" in *[!0]*) ;; *) continue ;; esac
-    if [ "$new" != "$lane_head" ]; then
+    # Direct stage pushes do not pass through the controller publication
+    # comparator. Bind every commit introduced by this ref update to the
+    # owner identity selected for this running stage, including a pre-upgrade
+    # HEAD that has no creation receipt from the current attempt.
+    if [ -n "\${LLV_REPOSITORY_PUBLICATION_IDENTITY:-}" ]; then
+      expected_author_email=\${GIT_AUTHOR_EMAIL:-}
+      expected_committer_email=\${GIT_COMMITTER_EMAIL:-}
+      case "$LLV_REPOSITORY_PUBLICATION_IDENTITY" in *'"refusal"'*) stage_refuse 'installation owner identity is unavailable' ;; esac
+      active_owner_account=$(gh api user --hostname github.com --jq '"\\(.id)+\\(.login)"') || stage_refuse 'installation owner authentication is unavailable'
+      active_owner_domain='users.noreply.github.com'
+      active_owner_email="\${active_owner_account}@\${active_owner_domain}"
+      [ "$active_owner_email" = "$expected_author_email" ] || stage_refuse 'installation owner account changed after stage launch'
+      [ "$expected_committer_email" = "$active_owner_email" ] || stage_refuse 'installation owner committer identity changed after stage launch'
+      case "$old" in *[!0]*) introduced=$(git rev-list "$new" --not "$old" "$base") || stage_refuse ;;
+        *) introduced=$(git rev-list "$new" --not "$base") || stage_refuse ;; esac
+      for made in $introduced; do
+        # A stage may merge current origin history after launch. Its commits
+        # remain subject to the imported-history receipt check below, but their
+        # authorship is not owned by this stage.
+        published=$(git for-each-ref --contains="$made" --count=1 --format='%(refname)' refs/remotes/origin/) || stage_refuse "$made"
+        [ -z "$published" ] || continue
+        [ "$(git show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
+$expected_committer_email" ] || stage_refuse 'unpublished commit identity must match the installation owner noreply address'
+      done
+    fi
+    batch_ref=false
+    case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac
+    if [ "$batch_ref" = true ]; then
+      stage_batch_check "$2"
+    elif [ -f "$receipt/batches/$new" ]; then
+      stage_batch_refuse 'a batch tip may be pushed only to its own merge-batch branch'
+    elif [ "$new" != "$lane_head" ]; then
       git merge-base --is-ancestor "$base" "$new" || stage_refuse
       commits=$(git rev-list "$base..$new") || stage_refuse
       count=0

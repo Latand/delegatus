@@ -7,6 +7,10 @@ do not wait in single file». It builds on
 `docs/design/merge-policy-and-task-finishing.md` §4.4 and #3439
 (d291ebc3).
 
+This design records the original machine authorship policy. Mechanical base
+updates now use the installation owner's GitHub noreply address and the same
+attribution setting as other lane commits. See [Repository authorship](pipeline-package-installs.md#repository-authorship).
+
 ## 0. Originating requirement
 
 The operator, task text, 2026-10-27, verbatim:
@@ -337,7 +341,10 @@ under it, or when its settled UNKNOWN head reaches the three-minute readiness
 bound. A dispatched merge retains its reservation until reconciled. The sweep
 reads at most `refreshLimit` candidates per repository per sweep, in queue
 order or by oldest read while refreshes, base updates, failed reads or aged
-checking heads need rotation. An observed merge clears followers' obsolete
+checking heads need rotation. Beside those turns it reads the update owner
+whenever its poll is due: the lane with the newest base update, then lanes whose
+recorded commit no read has seen on the PR, at most two per repository per
+sweep. These reads take no ordinary turn (§11). An observed merge clears followers' obsolete
 update reasons in the same sweep. See [UNKNOWN mergeability in the merge
 queue](merge-queue-unknown.md) for the ancestry check and incident evidence.
 
@@ -571,7 +578,41 @@ Remaining fallbacks: fork or unnamed/mismatched branches, absent checkouts
 or update ports, and authorized proactive lanes retain the existing refresh
 path. Unowned or unreviewed work receives no new authority. Conflicts require
 an agent and review; red checks on the updated current head remain blocked.
-An advancing base can still require another distinct update and fresh checks.
+An advancing base can still require another distinct update and fresh checks
+while the updated head is not red; a red one stays blocked until `retry-merge`,
+even if main has moved since (§11).
 Uncertain pushes replay the recorded commit under the existing bound, while
 foreign heads and lost delivery authority stay fenced. No live PR, production
 benchmark, deployment or merge was used for this verification.
+
+## 11. The update owner is read when due
+
+**Incident, 2026-12-22.** Three lanes stood in `updating` for hours although
+each PR already showed the recorded commit. Two had a failed required check and
+the third PR was closed. In all three records `readAt` equalled the update's
+`requestedAt`: no sweep had read the PR after the push. The queue held 66 live
+lanes and one read slot, and consecutive reads were mostly three to seven
+minutes apart, so rotation by oldest read put the owner's next turn hours away.
+Meanwhile a `BEHIND` peer that got a turn could only record that it was waiting
+for that owner. The admission of the pushed commit was never reached.
+
+Rules since then, in `src/lib/forge/autoMerge.ts`:
+
+- The sweep reads the update owner when its poll is due, beside the ordinary
+  turns (§5.3). The order comes from persisted timestamps, so a restart keeps it.
+- `acknowledgeUpdate` records `update.head` for the exact recorded commit in
+  any PR state, before any other part of the read can fail, and a failed read
+  persists it with the start of the checks clock. An older entry left without a
+  head keeps a commit the chain proves landed and is dropped otherwise.
+- A failed check on the runner's own updated head blocks the lane for that
+  attempt and releases the slot, also when main has moved since. The update
+  entry records the `attempt` that issued it, so a lane retried with
+  `retry-merge` keeps its right to one new update while it waits for another
+  owner. An entry from an older runner gets its `attempt` on the next read.
+- A closed PR's updated head joins the chain, so a batch landing of that head
+  is recognised.
+
+An update the PR does not show yet still waits and replays its recorded commit,
+a head nobody recorded still blocks as changed, and one update per repository
+and base stays the rule. The cases are the `update slot:` tests in
+`src/lib/forge/autoRefresh.test.ts`.

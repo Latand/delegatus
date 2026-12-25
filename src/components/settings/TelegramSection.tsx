@@ -20,7 +20,7 @@ function useFormatTime() {
   const { locale } = useLocale();
   return (iso: string | null) => formatAt(iso, locale);
 }
-const isActive = (chat: TelegramBotChatView) => chat.member || (chat.postAllowed && chat.lastDelivery?.state === "refused");
+const isActive = (chat: TelegramBotChatView) => chat.member || (chat.postAllowed && ["refused", "uncertain"].includes(chat.lastDelivery?.state ?? ""));
 
 const RECEIVING_TONE: Record<string, DotTone> = { polling: "ok", stopped: "off" };
 
@@ -53,11 +53,15 @@ function senderLine(t: TFunction, bot: TelegramChatBot | undefined): string | nu
   return bot.clone ? t("settings.telegram.postsAsClone", { name: bot.name, relay: bot.clone.relay }) : t("settings.telegram.postsAsBot", { name: bot.name });
 }
 
-function chatDot(t: TFunction, chat: TelegramBotChatView, lastPost: string | null): RowDot & { word: string } {
+export function chatDot(t: TFunction, chat: TelegramBotChatView, lastPost: string | null): RowDot & { word: string } {
   if (chat.lastDelivery?.state === "refused") {
     const first = chat.lastDelivery.refusals[0];
     return { tone: "warn", word: t("settings.telegram.chat.notDelivered"), note: first ? `${first.bot.name}: ${telegramRefusalLabel(t, chat, first)}` : t("settings.telegram.chat.notDelivered") };
   }
+  const cloneRefusal = chat.lastDelivery && ["sent", "uncertain"].includes(chat.lastDelivery.state)
+    ? chat.lastDelivery.refusals.find(refusal => refusal.clone) : undefined;
+  if (cloneRefusal) return { tone: "warn", word: t(chat.lastDelivery?.state === "uncertain" ? "settings.telegram.chat.cloneFallbackUncertain" : "settings.telegram.chat.cloneFallback"),
+    note: `${cloneRefusal.bot.name}: ${telegramRefusalLabel(t, chat, cloneRefusal)}` };
   if (chat.postAllowed && chat.alias) {
     return chat.member
       ? { tone: "ok", word: t("settings.telegram.chat.posting"), note: lastPost ? t("settings.telegram.note.lastPost", { time: lastPost }) : t("settings.telegram.note.noPost") }
@@ -315,7 +319,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const formatTime = useFormatTime();
   const busy = state.busy || Boolean(state.pending?.has(chat.chatId));
   const save = (chatId: string, alias: string, postAllowed: boolean) => here(() => state.setChat(chatId, alias, postAllowed));
-  const { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, save);
+  const { alias, setAlias, suggestion, posting, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, save);
   const [tested, setTested] = useState(false);
   const botSeesAll = state.status?.bot?.canReadAllGroupMessages === true;
   const group = chat.type === "group" || chat.type === "supergroup";
@@ -331,6 +335,8 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const who = senderLine(t, sender(chat));
   const choosesSender = chat.type !== "private" && posters.length >= 2;
   const refused = chat.lastDelivery?.state === "refused" ? chat.lastDelivery : null;
+  /* Offered in a group a paired clone is in; kept visible while on, so it can be switched off. */
+  const intake = chat.intake && (chat.intake.enabled || chat.bots?.some((bot) => bot.clone)) ? chat.intake : null;
   return (
     <Rows data-telegram-chat-page={chat.chatId}>
       {/* The back row names the page «Chat»: the chat's name reads whole here, however long. */}
@@ -339,17 +345,36 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
         <SwitchRow
           label={t("telegram.bot.mayPost")}
           enabled={posting}
-          disabled={busy || (!posting && adopt === "")}
+          disabled={busy}
           onToggle={toggle}
           onPressStart={pressStart}
           switchAttrs={{ "data-telegram-chat-switch": "" }}
         />
+      ) : null}
+      {intake ? (
+        <SwitchRow
+          label={t("telegram.bot.storeMessages")}
+          hint={intake.enabled && intake.lastReadAt ? t("telegram.bot.storeMessagesRead", { time: formatTime(intake.lastReadAt) ?? "" }) : t("telegram.bot.storeMessagesHint")}
+          enabled={intake.enabled}
+          blocked={intake.enabled && Boolean(intake.reason)}
+          disabled={busy || !state.setGroupIntake}
+          onToggle={() => here(() => state.setGroupIntake?.(chat.chatId, !intake.enabled))}
+          switchAttrs={{ "data-telegram-chat-intake": "" }}
+        >
+          {intake.enabled && intake.reason ? <TextRow tone="warning" attrs={{ "data-telegram-intake-refused": "" }}>{t("telegram.bot.storeMessagesRefused")}</TextRow> : null}
+        </SwitchRow>
       ) : null}
       {refused ? (
         <TextRow tone="warning" attrs={{ "data-telegram-delivery": "refused" }}>
           {t("telegram.bot.deliveryRefused", { time: formatTime(refused.at) ?? "" })} {refused.refusals.map((refusal) => `${refusal.bot.name}: ${telegramRefusalLabel(t, chat, refusal)}`).join("; ")}
         </TextRow>
       ) : null}
+      {chat.lastDelivery && ["sent", "uncertain"].includes(chat.lastDelivery.state) ? chat.lastDelivery.refusals.find(refusal => refusal.clone) ? (
+        <TextRow tone="warning" attrs={{ "data-telegram-delivery": "clone-refused-fallback" }}>
+          {t(chat.lastDelivery.state === "uncertain" ? "telegram.bot.cloneFallbackUncertain" : "telegram.bot.cloneRefusedFallback")} {chat.lastDelivery.refusals.filter(refusal => refusal.clone)
+            .map(refusal => `${refusal.bot.name}: ${telegramRefusalLabel(t, chat, refusal)}`).join("; ")}
+        </TextRow>
+      ) : null : null}
       {/* What the page knows stands above the alias: under a field a line reads as the field's own hint. */}
       {visibility ? <TextRow tone="muted">{visibility}</TextRow> : null}
       {!choosesSender && who ? <TextRow tone="muted" attrs={{ "data-telegram-posts-who": "" }}>{who}</TextRow> : null}
@@ -357,7 +382,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
       {chat.reports?.some((entry) => entry.refused) ? <TextRow tone="warning" attrs={{ "data-telegram-chat-reports": "refused" }}>{t(posting ? "telegram.bot.reportsRefusedPosting" : "telegram.bot.reportsRefused", { names: chat.reports.filter((entry) => entry.refused).map((entry) => entry.name).join(", ") })}</TextRow> : null}
       {lastPost && lastPostBy ? <TextRow tone="muted">{t("telegram.bot.lastPost", { time: lastPost, by: lastPostBy })}{chat.lastDelivery?.state === "sent" && chat.lastDelivery.bot ? ` · ${t("telegram.bot.via", { bot: chat.lastDelivery.bot.name })}` : ""}</TextRow> : null}
       {showField ? (
-        <FieldRow label={t("telegram.bot.aliasLabel")} hint={!posting && draft === "" ? t("telegram.bot.aliasHint") : undefined}>
+        <FieldRow label={t("telegram.bot.aliasLabel")} hint={t("telegram.bot.aliasHint")}>
           <RowField
             type="text"
             value={alias}

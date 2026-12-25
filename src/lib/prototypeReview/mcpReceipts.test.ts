@@ -6,7 +6,7 @@
  * whose process stopped before its receipt settled is answered from the round
  * it recorded, even once its source files are gone.
  */
-import { afterEach, beforeEach, expect, test, spyOn } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, test, spyOn } from "bun:test";
 import * as bot from "@/lib/telegram/bot/service";
 import fs from "node:fs/promises";
 import path from "node:path";
@@ -26,7 +26,8 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { publishPOST, reviewPOST, reviewReadPOST, reviewScopePOST, resendTelegramPOST } from "./http";
 import { prototypeWorld, type PrototypeWorld } from "./world";
 import { criticLane } from "./criticGate.fixture";
-import { insertSeatRound } from "./seatRounds";
+import { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds } from "./seatRounds";
+import { operatorDecisionsAcross, readSeatRounds } from "./read";
 
 const PNG = Buffer.from([137,80,78,71,13,10,26,10]);
 const CAPABILITY = { a: "a".repeat(43), b: "b".repeat(43) } as const;
@@ -67,7 +68,7 @@ function control(prototype = world()) {
       if (!lane.stages.some(s => s.id === stage.source.stageId)) lane.stages.push({ ...lane.stages[0]!, id: stage.source.stageId! });
       return lane;
     } };
-    const response = await route(req, route === publishPOST ? publication : prototype);
+    const response = await route(req, route === publishPOST && body.variants ? publication : prototype);
     const answer = await response.json();
     if (!response.ok) throw new Error(answer.error ?? `HTTP ${response.status}`);
     return answer;
@@ -107,12 +108,17 @@ beforeEach(async () => {
 afterEach(async () => { savePipelines([]); for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
 test("another project's caller replaying a review read under the same key learns nothing of it", async () => {
-  const published = await as(CAPABILITY.a, async () => service().callTool("publish_prototype_review", await input("publish-a", "task-a")));
-  expect(published).toMatchObject({ ok: true, taskId: "task-a" });
+  const publication = await input("publish-a", "task-a");
+  const published = await as(CAPABILITY.a, () => service().callTool("publish_prototype_review", publication));
+  const reviewId = rounds("task-a")[0]!.id;
+  expect(published).toMatchObject({ ok: true, taskId: "task-a", reviewId });
+  expect(await as(CAPABILITY.a, () => service().callTool("publish_prototype_review", publication)))
+    .toMatchObject({ ok: true, replayed: true, reviewId });
   const decided = await reviewPOST(request("/api/tasks/task-a/prototypes", { reviewId: published.reviewId, chosen: [1], comment: "Private comment of project A" }, { cookie: `llv_operator=${soloBrowserSession()}` }), "task-a", world());
   expect(decided.status).toBe(200);
   const args = { clientRequestId: "read-review", taskId: "task-a" };
   const first = await as(CAPABILITY.a, () => service().callTool("read_prototype_review", args));
+  expect(first).toMatchObject({ ok: true, rounds: [{ id: reviewId }] });
   expect(JSON.stringify(first)).toContain("Private comment of project A");
 
   // A new MCP service over the reopened receipt store, as another agent's process would be.
@@ -125,8 +131,43 @@ test("another project's caller replaying a review read under the same key learns
 
   // The caller that read it gets the same answer again.
   const again = await as(CAPABILITY.a, () => service().callTool("read_prototype_review", args));
-  expect(again).toMatchObject({ ok: true, replayed: true });
+  expect(again).toMatchObject({ ok: true, replayed: true, rounds: [{ id: reviewId }] });
   expect(JSON.stringify(again)).toContain("Private comment of project A");
+});
+
+test.each(["no_relay", "no_target"] as const)("taskless MCP receipt reports %s only to the seat and leaves one form waiting", async reason => {
+  clearSeatRoundsForTests();
+  setSystemTime(new Date("2026-11-02T08:00:00Z"));
+  const seat: PrototypeWorld = { ...world(), stage: () => null,
+    orchestrator: project => project === "project-a" ? "conversation_agent_a" : null };
+  const args = { clientRequestId: "seat-form", title: "Choose a layout", questions: [
+    { id: "layout", text: "Which layout?", options: [{ label: "Compact", recommended: true }, { label: "Wide" }] },
+  ] };
+  const publish = (capability: string) => as(capability, () => service(undefined, seat).callTool("publish_prototype_review", args));
+  const sender = spyOn(bot.TelegramBotService.prototype, "sendOwnerReview").mockImplementation(async (_, unavailable) => {
+    unavailable?.(reason === "no_target" ? { reason, detail: "destination_disabled" } : { reason });
+    return null;
+  });
+  try {
+    const receipt = await publish(CAPABILITY.a);
+    const telegramPost = { state: "failed", reason };
+    const stored = loadSeatRounds("project-a");
+    expect(stored).toHaveLength(1);
+    const reviewId = stored[0]!.id;
+    expect(stored[0]).toMatchObject({ taskId: null, telegramPost });
+    expect(receipt).toEqual({ ok: true, toolName: "publish_prototype_review", clientRequestId: args.clientRequestId,
+      replayed: false, reviewId, taskId: null, project: "project-a", title: args.title, questions: 1,
+      variants: 0, frames: 0, videos: 0, telegramPost });
+    const refused = await publish(CAPABILITY.b);
+    expect(refused.ok).toBe(false);
+    expect(refused).not.toHaveProperty("telegramPost");
+    expect(await publish(CAPABILITY.a)).toEqual({ ...receipt, replayed: true });
+    expect(sender).toHaveBeenCalledTimes(1);
+    expect(loadSeatRounds("project-a")).toEqual(stored);
+    expect(readSeatRounds("project-a").waitingReviewId).toBe(reviewId);
+    expect(operatorDecisionsAcross(project => project === "project-a").decisions.map(round => round.id)).toEqual([reviewId]);
+    expect(operatorDecisionsAcross(project => project === "project-b").decisions).toEqual([]);
+  } finally { sender.mockRestore(); setSystemTime(); }
 });
 
 test("MCP publication posts and resend is fenced before receipt replay and idempotent across processes", async () => {
@@ -138,6 +179,7 @@ test("MCP publication posts and resend is fenced before receipt replay and idemp
   try {
     const published = await as(CAPABILITY.a, async () => service().callTool("publish_prototype_review", await input("telegram-publication", "task-a")));
     expect(published.ok).toBe(true);
+    expect(published).not.toHaveProperty("telegramPost");
     expect(keys).toEqual([String(published.reviewId)]);
     expect(rounds("task-a")[0]).toMatchObject({ telegramPost: { state: "sent" } });
     const args = { clientRequestId: "resend-one", reviewId: published.reviewId };

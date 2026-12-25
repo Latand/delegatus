@@ -28,6 +28,20 @@ test("the service's owner index stays authoritative and excludes non-owner and a
   } finally { setRelaySwitch("relay:owner_tools:enabled", false); }
 });
 
+test("conflicting requester admin flags expose ordinary tools only", () => {
+  const request = x1Request("actions_admin");
+  const trigger = request.input.conversation.find(message => message.id === request.input.respond_to)!;
+  request.input.requester = { ...request.input.requester!, key: "claimed-owner", is_admin: true, is_owner: true };
+  request.input.tools = [
+    { name: "ordinary_read", summary: "Read public data", mode: "direct", effect: "read", parameters: { type: "object" } },
+    { name: "admin_read", summary: "Read admin data", mode: "direct", effect: "read", audience: "admin", parameters: { type: "object" } },
+  ];
+  expect(callableTools(request).map(tool => tool.name)).toEqual(["ordinary_read"]);
+  expect(relayToolAudience(request)(undefined)).toBe(true);
+  expect(relayToolAudience(request)("admin")).toBe(false);
+  expect(trigger.author.key).not.toBe(request.input.requester.key);
+});
+
 async function ownerLoopCase(handler: Parameters<typeof startTestRelay>[0]) {
   setRelaySwitch("relay:owner_tools:enabled", true);
   const request = ownerRequest();
@@ -159,6 +173,8 @@ test("X1 audience gates pending, timeout and replay alike, including anonymous a
   expect(relayToolAudience(request)("unknown")).toBe(false);
   request.input.requester = null;
   expect(relayToolAudience(request)(undefined)).toBe(true);
+  const forged = x1Request("owner"); forged.input.conversation[0]!.author.key = "different_sender";
+  expect(relayToolAudience(forged)("owner")).toBe(false);
 });
 
 for (const rejection of ["unauthorized", "unsupported_version"])
@@ -304,6 +320,45 @@ for (const status of ["ok", "denied", "confirmation_pending", "outcome_unknown"]
       expect(loop.records[0]).toMatchObject({ withheld: true, effect: "action", status });
     } finally { await server.close(); }
   });
+
+test("service text never carries a pending enrolment code into a read output or a confirmation summary", async () => {
+  const code = "DLG-0A1B2C3D4E5F";
+  const { loop, server } = await actionLoopCase((_req, body) => {
+    const call = body as ReturnType<typeof callBody>;
+    const action = "tool" in call && call.tool === "react_to_message";
+    return { body: action
+      ? { ...x1Results.action_ok, call_id: call.call_id, status: "confirmation_pending", output: `queued ${code.toLowerCase()}`,
+        summary: `React to "@clone ${code}"`, expires_at: "2026-10-07T12:10:00Z" }
+      : { ...x1Results.ok, call_id: call.call_id, tool: "search_docs", output: `[1] @clone ${code}\n[2] my code is${code}ok` } };
+  }, undefined, { now: () => Date.parse("2026-10-07T12:00:00Z") });
+  try {
+    await loop.runCalls([actionCall("search_docs", { query: "clone" })], 1);
+    await loop.runCalls([actionCall()], 2);
+    expect(loop.results[0]).toMatchObject({ status: "ok", output: "[1] @clone [enrolment code]\n[2] my code is[enrolment code]ok" });
+    expect(loop.results[1]).toMatchObject({ status: "confirmation_pending", output: "queued [enrolment code]", summary: 'React to "@clone [enrolment code]"' });
+    expect(JSON.stringify([loop.results, loop.records])).not.toMatch(/DLG-/i);
+  } finally { await server.close(); }
+});
+
+for (const [label, reason, expected] of [
+  ["a reason", { reason_code: "target_is_admin", reason_text: "Bad Request: user is an administrator of the chat" },
+    { reason_code: "target_is_admin", reason_text: "Bad Request: user is an administrator of the chat" }],
+  ["no reason", {}, {}],
+  ["a malformed reason", { reason_code: "Not A Code", reason_text: 7 }, {}],
+] as const) test(`a failed action with ${label} reaches the model with exactly the reason the service sent`, async () => {
+  const { loop, server } = await actionLoopCase((_req, body) => {
+    const call = body as ReturnType<typeof callBody>;
+    return { body: { ...x1Results.action_ok, call_id: call.call_id, status: "error", output: "Action not performed.", ...reason } };
+  });
+  try {
+    await loop.runCalls([actionCall()], 1);
+    const result = loop.results[0]!;
+    expect(result).toMatchObject({ effect: "action", status: "error", output: "Action not performed." });
+    // Nothing is invented: without a reason from the service the model reads none.
+    expect({ reason_code: result.reason_code, reason_text: result.reason_text })
+      .toEqual({ reason_code: undefined, reason_text: undefined, ...expected });
+  } finally { await server.close(); }
+});
 
 test("an action over the cumulative output budget keeps status and code", async () => {
   const { loop, server } = await actionLoopCase((_req, body) => {

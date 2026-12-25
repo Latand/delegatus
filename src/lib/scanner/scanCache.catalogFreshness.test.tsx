@@ -6,15 +6,21 @@ import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 
-const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-catalog-freshness-"));
+// The retention guard resolves TMPDIR during the first scanner import.
+const sandbox = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "llv-catalog-freshness-"));
+const projectDir = path.join(sandbox, "catalog-fixture");
+fs.mkdirSync(projectDir);
 const originalEnv = { ...process.env };
 Object.assign(process.env, {
   LLV_STATE_DIR: path.join(sandbox, "state"),
   LLV_CODEX_HOME: path.join(sandbox, "codex"),
+  DELEGATUS_CODEX_HOME: path.join(sandbox, "codex"),
   LLV_CLAUDE_HOME: path.join(sandbox, "claude"),
+  DELEGATUS_CLAUDE_HOME: path.join(sandbox, "claude"),
   COPILOT_HOME: path.join(sandbox, "copilot"),
   OPENCLAW_STATE_DIR: path.join(sandbox, "openclaw"),
-  TMPDIR: path.join(sandbox, "tmp"),
+  TMPDIR: sandbox,
+  CLAUDE_CODE_TMPDIR: sandbox,
   LLV_FILE_SCANNER_WORKER_DISABLED: "1",
   LLV_FILES_RESPONSE_WORKER_DISABLED: "1",
 });
@@ -28,6 +34,7 @@ const { collectSnapshot } = await import("@/lib/view/collect");
 const { upsertPresence, resetPresenceForTest } = await import("@/lib/view/presenceStore");
 const { replaceConversationCatalog } = await import("./conversationCatalog");
 const { fileCatalogMembership } = await import("./catalogMembership");
+const { projectForCwd } = await import("./describe");
 const { completedGenerationSelection } = await import("@/lib/lifecycle/inventorySelection");
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { useFiles, resetFilesClientCacheForTests } = await import("@/hooks/useFiles");
@@ -44,7 +51,7 @@ Object.assign(globalThis, { window: dom, document: dom.document, navigator: dom.
 
 function writeSession(name: string): string {
   const pathname = path.join(sessions, `${name}.jsonl`);
-  fs.writeFileSync(pathname, JSON.stringify({ type: "session_meta", payload: { cwd: "/repo/catalog-fixture" } }) + "\n");
+  fs.writeFileSync(pathname, JSON.stringify({ type: "session_meta", payload: { cwd: projectDir } }) + "\n");
   return pathname;
 }
 
@@ -86,32 +93,42 @@ function Catalog() {
 
 test("an open live board gets a second launch inside the revision cooldown", async () => {
   const seat = writeSession("seat");
-  let source: EventSourceLike | undefined;
+  const connected = Promise.withResolvers<EventSourceLike>();
+  const secondRead = Promise.withResolvers<number>();
   const bus = createRuntimeBus({
     fetch: async () => Response.json({ schemaVersion: 1, snapshotSeq: 100, retentionFloorSeq: 0,
       runtime: { hostEpoch: 1, health: "ready" }, filesRevision: 1, sessions: [],
       attentions: [], recentOperations: [], edges: [], flows: [], workflows: [], tasks: [] }),
-    createEventSource: () => source = { onopen: null, onmessage: null, onerror: null, close() {}, addEventListener() {} },
+    createEventSource: () => {
+      const source: EventSourceLike = { onopen: null, onmessage: null, onerror: null, close() {}, addEventListener() {} };
+      connected.resolve(source);
+      return source;
+    },
     now: () => clock, setTimeout, clearTimeout, setInterval, clearInterval,
   });
   setRuntimeBusForTests(bus);
   bus.start();
-  await Bun.sleep(20);
-  source!.onopen?.(null);
-  globalThis.fetch = ((input, init) => filesGet(new Request(`http://127.0.0.1${input}`, init))) as typeof fetch;
+  const source = await connected.promise;
+  source.onopen?.(null);
+  globalThis.fetch = (async (input, init) => {
+    const request = new Request(`http://127.0.0.1${input}`, init);
+    const response = await filesGet(request);
+    if (request.headers.get("x-llv-files-revision") === "2") secondRead.resolve(response.status);
+    return response;
+  }) as typeof fetch;
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
-  const revision = (value: number) => source!.onmessage?.({ data: JSON.stringify({ schemaVersion: 1,
+  const revision = (value: number) => source.onmessage?.({ data: JSON.stringify({ schemaVersion: 1,
     seq: 100 + value, eventId: `revision-${value}`, scope: { type: "system", id: "files" },
     kind: "files.revision", payload: { filesRevision: value } }) });
   try {
     flushSync(() => root.render(<Catalog />));
-    await Bun.sleep(150);
+    for (let attempt = 0; attempt < 150 && !host.textContent!.includes(seat); attempt += 1) await Bun.sleep(10);
     expect(host.textContent).toContain(seat);
     clock += 10_000;
     revision(2);
-    await Bun.sleep(650);
+    expect([200, 304]).toContain(await secondRead.promise);
     await currentFileScan();
     const newAgent = writeSession("new-agent");
     clock += 10_000;
@@ -132,7 +149,7 @@ test("MCP completed catalog and scanner stamp advance on a new transcript", asyn
   const seat = writeSession("mcp-seat");
   const presence = (paths: string[]) => upsertPresence({ schemaVersion: 1, viewSessionId: "catalog-tab",
     deviceId: "desktop", device: { kind: "desktop", browser: "chrome" }, visibility: "visible",
-    sequence: paths.length, inputSequence: paths.length, project: "catalog-fixture", mode: "scheme",
+    sequence: paths.length, inputSequence: paths.length, project: projectForCwd(projectDir), mode: "scheme",
     viewport: { width: 100, height: 100, dpr: 1 }, camera: null, focusedPath: seat,
     selectedPaths: [], visiblePaths: paths, board: { renderedRevision: 1, durableRevision: 1, sync: "current" } });
   presence([seat]);
@@ -203,6 +220,83 @@ test("production list_conversations waits through the membership cooldown for a 
     await server.stop(true);
   }
 }, 20_000);
+
+test("production list_conversations answers a query in one attempt while a scan outlasts it", async () => {
+  const known = writeSession("long-scan-known");
+  await currentFileScan();
+  const scan = Promise.withResolvers<void>();
+  setFileScanRunnerForTests(async (...args) => { await scan.promise; return runFileCatalogScan(...args); });
+  writeSession("long-scan-new");
+  clock += 10_000;
+  const deadlines: number[] = [];
+  const originalControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    fetch: request => {
+      deadlines.push(Number(request.headers.get("x-llv-read-deadline")) - realNow());
+      return conversationsGet(request);
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
+  Date.now = realNow;
+  try {
+    const listed = await viewerMcpBindings().list_conversations(
+      { query: projectForCwd(projectDir)!, limit: 100 },
+      { deadlineAt: Date.now() + 30_000 },
+    ) as { conversations: Array<{ transcriptPath: string }>; catalogRefreshing?: true; hint?: string };
+    expect(listed).toMatchObject({ catalogRefreshing: true, hint: expect.any(String) });
+    expect(listed.conversations.map(entry => entry.transcriptPath)).toEqual([known]);
+    expect(deadlines).toHaveLength(1);
+    expect(deadlines[0]).toBeGreaterThan(0);
+    expect(deadlines[0]).toBeLessThanOrEqual(15_000);
+  } finally {
+    scan.resolve();
+    await completedFileScan().catch(() => undefined);
+    if (originalControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = originalControlUrl;
+    await server.stop(true);
+  }
+}, 20_000);
+
+test("production list_conversations without a query retries until a scan that outlasts one attempt ends", async () => {
+  const known = writeSession("long-list-known");
+  await currentFileScan();
+  const scan = Promise.withResolvers<void>();
+  setFileScanRunnerForTests(async (...args) => { await scan.promise; return runFileCatalogScan(...args); });
+  const fresh = writeSession("long-list-new");
+  clock += 10_000;
+  const deadlines: Array<string | null> = [];
+  const originalControlUrl = process.env.LLV_VIEWER_CONTROL_URL;
+  const server = Bun.serve({
+    hostname: "127.0.0.1",
+    port: 0,
+    idleTimeout: 60,
+    fetch: request => {
+      deadlines.push(request.headers.get("x-llv-read-deadline"));
+      // The scan ends only once the first 15-second attempt has given up.
+      if (deadlines.length === 2) scan.resolve();
+      return conversationsGet(request);
+    },
+  });
+  process.env.LLV_VIEWER_CONTROL_URL = server.url.origin;
+  Date.now = realNow;
+  try {
+    const listed = await viewerMcpBindings().list_conversations(
+      { project: projectForCwd(projectDir)!, limit: 100 },
+      { deadlineAt: Date.now() + 30_000 },
+    ) as { conversations: Array<{ transcriptPath: string }>; catalogRefreshing?: true };
+    expect(listed.conversations.map(entry => entry.transcriptPath).toSorted()).toEqual([known, fresh].toSorted());
+    expect(listed.catalogRefreshing).toBeUndefined();
+    expect(deadlines).toEqual([null, null]);
+  } finally {
+    scan.resolve();
+    await completedFileScan().catch(() => undefined);
+    if (originalControlUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL;
+    else process.env.LLV_VIEWER_CONTROL_URL = originalControlUrl;
+    await server.stop(true);
+  }
+}, 40_000);
 
 for (const busy of [false, true]) {
   test(`scan rate: ${busy ? "busy appends and revisions" : "idle polls"}`, async () => {

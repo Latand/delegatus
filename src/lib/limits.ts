@@ -1,27 +1,30 @@
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
 import { runHeadlessClaudeOnce } from "@/lib/agent/claudeHeadless";
-import { readClaudeCredentials } from "@/lib/accounts/claudeCredentials";
+import { readClaudeCredentialsAsync } from "@/lib/accounts/claudeCredentials";
 import { paidCredits } from "@/lib/accounts/creditGuard";
 import { claudeTierDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import fs from "node:fs";
 import path from "node:path";
 
-import { accountForSpawn, UnknownAccountError, type CodexAccount } from "@/lib/accounts/codex";
-import { claudeAccountForSpawn, UnknownClaudeAccountError, type ClaudeAccount } from "@/lib/accounts/claude";
+import { accountForSpawn, activeCodexAccountId, UnknownAccountError, type CodexAccount } from "@/lib/accounts/codex";
+import { activeClaudeAccountId, claudeAccountForSpawn, listClaudeAccounts, UnknownClaudeAccountError, type ClaudeAccount } from "@/lib/accounts/claude";
 import { managedCodexRuntime } from "@/lib/accounts/codexRuntime";
 import { agentRegistry } from "@/lib/agent/registry";
 import { activeCopilotAccountId, listCopilotAccounts } from "@/lib/accounts/copilot";
+import { activeAntigravityAccountId, listAntigravityAccounts } from "@/lib/accounts/antigravity";
 import { readCopilotTranscriptLimits } from "@/lib/limits/copilotTranscriptLimits";
+import { antigravityObservationEventSec, isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
+import { readAntigravityTranscriptLimits, type AntigravityTranscriptLimitRead } from "@/lib/limits/antigravityTranscriptLimits";
 import type { AppServerRateLimits } from "@/lib/accounts/codexAppServer";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import { statePath } from "@/lib/configDir";
 import { readJsonCache, writeJsonDurably } from "@/lib/state/durableJson";
-import { WINDOW_SECONDS, clampPercent, mergeSamples, type WindowKey } from "@/lib/burndown";
+import { WINDOW_SECONDS, buildSeries, fiveHourGrid, mergeSamples, storedSample, type WindowKey } from "@/lib/burndown";
 import { relabelCachedWindows, routeWindowsByHorizon, SESSION_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES } from "@/lib/limitWindows";
 import { historySamples, historySince, recordLimitSample, RETENTION_S } from "@/lib/limitsHistoryStore";
 import { startupDiagnostic } from "@/lib/startupDiagnostics";
 import { quotaAsEngineLimits, quotaUsesSource, reconcileQuotaReadings } from "@/lib/rateLimit";
-import { modelTierWindows, LIMITS_RATE_LIMITED_REASON, LIMITS_REAUTH_REQUIRED_REASON, type BurndownPayload, type BurndownSeries, type EngineBurndown, type EngineLimits, type LimitSample, type LimitsPayload, type LimitsProvenance, type LimitWindow, type TierLimitWindow } from "./types";
+import { modelTierWindows, LIMITS_RATE_LIMITED_REASON, LIMITS_REAUTH_REQUIRED_REASON, type BurndownPayload, type BurndownSeries, type EngineBurndown, type EngineLimits, type LimitSample, type LimitsPayload, type LimitsProvenance, type LimitWindow, type StoredLimitSample, type TierLimitWindow } from "./types";
 
 /** Resolved at call time (not module load) so LLV_STATE_DIR set after this
     module is first evaluated — e.g. in tests importing it statically — still
@@ -171,7 +174,7 @@ function diskMtime(): number {
   try { return fs.statSync(limitsCacheFile()).mtimeMs; } catch { return -1; }
 }
 
-/** The quota controller's periodic tick runs in the inventory sidecar, a
+/** The quota controller's periodic pass runs in its own worker, a
     separate OS process from the Viewer that serves `/api/limits`. Both read and
     write this one file, so a copy loaded from disk is reloaded once the other
     process has written it (issue #1849). A cache seeded in memory, never loaded
@@ -437,6 +440,63 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
   const copilotAccountId = activeCopilotAccountId();
   const copilotAccount = listCopilotAccounts().find((account) => account.id === copilotAccountId) ?? null;
   const copilotRead = copilotAccount ? readCopilotTranscriptLimits(copilotAccount.sessionStateDir) : null;
+  const antigravityAccountId = activeAntigravityAccountId();
+  const antigravityAccount = listAntigravityAccounts().find((account) => account.id === antigravityAccountId) ?? null;
+  const antigravityTranscriptRead: AntigravityTranscriptLimitRead | null = (() => {
+    if (!antigravityAccount) return null;
+    try {
+      return readAntigravityTranscriptLimits(antigravityAccount.sessionsDir, now, { tierName: antigravityAccount.tierName });
+    } catch {
+      return { data: null, reason: "antigravity transcript read error", source: "unavailable" };
+    }
+  })();
+  const antigravityRawObs = (() => {
+    if (!antigravityAccount) return null;
+    try {
+      return agentRegistry().quotaObservations("antigravity").find((row) => row.accountId === antigravityAccount.id) ?? null;
+    } catch {
+      return null;
+    }
+  })();
+  const antigravityRead = (() => {
+    const nowSec = Math.floor(now / 1000);
+    const transcriptData = antigravityTranscriptRead?.data ?? null;
+    const transcriptEventSec = typeof antigravityTranscriptRead?.lastQuotaEventAt === "number"
+      && Number.isFinite(antigravityTranscriptRead.lastQuotaEventAt)
+      && antigravityTranscriptRead.lastQuotaEventAt > 0
+      ? Math.floor(antigravityTranscriptRead.lastQuotaEventAt)
+      : transcriptData
+        ? (transcriptData.capturedAt ?? transcriptData.session?.observedAt ?? null)
+        : null;
+    // Compare by the durable quota-event watermark (`lastQuotaEventAt` / `capturedAt`)
+    // BEFORE checking whether either window is still active, independently of
+    // `provenance.reason`, so empty polls never erase a stored active window while
+    // a strictly newer confirmed reset overrides any older stored active window.
+    const obsWatermarkSec = antigravityObservationEventSec(antigravityRawObs);
+    const obsActive = Boolean(
+      antigravityRawObs?.limits
+      && isAntigravitySessionWindowActive(antigravityRawObs.limits.session, nowSec),
+    );
+    const observedData = obsActive ? antigravityRawObs!.limits! : null;
+
+    if (transcriptData) {
+      const transcriptAt = transcriptEventSec ?? 0;
+      if (obsWatermarkSec !== null && obsWatermarkSec > transcriptAt) {
+        if (observedData) {
+          return { data: observedData, source: antigravityRawObs!.provenance.source, reason: antigravityRawObs!.provenance.reason };
+        }
+        return { data: null, source: "unavailable" as const, reason: "antigravity quota reset window elapsed" };
+      }
+      return antigravityTranscriptRead!;
+    }
+    if (transcriptEventSec !== null && (obsWatermarkSec === null || transcriptEventSec > obsWatermarkSec)) {
+      return antigravityTranscriptRead!;
+    }
+    if (observedData) {
+      return { data: observedData, source: antigravityRawObs!.provenance.source, reason: antigravityRawObs!.provenance.reason };
+    }
+    return antigravityTranscriptRead;
+  })();
   const [resolvedClaude, resolvedCodex] = await Promise.all([
     !claudeAccount
       ? Promise.resolve(noAccountRead("Claude"))
@@ -454,12 +514,17 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
     codexAccountId: codexAccount?.id ?? null,
     copilot: copilotRead?.data ?? null,
     copilotAccountId: copilotAccount?.id ?? null,
+    antigravity: antigravityRead?.data ?? null,
+    antigravityAccountId: antigravityAccount?.id ?? null,
     provenance: {
       claude: resolvedClaude.meta,
       codex: resolvedCodex.meta,
       copilot: copilotRead
         ? { source: copilotRead.source, reason: copilotRead.reason, staleSince: null }
         : { source: "unavailable", reason: "no active Copilot account", staleSince: null },
+      antigravity: antigravityRead
+        ? { source: antigravityRead.source, reason: antigravityRead.reason, staleSince: null }
+        : { source: "unavailable", reason: "no active Antigravity account", staleSince: null },
     },
     staleSince: resolvedClaude.meta.staleSince ?? resolvedCodex.meta.staleSince,
   };
@@ -552,16 +617,16 @@ export async function fetchClaudeLimits(
     if (cli.status === "done" && terminal?.subtype === "success" && terminal.is_error !== true && terminal.local_command === "usage" && terminal.num_turns === 0) {
       const data = claudeCliWindows(cli.records, clock());
       if (data) {
-        const metadata = readClaudeCredentials(home);
-        const plan = metadata.state === "present" ? metadata.document.claudeAiOauth?.subscriptionType : null;
-        return { data: { ...data, plan: typeof plan === "string" ? plan : null }, reason: null, source: "live" };
+        const metadata = await readClaudeCredentialsAsync(home);
+        const oauth = metadata.state === "present" ? metadata.document.claudeAiOauth : undefined;
+        return { data: { ...data, ...claudePlan(oauth) }, reason: null, source: "live" };
       }
     }
   } catch { /* Unavailable CLI data can use only the explicitly enabled fallback. */ }
   if (!subscriptionApiConsent().enabled) return { data: null, reason: "Claude CLI limits unavailable; direct subscription API calls are off", source: "unavailable" };
   // Read after the CLI wait: it may have refreshed or rotated credentials.
   // These values remain in this server closure and never reach a child argv.
-  const credentials = readClaudeCredentials(path.dirname(credentialsPath));
+  const credentials = await readClaudeCredentialsAsync(path.dirname(credentialsPath));
   if (credentials.state !== "present") {
     return { data: null, reason: credentials.state === "absent" ? "credentials absent" : "credential store unavailable", source: "unavailable" };
   }
@@ -571,7 +636,6 @@ export async function fetchClaudeLimits(
   // Keep this local named for its role: a credential assignment reads as a
   // secret to the publication gate.
   const oauthToken = oauth.accessToken;
-  const plan = typeof oauth.subscriptionType === "string" ? oauth.subscriptionType : null;
   try {
     if (!subscriptionApiConsent().enabled) return { data: null, reason: "direct subscription API calls are off", source: "unavailable" };
     const res = await fetch(OAUTH_USAGE_URL, {
@@ -590,7 +654,7 @@ export async function fetchClaudeLimits(
       session: oauthWindow(json.five_hour, SESSION_WINDOW_MINUTES),
       weekly: oauthWindow(json.seven_day, WEEKLY_WINDOW_MINUTES),
       tiers: oauthTierWindows(json),
-      plan,
+      ...claudePlan(oauth),
       capturedAt: null,
     };
     if (!data.session && !data.weekly) return { data: null, reason: "oauth usage response had no windows", source: "unavailable" };
@@ -602,6 +666,12 @@ export async function fetchClaudeLimits(
 
 /** The CLI validates usage_report; still validate every numeric field at this
  * boundary. Meter kinds decide the general windows; labels never do. */
+function claudePlan(oauth: Record<string, unknown> | undefined): Pick<EngineLimits, "plan" | "planTier"> {
+  const plan = typeof oauth?.subscriptionType === "string" ? oauth.subscriptionType : null;
+  const planTier = oauth?.rateLimitTier;
+  return { plan, ...(typeof planTier === "string" && planTier.trim() ? { planTier } : {}) };
+}
+
 function claudeCliWindows(records: Record<string, unknown>[], now: number): EngineLimits | null {
   for (const record of [...records].reverse()) {
     const report = record.usage_report ?? record.usageReport;
@@ -1259,8 +1329,11 @@ function readAll(file: string): string | null {
 }
 
 export interface CodexTranscriptSeries {
-  session: LimitSample[];
-  weekly: LimitSample[];
+  /** Each sample carries the reset moment its event named, when it named one. */
+  session: StoredLimitSample[];
+  weekly: StoredLimitSample[];
+  /** Times of the owned `usage_limit` refusals, oldest first. */
+  limitEvents: number[];
   /** Window definition from the newest event, for the ideal diagonal. */
   sessionWindowSeconds: number | null;
   weeklyWindowSeconds: number | null;
@@ -1273,8 +1346,9 @@ export interface CodexTranscriptSeries {
     so the chart is populated on first open. Files whose mtime predates the
     window are skipped unread; the newest event fixes each window's diagonal. */
 export function collectCodexRateLimitSeries(sessionsDir: string, sinceUnix: number, accountId: string): CodexTranscriptSeries {
-  const session: LimitSample[] = [];
-  const weekly: LimitSample[] = [];
+  const session: StoredLimitSample[] = [];
+  const weekly: StoredLimitSample[] = [];
+  const limitEvents = new Set<number>();
   const seen = new Set<number>();
   let latestT = -Infinity;
   let sessionWindowSeconds: number | null = null;
@@ -1287,12 +1361,21 @@ export function collectCodexRateLimitSeries(sessionsDir: string, sinceUnix: numb
     const text = readAll(p);
     if (!text) continue;
     for (const line of text.split("\n")) {
-      if (!line.includes('"rate_limits"')) continue;
+      if (!line.includes('"rate_limits"') && !line.includes('"usage_limit')) continue;
       try {
-        const row = JSON.parse(line) as { timestamp?: unknown; payload?: { rate_limits?: CodexRateLimits } };
+        const row = JSON.parse(line) as {
+          timestamp?: unknown;
+          payload?: { rate_limits?: CodexRateLimits; codex_error_info?: unknown; error?: { codex_error_info?: unknown } };
+        };
+        const ts = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+        // A refusal is the provider saying a limit was hit. It passes the same
+        // custody check as a reading, so a foreign account's refusal never marks this one.
+        if (isCodexUsageLimitInfo(row.payload?.codex_error_info) || isCodexUsageLimitInfo(row.payload?.error?.codex_error_info)) {
+          if (Number.isFinite(ts) && owns(ts) && Math.round(ts / 1000) >= sinceUnix) limitEvents.add(Math.round(ts / 1000));
+          continue;
+        }
         const rl = row.payload?.rate_limits;
         if (!rl) continue;
-        const ts = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
         if (!Number.isFinite(ts) || !owns(ts)) continue;
         const t = Math.round(ts / 1000);
         if (t < sinceUnix || seen.has(t)) continue;
@@ -1304,8 +1387,8 @@ export function collectCodexRateLimitSeries(sessionsDir: string, sinceUnix: numb
         // must not become the newest event that fixes the window definitions.
         if (!routed.session && !routed.weekly) continue;
         seen.add(t);
-        if (routed.session) session.push({ t, remaining: clampPercent(100 - routed.session.usedPercent) });
-        if (routed.weekly) weekly.push({ t, remaining: clampPercent(100 - routed.weekly.usedPercent) });
+        if (routed.session) session.push(storedSample(t, routed.session));
+        if (routed.weekly) weekly.push(storedSample(t, routed.weekly));
         if (t > latestT) {
           latestT = t;
           if (routed.session) { sessionResetsAt = routed.session.resetsAt; sessionWindowSeconds = windowSecondsOf(routed.session); }
@@ -1318,41 +1401,64 @@ export function collectCodexRateLimitSeries(sessionsDir: string, sinceUnix: numb
   }
   session.sort((a, b) => a.t - b.t);
   weekly.sort((a, b) => a.t - b.t);
-  return { session, weekly, sessionWindowSeconds, weeklyWindowSeconds, sessionResetsAt, weeklyResetsAt };
+  return {
+    session, weekly, limitEvents: [...limitEvents].sort((a, b) => a - b),
+    sessionWindowSeconds, weeklyWindowSeconds, sessionResetsAt, weeklyResetsAt,
+  };
 }
 
-/** Assemble one window's burndown from forward poll samples, an optional
-    transcript backfill and the current live value, scoped to the current window.
-    Exported for the window-scoping regression test. */
-export function buildSeries(
-  forward: LimitSample[],
-  backfill: LimitSample[],
-  live: LimitWindow | null,
-  now: number,
-  windowSeconds: number,
-  backfillResetsAt: number | null,
-): BurndownSeries {
-  const resetsAt = live?.resetsAt ?? backfillResetsAt ?? null;
-  const windowStart = resetsAt !== null ? resetsAt - windowSeconds : null;
-  const livePoint: LimitSample[] = live && typeof live.usedPercent === "number" ? [{ t: now, remaining: clampPercent(100 - live.usedPercent) }] : [];
-  const merged = mergeSamples(forward, backfill, livePoint);
-  // Strictly scope to the current window: a sample from before windowStart
-  // belongs to the previous window, and after a rollover it would sit in the
-  // series as a low pre-reset value ahead of the ~100% post-reset point. That
-  // boundary rise reads as a refill and would suppress the pace projection for
-  // the whole new window, so those pre-window samples are dropped here.
-  const samples = windowStart !== null ? merged.filter((s) => s.t >= windowStart) : merged;
-  return { windowStart, resetsAt, windowSeconds, samples };
+/** Transcript backfills are synchronous, so an account's panel rows share one
+    scan for a minute. Keep the cache small because it lives in the Viewer. */
+const CODEX_SERIES_CACHE_MS = 60_000;
+const CODEX_SERIES_CACHE_MAX = 32;
+const codexSeriesCache = new Map<string, { at: number; series: CodexTranscriptSeries }>();
+
+export function resetCodexSeriesCacheForTests(): void {
+  codexSeriesCache.clear();
 }
 
-function buildEngineBurndown(
+function cachedCodexRateLimitSeries(sessionsDir: string, sinceUnix: number, accountId: string, now = Date.now()): CodexTranscriptSeries {
+  const key = `${accountId}\0${sessionsDir}`;
+  const cached = codexSeriesCache.get(key);
+  if (cached && now - cached.at < CODEX_SERIES_CACHE_MS) {
+    // Refresh insertion order so the bounded map evicts the least recently used account.
+    codexSeriesCache.delete(key);
+    codexSeriesCache.set(key, cached);
+    return cached.series;
+  }
+  const series = collectCodexRateLimitSeries(sessionsDir, sinceUnix, accountId);
+  codexSeriesCache.delete(key);
+  codexSeriesCache.set(key, { at: now, series });
+  while (codexSeriesCache.size > CODEX_SERIES_CACHE_MAX) {
+    const oldest = codexSeriesCache.keys().next().value;
+    if (oldest === undefined) break;
+    codexSeriesCache.delete(oldest);
+  }
+  return series;
+}
+
+export { buildSeries };
+
+export function buildEngineBurndown(
   engine: EngineName,
   accountId: string,
   limits: EngineLimits | null,
   now: number,
   backfill: CodexTranscriptSeries | null,
+  options: {
+    fiveHourGrid?: boolean;
+    /** The reading the 5-hour grid and its hits may use, when it differs from
+        `limits`: the read before a provider refusal was projected onto it. */
+    gridEvidence?: EngineLimits | null;
+  } = {},
 ): EngineBurndown {
-  const forward = (window: WindowKey) => historySamples(engine, accountId, window, now);
+  const liveAt = limits?.capturedAt ?? null;
+  const forwardRead = new Map<WindowKey, StoredLimitSample[]>();
+  const forward = (window: WindowKey) => {
+    let samples = forwardRead.get(window);
+    if (!samples) { samples = historySamples(engine, accountId, window, now); forwardRead.set(window, samples); }
+    return samples;
+  };
   // Only a snapshot that reports some window is evidence about horizons: it
   // shows what the plan has, so a horizon missing from it is one the plan does
   // not report. A snapshot with no windows at all (a failed read, or a
@@ -1374,35 +1480,108 @@ function buildEngineBurndown(
     if (snapshotNamesAWindow && !live && backfillSamples.length === 0) {
       return { windowStart: null, resetsAt: null, windowSeconds, samples: [], windowUnreported: true };
     }
-    return buildSeries(forward(key), backfillSamples, live, now, windowSeconds, backfillResetsAt);
+    return buildSeries(forward(key), backfillSamples, live, now, windowSeconds, backfillResetsAt, liveAt);
   };
-  return {
-    session: seriesFor("session", backfill?.session ?? [], backfill?.sessionWindowSeconds ?? null, backfill?.sessionResetsAt ?? null),
-    weekly: seriesFor("weekly", backfill?.weekly ?? [], backfill?.weeklyWindowSeconds ?? null, backfill?.weeklyResetsAt ?? null),
+  const session = seriesFor("session", backfill?.session ?? [], backfill?.sessionWindowSeconds ?? null, backfill?.sessionResetsAt ?? null);
+  const weekly = seriesFor("weekly", backfill?.weekly ?? [], backfill?.weeklyWindowSeconds ?? null, backfill?.weeklyResetsAt ?? null);
+  // The 5-hour grid is for the chart panel only: a sparkline read never pays for it.
+  if (!options.fiveHourGrid || weekly.windowUnreported || weekly.windowStart === null || weekly.resetsAt === null) return { session, weekly };
+  /* The grid and its hits stand on observations only. A provider refusal
+     projected onto the reading (a governing window set to 100% at the refusal)
+     is no reading: it would add a «reading 100%» source to the refusal the
+     backfill already names. The curve above keeps drawing what the footer
+     shows; the grid takes the read from before the projection and, for Codex,
+     no window the transcript supplied, because the backfill holds every
+     transcript reading at its own moment and a projection carries that source. */
+  const evidence = options.gridEvidence !== undefined ? options.gridEvidence : limits;
+  const evidenceAt = evidence?.capturedAt ?? liveAt;
+  const observedPoint = (key: WindowKey): StoredLimitSample[] => {
+    const window = evidence?.[key] ?? null;
+    if (!window || typeof window.usedPercent !== "number" || !Number.isFinite(window.usedPercent)) return [];
+    if (engine === "codex" && window.source === "transcript") return [];
+    return [storedSample(Math.min(Math.round(window.observedAt ?? evidenceAt ?? now), now), window)];
   };
+  const liveSessionSample = observedPoint("session");
+  const grid = fiveHourGrid({
+    session: [...forward("session"), ...(backfill?.session ?? []), ...liveSessionSample],
+    weekly: mergeSamples(forward("weekly"), backfill?.weekly ?? [], observedPoint("weekly")),
+    limitEvents: backfill?.limitEvents ?? [],
+    from: weekly.windowStart,
+    to: weekly.resetsAt,
+    windowSeconds: session.windowSeconds,
+    now,
+    sessionReported: liveSessionSample.length > 0 || Boolean(limits?.session),
+  });
+  return { session, weekly: { ...weekly, fiveHour: grid.fiveHour, hits: grid.hits } };
+}
+
+/** The read the cache keeps beside `served` when `served` is the cached read:
+    for a reading a provider refusal was projected onto, the reading from
+    before the projection. Undefined when the cache holds another read. */
+function unprojectedRead(engine: EngineName, accountId: string, served: EngineLimits | null): EngineLimits | null | undefined {
+  const entry = lastCache(engine, accountId);
+  if (!served || !entry || entry.data !== served || entry.baseData === undefined) return undefined;
+  return entry.baseData;
 }
 
 /** Burndown history for both engines. Reads the current live snapshot (which
     also records a forward sample), merges the persisted poll history, and
     backfills the Codex curve from transcripts so it is never empty. */
-export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsReader } = {}): Promise<BurndownPayload> {
+export async function readBurndown(options: { codexLiveReader?: CodexLiveLimitsReader; transcriptBackfill?: boolean; cacheNow?: number; fiveHourGrid?: boolean } = {}): Promise<BurndownPayload> {
   const payload = await readLimits(options);
   const now = Math.round(Date.now() / 1000);
   const since = now - RETENTION_S;
   const claude = payload.claudeAccountId
-    ? buildEngineBurndown("claude", payload.claudeAccountId, payload.claude, now, null)
+    ? buildEngineBurndown("claude", payload.claudeAccountId, payload.claude, now, null, { fiveHourGrid: options.fiveHourGrid, gridEvidence: unprojectedRead("claude", payload.claudeAccountId, payload.claude) })
     : null;
   let codex: EngineBurndown | null = null;
   const codexAccount = payload.codexAccountId ? listedAccount(() => accountForSpawn(payload.codexAccountId)) : null;
   if (payload.codexAccountId && codexAccount) {
-    const backfill = collectCodexRateLimitSeries(codexAccount.sessionsDir, since, codexAccount.id);
-    codex = buildEngineBurndown("codex", payload.codexAccountId, payload.codex, now, backfill);
+    const backfill = options.transcriptBackfill === false ? null : cachedCodexRateLimitSeries(codexAccount.sessionsDir, since, codexAccount.id, options.cacheNow);
+    codex = buildEngineBurndown("codex", payload.codexAccountId, payload.codex, now, backfill, {
+      fiveHourGrid: options.fiveHourGrid && backfill !== null,
+      gridEvidence: unprojectedRead("codex", payload.codexAccountId, payload.codex),
+    });
   }
   return {
     claude,
     codex,
     claudeAccountId: payload.claudeAccountId,
     codexAccountId: payload.codexAccountId,
+    historySince: historySince(),
+  };
+}
+
+/** Burndown history for one named account of an engine, or null when the engine
+    lists no such account. Full chart reads use {@link readBurndown} for the
+    active account and add Codex transcript backfill. Stored-only reads, used by
+    row sparklines, use persisted history plus the registry's latest observation
+    for every account and do not read transcripts. The id is only a lookup key,
+    never part of a path. */
+export async function readAccountBurndown(engine: "claude" | "codex", accountId: string, options: { transcriptBackfill?: boolean; cacheNow?: number } = {}): Promise<BurndownPayload | null> {
+  const codexAccount = engine === "codex" ? listedAccount(() => accountForSpawn(accountId)) : null;
+  if (engine === "codex" ? !codexAccount || codexAccount.id !== accountId : !listClaudeAccounts().some((account) => account.id === accountId)) return null;
+  const activeId = engine === "claude" ? activeClaudeAccountId() : activeCodexAccountId();
+  if (activeId === accountId && options.transcriptBackfill !== false) {
+    const payload = await readBurndown({ ...options, fiveHourGrid: true });
+    return (engine === "claude" ? payload.claudeAccountId : payload.codexAccountId) === accountId ? payload : null;
+  }
+  const now = Math.round(Date.now() / 1000);
+  const observation = agentRegistry().quotaObservations(engine).find((row) => row.accountId === accountId) ?? null;
+  const observedAt = observation ? Date.parse(observation.observedAt) / 1000 : NaN;
+  const live: EngineLimits | null = observation?.limits
+    ? { ...observation.limits, capturedAt: observation.limits.capturedAt ?? (Number.isFinite(observedAt) ? Math.round(observedAt) : null) }
+    : null;
+  const backfill = codexAccount && options.transcriptBackfill !== false
+    ? cachedCodexRateLimitSeries(codexAccount.sessionsDir, now - RETENTION_S, codexAccount.id, options.cacheNow)
+    : null;
+  // A full read is the chart panel's, so it carries the 5-hour grid; a stored-only read feeds a sparkline and does not.
+  const series = buildEngineBurndown(engine, accountId, live, now, backfill, { fiveHourGrid: options.transcriptBackfill !== false });
+  return {
+    claude: engine === "claude" ? series : null,
+    codex: engine === "codex" ? series : null,
+    claudeAccountId: engine === "claude" ? accountId : null,
+    codexAccountId: engine === "codex" ? accountId : null,
     historySince: historySince(),
   };
 }

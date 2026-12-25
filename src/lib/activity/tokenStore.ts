@@ -1,7 +1,8 @@
 import type { Database, SQLQueryBindings } from "bun:sqlite";
+import { legatusProjectKey } from "@/lib/projects/serviceProject";
 import { conversationDigest, type TurnOwner } from "./store";
 import { shiftDay, weekOfDay } from "./range";
-import { type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
+import { emptyTokens, TOKEN_FIELDS, tokenTotal, type CodexCounters, type TokenCounts, type UsageAttribution, type UsageRecord } from "./tokenUsage";
 
 export const HOUR = 3_600_000;
 export const DAY = 24 * HOUR;
@@ -10,13 +11,18 @@ export const USAGE_MAINTENANCE_LIMIT = 10_000;
 export const USAGE_REBUILD_SCAN_LIMIT = 500;
 const USAGE_REBUILD_COPY_LIMIT = 5_000;
 const columns = "requests, input, cache_read, cache_write, cache_write_1h, output, reasoning";
+export const LEGATUS_SEAT_ROW = `role = 'orchestrator' AND project GLOB '${legatusProjectKey("*")}'`;
+export const SEAT_ADJUSTMENT = columns.split(", ").map(key => `sign * ${key} AS ${key}`).join(", ");
 const increments = columns.split(", ").map(key => `${key} = ${key} + excluded.${key}`).join(", ");
 export const tokenBindings = (c: TokenCounts) => [c.requests, c.input, c.cacheRead, c.cacheWrite, c.cacheWrite1h, c.output, c.reasoning];
 export interface UsageMeta {
   schema: number; version: number; zone: string; zone_since: string | null; previous_zone: string | null;
+  expired_before?: string | null;
   counted_from: number | null; skipped_old: number; malformed: number; branch_skipped: number;
   pending_bytes: number; complete: number; maintenance_day: number; target_zone: string | null; rebuild_cursor: string | null;
   rebuild_phase: string | null; rebuild_final_cursor: string | null; rebuild_since: string | null; zones: string;
+  /** When this store started counting Claude Cloud; earlier sessions are not counted. */
+  claude_cloud_from?: number | null;
 }
 const dayDefinition = `host TEXT NOT NULL, zone TEXT NOT NULL, day TEXT NOT NULL,
   project TEXT NOT NULL, role TEXT NOT NULL, model TEXT NOT NULL, tier TEXT NOT NULL,
@@ -53,12 +59,14 @@ export function migrateUsage(db: Database): void {
       account TEXT NOT NULL, day TEXT NOT NULL, task_cursor TEXT NOT NULL DEFAULT '', PRIMARY KEY(account, day)) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_limit_rates (account TEXT NOT NULL, window TEXT NOT NULL, day TEXT NOT NULL,
       rate REAL, rise REAL NOT NULL, weight REAL NOT NULL, source TEXT NOT NULL, plan TEXT,
-      frozen INTEGER NOT NULL DEFAULT 0, computed_at INTEGER NOT NULL, PRIMARY KEY(account, window, day)) WITHOUT ROWID`,
+      frozen INTEGER NOT NULL DEFAULT 0, computed_at INTEGER NOT NULL, plan_tier TEXT, meter_version TEXT, PRIMARY KEY(account, window, day)) WITHOUT ROWID`,
     "CREATE INDEX IF NOT EXISTS usage_limit_rates_day ON usage_limit_rates(day, account, window)",
     `CREATE TABLE IF NOT EXISTS task_limit_spend (task TEXT NOT NULL, account TEXT NOT NULL, engine TEXT NOT NULL,
       tokens INTEGER NOT NULL, unpriced_tokens INTEGER NOT NULL, weight REAL NOT NULL, rated_weight REAL NOT NULL,
       weekly_pp REAL, window_start INTEGER, window_pp REAL, session_start INTEGER, session_pp REAL,
       first_hour INTEGER NOT NULL, last_hour INTEGER NOT NULL, floor TEXT, computed_at INTEGER NOT NULL,
+      model_totals TEXT NOT NULL DEFAULT '[]', api_usd REAL, api_priced_tokens INTEGER NOT NULL DEFAULT 0, unpriced_models TEXT NOT NULL DEFAULT '[]',
+      api_expired_usd REAL, api_expired_priced_tokens INTEGER NOT NULL DEFAULT 0, api_history_missing INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(task, account)) WITHOUT ROWID`,
     "CREATE INDEX IF NOT EXISTS task_limit_spend_account ON task_limit_spend(account, task)",
     `CREATE TABLE IF NOT EXISTS limit_spend_meta (singleton INTEGER PRIMARY KEY CHECK(singleton=1), schema INTEGER NOT NULL,
@@ -66,9 +74,11 @@ export function migrateUsage(db: Database): void {
       rates_hour INTEGER NOT NULL DEFAULT -1, pipeline_revision INTEGER NOT NULL DEFAULT -1,
       pipeline_key TEXT NOT NULL DEFAULT '', pipeline_seed TEXT NOT NULL DEFAULT 'seed:',
       aggregate_schema INTEGER NOT NULL DEFAULT 2, aggregate_cursor TEXT NOT NULL DEFAULT '',
-      rate_schema INTEGER NOT NULL DEFAULT 3)`,
+      rate_schema INTEGER NOT NULL DEFAULT 3, estimate_version TEXT NOT NULL DEFAULT '', estimate_cursor TEXT)`,
     "INSERT OR IGNORE INTO limit_spend_meta(singleton, schema) VALUES(1, 1)",
     `CREATE TABLE IF NOT EXISTS usage_days (${dayDefinition}) WITHOUT ROWID`,
+    `CREATE INDEX IF NOT EXISTS usage_days_legatus ON usage_days(host, zone, role, day, week, ${columns})
+      WHERE ${LEGATUS_SEAT_ROW}`,
     `CREATE TABLE IF NOT EXISTS usage_days_rebuild (${dayDefinition}) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_summaries (${summaryDefinition}) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_summaries_rebuild (${summaryDefinition}) WITHOUT ROWID`,
@@ -77,6 +87,10 @@ export function migrateUsage(db: Database): void {
     `CREATE TABLE IF NOT EXISTS usage_codex_threads (thread TEXT PRIMARY KEY, total INTEGER NOT NULL, at INTEGER NOT NULL,
       input INTEGER NOT NULL, cached INTEGER NOT NULL, cache_write INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL) WITHOUT ROWID`,
     "CREATE INDEX IF NOT EXISTS usage_codex_threads_at ON usage_codex_threads(at)",
+    // What has been counted of each cloud session, per model, kept as long as the days that hold it.
+    `CREATE TABLE IF NOT EXISTS usage_cloud_sessions (session TEXT NOT NULL, model TEXT NOT NULL, at INTEGER NOT NULL,
+      requests INTEGER NOT NULL, input INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
+      cache_write_1h INTEGER NOT NULL, output INTEGER NOT NULL, reasoning INTEGER NOT NULL, PRIMARY KEY(session, model)) WITHOUT ROWID`,
     `CREATE TABLE IF NOT EXISTS usage_meta (singleton INTEGER PRIMARY KEY CHECK(singleton = 1), schema INTEGER NOT NULL,
       version INTEGER NOT NULL, zone TEXT NOT NULL, zone_since TEXT, previous_zone TEXT, counted_from INTEGER,
       skipped_old INTEGER NOT NULL DEFAULT 0, malformed INTEGER NOT NULL DEFAULT 0, branch_skipped INTEGER NOT NULL DEFAULT 0,
@@ -92,13 +106,48 @@ export function migrateUsage(db: Database): void {
   if (!spendCols.has("aggregate_schema")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN aggregate_schema INTEGER NOT NULL DEFAULT 1");
   if (!spendCols.has("aggregate_cursor")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN aggregate_cursor TEXT NOT NULL DEFAULT ''");
   if (!spendCols.has("rate_schema")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN rate_schema INTEGER NOT NULL DEFAULT 1");
+  if (!spendCols.has("estimate_version")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN estimate_version TEXT NOT NULL DEFAULT ''");
+  if (!spendCols.has("estimate_cursor")) db.exec("ALTER TABLE limit_spend_meta ADD COLUMN estimate_cursor TEXT");
+  const taskSpendCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(task_limit_spend)").all().map(r => r.name));
+  if (!taskSpendCols.has("model_totals")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN model_totals TEXT NOT NULL DEFAULT '[]'");
+  if (!taskSpendCols.has("api_usd")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_usd REAL");
+  if (!taskSpendCols.has("api_priced_tokens")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_priced_tokens INTEGER NOT NULL DEFAULT 0");
+  if (!taskSpendCols.has("unpriced_models")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN unpriced_models TEXT NOT NULL DEFAULT '[]'");
+  if (!taskSpendCols.has("api_expired_usd")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_expired_usd REAL");
+  if (!taskSpendCols.has("api_expired_priced_tokens")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_expired_priced_tokens INTEGER NOT NULL DEFAULT 0");
+  if (!taskSpendCols.has("api_history_missing")) db.exec("ALTER TABLE task_limit_spend ADD COLUMN api_history_missing INTEGER NOT NULL DEFAULT 1");
+  const rateCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(usage_limit_rates)").all().map(r => r.name));
+  if (!rateCols.has("plan_tier")) db.exec("ALTER TABLE usage_limit_rates ADD COLUMN plan_tier TEXT");
+  if (!rateCols.has("meter_version")) db.exec("ALTER TABLE usage_limit_rates ADD COLUMN meter_version TEXT");
+  db.exec("CREATE INDEX IF NOT EXISTS usage_limit_rates_latest_plan ON usage_limit_rates(account, day DESC, computed_at DESC) WHERE plan IS NOT NULL");
+  db.exec("CREATE INDEX IF NOT EXISTS usage_limit_rates_plan_tier ON usage_limit_rates(account, plan, day DESC, computed_at DESC) WHERE plan_tier IS NOT NULL");
   const cols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(activity_files)").all().map(r => r.name));
   if (!cols.has("usage_offset")) db.exec("ALTER TABLE activity_files ADD COLUMN usage_offset INTEGER NOT NULL DEFAULT 0");
   if (!cols.has("usage_facts")) db.exec("ALTER TABLE activity_files ADD COLUMN usage_facts TEXT");
   const metaCols = new Set(db.query<{ name: string }, []>("PRAGMA table_info(usage_meta)").all().map(r => r.name));
+  if (!metaCols.has("expired_before")) db.exec("ALTER TABLE usage_meta ADD COLUMN expired_before TEXT");
   if (!metaCols.has("rebuild_phase")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_phase TEXT");
   if (!metaCols.has("rebuild_final_cursor")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_final_cursor TEXT");
   if (!metaCols.has("rebuild_since")) db.exec("ALTER TABLE usage_meta ADD COLUMN rebuild_since TEXT");
+  if (!metaCols.has("claude_cloud_from")) db.exec("ALTER TABLE usage_meta ADD COLUMN claude_cloud_from INTEGER");
+}
+function markCloudCounting(db: Database, now: number): void {
+  db.query("UPDATE usage_meta SET claude_cloud_from=?, version=version+1 WHERE singleton=1 AND claude_cloud_from IS NULL").run(now);
+}
+
+/** Turns a session's running total into its change from the figure already
+    counted for it, and returns the time that figure is filed under; null when
+    there is nothing to add. The figure is always one whole reading, the largest
+    so far: a later smaller one leaves it alone, and a larger one that moved
+    tokens between kinds takes them off the kind they left. */
+function growCloudSession(db: Database, session: string, model: string, at: number, counts: TokenCounts): number | null {
+  const held = db.query<CountsRow & { at: number }, [string, string]>("SELECT * FROM usage_cloud_sessions WHERE session = ? AND model = ?").get(session, model);
+  const before = held ? countsFromRow(held) : emptyTokens();
+  if (tokenTotal(counts) <= tokenTotal(before)) return null;
+  db.query(`INSERT OR REPLACE INTO usage_cloud_sessions(session, model, at, ${columns}) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    .run(session, model, held?.at ?? at, ...tokenBindings(counts));
+  for (const field of TOKEN_FIELDS) counts[field] -= before[field];
+  return held?.at ?? at;
 }
 
 export function usageMeta(db: Database): UsageMeta | null {
@@ -131,6 +180,29 @@ export function usageDay(at: number, zone: string): string {
   return format.format(at);
 }
 
+export function dailyUsageCutoff(db: Database, now: number, meta: UsageMeta): string {
+  const at = now - 760 * DAY;
+  const day = usageDay(at, meta.zone);
+  // A westward zone change can move the calendar back a day. A partial
+  // sweep in the former zone already made that day unsafe to report.
+  let cutoff = meta.expired_before && meta.expired_before > day ? meta.expired_before : day;
+  // An older writer could promote mid-sweep without recording its boundary.
+  // Look only at the disputed dates in the former zone. Keep intact days.
+  if (meta.previous_zone && !meta.expired_before) {
+    const previous = meta.previous_zone;
+    const previousCutoff = usageDay(at, previous);
+    while (cutoff < previousCutoff) {
+      const counts = db.query(`SELECT
+        (SELECT COALESCE(SUM(requests),0) FROM usage_days WHERE host='' AND zone=? AND day=?) AS detail,
+        (SELECT COALESCE(SUM(requests),0) FROM usage_summaries WHERE host='' AND zone=? AND dimension='all' AND day=?) AS summary`)
+        .get(previous, cutoff, previous, cutoff) as { detail: number; summary: number };
+      if (counts.detail === counts.summary) break;
+      cutoff = shiftDay(cutoff, 1);
+    }
+  }
+  return cutoff;
+}
+
 function addDay(db: Database, table: "usage_days" | "usage_days_rebuild", zone: string, row: HourRow, counts: TokenCounts): void {
   const day = usageDay(row.hour * HOUR, zone);
   const week=weekOfDay(day);
@@ -153,10 +225,17 @@ export function commitUsage(db: Database, batch: UsageBatch): void {
   let changed = false, skipped = 0, branch = 0, oldest: number | null = null;
   const hours = new Map<string, HourRow>();
   for (const rec of batch.records) {
-    if (rec.at < batch.now - USAGE_RETENTION_DAYS * DAY) { skipped++; continue; }
+    // `skippedOld` counts responses; a session's total is not one.
+    if (rec.at < batch.now - USAGE_RETENTION_DAYS * DAY) { if (!rec.total) skipped++; continue; }
     const counts = { ...rec.counts };
+    let at = rec.at;
     const digest = conversationDigest(`${rec.engine}:${rec.id}`);
-    if (rec.engine === "claude") {
+    if (rec.total) {
+      markCloudCounting(db, batch.now);
+      const filed = growCloudSession(db, digest, rec.model ?? "unknown", rec.at, counts);
+      if (filed === null) continue;
+      at = filed;
+    } else if (rec.engine === "claude") {
       const hash = BigInt.asIntN(64, BigInt(`0x${digest.slice(0, 16)}`));
       if (!db.query("INSERT OR IGNORE INTO usage_claude_seen(k, at) VALUES(?, ?)").run(hash, rec.at).changes) continue;
     } else {
@@ -176,15 +255,18 @@ export function commitUsage(db: Database, batch: UsageBatch): void {
         ON CONFLICT(thread) DO UPDATE SET total=excluded.total, at=excluded.at, input=excluded.input, cached=excluded.cached,
           cache_write=excluded.cache_write, output=excluded.output, reasoning=excluded.reasoning`).run(digest, next.total, rec.at, next.input, next.cached, next.cacheWrite, next.output, next.reasoning);
     }
-    const attr = batch.attribution(rec.at);
-    const row: HourRow = { hour: Math.floor(rec.at / HOUR), conversation: conversationDigest(batch.owner.conversation),
+    const attr = batch.attribution(at);
+    const row: HourRow = { hour: Math.floor(at / HOUR), conversation: conversationDigest(batch.owner.conversation),
       model: rec.model ?? attr.model ?? "unknown", tier: rec.tier ?? attr.tier ?? "standard", account: attr.account,
       engine: rec.engine, project: batch.owner.project, role: batch.owner.role, member: attr.member, ...countsFromCounts(counts) };
+    // A session's correction can be negative in one kind, so it goes to the owner the figure was filed under.
+    if (rec.total) Object.assign(row, db.query<Pick<HourRow, "tier" | "account" | "project" | "role" | "member">, SQLQueryBindings[]>(
+      "SELECT tier, account, project, role, member FROM usage_hours WHERE host='' AND hour=? AND conversation=? AND model=?").get(row.hour, row.conversation, row.model));
     const key = JSON.stringify(hourKey(row));
     const prior = hours.get(key);
     if (prior) { for (const column of columns.split(", ") as Array<keyof CountsRow>) prior[column] += row[column]; }
     else hours.set(key, row);
-    oldest = Math.min(oldest ?? rec.at, rec.at); changed = true;
+    oldest = Math.min(oldest ?? at, at); changed = true;
   }
   for (const row of hours.values()) {
     const counts = countsFromRow(row);
@@ -219,35 +301,38 @@ function countsFromCounts(c: TokenCounts): CountsRow {
 
 /** Bounded, resumable maintenance. Progress is durable across Viewer restarts. */
 export function maintainUsage(db: Database, now: number, zone: string): void {
+  markCloudCounting(db, now);
   let meta = usageMeta(db)!;
   const today = Math.floor(now / DAY);
   if (meta.maintenance_day !== today) {
     let remaining = false;
+    const expiry = dailyUsageCutoff(db, now, meta);
     for (const [table, column, cutoff] of [
       ["usage_hours", "hour", Math.floor((now - 92 * DAY) / HOUR)],
-      ["usage_days", "day", usageDay(now - 760 * DAY, meta.zone)],
+      ["usage_days", "day", expiry],
       ["usage_claude_seen", "at", now - 92 * DAY], ["usage_codex_threads", "at", now - 92 * DAY],
-      ["usage_limit_rates", "day", usageDay(now - 760 * DAY, "UTC")],
+      ["usage_limit_rates", "day", usageDay(now - 760 * DAY, "UTC")], ["usage_cloud_sessions", "at", now - 760 * DAY],
     ] as const) {
       const keys = table === "usage_hours" ? "host, hour, conversation, model, tier, account" : table === "usage_days"
-        ? "host, zone, day, price_key, project, role, model, tier, account, member, engine" : table === "usage_claude_seen" ? "k" : table === "usage_limit_rates" ? "account, window, day" : "thread";
+        ? "host, zone, day, price_key, project, role, model, tier, account, member, engine" : table === "usage_claude_seen" ? "k" : table === "usage_limit_rates" ? "account, window, day" : table === "usage_cloud_sessions" ? "session, model" : "thread";
       const zones=usageZones(meta);
       const scoped = table === "usage_days" ? `host='' AND zone IN (${zones.map(()=>"?").join(",")}) AND ` : table === "usage_hours" ? "host='' AND " : "";
       const bindings=table==="usage_days"?[...zones,cutoff]:[cutoff];
       db.query(`DELETE FROM ${table} WHERE (${keys}) IN (SELECT ${keys} FROM ${table} WHERE ${scoped}${column} < ? LIMIT ${USAGE_MAINTENANCE_LIMIT})`).run(...bindings);
       remaining ||= !!db.query(`SELECT 1 FROM ${table} WHERE ${scoped}${column} < ? LIMIT 1`).get(...bindings);
     }
-    db.query("UPDATE usage_meta SET maintenance_day=?, version=version+1 WHERE singleton=1").run(remaining ? -1 : today);
     const zones=usageZones(meta);
-    const expiry=usageDay(now-760*DAY,meta.zone);
     const dimensions=["all","price","model","role","project","member","account","engine"];
     db.query(`DELETE FROM usage_summaries WHERE (host,zone,dimension,day,key) IN (
       SELECT host,zone,dimension,day,key FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
       AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT ${USAGE_MAINTENANCE_LIMIT})`).run(...zones,...dimensions,expiry);
-    if(db.query(`SELECT 1 FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
-      AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT 1`).get(...zones,...dimensions,expiry)) {
-      db.exec("UPDATE usage_meta SET maintenance_day=-1 WHERE singleton=1");
-    }
+    remaining ||= !!db.query(`SELECT 1 FROM usage_summaries WHERE host='' AND zone IN (${zones.map(()=>"?").join(",")})
+      AND dimension IN (${dimensions.map(()=>"?").join(",")}) AND day < ? LIMIT 1`).get(...zones,...dimensions,expiry);
+    db.query("UPDATE usage_meta SET maintenance_day=?, expired_before=?, version=version+1 WHERE singleton=1")
+      .run(remaining ? -1 : today, expiry);
+    // Finish the old zone's sweep before publishing a new zone. A previous
+    // release can then resume cleanup under the same boundary on rollback.
+    if (remaining && meta.rebuild_phase === "copy-summaries") return;
   }
   if (zone !== meta.zone && !meta.target_zone) {
     db.query("UPDATE usage_meta SET target_zone=?, rebuild_phase='prepare-days', rebuild_cursor=NULL, rebuild_final_cursor=NULL, rebuild_since=NULL WHERE singleton=1").run(zone);

@@ -176,6 +176,7 @@ test("crossing the rotation threshold changes WORDS ONLY: prominent advisory, ze
   const { posts, control } = controlStub();
   const result = await bindingsWith(control).get_orchestrator({ clientRequestId: "get-hot", project: "proj-a" }) as Record<string, unknown>;
 
+  expect(result.seat).toMatchObject({ path: transcript });
   expect(result.engine).toBe("claude");
   expect(result.model).toBe("opus");
   const rotation = result.rotation as { level: string; advisory: string | null; reasons: string[] };
@@ -452,6 +453,19 @@ test("rotate_orchestrator over a STALE seat leaves the core rebuild to the route
   expect(posts[0]!.body).not.toHaveProperty("keepIncumbentMandate");
 });
 
+test("rotate_orchestrator with closeStuckIntent posts only the close to the rotate route and rotates nothing", async () => {
+  seatActive("proj-a", SEATED_ID, null, ORCHESTRATOR_PROMPT_VERSION);
+  const { posts, control } = controlStub({ "/api/orchestrator/rotate": { ok: true, closed: true, seat: { seatEpoch: 4 } } });
+  const closeStuckIntent = { clientRequestId: "seat-autorotate-held", seatEpoch: 4, reason: "Its launch was never sent." };
+  const result = await bindingsWith(control).rotate_orchestrator({ clientRequestId: "close-stuck", project: "proj-a", closeStuckIntent,
+    mandate: "not part of a close" }) as Record<string, unknown>;
+  expect(posts).toHaveLength(1);
+  expect(posts[0]).toMatchObject({ pathname: "/api/orchestrator/rotate", body: { project: "proj-a", closeStuckIntent } });
+  expect(posts[0]!.body).not.toHaveProperty("mandate");
+  expect(posts[0]!.body).not.toHaveProperty("clientRequestId");
+  expect(result).toMatchObject({ project: "proj-a", closed: true, replayed: false, seat: { seatEpoch: 4 } });
+});
+
 test("rotate_orchestrator over a current seat leaves default selection to the route (#1452)", async () => {
   seatActive("proj-a", SEATED_ID, null, ORCHESTRATOR_PROMPT_VERSION);
   const { posts, control } = controlStub({ "/api/orchestrator/rotate": { ok: true } });
@@ -618,6 +632,18 @@ for (const tool of ["create_orchestrator", "rotate_orchestrator", "ask_orchestra
       expect(original).toMatchObject(uncertain ? { ok: false, details: { outcome: "unknown", nextAction: "original-key-lookup" } } : { ok: true });
       if (changedName === "renamed") projects[0]!.displayName = "Renamed project";
       else projects.push({ project: "project-b", displayName: "Example project" });
+      if (tool === "rotate_orchestrator" && uncertain) {
+        // An unsettled rotation asks the Viewer again, under the canonical
+        // project and key of the first call, whatever the name means now.
+        expect(await service.callTool(tool, args)).toEqual(original);
+        expect(posts.map(post => post.body)).toEqual([
+          { project: "project-a", clientRequestId: args.clientRequestId },
+          { project: "project-a", clientRequestId: args.clientRequestId },
+        ]);
+        expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+        expect(posts).toHaveLength(2);
+        return;
+      }
       expect(await service.callTool(tool, args)).toEqual({ ...original, replayed: true });
       expect(await service.callTool(tool, { ...args, text: "changed" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
       expect(posts).toHaveLength(1);
@@ -1109,7 +1135,7 @@ test("owner relay admits orchestrator messages only while its recorded run and s
   const run = { requestId: "owner_request", relayId: "relay", targetId: "target", conversationId: caller,
     ownerPid: process.pid, ownerIdentity: procBackend.processIdentity(process.pid), childPid: null, childIdentity: null,
     ownerTurn: { request: { text: "Hand this request to the seat", requestText: null } } };
-  const store = { v: 1, relays: [{ id: "relay", paused: false, targets: [{ id: "target", enabled: true, ownerTier: true }] }] };
+  const store = { v: 1, relays: [{ id: "relay", paused: false, owner: { namespace: "telegram", id: "101" }, targets: [{ id: "target", enabled: true, ownerTier: true, project: null }] }] };
   const ledger = (runs: unknown[]) => writeRelayFile(externalRelayFile("runs"), { v: 1, runs });
   writeRelayFile(externalRelayFile("relays"), store);
   ledger([]);
@@ -1142,6 +1168,33 @@ test.each(["create_orchestrator", "rotate_orchestrator"] as const)("tier roundtr
     expect(posts).toHaveLength(1);
     expect(posts[0]?.body).toMatchObject(speed);
   }
+});
+
+test("get_orchestrator follows the serving transcript after account migration without rewriting the seat", async () => {
+  const original = path.join(sandbox, "account-a", "native-a.jsonl");
+  const current = path.join(sandbox, "account-b", "native-b.jsonl");
+  const conversation = testRegistry.ensureConversation("claude", original, "account-a");
+  seatActive("proj-a", conversation.id, original);
+  const receipt = {
+    operationId: "seat-migration", nativeId: "native-b", path: current,
+    continuityPaths: [], historyHash: "history-native-b",
+    host: { kind: "claude-fork" as const, identity: "native-b", epoch: 1, verifiedAt: AT },
+  };
+  testRegistry.setConversationMigration(conversation.id, {
+    intentId: "move-seat", phase: "verifying", targetId: "account-b", revision: 1,
+    error: null, operationId: receipt.operationId, providerReceipt: receipt, updatedAt: AT,
+  });
+  testRegistry.commitSuccessor(conversation.id, {
+    id: receipt.nativeId, path: current, accountId: "account-b",
+  }, 1, receipt.operationId, receipt);
+
+  const bindings = bindingsWith(controlStub().control);
+  for (const full of [false, true]) {
+    expect(await bindings.get_orchestrator({ project: "proj-a", full })).toMatchObject({
+      seat: { path: current }, transcriptPath: current, runtime: { accountId: "account-b" },
+    });
+  }
+  expect(orchestratorSeatFor("proj-a").active?.path).toBe(original);
 });
 
 test("tier roundtrip: get_orchestrator distinguishes native tier from persisted profile", async () => {

@@ -4,7 +4,43 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
-import { stopFixtureProcess } from "./fixtureProcess";
+import { signalFixtureIdentity, stopFixtureProcess } from "./fixtureProcess";
+import { ownedTestChildIsRunning, waitForOwnedScopeDrain } from "./testChildren";
+
+test("a kernel-exited child is terminal even while its PID identity remains visible", () => {
+  const identity: ProcessIdentity = { pid: 42, startIdentity: "42:100", bootEpoch: "boot" };
+  expect(ownedTestChildIsRunning(identity, () => "alive", () => true)).toBeFalse();
+  expect(ownedTestChildIsRunning(identity, () => "alive", () => false)).toBeTrue();
+  expect(ownedTestChildIsRunning(identity, () => "dead", () => false)).toBeFalse();
+});
+
+test("scope teardown waits through a delayed exit and still refuses a persistent orphan", async () => {
+  let now = 0, polls = 0;
+  const observations: string[][] = [];
+  const drained = await waitForOwnedScopeDrain({
+    now: () => now,
+    wait: async milliseconds => { now += milliseconds; },
+    members: () => {
+      polls++;
+      const current = polls < 4 ? ["delayed child"] : [];
+      observations.push(current);
+      return current;
+    },
+  });
+  expect(observations).toEqual([["delayed child"], ["delayed child"], ["delayed child"], []]);
+  expect(drained).toEqual([]);
+
+  now = 0;
+  polls = 0;
+  const persistent = await waitForOwnedScopeDrain({
+    timeoutMs: 60,
+    now: () => now,
+    wait: async milliseconds => { now += milliseconds; },
+    members: () => { polls++; return ["persistent orphan"]; },
+  });
+  expect(polls).toBeGreaterThan(1);
+  expect(persistent).toEqual(["persistent orphan"]);
+});
 
 for (const form of ["array", "array-options", "object", "empty-env"] as const) test(`Bun ${form} spawn records ownership and supplies its runner binding before readiness`, async () => {
   const command = [process.execPath, "-e", "console.log(process.env.LLV_FIXTURE_PARENT_IDENTITY)"];
@@ -74,6 +110,53 @@ test("owned repetition", async () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);
+
+// Bun stops a timed-out test's children with SIGTERM, and a file's teardown
+// follows at once when that test was its last. A child still acting on that
+// stop is drained like the scope and the guardian's processes; one that
+// ignores it is still a survivor, also when the test left the clock mocked.
+for (const [child, mocked] of [["leaving", false], ["staying", false], ["staying", true]] as const) test(`a timed-out test's ${child} child ${child === "leaving" ? "is drained at teardown" : "is still reported at teardown"}${mocked ? " with a mocked clock" : ""}`, async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "test-timeout-drain-"));
+  const repo = path.resolve(import.meta.dir, "../../..");
+  const report = path.join(root, "child.json");
+  fs.writeFileSync(path.join(root, "bunfig.toml"), `[test]\npreload = [${JSON.stringify(path.join(repo, "test-preload.ts"))}]\n`);
+  fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { paths: { "@/*": [path.join(repo, "src/*")] } } }));
+  const onStop = child === "leaving" ? "setTimeout(() => process.exit(0), 700)" : "undefined";
+  fs.writeFileSync(path.join(root, "timeout.test.ts"), `
+import { setSystemTime, test } from "bun:test";
+import fs from "node:fs";
+import { captureProcessIdentity } from ${JSON.stringify(path.join(repo, "src/lib/processIdentity.ts"))};
+test("times out while its child runs", async () => {
+  ${mocked ? "setSystemTime(new Date(0));" : ""}
+  const child = Bun.spawn([process.execPath, "-e", ${JSON.stringify(`process.on("SIGTERM", () => ${onStop}); console.log("ready"); setInterval(() => {}, 1000)`)}], { stdout: "pipe" });
+  fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify(captureProcessIdentity(child.pid)));
+  await child.stdout.getReader().read();
+  await new Promise(() => {});
+}, 1_500);`);
+  const run = Bun.spawn([process.execPath, "test", "./timeout.test.ts"], {
+    cwd: root, env: { ...process.env, LLV_STATE_DIR: undefined, LLV_OWNED_RUN_TIMEOUT_MS: "20000" }, stdout: "pipe", stderr: "pipe",
+  });
+  const bystander = spawn("/bin/sleep", ["300"], { stdio: "ignore" });
+  const other = captureProcessIdentity(bystander.pid!);
+  let helper: ProcessIdentity | undefined;
+  try {
+    const output = new Response(run.stderr).text();
+    expect(await run.exited).toBe(1);
+    const diagnostic = await output;
+    helper = JSON.parse(fs.readFileSync(report, "utf8")) as ProcessIdentity;
+    expect(diagnostic).toContain("timed out after 1500ms");
+    if (child === "leaving") expect(diagnostic).not.toContain("survived teardown");
+    else expect(diagnostic).toContain(`owned test children survived teardown: ${helper.pid}`);
+    expect(processIdentityStatus(helper)).toBe("dead");
+    expect(processIdentityStatus(other)).toBe("alive");
+  } finally {
+    if (run.exitCode === null) run.kill("SIGKILL");
+    await run.exited;
+    await stopFixtureProcess(bystander);
+    if (helper) signalFixtureIdentity(helper, "SIGKILL");
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}, 30_000);
 
 test.skipIf(process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP).each(["shutdown tail", "persistent orphan"])("kernel-owned %s finishes teardown with no survivors and preserves a bystander", async mode => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "kernel-test-teardown-"));

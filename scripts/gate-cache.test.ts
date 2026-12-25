@@ -1,8 +1,9 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs";
 import { chmodSync, mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { checkEnvironment, checkInputEnvironment, environmentFingerprint, GateCache, gateToolFiles, fileFingerprint, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
+import { checkEnvironment, checkInputEnvironment, createFileHasher, environmentFingerprint, GateCache, gateToolFiles, fileFingerprint, installedFingerprint, workingInputsFingerprint } from "./gate-cache";
 import { agentEnvironments } from "./local-gate.fixture";
 import { pipelinePublicationHookEnv } from "../src/lib/pipelines/git";
 import { foldDelegatusEnvironment } from "../bin/envAlias.mjs";
@@ -37,6 +38,39 @@ test("isolated checks remove the stage Git command shim from PATH", () => {
   expect(checkEnvironment({ PATH: [guard, "/usr/bin"].join(path.delimiter) }).PATH).toBe("/usr/bin");
 });
 
+test("the declared forge path changes the key even when shim removal leaves the same PATH", () => {
+  const first = path.join(fixture(), "forge-first"), second = path.join(fixture(), "forge-second");
+  const env = (forge: string, declared: boolean) => checkEnvironment({
+    PATH: [forge, "/usr/bin"].join(path.delimiter), LLV_AGENT_FORGE_DIR: forge,
+    ...(declared ? { LLV_GATE_CHECK_ENV: "LLV_AGENT_FORGE_DIR" } : {}),
+  });
+  expect(env(first, true)).toMatchObject({ PATH: "/usr/bin", LLV_AGENT_FORGE_DIR: first });
+  expect(env(second, true)).toMatchObject({ PATH: "/usr/bin", LLV_AGENT_FORGE_DIR: second });
+  expect(environmentFingerprint(env(first, true))).not.toBe(environmentFingerprint(env(second, true)));
+  expect(env(first, false).LLV_AGENT_FORGE_DIR).toBeUndefined();
+  expect(environmentFingerprint(env(first, false))).toBe(environmentFingerprint(env(second, false)));
+});
+
+test("package cache locations reach checks without changing their reusable inputs", () => {
+  const base = { PATH: "/usr/bin", LLV_GATE_CHECK_ENV: "BUN_INSTALL_CACHE_DIR,UV_CACHE_DIR,PIP_CACHE_DIR" };
+  const caches = { BUN_INSTALL_CACHE_DIR: "/fixture/cache/bun", UV_CACHE_DIR: "/fixture/cache/uv",
+    PIP_CACHE_DIR: "/fixture/cache/pip", GOMODCACHE: "/fixture/cache/go", GOCACHE: "/fixture/cache/build" };
+  const producer = checkEnvironment({ ...base, ...caches });
+  const publisher = checkEnvironment(base);
+  expect(producer).toMatchObject(caches);
+  expect(environmentFingerprint(producer)).toBe(environmentFingerprint(publisher));
+  expect(checkInputEnvironment(producer)).toEqual({ LLV_GATE_CHECK_ENV: base.LLV_GATE_CHECK_ENV });
+  expect(checkInputEnvironment(publisher)).toEqual(checkInputEnvironment(producer));
+  expect(checkEnvironment(caches)).toMatchObject(caches);
+  const local = checkEnvironment({ ...caches, GOTOOLCHAIN: "local" });
+  expect(checkInputEnvironment(local)).toEqual({ GOTOOLCHAIN: "local" });
+  expect(environmentFingerprint(local)).not.toBe(environmentFingerprint(checkEnvironment(caches)));
+  // Unset means "auto" to Go, so a pin of the default keeps an unpinned pass.
+  const pinned = checkEnvironment({ ...caches, GOTOOLCHAIN: "auto" });
+  expect(checkInputEnvironment(pinned)).toEqual({});
+  expect(environmentFingerprint(pinned)).toBe(environmentFingerprint(checkEnvironment(caches)));
+});
+
 test("pre-push isolation preserves the public CPU headroom setting", () => {
   const isolated = checkEnvironment({ PATH: "/usr/bin", DELEGATUS_GATE_CPU_HEADROOM: "23" });
   expect(isolated.DELEGATUS_GATE_CPU_HEADROOM).toBe("23");
@@ -48,6 +82,16 @@ test("check isolation retains admission transport without keying its per-run cap
   const second = { ...first, DELEGATUS_CHECK_BROKER: "second" };
   expect(checkEnvironment(first).DELEGATUS_CHECK_BROKER).toBe("first");
   expect(environmentFingerprint(first)).toBe(environmentFingerprint(second));
+});
+
+test("declared check inputs under a transport prefix bind there by value", () => {
+  const env = { PATH: "/usr/bin", LLV_GATE_REVIEW_MODE: "green", LLV_GATE_CHECK_ENV: "LLV_GATE_REVIEW_MODE" };
+  const key = (input: Partial<NodeJS.ProcessEnv>) => environmentFingerprint(checkEnvironment(input));
+  const changed = { ...env, LLV_GATE_REVIEW_MODE: "red" };
+  expect(checkEnvironment(env).LLV_GATE_REVIEW_MODE).toBe("green");
+  expect(key(env)).not.toBe(key(changed));
+  expect(key({ ...env, LLV_GATE_REVIEW_MODE: "" })).not.toBe(key({ ...env, LLV_GATE_REVIEW_MODE: undefined }));
+  expect(key({ ...env, LLV_GATE_CHECK_ENV: undefined })).toBe(key({ ...changed, LLV_GATE_CHECK_ENV: undefined }));
 });
 
 test("check isolation retains an explicitly selected private admission database as transport", () => {
@@ -176,6 +220,61 @@ test("an installed tool edit invalidates the fingerprint without a version or lo
   const before = installedFingerprint(root);
   writeFileSync(script, "export const result = false;");
   expect(installedFingerprint(root)).not.toBe(before);
+});
+
+test.each(["checkout", "dependencies"])("a cached %s fingerprint detects a same-size rewrite with restored mtime", kind => {
+  const root = fixture();
+  const directory = kind === "checkout" ? root : path.join(root, "node_modules");
+  mkdirSync(directory, { recursive: true });
+  const file = path.join(directory, "input.js");
+  const timestamp = new Date("2026-01-01T00:00:00Z");
+  writeFileSync(file, "export default 1;");
+  utimesSync(file, timestamp, timestamp);
+  const readTree = kind === "checkout" ? workingInputsFingerprint : installedFingerprint;
+  // Give the path lookup and the descriptor check the same file version.
+  // Only ctime changes, even on a filesystem with a coarse clock.
+  const stat = statSync(file, { bigint: true });
+  const epoch = BigInt(timestamp.getTime()) * BigInt(1_000_000);
+  let ctimeNs = epoch + BigInt(1);
+  const observed = () => Object.create(stat, { ctimeNs: { value: ctimeNs }, ino: { value: BigInt(1) } }) as fs.BigIntStats;
+  const lstatSync = fs.lstatSync, fstatSync = fs.fstatSync;
+  const clock = spyOn(Date, "now").mockReturnValue(timestamp.getTime() + 2_000);
+  const lookup = spyOn(fs, "lstatSync").mockImplementation(((target: fs.PathLike, options?: fs.StatOptions) =>
+    target === file && options?.bigint ? observed() : lstatSync(target, options)) as typeof fs.lstatSync);
+  const descriptor = spyOn(fs, "fstatSync").mockImplementation(((fd: number, options?: fs.StatOptions) => {
+    const actual = fstatSync(fd, options);
+    return options?.bigint && actual.dev === stat.dev && actual.ino === stat.ino ? observed() : actual;
+  }) as typeof fs.fstatSync);
+  const read = spyOn(fs, "readSync");
+  try {
+    const hashFile = createFileHasher(true);
+    const initial = readTree(root, hashFile);
+    expect(read).toHaveBeenCalled();
+    read.mockClear();
+    expect(readTree(root, hashFile)).toBe(initial);
+    expect(read).not.toHaveBeenCalled();
+
+    writeFileSync(file, "export default 2;");
+    utimesSync(file, timestamp, timestamp);
+    ctimeNs += BigInt(1);
+    read.mockClear();
+    const edited = readTree(root, hashFile);
+    expect(read).toHaveBeenCalled();
+    expect(edited).not.toBe(initial);
+    expect(edited).toBe(readTree(root));
+
+    for (ctimeNs of [epoch, epoch + BigInt(1_500_000_001)]) {
+      expect(readTree(root, hashFile)).toBe(edited);
+      read.mockClear();
+      expect(readTree(root, hashFile)).toBe(edited);
+      expect(read).toHaveBeenCalled();
+    }
+  } finally {
+    read.mockRestore();
+    descriptor.mockRestore();
+    lookup.mockRestore();
+    clock.mockRestore();
+  }
 });
 
 test("JSON and interpreter lines stay bound without being parsed as module code", () => {

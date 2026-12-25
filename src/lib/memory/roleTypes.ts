@@ -7,10 +7,16 @@ export type RulePrivacyHint = StaticFindingClass | "email_address";
    project or machine starts with them. Everything here lives in Delegatus's
    own state and nowhere else. */
 
+/** Longest a rules-window read waits for turns of a busy event loop. The
+ * window itself gives up after 60 seconds, so a refusal still reaches it. */
+export const ROLE_READ_WAIT_MS = 45_000;
+
 /** Scope target in code points; unseen lessons can overflow until curation. */
 export const ROLE_MEMORY_BOUND = 15_000;
 export const CURATION_NEW_LESSONS = 10;
 export const CURATION_INTERVAL_MS = 6 * 60 * 60_000;
+/** A scheduled curator may use its read continuations throughout this turn. */
+export const CURATION_TURN_LIMIT_MS = 60 * 60_000;
 export const RULE_MAX_CHARS = 300;
 export const WHY_MAX_CHARS = 160;
 export const PROBLEM_MAX_CHARS = 300;
@@ -71,7 +77,7 @@ export interface StageRuleSource {
 export interface SeatRuleSource {
   origin: "seat";
   project: string;
-  roleId: "orchestrator";
+  roleId: "orchestrator" | "legatus";
   fixRound: false;
   conversationId: string;
 }
@@ -103,7 +109,17 @@ export interface OperatorRuleSource {
   fixRound: false;
   conversationId: string;
 }
-export type RuleSource = StageRuleSource | SeatRuleSource | ImportRuleSource | OperatorRuleSource | ConversationRuleSource;
+export type DecisionAuthor = "typed" | "voice" | "clicked";
+
+export type DecisionRuleSource = {
+  origin: "decision";
+  project: string;
+  author: DecisionAuthor;
+  roleId: null;
+  fixRound: false;
+} & ({ reviewId: string; messageRef?: never } | { messageRef: string; reviewId?: never });
+
+export type RuleSource = StageRuleSource | SeatRuleSource | ImportRuleSource | OperatorRuleSource | ConversationRuleSource | DecisionRuleSource;
 
 /** One time a rule left the injected text, as it was then. Appended, never
     rewritten or removed, so a later restore, curation or re-archive leaves
@@ -116,8 +132,14 @@ export interface RuleDeparture {
 }
 
 export interface RoleMemoryRule {
+  /** Original operator decisions incorporated through one or more merges. */
+  acceptedDecisionIds?: string[];
+  /** Number of mergedFrom entries whose inherited decision IDs were recovered. */
+  decisionAncestrySize?: number;
   /** This rule includes a lesson prompted by an operator correction. */
   operatorCorrection?: true;
+  /** Latest correction requiring review. Older rows used changedAt. */
+  correctionAt?: string;
   kind: "rule";
   id: string;
   scope: string;
@@ -129,6 +151,8 @@ export interface RoleMemoryRule {
   mergedInto?: string;
   /** When this rule was merged; split descendants ignore merges added afterward. */
   mergedAt?: string;
+  /** Evidence retained when restoring a lesson that arrived as a correction duplicate. */
+  originalCorrectionMerge?: { into: string; at: string };
   hints: RulePrivacyHint[];
   source: RuleSource;
   createdAt: string;
@@ -136,9 +160,15 @@ export interface RoleMemoryRule {
   /** Every archive of this rule, oldest first; absent on rules that never left
       and on departures recorded before the log existed. */
   departures?: RuleDeparture[];
+  /** Review of this exact archived version during the one-time sweep. */
+  sweepReviewedAt?: string;
   versionOf?: string;
+  /** Digest of the displaced wording, used for exact citation receipt lookups. */
+  snapshotHash?: string;
   versions?: string[];
   revisedBy?: RuleRevision;
+  /** Provenance of the current wording; metadata-only moves never change it. */
+  wordingRevision?: RuleRevision;
   curatedAt?: string;
   keptByOperatorAt?: string;
   note?: string;
@@ -179,7 +209,8 @@ export interface ScopeHistoryEntry {
   revertedAt?: string;
   undoSkipped?: string[];
   added: string[];
-  merged: { from: string; into: string }[];
+  /** Agent merges record whether the incoming lesson carried a correction. */
+  merged: { from: string; into: string; operatorCorrection?: boolean }[];
   archived: string[];
   restored?: string[];
   rewritten?: { id: string; version: string }[];
@@ -188,6 +219,8 @@ export interface ScopeHistoryEntry {
 }
 
 export interface RoleMemoryScopeRow {
+  /** Written in the same transaction as the partition and its undo receipt. */
+  curationCheckpoint?: { pass: string; revision: number; archiveRound: number; at: string };
   kind: "scope";
   scope: string;
   revision: number;
@@ -247,6 +280,7 @@ export interface LessonInput {
 
 /** What the window and the card read: no conversation ids leave the server. */
 export interface RuleView {
+  operatorAccepted?: true;
   operatorCorrection?: true;
   id: string;
   rule: string;
@@ -260,6 +294,7 @@ export interface RuleView {
   roleId: string | null;
   fixRound: boolean;
   stageId: string;
+  decisionAuthor?: DecisionAuthor;
   importSource?: Pick<ImportRuleSource, "candidate" | "occurrences" | "engine" | "sha256" | "importId">;
   /** Left within the last day, as the server read it. */
   fresh: boolean;
@@ -276,10 +311,12 @@ export interface RuleView {
   mergedFrom?: string[];
   movedFrom?: string;
   splitFrom?: string;
-  versions?: { id: string; rule: string; why: string; hints: RulePrivacyHint[]; createdAt: string; revisedBy?: RuleRevisionView }[];
+  versions?: { id: string; rule: string; why: string; hints: RulePrivacyHint[]; createdAt: string; decisionAuthor?: DecisionAuthor; revisedBy?: RuleRevisionView }[];
 }
 
 export interface ScopeView {
+  /** Only the curator projection needs this progress marker. */
+  curationCheckpoint?: RoleMemoryScopeRow["curationCheckpoint"];
   scope: string;
   kind: ScopeKind;
   roleId: string | null;
@@ -314,7 +351,7 @@ export interface StageLessonView {
 
 export interface CuratorPassView {
   id: string;
-  state: "claimed" | "launching" | "running" | "succeeded" | "failed";
+  state: "claimed" | "launching" | "running" | "partial" | "succeeded" | "failed";
   claimedAt: string;
   endedAt: string | null;
   failure: string | null;

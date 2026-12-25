@@ -6,12 +6,13 @@ import { memberInitials } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
-import { ActivityStore, activityStorePath } from "./store";
+import { ActivityStore, activityStorePath, LOCAL_HOST_KEY } from "./store";
 import { ActivityMemberForbidden, catalogProjectNames, type ActivityRequestViewer } from "./report";
 import { readActivitySettings } from "./settings";
-import { parseActivityDates, shiftDay, dateRangeDays, weekOfDay, type TokenPreset } from "./range";
+import { codexOutsideAccounts, codexOutsideWindow, localCodexDays, OUTSIDE_MIN_SHARE, OUTSIDE_MIN_TOKENS, utcDate, type CodexOutsideAccount, type CodexUsageReading } from "./codexOutside";
+import { parseActivityDates, shiftDay, dateRangeDays, TOKEN_PRESETS, weekOfDay, type TokenPreset } from "./range";
 import { accountKey, addTokens, emptyTokens, tokenTotal, type TokenCounts } from "./tokenUsage";
-import { countsFromRow, DAY, HOUR, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
+import { countsFromRow, dailyUsageCutoff, DAY, HOUR, LEGATUS_SEAT_ROW, SEAT_ADJUSTMENT, SUM_TOKENS, usageMeta, usageZones, type UsageMeta } from "./tokenStore";
 
 export const TOKEN_DIMENSIONS = ["kind", "model", "role", "project", "member", "account", "engine"] as const;
 export type TokenDimension = typeof TOKEN_DIMENSIONS[number];
@@ -27,7 +28,9 @@ export interface ActivityTokensResponse {
     members: Array<{ id: string; name: string | null; color: string | null; initials: string | null; self: boolean }> };
   coverage: { countedFrom: number | null; complete: boolean; pendingBytes: number; skippedOld: number; malformed: number; branchSkipped: number;
     engines: Array<{ engine: string; read: boolean }>; unrecorded: Array<"claude-compaction">; memberRule: "launch-chain";
-    daysZone?: { zone: string; before: string }; roundedHourEdges?: boolean };
+    daysZone?: { zone: string; before: string }; roundedHourEdges?: boolean;
+    /** Codex Cloud is never counted; Claude Cloud is from this moment. */
+    claudeCloudFrom: number | null };
   totals: TokenCounts;
   /** Per model AND tier AND kind, so clients can apply dated API prices without guessing. */
   costBasis: TokenCostBasis[];
@@ -35,6 +38,10 @@ export interface ActivityTokensResponse {
   /** Top 12 by total (500 with `top=all`), then one row keyed "other". */
   list: TokenListRow[];
   previous?: { from: string; to: string; totals: TokenCounts; costBasis: TokenCostBasis[] };
+  /** Codex work outside this machine, estimated per account over the UTC days
+      `from`–`to`; part of no total, project or task. Null when no account total
+      was read, or the view is not one a whole account's figure belongs to. */
+  codexOutside: { from: string; to: string; minShare: number; minTokens: number; accounts: CodexOutsideAccount[] } | null;
 }
 interface Dependencies {
   now(): number;
@@ -45,6 +52,8 @@ interface Dependencies {
   projectNames(): Promise<ReadonlyMap<string, string>>;
   roster(): ActivityTokensResponse["member"]["members"];
   accounts(): ReadonlyMap<string, string>;
+  /** Each Codex account's daily total as currently held. Only the route reads accounts, so no other caller starts a CLI. */
+  codexUsage(): readonly CodexUsageReading[];
   measured?(query: "totals" | "series" | "list" | "previous", ms: number, plan: () => unknown,
     scheduling: { cpuMs: number; involuntarySwitches: number }): void;
 }
@@ -55,6 +64,7 @@ const production: Dependencies = {
   // Both engines label their main account the same, so each row names its engine.
   accounts: () => new Map([...listClaudeAccounts().map(a => [accountKey("claude", a.id), `Claude · ${a.label}`] as const),
     ...listCodexAccounts().map(a => [accountKey("codex", a.id), `Codex · ${a.label}`] as const)]),
+  codexUsage: () => [],
 };
 type CacheEntry = { key: string; body: ActivityTokensResponse; at: number };
 const shared = globalThis as typeof globalThis & { __delegatusActivityTokensCache?: Map<string, CacheEntry> };
@@ -66,6 +76,23 @@ const LIST_ALL_LIMIT = 500;
 const CACHE_TTL_MS = 60_000;
 const safeValue = (v: string | null) => v && v.length <= 300 && !/[\p{Cc}]/u.test(v) ? v : null;
 const sqlString = (v: string) => `'${v.replaceAll("'", "''")}'`;
+// Older seat records store both kinds of manager as orchestrator. The service
+// project distinguishes them even after the conversation has been retired.
+const usageRole = `CASE WHEN ${LEGATUS_SEAT_ROW} THEN 'legatus' ELSE role END`;
+
+// Keep the daily summary fast path. Transfer just the indexed service-seat
+// counts between the two roles, including for days written by older versions.
+function roleSummary(where: string, bucket?: "week" | "day") {
+  const period = bucket ? `${bucket} AS bucket,` : "";
+  return `SELECT ${period} key AS ${bucket ? "key" : "group_key"}, ${SUM_TOKENS} FROM (
+    SELECT day, week, key, requests, input, cache_read, cache_write, cache_write_1h, output, reasoning
+      FROM usage_summaries WHERE ${where} AND dimension = 'role'
+    UNION ALL
+    SELECT day, week, adjustment.key, ${SEAT_ADJUSTMENT}
+      FROM usage_days CROSS JOIN (SELECT 'orchestrator' AS key, -1 AS sign UNION ALL SELECT 'legatus', 1) adjustment
+      WHERE ${where} AND ${LEGATUS_SEAT_ROW}
+  ) GROUP BY ${bucket ? "bucket, " : ""}key HAVING SUM(requests) > 0`;
+}
 type CountRow = { requests: number; input: number; cache_read: number; cache_write: number; cache_write_1h: number; output: number; reasoning: number };
 type BasisRow = CountRow & { model: string; tier: string; engine: string; key?: string; bucket?: string | number };
 const basis = (r: BasisRow): TokenCostBasis => ({ model: r.model, tier: r.tier, engine: r.engine, counts: countsFromRow(r) });
@@ -95,22 +122,35 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
   for (const dimension of ["role", "model", "account", "engine"] as const) {
     const value = safeValue(search.get(dimension)); if (value) filters[dimension] = value;
   }
+  /* A whole account's total belongs to the owner's view of everything: it
+     names no project, member, role or model to narrow it to. */
+  const accountWide = canChoose && !viewer.workspaceProjects && !scoped && (!member || member === "all") && !filters.role && !filters.model
+    && (!filters.engine || filters.engine === "codex") && (!filters.account || filters.account.startsWith("codex:"));
+  const readings = accountWide ? deps.codexUsage() : [];
   const file = deps.file();
   const store = ActivityStore.openReadOnly(file);
   try {
     // A single WAL snapshot binds the metadata version to all three queries.
     store?.db.exec("BEGIN");
     const meta = store ? usageMeta(store.db) : null;
+    // Detail and summary expiry run in separate bounded batches. Readers
+    // must use the same boundary while either table still has expired rows.
+    const cutoff = meta && store ? dailyUsageCutoff(store.db, now, meta) : "";
     const storeId = store?.db.query<{ store_id: string }, []>("SELECT store_id FROM activity_meta WHERE singleton=1").get()?.store_id ?? null;
-    const key = JSON.stringify([file, storeId, meta, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
-      search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects]);
+    const key = JSON.stringify([file, storeId, meta, cutoff, range.from, range.to, range.tz, range.preset, bucket, stack, list, filters, scoped, member,
+      search.get("compare") === "previous", listLimit, aliases, canChoose, viewer.memberId, viewer.workspaceProjects,
+      readings.length ? [utcDate(now), readings.map(reading => [reading.key, reading.name, reading.stamp])] : null]);
     const cached = cache.get(key);
     if (cached && now - cached.at >= 0 && now - cached.at < CACHE_TTL_MS) {
       cache.delete(key); cache.set(key, cached);
       return structuredClone(cached.body);
     }
     const projectExpression = (column: string) => Object.keys(aliases).length ? `CASE ${column} ${Object.keys(aliases).sort().map(from => `WHEN ${sqlString(from)} THEN ${sqlString(deps.canonical(from))}`).join(" ")} ELSE COALESCE(${column}, '') END` : `COALESCE(${column}, '')`;
-    const dimension = (dim: TokenDimension) => dim === "kind" ? "'all'" : dim === "project" ? projectExpression("project") : dim;
+    const dimension = (dim: TokenDimension) => {
+      if (dim === "role") return usageRole;
+      if (dim === "project") return projectExpression("project");
+      return dim === "kind" ? "'all'" : dim;
+    };
     const summaryRead=!viewer.workspaceProjects&&!hourlyAvailable&&!scoped&&(!member||member==="all")&&Object.keys(filters).length===0;
     const query = <T>(name: "totals" | "series" | "list" | "previous", sql: string, bindings: SQLQueryBindings[]): T[] => {
       const cpu=deps.measured?process.cpuUsage():null;
@@ -132,7 +172,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         const days = dateRangeDays({ from, to }, range.tz);
         clauses.push("hour >= ? AND hour < ?"); binds.push(Math.floor(days[0]!.start / HOUR), Math.ceil(days.at(-1)!.end / HOUR));
       } else {
-        clauses.push("day >= ? AND day <= ?"); binds.push(from, to);
+        clauses.push("day >= ? AND day <= ?"); binds.push(from < cutoff ? cutoff : from, to);
         const zones=meta?usageZones(meta):[range.tz];
         const zoneTerms: string[] = [];
         for (const zone of zones) {
@@ -157,7 +197,10 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         binds.push(JSON.stringify(filter.allowed));
       }
       if (member && member !== "all") { clauses.push("member = ?"); binds.push(member); }
-      for (const [field, value] of Object.entries(filters)) { clauses.push(`${field} = ?`); binds.push(value); }
+      for (const [field, value] of Object.entries(filters)) {
+        clauses.push(`${field === "role" ? usageRole : field} = ?`);
+        binds.push(value);
+      }
       return { sql: clauses.join(" AND "), binds };
     };
     const totalsRead = (from: string, to: string, name: "totals" | "previous") => {
@@ -185,7 +228,10 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         :summaryRead?`SELECT ${listExpression} AS group_key,${SUM_TOKENS} FROM usage_summaries WHERE ${w.sql}
         AND dimension=${sqlString(list)} GROUP BY group_key`:`SELECT ${listExpression} AS group_key, ${SUM_TOKENS} FROM ${listSource}
         ${listRollup?"":`WHERE ${w.sql}`} GROUP BY group_key`;
-      const rows = query<CountRow & { group_key: string }>("list",listSQL,w.binds);
+      type ListRow = CountRow & { group_key: string };
+      const rows = summaryRead && list === "role"
+        ? query<ListRow>("list", roleSummary(w.sql), [...w.binds, ...w.binds])
+        : query<ListRow>("list", listSQL, w.binds);
       for (const row of rows) listRows.push({ key: row.group_key, name: null, counts: countsFromRow(row) });
       listRows.sort((a, b) => tokenTotal(b.counts) - tokenTotal(a.counts) || a.key.localeCompare(b.key));
       const hours = bucket === "hour";
@@ -201,7 +247,10 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
         FROM usage_summaries WHERE ${seriesWhere.sql} AND dimension=${sqlString(stack==="kind"?"all":stack)} GROUP BY bucket,${seriesExpression}`
         :`SELECT ${bucketSQL} AS bucket, ${dimension(stack)} AS key, ${SUM_TOKENS}
         FROM ${source} ${rollup ? "" : `WHERE ${seriesWhere.sql}`} GROUP BY bucket${stack === "kind" ? "" : ", key"}`;
-      const series = query<CountRow & { bucket: string | number; key: string }>("series",seriesSQL,seriesWhere.binds);
+      type SeriesRow = CountRow & { bucket: string | number; key: string };
+      const series = seriesSummary && stack === "role"
+        ? query<SeriesRow>("series", roleSummary(seriesWhere.sql, bucket), [...seriesWhere.binds, ...seriesWhere.binds])
+        : query<SeriesRow>("series", seriesSQL, seriesWhere.binds);
       const ranks = new Map<string, number>();
       for (const row of series) ranks.set(row.key, (ranks.get(row.key) ?? 0) + tokenTotal(countsFromRow(row)));
       const leaders = new Set([...ranks].sort((a,b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 12).map(([key]) => key));
@@ -228,6 +277,19 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
       const to = shiftDay(range.from, -1), from = shiftDay(to, 1 - range.days.length);
       const costBasis = totalsRead(from, to, "previous"); return { from, to, totals: sum(costBasis), costBasis };
     })() : undefined;
+    const codexOutside = ((): ActivityTokensResponse["codexOutside"] => {
+      if (!store || !meta || !readings.some(reading => reading.days)) return null;
+      /* The provider's days are UTC: a preset counts back from the UTC date, whatever
+         day the page's zone is on. Dates picked by hand are read as UTC dates. */
+      const today = utcDate(now);
+      const asked = range.preset ? { from: shiftDay(today, 1 - TOKEN_PRESETS[range.preset]), to: today } : { from: range.from, to: range.to };
+      const window = codexOutsideWindow({ ...asked, now, countedFrom: meta.counted_from,
+        readUntil: store.hostState(LOCAL_HOST_KEY)?.coveredUntil ?? null });
+      if (!window) return null;
+      const accounts = codexOutsideAccounts(readings, localCodexDays(store.db, window), window)
+        .filter(account => !filters.account || account.keys.includes(filters.account));
+      return accounts.some(account => account.days) ? { ...window, minShare: OUTSIDE_MIN_SHARE, minTokens: OUTSIDE_MIN_TOKENS, accounts } : null;
+    })();
     // Release the WAL snapshot before resolving asynchronous display decoration.
     store?.db.exec("COMMIT");
     const names = await deps.projectNames();
@@ -237,7 +299,7 @@ export async function activityTokensResponse(search: URLSearchParams, viewer: Ac
     const body: ActivityTokensResponse = { generatedAt: now, params: { from: range.from, to: range.to, preset: range.preset, tz: range.tz, bucket, stack, list, filters },
       scope: scoped ? { project: scoped, name: names.get(scoped) ?? null } : null,
       member: { selection: member && member !== "all" ? "member" : "all", memberId: member && member !== "all" ? member : null, canChoose, members: roster },
-      coverage: coverage(meta, range.from, range.tz), totals, costBasis, series, list: selected, ...(previous ? { previous } : {}) };
+      coverage: coverage(meta, range.from, range.tz), totals, costBasis, series, list: selected, ...(previous ? { previous } : {}), codexOutside };
     cache.set(key, { key, body: structuredClone(body), at: now });
     while (cache.size > CACHE_LIMIT) cache.delete(cache.keys().next().value!);
     return body;
@@ -249,7 +311,7 @@ function coverage(meta: UsageMeta | null, from: string, tz: string): ActivityTok
   return { countedFrom: meta?.counted_from ?? null, complete: meta?.complete === 1, pendingBytes: meta?.pending_bytes ?? 0,
     skippedOld: meta?.skipped_old ?? 0, malformed: meta?.malformed ?? 0, branchSkipped: meta?.branch_skipped ?? 0,
     engines: ["claude", "codex", "copilot", "openclaw"].map(engine => ({ engine, read: engine === "claude" || engine === "codex" })),
-    unrecorded: ["claude-compaction"], memberRule: "launch-chain",
+    unrecorded: ["claude-compaction"], memberRule: "launch-chain", claudeCloudFrom: meta?.claude_cloud_from ?? null,
     ...(meta?.zone_since && from < meta.zone_since ? { daysZone: { zone: meta.previous_zone ?? meta.zone, before: meta.zone_since } }
       : meta && meta.zone !== tz ? { daysZone: { zone: meta.zone, before: "9999-12-31" } } : {}),
     ...(dateRangeDays({ from: "2026-01-01", to: "2026-01-01" }, tz)[0]!.start % HOUR ? { roundedHourEdges: true } : {}) };

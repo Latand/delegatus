@@ -484,6 +484,27 @@ test.skipIf(process.platform !== "linux")("recorder death ends its original supe
 }, 45_000);
 
 
+// Review regression: Bun's node:child_process reports neither a code nor a
+// signal for an unnamed real-time signal. The portable supervisor keeps the
+// kernel status, and the receipt tells the signal apart from an explicit 162.
+for (const [shape, body, commandExit, commandSignal] of [
+  ["real-time signal 34", "process.kill(process.pid, 34);", null, "SIG34"],
+  ["explicit exit 162", "process.exit(162);", 162, null],
+] as const) test.skipIf(process.platform !== "linux")(`a recorded portable command's ${shape} closes with status 162 and a confirmed receipt`, async () => {
+  const f = fixture(), env = portableEnvironment(f);
+  const script = path.join(f.root, "command.ts"), declaration = path.join(f.root, "manifest.json");
+  fs.writeFileSync(script, `import fs from "node:fs";fs.appendFileSync(import.meta.dir+"/executions","run\\n");${body}`);
+  writeEnvelope(declaration, await buildManifest({ executionEnvironment: {}, cwd: f.root, deadline: Date.now() + 30_000,
+    executionMs: 30_000, selection: ["signalled-command"], configurationDigest: digest({ fixture: shape }),
+    roots: [{ directory: f.root, purpose: "evidence" }], inputs: [{ root: f.root, file: "command.ts" }],
+    outputs: [{ root: f.root, file: "late.patch" }], completion: { root: f.root, file: "complete.json" } }));
+  const recording = background(["--record", f.log, "--manifest", declaration, "--", process.execPath, script], env, f.root);
+  expect(await recording.closed, JSON.stringify(recording.output())).toBe(162);
+  const terminal = terminalSchema.parse(readEnvelope(path.join(f.dir, "result.json")));
+  expect(terminal.report).toMatchObject({ kind: "portable", phase: "close", commandExit, commandSignal, cleanup: "confirmed" });
+  expect(fs.readFileSync(path.join(f.root, "executions"), "utf8")).toBe("run\n");
+}, 45_000);
+
 test("closed queue observations round-trip independently of execution budgets", () => {
   const f = fixture();
   const env = { NODE_ENV: "test" as const, LLV_CPU_WAIT_ROOTS: "[]", LLV_RECORDED_CHECK_WAIT_ROOT: f.root };
@@ -574,5 +595,95 @@ test.each(["unchanged", "nested", "retargeted"])("review: launch TMPDIR alias %s
     expect(started).toBe(false);
     expect(fs.existsSync(marker)).toBe(false);
     for (const entry of [f.log, f.dir, path.join(f.root, ".gate-runs")]) expect(fs.existsSync(entry)).toBe(false);
+  }
+}, 30_000);
+
+// Review remarks left on the closed recorded-check recovery change, checked
+// against the code that main actually ships.
+const lockHolder = (f: ReturnType<typeof fixture>) => {
+  const lock = spawn("/bin/bash", ["-c", 'exec 9>"$1"; /usr/bin/flock 9; echo ready; read -r release', "holder", path.join(f.root, "llv-heavy-gate.slot1.lock")], { stdio: ["pipe", "pipe", "ignore"] });
+  children.push(lock);
+  return { lock, closed: once(lock, "close"), ready: once(lock.stdout!, "data") };
+};
+const waitAnswer = async (args: { runId?: string; log?: string }, binding: ReturnType<typeof bindGateCheckRoot>) =>
+  runGateCheckTool({ ...args, reason: "recorded check" }, binding, new AbortController().signal);
+
+test.skipIf(process.platform !== "linux")("a queued run whose log is deleted still returns its published exit through both wait forms", async () => {
+  const f = fixture(), env = portableEnvironment(f);
+  const holder = lockHolder(f); await holder.ready;
+  const recording = background(["--record", f.log, "/bin/bash", "-c", 'printf "done\\n"; exit 37'], env);
+  await recording.ticketReady;
+  const runId = recording.output().stdout.match(/runId=([a-f0-9]{64})/)?.[1];
+  expect(runId).toHaveLength(64);
+  await observe(f.dir, () => fs.existsSync(path.join(f.dir, "queued")));
+  // One wait is held through CPU admission; the log disappears before the
+  // verdict is published, which must not turn that verdict into unknown.
+  const held = waitAnswer({ runId }, bindGateCheckRoot(f.root));
+  fs.unlinkSync(f.log);
+  holder.lock.stdin!.end("release\n"); await holder.closed;
+  expect(await recording.closed).toBe(37);
+  const answers = [await held, await waitAnswer({ runId }, bindGateCheckRoot(f.root)), await waitAnswer({ log: f.log }, bindGateCheckRoot(f.root))];
+  for (const answer of answers) {
+    expect(answer.success).toBe(true);
+    expect(JSON.parse(answer.contentItems[0].text)).toMatchObject({ terminal: true, code: 37, state: "finished exit=37", tail: "" });
+  }
+  const resumed = cli(f.log, "0", env);
+  expect(resumed.status).toBe(37);
+  expect(resumed.stdout).toBe('gate-slot: finished exit=37 | tail=""\n');
+}, 30_000);
+
+test("a missing log never invents a verdict, and a replaced log is still refused", async () => {
+  const f = fixture(); ticket(f, "output\n");
+  fs.writeFileSync(path.join(f.dir, "owner.json"), JSON.stringify({ pid: 1, startIdentity: "ended", bootEpoch: "old" }));
+  fs.unlinkSync(f.log);
+  await expect(waitForGate(f.log)).rejects.toThrow("ownership unavailable");
+  const live = fixture(); ticket(live, "gate-slot: Waiting for a heavy command slot\n");
+  fs.unlinkSync(live.log);
+  expect(await waitForGate(live.log, 1)).toEqual({ state: "queued position=pending reason=admission starting", code: 124, tail: "" });
+  const other = path.join(f.root, "other.log"); fs.writeFileSync(other, "foreign\n");
+  fs.symlinkSync(other, f.log); complete(f.dir, 0);
+  await expect(waitForGate(f.log)).rejects.toThrow();
+  fs.unlinkSync(f.log); fs.linkSync(other, f.log);
+  await expect(waitForGate(f.log)).rejects.toThrow("invalid gate log");
+});
+
+test.skipIf(process.platform !== "linux")("an absolute-log wait needs no run index, so a recording without one keeps its verdict", async () => {
+  const f = fixture(), env = portableEnvironment(f);
+  const recording = background(["--record", f.log, "/bin/bash", "-c", "exit 37"], env);
+  await recording.ticketReady;
+  const runId = recording.output().stdout.match(/runId=([a-f0-9]{64})/)?.[1];
+  expect(await recording.closed).toBe(37);
+  // A recording from before the index existed, or one whose index is gone.
+  fs.rmSync(path.join(f.root, ".gate-runs"), { recursive: true });
+  const byLog = await waitAnswer({ log: f.log }, bindGateCheckRoot(f.root));
+  expect(byLog.success).toBe(true);
+  expect(JSON.parse(byLog.contentItems[0].text)).toMatchObject({ terminal: true, code: 37 });
+  // The id form has nothing to resolve and refuses without a verdict.
+  const byId = await waitAnswer({ runId }, bindGateCheckRoot(f.root));
+  expect(byId.success).toBe(false);
+  expect(byId.contentItems[0].text).toStartWith("Check result unknown");
+}, 30_000);
+
+test.each(["alias", "plain"])("removed scratch under a %s launch root refuses both wait forms with the same root cause", async shape => {
+  if (process.platform !== "linux") return;
+  const f = fixture(), aliases = fixture();
+  const link = path.join(aliases.root, "launch-tmp");
+  fs.symlinkSync(f.root, link, "dir");
+  const launchRoot = shape === "alias" ? link : f.root;
+  const binding = bindGateCheckRoot(launchRoot);
+  const env = portableEnvironment(f);
+  Object.assign(env, { TMPDIR: launchRoot, LLV_GATE_RUNNER: "off" });
+  env[GATE_CHECK_LAUNCH_ROOT_ENV] = launchRoot;
+  const recording = background(["--record", f.log, "/bin/bash", "-c", "exit 37"], env);
+  await recording.ticketReady;
+  const runId = recording.output().stdout.match(/runId=([a-f0-9]{64})/)?.[1];
+  expect(await recording.closed).toBe(37);
+  // The ticket, exit and index all live in the scratch root and leave with it.
+  fs.rmSync(f.root, { recursive: true });
+  for (const args of [{ runId }, { log: f.log }, { log: path.join(link, "check.log") }]) {
+    const answer = await waitAnswer(args, binding);
+    expect(answer.success).toBe(false);
+    expect(answer.contentItems[0].text).toContain("stage temporary root identity changed");
+    expect(answer.contentItems[0].text).not.toContain("exit=");
   }
 }, 30_000);

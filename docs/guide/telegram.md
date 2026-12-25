@@ -17,11 +17,30 @@ server.
 
 - **Photos.** One photo or an album of up to ten (JPEG or PNG, each up to
   10 MB), with a caption for each image.
-- **Report files.** Up to 20 MB (Markdown, text, log, JSON, CSV, HTML, PDF or
-  an image).
+- **Report files.** Up to 20 MB (Markdown, text, log, JSON, CSV, HTML, PDF,
+  an image, Excel `.xlsx`, Word `.docx` or PowerPoint `.pptx`).
 - **Where files come from.** Only from the **Document folders** set on that
-  page, `handoff/` in your home by default. A text file holding a password or
-  a key is refused.
+  page, `handoff/` in your home by default. Text and Office files holding a
+  detected password or key require the owner's confirmation for that exact
+  file and destination. Office files are decompressed in memory and every
+  entry is scanned, including the text Office shows: runs joined across
+  formatting and XML indentation, with paragraphs, cells and comments kept
+  apart. Text Office does not show in the line (hidden text, either side of a
+  tracked change, field codes, phonetic guides, unselected compatibility
+  alternatives, text boxes) cannot split a shown token. Word imports through
+  `altChunk` or `aFChunk` are refused because their imported format is outside
+  the XML inspection. Word style-based hiding is checked conservatively, and
+  XML parts with more than 30,000 displayed-text pieces are refused before
+  alternative readings can monopolize the Viewer event loop.
+  Excel number-format literals and formula string literals are scanned as text.
+  Embedded Office files,
+  such as a chart's workbook, are opened and scanned the same way, up to two
+  levels deep. Inspection allows up to 4096 entries and 20 MB of expanded
+  content across all levels. An Office file that cannot be fully inspected
+  (encrypted, damaged, malformed XML, unsupported, carrying an archive
+  comment, offering more than six compatibility namespaces in one part, or
+  holding an embedded OLE object) is refused. Confirmation grants no standing
+  permission.
 - **Reports.** The orchestrator can send its reports to one of these chats.
   When the installation's owner replies to a report there, the reply goes to
   that project's orchestrator.
@@ -94,8 +113,14 @@ answers with.
   context keeps it saved as pending. An interrupted owner turn is retried once
   after startup.
 - When the service offers them, the card can create a new clone.
-- A published prototype review goes to the paired owner's private chat, where a
-  reply records the decision.
+- With a paired Celestia clone, Delegatus sends to allowlisted private chats
+  through Relay v1. Celestia currently accepts direct sends to the pairing
+  owner's private chat. If Relay returns `403 chat_not_allowed` for another
+  private chat, Delegatus records the refusal on that destination and can use
+  the connected receiving bot. An uncertain result keeps its original key.
+- A published prototype review goes to the paired owner's private chat.
+  Carousels can span several messages with up to ten frames each. Reply to any
+  part to record the decision. The last part links to the full review.
 - Reading the owner's group history through `relay_owner_history` stays behind
   the owner tools switch, off by default.
   With `action: "media"`, `chat`, `messageId` and your evidence `directory`,

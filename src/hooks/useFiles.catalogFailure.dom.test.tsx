@@ -116,3 +116,40 @@ test("failed hydration backs off instead of retrying at a flat 1s forever", asyn
   flushSync(() => { root.unmount(); });
   host.remove();
 }, 10_000);
+
+function WarningProbe() {
+  const data = useFiles();
+  return <div>{JSON.stringify({ loaded: data.loaded, warning: data.scanWarning ?? null })}</div>;
+}
+
+test("a scanner cap warning is published from 200 and 304 answers and clears on recovery", async () => {
+  const answers: Array<{ status: number; warning?: string }> = [
+    { status: 200, warning: "memory-cap" },
+    { status: 304, warning: "time-cap" },
+    { status: 304, warning: "unrecognized-warning-text" },
+    { status: 304 },
+  ];
+  let calls = 0;
+  globalThis.fetch = mock(async () => {
+    const answer = answers[Math.min(calls++, answers.length - 1)]!;
+    const headers: Record<string, string> = { ETag: '"one"', ...(answer.warning ? { "x-llv-files-warning": answer.warning } : {}) };
+    return answer.status === 304
+      ? new Response(null, { status: 304, headers })
+      : new Response(JSON.stringify({ files: [{ path: "/sessions/a.jsonl" }] }), { headers });
+  }) as unknown as typeof fetch;
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  flushSync(() => { root.render(<WarningProbe />); });
+  await Bun.sleep(30);
+  expect(host.textContent).toBe(JSON.stringify({ loaded: true, warning: "memory-cap" }));
+  for (const expected of ["time-cap", null, null]) {
+    flushSync(() => { window.dispatchEvent(new Event(FILES_CHANGED_EVENT)); });
+    await Bun.sleep(30);
+    expect(host.textContent).toBe(JSON.stringify({ loaded: true, warning: expected }));
+  }
+
+  flushSync(() => { root.unmount(); });
+  host.remove();
+});

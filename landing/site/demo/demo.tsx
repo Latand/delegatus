@@ -2,7 +2,7 @@ import "./frameSession";
 
 import { createRoot } from "react-dom/client";
 
-import { predictedRules } from "@/components/roleMemory/LearnedRules";
+import { pressedView, rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { Viewer } from "@/components/Viewer";
 import { reportCardRefs } from "@/lib/bridge/reportCardRefs";
 import { setLocale, translate, type MessageKey } from "@/lib/i18n";
@@ -131,9 +131,9 @@ function offScript(conversationId: unknown, text: string, atMs: number) {
   setTimeout(() => {
     aside.reply = toSeat && step === 0
       ? L("This demo plays a script, so I can't run that one. Send the request waiting in the composer and I'll show you the rest.",
-        "Це демо грає за сценарієм, тож цього я не виконаю. Надішли запит, що чекає в полі вводу, і я покажу решту.")
+        "Це демо грає за сценарієм, тож цього я не виконаю. Надішліть запит, що чекає в полі вводу, і я покажу решту.")
       : L("This demo plays a script, so I can't act on that here. Install Delegatus and I will.",
-        "Це демо грає за сценарієм, тож тут я цього не виконаю. Встанови Delegatus, і виконаю.");
+        "Це демо грає за сценарієм, тож тут я цього не виконаю. Встановіть Delegatus, і виконаю.");
     refresh();
     if (toSeat && step === 0) setTimeout(() => prefill(true), 400);
   }, FIRST_REPLY_MS);
@@ -450,11 +450,11 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (action === "revert-pass") {
         rules = { ...rules, curation: rules.curation && { ...rules.curation, passes: rules.curation.passes.map((pass) => (pass.id === ruleId ? { ...pass, revertedAt: new Date().toISOString() } : pass)) } };
       } else if ((action === "delete" || action === "restore" || action === "revert") && typeof ruleId === "string") {
-        rules = predictedRules(rules, action, ruleId);
+        rules = pressedView(rules, action, ruleId, new Date().toISOString());
       }
-      return json(rules);
+      return json({ rule: { id: ruleId } });
     }
-    return json(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project"), enabled: true, scopes: [] });
+    return rolePanelAnswer(url.searchParams.get("project") === PROJECT ? rules : { project: url.searchParams.get("project") ?? "", enabled: true, scopes: [] }, url.href);
   }
   if (path === "/api/tts/backend") return json({ error: "no speech in the demo" }, 503);
   if (path === "/api/transcribe/token") return json({ error: "no speech in the demo" }, 503);
@@ -825,8 +825,11 @@ async function showDecisions(panel: HTMLElement) {
   headToTop(details.querySelector("summary")!, 6);
   if (PHONE) fitSheet(scroller(details)!);
 }
-/** The learned rules window from the board's ⋯ (on the phone, the menu's project rules), on All rules with one role chosen. */
-async function openRules(role: string, expand: string | null): Promise<HTMLElement> {
+/** The level rows the window's list offers, by scope. */
+const EVERY_ORCHESTRATOR = "role:*:orchestrator";
+const PROJECT_LEVEL = `project:${PROJECT}`;
+/** The learned rules window from the board's ⋯ (on the phone, the menu's project rules), on one level of the list, with one rule expanded. */
+async function openRules(level: string, expand: string | null): Promise<HTMLElement> {
   if (PHONE) {
     await press(() => shown('[data-mobile2-open="menu"]'));
     await press(() => shown('[data-mobile2-menu-row="rules"]'));
@@ -836,8 +839,8 @@ async function openRules(role: string, expand: string | null): Promise<HTMLEleme
     await press(() => shown("[data-bar-more-menu] [data-learned-rules-open]"));
   }
   const rulesWindow = await waitFor(() => document.querySelector<HTMLElement>("[data-rules-window]"));
-  await press(() => [...rulesWindow.querySelectorAll<HTMLElement>("nav button")].find((button) => button.textContent === label("memoryProfile.allRules")));
-  await press(() => rulesWindow.querySelector<HTMLElement>(`[data-rules-role="${role}"]`));
+  /* A row stays held until the rules arrive; a press on it before then does nothing. */
+  await press(() => [...rulesWindow.querySelectorAll<HTMLButtonElement>("[data-profile-level]")].find((row) => row.getAttribute("data-profile-level") === level && !row.disabled));
   if (expand) await press(() => rulesWindow.querySelector<HTMLElement>(`[data-learned-rule="${expand}"] button[aria-expanded]`));
   /* The window's close control took the focus when it opened; a picture needs no ring on it. */
   (document.activeElement as HTMLElement | null)?.blur();
@@ -883,7 +886,7 @@ async function navigateView(view: string) {
     if (view === "autonomy") settleAutonomy(await openSeatTick());
     if (view === "decisions") await showDecisions(await openSeatTick());
     if (view === "rules") {
-      const rulesWindow = await openRules("orchestrator", RULE_IDS.O1);
+      const rulesWindow = await openRules(EVERY_ORCHESTRATOR, RULE_IDS.O1);
       const box = scroller(rulesWindow.querySelector(`[data-learned-rule="${RULE_IDS.O1}"]`)!);
       if (box) {
         /* The opened rule grows over a few frames; the lines are judged once the window has stopped growing. */
@@ -896,15 +899,17 @@ async function navigateView(view: string) {
       }
     }
     if (view === "curator") {
-      const rulesWindow = await openRules("builder", null);
+      const rulesWindow = await openRules(PROJECT_LEVEL, null);
       rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
       await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+      /* What left the level is read once its list is opened. */
+      await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
       headToTop(rulesWindow.querySelector('[data-rules-section="project"]')!, 6);
     }
     /* The phone has no limit history; its frame shows the cards instead. */
     if (view === "spend" || view === "history") {
       await press(() => shown('[data-phone-kanban-tab="assigned"]'));
-      await waitFor(() => shown('[data-spend="t-refunds"] .scale'));
+      await waitFor(() => shown('[data-spend="t-refunds"] .spend-n'));
     }
     if (view === "task") scrollToTop(await waitFor(() => document.querySelector("[data-phone-task-spend]")));
     return;
@@ -942,18 +947,20 @@ async function navigateView(view: string) {
   }
   if (view === "fold") return;
   if (view === "rules") {
-    await openRules("orchestrator", RULE_IDS.O1);
+    await openRules(EVERY_ORCHESTRATOR, RULE_IDS.O1);
     return;
   }
   if (view === "curator") {
-    /* The builder's rule the curator rewrote from two, the passes with their undo, and what it archived. */
-    const rulesWindow = await openRules("builder", RULE_IDS.B1);
+    /* The curator's passes with their undo, and what it archived from the project's rules. */
+    const rulesWindow = await openRules(PROJECT_LEVEL, null);
     rulesWindow.querySelector<HTMLDetailsElement>("details[data-curation-history]")!.open = true;
     await press(() => rulesWindow.querySelector<HTMLElement>('[data-rules-history="project"][aria-expanded="false"]'));
+    /* What left the level is read once its list is opened. */
+    await waitFor(() => rulesWindow.querySelector("[data-left-rule]"));
     return;
   }
   if (view === "spend") {
-    await waitFor(() => document.querySelector('[data-spend="t-refunds"] .scale'));
+    await waitFor(() => document.querySelector('[data-spend="t-refunds"] .spend-n'));
     return;
   }
   if (view === "task") {
@@ -970,7 +977,8 @@ async function navigateView(view: string) {
   if (view === "history") {
     const name = label("burndown.openAria", { engine: "Claude" });
     await press(() => byLabel(name));
-    const chart = await waitFor(() => document.querySelector<HTMLElement>(`[role="dialog"][aria-label="${CSS.escape(name)}"]`));
+    /* The chart names its account ("Claude · Main"), which the footer's opener does not. */
+    const chart = await waitFor(() => document.querySelector<HTMLElement>('[role="dialog"][data-burndown-dialog]'));
     await waitFor(() => chart.querySelector("svg path"));
     const rail = document.querySelector<HTMLElement>(`nav[aria-label="${CSS.escape(label("rail.projects"))}"]`);
     if (rail) {

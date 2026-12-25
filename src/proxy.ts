@@ -2,14 +2,17 @@ import { NextResponse } from "next/server";
 import type { NextRequest } from "next/server";
 
 import { tokensMatch } from "@/lib/authToken";
-import { isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
+import { isNativeFormMediaRead, isOAuthEndpoint, isTeamAuthPage, teamGate, teamPerimeter } from "@/lib/team/gate";
 import { statePath } from "@/lib/configDir";
 import { activeRestartGate } from "@/lib/selfUpdate/restartGate";
-import { rejectForeignHost } from "@/lib/sameOrigin";
+import { rejectCrossOrigin, rejectForeignHost } from "@/lib/sameOrigin";
 import { admitsMcpHttpAccess } from "@/lib/mcp/httpAccess";
+import { isAlertRouteRequest } from "@/lib/telegram/bot/alertRoute";
+import { DIAGRAM_FRAME_BASE } from "@/diagram-frame/protocol";
 
 const AUTH_COOKIE = "llv_auth";
 const FRAME_PREFIX = "/api/artifact/frame/";
+const DIAGRAM_FRAME_PREFIX = DIAGRAM_FRAME_BASE;
 const PEER_ROOT = "/api/peer";
 const isPeerRoute = (pathname: string) => pathname === PEER_ROOT || pathname.startsWith(`${PEER_ROOT}/`);
 const COOKIE_MAX_AGE_SECONDS = 2_592_000;
@@ -72,23 +75,59 @@ export function proxy(request: NextRequest): NextResponse {
   // signed frames. Credentials never authorize an attacker-chosen DNS name.
   const foreignHost = rejectForeignHost(request);
   if (foreignHost) return foreignHost;
+  // Enforce the shared write-origin rule for every API mutation, including
+  // handlers whose own authorization is a cookie or bearer token.
+  // The observer MCP endpoint is the one API route exempt: it is authorized
+  // by an OAuth bearer only, never a cookie, so a cross-site page gains
+  // nothing, and a browser-based MCP client calls it from its own origin.
+  if (request.nextUrl.pathname.startsWith("/api/") && !["GET", "HEAD", "OPTIONS"].includes(request.method) && !isOAuthEndpoint(request)) {
+    const crossOrigin = rejectCrossOrigin(request);
+    if (crossOrigin) return crossOrigin;
+  }
+  // The readiness route discloses only this process's public build revision.
+  // Its handler still requires the launcher's exact revision, and the normal
+  // host check above remains in force. Let it reach the handler even when an
+  // install key cannot be represented in an HTTP header.
+  if (request.nextUrl.pathname === "/api/ready") return NextResponse.next();
   // These assets previously bypassed the proxy matcher. Keep them loadable
   // without credentials, after checking Host like every other route.
   if (request.nextUrl.pathname.startsWith("/_next/static/") || request.nextUrl.pathname === "/favicon.ico") return NextResponse.next();
+  // The diagram render frame's renderer (docs/investigations/intelligent-ui.md,
+  // section 3). The sandboxed frame has an opaque origin and fetches it as an
+  // anonymous ES module, which is a CORS request: it carries no credential, so
+  // it is admitted like the build's other public files, and answers to any
+  // origin without allowing credentials.
+  if (request.nextUrl.pathname.startsWith(DIAGRAM_FRAME_PREFIX)) {
+    const response = NextResponse.next();
+    response.headers.set("Access-Control-Allow-Origin", "*");
+    response.headers.set("X-Content-Type-Options", "nosniff");
+    return response;
+  }
   const perimeter = perimeterCheck(request);
   if (perimeter.response) return perimeter.response;
-  if (isPeerRoute(request.nextUrl.pathname)) return handoffBlock(request) ?? NextResponse.next();
+  // The peer family and the host alert route carry their own guards, so the
+  // identity gate does not judge them; the restart handoff still does.
+  if (isPeerRoute(request.nextUrl.pathname) || isAlertRouteRequest(request)) return handoffBlock(request) ?? NextResponse.next();
   const gated = teamGate(request, { bearerAuthenticated: perimeter.bearer });
   if (gated) return gated;
   const held = handoffBlock(request);
   if (held) return held;
   const response = NextResponse.next();
   /* The sign-in and join pages are never framed: a page that asks a person
-     to approve something must not be drawn under someone else's. */
+     to approve something must not be drawn under someone else's. The OAuth
+     consent page sets the same headers on its own answers. */
   if (isTeamAuthPage(request.nextUrl.pathname)) {
     response.headers.set("X-Frame-Options", "DENY");
     response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
     response.headers.set("Referrer-Policy", "no-referrer");
+  }
+  /* The link confirmation grants another install access. Its own press has to
+     carry a real Origin, and under `no-referrer` the Fetch standard lets a
+     browser send "null", which the origin rule refuses. */
+  if (request.nextUrl.pathname === "/links/authorize") {
+    response.headers.set("X-Frame-Options", "DENY");
+    response.headers.set("Content-Security-Policy", "frame-ancestors 'none'");
+    response.headers.set("Referrer-Policy", "same-origin");
   }
   return response;
 }
@@ -102,6 +141,10 @@ function perimeterCheck(request: NextRequest): PerimeterResult {
     // and team cookies have no authority on this route family.
     return PASS;
   }
+  // A host's alert key is the whole credential of exactly this POST
+  // (src/lib/telegram/bot/alertRoute.ts); it opens no other path, and the
+  // access key or a member session opens nothing on this one.
+  if (isAlertRouteRequest(request)) return PASS;
   const token = process.env.LLV_TOKEN;
   if (!token) {
     return PASS;
@@ -111,7 +154,7 @@ function perimeterCheck(request: NextRequest): PerimeterResult {
   // subresource requests are cross-site and never carry the SameSite cookie.
   // The route authorizes each request by the signed directory scope in its
   // path, which only an authenticated meta read can mint (frameScope.ts).
-  if (request.nextUrl.pathname.startsWith(FRAME_PREFIX)) {
+  if (request.nextUrl.pathname.startsWith(FRAME_PREFIX) || isNativeFormMediaRead(request)) {
     return PASS;
   }
 

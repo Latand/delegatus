@@ -4,7 +4,14 @@ import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
-import { ImagePreviewStrip, useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
+import { useComposer, type UseComposerReturn } from "@/hooks/useComposer";
+import { uploadComposerFile } from "@/lib/client/composerUpload";
+import { attachmentMegabytes, MAX_INBOX_FILE_BYTES, STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { setLocale, translate } from "@/lib/i18n";
+import { failingUploads } from "@/test-helpers/composerUploads";
+
+import { WaitingPictures } from "./composer/WaitingPictures";
+import { useImageAttachments, type UseImageAttachmentsReturn } from "./imageAttachments";
 
 const dom = new Window({ url: "http://localhost/" });
 const G = globalThis as Record<string, unknown>;
@@ -81,7 +88,7 @@ function Harness({ acceptFiles = false }: { acceptFiles?: boolean }) {
   const attachments = useImageAttachments({ acceptFiles, onError: (message) => captured.errors.push(message) });
   /* eslint-disable-next-line react-hooks/immutability -- test harness exposing the hook return for assertions */
   captured.api = attachments;
-  return <ImagePreviewStrip attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />;
+  return <WaitingPictures phone attachments={attachments.attachments} onRemove={attachments.remove} onRetry={attachments.retry} onClearAll={attachments.clearAll} />;
 }
 
 function file(name: string): File {
@@ -142,7 +149,9 @@ test("a large recording shows progress, retains failure for retry, and submits o
     await waitFor(() => api().hasError);
     expect(statusesOf()).toEqual(["error"]);
     expect(api().files).toEqual([]);
-    expect(dom.document.querySelector('[role="status"]')?.getAttribute("aria-label")).toContain("retry");
+    /* In words, where a phone can read them. */
+    expect(dom.document.querySelector('[data-testid="attachment-errors"]')?.textContent)
+      .toBe("recording.ogg: Upload failed. Check the connection and retry.");
     flushSync(() => api().retry(api().attachments[0]!.id));
     const upload = { id: "a".repeat(32), bytes: 100 * 1024 * 1024, sha256: "b".repeat(64) };
     requests[1]!.responseText = JSON.stringify({ upload });
@@ -176,6 +185,67 @@ test("a large recording shows progress, retains failure for retry, and submits o
   } finally {
     if (saved === undefined) delete G.XMLHttpRequest;
     else G.XMLHttpRequest = saved;
+  }
+});
+
+/* The server answers an upload in English; the person reads their language. */
+test.each(["en", "uk"] as const)("[%s] a refused upload says why in the reader's language", async (locale) => {
+  setLocale(locale);
+  const uploads = failingUploads();
+  const answers: [number, string, string][] = [
+    [401, JSON.stringify({ error: "sign in required", code: "member_required" }), translate(locale, "attach.refusedSignIn")],
+    [403, JSON.stringify({ error: "workspace access denied", code: "workspace_forbidden" }), translate(locale, "attach.refusedAccess")],
+    [408, JSON.stringify({ error: "attachment upload failed" }), translate(locale, "attach.uploadInterrupted")],
+    [413, "<html>too large</html>", translate(locale, "attach.tooLarge", { max: attachmentMegabytes(MAX_INBOX_FILE_BYTES) })],
+    [503, JSON.stringify({ error: "upload staging is full; retry after older uploads expire" }), translate(locale, "attach.refusedUnavailable")],
+    [500, JSON.stringify({ error: "attachment upload failed; try attaching the file again" }), translate(locale, "attach.refusedUpload", { status: 500 })],
+  ];
+  try {
+    for (const [status, responseText, said] of answers) {
+      const request = uploadComposerFile(new dom.File(["synthetic"], "recording.ogg") as unknown as File, new AbortController().signal, () => {});
+      const held = uploads.requests.at(-1)!;
+      held.status = status;
+      held.responseText = responseText;
+      held.onload!();
+      await expect(request).rejects.toThrow(said);
+    }
+  } finally {
+    uploads.restore();
+    setLocale("en");
+  }
+});
+
+/* Dictation hands the draft to `composer.submit` itself, past the button. */
+test("the composer hands nothing to its owner while a file is uploading or has failed", async () => {
+  const uploads = failingUploads();
+  const sent: (string | undefined)[] = [];
+  const held: { composer: UseComposerReturn | null } = { composer: null };
+  function ComposerHarness() {
+    const composer = useComposer({ initialText: () => "see the recording", persistText() {}, submit: (text) => { sent.push(text); }, acceptFiles: true, uploadProject: "orbit api" });
+    /* eslint-disable-next-line react-hooks/immutability -- test harness exposing the hook return for assertions */
+    held.composer = composer;
+    return null;
+  }
+  try {
+    const host = dom.document.createElement("div");
+    const root = createRoot(host as unknown as Element);
+    flushSync(() => root.render(<ComposerHarness />));
+    roots.push(root);
+    const recording = new dom.File(["synthetic"], "recording.ogg", { type: "audio/ogg" });
+    Object.defineProperty(recording, "size", { value: STREAM_INBOX_FILE_BYTES + 1 });
+    flushSync(() => held.composer!.attachments.addFiles([recording as unknown as File]));
+    expect(uploads.requests[0]!.url).toBe("/api/composer-upload?project=orbit%20api");
+    await held.composer!.submit("spoken while uploading");
+    flushSync(() => uploads.requests[0]!.onerror!());
+    await waitFor(() => held.composer!.attachments.hasError);
+    expect(held.composer!.canSend).toBe(false);
+    await held.composer!.submit("spoken after the failure");
+    expect(sent).toEqual([]);
+    flushSync(() => held.composer!.attachments.remove(held.composer!.attachments.attachments[0]!.id));
+    await held.composer!.submit("spoken without it");
+    expect(sent).toEqual(["spoken without it"]);
+  } finally {
+    uploads.restore();
   }
 });
 
@@ -216,7 +286,7 @@ test("one failed read errors alone and blocks send until removed or retried; sib
   expect(api().images.map((image) => image.base64)).toEqual(["Z29vZA=="]);
   /* Retry re-reads only the failed slot; the good sibling is untouched. */
   flushSync(() => {
-    const retry = dom.document.querySelector('[data-status="error"] button[aria-label="Retry image 2"]') as unknown as HTMLButtonElement;
+    const retry = dom.document.querySelector('button[aria-label="Retry image 2"]') as unknown as HTMLButtonElement;
     retry.click();
   });
   expect(statusesOf()).toEqual(["ready", "reading"]);
@@ -242,27 +312,39 @@ test("removing a slot while it is still reading never resurrects it when the rea
   expect(api().images.map((image) => image.base64)).toEqual(["a2VlcA=="]);
 });
 
-test("clear-all appears at two or more slots and drops the whole tray", () => {
+test("clear-all stands beside the count and drops the whole tray", () => {
   mount();
-  flushSync(() => api().addFiles([file("one.png")]));
-  expect(dom.document.querySelector('button[aria-label="Remove all images"]')).toBeNull();
-  flushSync(() => api().addFiles([file("two.png")]));
+  flushSync(() => api().addFiles([file("one.png"), file("two.png")]));
   const clear = dom.document.querySelector('button[aria-label="Remove all images"]') as HTMLButtonElement | null;
   expect(clear).not.toBeNull();
   flushSync(() => clear!.click());
   expect(tiles()).toHaveLength(0);
 });
 
-test("the mobile tray is a bounded horizontal scroller that never widens the document", () => {
+test("a waiting picture carries its number and no control; it is removed in the viewer it opens", async () => {
   mount();
-  flushSync(() => api().addFiles([file("a.png"), file("b.png")]));
-  const tray = dom.document.querySelector('[data-testid="attachment-tray"]') as unknown as HTMLElement;
-  const className = tray.getAttribute("class") ?? "";
-  expect(className).toContain("overflow-x-auto");
-  expect(className).toContain("overscroll-x-contain");
-  expect(className).toContain("min-w-0");
-  expect(className).toContain("max-w-full");
-  /* Each remove control carries a persistent (non-hover) 44px inset hit area. */
-  const remove = dom.document.querySelector('button[aria-label="Remove image 1"]') as unknown as HTMLElement;
-  expect(remove.getAttribute("class") ?? "").toContain("before:-inset-2.5");
+  flushSync(() => api().addFiles([file("a.png"), file("b.png"), file("c.png")]));
+  for (const name of ["a.png", "b.png", "c.png"]) DeferredReader.take(name).resolve(`data:image/png;base64,${btoa(name)}`);
+  await waitFor(() => statusesOf().join() === "ready,ready,ready");
+  expect(tiles().map((tile) => tile.textContent)).toEqual(["1", "2", "3"]);
+  expect(tiles().some((tile) => tile.querySelector("button"))).toBe(false);
+
+  flushSync(() => (tiles()[1] as unknown as HTMLButtonElement).click());
+  const viewer = () => dom.document.querySelector(".viewer");
+  expect(viewer()!.querySelector(".viewer-at")!.textContent).toBe("2 / 3");
+  flushSync(() => (viewer()!.querySelector("[data-viewer-remove]") as unknown as HTMLButtonElement).click());
+  expect(api().attachments.map((attachment) => attachment.name)).toEqual(["a.png", "c.png"]);
+  expect(viewer()!.querySelector(".viewer-at")!.textContent).toBe("2 / 2");
+});
+
+test("a picture that could not be read opens nothing and is not among the viewer's", async () => {
+  mount();
+  flushSync(() => api().addFiles([file("bad.png"), file("good.png")]));
+  DeferredReader.take("bad.png").reject("broken image");
+  DeferredReader.take("good.png").resolve("data:image/png;base64,Z29vZA==");
+  await waitFor(() => statusesOf().join() === "error,ready");
+  expect((tiles()[0] as unknown as HTMLButtonElement).disabled).toBe(true);
+  flushSync(() => (tiles()[1] as unknown as HTMLButtonElement).click());
+  expect(dom.document.querySelectorAll(".viewer img")).toHaveLength(1);
+  expect(dom.document.querySelector('[data-testid="attachment-errors"]')!.textContent).toContain("1. ");
 });

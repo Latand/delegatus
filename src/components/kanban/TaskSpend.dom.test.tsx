@@ -3,15 +3,8 @@ import { Window } from "happy-dom";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 
+import { PRICE_TABLE_DATE } from "@/lib/activity/tokenPrices";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
-
-/*
- * Task limit spend on the card (docs/design/task-limit-spend.md §7.2): each
- * provider's engine mark and a four-cell scale with no digits, read for the
- * whole board in one request; the popover's estimates read as estimates (≈,
- * ≥, <1%, ±30%), a provider with no limit readings shows its tokens only, and
- * a member who is not the owner gets no account detail.
- */
 
 const dom = new Window({ url: "http://localhost/", width: 1440, height: 900 });
 Object.assign(globalThis, {
@@ -24,10 +17,18 @@ Object.assign(globalThis, {
   IS_REACT_ACT_ENVIRONMENT: true,
 });
 
-const account = (key: string, label: string, plan: string, weeklyPp: number | null, tokens: number, used: number | null, sessionPp: number | null = null): TaskSpendAccount =>
-  ({ key, label, plan, weeklyPp, tokens, week: used === null ? null : { usedPercent: used, taskPp: weeklyPp }, sessionPp });
-const provider = (engine: "claude" | "codex", accounts: TaskSpendAccount[], bound: TaskSpendProvider["bound"] = "approx", floor: TaskSpendProvider["floor"] = null): TaskSpendProvider =>
-  ({ engine, bound, floor, accounts, weeklyPp: accounts.reduce((sum, a) => sum + (a.weeklyPp ?? 0), 0), tokens: accounts.reduce((sum, a) => sum + a.tokens, 0) });
+const account = (key: string, label: string, plan: string | null, weeklyPp: number | null, tokens: number, used: number | null, sessionPp: number | null = null): TaskSpendAccount =>
+  ({ key, label, plan, planTier: null, weeklyPp, tokens, basis: weeklyPp === null ? null : "measured", range: weeklyPp === null ? null : { low: weeklyPp * 0.7, high: weeklyPp * 1.3 }, budget: null,
+    apiUsd: tokens / 10e6, apiPricedTokens: tokens, week: used === null ? null : { usedPercent: used, taskPp: weeklyPp }, sessionPp });
+const provider = (engine: "claude" | "codex", accounts: TaskSpendAccount[], bound: TaskSpendProvider["bound"] = "approx", floor: TaskSpendProvider["floor"] = null): TaskSpendProvider => {
+  const weeklyPp = accounts.reduce((sum, a) => sum + (a.weeklyPp ?? 0), 0);
+  const tokens = accounts.reduce((sum, a) => sum + a.tokens, 0);
+  return { engine, bound, floor, accounts, weeklyPp, tokens,
+    models: tokens ? [{ model: engine === "claude" ? "claude-opus-5-5" : "gpt-6.3-astra", tokens, apiUsd: tokens / 10e6, apiPricedTokens: tokens }] : [],
+    basis: bound === "tokens" ? null : "measured",
+    range: bound === "tokens" ? null : { low: weeklyPp * 0.7, high: weeklyPp * 1.3 }, budgets: [], outsideBudget: false,
+    apiUsd: tokens / 10e6, apiPricedTokens: tokens, unpricedModels: [], unpricedTokens: 0, issues: [] };
+};
 
 const TASKS: Record<string, TaskSpendSummary> = {
   two: { providers: [
@@ -35,18 +36,39 @@ const TASKS: Record<string, TaskSpendSummary> = {
     provider("codex", [account("codex:a", "A", "pro", 1.2, 24e6, 47), account("codex:b", "B", "pro", 0.4, 9e6, 22)]),
   ] },
   large: { providers: [
-    provider("claude", [account("claude:a", "A", "max", 12.4, 610e6, 66)], "floor", "before-counting"),
+    provider("claude", [account("claude:a", "A", "max", 12.4, 610e6, 66, 12)], "floor", "before-counting"),
     provider("codex", [account("codex:a", "A", "pro", 21.3, 402e6, 74), account("codex:d", "D", "pro", 12.9, 250e6, 40)]),
   ] },
   norate: { providers: [
-    provider("claude", [account("claude:c", "C", "max", null, 41e6, null)], "norate"),
+    { ...provider("claude", [account("unknown", "unknown", null, null, 41e6, null)], "tokens"), issues: ["planMissing"] },
     provider("codex", [account("codex:a", "A", "pro", 1, 21e6, 47)]),
   ] },
+  single: { providers: [provider("codex", [{ ...account("codex:a", "Workstation", "pro", 1.4, 45e6, 61), range: { low: 1, high: 1.8 }, budget: { low: 900, mid: 1600, high: 2300, grade: "inferred" } }])] },
   counting: { providers: [] },
-  /* Lower bounds just under a band's edge: the scale fills by the floored figure. */
-  floor46: { providers: [provider("claude", [account("claude:a", "A", "max", 4.6, 200e6, 50)], "floor", "before-counting")] },
-  floor146: { providers: [provider("claude", [account("claude:a", "A", "max", 14.6, 600e6, 60)], "floor", "before-counting")] },
-  long: { providers: [provider("claude", [account("claude:a", "Research workstation in the second office, shared by the whole data team on site", "max", 2, 90e6, 40)])] },
+  noFixedLimit: { providers: [
+    { ...provider("claude", [account("claude:enterprise", "C", "enterprise", null, 100e6, null)], "tokens"), issues: ["noFixedLimit"] },
+  ] },
+  unpriced: { providers: [
+    { ...provider("claude", [], "tokens"), tokens: 100e6, apiUsd: null, unpricedTokens: 100e6, unpricedModels: ["fixture-model"] },
+  ] },
+  partial: { providers: [
+    { ...provider("claude", [{ ...account("claude:history", "History", "max", 1.2, 200e6, null),
+      apiUsd: 10, apiPricedTokens: 100e6, basis: "plan", range: { low: 0.8, high: 2 },
+      budget: { low: 900, mid: 1600, high: 2300, grade: "measured" } }], "approx"),
+      models: [], tokens: 200e6, apiUsd: 10, apiPricedTokens: 100e6, weeklyPp: 1.2,
+      basis: "plan", range: { low: 0.8, high: 2 }, budgets: [{ low: 900, mid: 1600, high: 2300, grade: "measured" }],
+      unpricedTokens: 100e6, unpricedModels: ["fixture-model"], issues: ["historicalPriceCoverage"] },
+  ] },
+  models: { providers: [{
+    ...provider("codex", [], "tokens"), tokens: 5e6, apiUsd: 24, apiPricedTokens: 2e6,
+    unpricedTokens: 3e6, unpricedModels: ["preview", "gpt-6.3-astra"],
+    models: [
+      { model: "gpt-6.3-astra", tokens: 3e6, apiUsd: 24, apiPricedTokens: 2e6 },
+      { model: "preview", tokens: 2e6, apiUsd: null, apiPricedTokens: 0 },
+    ],
+  }] },
+  subcent: { providers: [provider("codex", [account("codex:a", "A", "pro", null, 1000, null)])] },
+  tiny: { providers: [provider("claude", [account("claude:a", "A", "max", 0.3, 17e6, null, 0.3)])] },
 };
 
 const previousFetch = globalThis.fetch;
@@ -70,7 +92,7 @@ globalThis.fetch = (async (input: RequestInfo | URL) => {
   return new Response("{}", { status: 404 });
 }) as unknown as typeof fetch;
 
-const { TaskSpendMarks, PhoneTaskSpend, spendCells } = await import("./TaskSpend");
+const { TaskSpendMarks, PhoneTaskSpend } = await import("./TaskSpend");
 const { resetTaskSpend, flushTaskSpend, pendingTaskSpendRefresh, setTaskSpendClock } = await import("./taskSpendSummaries");
 /* A clock that never fires: each read runs when a test flushes it. */
 setTaskSpendClock({ set: () => ({}), clear: () => {} });
@@ -117,8 +139,7 @@ async function mount(node: React.ReactNode): Promise<HTMLElement> {
 const spendCalls = () => calls.filter((url) => url.startsWith("/api/task-spend?")).map((url) => new URL(url, "http://localhost").searchParams.get("ids")!.split(","));
 
 const marks = (host: Element, id: string) => [...host.querySelectorAll(`[data-spend='${id}'] .spend-p`)].map((p) => [
-  p.getAttribute("data-engine"), p.getAttribute("data-kind"),
-  p.querySelector("svg.scale") ? p.querySelectorAll("svg.scale rect.on").length : null,
+  p.querySelector("[data-engine-mark]")?.getAttribute("data-engine-mark"), p.querySelector(".spend-n")?.textContent,
 ]);
 
 async function open(id: string): Promise<HTMLElement> {
@@ -129,27 +150,24 @@ async function open(id: string): Promise<HTMLElement> {
   return document.querySelector<HTMLElement>(`[data-spend-pop='${id}']`)!;
 }
 
-test("the scale fills by the figure the popover prints: none below 1 %, then 1–4, 5–14, 15–29, 30 and over", () => {
-  expect([0, 0.99, 1, 4.4, 4.6, 14.4, 14.6, 29.4, 29.6, 80].map(spendCells)).toEqual([0, 0, 1, 1, 2, 2, 3, 3, 4, 4]);
-});
-
-test("the board's cards ask once for every task, and each provider draws its mark and its scale with no digits", async () => {
+test("Claude and Codex show identical icon and token badges, alone and together", async () => {
   const host = await mount(<>
     <TaskSpendMarks taskId="two" interactive />
     <TaskSpendMarks taskId="large" interactive />
     <TaskSpendMarks taskId="norate" interactive />
     <TaskSpendMarks taskId="counting" interactive />
+    <TaskSpendMarks taskId="tiny" interactive />
+    <TaskSpendMarks taskId="single" interactive />
   </>);
-  expect(spendCalls()).toEqual([["two", "large", "norate", "counting"]]);
-  expect(marks(host, "two")).toEqual([["claude", "num", 1], ["codex", "num", 1]]);
-  expect(marks(host, "large")).toEqual([["claude", "floor", 2], ["codex", "num", 4]]);
-  expect(marks(host, "norate")).toEqual([["claude", "norate", null], ["codex", "num", 1]]);
-  /* Still being counted: nothing at all. */
+  expect(spendCalls()).toEqual([["two", "large", "norate", "counting", "tiny", "single"]]);
+  expect(marks(host, "tiny")).toEqual([["claude", "17m"]]);
+  expect(marks(host, "single")).toEqual([["codex", "45m"]]);
+  expect(marks(host, "two")).toEqual([["claude", "193m"], ["codex", "33m"]]);
+  expect(marks(host, "large")).toEqual([["claude", "610m"], ["codex", "652m"]]);
+  expect(marks(host, "norate")).toEqual([["claude", "41m"], ["codex", "21m"]]);
   expect(host.querySelector("[data-spend='counting']")).toBeNull();
-  for (const id of ["two", "large"]) expect(/\d/.test(host.querySelector(`[data-spend='${id}']`)!.textContent!)).toBe(false);
-  expect(host.querySelector("[data-spend='large'] .scale-floor")!.textContent).toBe("≥");
-  expect(host.querySelector("[data-spend='norate'] .spend-n")!.textContent).toBe("unknown");
-  expect(host.querySelector("[data-spend='large']")!.getAttribute("aria-label")).toBe("Limit spent: Claude at least 12% of the week, Codex about 34% of the week");
+  expect(host.querySelector(".scale")).toBeNull();
+  expect(host.querySelector("[data-spend='large']")!.getAttribute("aria-label")).toBe("Task usage: Claude 610m tokens, Codex 652m tokens");
   expect(host.querySelector("[data-spend='two']")!.getAttribute("role")).toBe("button");
 });
 
@@ -169,27 +187,18 @@ test("a card that mounts while a read is out is asked for after the settle delay
   expect(pendingTaskSpendRefresh()).toBe(250);
   await settle();
   expect(spendCalls()).toEqual([["two"], ["two", "large"]]);
-  expect(marks(host, "large")).toEqual([["claude", "floor", 2], ["codex", "num", 4]]);
+  expect(marks(host, "large")).toEqual([["claude", "610m"], ["codex", "652m"]]);
   /* Everything asked for: back to the slow beat. */
   expect(pendingTaskSpendRefresh()).toBe(45_000);
 });
 
-test("a lower bound's scale fills by its printed, floored figure", async () => {
-  const host = await mount(<><TaskSpendMarks taskId="floor46" interactive /><TaskSpendMarks taskId="floor146" interactive /></>);
-  expect(marks(host, "floor46")).toEqual([["claude", "floor", 1]]);
-  expect(marks(host, "floor146")).toEqual([["claude", "floor", 2]]);
-  expect((await open("floor46")).textContent).toContain("Claude ≥4%");
-  expect((await open("floor146")).textContent).toContain("Claude ≥14%");
-});
-
-test("an account's label is printed whole, with no title standing in for a cut", async () => {
-  await mount(<><TaskSpendMarks taskId="long" interactive /><PhoneTaskSpend taskId="long" headingClass="h" /></>);
-  const name = "Research workstation in the second office, shared by the whole data team on site · Max";
-  const pop = await open("long");
-  for (const label of [pop.querySelector(".meter-label")!, document.querySelector("[data-phone-task-spend='long'] .meter-label")!]) {
-    expect(label.textContent).toBe(name);
-    expect(label.hasAttribute("title")).toBe(false);
-  }
+test("partly priced tiers and unpriced models retain their tokens and never add a guessed amount", async () => {
+  await mount(<TaskSpendMarks taskId="models" interactive />);
+  const pop = await open("models");
+  expect(pop.querySelector(".pop-main")!.textContent).toBe("Codex 5m tokens · ≈$24.00 for priced tokens");
+  expect(pop.querySelector("[data-spend-model='gpt-6.3-astra']")!.textContent)
+    .toBe("GPT-6.3 Astra · 3m tokens · ≈$24.00 for priced tokens · No API price for 1m tokens");
+  expect(pop.querySelector("[data-spend-model='preview']")!.textContent).toBe("preview · 2m tokens · No API price");
 });
 
 test("a screen reader reaches the popover's lines: the open marks are described by the bubble", async () => {
@@ -200,7 +209,7 @@ test("a screen reader reaches the popover's lines: the open marks are described 
   const described = document.getElementById(trigger.getAttribute("aria-describedby")!)!;
   expect(described.getAttribute("role")).toBe("tooltip");
   const text = described.textContent!;
-  for (const line of ["A · Max", "B · Max", "A · Pro", "B · Pro", "week 53%", "Now 12% of A's 5-hour window", "±30%"]) expect(text).toContain(line);
+  for (const line of ["193m tokens", "33m tokens", "GPT-6.3 Astra", "Opus 5.5", "API prices"] ) expect(text).toContain(line);
   await act(async () => trigger.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
   expect(trigger.hasAttribute("aria-describedby")).toBe(false);
 });
@@ -224,42 +233,47 @@ test("a tap opens the popover and the next tap closes it: a touch pointer neithe
   expect(trigger.getAttribute("aria-expanded")).toBe("false");
 });
 
-test("the popover reads as an estimate: ≈ per provider, each account beside its week, the 5-hour share, ±30 %", async () => {
+test("a single engine keeps its only total in the row and a sub-cent cost stays visible", async () => {
+  const host = await mount(<PhoneTaskSpend taskId="subcent" headingClass="h" />);
+  expect(host.querySelector("h2")!.textContent).toBe("Task usage");
+  expect(host.querySelector(".spend-unit")!.textContent).toBe("<$0.01");
+});
+
+test("the compact popover marks estimates and shows one total token line", async () => {
   await mount(<TaskSpendMarks taskId="two" interactive />);
   const pop = await open("two");
   expect(pop).not.toBeNull();
   const text = pop.textContent!;
-  expect(text).toContain("Claude ≈3%");
-  expect(text).toContain("Codex ≈2%");
-  expect([...pop.querySelectorAll(".meter-label")].map((el) => el.textContent)).toEqual(["A · Max", "B · Max", "A · Pro", "B · Pro"]);
-  expect([...pop.querySelectorAll(".meter-num")].map((el) => el.textContent)).toEqual(["2%", "1%", "1%", "0.4%"]);
-  expect(pop.querySelector("[data-spend-session='claude:a']")!.textContent).toBe("Now 12% of A's 5-hour window");
-  expect(pop.querySelector(".pop-note")!.textContent).toBe("Estimate, ±30%");
+  expect(text).toContain("Claude 193m tokens · ≈$19.30");
+  expect(text).toContain("Codex 33m tokens · ≈$3.30");
+  expect(text.match(/API prices/g)).toHaveLength(1);
+  expect(text).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("en-GB", { dateStyle: "medium", timeZone: "UTC" }));
+  expect(text).toContain("Actual payments aren’t shown");
+  expect(pop.querySelectorAll(".pop-row")).toHaveLength(2);
+
+  expect(pop.querySelector(".pop-title")!.textContent).toBe("Task usage · 226m tokens");
+  expect(pop.querySelectorAll(".pop-note")).toHaveLength(1);
+  expect(pop.textContent).not.toContain("Now 12%");
   const trigger = document.querySelector<HTMLElement>("[data-spend='two']")!;
   await act(async () => trigger.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
   expect(document.querySelector("[data-spend-pop='two']")).toBeNull();
 });
 
-test("a lower bound says so; an account with no limit readings shows tokens and no percent — in Ukrainian too", async () => {
+test("Ukrainian phone and desktop share the same model breakdown and coverage warning", async () => {
   setLocale("uk");
-  await mount(<><TaskSpendMarks taskId="large" interactive /><TaskSpendMarks taskId="norate" interactive /></>);
-  const large = await open("large");
-  expect(large.textContent).toContain("Claude ≥12%");
-  expect(large.querySelector("[data-spend-provider='claude'] .meter-sign")!.textContent).toBe("≥");
-  expect(large.querySelector(".pop-warn")!.textContent).toBe("Нижня межа: роботу до початку обліку не пораховано");
-  const norate = await open("norate");
-  const claude = norate.querySelector("[data-spend-provider='claude']")!;
-  expect(claude.textContent!.replace(/\s/g, " ")).toBe("Claude — ліміт акаунта невідомийC · Max: 41 млн токенів, показано лише токени");
-  expect(/%/.test(claude.textContent!)).toBe(false);
-  expect(norate.querySelector(".pop-note")!.textContent).toBe("Оцінка, ±30%. Для Claude C ще немає показів ліміту");
-});
-
-test("a member who is not the owner sees each provider's figure and no account", async () => {
   guest = true;
-  await mount(<TaskSpendMarks taskId="two" interactive />);
-  const pop = await open("two");
-  expect(pop.querySelectorAll(".meter").length).toBe(0);
-  expect(pop.textContent).toBe("Limit spent by this taskClaude ≈3% of the weekCodex ≈2% of the weekEstimate, ±30%");
+  await mount(<><TaskSpendMarks taskId="large" interactive /><PhoneTaskSpend taskId="large" headingClass="h" /></>);
+  const pop = await open("large");
+  for (const root of [pop, document.querySelector("[data-phone-task-spend='large']")!]) {
+    expect(root.querySelector("[data-spend-account]")).toBeNull();
+    expect(root.querySelectorAll("[data-spend-model]")).toHaveLength(2);
+    expect(root.textContent!.replace(/\s/g, " ")).toContain("Claude 610 млн токенів · ≈$61,00");
+    expect(root.textContent).toContain("≈$65,20");
+    expect(root.textContent).toContain(new Date(PRICE_TABLE_DATE).toLocaleDateString("uk-UA", { day: "numeric", month: "short", year: "numeric", timeZone: "UTC" }));
+    expect(root.querySelector("h2 .pop-total, .pop-title .pop-total")!.textContent!.replace(/\s/g, " ")).toContain("1,3 млрд токенів");
+    expect(root.textContent).toContain("Роботу до початку обліку не враховано");
+    expect(root.textContent!.match(/Фактичну оплату/g)).toHaveLength(1);
+  }
 });
 
 test("the phone's face is passive, and its task screen lists the numbers; a refused read draws nothing", async () => {
@@ -267,12 +281,28 @@ test("the phone's face is passive, and its task screen lists the numbers; a refu
   const face = host.querySelector("[data-spend='two']")!;
   expect(face.getAttribute("role")).toBeNull();
   expect(face.getAttribute("aria-hidden")).toBe("true");
-  expect(host.querySelector("[data-phone-task-spend='two'] h2")!.textContent).toBe("Limits");
-  expect(host.querySelectorAll("[data-phone-task-spend='two'] .meter").length).toBe(4);
+  expect(host.querySelector("[data-phone-task-spend='two'] h2")!.textContent).toBe("Task usage · 226m tokens");
+  expect(host.querySelector(".phone-spend")!.textContent).not.toContain("226m");
+  expect(host.querySelectorAll("[data-phone-task-spend='two'] .pop-row").length).toBe(2);
 
   for (const root of roots.splice(0)) act(() => root.unmount());
   resetTaskSpend();
   refuse = true;
   const refused = await mount(<TaskSpendMarks taskId="two" interactive />);
   expect(refused.querySelector("[data-spend]")).toBeNull();
+});
+
+test("legacy summaries still name unpriced models and flag partial history without subscription details", async () => {
+  await mount(<><TaskSpendMarks taskId="noFixedLimit" interactive /><TaskSpendMarks taskId="unpriced" interactive /><TaskSpendMarks taskId="partial" interactive /></>);
+  const noLimit = (await open("noFixedLimit")).textContent!;
+  expect(noLimit).toContain("100m tokens · ≈$10.00");
+  expect(noLimit).not.toContain("plan");
+  const unpriced = (await open("unpriced")).textContent!;
+  expect(unpriced).toContain("Claude 100m tokens · No API price");
+  expect(unpriced).toContain("fixture-model");
+  expect(unpriced).not.toContain("$");
+  const partial = (await open("partial")).textContent!;
+  expect(partial).toContain("≈$10.00 for priced tokens");
+  expect(partial).toContain("No API price for 100m tokens fixture-model");
+  expect(partial).toContain("Some older tokens have no separate price history");
 });

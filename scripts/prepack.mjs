@@ -1,9 +1,10 @@
-import { cp, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { cp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import v8 from "node:v8";
 
-import { stampPackageRevision } from "./package-revision.mjs";
+import { headRevision, restorePackageRevision, stampPackageRevision } from "./package-revision.mjs";
 import { assembleStandaloneRuntime } from "./package-standalone.mjs";
 import {
   discardUnsupportedApiCredentials,
@@ -52,12 +53,25 @@ if (process.versions.bun) {
 }
 `;
 
+function withNextBuildHeap(options = "") {
+  const fixed = [...options.matchAll(/(?:^|\s)["']?--max[-_]old[-_]space[-_]size(?:=|\s+)["']?(\d+)/g)];
+  const withoutPercent = options.replace(/(?:^|\s)"?--max[-_]old[-_]space[-_]size[-_]percentage(?:=|\s+)"?\d+"?(?=\s|$)/g, " ");
+  // Node has already applied NODE_OPTIONS to this process. Its heap limit
+  // captures the effective percentage cap, including container memory.
+  const effectiveMiB = withoutPercent === options ? 0
+    : Math.ceil(v8.getHeapStatistics().heap_size_limit / (1024 * 1024));
+  const heap = Math.max(11264, effectiveMiB, ...fixed.map(match => Number(match[1])));
+  return `${withoutPercent.trim()} --max-old-space-size=${heap}`.trim();
+}
+
 function runNextBuild() {
   return new Promise((resolve, reject) => {
     const env = { ...withoutUnsupportedApiCredentials(process.env), LLV_STANDALONE: "1" };
     for (const key of Object.keys(env)) {
       if (key.startsWith("__NEXT_PRIVATE_")) delete env[key];
     }
+    // Apply the floor from next.config.ts before Node starts the build process.
+    env.NODE_OPTIONS = withNextBuildHeap(env.NODE_OPTIONS);
     const child = spawn(nextBin, ["build", "--webpack"], viewerChildProcessOptions({
       cwd: root,
       env,
@@ -81,6 +95,24 @@ function runNextBuild() {
             : `Standalone build failed with exit code ${code}.`,
         ),
       );
+    });
+  });
+}
+
+/* The diagram render frame's renderer is a public asset: built into public/
+   before Next copies the public tree into the standalone output. */
+function runDiagramFrameBuild() {
+  return new Promise((resolve, reject) => {
+    const bun = process.env.LLV_BUN_EXECUTABLE || "bun";
+    const child = spawn(bun, ["run", "build:diagram-frame"], viewerChildProcessOptions({
+      cwd: root,
+      env: withoutUnsupportedApiCredentials(process.env),
+      stdio: "inherit",
+    }));
+    child.on("error", (error) => reject(new Error(`Failed to start ${bun}: ${error.message}`)));
+    child.on("exit", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(signal ? `Diagram frame build stopped after signal ${signal}.` : `Diagram frame build failed with exit code ${code}.`));
     });
   });
 }
@@ -153,7 +185,8 @@ async function findStandaloneServer(dir) {
   return null;
 }
 
-async function main() {
+async function buildPackage() {
+  await runDiagramFrameBuild();
   await runNextBuild();
 
   const appStandaloneDir = await findStandaloneServer(standaloneDir);
@@ -179,9 +212,21 @@ async function main() {
   if (!existsSync(join(distStandaloneDir, "server.js")) || !existsSync(runtimeHostBundle)) {
     throw new Error("Prepack did not produce the standalone server and runtime host bundles.");
   }
-  /* Last, so a failed build leaves package.json as it was. A pack outside a
-     git checkout names no revision; the release gate is what requires one. */
-  if (!stampPackageRevision(root)) console.warn("Prepack found no git revision; the packed manifest names none.");
+}
+
+async function main() {
+  const revision = headRevision(root);
+  const originalManifest = revision ? await readFile(join(root, "package.json")) : null;
+  try {
+    // Next reads gitHead when building an export without a .git directory.
+    if (!stampPackageRevision(root, revision)) {
+      console.warn("Prepack found no git revision; the packed manifest names none.");
+    }
+    await buildPackage();
+  } catch (error) {
+    if (originalManifest !== null) restorePackageRevision(root, originalManifest);
+    throw error;
+  }
 }
 
 main().catch((error) => {

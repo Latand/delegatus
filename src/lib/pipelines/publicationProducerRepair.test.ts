@@ -89,6 +89,42 @@ test("retry-stage replaces a timed-out repair on an idle resident host without r
   } finally { f.close(); }
 });
 
+test("retry-stage starts a fresh producer after a privacy repair identifies unpublished commit metadata", async () => {
+  const f = await refusedFixture("privacy", true);
+  try {
+    const now = Date.parse(f.h.ports.now()) + 1_000;
+    f.h.durableTurns.set("/codex/stage-1.jsonl", { turn: "terminal", message: {
+      text: JSON.stringify({ status: "fail", blocked: true, blockedReason: "This privacy refusal requires replacing unpublished commit metadata in a fresh attempt." }), ts: now,
+    }, lastRecordAt: now });
+    f.h.setConversationActive(false);
+    await tickPipelines([], f.h.ports);
+    const outcome = current().runs[0]!.attempts[0]!.publicationRepair?.outcome;
+    expect(outcome?.status).toBe("rejected");
+    if (outcome?.status !== "rejected") throw new Error("expected the privacy repair to be rejected");
+    expect(outcome.reason).toContain("unpublished commit metadata");
+    const result = await rawPatchPipeline(current().id, { action: "retry-stage" }, f.h.ports);
+    expect(result.error).toBeUndefined();
+    expect(current().runs[0]!.attempts).toHaveLength(2);
+    expect(current().runs[0]!.attempts[1]!.publicationRepairFrom).toEqual({ stageId: "build", attempt: 1, round: 1 });
+    const publishedSha = current().publishedCommit;
+    if (!publishedSha) throw new Error("expected the refused commit to remain published");
+    expect(current().runs[0]!.attempts[1]!.publicationMetadataRewrite).toEqual({
+      stageId: "build", attempt: 1, round: 1, publishedSha,
+    });
+    expect(current().cursor!.input).toContain("pre-push: privacy");
+    expect(current().lastPassedCommit).toBe(f.accepted);
+    await tickPipelines([], f.h.ports); await tickPipelines([], f.h.ports);
+    await f.git(f.lane(), "commit", "--amend", "-m", "corrected metadata");
+    const corrected = await f.git(f.lane(), "rev-parse", "HEAD");
+    expect(corrected).not.toBe(f.accepted);
+    fs.writeFileSync(path.join(f.hooks, "pre-push"), "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+    await f.finish(2);
+    expect(current()).toMatchObject({ state: "completed", lastPassedCommit: corrected, publishedCommit: corrected });
+    expect(await f.git(f.remote, "rev-parse", current().delivery!.target.branch)).toBe(corrected);
+    expect(await f.git(f.lane(), "show", "-s", "--format=%s", corrected)).toBe("corrected metadata");
+  } finally { f.close(); }
+});
+
 test("a completed type repair followed by another hook refusal automatically starts a fresh producer", async () => {
   const f = await fixture(undefined, producerOnly);
   try {

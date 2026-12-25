@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { findPipelineRecord, loadPipelines } from "./store";
 import type { AgentRegistry } from "@/lib/agent/registry";
-import type { PipelineRuntimeSwitch } from "./types";
+import type { PipelineRuntimeSwitch, PipelineStageAttempt } from "./types";
 
 /*
  * A stage's runtime switch is admitted under the pipeline lease and carried
@@ -15,6 +15,9 @@ import type { PipelineRuntimeSwitch } from "./types";
  */
 
 const SWITCH_OPERATION = /^pswitch-[0-9a-f]{40}-/;
+
+const OPEN = new Set(["requested", "cutting", "switching", "continuing"]);
+export const openRuntimeSwitch = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => OPEN.has(item.phase));
 
 export const switchOperationKey = (record: Pick<PipelineRuntimeSwitch, "id">, action: string) =>
   `pswitch-${crypto.createHash("sha256").update(record.id).digest("hex").slice(0, 40)}-${action}`;
@@ -50,7 +53,7 @@ export function pipelineSwitchFence(operationId: string): PipelineSwitchFence | 
       const current = find();
       if (!current) throw new Error("target account is no longer allowed: the stage's runtime switch record is gone");
       if (current.retired) throw new Error("runtime switch retry withdrew the old attempt's execution authority");
-      const pool = allowedAccountIdsForProject(current.project, current.to.engine);
+      const pool = current.to.engine === "antigravity" ? null : allowedAccountIdsForProject(current.project, current.to.engine);
       if (accountId !== undefined) {
         if (pool && (!accountId || !pool.includes(accountId))) {
           throw new Error("the conversation's account is no longer allowed on this project; no host starts on it");

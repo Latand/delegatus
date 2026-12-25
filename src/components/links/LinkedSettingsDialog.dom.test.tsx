@@ -368,12 +368,30 @@ test("a failed connect is answered under the form and never as this install's ad
 });
 
 test("a peer's failing sync reads as a sentence, and an unknown code is named", async () => {
-  serve({ status: 200, body: {} }, { peers: [peer({ state: "failing", error: "malformed" }), peer({ id: "peer-2", label: "office", state: "failing", error: "brand-new" })] });
+  serve({ status: 200, body: {} }, { peers: [peer({ state: "failing", error: "malformed", detail: "reply-bytes" }), peer({ id: "peer-2", label: "office", state: "failing", error: "brand-new" })] });
   await mount();
   const errors = [...document.querySelectorAll("[data-linked-peer-error]")].map((node) => node.textContent);
-  expect(errors[0]).toBe(en("links.peerError.version", { name: "home-pc" }));
+  // A failed check is named as one, never as a version difference.
+  expect(errors[0]).toBe(en("links.peerError.malformed", { name: "home-pc", limit: en("links.syncLimit.replyBytes") }));
+  expect(errors[0]).not.toBe(en("links.peerError.version", { name: "home-pc" }));
   expect(errors[1]).toBe(en("links.peerError.other", { reason: "brand-new" }));
   expect(errors.every((text) => text !== "malformed" && text !== "brand-new")).toBe(true);
+});
+
+test("each way a board exchange stops reads as its own sentence, naming the field, in both languages", async () => {
+  const cases: [string, string | undefined][] = [["malformed", "task-row.text"], ["malformed", "sm"], ["malformed", "sync-calls"], ["malformed", undefined], ["busy", undefined], ["local-busy", undefined], ["peer-failed", "worker-timeout"], ["local-failed", "disk-full"], ["sharing-changed", undefined]];
+  for (const locale of ["en", "uk"] as const) {
+    setLocale(locale);
+    serve({ status: 200, body: {} }, { peers: cases.map(([error, detail], index) => peer({ id: `peer-${index}`, label: `machine-${index}`, state: "failing", error, detail })) });
+    await mount();
+    const errors = [...document.querySelectorAll("[data-linked-peer-error]")].map((node) => node.textContent!);
+    expect(new Set(errors).size).toBe(cases.length);
+    expect(errors[0]).toContain(translate(locale, "links.syncLimit.taskRow", { field: "text" }));
+    expect(errors[6]).toContain("worker-timeout");
+    expect(errors.some((text) => text === translate(locale, "links.peerError.version", { name: "machine-0" }))).toBe(false);
+    act(() => root?.unmount()); root = null; document.body.innerHTML = "";
+  }
+  setLocale("en");
 });
 
 test("everything that worked before still calls the same routes", async () => {
@@ -423,7 +441,7 @@ test("sync state is visible for outgoing and incoming links, including waiting a
     en("links.syncStale", { ago: "40 minutes ago" }),
   ]);
   expect(lines.map((node) => ["text-danger", "text-success", "text-muted", "text-warning"].find((tone) => node.classList.contains(tone)))).toEqual(["text-danger", "text-success", "text-muted", "text-danger", "text-warning"]);
-  expect(document.querySelector('[data-linked-grant-error="malformed"]')!.textContent).toBe(en("links.peerError.version", { name: "home-pc" }));
+  expect(document.querySelector('[data-linked-grant-error="malformed"]')!.textContent).toBe(en("links.grantError.malformed", { name: "home-pc", limit: en("links.syncLimit.unnamed") }));
 });
 
 test("the connected machines come before the pairing steps once a link exists, and after them when none does", async () => {
@@ -539,4 +557,92 @@ test("the project menu's share switch flips at once and a refusal flips it back 
   await server.refuse();
   expect(row().dataset.shareProject).toBe("off");
   expect(host.textContent).toContain(translate("en", "links.shareFailed"));
+});
+
+test("opening the dialog re-runs a stale address check, keeps a fresh one, and asks nothing without an address", async () => {
+  const checks = (fx: ReturnType<typeof serve>) => fx.requests.filter((sent) => sent.method === "POST" && sent.url === "/api/links").map((sent) => sent.body);
+  const stale = serve({ status: 200, body: {} }, { links: view("host-rewritten") });
+  await mount();
+  expect(checks(stale)).toEqual([{ action: "check" }]);
+  act(() => root?.unmount()); root = null; document.body.innerHTML = "";
+  const recent = view("ok");
+  recent.self!.check = { code: "ok", at: new Date().toISOString() };
+  const fresh = serve({ status: 200, body: {} }, { links: recent });
+  await mount();
+  expect(checks(fresh)).toEqual([]);
+  act(() => root?.unmount()); root = null; document.body.innerHTML = "";
+  const none = serve({ status: 200, body: {} }, { links: view("ok", false, null) });
+  await mount();
+  expect(checks(none)).toEqual([]);
+});
+
+test("the role follows the address: a public https one accepts, a LAN http one or none connects", async () => {
+  for (const [publicUrl, role] of [["https://board.example.test", "accept"], ["http://203.0.113.20:8898", "connect"], ["http://127.0.0.1:8898", "connect"], [null, "connect"]] as const) {
+    serve({ status: 200, body: {} }, { links: view("ok", false, publicUrl) });
+    await mount();
+    expect([publicUrl, roleRadio(role).getAttribute("aria-checked")]).toEqual([publicUrl, "true"]);
+    act(() => root?.unmount()); root = null; document.body.innerHTML = "";
+  }
+});
+
+test("a blocking proxy fault shows a corrected Caddy and nginx configuration to copy; a passing check shows none", async () => {
+  serve({ status: 200, body: {} }, { links: view("host-rewritten") });
+  await mount();
+  const snippet = () => document.querySelector<HTMLElement>("[data-linked-proxy-snippet]");
+  const text = () => document.querySelector("[data-linked-proxy-text]")!.textContent!;
+  expect(snippet()!.getAttribute("data-linked-proxy-snippet")).toBe("Caddy");
+  expect(text()).toContain("board.example.test:8443 {");
+  expect(text()).toContain("reverse_proxy 127.0.0.1:8898");
+  expect(snippet()!.querySelector("[data-linked-copy]")!.getAttribute("aria-label")).toBe(en("links.proxy.copy", { name: "Caddy" }));
+  await click(document.querySelector('[data-linked-proxy-server="nginx"]')!);
+  expect(text()).toContain("server_name board.example.test;");
+  expect(text()).toContain("proxy_set_header Host $http_host;");
+  expect(text()).toContain("proxy_pass http://127.0.0.1:8898;");
+  // Nothing to accept while the fault stands.
+  expect(document.querySelector("[data-linked-start-address]")).toBeNull();
+  act(() => root?.unmount()); root = null; document.body.innerHTML = "";
+  for (const check of ["ok", "needs-access-key"]) {
+    const answered = view(check);
+    answered.self!.check = { code: check, at: new Date().toISOString() };
+    serve({ status: 200, body: {} }, { links: answered });
+    await mount();
+    expect(snippet()).toBeNull();
+    expect(document.querySelector("[data-linked-start-address]")?.textContent ?? null).toBe(check === "ok" ? "https://board.example.test:8443" : null);
+    act(() => root?.unmount()); root = null; document.body.innerHTML = "";
+  }
+});
+
+test("one press asks the other machine, opens its confirmation, and shows the wait with the match code", async () => {
+  const fx = serve({ status: 200, body: {} }, { links: view("ok", false, null) });
+  const confirmUrl = "https://work.example.test/links/authorize?request=0123456789abcdef0123456789abcdef";
+  const waiting = { id: "proposal-1", url: "https://work.example.test", host: "work.example.test", match: "ABCD-EFGH", status: "waiting", expiresAt: Date.now() + 600_000, projects: [], source: "operator", confirmUrl };
+  let proposals: object[] = [];
+  const answered = globalThis.fetch;
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input), method = init?.method ?? "GET";
+    if (!url.startsWith("/api/links/connect")) return answered(input as never, init);
+    fx.requests.push({ method, url, body: typeof init?.body === "string" ? JSON.parse(init.body) : undefined });
+    if (method === "POST") { proposals = [waiting]; return Response.json({ proposal: waiting }); }
+    if (method === "DELETE") { proposals = [{ ...waiting, status: "cancelled", confirmUrl: undefined }]; return Response.json({ removed: true }); }
+    return Response.json({ proposals });
+  }) as typeof fetch;
+  const opened: { target: string | null; closed: boolean } = { target: null, closed: false };
+  (dom as unknown as { open: () => unknown }).open = () => ({ opener: dom, location: { replace: (url: string) => { opened.target = url; } }, close: () => { opened.closed = true; } });
+  await mount();
+  const form = panel("connect").querySelector("form")!;
+  await type(form.querySelector(`[aria-label="${en("links.propose.address")}"]`)!, "https://work.example.test");
+  await click(form.querySelector("[data-linked-propose]")!);
+  await act(async () => { form.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+  await settle();
+  expect(fx.requests.find((sent) => sent.method === "POST" && sent.url === "/api/links/connect")?.body).toEqual({ url: "https://work.example.test" });
+  expect(opened).toEqual({ target: confirmUrl, closed: false });
+  const card = document.querySelector('[data-linked-proposal="waiting"]')!;
+  expect(card.querySelector("[data-linked-match]")!.textContent).toBe("ABCD-EFGH");
+  expect(card.querySelector("a[data-linked-confirm]")!.getAttribute("href")).toBe(confirmUrl);
+  expect(card.querySelector("a[data-linked-confirm]")!.getAttribute("rel")).toBe("noopener noreferrer");
+  // No code field is involved: the pair-code form stays folded away.
+  expect(document.querySelector('details[data-linked-code="connect"]')!.hasAttribute("open")).toBe(false);
+  await click(card.querySelector("[data-linked-propose-cancel]")!);
+  expect(fx.requests.some((sent) => sent.method === "DELETE" && sent.url === "/api/links/connect?id=proposal-1")).toBe(true);
+  expect(document.querySelector('[data-linked-proposal="cancelled"]')).not.toBeNull();
 });

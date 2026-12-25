@@ -8,7 +8,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
+import { findAgentBinary, windowsAgentBinaryCandidates } from "../../../bin/agent-binaries.mjs";
 
 import { accountForSpawn, codexHomeOwningSessionPath, isManagedCodexHome } from "@/lib/accounts/codex";
 import { claudeProviderForHome, claudeProviderLauncherPath, claudeSettingsPath, claudeTranscriptOwnership, isManagedClaudeHome, legacyClaudeHome } from "@/lib/accounts/claude";
@@ -43,7 +43,7 @@ export { ENGINE_EFFORTS, isEngineEffort } from "./efforts";
  * else.
  */
 
-export type AgentEngine = "claude" | "codex" | "copilot";
+export type AgentEngine = "claude" | "codex" | "copilot" | "antigravity";
 
 /**
  * Candidate absolute paths for an agent CLI on Windows, in probe order.
@@ -56,15 +56,16 @@ export type AgentEngine = "claude" | "codex" | "copilot";
  * failure instead of a clean "not installed" — the README says to use the
  * native installer. `CreateProcess` searching PATH appends `.exe` and `.com`
  * and never `.cmd`, so the bare-name fallback has the same property.
+ * Antigravity's PowerShell installer writes `%LOCALAPPDATA%\agy\bin\agy.exe`
+ * and extends the user's PATH, which a Viewer that is already running does
+ * not see, so `agy` is probed in that folder by name. The list itself lives
+ * beside the launcher's (`bin/agent-binaries.mjs`), so both search one set.
  *
- * Pure over `home`, so the order is asserted without a Windows filesystem.
+ * Pure over `home` and `localAppData`, so the order is asserted without a
+ * Windows filesystem.
  */
-export function windowsBinaryCandidates(home: string, name: string): string[] {
-  return [
-    path.join(home, ".local", "bin", `${name}.exe`),
-    path.join(home, ".bun", "bin", `${name}.exe`),
-    path.join(home, "AppData", "Local", "Programs", name, `${name}.exe`),
-  ];
+export function windowsBinaryCandidates(home: string, name: string, localAppData: string = process.env.LOCALAPPDATA ?? ""): string[] {
+  return windowsAgentBinaryCandidates(name, { home, localAppData });
 }
 
 /** Absolute path of an agent CLI when we can find one; bare name otherwise. */
@@ -79,7 +80,7 @@ export function resolveBinary(name: string): string {
     return name;
   }
   const home = os.homedir();
-  if (process.env.LLV_DOCKER_NSENTER_SHIMS === "1" && (name === "claude" || name === "codex" || name === "copilot")) {
+  if (process.env.LLV_DOCKER_NSENTER_SHIMS === "1" && (name === "claude" || name === "codex" || name === "copilot" || name === "agy")) {
     const shim = "/usr/local/bin/" + name;
     try {
       fs.accessSync(shim, fs.constants.X_OK);
@@ -138,6 +139,27 @@ export function copilotBinaryGap(env: NodeJS.ProcessEnv = process.env): string |
     return null;
   } catch {
     return `the GitHub Copilot CLI at ${binary} is not executable`;
+  }
+}
+
+/** The Antigravity CLI a structured host launches: `LLV_ANTIGRAVITY_BIN` when
+    set (tests and pinned installs), otherwise the same probe for `agy`. */
+export function resolveAntigravityBinary(env: NodeJS.ProcessEnv = process.env): string {
+  return env.LLV_ANTIGRAVITY_BIN?.trim() || resolveBinary("agy");
+}
+
+/** Why an Antigravity launch cannot start on this machine, or null when `agy`
+    resolves to an executable file. */
+export function antigravityBinaryGap(env: NodeJS.ProcessEnv = process.env): string | null {
+  const binary = resolveAntigravityBinary(env);
+  if (!path.isAbsolute(binary)) {
+    return "the Antigravity CLI (`agy`) is not installed; install `agy` under $HOME/.local/bin or set LLV_ANTIGRAVITY_BIN";
+  }
+  try {
+    fs.accessSync(binary, fs.constants.X_OK);
+    return null;
+  } catch {
+    return `the Antigravity CLI at ${binary} is not executable`;
   }
 }
 
@@ -548,6 +570,37 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
       },
     };
   }
+  if (engine === "antigravity") {
+    /* Antigravity runs on the structured transport over ACP (`agy acp`); the
+       host builds its own argv and applies model/effort via `session/set_config_option`. */
+    const permissionMode = options.readOnly ? "default" : options.permissionMode ?? "bypassPermissions";
+    const args = [resolveAntigravityBinary(), "acp", "--disable-telemetry"];
+    if (permissionMode === "bypassPermissions") args.push("--dangerously-skip-permissions");
+    return {
+      command: args.map(shellQuote).join(" "),
+      cwd,
+      windowName: "antigravity-new",
+      engine: "antigravity",
+      launchProfile: {
+        ...(options.cleanMemory !== undefined ? { cleanMemory: options.cleanMemory } : {}),
+        cwd,
+        model: options.model ?? null,
+        effort: options.effort ?? null,
+        fast: null,
+        permissionMode,
+        readOnly: options.readOnly ?? false,
+        allowSubagents: options.allowSubagents ?? false,
+        mcpServers,
+        plugins: [],
+        title: options.title?.trim() || null,
+        project: null,
+        parentConversationId: null,
+        role: "worker",
+        goal: null,
+        plan: null,
+      },
+    };
+  }
   const args = [resolveCodexBinary()];
   if (options.omitSkillsInstructions) args.push("-c", "skills.include_instructions=false");
   if (engineMemoryOff(options)) args.push("-c", "features.memories=false");
@@ -561,7 +614,7 @@ export function freshSpecFor(engine: AgentEngine, cwd: string, options: FreshSpe
   if (options.serviceTier) args.push("-c", `service_tier=${options.serviceTier === "standard" ? "default" : options.serviceTier}`);
   else if (options.fast != null) args.push("-c", `service_tier=${options.fast ? "priority" : "standard"}`);
   if (options.readOnly) args.push("--sandbox", "read-only");
-  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, true));
+  args.push(...codexSubagentArgs(args[0], options.allowSubagents, process.env, { codexHome: home }));
   args.push(...codexProcessCleanupArgs(home));
   if (options.operatorDecisionForms) args.push(...codexOperatorQuestionPolicy(home).args);
   const command = args.map(shellQuote).join(" ") + (mcp.viewerMcpArgs ? ` ${mcp.viewerMcpArgs}` : "");
@@ -727,10 +780,12 @@ export function resumeSpecForSession(
   else if (options.fast != null) command += ` -c ${shellQuote(`service_tier=${options.fast ? "priority" : "standard"}`)}`;
   const codexSandbox = launchProfileCodexSandbox(options);
   if (codexSandbox) command += ` --sandbox ${codexSandbox}`;
-  if (options.permissionMode && ["untrusted", "on-request", "never"].includes(options.permissionMode)) {
-    command += ` --ask-for-approval ${shellQuote(options.permissionMode)}`;
-  }
-  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, true).join(" ")}`;
+  const approvalPolicy = options.permissionMode && ["untrusted", "on-request", "never"].includes(options.permissionMode)
+    ? options.permissionMode : null;
+  if (approvalPolicy) command += ` --ask-for-approval ${shellQuote(approvalPolicy)}`;
+  // The reviewer comes from the account's config file; plain flags stay readable.
+  command += ` ${codexSubagentArgs(codexBinary, options.allowSubagents, process.env, { codexHome: home, approvalPolicy })
+    .map((arg) => /^[\w.=-]+$/.test(arg) ? arg : shellQuote(arg)).join(" ")}`;
   command += ` ${codexProcessCleanupArgs(home).map(shellQuote).join(" ")}`;
   if (options.operatorDecisionForms) command += ` ${codexOperatorQuestionPolicy(home).args.map(shellQuote).join(" ")}`;
   // Publication must stay with the other global options before resume.

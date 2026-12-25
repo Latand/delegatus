@@ -243,6 +243,18 @@ test("typed draft text survives live projection updates of the conversation card
   flushSync(() => root.unmount());
 });
 
+test("a finished conversation with no delivery route reads the send placeholder, a live launch placeholder the spawn one", async () => {
+  quietWire();
+  const finished = { ...viewerLaunchedFile("claude", "conv-finished-resume"), spawnOrigin: undefined, activity: "idle", proc: null } as FileEntry;
+  const first = await renderInto(<ConversationComposer file={finished} />);
+  expect((first.host.querySelector("textarea") as HTMLTextAreaElement).getAttribute("placeholder")).toBe(translate("en", "composer.placeholderSend"));
+  flushSync(() => first.root.unmount());
+  const launching = { ...finished, path: "spawn:launch-placeholder", activity: "live" } as FileEntry;
+  const second = await renderInto(<ConversationComposer file={launching} />);
+  expect((second.host.querySelector("textarea") as HTMLTextAreaElement).getAttribute("placeholder")).toBe(translate("en", "composer.placeholderSpawn"));
+  flushSync(() => second.root.unmount());
+});
+
 test("unresolved runtime ownership never advertises a tmux launch (issue #499 round 2)", async () => {
   quietWire();
   /* An existing structured conversation the bus has not resolved yet: no

@@ -1,22 +1,25 @@
-import { basename, dirname } from "node:path";
+import { runtimeControlFacts } from "@/lib/agentState/control";
+import { basename, dirname, join } from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { IncompatibleSchemaError, schemaCompileFailure } from "@/lib/state/schemaCompatibility";
 import { RuntimeDataCorruptionError } from "@/lib/runtime/dataCorruption";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { performanceSpans } from "@/lib/performanceSpans";
-import { runtimeIdleKillMatches } from "@/lib/runtime/contracts";
+import { runtimeIdleKillMatches, VIEWER_DEPLOYMENT_CURSOR_RESTART } from "@/lib/runtime/contracts";
 import { parseSnapshotReadRequest, SNAPSHOT_ACTIVITY_FIELDS, SNAPSHOT_OWNER_FIELDS, type RuntimeSnapshotMetadata } from "@/lib/runtime/snapshotReads";
 import { measureBlocking } from "@/lib/blockingWaits";
 import { stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { SessionHostMetadata, SESSION_HOST_ACTIVE_FROM, SESSION_HOST_INACTIVE_FROM, SESSION_HOST_TERMINAL, SESSION_HOST_EXPIRY } from "./journalSessionMetadata";
 import { IdleLiveTurnCompaction, installEntityWriteSchema, liveTurnStillOpen, markOwnSessionEvents } from "./journalEntityWrites";
+import { nativeReceipt, otherAntigravityProducer, observeHandoffTurnEnd, observeHandoffWriter, recoverHandoffWriterWork, type HandoffWriterWork } from "./handoffWriterWork";
 import { NativeQueueJournal } from "./nativeQueueJournal";
 import type { NativeQueueCommand, NativeQueueCompactedProof, NativeQueueCompactedSettlement, NativeQueueRecord, NativeQueueTransition } from "@/lib/runtime/nativeQueueContracts";
 import { parseRuntimeCommand } from "@/lib/runtime/commands";
 import { createCipheriv, createDecipheriv, createHash, randomBytes, randomUUID } from "node:crypto";
 import fs from "node:fs";
+import { Worker } from "node:worker_threads";
 
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { Database } from "bun:sqlite";
@@ -27,6 +30,8 @@ import {
   compactViewerDeploymentError, parseViewerDeploymentListCursor, viewerDeploymentListCursor, viewerDeploymentListLimit,
   type ViewerDeploymentList, type ViewerDeploymentListOptions,
   RUNTIME_DELIVERY_DISCARDED_REASON,
+  MODEL_CHANGE_AWAITS_CONTEXT,
+  MODEL_CHANGE_CONTEXT_UNAVAILABLE,
   assertRuntimeEvent,
   normalizeRuntimeEventInput,
   parseRuntimeScope,
@@ -81,12 +86,39 @@ import { parseStructuredImageRefs, structuredContent } from "@/lib/runtime/struc
 import { runtimeImageCapability } from "@/lib/runtime/runtimeImageStore";
 import { normalizeCodexProtocolReceipt } from "@/lib/runtime/codexProtocolReceipt";
 
+import type { RuntimeStartupOperationCursor } from "@/lib/runtime/contracts";
+import { activeStartupOperation, startupPendingOperationPage } from "@/lib/runtime/startupOperationLedger";
+
 function nativeQueueReceipt(entry: NativeQueueRecord): NonNullable<RuntimeOperationReceipt["nativeQueue"]> {
   return { entryId: entry.entryId, nativeSubmissionId: entry.nativeSubmissionId, revision: entry.revision,
     dispatchedRevision: entry.dispatchedRevision, profilePolicy: entry.profilePolicy };
 }
 
+const STARTUP_EFFECT_REVISION = "startup_effect_revision";
+const startupEffectWriteTriggers = [
+  ["active_operation_insert", `AFTER INSERT ON operations WHEN ${activeStartupOperation("NEW.")}`],
+  ["active_operation_update", `AFTER UPDATE OF receipt_json, operation_id, conversation_id ON operations WHEN ${activeStartupOperation("OLD.")} OR ${activeStartupOperation("NEW.")}`],
+  ["active_operation_delete", `AFTER DELETE ON operations WHEN ${activeStartupOperation("OLD.")}`],
+  ["outbox_insert", "AFTER INSERT ON outbox WHEN NEW.state = 'pending'"],
+  ["outbox_update", "AFTER UPDATE ON outbox WHEN OLD.state = 'pending' OR NEW.state = 'pending'"],
+  ["outbox_delete", "AFTER DELETE ON outbox WHEN OLD.state = 'pending'"],
+  ["operation_insert", `AFTER INSERT ON operations WHEN EXISTS (
+    SELECT 1 FROM outbox WHERE id = 'effect:' || NEW.operation_id AND state = 'pending')`],
+  ["operation_update", `AFTER UPDATE OF receipt_json, operation_id ON operations WHEN EXISTS (
+    SELECT 1 FROM outbox WHERE id IN ('effect:' || OLD.operation_id, 'effect:' || NEW.operation_id) AND state = 'pending')`],
+  ["operation_delete", `AFTER DELETE ON operations WHEN EXISTS (
+    SELECT 1 FROM outbox WHERE id = 'effect:' || OLD.operation_id AND state = 'pending')`],
+] as const;
+
 export class RuntimeJournalFault extends RuntimeDataCorruptionError {}
+
+export class RuntimeJournalAdmissionDeadlineError extends Error {
+  readonly code = "STAGED_LAUNCH_DEADLINE";
+  constructor() {
+    super("staged launch publication deadline expired before the first prompt");
+    this.name = "RuntimeJournalAdmissionDeadlineError";
+  }
+}
 
 export const RUNTIME_SNAPSHOT_INACTIVE_SESSION_LIMIT = 128;
 export const RUNTIME_SNAPSHOT_TERMINAL_DEPLOYMENT_LIMIT = 50;
@@ -121,16 +153,142 @@ export const RUNTIME_PENDING_EFFECT_STALE_MS = 60 * 60 * 1_000;
  * terminal receipts at a time, and each row is a receipt, not a transcript. */
 export const RUNTIME_UNPROJECTED_RECEIPT_RETENTION_LIMIT = 512;
 
-// This expression is shared by the index and both keyset query forms. SQLite
-// maintains it for old-host writes too, so a rollback needs no metadata repair.
-// Milliseconds come from julianday(): the 'subsec' modifier is SQLite 3.42 and
-// macOS 13 ships 3.39, where it yields NULL and every row would sort as the
-// fallback. Both read the same millisecond Julian day, so the values are equal.
-// The index carries a new name because its expression changed; the previous
-// `deployment_list_recent` stays on SQLite 3.42+ for older hosts that name it.
-// On 3.39 its stored keys can disagree with the now-NULL expression, so it is
-// removed at startup before any entity changes.
-export const DEPLOYMENT_LIST_STARTED_AT = "COALESCE(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER), CAST(round((julianday(json_extract(state_json, '$.updatedAt')) - 2440587.5) * 86400000) AS INTEGER), -8640000000000000)";
+function deploymentTimestampMs(field: "createdAt" | "updatedAt"): string {
+  const timestamp = `json_extract(state_json, '$.${field}')`;
+  const dot = `instr(${timestamp}, '.')`;
+  const fractionAndZone = `substr(${timestamp}, ${dot} + 1)`;
+  const zone = `ltrim(${fractionAndZone}, '0123456789')`;
+  const digits = `substr(${fractionAndZone}, 1, length(${fractionAndZone}) - length(${zone}))`;
+  // SQLite 3.39 can lose a millisecond while parsing the fraction. Pass only
+  // whole seconds and the original zone to SQLite's date parser.
+  return `CASE WHEN ${dot} >= 20 AND ${fractionAndZone} GLOB '[0-9]*'
+    THEN unixepoch(substr(${timestamp}, 1, ${dot} - 1) || ${zone}) * 1000 + CAST(substr(${digits} || '00', 1, 3) AS INTEGER)
+    ELSE unixepoch(${timestamp}) * 1000 END`;
+}
+
+// SQLite maintains the same integer keys for every writer, including older
+// hosts. The query uses the indexed expression for both order and cursors.
+export const DEPLOYMENT_LIST_STARTED_AT = `COALESCE(${deploymentTimestampMs("createdAt")}, ${deploymentTimestampMs("updatedAt")}, -8640000000000000)`;
+const deploymentListIndex = `CREATE INDEX deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`;
+
+type DeploymentListMigrationTools = {
+  fs: typeof fs;
+  join: (...parts: string[]) => string;
+  dirname: (filename: string) => string;
+  Database: typeof Database;
+  platform: NodeJS.Platform;
+  busyTimeoutMs: number;
+};
+
+/* Backs up the journal and replaces the deployment list index in one write
+   transaction. Self-contained on purpose: the off-thread migration evaluates
+   this function's own source in a worker, because packaged installs run the
+   host as one bundled file with no sibling worker module beside it. It may
+   reference only its parameters. */
+function migrateDeploymentListIndex(db: Database, indexSql: string, tools: DeploymentListMigrationTools): void {
+  const { fs, join, dirname, Database, platform, busyTimeoutMs } = tools;
+  const current = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'deployment_list_started'");
+  if (current.get()?.sql === indexSql) return;
+  // Windows cannot open a directory for fsync, and NTFS journals the rename.
+  const sync = (filename: string) => {
+    if (platform === "win32" && fs.statSync(filename).isDirectory()) return;
+    const descriptor = fs.openSync(filename, platform === "win32" ? "r+" : "r");
+    try { fs.fsyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+  };
+  const backup = (filename: string, hasOldIndex: boolean) => {
+    const target = `${filename}.before-deployment-list-millis.sqlite`;
+    // Only the writer holding this journal's lock can stage its backup.
+    const staging = `${target}.partial`;
+    fs.rmSync(staging, { recursive: true, force: true });
+    fs.mkdirSync(staging, { mode: 0o700 });
+    const partial = join(staging, "journal.sqlite");
+    try {
+      // The migration holds the writer lock on the WAL database. A second
+      // connection can copy that exact committed state, including its WAL.
+      const source = new Database(filename, { readonly: true });
+      try {
+        source.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+        source.query("VACUUM INTO ?").run(partial);
+      } finally { source.close(); }
+      const copy = new Database(partial, { readwrite: true });
+      try {
+        copy.exec("PRAGMA journal_mode = DELETE");
+        // VACUUM INTO can copy the old keys as-is. Recompute them in the
+        // backup so its old schema is readable on the SQLite taking the copy.
+        if (hasOldIndex) copy.exec("REINDEX deployment_list_started");
+        const result = copy.query<{ integrity_check: string }, []>("PRAGMA integrity_check").all();
+        if (result.length !== 1 || result[0]?.integrity_check !== "ok") {
+          throw new Error(`deployment list migration backup failed its integrity check: ${result[0]?.integrity_check ?? "no result"}`);
+        }
+      } finally { copy.close(); }
+      fs.chmodSync(partial, 0o600);
+      sync(partial);
+      fs.renameSync(partial, target);
+      sync(dirname(filename));
+    } finally { fs.rmSync(staging, { recursive: true, force: true }); }
+  };
+  db.transaction(() => {
+    const index = current.get();
+    if (index?.sql === indexSql) return;
+    if (db.filename !== ":memory:" && (index || db.query("SELECT 1 FROM entities WHERE kind = 'deployment' LIMIT 1").get())) {
+      backup(db.filename, Boolean(index));
+    }
+    // Older readers hint this name. In WAL mode the old index remains
+    // visible to readers until both schema changes commit together.
+    db.exec("DROP INDEX IF EXISTS deployment_list_started");
+    db.exec(indexSql);
+  }).immediate();
+}
+
+function installDeploymentListIndex(db: Database): void {
+  const current = db.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'deployment_list_started'");
+  if (current.get()?.sql === deploymentListIndex) return;
+  assertStateStartupMutation(dirname(db.filename), "runtime journal deployment list index");
+  measureBlocking("state-write-lock", "runtime-journal/deployment-list-index", () => {
+    migrateDeploymentListIndex(db, deploymentListIndex, {
+      fs, join, dirname, Database, platform: process.platform, busyTimeoutMs: RUNTIME_JOURNAL_BUSY_TIMEOUT_MS,
+    });
+  });
+}
+
+const deploymentListMigrationWorkerSource = `
+  const fs = require("node:fs"), path = require("node:path");
+  const { parentPort, workerData } = require("node:worker_threads");
+  const { Database } = require("bun:sqlite");
+  const migrate = (${migrateDeploymentListIndex.toString()});
+  try {
+    const db = new Database(workerData.filename, { create: false, strict: true });
+    try {
+      db.exec("PRAGMA busy_timeout = " + workerData.busyTimeoutMs);
+      migrate(db, workerData.indexSql, { fs, join: path.join, dirname: path.dirname, Database,
+        platform: process.platform, busyTimeoutMs: workerData.busyTimeoutMs });
+    } finally { db.close(); }
+    parentPort.postMessage({ ok: true });
+  } catch (error) {
+    parentPort.postMessage({ error: error instanceof Error ? error.message : String(error),
+      code: typeof error?.code === "string" ? error.code : undefined });
+  }`;
+
+async function migrateDeploymentListIndexOffThread(filename: string): Promise<void> {
+  assertStateStartupMutation(dirname(filename), "runtime journal deployment list index");
+  await new Promise<void>((resolve, reject) => {
+    const worker = new Worker(deploymentListMigrationWorkerSource, {
+      eval: true,
+      workerData: { filename, indexSql: deploymentListIndex, busyTimeoutMs: RUNTIME_JOURNAL_BUSY_TIMEOUT_MS },
+    });
+    let settled = false;
+    const finish = (error?: Error) => {
+      if (settled) return;
+      settled = true;
+      void worker.terminate();
+      if (error) reject(error); else resolve();
+    };
+    worker.once("message", (message: { error?: string; code?: string }) => finish(message.error === undefined ? undefined
+      : Object.assign(new Error(`deployment list migration failed: ${message.error}`), message.code ? { code: message.code } : {})));
+    worker.once("error", finish);
+    worker.once("exit", (code) => { if (!settled) finish(new Error(`deployment list migration worker exited with code ${code}`)); });
+  });
+}
 
 export type RuntimeRegistryConversationRetentionState = "current" | "dead" | "superseded";
 
@@ -162,6 +320,10 @@ type EncryptedSecret = {
   tag: string;
   ciphertext: string;
 };
+
+// V2 attests ordered writer observations and ACP receipt coverage from the
+// start of this scope. A predecessor array cannot establish either fact.
+type JournalSession = RuntimeSession & { handoffWriterWorkV2?: HandoffWriterWork };
 
 type EngineProducerCursor = { prefix: string; sequence: number };
 
@@ -217,7 +379,7 @@ function loadSecretKey(filename: string): Buffer {
   }
 }
 
-function stableJson(value: unknown): string {
+export function stableJson(value: unknown): string {
   if (value === undefined) return "null";
   if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
   if (value && typeof value === "object") {
@@ -313,7 +475,7 @@ function baseSession(id: string, payload: Record<string, unknown>, revision: num
   return {
     conversationId: typeof payload.conversationId === "string" ? payload.conversationId : id,
     sessionKey: {
-      engine: key.engine === "claude" || key.engine === "copilot" ? key.engine : "codex",
+      engine: key.engine === "claude" || key.engine === "copilot" || key.engine === "antigravity" ? key.engine : "codex",
       sessionId: typeof key.sessionId === "string" ? key.sessionId : id,
     },
     hostKind: isStructuredHostKind(storedKind) ? storedKind as RuntimeSession["hostKind"] : "unhosted",
@@ -349,7 +511,7 @@ function baseSession(id: string, payload: Record<string, unknown>, revision: num
       } } : {}),
       imageInput: capabilities.imageInput && typeof capabilities.imageInput === "object"
         ? capabilities.imageInput as RuntimeSession["capabilities"]["imageInput"]
-        : runtimeImageCapability(key.engine === "claude" || key.engine === "copilot" ? key.engine : "codex", false),
+        : runtimeImageCapability(key.engine === "claude" || key.engine === "copilot" || key.engine === "antigravity" ? key.engine : "codex", false),
     },
     ...(payload.diagnostics && typeof payload.diagnostics === "object" ? { diagnostics: {
       executable: typeof record(payload.diagnostics).executable === "string" ? String(record(payload.diagnostics).executable).split(/[\\/]/).at(-1)!.slice(0, 80) : "unknown",
@@ -421,7 +583,6 @@ const journalDeploymentIndexes = declaredIndexes([
 ]);
 
 const journalEventIndexes = declaredIndexes([
-  `CREATE INDEX IF NOT EXISTS deployment_list_started ON entities(${DEPLOYMENT_LIST_STARTED_AT} DESC, id DESC) WHERE kind = 'deployment'`,
   `CREATE UNIQUE INDEX IF NOT EXISTS events_event_id ON events(event_id)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS events_scope_revision ON events(scope, revision)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS events_producer_key ON events(producer_kind, producer_key) WHERE producer_key IS NOT NULL`,
@@ -438,6 +599,13 @@ const operationRetryIndexes = declaredIndexes([
         ON outbox(CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.conversationId') END, event_seq)
         WHERE state IN ('pending', 'retained')`,
 ]);
+
+/** Positive native-turn evidence for a session entity: a recorded sighting, an
+    open turn, or an unsettled native admission claim. */
+function sessionHasPositiveTurnEvidence(session: Partial<RuntimeSession> | null | undefined): boolean {
+  return session?.nativeTurnSeen === true || session?.turn === "running" || session?.turn === "interrupt_requested"
+    || (Array.isArray(session?.nativeTurnClaims) && session.nativeTurnClaims.length > 0);
+}
 
 export class RuntimeJournal {
   private readonly db: Database;
@@ -485,6 +653,23 @@ export class RuntimeJournal {
   private readonly initialization: Generator<void>;
 
   static async open(filename: string, options: RuntimeJournalOptions = {}): Promise<RuntimeJournal> {
+    // The stable entry listener is already live while the release-fenced host
+    // opens its journal. Run the full-journal backup and index rebuild away
+    // from that serving event loop before opening the main connection.
+    if (filename !== ":memory:") {
+      try {
+        const probe = new Database(filename, { create: true, strict: true });
+        let needsMigration = false;
+        try {
+          probe.exec(`PRAGMA busy_timeout = ${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`);
+          const index = probe.query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type='index' AND name='deployment_list_started'").get();
+          const hasEntities = Boolean(probe.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='entities'").get());
+          const hasDeployments = hasEntities && Boolean(probe.query("SELECT 1 FROM entities WHERE kind='deployment' LIMIT 1").get());
+          needsMigration = index?.sql !== deploymentListIndex && (Boolean(index) || hasDeployments);
+        } finally { probe.close(); }
+        if (needsMigration) await migrateDeploymentListIndexOffThread(filename);
+      } catch (error) { throw runtimeJournalOpenRefusal(error, filename); }
+    }
     const journal = new RuntimeJournal(filename, { ...options, [cooperativeOpen]: true });
     try {
       while (!journal.initialization.next().done) {
@@ -497,7 +682,7 @@ export class RuntimeJournal {
     }
   }
 
-  constructor(filename: string, options: RuntimeJournalOptions & { [cooperativeOpen]?: boolean } = {}) {
+  constructor(readonly filename: string, options: RuntimeJournalOptions & { [cooperativeOpen]?: boolean } = {}) {
     if (options.startupBatchRows !== undefined && (!Number.isSafeInteger(options.startupBatchRows) || options.startupBatchRows < 1)) {
       throw new Error("runtime journal startup batch size is invalid");
     }
@@ -556,12 +741,17 @@ export class RuntimeJournal {
         )`,
         `CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload_json TEXT NOT NULL, event_seq INTEGER NOT NULL, state TEXT NOT NULL)`,
         `CREATE TABLE IF NOT EXISTS producer_receipts (producer_kind TEXT NOT NULL, producer_key TEXT NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY(producer_kind, producer_key))`,
+        `CREATE TABLE IF NOT EXISTS handoff_native_cursors (
+          conversation_id TEXT NOT NULL, engine TEXT NOT NULL, session_id TEXT NOT NULL, cursor INTEGER NOT NULL,
+          PRIMARY KEY(conversation_id, engine, session_id)
+        )`,
         `CREATE TABLE IF NOT EXISTS operations (
           operation_id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, idempotency_key TEXT NOT NULL,
           request_hash TEXT NOT NULL, request_json TEXT NOT NULL,
           receipt_json TEXT NOT NULL, event_seq INTEGER NOT NULL, orphaned_since INTEGER,
           UNIQUE(conversation_id, idempotency_key)
         )`,
+        `CREATE INDEX IF NOT EXISTS startup_active_operations_by_event ON operations(event_seq) WHERE ${activeStartupOperation()}`,
         `CREATE TABLE IF NOT EXISTS delivery_operation_actions (
           operation_id TEXT PRIMARY KEY,
           winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
@@ -587,6 +777,7 @@ export class RuntimeJournal {
           requested_revision TEXT NOT NULL, request_hash TEXT NOT NULL
         )`,
       ]) this.db.exec(statement);
+      installDeploymentListIndex(this.db);
       this.db.exec(`INSERT OR IGNORE INTO viewer_deployment_requests(idempotency_key, deployment_id, requested_revision, request_hash)
         SELECT idempotency_key, deployment_id, json_extract(status_json, '$.requestedRevision'), request_hash FROM viewer_deployments`);
       journalDeploymentIndexes.install(this.db, dirname(filename));
@@ -631,6 +822,7 @@ export class RuntimeJournal {
     yield* this.verify();
     if (!this.fault) {
       sessionArtifactIndexes.install(this.db, dirname(this.db.filename));
+      if (this.structuredHosts) this.installStartupEffectRevision();
       this.sessionHostMetadata.start();
       this.liveTurnCompaction.start();
     }
@@ -781,7 +973,9 @@ export class RuntimeJournal {
       /* Read inside the write transaction, so no other writer can land
          between this comparison and the event it admits. */
       if (input.expectedSessionRevision !== undefined && (input.scope.type !== "session"
-        || this.entity<RuntimeSession>("session", input.scope.id)?.revision !== input.expectedSessionRevision)) {
+        || (input.expectedSessionRevision === null
+          ? this.entity<RuntimeSession>("session", input.scope.id) !== null
+          : this.entity<RuntimeSession>("session", input.scope.id)?.revision !== input.expectedSessionRevision))) {
         throw new RuntimeSessionFenceError("the session row changed after this event's writer read it");
       }
       const event = this.appendInTransaction(input);
@@ -795,8 +989,10 @@ export class RuntimeJournal {
     }
   }
 
-  executeOperation(command: RuntimeOperationCommand): RuntimeOperationResult {
-    return this.executeOperationWithLineage(command);
+  executeOperation(command: RuntimeOperationCommand, options: { admissionDeadline?: number } = {}): RuntimeOperationResult {
+    return this.executeOperationWithLineage(command, undefined, options.admissionDeadline === undefined ? undefined : () => {
+      if (this.now() >= options.admissionDeadline!) throw new RuntimeJournalAdmissionDeadlineError();
+    });
   }
 
   private executeOperationWithLineage(
@@ -815,15 +1011,24 @@ export class RuntimeJournal {
        legitimate idempotent replay into a request-hash conflict. */
     delete requestValue.origin;
     // The first admission owns this Viewer snapshot, including on replay.
-    if (command.kind === "kill") delete requestValue.pendingSendIds;
+    if (command.kind === "kill") {
+      delete requestValue.pendingSendIds;
+      delete requestValue.targets;
+    }
     if (command.kind === "answer") requestValue.resolution = { sha256: createHash("sha256").update(stableJson(command.resolution)).digest("hex") };
     const requestJson = stableJson(requestValue);
     const requestHash = createHash("sha256").update(requestJson).digest("hex");
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const existing = this.db.query<{ operation_id: string; request_hash: string; receipt_json: string }, [string, string]>("SELECT operation_id, request_hash, receipt_json FROM operations WHERE conversation_id = ? AND idempotency_key = ?").get(command.conversationId, command.idempotencyKey);
+      const existing = this.db.query<{ operation_id: string; request_hash: string; request_json: string; receipt_json: string }, [string, string]>("SELECT operation_id, request_hash, request_json, receipt_json FROM operations WHERE conversation_id = ? AND idempotency_key = ?").get(command.conversationId, command.idempotencyKey);
       if (existing) {
-        if (existing.request_hash !== requestHash) throw new RuntimeIdempotencyConflictError("idempotency key already belongs to another request");
+        if (existing.request_hash !== requestHash) {
+          const admitted = JSON.parse(existing.request_json) as RuntimeOperationCommand;
+          const sameExplicitKill = command.kind === "kill" && command.targets && admitted.kind === "kill" && admitted.targets
+            && admitted.sessionKey.engine === command.sessionKey.engine
+            && createHash("sha256").update(stableJson({ ...requestValue, sessionKey: admitted.sessionKey })).digest("hex") === existing.request_hash;
+          if (!sameExplicitKill) throw new RuntimeIdempotencyConflictError("idempotency key already belongs to another request");
+        }
         const result = { operationId: existing.operation_id, receipt: this.presentReceipt(JSON.parse(existing.receipt_json) as RuntimeOperationReceipt), replayed: true };
         this.db.exec("COMMIT");
         return result;
@@ -854,12 +1059,20 @@ export class RuntimeJournal {
         const entry = this.nativeQueue.admit(nativeCommand, operationId);
         if (entry) receipt.nativeQueue = nativeQueueReceipt(entry);
       }
+      const controlSession = command.kind === "answer" || command.kind === "interrupt"
+        ? this.entity<RuntimeSession>("session", command.conversationId) : null;
+      const controlBinding = controlSession?.writerClaim
+        ? { ...controlSession.sessionKey, writerClaim: controlSession.writerClaim } : null;
       const effectPayload = command.kind === "answer"
-        ? { ...command, operationId, resolution: this.encryptSecret(command.resolution) }
+        ? { ...command, operationId, controlBinding, resolution: this.encryptSecret(command.resolution) }
         : {
             ...command,
             operationId,
-            ...(command.kind === "inject" ? { binding: this.injectionBindingAtAdmission(command.conversationId) } : {}),
+            ...(command.kind === "interrupt" ? { controlBinding, turnId: receipt.turnId } : {}),
+            ...(command.kind === "inject" || command.kind === "send" || command.kind === "steer" ? {
+              binding: this.injectionBindingAtAdmission(command.conversationId),
+              ...(command.kind === "inject" && typeof receipt.turnId === "string" ? { turnId: receipt.turnId } : {}),
+            } : {}),
             ...(this.structuredHosts
               && (command.kind === "send" || command.kind === "steer")
               && typeof receipt.turnId === "string"
@@ -898,8 +1111,10 @@ export class RuntimeJournal {
       if ((command.kind === "interrupt" || command.kind === "kill") && receipt.status !== "rejected")
         this.retainStopBoundary(command, committedReceipt, event.seq, true);
       this.appendOperationConsequences(command, committedReceipt, operationId);
+      const durableRequest = command.kind === "kill" && command.targets
+        ? stableJson({ ...requestValue, targets: command.targets }) : requestJson;
       this.db.query("INSERT INTO operations(operation_id, conversation_id, idempotency_key, request_hash, request_json, receipt_json, event_seq) VALUES (?, ?, ?, ?, ?, ?, ?)")
-        .run(operationId, command.conversationId, command.idempotencyKey, requestHash, requestJson, stableJson(committedReceipt), event.seq);
+        .run(operationId, command.conversationId, command.idempotencyKey, requestHash, durableRequest, stableJson(committedReceipt), event.seq);
       this.db.exec("COMMIT");
       this.compactIfNeeded();
       this.notifyWaiters();
@@ -1179,9 +1394,35 @@ export class RuntimeJournal {
         throw new Error("runtime operation is no longer a pristine admission");
       }
       const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
+      if (options.preserveOnWriterReplacement
+        && (command.kind === "inject" || command.kind === "send" || command.kind === "steer")) {
+        const effect = this.db.query<{ payload_json: string }, [string]>(
+          "SELECT payload_json FROM outbox WHERE id = ?",
+        ).get(`effect:${operationId}`);
+        const binding = effect ? record(JSON.parse(effect.payload_json).binding) : {};
+        const session = this.entity<RuntimeSession>("session", command.conversationId);
+        const pendingReconfigureId = session?.pendingReconfigure?.operationId;
+        const pendingReconfigureReceipt = typeof pendingReconfigureId === "string"
+          ? this.db.query<{ receipt_json: string }, [string]>("SELECT receipt_json FROM operations WHERE operation_id = ?")
+            .get(pendingReconfigureId)
+          : null;
+        const pendingReconfigureStatus = pendingReconfigureReceipt
+          ? (JSON.parse(pendingReconfigureReceipt.receipt_json) as RuntimeOperationReceipt).status : null;
+        if (["pending", "queued", "applying"].includes(pendingReconfigureStatus ?? "")
+          || session?.writerStatus?.host === "registering" || session?.writerStatus?.host === "recovering") {
+          throw new Error("recipient writer custody is pending replacement");
+        }
+        /* Older send/steer rows predate persisted bindings; they retain the
+           bounded legacy settlement path. A present binding still fences a
+           replacement atomically with this transition. */
+        if (typeof binding.writerClaim === "string" && session?.writerClaim
+          && binding.writerClaim !== session.writerClaim) {
+          throw new Error("recipient writer custody changed before the dead-recipient fence");
+        }
+      }
       const confirming = options.confirmedDelivery === true;
       if (confirming) {
-        if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer")) {
+        if (status !== "delivered" || (command.kind !== "send" && command.kind !== "steer" && command.kind !== "inject")) {
           throw new Error("confirmed delivery requires a delivered message");
         }
         if (this.recordedDeliveryActionInTransaction(operationId, previous)?.winner === "discard") {
@@ -1261,6 +1502,14 @@ export class RuntimeJournal {
           const unclaimed = previous.status === "pending" || previous.status === "queued";
           details = { ...details, reason: unclaimed ? "idle-continuation-pre-execution-refused" : "idle-continuation-cancelled" };
         }
+      }
+      // A queue listing can miss an inject admitted while it was checking
+      // host health. Claim the switch in the same transaction as admission
+      // and leave the old writer in place until that delivery has settled.
+      if (status === "applying" && command.kind === "reconfigure" && !command.accountId
+        && this.entity<RuntimeSession>("session", command.conversationId)?.sessionKey.engine === "codex"
+        && this.currentTurnInjectionPending(command.conversationId)) {
+        throw new Error(MODEL_CHANGE_AWAITS_CONTEXT);
       }
       const queueing = status === "queued"
         && (previous.status === "delivering" || previous.status === "applying"
@@ -1658,6 +1907,61 @@ export class RuntimeJournal {
     return { ...this.presentSession(matched), retirementBlocked: this.retirementBlocked(matched.conversationId) };
   }
 
+  /** Indexed, snapshot-fenced proof for a launch's dispatch boundary. The
+      retention floor and matching rows are read in one SQLite snapshot. */
+  launchDispatchEvidence(conversationId: string, launchOperationId: string, messageOperationId: string) {
+    if (![conversationId, launchOperationId, messageOperationId].every(value => typeof value === "string" && value.length > 0)) {
+      throw new Error("runtime launch evidence identity is invalid");
+    }
+    this.db.exec("BEGIN");
+    try {
+      const floorSeq = Number(this.meta("anchor_seq"));
+      const snapshotSeq = Number(this.meta("published_seq"));
+      const launchEvent = this.db.query<{ seq: number; producer_kind: string; producer_key: string | null }, [string]>(
+        "SELECT seq, producer_kind, producer_key FROM events WHERE scope = ? AND kind = 'receipt' ORDER BY seq LIMIT 1",
+      ).get(`operation:${launchOperationId}`);
+      const launchOperation = this.db.query<{ event_seq: number; conversation_id: string; idempotency_key: string }, [string]>(
+        "SELECT event_seq, conversation_id, idempotency_key FROM operations WHERE operation_id = ?",
+      ).get(launchOperationId);
+      const launch = launchEvent ?? (launchOperation && launchOperation.conversation_id === conversationId ? {
+        seq: launchOperation.event_seq, producer_kind: "viewer-command",
+        producer_key: `operation:${conversationId}:${launchOperation.idempotency_key}`,
+      } : null);
+      const message = this.db.query<{ present: number }, [string]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? LIMIT 1",
+      ).get(`operation:${messageOperationId}`);
+      // The conversation is launch-specific. Keep positive turn evidence
+      // decisive even after compaction removes the launch admission row.
+      const turn = this.db.query<{ present: number }, [string]>(
+        "SELECT 1 AS present FROM events WHERE scope = ? AND kind IN ('turn-started','turn-ended') LIMIT 1",
+      ).get(`session:${conversationId}`);
+      const sessionRow = this.db.query<{ state_json: string }, [string]>(
+        "SELECT state_json FROM entities WHERE kind = 'session' AND id = ?",
+      ).get(conversationId);
+      const sessionState = sessionRow ? JSON.parse(sessionRow.state_json) as RuntimeSession : null;
+      const sessionTurnEvidence = sessionHasPositiveTurnEvidence(sessionState);
+      const result = {
+        snapshotSeq, retentionFloorSeq: floorSeq,
+        admissionSeq: launch?.seq ?? null,
+        admissionProducerKind: launch?.producer_kind ?? null,
+        admissionProducerKey: launch?.producer_key ?? null,
+        messageSeen: !!message, nativeTurnSeen: !!turn || sessionTurnEvidence, sessionPresent: !!sessionState,
+        sessionHost: sessionState?.host ?? null,
+        // Once compaction crosses the admission, absence of a turn in the
+        // retained interval cannot prove that dispatch never began. Positive
+        // turn evidence remains decisive even when its admission was pruned.
+        complete: snapshotSeq >= (launch?.seq ?? 0)
+          && (launch ? floorSeq <= launch.seq || !!turn || sessionTurnEvidence
+            : floorSeq > 0 && sessionTurnEvidence),
+      };
+      this.db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      try { this.db.exec("ROLLBACK"); } catch { /* transaction already ended */ }
+      throw error;
+    }
+  }
+
   /** Older receipts recover kill authorship from their durable command. Audit
       events and their hashes remain intact; reasons never classify an origin. */
   private presentReceipt(receipt: RuntimeOperationReceipt): RuntimeOperationReceipt {
@@ -1864,6 +2168,7 @@ export class RuntimeJournal {
   listViewerDeployments(options: ViewerDeploymentListOptions = {}): ViewerDeploymentList {
     const limit = viewerDeploymentListLimit(options.limit);
     const cursor = parseViewerDeploymentListCursor(options.cursor);
+    if (cursor?.[3]) throw new Error(VIEWER_DEPLOYMENT_CURSOR_RESTART);
     const projection = options.compact ? `json_object(
       'deploymentId', json_extract(state_json, '$.deploymentId'),
       'phase', json_extract(state_json, '$.phase'),
@@ -1905,7 +2210,7 @@ export class RuntimeJournal {
   }
 
   /** This bypasses slow resolution, but shares the admission/join transaction. */
-  async reconcileViewerDeployment(key: string, requestedRevision: string): Promise<ViewerDeploymentReceipt> {
+  async reconcileViewerDeployment(key: string, requestedRevision: string, refusal: Error = new DeploymentAdmissionClosedError()): Promise<ViewerDeploymentReceipt> {
     this.assertHealthy();
     await waitForStateLock("runtime.viewer-deployment-reconcile", () => {
       this.db.exec("PRAGMA busy_timeout = 0");
@@ -1925,7 +2230,7 @@ export class RuntimeJournal {
       try { this.db.exec("ROLLBACK"); } catch { /* already closed */ }
       throw error;
     }
-    if (!receipt) throw new DeploymentAdmissionClosedError();
+    if (!receipt) throw refusal;
     return receipt;
   }
 
@@ -2013,12 +2318,22 @@ export class RuntimeJournal {
   updateViewerDeployment(
     deploymentId: string,
     update: Partial<Omit<ViewerDeploymentStatus, "deploymentId" | "idempotencyKey" | "requestedRevision" | "revision" | "createdAt" | "revisionNumber">>,
+    guardCommit?: (commit: () => void, journal: Database) => void,
+    expectedRevision?: number,
   ): ViewerDeploymentStatus {
     this.assertHealthy();
-    this.db.exec("BEGIN IMMEDIATE");
+    if (guardCommit) {
+      this.db.exec("PRAGMA busy_timeout=0");
+      try { stateLockAttempt("runtime.handoff.journal", () => this.db.exec("BEGIN IMMEDIATE")); }
+      finally { this.db.exec(`PRAGMA busy_timeout=${RUNTIME_JOURNAL_BUSY_TIMEOUT_MS}`); }
+    } else this.db.exec("BEGIN IMMEDIATE");
     try {
       const current = this.viewerDeployment(deploymentId);
       if (!current) throw new Error("viewer deployment is missing");
+      if (expectedRevision !== undefined && current.revisionNumber !== expectedRevision) {
+        this.db.exec("ROLLBACK");
+        return current;
+      }
       const now = this.now();
       const next: ViewerDeploymentStatus = {
         ...current,
@@ -2039,7 +2354,9 @@ export class RuntimeJournal {
         producer: { kind: "runtime-host", eventKey: `deployment:${deploymentId}:${next.revisionNumber}` },
         payload: next as unknown as Record<string, unknown>,
       }));
-      this.db.exec("COMMIT");
+      const commit = () => { this.db.exec("COMMIT"); };
+      if (guardCommit) guardCommit(commit, this.db);
+      else commit();
       this.notifyWaiters();
       return next;
     } catch (error) {
@@ -2243,12 +2560,15 @@ export class RuntimeJournal {
     if (!producerKind || !eventKeyPrefix) throw new Error("runtime producer cursor is invalid");
     const rows = this.db.query<{ producer_key: string }, [string, string, string]>(
       "SELECT producer_key FROM producer_receipts WHERE producer_kind = ? AND producer_key >= ? AND producer_key < ?",
-    ).all(producerKind, eventKeyPrefix, `${eventKeyPrefix}\uffff`);
+    );
+    const alias = otherAntigravityProducer(producerKind, eventKeyPrefix);
+    const kinds = alias ? [producerKind, alias] : [producerKind];
     let cursor = 0;
-    for (const row of rows) {
-      if (!row.producer_key.startsWith(eventKeyPrefix)) continue;
-      const sequence = Number(row.producer_key.slice(eventKeyPrefix.length));
-      if (Number.isSafeInteger(sequence) && sequence > cursor) cursor = sequence;
+    for (const kind of kinds) {
+      for (const row of rows.iterate(kind, eventKeyPrefix, `${eventKeyPrefix}\uffff`)) {
+        const sequence = Number(row.producer_key.slice(eventKeyPrefix.length));
+        if (Number.isSafeInteger(sequence) && sequence > cursor) cursor = sequence;
+      }
     }
     return cursor;
   }
@@ -2323,6 +2643,50 @@ export class RuntimeJournal {
   effectPageVersion(): string {
     const peer = this.db.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
     return `${this.effectReaderGeneration}:${this.totalChanges()}:${peer}`;
+  }
+
+  /** Every writer of a pending effect participates, including a predecessor
+      connection and operation receipts that change effect visibility. Live
+      session writes leave this witness alone, so they do not rewind paging. */
+  private installStartupEffectRevision(): void {
+    const exists = this.db.query<{ name: string }, [string]>("SELECT name FROM sqlite_master WHERE type='trigger' AND name=?");
+    const missing = startupEffectWriteTriggers.filter(([name]) => !exists.get(`startup_effect_${name}`));
+    if (!missing.length && this.metaOr(STARTUP_EFFECT_REVISION, "")) return;
+    assertStateStartupMutation(dirname(this.db.filename), "runtime journal startup effect tracking");
+    this.db.transaction(() => {
+      this.metaSetDefault(STARTUP_EFFECT_REVISION, "0");
+      for (const [name, definition] of missing) {
+        this.db.exec(`CREATE TRIGGER IF NOT EXISTS startup_effect_${name} ${definition}
+          BEGIN UPDATE journal_meta SET value = CAST(value AS INTEGER) + 1 WHERE key = '${STARTUP_EFFECT_REVISION}'; END`);
+      }
+    }).immediate();
+  }
+
+  startupSessionEvidence(conversationIds: readonly string[], includeEvidence = false, pendingOperationsAfter?: RuntimeStartupOperationCursor) {
+    this.assertHealthy();
+    // Existing rows with no write tick predate the tracking schema.
+    const read = this.db.query<{ stamp: number }, [string]>(`
+      SELECT COALESCE(t.tick, 0) AS stamp FROM entities AS e
+      LEFT JOIN entity_write_ticks AS t ON t.kind=e.kind AND t.id=e.id
+      WHERE e.kind='session' AND e.id=?`);
+    return this.db.transaction(() => {
+      const effectsVersion = `${this.effectReaderGeneration}:${this.meta(STARTUP_EFFECT_REVISION)}`;
+      const version = this.effectPageVersion();
+      const sessions = conversationIds.map(id => read.get(id)?.stamp ?? null);
+      const result = { generation: this.effectReaderGeneration, version, effectsVersion, sessions };
+      if (pendingOperationsAfter !== undefined) {
+        // Native queue receipts can still be queued after their effect is
+        // completed. Only the active receipt index can attest to these.
+        return { ...result, ...startupPendingOperationPage(this.db, pendingOperationsAfter) };
+      }
+      if (!includeEvidence) return result;
+      const session = this.entity<RuntimeSession>("session", conversationIds[0]!, false);
+      const evidence = session && {
+        conversationId: session.conversationId, host: session.host, turn: session.turn,
+        recentReceipts: visibleReceipts(session.recentReceipts).map(runtimePresentationReceipt).map(receipt => this.presentReceipt(receipt)),
+      };
+      return { ...result, evidence };
+    })();
   }
 
   effectBatch(limit = 100, kinds?: readonly string[], afterEventSeq = 0, conversationId?: string): Array<RuntimeEffect & { eventSeq: number }> {
@@ -2517,13 +2881,17 @@ export class RuntimeJournal {
     this.assertHealthy();
     const limit = Math.max(1, budget);
     const anchorSeq = Number(this.meta("anchor_seq"));
-    const rows = this.db.query<{ rowid: number; producer_kind: string; producer_key: string; event_seq: number | null }, [number, number]>(
-      "SELECT rowid, producer_kind, producer_key, CAST(json_extract(event_json, '$.seq') AS INTEGER) AS event_seq FROM producer_receipts WHERE rowid > ? ORDER BY rowid LIMIT ?",
+    const rows = this.db.query<{ rowid: number; producer_kind: string; producer_key: string; event_seq: number | null; conversation_id: string | null }, [number, number]>(
+      `SELECT rowid, producer_kind, producer_key, CAST(json_extract(event_json, '$.seq') AS INTEGER) AS event_seq,
+        CASE WHEN (producer_key GLOB 'engine-host:copilot:*' OR producer_key GLOB 'engine-host:antigravity:*') AND json_extract(event_json, '$.scope.type')='session'
+          THEN json_extract(event_json, '$.scope.id') END AS conversation_id
+        FROM producer_receipts WHERE rowid > ? ORDER BY rowid LIMIT ?`,
     ).all(this.receiptSweepCursor, limit);
     const cycled = rows.length < limit;
     this.receiptSweepCursor = cycled ? 0 : rows[rows.length - 1]!.rowid;
     const latestByPrefix = new Map<string, string>();
     const stale: number[] = [];
+    const checkpoints: [string, string, string, number][] = [];
     for (const row of rows) {
       const cursor = engineProducerCursor(row.producer_kind, row.producer_key);
       if (cursor) {
@@ -2537,12 +2905,22 @@ export class RuntimeJournal {
         }
         if (row.producer_key !== latestKey) stale.push(row.rowid);
       } else if (row.event_seq !== null && row.event_seq <= anchorSeq) {
+        // ACP receipts expire by age. Keep their native coverage and scope
+        // in the same transaction that retires the idempotency evidence.
+        if (row.conversation_id) {
+          const native = nativeReceipt(row);
+          if (native) checkpoints.push([row.conversation_id, native.engine, native.sessionId, native.sequence]);
+        }
         stale.push(row.rowid);
       }
     }
     if (stale.length > 0) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
+        const checkpoint = this.db.query(`INSERT INTO handoff_native_cursors(conversation_id, engine, session_id, cursor)
+          VALUES (?, ?, ?, ?) ON CONFLICT(conversation_id, engine, session_id)
+          DO UPDATE SET cursor=max(cursor, excluded.cursor)`);
+        for (const row of checkpoints) checkpoint.run(...row);
         for (let start = 0; start < stale.length; start += 500) {
           const batch = stale.slice(start, start + 500);
           this.db.query(`DELETE FROM producer_receipts WHERE rowid IN (${batch.map(() => "?").join(", ")})`).run(...batch);
@@ -2581,7 +2959,9 @@ export class RuntimeJournal {
           if (latestCursor) input = unrecordedFoldedText(input, engineCursor.sequence, latestCursor.sequence);
         }
       } else {
-        const duplicate = this.db.query<{ event_json: string }, [string, string]>("SELECT event_json FROM producer_receipts WHERE producer_kind = ? AND producer_key = ?").get(input.producer.kind, producerKey);
+        const receipt = this.db.query<{ event_json: string }, [string, string]>("SELECT event_json FROM producer_receipts WHERE producer_kind = ? AND producer_key = ?");
+        const alias = otherAntigravityProducer(input.producer.kind, producerKey);
+        const duplicate = receipt.get(input.producer.kind, producerKey) ?? (alias && receipt.get(alias, producerKey));
         if (duplicate) return JSON.parse(duplicate.event_json) as RuntimeEvent;
       }
     }
@@ -2669,7 +3049,11 @@ export class RuntimeJournal {
     }
     if (command.kind === "answer" && !command.attentionId.trim()) throw new Error("attentionId is required");
     if ((command.kind === "kill" || command.kind === "compact" || (command.kind === "reconfigure" && command.sessionKey))
-      && ((!command.sessionKey || (command.sessionKey.engine !== "codex" && command.sessionKey.engine !== "claude"))
+      && ((!command.sessionKey
+        || (command.kind === "compact"
+          ? command.sessionKey.engine !== "codex" && command.sessionKey.engine !== "claude"
+          : command.sessionKey.engine !== "codex" && command.sessionKey.engine !== "claude"
+            && command.sessionKey.engine !== "copilot" && command.sessionKey.engine !== "antigravity"))
         || !command.sessionKey.sessionId?.trim())) {
       throw new Error(`${command.kind} sessionKey is invalid`);
     }
@@ -2743,9 +3127,10 @@ export class RuntimeJournal {
     retryParent: RuntimeOperationReceipt | null = null,
   ): RuntimeOperationReceipt {
     const session = this.entity<RuntimeSession>("session", command.conversationId);
+    const control = session && runtimeControlFacts(session);
     let status: RuntimeReceiptStatus;
     let reason: string | null = null;
-    let turnId = "turnId" in command && typeof command.turnId === "string" ? command.turnId : session?.activeTurnId ?? null;
+    let turnId = "turnId" in command && typeof command.turnId === "string" ? command.turnId : control?.turnId ?? null;
     let queuePosition: number | null = null;
     const relayReply = command.kind === "send" && command.policy === "queue" && command.origin?.role === "owner-relay";
     if (relayReply && (retirement || session?.host === "dead" || session?.host === "unhosted")) {
@@ -2769,7 +3154,7 @@ export class RuntimeJournal {
         status = "rejected"; reason = "unsupported-capability";
       } else if (session.sessionKey.sessionId !== command.binding.threadId || session.accountId !== command.binding.accountId) {
         status = "rejected"; reason = "stale-generation";
-      } else if (command.turnId !== undefined && command.turnId !== session.activeTurnId) {
+      } else if (command.turnId !== undefined && command.turnId !== control?.turnId) {
         status = "rejected"; reason = "stale-turn";
       } else {
         status = "queued";
@@ -2789,7 +3174,7 @@ export class RuntimeJournal {
          commands are where it means "only while idle", and they are fenced in
          their own branch above. Reading it as a fence here rejected sends the
          Viewer has always delivered against a busy host. */
-      } else if (command.turnId && command.turnId !== session.activeTurnId) {
+      } else if (command.turnId && command.turnId !== control?.turnId) {
         status = "rejected";
         reason = "stale-turn";
       } else {
@@ -2818,36 +3203,42 @@ export class RuntimeJournal {
       /* Unlike an ordinary send, an explicit `null` here IS a fence: it is the
          caller saying "only into an idle thread", which is the one way to ask
          for the history placement and be sure of getting it. */
-      } else if (command.turnId !== undefined && command.turnId !== session.activeTurnId) {
+      } else if (command.turnId !== undefined && command.turnId !== control?.turnId) {
         status = "rejected";
         reason = "stale-turn";
+      } else if (session.sessionKey.engine === "codex"
+        && (this.modelChangeApplying(command.conversationId)
+          || (this.modelChangeQueued(command.conversationId)
+            && (control?.turn !== "running" || !control.turnId || control.attentionPending)))) {
+        status = "rejected";
+        reason = MODEL_CHANGE_CONTEXT_UNAVAILABLE;
       } else {
         status = "queued";
-        turnId = session.activeTurnId;
+        turnId = control?.turnId ?? null;
       }
     } else if (command.kind === "send" || command.kind === "steer") {
       if (!session || session.host !== "hosted") {
         status = "rejected";
         reason = session?.host === "dead" || session?.host === "unhosted" ? "dead-host" : "no-claim";
-      } else if (command.turnId && command.turnId !== session.activeTurnId) {
+      } else if (command.turnId && command.turnId !== control?.turnId) {
         status = "rejected";
         reason = "stale-turn";
-      } else if ((command.kind === "steer" || command.policy !== "queue") && session.turn === "running" && session.capabilities.steer) {
+      } else if ((command.kind === "steer" || command.policy !== "queue") && control?.turn === "running" && session.capabilities.steer) {
         status = "pending";
-        turnId = session.activeTurnId;
-      } else if (command.kind === "steer" && session.capabilities.steerMode === "interrupt" && (session.turn === "running" || session.turn === "idle")) {
+        turnId = control?.turnId ?? null;
+      } else if (command.kind === "steer" && session.capabilities.steerMode === "interrupt" && (control?.turn === "running" || control?.idle)) {
         /* No steer on this engine (Copilot): the delivery queue interrupts the
            running turn and sends the message as the next one, and a turn that
            already ended leaves it a plain new turn (docs/design/copilot-engine.md 3.4). */
         status = "pending";
-        turnId = session.turn === "running" ? session.activeTurnId : null;
+        turnId = control?.turn === "running" ? control.turnId : null;
       } else if (command.kind === "steer") {
         status = "rejected";
         reason = "stale-turn";
-      } else if (session.turn === "running") {
+      } else if (control?.turn === "running") {
         status = "queued";
         queuePosition = 1;
-      } else if (session.turn === "idle") {
+      } else if (control?.idle) {
         status = "pending";
         turnId = null;
       } else {
@@ -2858,15 +3249,15 @@ export class RuntimeJournal {
       if (!session || session.host !== "hosted") {
         status = "rejected";
         reason = session?.host === "dead" || session?.host === "unhosted" ? "dead-host" : "no-claim";
-      } else if (command.turnId && command.turnId !== session.activeTurnId) {
+      } else if (command.turnId && command.turnId !== control?.turnId) {
         status = "rejected";
         reason = "stale-turn";
-      } else if (session.turn !== "running" && session.turn !== "interrupt_requested") {
+      } else if (!control?.open) {
         status = "interrupted";
         turnId = command.turnId ?? null;
       } else {
         status = "pending";
-        turnId = session.activeTurnId;
+        turnId = control?.turnId ?? null;
       }
     } else if (command.kind === "compact") {
       /* #862: admission is the race-safe fence. It is evaluated inside the
@@ -2890,7 +3281,7 @@ export class RuntimeJournal {
         || session.sessionKey.sessionId !== command.sessionKey.sessionId) {
         status = "rejected";
         reason = "stale-generation";
-      } else if (session.turn === "running" || session.turn === "interrupt_requested" || session.activeTurnId) {
+      } else if (control?.open || control?.turnId) {
         status = "rejected";
         reason = "busy-turn";
       } else {
@@ -2972,6 +3363,44 @@ export class RuntimeJournal {
     const session = this.entity<RuntimeSession>("session", conversationId);
     if (!session?.writerClaim) return null;
     return { threadId: session.sessionKey.sessionId, accountId: session.accountId, writerClaim: session.writerClaim };
+  }
+
+  private currentTurnInjectionPending(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations
+      JOIN outbox ON outbox.id = 'effect:' || operations.operation_id
+      WHERE operations.conversation_id = ? AND outbox.kind = 'runtime.inject' AND outbox.state = 'pending'
+        AND json_type(operations.receipt_json, '$.turnId') = 'text'
+        AND json_extract(operations.receipt_json, '$.status') IN ('pending', 'queued', 'delivering')
+      LIMIT 1
+    `).get(conversationId);
+  }
+
+  // The session projects the newest choice. A superseded claim can still be
+  // applying while that newer choice is queued.
+  private modelChangeApplying(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations WHERE conversation_id = ?
+        AND json_extract(request_json, '$.kind') = 'reconfigure'
+        AND json_extract(request_json, '$.accountId') IS NULL
+        AND (json_extract(receipt_json, '$.status') = 'applying'
+          OR (json_extract(receipt_json, '$.status') = 'queued'
+            AND json_extract(receipt_json, '$.reason') = 'switch-writer-busy'))
+      LIMIT 1
+    `).get(conversationId);
+  }
+
+  /** Live queued operations own reconfigure custody. The session's
+      pendingReconfigure field is a display projection and can outlive an
+      uncertain terminal receipt. */
+  private modelChangeQueued(conversationId: string): boolean {
+    return !!this.db.query<{ present: number }, [string]>(`
+      SELECT 1 AS present FROM operations WHERE conversation_id = ?
+        AND json_extract(request_json, '$.kind') = 'reconfigure'
+        AND json_extract(request_json, '$.accountId') IS NULL
+        AND json_extract(receipt_json, '$.status') = 'queued'
+      LIMIT 1
+    `).get(conversationId);
   }
 
   private retirementInProgress(conversationId: string): string | null {
@@ -3136,19 +3565,21 @@ export class RuntimeJournal {
       operation_id: string;
       request_json: string;
       receipt_json: string;
-    }, []>(`
+    }, [string]>(`
       SELECT operations.operation_id, operations.request_json, operations.receipt_json
       FROM operations
       JOIN outbox ON outbox.id = 'effect:' || operations.operation_id
       WHERE outbox.state = 'pending' AND outbox.kind = 'runtime.reconfigure'
+        AND operations.conversation_id = ?
       ORDER BY operations.event_seq
-    `).all();
+    `).all(kill.conversationId);
+    const targets = new Set(kill.targets?.map(target => target.sessionId) ?? [kill.sessionKey.sessionId]);
     for (const row of pending) {
       const command = JSON.parse(row.request_json) as RuntimeOperationCommand;
       if (command.kind !== "reconfigure" || command.conversationId !== kill.conversationId) continue;
       if (command.sessionKey
         && (command.sessionKey.engine !== kill.sessionKey.engine
-          || command.sessionKey.sessionId !== kill.sessionKey.sessionId)) continue;
+          || !targets.has(command.sessionKey.sessionId))) continue;
       const previous = JSON.parse(row.receipt_json) as RuntimeOperationReceipt;
       const next: RuntimeOperationReceipt = {
         ...previous,
@@ -3183,7 +3614,8 @@ export class RuntimeJournal {
 
   private appendCompletionConsequences(command: RuntimeOperationCommand, receipt: RuntimeOperationReceipt, operationId: string): void {
     const producer = { kind: "runtime-effect", hostEpoch: Number(this.meta("host_epoch")) };
-    if (command.kind === "reconfigure" && (receipt.status === "applied" || receipt.status === "failed")) {
+    if (command.kind === "reconfigure" && (receipt.status === "applied" || receipt.status === "failed"
+      || receipt.status === "uncertain" || receipt.status === "rejected")) {
       const session = this.entity<RuntimeSession>("session", command.conversationId);
       if (session?.pendingReconfigure?.operationId === operationId) {
         this.appendInTransaction(normalizeRuntimeEventInput({
@@ -3235,7 +3667,9 @@ export class RuntimeJournal {
       const session = this.entity<RuntimeSession>("session", command.conversationId);
       const killedGeneration = session
         && session.sessionKey.engine === command.sessionKey.engine
-        && session.sessionKey.sessionId === command.sessionKey.sessionId;
+        && (command.targets?.some(target => target.sessionId === session.sessionKey.sessionId
+          && (session.writerClaim === null || session.writerClaim?.endsWith(`:${target.claimEpoch}`) === true))
+          ?? session.sessionKey.sessionId === command.sessionKey.sessionId);
       if (session && killedGeneration
         && (session.host !== "dead" || session.turn !== "idle" || session.activeTurnId !== null)) {
         this.appendInTransaction(normalizeRuntimeEventInput({
@@ -3281,7 +3715,7 @@ export class RuntimeJournal {
   private project(event: EventRow, payload: Record<string, unknown>): void {
     const scope = parseRuntimeScope(event.scope as `${RuntimeEvent["scope"]["type"]}:${string}`);
     if (event.kind === "session-status") {
-      const previous = this.entity<RuntimeSession>("session", scope.id);
+      const previous = this.entity<JournalSession>("session", scope.id);
       const merged = baseSession(scope.id, { ...(previous ?? {}), ...payload }, event.revision);
       merged.attentionIds = strings(payload.attentionIds ?? previous?.attentionIds);
       merged.recentReceipts = receipts(previous?.recentReceipts);
@@ -3290,23 +3724,28 @@ export class RuntimeJournal {
       merged.nativeTurnClaims = previous ? previous.nativeTurnClaims : [];
       /* The status mark: what a named writer published. Any other write,
          including a payload that carries a mark of its own, keeps the record. */
-      const mark = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
+      const publication = typeof payload.writerClaim === "string" && "host" in payload && "turn" in payload && "activeTurnId" in payload
         ? { sessionKey: merged.sessionKey, writerClaim: payload.writerClaim, host: merged.host, turn: merged.turn, activeTurnId: merged.activeTurnId }
-        : previous?.writerStatus;
+        : null;
+      const mark = publication ?? previous?.writerStatus;
+      const handoffWriterWork = previous?.handoffWriterWorkV2 === undefined
+        ? recoverHandoffWriterWork(this.db, event.scope, event.revision - 1) : previous.handoffWriterWorkV2;
+      if (publication) observeHandoffWriter(handoffWriterWork, publication, event, payload.nativeCursor);
       if (mark) merged.writerStatus = mark;
       if (mark?.activeTurnId && merged.nativeTurnClaims) {
         merged.nativeTurnClaims = merged.nativeTurnClaims.map((claim) => claim.writerClaim === null && claim.turnId === mark.activeTurnId
           && claim.sessionKey.engine === mark.sessionKey.engine && claim.sessionKey.sessionId === mark.sessionKey.sessionId
           ? { ...claim, writerClaim: mark.writerClaim } : claim);
       }
-      this.upsertEntity("session", scope.id, event.revision, merged, event.seq);
+      this.upsertEntity("session", scope.id, event.revision, { ...merged, handoffWriterWorkV2: handoffWriterWork }, event.seq);
       return;
     }
     if (event.kind === "turn-started" || event.kind === "turn-ended") {
       const previous = this.entity<RuntimeSession>("session", scope.id) ?? baseSession(scope.id, {}, 0);
       const turnId = typeof payload.turnId === "string" ? payload.turnId : null;
-      const next: RuntimeSession = {
+      const next: JournalSession = {
         ...previous,
+        nativeTurnSeen: true,
         revision: event.revision,
         turn: event.kind === "turn-started" ? "running" : "idle",
         activeTurnId: event.kind === "turn-started" && turnId ? turnId : null,
@@ -3353,6 +3792,12 @@ export class RuntimeJournal {
             && mark.sessionKey.engine === claim.sessionKey.engine && mark.sessionKey.sessionId === claim.sessionKey.sessionId
             && engineProducerCursor(event.producer_kind, producerKey)?.prefix === prefix);
         });
+      }
+      if (event.kind === "turn-ended") {
+        if (next.handoffWriterWorkV2 === undefined) {
+          next.handoffWriterWorkV2 = recoverHandoffWriterWork(this.db, event.scope, event.revision - 1);
+        }
+        observeHandoffTurnEnd(next.handoffWriterWorkV2, turnId, event);
       }
       this.upsertEntity("session", scope.id, event.revision, next, event.seq);
       return;
@@ -3793,7 +4238,16 @@ export class RuntimeJournal {
   }
 
   private upsertEntity(kind: string, id: string, revision: number, value: unknown, seq: number): void {
-    if (kind === "session") value = this.storedSession(id, value as RuntimeSession);
+    if (kind === "session") {
+      const incoming = value as RuntimeSession;
+      // Every session writer reaches this row through here. Positive turn
+      // evidence, from the stored row or from this write, is persisted as
+      // nativeTurnSeen so that no later projection (failure, host dead, turn
+      // idle) and no compaction can turn it back into absence.
+      const sticky = sessionHasPositiveTurnEvidence(incoming)
+        || sessionHasPositiveTurnEvidence(this.entity<RuntimeSession>("session", id, false));
+      value = this.storedSession(id, sticky ? { ...incoming, nativeTurnSeen: true } : incoming);
+    }
     this.db.query(`
       INSERT INTO entities(kind, id, revision, state_json, checkpoint_seq, updated_at)
       VALUES (?, ?, ?, ?, ?, (SELECT created_at FROM events WHERE seq = ?))
@@ -3999,7 +4453,11 @@ export class RuntimeJournal {
   private metaSet(key: string, value: string): void { this.db.query("INSERT INTO journal_meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value").run(key, value); }
 }
 
-function presentSession(session: RuntimeSession): RuntimeSession {
+function presentSession(stored: JournalSession): RuntimeSession {
+  // Custody and ordered writer observations are private to the journal.
+  const { nativeTurnSeen: _custody, handoffWriterWorkV2: _handoff, ...session } = stored;
+  void _custody;
+  void _handoff;
   return {
     ...session,
     liveTurn: session.turn === "running" ? normalizeRuntimeLiveTurn(session.liveTurn) : null,

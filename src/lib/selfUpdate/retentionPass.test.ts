@@ -4,6 +4,9 @@ import path from "node:path";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { runRetentionPass } from "./retentionPass";
+import { SweepWalkDeferred, withSweepWalk } from "@/lib/pipelines/sweepWalkAdmission";
+import { WorktreeSweepWorker } from "@/lib/pipelines/worktreeSweepWorker";
+import { sweepMonotonicNow } from "@/lib/runtime/attemptTempDeadline";
 import type { LauncherRecord } from "./launcher";
 import type { RetentionInputs } from "./retention";
 
@@ -23,7 +26,7 @@ function fixture(count = 12) {
     launcher: {}, web: {}, runtimeHost: {} } as LauncherRecord;
   fs.writeFileSync(record.releasePointer, JSON.stringify({ dir: dirs[0] }));
   const inputs: RetentionInputs = {};
-  const options = { reportFile: path.join(root, "retention.json"), env: { LLV_SELF_UPDATE_KEEP_RELEASES: "1" }, now,
+  const options = { reportFile: path.join(root, "retention.json"), env: { LLV_SELF_UPDATE_KEEP_RELEASES: "1", LLV_RETENTION_RUN_ID: undefined as string | undefined }, now,
     current: () => ({ record, inputs }), fence: () => true, launch: { executable: process.execPath, entry: path.join(import.meta.dir, "retentionPass.fixture.ts"), args: [root] } };
   const ended = () => expect(() => process.kill(Number(fs.readFileSync(path.join(root, "helper-pid"), "utf8")), 0)).toThrow();
   return { root, dirs, record, inputs, options, ended };
@@ -47,11 +50,84 @@ test.skipIf(process.platform !== "linux")("fresh pass processes resume a bounded
     expect(first.kept.map(row => row.reason)).toContain("pass-budget");
     const second = await runRetentionPass(h.record, h.inputs, h.options); h.ended();
     expect(second.errors).toEqual([]);
-    expect(second.removed.map(row => row.dir)).toEqual(h.dirs.slice(5, 8));
+    // The four a pass handles are all removals: the running release waits behind them.
+    expect(second.removed.map(row => row.dir)).toEqual(h.dirs.slice(5, 9));
     expect(fs.existsSync(h.dirs[0]!)).toBeTrue(); expect(fs.existsSync(h.dirs.at(-1)!)).toBeTrue();
     for (const dir of h.dirs.slice(1, 5)) expect(fs.existsSync(dir)).toBeTrue();
   } finally { read.mockRestore(); }
 }, 60_000);
+
+test.skipIf(process.platform !== "linux")("the retention pass withholds terminal completion until inspection.close settles", async () => {
+  const h = fixture(0);
+  const runId = "retention-run-fixture";
+  h.options.env.LLV_RETENTION_RUN_ID = runId;
+  const running = runRetentionPass(h.record, h.inputs, { ...h.options,
+    launch: { ...h.options.launch, args: [h.root, "close-pending"] } });
+  let settled = false;
+  void running.then(() => { settled = true; }, () => { settled = true; });
+  const deadline = Date.now() + 5_000;
+  while (!fs.existsSync(path.join(h.root, "inspection-close-started")) && Date.now() < deadline)
+    await new Promise(resolve => setTimeout(resolve, 10));
+  try {
+    expect(fs.existsSync(path.join(h.root, "inspection-close-started"))).toBeTrue();
+    expect(fs.existsSync(h.options.reportFile)).toBeTrue();
+    expect(JSON.parse(fs.readFileSync(h.options.reportFile, "utf8")).runId).toBe(runId);
+    expect(settled).toBeFalse();
+  } finally { fs.writeFileSync(path.join(h.root, "allow-inspection-close"), "yes"); }
+  const report = await running;
+  expect(report.runId).toBe(runId);
+  expect(report.errors).toEqual([]);
+  h.ended();
+}, 30_000);
+
+test.skipIf(process.platform !== "linux")("the pass takes the one walk lease: it and a sweep refuse each other, and short memory defers it before a release is read", async () => {
+  const h = fixture(4);
+  const walk = () => withSweepWalk(sweepMonotonicNow() + 60_000, async () => "walked", () => false);
+  const outcome = (running: Promise<unknown>) => running.then(() => "ran",
+    (error: unknown) => error instanceof SweepWalkDeferred ? error.reason : String(error));
+  const untouched = () => {
+    expect(fs.existsSync(h.options.reportFile)).toBeFalse();
+    for (const dir of h.dirs) expect(fs.existsSync(path.join(dir, "package.json"))).toBeTrue();
+    h.ended();
+  };
+  // A walk holds the install's lease.
+  await withSweepWalk(sweepMonotonicNow() + 60_000, async () => {
+    expect(await outcome(runRetentionPass(h.record, h.inputs, h.options))).toBe("busy");
+  }, () => false);
+  untouched();
+  // Memory runs short before the release phase.
+  fs.writeFileSync(path.join(h.root, "pressured"), "pressured");
+  expect(await outcome(runRetentionPass(h.record, h.inputs, h.options))).toBe("memory");
+  untouched();
+  fs.rmSync(path.join(h.root, "pressured"));
+  // A pass holding its inspection refuses the production sweep helper's walk.
+  const preload = path.join(h.root, "healthy.ts");
+  fs.writeFileSync(preload, `
+    import fs from "node:fs";
+    const read = fs.readFileSync;
+    fs.readFileSync = (file, ...args) => file === "/proc/meminfo" ? "MemTotal: 32768000 kB\\nMemAvailable: 16384000 kB\\n"
+      : file === "/proc/pressure/memory" ? "some avg10=0.00\\nfull avg10=0.00\\n" : read(file, ...args);
+  `);
+  const sweep = new WorktreeSweepWorker({ executable: process.execPath, entry: "--preload",
+    args: [preload, path.join(import.meta.dir, "../worktreeSweep.worker.ts")] });
+  const running = runRetentionPass(h.record, h.inputs, { ...h.options,
+    launch: { ...h.options.launch, args: [h.root, "close-pending"] } });
+  try {
+    const deadline = Date.now() + 20_000;
+    while (!fs.existsSync(path.join(h.root, "inspection-close-started")) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    expect(fs.existsSync(path.join(h.root, "inspection-close-started"))).toBeTrue();
+    expect(await outcome(walk())).toBe("busy");
+    expect(await sweep.attemptTemp()).toBeNull();
+    expect(sweep.lastDeferral).toBe("busy");
+  } finally {
+    fs.writeFileSync(path.join(h.root, "allow-inspection-close"), "yes");
+    await running.catch(() => {});
+    await sweep.close();
+  }
+  expect((await running).errors).toEqual([]);
+  expect(await walk()).toBe("walked");
+}, 90_000);
 
 test.skipIf(process.platform !== "linux")("a pass reads fresh owner inputs across its IPC wait and closes its helper", async () => {
   const h = fixture(4); let entered!: () => void; let release!: () => void;
@@ -70,6 +146,31 @@ test.skipIf(process.platform !== "linux")("a pass reads fresh owner inputs acros
     expect(report.kept).toContainEqual(expect.objectContaining({ dir: h.dirs[1], reason: "in-flight" }));
     expect(fs.existsSync(h.dirs[1]!)).toBeTrue(); h.ended();
   } finally { release(); await running; }
+}, 30_000);
+
+test.skipIf(process.platform !== "linux")("pressure after dispatch settles the first removal and defers before the next candidate", async () => {
+  const h = fixture(6);
+  const first = h.dirs[1]!, second = h.dirs[2]!;
+  const marker = path.join(h.root, "pressured");
+  let fenced = false;
+  const running = runRetentionPass(h.record, h.inputs, { ...h.options,
+    launch: { ...h.options.launch, args: [h.root, "pressure-transition"] },
+    fence: claim => {
+      if (claim === first) { fs.writeFileSync(marker, "pressured"); fenced = true; }
+      return true;
+    } });
+  try {
+    expect(await running.catch((error: unknown) => error)).toMatchObject({ reason: "memory" });
+    expect(fenced).toBeTrue();
+    expect(fs.existsSync(first)).toBeFalse();
+    expect(fs.existsSync(second)).toBeTrue();
+    const report = JSON.parse(fs.readFileSync(h.options.reportFile, "utf8"));
+    expect(report.removed).toEqual([expect.objectContaining({ dir: first })]);
+    h.ended();
+    fs.unlinkSync(marker);
+    const resumed = await runRetentionPass(h.record, h.inputs, h.options);
+    expect(resumed.removed[0]?.dir).toBe(second);
+  } finally { await running.catch(() => {}); }
 }, 30_000);
 
 test.skipIf(process.platform !== "linux")("a process entering quarantined trash during the final owner IPC is refused at the closed gate", async () => {

@@ -50,14 +50,16 @@ the data. These reads need Delegatus running. See
 One line per area:
 
 - **Conversations.** Read, search, message and steer agents: `list_conversations`, `get_conversation`, `conversation_messages`, `search_transcripts`, `search_memory`, `send_message`, `message_receipt`, `conversation_deliverability`, `conversation_action`, `spawn_agent`.
+- **Figures.** `show_visual` draws a chart, a table, a diagram, a timeline, key metrics or a comparison in the chat, in its place in the agent's answer. It checks the data, says which field is wrong, and stores nothing. The same figures can be written as fenced blocks in the answer. Agents that answer through the Telegram relay do not have it yet. See [figures](../design/intelligent-ui/README.md).
 - **Board and tasks.** `board_snapshot`, `create_task`, `list_tasks`, `get_task`, `update_task`. `publish_prototype_review`, `read_prototype_review` and `resend_prototype_review_telegram` post numbered variants for you to choose from and read your choice back.
 - **Pipelines.** `create_pipeline`, `list_pipelines`, `get_pipeline`, `pipeline_action`, `link_task_to_pipeline`. A stage agent calls `stage_report` for its verdict and `leave_lesson` for the rule it leaves; `curate_rules` is the curator's.
-- **The orchestrator seat.** `create_orchestrator`, `get_orchestrator`, `rotate_orchestrator`, `send_message_to_orchestrator`, `seat_tick_settings`, `bridge_report`, `bridge_directive`. See [work across projects](#work-across-projects).
+- **The orchestrator seat.** `create_orchestrator`, `get_orchestrator`, `rotate_orchestrator`, `send_message_to_orchestrator`, `seat_tick_settings`, `bridge_report`, `bridge_directive`. A seat records a decision you give in chat with `record_operator_decision`: Delegatus checks the quote against the words you typed, and a changed decision is added beside the earlier one. A decision that holds for later work is an order: for one task, the project or the whole machine, and until the task ends, a date or your next word. Every new seat starts with the orders in force, and every wake names their number and version. See [work across projects](#work-across-projects).
 - **Accounts.** `account_limits`, `account_project_binding`, `conversation_migration`.
-- **Roles.** `role_presets` reads which engine, model and effort each role runs on. The orchestrator seat and your own session can change them, as **Roles: engine and model** under **Settings** → **Roles and workers** does.
+- **Roles.** `role_presets` reads which engine, model and effort each role runs on. The orchestrator seat and your own session can change them, as **Agent mapping** under **Settings** → **Roles and workers** does. With `project` a change holds for that project alone, until a date if you give one.
 - **Updates.** `auto_updates` reads the Update dialog's state. The Delegatus project's seat and your own session can turn automatic updates on or off.
 - **Agent browser access.** `grant_agent_browser_access` lets a project's currently designated seat place Delegatus's existing browser-check member in the workspace holding that project, with role `member`. The server identifies the member from the live session in `$HOME/.local/share/delegatus-agent-login/state.json`. No member is created. Omit `workspaceId` to resolve the project's workspace automatically, or supply it as an assertion. Another member, workspace or role is refused, as are missing or expired logins and unassigned projects. Repeating the action keeps the existing membership; a change records the seat conversation, workspace and time in team activity on the operator's authority. An owner or workspace manager can remove it through the existing membership controls.
 - **Bug reports.** `issue_report`. See [bug reports](#bug-reports).
+- **Linked installs.** A designated seat or the operator's session links two machines with three tools. `link_check_address` runs this install's public address check and, when a reverse proxy fails it, answers the corrected Caddy and nginx configuration. `link_propose` takes the other install's `address` (and optionally `project`, to share it on both machines) and publishes one decision form whose link opens the confirmation there; after that press the connecting install collects the pairing code itself and links, and the project's seat hears the outcome. A solo install with no link record for that address also waits for its operator to allow the link on the form. A team install waits for an owner to choose the link on it. No code is shown, typed or returned. `link_share_project` shares a project with the linked machines and answers each machine's state; on a team install it is refused, and the owner shares in Linked installs. An agent a team member directs manages no link. See [one-click linking](../design/linked-installs.md#m14-one-click-linking).
 - **GitHub App access.** A designated seat or the operator's session calls `github_app_connect` with `repository` and, when needed, a `permissions` map of GitHub keys to `read` or `write`. Delegatus publishes one decision form with the required GitHub links, polls for installation or permission approval, proves the credential, then declares the repository and reports to the project's current seat. A grant for the calling project's own repository completes without a second form answer; a different project's repository needs the person's choice in the form. Reuse `clientRequestId` to replay the first answer; use a fresh key to read the open request. The confirmation window lasts 24 hours. See [the connection design](../design/forge-app-connect-repository.md).
 - **Telegram bot.** `telegram_bot_chats`, `telegram_bot_send`, `telegram_bot_send_document`, `telegram_bot_send_media` and `telegram_bot_messages` post to chats you allowed in **Settings** → **Telegram** and read what the bot received.
 - **You and the machine.** `operator_snapshot`, `request_attention`, `dismiss_attention`, `agent_activity`, `agent_fleet`, `lifecycle_events`, `resources`, `deployment_status`, `deploy_exact_sha`, `backfill_worktree_projects`.
@@ -87,18 +89,21 @@ When an orchestrator hits a Delegatus failure, it asks you first. An
 `issue-reporter` then writes the report and checks its privacy. The
 orchestrator shows you the exact title and body in chat, and you decide last,
 even when the privacy hints are not clean. It then asks in a decision form,
-under the preview and in the **Decisions** tab. The approving option names the
-whole text it approves, so an approval of an earlier wording does not carry
-over. Only your own choice of that option publishes: taking the form's
+under the preview and in the **Decisions** tab, with the choice it recommends
+marked: publish the report, publish it and have an agent fix the defect in a
+pull request to the Delegatus repository, fix it locally without publishing,
+ask for an edit, or decline. Both publishing options name the whole text they
+approve, so an approval of an earlier wording does not carry over. Only your
+own choice of one of them publishes: taking the form's
 recommendations, **Other** or a decision the orchestrator made on its own does
 not. One preview is filed once.
 
-## Moving your view and clearing a flag
+## Asking you to look and clearing a flag
 
-`request_attention` moves your open Delegatus view to a conversation, task
-or other target and returns once the browser gets there. It does not wait
-for your reply, and a Return button takes you back. On a phone it shows a
-notice and moves nothing. `dismiss_attention` clears a card's "needs you"
+`request_attention` shows you a notice about a conversation, task or other
+target: a caption on the desktop, the notices sheet on a phone. Press it to go
+there. It never moves or scrolls your view by itself, and the agent is told
+so. `dismiss_attention` clears a card's "needs you"
 flag until something new comes up, the same as the card's Dismiss; called
 without a target, it reads the project's **Needs you** list.
 

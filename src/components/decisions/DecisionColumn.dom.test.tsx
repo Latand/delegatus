@@ -76,9 +76,11 @@ async function render(node: React.ReactNode) {
 }
 const click = async (element: Element | null) => { expect(element).not.toBeNull(); await act(async () => (element as HTMLElement).click()); };
 
-test("the Decisions tab counts the same waiting forms and undelivered cards as the panel", async () => {
+test("the Decisions tab and the strip count the waiting forms and leave out an answer whose delivery is stuck", async () => {
   const notice: PrototypeReviewNotice = { id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT,
     title: "Deploy tonight?", createdAt: "2026-10-11T14:42:00.000Z", target: { kind: "seat-decision", project: "project-a", reviewId: SEAT } };
+  const stuck: PrototypeReviewNotice = { ...notice, id: "prototype:pr_stuck", reviewId: "pr_stuck", title: "Move the release?", undelivered: true,
+    target: { kind: "seat-decision", project: "project-a", reviewId: "pr_stuck" } };
   function Counts() {
     const count = DecisionColumn.useOpenDecisionCount("project-a");
     return <><output>{count}</output><DecisionStripLine count={count} onOpen={() => {}} />
@@ -87,13 +89,56 @@ test("the Decisions tab counts the same waiting forms and undelivered cards as t
   publishPrototypeNotices([notice, { ...notice, id: "other", project: "project-b" }]);
   const host = await render(<Counts />);
   expect(host.querySelector("output")!.textContent).toBe("1");
+  expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("1");
+  expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
+  /* The same form answered and stuck in delivery: nothing waits, so no badge and no strip. */
   await act(async () => publishPrototypeNotices([{ ...notice, undelivered: true }]));
+  expect(host.querySelector("output")!.textContent).toBe("0");
+  expect(host.querySelector("[data-decision-strip]")).toBeNull();
+  expect(host.querySelector("[data-decision-tab-count]")).toBeNull();
+  /* A stuck answer beside a waiting form: the waiting one alone counts. */
+  await act(async () => publishPrototypeNotices([stuck, notice]));
   expect(host.querySelector("output")!.textContent).toBe("1");
-  expect(host.querySelector("[data-decision-strip]")).not.toBeNull();
+  expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("1");
   expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
-  await act(async () => publishPrototypeNotices([notice]));
-  expect(host.querySelector("output")!.textContent).toBe("1");
-  expect(host.querySelector("[data-decision-tab-count]")!.textContent).toBe("1");
+});
+
+test("an answer whose delivery is stuck counts nothing, leaves «Needs you», and stands with Retry among the saved answers", async () => {
+  publishPrototypeNotices([{ id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT, title: "Deploy tonight?",
+    createdAt: "2026-10-11T14:42:00.000Z", undelivered: true, target: { kind: "seat-decision", project: "project-a", reviewId: SEAT } }]);
+  const held = seatDecision({ decision: { chosen: [], comment: "", answers: [{ questionId: "when", options: [0] }, { questionId: "why", options: [0] }], at: "2026-10-16T08:00:00Z", delivery: { state: "failed", retryable: true } } });
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "project-a", decisions: [held] }))) as unknown as typeof fetch;
+  function Column() {
+    const count = DecisionColumn.useOpenDecisionCount("project-a");
+    return <><output>{count}</output><DecisionColumn.DecisionTabs count={count} tab="decisions" onTab={() => {}} />
+      <DecisionList project="project-a" initial={[held]} /><DecisionList project="project-a" initial={[held]} records /></>;
+  }
+  const host = await render(<Column />);
+  expect(host.querySelector("output")!.textContent).toBe("0");
+  expect(host.querySelector("[data-decision-tab-count]")).toBeNull();
+  /* «Needs you» lists the same set it counts: nothing. */
+  const needs = host.querySelector("[data-decision-list]")!;
+  expect(needs.getAttribute("data-decision-list")).toBe("0");
+  expect(needs.querySelector("[data-decision-list-empty]")).not.toBeNull();
+  expect(needs.querySelector("[data-decision-card]")).toBeNull();
+  /* The record and its Retry stand in the saved answers. */
+  const saved = host.querySelector("[data-decision-records]")!;
+  expect(saved.getAttribute("data-decision-records")).toBe("1");
+  expect(saved.querySelector('[data-decision-card="answered"] [data-decision-delivery="failed"]')).not.toBeNull();
+  expect(host.querySelectorAll("[data-decision-retry]")).toHaveLength(1);
+});
+
+test("the saved answers draw nothing while no record is held, and only the records when forms wait beside them", async () => {
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "project-a", decisions: [] }))) as unknown as typeof fetch;
+  const empty = await render(<DecisionList project="project-a" initial={[seatDecision()]} records />);
+  expect(empty.querySelector("[data-decision-records]")).toBeNull();
+  expect(empty.textContent).toBe("");
+  await act(async () => { root?.unmount(); });
+  root = null;
+  const mixed = await render(<DecisionList project="project-a" initial={[seatDecision(), { ...failedRecord(), id: "pr_saved" }]} records />);
+  expect(mixed.querySelector("[data-decision-records]")!.getAttribute("data-decision-records")).toBe("1");
+  expect(mixed.querySelector('[data-decision-card="open"]')).toBeNull();
+  expect(mixed.querySelector('[data-decision-card="answered"]')).not.toBeNull();
 });
 
 test("rejecting variants in a decision form requires corrections and keeps the rejected draft after a refused write", async () => {
@@ -295,14 +340,14 @@ const lateDecision = () => seatDecision({ id: LATE, title: "Which account tonigh
 const listed = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>("[data-decision-row], [data-decision-card]")].map((node) => node.dataset.decisionRow ?? node.dataset.decisionReview);
 
 test("the newest decision is listed first and stands open; the read's oldest-first order and equal times are turned over", () => {
-  const { newestDecisionsFirst } = DecisionColumn;
+  const { decisionsByDeadline } = DecisionColumn;
   const early = taskDecision(); const late = seatDecision();
-  expect(newestDecisionsFirst([early, late]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
-  expect(newestDecisionsFirst([late, early]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
+  expect(decisionsByDeadline([early, late]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
+  expect(decisionsByDeadline([late, early]).map((decision) => decision.id)).toEqual([SEAT, TASK]);
   const twin = seatDecision({ id: LATE, createdAt: late.createdAt });
-  expect(newestDecisionsFirst([early, late, twin]).map((decision) => decision.id)).toEqual([LATE, SEAT, TASK]);
+  expect(decisionsByDeadline([early, late, twin]).map((decision) => decision.id)).toEqual([LATE, SEAT, TASK]);
   /* The two clocks the server writes compare as moments, whatever their spelling. */
-  expect(newestDecisionsFirst([seatDecision({ createdAt: "2026-10-11T14:42:00Z" }), lateDecision()]).map((decision) => decision.id)).toEqual([LATE, SEAT]);
+  expect(decisionsByDeadline([seatDecision({ createdAt: "2026-10-11T14:42:00Z" }), lateDecision()]).map((decision) => decision.id)).toEqual([LATE, SEAT]);
 });
 
 for (const touch of [false, true]) test(`the column and the phone's sheet list the newest first and open it when nothing is picked${touch ? " (phone)" : ""}`, async () => {
@@ -415,7 +460,7 @@ test("a request for a form opens it again after the operator folded the column",
 test("an answer's record in the column folds to its row as well; the feed's record has nothing to fold", async () => {
   const held = seatDecision({ decision: { chosen: [], comment: "Keep the recommendation.", answers: [{ questionId: "when", options: [0] }, { questionId: "why", options: [0] }], at: "2026-10-16T08:00:00Z", delivery: { state: "failed", retryable: true } } });
   globalThis.fetch = (async () => new Response(JSON.stringify({ project: "project-a", decisions: [] }))) as unknown as typeof fetch;
-  const host = await render(<DecisionList project="project-a" initial={[held]} />);
+  const host = await render(<DecisionList project="project-a" initial={[held]} records />);
   const fold = host.querySelector('[data-decision-card="answered"] header > [data-decision-collapse]')!;
   expect(fold.getAttribute("aria-expanded")).toBe("true");
   expect(fold.getAttribute("aria-label")).toBe("Collapse «Deploy tonight?»");
@@ -692,7 +737,7 @@ for (const touch of [false, true]) test(`a native association can be revoked in 
     posts.push(JSON.parse(String(init?.body)));
     return new Response(JSON.stringify(refuse ? { error: "association store busy" } : { project: "project-a", decisions: [] }), { status: refuse ? 409 : 200 });
   }) as typeof fetch;
-  const host = await render(<DecisionList project="project-a" touch={touch} initial={[active]} />);
+  const host = await render(<DecisionList project="project-a" touch={touch} initial={[active]} records />);
   expect(host.textContent).toContain("Access approved"); expect(host.textContent).not.toContain("waiting for an orchestrator");
   await click(host.querySelector("[data-native-association-revoke]"));
   expect(host.querySelector('[role="alert"]')?.textContent).toContain("association store busy");
@@ -711,7 +756,7 @@ test("C: an undelivered answer is shown as a record and retry uses the saved ans
     if (init?.method === "POST") posts.push(JSON.parse(String(init.body)));
     return new Response(JSON.stringify({ project: "project-a", decisions: [] }));
   }) as typeof fetch;
-  const host = await render(<DecisionList project="project-a" initial={[held]} />);
+  const host = await render(<DecisionList project="project-a" initial={[held]} records />);
   expect(host.querySelector('[data-decision-card="answered"]')).not.toBeNull();
   expect(host.querySelector("[data-decision-send]")).toBeNull();
   expect(host.textContent).toContain("Keep the recommendation.");
@@ -736,7 +781,7 @@ const failedRecord = () => seatDecision({ decision: { chosen: [], answers: [{ qu
 
 test("the column's Retry keeps the record in place as sending while the request is held, sends once, and a refusal restores it with the reason", async () => {
   const server = heldPosts(() => new Response(JSON.stringify({ error: "prototype decision is busy" }), { status: 409 }));
-  const host = await render(<DecisionList project="project-a" initial={[failedRecord()]} />);
+  const host = await render(<DecisionList project="project-a" initial={[failedRecord()]} records />);
   await click(host.querySelector("[data-decision-retry]"));
   expect(host.querySelector('[data-decision-card="answered"]')).not.toBeNull();
   expect(host.querySelector("[data-decision-delivery]")?.getAttribute("data-decision-delivery")).toBe("pending");
@@ -753,7 +798,7 @@ test("the column's Revoke reads as refused at once and a refusal brings the appr
   const active = seatDecision({ nativeAssociationState: "approved", source: { conversationId: null },
     decision: { chosen: [], answers: [{ questionId: "when", options: [1] }, { questionId: "why", options: [1] }], comment: "", at: "2026-10-15T09:00:00Z", delivery: { state: "no-orchestrator", retryable: true } } });
   const server = heldPosts(() => new Response(JSON.stringify({ error: "association store busy" }), { status: 409 }));
-  const host = await render(<DecisionList project="project-a" initial={[active]} />);
+  const host = await render(<DecisionList project="project-a" initial={[active]} records />);
   await click(host.querySelector("[data-native-association-revoke]"));
   expect(host.textContent).toContain("Access refused");
   expect(host.querySelector("[data-native-association-revoke]")).toBeNull();
@@ -782,6 +827,31 @@ test("the pointer's Retry draws the message on its way at once, sends once, and 
 });
 
 
+test("a form whose one question is its title says it once: the options stand under the header, and the group keeps the question as its name", async () => {
+  const one = seatDecision({ title: "Deploy tonight?", questions: [{ id: "deploy", text: " Deploy  tonight? ", options: [{ label: "Yes", recommended: true }, { label: "No" }] }] });
+  const host = await render(<DecisionList project="project-a" initial={[one]} />);
+  const card = host.querySelector('[data-decision-card="open"]')!;
+  expect(card.querySelector("[data-prototype-question-number]")).toBeNull();
+  expect([...card.querySelectorAll("p, span")].filter((node) => !node.children.length && node.textContent?.replace(/\s+/g, " ").trim() === "Deploy tonight?")).toHaveLength(1);
+  expect(card.querySelector('[role="radiogroup"]')!.getAttribute("aria-label")).toBe(" Deploy  tonight? ");
+  expect(card.querySelectorAll('[data-prototype-option^="deploy:"]')).toHaveLength(2);
+  /* Another question, or a second one, is drawn with its number. */
+  await act(async () => { root!.render(<DecisionList key="two" project="project-a" initial={[seatDecision()]} />); });
+  expect(host.querySelectorAll("[data-prototype-question-number]")).toHaveLength(seatDecision().questions!.length);
+});
+
+test("«Withdraw form» is the last line of the open card's own footer, for a form, a saved record and a round with no questions", async () => {
+  for (const decision of [seatDecision(), failedRecord(), { ...taskDecision(), questions: undefined }]) {
+    const host = await render(<DecisionList project="project-a" initial={[decision]} records={Boolean(decision.decision)} />);
+    const withdraw = host.querySelector("[data-decision-withdraw]")!;
+    const footer = withdraw.closest("footer")!;
+    expect(footer.closest("[data-decision-card]")).not.toBeNull();
+    expect(footer.lastElementChild!.contains(withdraw)).toBe(true);
+    await act(async () => { root?.unmount(); });
+    root = null;
+  }
+});
+
 for (const lang of ["en", "uk"] as const) for (const decided of [false, true]) {
   test(`withdraws a ${decided ? "saved answer" : "taskless form"} with local errors and retry (${lang})`, async () => {
     setLocale(lang);
@@ -794,19 +864,22 @@ for (const lang of ["en", "uk"] as const) for (const decided of [false, true]) {
       if (mode === "offline") throw new Error("private server detail");
       return new Response(JSON.stringify({ ok: mode === "ok", error: "private server detail" }), { status: mode === "server" ? 503 : mode === "conflict" ? 409 : mode === "forbidden" ? 403 : 200 });
     }) as typeof fetch;
-    const host = await render(<DecisionList project="project-a" initial={[decision]} />);
+    const host = await render(<DecisionList project="project-a" initial={[decision]} records={decided} />);
+    const list = decided ? "data-decision-records" : "data-decision-list";
     for (const failure of ["offline", "server", "conflict", "forbidden"] as const) {
       mode = failure;
       await click(host.querySelector("[data-decision-withdraw]"));
       expect(host.querySelector("[data-decision-withdraw-error]")?.textContent).toContain(lang === "uk" ? "Спробуйте ще раз" : "Try again");
       expect(host.textContent).not.toContain("private server detail");
-      expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("1");
+      expect(host.querySelector(`[${list}]`)!.getAttribute(list)).toBe("1");
     }
     mode = "ok";
     await click(host.querySelector("[data-decision-withdraw]"));
     expect(posts).toHaveLength(5);
     expect(posts[4]).toEqual({ project: "project-a", target: { kind: "prototype", taskId: null, reviewId: SEAT } });
-    expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("0");
+    /* The last saved answer withdrawn: the section leaves with it. */
+    if (decided) expect(host.querySelector(`[${list}]`)).toBeNull();
+    else expect(host.querySelector(`[${list}]`)!.getAttribute(list)).toBe("0");
   });
 }
 
@@ -818,4 +891,242 @@ for (const lang of ["en", "uk"] as const) for (const state of ["pending", "uncer
   expect(host.querySelector("[data-decision-delivery]")?.textContent).toBe(lang === "uk" ? "припинено" : "retired");
   expect(host.querySelector("[data-decision-retired]")?.textContent).toContain(lang === "uk" ? "30 хвилин" : "30 minutes");
   expect(host.querySelector("[data-decision-retry]")).toBeNull();
+});
+
+test("the cross-project list reads every project's forms, names each one's author and project, and answers each through its own project", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const { DecisionOriginProvider } = await import("./decisionOrigin");
+  const legatusForm = seatDecision({ id: `pr_${"c".repeat(32)}`, title: "Roll back the release?", project: "legatus:install-1", createdAt: "2026-10-11T14:50:00.000Z" });
+  const otherSeat = seatDecision({ id: `pr_${"d".repeat(32)}`, title: "Rotate the seat?", project: "project-b", createdAt: "2026-10-11T14:10:00.000Z" });
+  let served = [taskDecision(), otherSeat, seatDecision(), legatusForm];
+  const reads: string[] = [];
+  const posts: Array<{ project: string; reviewId: string }> = [];
+  globalThis.fetch = (async (url: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      const body = JSON.parse(String(init.body)) as { project: string; reviewId: string };
+      posts.push(body);
+      served = served.filter((row) => row.id !== body.reviewId);
+      return new Response(JSON.stringify({ project: body.project, decisions: served.filter((row) => row.project === body.project) }));
+    }
+    reads.push(String(url));
+    return new Response(JSON.stringify({ project: "*", decisions: served }));
+  }) as unknown as typeof fetch;
+  const names: Record<string, string> = { "project-a": "Alpha", "project-b": "Beta" };
+  const host = await render(
+    <DecisionOriginProvider value={{ projectName: (project) => project.startsWith("legatus:") ? "Legatus" : names[project] ?? project }}>
+      <DecisionList project={ALL_DECISIONS} />
+    </DecisionOriginProvider>,
+  );
+  await act(async () => { await Bun.sleep(20); });
+  expect(reads[0]).toBe("/api/projects/decisions?scope=all");
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("4");
+  /* Every row says who asked and where from: Legatus's own form by its badge alone, an orchestrator's by its project, a task round by its project and task. */
+  const origin = (id: string) => host.querySelector(`[data-decision-row="${id}"] [data-decision-origin], [data-decision-review="${id}"] [data-decision-origin]`)!;
+  expect(origin(legatusForm.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("legatus");
+  expect(origin(legatusForm.id).textContent).toBe("Legatus");
+  expect(origin(otherSeat.id).querySelector("[data-author-badge]")!.getAttribute("data-author-badge")).toBe("orchestrator");
+  /* Legatus's badge carries its helmet, 14 px; an orchestrator's keeps its glyph. */
+  const legatusMark = origin(legatusForm.id).querySelector("[data-author-badge] img[data-role-avatar]")!;
+  expect([legatusMark.getAttribute("data-role-avatar"), legatusMark.getAttribute("width")]).toEqual(["legatus", "14"]);
+  expect(origin(otherSeat.id).querySelector("[data-author-badge] img[data-role-avatar]")).toBeNull();
+  expect(origin(otherSeat.id).textContent).toBe("OrchestratorBeta");
+  expect(origin(TASK).querySelector("[data-author-badge]")).toBeNull();
+  expect(origin(TASK).textContent).toBe("Alpha · task: Self-update window");
+
+  /* The newest, Legatus's own form, stands open; its answer goes to Legatus's project. */
+  expect(host.querySelector("[data-decision-expanded]")!.getAttribute("data-decision-expanded")).toBe(legatusForm.id);
+  await click(host.querySelector(`[data-decision-review="${legatusForm.id}"] [data-decision-send]`));
+  expect(posts).toEqual([expect.objectContaining({ project: "legatus:install-1", reviewId: legatusForm.id })]);
+  /* The other projects' forms stay listed; only the answered one leaves. */
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("3");
+  await click(host.querySelector(`[data-decision-row="${otherSeat.id}"]`));
+  await click(host.querySelector(`[data-decision-review="${otherSeat.id}"] [data-decision-send]`));
+  expect(posts[1]).toMatchObject({ project: "project-b", reviewId: otherSeat.id });
+  expect(host.querySelector("[data-decision-list]")!.getAttribute("data-decision-list")).toBe("2");
+});
+
+test("a task round named after its task names only its project above its title, so the title says the name once", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const { DecisionOriginProvider } = await import("./decisionOrigin");
+  const named = { ...taskDecision(), title: "Self-update  window" };
+  globalThis.fetch = (async () => new Response(JSON.stringify({ project: "*", decisions: [named] }))) as unknown as typeof fetch;
+  const host = await render(
+    <DecisionOriginProvider value={{ projectName: () => "Alpha" }}>
+      <DecisionList project={ALL_DECISIONS} />
+    </DecisionOriginProvider>,
+  );
+  await act(async () => { await Bun.sleep(20); });
+  const origin = host.querySelector(`[data-decision-row="${TASK}"] [data-decision-origin], [data-decision-review="${TASK}"] [data-decision-origin]`)!;
+  expect(origin.textContent).toBe("Alpha");
+});
+
+/* ---- Slice 6: the answer timer ---- */
+const MIN = 60_000;
+type Timer = NonNullable<OperatorDecisionView["timer"]>;
+const running = (minutes: number, extra: { extendedMs?: number } = {}): Timer => ({ state: "running", at: new Date(Date.now() + minutes * MIN - 20_000).toISOString(),
+  extendedMs: extra.extendedMs ?? 0, basis: "Deploys are quiet at night.", takes: [{ questionId: "when", label: "Now" }, { questionId: "why", label: "No" }] });
+const cancelled = (): Timer => ({ state: "cancelled", at: new Date(Date.now() + 20 * MIN).toISOString(), remainingMs: 20 * MIN, extendedMs: 0, basis: "", takes: [] });
+const withTimer = (id: string, timer: Timer | undefined, createdAt: string): OperatorDecisionView => ({ ...seatDecision({ id, title: `Form ${id.slice(3, 5)}`, createdAt }), ...(timer ? { timer } : {}) });
+const ids = { a: `pr_${"a".repeat(32)}`, b: `pr_${"b".repeat(32)}`, c: `pr_${"c".repeat(32)}`, d: `pr_${"d".repeat(32)}` };
+
+test("lists run the soonest running deadline first, then cancelled, operator-only and no timer by their creation", () => {
+  const { decisionsByDeadline } = DecisionColumn;
+  const list = [
+    withTimer(ids.a, undefined, "2026-10-11T10:00:00.000Z"),
+    withTimer(ids.b, running(40), "2026-10-11T09:00:00.000Z"),
+    withTimer(ids.c, running(5), "2026-10-11T08:00:00.000Z"),
+    withTimer(ids.d, { state: "operator-only" }, "2026-10-11T11:00:00.000Z"),
+  ];
+  expect(decisionsByDeadline(list).map((decision) => decision.id)).toEqual([ids.c, ids.b, ids.d, ids.a]);
+  const withCancelled = [...list, { ...withTimer(`pr_${"e".repeat(32)}`, cancelled(), "2026-10-11T12:00:00.000Z") }];
+  expect(decisionsByDeadline(withCancelled).slice(0, 2).map((decision) => decision.id)).toEqual([ids.c, ids.b]);
+});
+
+function timerPosts(held: OperatorDecisionView[] = []) {
+  const posts: Array<Record<string, unknown>> = [];
+  let refuse: string | null = null;
+  globalThis.fetch = (async (_url: unknown, init?: RequestInit) => {
+    posts.push(JSON.parse(String(init?.body)));
+    return refuse ? new Response(JSON.stringify({ error: refuse }), { status: 409 }) : new Response(JSON.stringify({ project: "project-a", decisions: held }));
+  }) as typeof fetch;
+  return { posts, refuse: (reason: string | null) => { refuse = reason; } };
+}
+
+test("«+30 min», «Cancel» and «Restore the timer» post the deadline action, and a refusal shows on the row with the form kept", async () => {
+  const form = withTimer(SEAT, running(12), "2026-10-11T14:42:00.000Z");
+  const net = timerPosts([form]);
+  const host = await render(<DecisionList project="project-a" initial={[form]} />);
+  const action = (name: string) => host.querySelector<HTMLButtonElement>(`[data-timer-action="${name}"]`);
+  await click(action("extend"));
+  await click(action("cancel"));
+  expect(net.posts).toEqual([{ project: "project-a", reviewId: SEAT, deadline: "extend" }, { project: "project-a", reviewId: SEAT, deadline: "cancel" }]);
+  net.refuse("Only the operator can change the timer.");
+  await click(action("extend"));
+  expect(host.querySelector("[data-timer-error]")?.textContent).toContain("Only the operator can change the timer.");
+  expect(host.querySelector(`[data-decision-card="open"][data-decision-review="${SEAT}"]`)).not.toBeNull();
+  expect(host.querySelector('[data-timer-row="running"]')).not.toBeNull();
+  const again = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, cancelled(), "2026-10-11T14:42:00.000Z")]} />);
+  net.refuse(null);
+  await click(again.querySelector('[data-timer-action="restore"]'));
+  expect(net.posts.at(-1)).toEqual({ project: "project-a", reviewId: SEAT, deadline: "restore" });
+});
+
+test("the open row names the outcome at the deadline's clock time, the extension, and the draft line only while a draft is held", async () => {
+  const timer = running(12, { extendedMs: 30 * MIN });
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, timer, "2026-10-11T14:42:00.000Z")]} />);
+  const clock = new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" }).format(new Date((timer as { at: string }).at));
+  expect(host.querySelector("[data-timer-takes]")?.textContent).toBe(`At ${clock} Legatus picks: Now; No`);
+  expect(host.querySelector("[data-timer-extended]")?.textContent).toBe("You extended it by 30 min.");
+  expect(host.querySelector("[data-timer-draft]")).toBeNull();
+  await click(host.querySelector('[data-prototype-option="when:1"]'));
+  expect(host.querySelector("[data-timer-draft]")?.textContent).toBe("Your draft counts only after «Answer».");
+});
+
+test("a cancelled timer reads «No deadline» with no running arc, and the folded chip says the same", async () => {
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, cancelled(), "2026-10-11T14:42:00.000Z")]} />);
+  expect(host.querySelector('[data-timer-row="cancelled"] [data-timer-left]')?.textContent).toBe("No deadline");
+  expect(host.querySelectorAll('[data-timer-row="cancelled"] svg circle')).toHaveLength(1);
+  expect(host.querySelector('[data-timer-row="cancelled"] [data-timer-action="restore"]')?.textContent).toBe("Restore the timer");
+  const folded = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, cancelled(), "2026-10-11T14:42:00.000Z"), withTimer(ids.b, running(50, { extendedMs: 30 * MIN }), "2026-10-11T14:50:00.000Z"), withTimer(LATE, running(10), "2026-10-11T15:05:00.000Z")]} />);
+  const chips = [...folded.querySelectorAll("[data-timer-chip]")].map((chip) => chip.textContent);
+  expect(chips).toContain("No deadline");
+  expect(chips.some((text) => text?.includes("extended"))).toBe(true);
+});
+
+test("the operator-only state is drawn with no ring and no actions", async () => {
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, { state: "operator-only" }, "2026-10-11T14:42:00.000Z")]} />);
+  const mark = host.querySelector('[data-timer-row="operator-only"]');
+  expect(mark?.textContent).toBe("Only you");
+  expect(mark?.getAttribute("aria-label")).toBe("Only you can answer");
+  /* Beside the form's clock in its header, on no line of its own. */
+  expect(mark?.closest("header")?.querySelector("time")).not.toBeNull();
+  expect(host.querySelector("[data-timer-row] svg")).toBeNull();
+  expect(host.querySelector("[data-timer-action]")).toBeNull();
+});
+
+test("only the danger ring pulses, and only where motion is allowed", async () => {
+  const host = await render(<DecisionList project="project-a" initial={[withTimer(SEAT, running(3), "2026-10-11T14:42:00.000Z"), withTimer(TASK, running(41), "2026-10-11T14:20:00.000Z"), withTimer(LATE, running(12), "2026-10-11T15:05:00.000Z")]} />);
+  const rings = [...host.querySelectorAll("[data-timer-ring]")];
+  for (const ring of rings) {
+    const pulses = ring.getAttribute("class")!.includes("motion-safe:animate-pulse");
+    expect(pulses).toBe(ring.getAttribute("data-timer-ring") === "danger");
+  }
+  expect(rings.map((ring) => ring.getAttribute("data-timer-ring")).sort()).toContain("danger");
+});
+
+test("the strip and the phone chip carry «next deadline in N min», the phone chip without the count, in en and uk; an extension leaves counts alone", async () => {
+  const base: PrototypeReviewNotice = { id: `prototype:${SEAT}`, project: "project-a", taskId: null, reviewId: SEAT, title: "Deploy tonight?",
+    createdAt: "2026-10-11T14:42:00.000Z", target: { kind: "seat-decision", project: "project-a", reviewId: SEAT }, timer: running(4) as PrototypeReviewNotice["timer"] };
+  const second: PrototypeReviewNotice = { ...base, id: "prototype:two", reviewId: "pr_two", timer: running(40) as PrototypeReviewNotice["timer"], target: { kind: "seat-decision", project: "project-a", reviewId: "pr_two" } };
+  const { PrototypeNoticeChip } = await import("@/components/prototypeReview/PrototypeNoticeRow");
+  publishPrototypeNotices([base, second]);
+  const host = await render(<><DecisionStripLine count={2} onOpen={() => {}} project="project-a" /><PrototypeNoticeChip project="project-a" compact /></>);
+  expect(host.querySelector("[data-decision-strip] [data-timer-nearest]")?.textContent).toBe("next deadline in 4 min");
+  expect(host.querySelector("[data-decision-strip]")?.textContent).toContain("Needs you · 2");
+  const chip = host.querySelector("[data-prototype-notice-chip]")!;
+  expect(chip.querySelector("[data-prototype-notice-chip-word]")?.textContent).toBe("Needs you");
+  expect(chip.querySelector("[data-timer-nearest]")?.textContent).toBe("next deadline in 4 min");
+  await act(async () => setLocale("uk"));
+  expect(host.querySelector("[data-decision-strip] [data-timer-nearest]")?.textContent).toBe("найближчий дедлайн за 4 хв");
+  expect(host.querySelector("[data-prototype-notice-chip] [data-prototype-notice-chip-word]")?.textContent).toBe("Потрібні ви");
+  /* An extension changes the deadline and nothing else: the count stays, the time moves. */
+  await act(async () => publishPrototypeNotices([{ ...base, timer: running(34) as PrototypeReviewNotice["timer"] }, second]));
+  expect(host.querySelector("[data-decision-strip]")?.getAttribute("data-decision-strip")).toBe("2");
+  expect(host.querySelector("[data-decision-strip] [data-timer-nearest]")?.textContent).toBe("найближчий дедлайн за 34 хв");
+});
+
+test("the notice store republishes when a timer's deadline moves, and stays quiet when it did not", async () => {
+  const notice: PrototypeReviewNotice = { id: "prototype:x", project: "project-a", taskId: null, reviewId: "x", title: "T", createdAt: "2026-10-11T14:42:00.000Z",
+    target: { kind: "seat-decision", project: "project-a", reviewId: "x" }, timer: { state: "running", at: "2026-10-11T15:00:00.000Z" } };
+  const { useAllPrototypeNotices } = await import("@/components/prototypeReview/prototypeReviewStore");
+  const snapshots: unknown[] = [];
+  function Probe() { const all = useAllPrototypeNotices(); snapshots.push(all); return null; }
+  {
+    await render(<Probe />);
+    await act(async () => publishPrototypeNotices([notice]));
+    const first = new Set(snapshots).size;
+    await act(async () => publishPrototypeNotices([{ ...notice }]));
+    expect(new Set(snapshots).size).toBe(first);
+    await act(async () => publishPrototypeNotices([{ ...notice, timer: { state: "running", at: "2026-10-11T15:30:00.000Z" } }]));
+    expect(new Set(snapshots).size).toBe(first + 1);
+    await act(async () => publishPrototypeNotices([{ ...notice, timer: { state: "cancelled", at: "2026-10-11T15:30:00.000Z" } }]));
+    expect(new Set(snapshots).size).toBe(first + 2);
+  }
+});
+
+test("Legatus's strip, which counts every project's forms, names the nearest deadline among them all; a project's strip only its own", async () => {
+  const { ALL_DECISIONS } = await import("./useOperatorDecisions");
+  const notice = (id: string, project: string, minutes: number): PrototypeReviewNotice => ({ id: `prototype:${id}`, project, taskId: null, reviewId: id, title: id,
+    createdAt: "2026-10-11T14:42:00.000Z", target: { kind: "seat-decision", project, reviewId: id }, timer: running(minutes) as PrototypeReviewNotice["timer"] });
+  publishPrototypeNotices([notice("pr_own", "legatus:install-1", 22), notice("pr_far", "project-a", 9), notice("pr_near", "project-b", 4)]);
+  const host = await render(<>
+    <div data-every=""><DecisionStripLine count={3} onOpen={() => {}} project={ALL_DECISIONS} /></div>
+    <div data-own=""><DecisionStripLine count={1} onOpen={() => {}} project="project-a" /></div>
+  </>);
+  expect(host.querySelector("[data-every] [data-timer-nearest]")?.textContent).toBe("next deadline in 4 min");
+  expect(host.querySelector("[data-every] [data-timer-nearest]")?.getAttribute("data-timer-nearest")).toBe("danger");
+  expect(host.querySelector("[data-own] [data-timer-nearest]")?.textContent).toBe("next deadline in 9 min");
+});
+
+test("the short nearest deadline is its ring and time alone, in en and uk", async () => {
+  const { NearestDeadline } = await import("./AnswerTimer");
+  const host = await render(<NearestDeadline timers={[running(40), running(4), { state: "operator-only" }]} short />);
+  expect(host.querySelector("[data-timer-nearest]")?.textContent).toBe("4 min");
+  expect(host.querySelector("[data-timer-nearest] [data-timer-ring]")?.getAttribute("data-timer-ring")).toBe("danger");
+  await act(async () => setLocale("uk"));
+  expect(host.querySelector("[data-timer-nearest]")?.textContent).toBe("4 хв");
+});
+
+test("a folded waiting form with a timer keeps its whole title beside the chip; one with no timer stays one line", async () => {
+  const long = "Which merges first: the task limit or conversation switching?";
+  const host = await render(<DecisionList project="project-a" initial={[
+    withTimer(ids.a, running(3), "2026-10-11T14:50:00.000Z"),
+    { ...withTimer(ids.b, running(14), "2026-10-11T14:42:00.000Z"), title: long },
+    { ...withTimer(ids.c, undefined, "2026-10-11T14:40:00.000Z"), title: "No timer here" },
+  ]} />);
+  const title = (id: string) => host.querySelector(`[data-decision-row="${id}"] [data-decision-row-title]`)!;
+  expect(title(ids.b).textContent).toBe(long);
+  expect(title(ids.b).className).not.toContain("truncate");
+  expect(host.querySelector(`[data-decision-row="${ids.b}"] [data-timer-chip]`)?.textContent).toBe("14 min");
+  expect(title(ids.c).className).toContain("truncate");
 });

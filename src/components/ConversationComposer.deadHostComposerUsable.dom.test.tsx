@@ -58,7 +58,6 @@ import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
 import { installConversationComposerRuntimeForTests, resetConversationComposerRuntimeForTests } from "@/test-helpers/conversationComposerRuntime";
 import { agentCapabilitiesFromViews } from "./useAgentCapabilities";
-import { composerSlotKind } from "./ComposerBar";
 import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 
 const dom = new Window();
@@ -308,8 +307,8 @@ test.each(["en", "uk"] as const)(
       expect(send).toBeTruthy();
       expect(send.getAttribute("aria-disabled")).toBe("false");
       expect(send.disabled).toBe(false);
-      /* No "host is dead — respawn to continue" strip stands between the
-         operator and the send. */
+      /* No send-blocked strip stands between the operator and the send: a
+         message to a finished agent brings it back by itself. */
       expect(host.querySelector('[data-testid="composer-send-blocked"]')).toBeNull();
       expect(host.textContent).not.toContain(translate(locale, "deadHost.sendBlocked"));
 
@@ -382,26 +381,6 @@ test.each(["conv-reclaimed", "conv-dead-structured"] as const)(
     }
   },
 );
-
-/* ── GATE D: the phone replaced Send with Respawn ───────────────────────────── */
-
-/**
- * The phone's one control under the field takes a kind from `composerSlotKind`,
- * and `killed` used to win outright: a stopped conversation offered «Respawn»
- * even with a message already typed. That is the restore-first button the
- * operator must never have to press — the send in the field raises the host by
- * itself. Respawn keeps the empty-draft case, where there is nothing to send
- * and asking for an agent back is the only useful action.
- */
-test("gate D — a typed draft on a stopped host keeps the phone's slot on Send", () => {
-  const stopped = { killed: true, offline: false, working: false, hasDraft: false };
-  expect(composerSlotKind({ ...stopped, hasDraft: true })).toBe("send");
-  /* Nothing typed: Respawn is still the one useful action, and it gates nothing. */
-  expect(composerSlotKind(stopped)).toBe("respawn");
-  /* A runtime bus that is down cannot admit the send at all, so the honest kind
-     there stays the queue — a stopped host does not change that. */
-  expect(composerSlotKind({ ...stopped, hasDraft: true, offline: true })).toBe("queue");
-});
 
 /* ── The draft survives the reload that a dead host usually comes with ──────── */
 

@@ -4,6 +4,7 @@ import path from "node:path";
 import type { Writable } from "node:stream";
 
 import { stateDir } from "@/lib/configDir";
+import { backgroundCommand, lowerSpawnedPriority, MAINTENANCE_SCOPE_ALLOWANCE_BYTES } from "@/lib/maintenance/backgroundPriority";
 
 /* Where the process started: a caller may change directory later. */
 const STARTED_IN = process.cwd();
@@ -32,6 +33,13 @@ export type LeasedHelperOptions = {
       worker the candidate's own requests wait on keeps running until its
       Viewer exits instead. */
   followRelease?: boolean;
+  /** A maintenance helper: the guardian, and with it the whole helper tree,
+      starts niced inside a maintenance scope the kernel holds to this memory
+      cap (backgroundPriority.ts). The guardian moves too, so it still ends its
+      helper when the Viewer's own cgroup is torn down around it. */
+  background?: { memoryCapBytes: number; placement?: "auto" | "host" | "container" | "off" };
+  /** A POSIX flock passed to the guardian and helper for their full lifetime. */
+  lifetimeLockFd?: number;
 };
 
 /* A process that owns no state directory still leases its helpers; they are
@@ -63,7 +71,11 @@ export function spawnLeasedHelper(
   options: LeasedHelperOptions = {},
 ): ChildProcess {
   const port = process.env.PORT?.trim();
-  const child = spawn(process.execPath, [helperLeaseEntry(), name, "--", spec.command, ...spec.args], {
+  const guardian = [helperLeaseEntry(), name, "--", spec.command, ...spec.args];
+  const launch = options.background ? backgroundCommand(process.execPath, guardian, { env: spec.env,
+    placement: options.background.placement, memoryMaxBytes: options.background.memoryCapBytes + MAINTENANCE_SCOPE_ALLOWANCE_BYTES })
+    : { command: process.execPath, args: guardian };
+  const child = spawn(launch.command, launch.args, {
     cwd: spec.cwd,
     env: {
       ...spec.env,
@@ -71,10 +83,14 @@ export function spawnLeasedHelper(
       ...(stateDirectory ? { LLV_HELPER_LEASE_TARGET: path.join(stateDirectory, "viewer-release.json") } : {}),
       ...(port && options.followRelease !== false ? { LLV_HELPER_LEASE_PORT: port } : {}),
       ...(options.input ? { LLV_HELPER_LEASE_INPUT: "3" } : {}),
+      LLV_HELPER_LEASE_SLOT: options.lifetimeLockFd === undefined ? undefined : "4",
     },
-    stdio: ["pipe", options.stdout ?? "ignore", options.stderr ?? "ignore", ...(options.input ? ["pipe" as const] : [])],
+    stdio: ["pipe", options.stdout ?? "ignore", options.stderr ?? "ignore",
+      ...(options.input || options.lifetimeLockFd !== undefined ? [options.input ? "pipe" as const : "ignore" as const] : []),
+      ...(options.lifetimeLockFd === undefined ? [] : [options.lifetimeLockFd])],
   });
   child.stdin?.on("error", () => { /* the guardian's exit reports the failure */ });
+  if (options.background) lowerSpawnedPriority(child);
   return child;
 }
 

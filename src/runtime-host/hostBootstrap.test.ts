@@ -29,6 +29,7 @@ function predecessor(overrides: Partial<{ id: string; name: string; image: strin
 function plan(mode: RuntimeHostBootstrapMode, overrides: Partial<Parameters<typeof planRuntimeHostBootstrap>[0]> = {}) {
   return planRuntimeHostBootstrap({
     mode,
+    changedEnvironmentKeys: [],
     revision,
     image,
     predecessor: predecessor(),
@@ -104,11 +105,9 @@ test("issue 1216: the plan states that a staged successor waits with no deadline
   }
 });
 
-test("issue 1216: the plan and stage modes both promise to stop nothing", () => {
-  for (const mode of ["plan", "stage"] as const) {
-    expect(renderRuntimeHostBootstrapPlan(plan(mode)))
-      .toContain("nothing — this mode never stops a container");
-  }
+test("only stage can replace its parked successor while the predecessor serves", () => {
+  expect(renderRuntimeHostBootstrapPlan(plan("plan"))).toContain("nothing — this mode never stops a container");
+  expect(renderRuntimeHostBootstrapPlan(plan("stage"))).toContain(`only the parked successor ${candidate().container}`);
 });
 
 test("issue 1216: a bootstrap without a running runtime host is refused by name", () => {
@@ -141,6 +140,15 @@ test("issue 1216: plan mode changes nothing at all", async () => {
   expect(recorded.calls).toEqual([]);
 });
 
+test("a plan awaiting candidate image defaults cannot stage or hand over", async () => {
+  for (const mode of ["stage", "hand-over"] as const) {
+    const recorded = recorder();
+    await expect(executeRuntimeHostBootstrap(plan(mode, { imageDefaultsPending: true }), candidate(), recorded.ports))
+      .rejects.toThrow("waiting for the candidate image");
+    expect(recorded.calls).toEqual([]);
+  }
+});
+
 test("issue 1216: stage mode creates the successor and leaves the predecessor serving", async () => {
   const recorded = recorder();
 
@@ -148,7 +156,7 @@ test("issue 1216: stage mode creates the successor and leaves the predecessor se
 
   expect(outcome.handedOver).toBe(false);
   expect(recorded.calls).toEqual([`stage:${revision}`]);
-  expect(recorded.lines.some((line) => line.startsWith("nothing was stopped;"))).toBe(true);
+  expect(recorded.lines.some((line) => line.startsWith("the predecessor keeps serving;"))).toBe(true);
   /* The completion line is what an operator reads before walking away, so it
      carries the same promise the plan made. */
   expect(recorded.lines).toContain(`staged runtime-host successor ${runtimeHostSuccessorName(revision, image)}; it is parked on the singleton fence with no deadline`);

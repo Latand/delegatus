@@ -1,6 +1,6 @@
 import { afterAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act } from "react";
+import { act, useLayoutEffect } from "react";
 import { createRoot } from "react-dom/client";
 
 import { installActEnv } from "@/test-helpers/actEnv";
@@ -56,6 +56,10 @@ test("65 subscriptions across consumers read every stall and retain other batche
     expect(container.querySelector('[data-reader="receipts"]')?.textContent).not.toContain("missing");
     expect(container.querySelector('[data-reader="message"]')?.textContent).toBe(ids[64]!);
     await act(async () => { root.render(<Reading name="message" operations={ids.slice(64)} />); await Bun.sleep(100); });
+    expect(container.textContent).toBe(ids[64]!);
+    await act(async () => root.render(null));
+    globalThis.fetch = Object.assign(async () => new Response(null, { status: 503 }), { preconnect() {} });
+    await act(async () => { root.render(<Reading name="message" operations={ids.slice(64)} />); await Bun.sleep(25); });
     expect(container.textContent).toBe(ids[64]!);
   } finally {
     await act(async () => root.unmount());
@@ -122,3 +126,175 @@ test("an answered batch publishes its stall while another batch stays pending th
     container.remove();
   }
 }, 10_000);
+
+test("an answered batch only commits the consumers of its operation ids, including a missing record", async () => {
+  const ids = Array.from({ length: 65 }, (_, i) => "isolated-poll-" + i);
+  const finish = new Map<string, (response: Response) => void>();
+  const commits = [0, 0];
+  const previousFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const batch = new URL(String(input), "http://localhost").searchParams.getAll("operationId");
+    return new Promise<Response>((resolve, reject) => {
+      finish.set(batch[0]!, resolve);
+      init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once:true });
+    });
+  }) as typeof fetch;
+  function Reader({ index }: { index: number }) {
+    const reading = useDeliveryProgress(index ? ids.slice(64) : ids.slice(0,64), true);
+    useLayoutEffect(() => { commits[index] = (commits[index] ?? 0) + 1; });
+    return <output data-batch={index}>{reading.readAt}</output>;
+  }
+  const host = document.createElement("div");
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  try {
+    await act(async () => { root.render(<><Reader index={0}/><Reader index={1}/></>); });
+    expect(finish.has(ids[64]!)).toBe(true);
+    const mounted = [...commits];
+    await act(async () => { finish.get(ids[64]!)!(Response.json({ records: [] })); });
+    expect(Number(host.querySelector('[data-batch="1"]')!.textContent)).toBeGreaterThan(0);
+    expect(commits[0]).toBe(mounted[0]);
+    expect(commits[1]).toBeGreaterThan(mounted[1]!);
+    const afterSecond = commits[1];
+    await act(async () => { finish.get(ids[0]!)!(Response.json({ records: [] })); });
+    expect(Number(host.querySelector('[data-batch="0"]')!.textContent)).toBeGreaterThan(0);
+    expect(commits[1]).toBe(afterSecond);
+  } finally {
+    await act(async () => root.unmount());
+    globalThis.fetch = previousFetch;
+    resetDeliveryProgressPollerForTests();
+    host.remove();
+  }
+});
+
+test("a slow poll can close an accepted send and trigger one recipient check across multiple ticks", async () => {
+  const { DELIVERY_PROGRESS_POLL_MS, useOperatorMessage } = await import("./useDeliveryProgress");
+  const originalInterval = globalThis.setInterval;
+  const originalFetch = globalThis.fetch;
+  let tick: (() => void) | undefined;
+  const requests: Array<{ poll: boolean; finish: (value: Response) => void }> = [];
+  globalThis.setInterval = ((callback: () => void, ms: number) => {
+    if (ms !== DELIVERY_PROGRESS_POLL_MS) return originalInterval(callback, ms);
+    tick = callback;
+    return originalInterval(callback, 100_000);
+  }) as typeof setInterval;
+  globalThis.fetch = ((input: RequestInfo | URL) => new Promise<Response>(finish => {
+    const url = new URL(String(input), "http://localhost");
+    requests.push({ poll: url.searchParams.get("poll") === "1", finish });
+  })) as typeof fetch;
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  const ref = { conversationId: "conversation_slow", submissionId: "slow" };
+  function Reading() {
+    const { delivery } = useOperatorMessage(ref.conversationId, ref.submissionId, "one");
+    return <output>{delivery.state}</output>;
+  }
+  const answer = (index: number, value: object) => act(async () => requests[index]!.finish(
+    Response.json({ operatorMessages: [{ ...ref, ...value }] })));
+  try {
+    await act(async () => root.render(<Reading />));
+    await answer(0, { state: "accepted" });
+    expect(container.textContent).toBe("accepted");
+    tick!();
+    tick!();
+    expect(requests.map(r => r.poll)).toEqual([false, true]);
+    await answer(1, { state: "unknown" });
+    expect(requests.map(r => r.poll)).toEqual([false, true, false]);
+    await answer(2, { state: "confirmed", proof: "claude-echo" });
+    tick!();
+    expect(container.textContent).toBe("confirmed");
+    expect(requests).toHaveLength(3);
+  } finally {
+    globalThis.setInterval = originalInterval;
+    globalThis.fetch = originalFetch;
+    await act(async () => root.unmount());
+  }
+});
+
+test("late answers cannot overwrite a newer check or move to another conversation with the same key", async () => {
+  const { useOperatorMessage } = await import("./useDeliveryProgress");
+  const pending: Array<(value: Response) => void> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = Object.assign(() => new Promise<Response>(resolve => pending.push(resolve)), { preconnect() {} });
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Reading({ conversation }: { conversation: string }) {
+    const { delivery, check } = useOperatorMessage(conversation, "same", "one");
+    return <button onClick={check}>{delivery.state}</button>;
+  }
+  const answer = (index: number, conversationId: string, value: object) => act(async () => pending[index]!(
+    Response.json({ operatorMessages: [{ conversationId, submissionId: "same", ...value }] })));
+  try {
+    await act(async () => root.render(<Reading conversation="conversation_one" />));
+    await act(async () => container.querySelector("button")!.click());
+    await answer(1, "conversation_one", { state: "confirmed", proof: "claude-input" });
+    await answer(0, "conversation_one", { state: "lost", proof: "rejected" });
+    expect(container.textContent).toBe("confirmed");
+    await act(async () => root.render(<Reading conversation="conversation_two" />));
+    await answer(2, "conversation_one", { state: "confirmed", proof: "claude-input" });
+    expect(container.textContent).toBe("unknown");
+    await act(async () => container.querySelector("button")!.click());
+    await answer(3, "conversation_two", { state: "lost" });
+    expect(container.textContent).toBe("unknown");
+  } finally { await act(async () => root.unmount()); globalThis.fetch = original; }
+});
+
+/* A missed read cannot revoke an arrival: an empty or failed batch is read
+   again at most twice, and neither it nor a batch without this message turns a
+   confirmed message back to unknown. */
+test("a confirmed message stays confirmed through failed, empty and unmatched reads, and an empty read is retried twice", async () => {
+  const { DELIVERY_PROGRESS_POLL_MS, useOperatorMessage } = await import("./useDeliveryProgress");
+  const originalInterval = globalThis.setInterval;
+  const originalTimeout = globalThis.setTimeout;
+  const originalFetch = globalThis.fetch;
+  const retries: Array<{ ms: number; run: () => void }> = [];
+  globalThis.setInterval = ((callback: () => void, ms: number) => originalInterval(callback, ms === DELIVERY_PROGRESS_POLL_MS ? 100_000 : ms)) as typeof setInterval;
+  globalThis.setTimeout = ((callback: () => void, ms?: number, ...rest: unknown[]) => {
+    if (ms && ms % DELIVERY_PROGRESS_POLL_MS === 0) {
+      retries.push({ ms, run: callback });
+      return 0 as unknown as ReturnType<typeof setTimeout>;
+    }
+    return originalTimeout(callback, ms, ...rest);
+  }) as typeof setTimeout;
+  const requests: Array<(value: Response) => void> = [];
+  globalThis.fetch = Object.assign(() => new Promise<Response>(resolve => requests.push(resolve)), { preconnect() {} });
+  const ref = { conversationId: "conversation_kept", submissionId: "kept" };
+  const container = document.createElement("div");
+  const root = createRoot(container);
+  function Reading() {
+    const { delivery, check } = useOperatorMessage(ref.conversationId, ref.submissionId, "one");
+    return <button onClick={check}>{delivery.state}</button>;
+  }
+  const reply = (index: number, response: Response) => act(async () => requests[index]!(response));
+  try {
+    await act(async () => root.render(<Reading />));
+    await reply(0, Response.json({ operatorMessages: [{ ...ref, state: "confirmed", proof: "claude-echo" }] }));
+    expect(container.textContent).toBe("confirmed");
+
+    await act(async () => container.querySelector("button")!.click());
+    await reply(1, new Response(null, { status: 503 }));
+    expect(container.textContent).toBe("confirmed");
+    expect(retries.map(retry => retry.ms)).toEqual([DELIVERY_PROGRESS_POLL_MS]);
+    await act(async () => retries[0]!.run());
+    await reply(2, Response.json({ operatorMessages: [] }));
+    expect(container.textContent).toBe("confirmed");
+    expect(retries.map(retry => retry.ms)).toEqual([DELIVERY_PROGRESS_POLL_MS, 2 * DELIVERY_PROGRESS_POLL_MS]);
+    await act(async () => retries[1]!.run());
+    await reply(3, Response.json({ operatorMessages: [] }));
+    /* Two retries, then the read stops; the arrival stands. */
+    expect(requests).toHaveLength(4);
+    expect(retries).toHaveLength(2);
+    expect(container.textContent).toBe("confirmed");
+
+    /* A batch that answered other messages but not this one is no retraction either. */
+    await act(async () => container.querySelector("button")!.click());
+    await reply(4, Response.json({ operatorMessages: [{ ...ref, submissionId: "another", state: "unknown" }] }));
+    expect(retries).toHaveLength(2);
+    expect(container.textContent).toBe("confirmed");
+  } finally {
+    globalThis.setInterval = originalInterval;
+    globalThis.setTimeout = originalTimeout;
+    globalThis.fetch = originalFetch;
+    await act(async () => root.unmount());
+  }
+});

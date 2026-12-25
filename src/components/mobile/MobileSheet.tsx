@@ -19,6 +19,9 @@ import { Z } from "@/components/layers";
  * 200 ms. It is modal in the sense `useModalLayer` already implements: Tab is
  * trapped, Escape answers, body scroll locks, focus returns to the opener.
  *
+ * A `tall` sheet caps at the second detent's height instead of 88 % and takes a
+ * 44 px header, for a long list that is the whole sheet (the Projects sheet).
+ *
  * A sheet never creates a history entry; the navigation store (`mobileNav`)
  * says which one is open, and the shell renders it last. The receipt slot
  * inside a sheet sits between its body and its footer, the same slot the
@@ -67,6 +70,8 @@ const SHEET_TAP_CLICK_MS = 500;
 const EXPANDED_HEIGHT = "calc(100% - env(safe-area-inset-top) - 3.5rem)";
 const EXPANDED_CLASS = "h-[calc(100%-env(safe-area-inset-top)-3.5rem)] min-h-[88%] max-h-none";
 const EXPANDED_MIN = "88%";
+/** A `tall` sheet's cap: the expanded height, taken only when the body needs it. */
+const TALL_CLASS = "max-h-[calc(100%-env(safe-area-inset-top)-3.5rem)]";
 
 export type SheetDetent = "collapsed" | "expanded";
 
@@ -107,8 +112,11 @@ export function MobileSheet({
   pinned,
   expandable = false,
   full = false,
+  tall = false,
   titleHidden = false,
+  titleWraps = false,
   onClose,
+  onEscape,
   children,
   receiptStore,
 }: {
@@ -123,9 +131,15 @@ export function MobileSheet({
   expandable?: boolean;
   /** Fullscreen (the prototype review): no handle, no rounded top, the footer at the screen's foot. */
   full?: boolean;
+  /** Caps at the expanded height rather than 88 %, under a 44 px header; a short body still draws a short sheet. */
+  tall?: boolean;
   /** The title only names the dialog for assistive tech: the body already says what it holds. */
   titleHidden?: boolean;
+  /** The title is a sentence: it wraps instead of ending in dots. */
+  titleWraps?: boolean;
   onClose: () => void;
+  /** Escape alone, for a sheet whose page steps back on it; the ×, the scrim and the drag stay `onClose`. */
+  onEscape?: () => void;
   children: ReactNode;
   /** Tests inject their own receipt store; the app uses the singleton. */
   receiptStore?: ReceiptStore;
@@ -136,7 +150,7 @@ export function MobileSheet({
   const [expanded, setExpanded] = useState(false);
   const clearTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pressedAt = useRef<number | null>(null);
-  useModalLayer({ containerRef: sheetRef, onClose });
+  useModalLayer({ containerRef: sheetRef, onClose: onEscape ?? onClose });
   useEffect(() => () => { if (clearTimer.current) clearTimeout(clearTimer.current); }, []);
   const detent: SheetDetent = expandable && expanded ? "expanded" : "collapsed";
 
@@ -283,7 +297,7 @@ export function MobileSheet({
         data-mobile2-sheet={name}
         data-mobile2-detent={expandable ? detent : undefined}
         className={`flex flex-col bg-raised shadow-2 outline-none transition-[transform,opacity] duration-[320ms] ease-[cubic-bezier(0.2,0,0,1)] starting:translate-y-6 starting:opacity-0 motion-reduce:transition-none ${
-          full ? "h-full max-h-full rounded-none pt-[env(safe-area-inset-top)]" : detent === "expanded" ? `${EXPANDED_CLASS} rounded-t-[16px]` : "max-h-[88%] rounded-t-[16px]"
+          full ? "h-full max-h-full rounded-none pt-[env(safe-area-inset-top)]" : detent === "expanded" ? `${EXPANDED_CLASS} rounded-t-[16px]` : `${tall ? TALL_CLASS : "max-h-[88%]"} rounded-t-[16px]`
         } pb-[calc(6px+env(safe-area-inset-bottom))]`}
       >
         {full ? null : expandable ? (
@@ -303,8 +317,8 @@ export function MobileSheet({
             <div className="mx-auto h-1 w-9 rounded-sm bg-strong" aria-hidden />
           </div>
         )}
-        <div className="flex min-h-12 shrink-0 touch-none items-center gap-1 pl-4 pr-1" data-mobile2-sheet-header {...handle}>
-          <h2 className={titleHidden ? "sr-only" : "min-w-0 flex-1 truncate text-title font-semibold text-primary"}>{title}</h2>
+        <div className={`flex ${tall ? "min-h-11" : "min-h-12"} shrink-0 touch-none items-center gap-1 pl-4 pr-1`} data-mobile2-sheet-header {...handle}>
+          <h2 className={titleHidden ? "sr-only" : `min-w-0 flex-1 text-title font-semibold text-primary ${titleWraps ? "py-2 [overflow-wrap:anywhere]" : "truncate"}`}>{title}</h2>
           {titleHidden ? <span className="flex-1" aria-hidden /> : null}
           {extra}
           <button type="button" className={CLOSE_BUTTON} aria-label={t("mobile2.sheet.close")} data-mobile2-close onClick={onClose}>
@@ -324,18 +338,19 @@ export function MobileSheet({
   );
 }
 
-/** A section header inside a sheet (the prototype's `.sh`). */
-export function MobileSheetSection({ children, count, className = "" }: { children: ReactNode; count?: number; className?: string }) {
+/** A section header inside a sheet (the prototype's `.sh`). `dense` is for a
+    sheet that gives its height to the rows under the headers. */
+export function MobileSheetSection({ children, count, className = "", dense = false }: { children: ReactNode; count?: number; className?: string; dense?: boolean }) {
   return (
-    <div className={`flex min-h-[34px] items-center gap-1.5 px-4 pt-1.5 text-label font-semibold text-secondary ${className}`}>
+    <div className={`flex ${dense ? "min-h-6" : "min-h-[34px]"} items-center gap-1.5 px-4 pt-1.5 text-label font-semibold text-secondary ${className}`}>
       {children}
       {count !== undefined ? <span className="text-caption font-semibold tabular-nums text-muted">{count}</span> : null}
     </div>
   );
 }
 
-export function MobileSheetDivider() {
-  return <div className="my-1.5 h-px shrink-0 bg-border" aria-hidden />;
+export function MobileSheetDivider({ dense = false }: { dense?: boolean }) {
+  return <div className={`${dense ? "my-0.5" : "my-1.5"} h-px shrink-0 bg-border`} aria-hidden />;
 }
 
 /** A row of icon cells for a sheet's most frequent actions: an icon over a

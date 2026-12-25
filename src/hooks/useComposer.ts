@@ -3,10 +3,14 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useImageAttachments } from "@/components/imageAttachments";
+import { usePhoneVoiceLive } from "@/components/voiceCompanion/phoneVoiceStore";
 import { performVoiceSend } from "@/hooks/composerVoiceSend";
 import { useDictation } from "@/hooks/useDictation";
 import { useIsMobile } from "@/hooks/useIsMobile";
-import { cardComposerCeiling, keyboardInset, mobileComposerCeiling, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { useMeasuredHeight } from "@/hooks/useMeasuredHeight";
+import { usePhoneField } from "@/hooks/usePhoneField";
+import { cardComposerCeiling, keyboardInset, PHONE_LINE_PX, visibleViewportHeight, wholeLineCeiling } from "@/lib/composerScroll";
+import { draftFromLiveField } from "@/lib/composerLiveOverlay";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 
 /* Live VISIBLE viewport height, tracked the same way as `useIsMobile`
@@ -30,15 +34,6 @@ const noViewportSubscription = () => () => {};
 function useViewportHeight(active: boolean): number {
   return useSyncExternalStore(active ? subscribeViewport : noViewportSubscription, () => visibleViewportHeight(window.innerHeight, window.visualViewport), () => 800);
 }
-/* The LAYOUT viewport height, tracked beside the visible one. The composer
-   box's own maximum height is written in `dvh`, which the on-screen keyboard
-   does not shrink (#983), so the ceiling needs both numbers: the visible one
-   says what fits above the keyboard, this one says how tall the composer's own
-   scroll box is allowed to be (#1483). */
-function useLayoutViewportHeight(active: boolean): number {
-  return useSyncExternalStore(active ? subscribeViewport : noViewportSubscription, () => window.innerHeight, () => 800);
-}
-
 /**
  * The on-screen keyboard's overlap with the layout viewport (#983): how much of
  * a full-height (100dvh) surface the keyboard covers when the browser refuses
@@ -81,6 +76,12 @@ export interface UseComposerOptions {
       in the message, so it takes any file. A composer without that road refuses
       one by name instead of dropping it. */
   acceptFiles?: boolean;
+  /** The project a streamed upload is made for (the conversation's). */
+  uploadProject?: string;
+  /** An attachment held outside this hook's tray (the task composer's
+      upload-on-add store) is unfinished or failed: Send waits for it as it does
+      for the tray's own. */
+  blocked?: boolean;
   /** Whether an in-flight delivery locks the text field. Queue-first composers
       (issue #561) pass `false`: a submitted message is already in the durable
       queue, so the input must stay typable while it is delivered — there is no
@@ -101,10 +102,15 @@ export interface UseComposerOptions {
       the box's own rows (`useComposerBox`); null where the box holds no
       transcript, whose budget is then a share of `boxHeight`. */
   boxBudget?: number | null;
-  /** Rows drawn inside the composer's box besides the field and the
-      accessory region — the phone's undelivered chip and own-message
-      navigator (2026-10-11) — whose height comes off the field's ceiling. */
-  innerRows?: number;
+  /** The conversation and its composer together, and the rows in it that never
+      yield (`useComposerBox`): what the phone's field is measured against.
+      Zero where this composer stands in no conversation. */
+  boxColumn?: number;
+  boxRows?: number;
+  /** The draft's own storage key. Dictation keeps a recording's audio in this
+      browser under it until a transcription succeeds, so the retry is offered by
+      this composer, also after a reload. Without one no audio is kept. */
+  dictationScope?: string;
 }
 
 /**
@@ -115,7 +121,7 @@ export interface UseComposerOptions {
  * own delivery (`submit`) and its own surrounding chrome; everything below the
  * text lives in `ComposerBar`.
  */
-export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, innerRows = 0 }: UseComposerOptions) {
+export function useComposer({ initialText, persistText, submit, disabled = false, imageCapability = null, acceptFiles = false, uploadProject, blocked = false, holdInputWhileBusy = true, viewActive = true, accessorySurfaces = 0, boxHeight = 0, boxBudget = null, boxColumn = 0, boxRows = 0, dictationScope }: UseComposerOptions) {
   /* A remount mid-typing (column reshuffles, draft handovers) restores the
      draft from storage; the ref always holds the latest text so async
      dictation callbacks append to what the user typed meanwhile instead of
@@ -146,6 +152,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     const next = typeof value === "function" ? value(draft.current) : value;
     publishText(next);
     persistText(next);
+  };
+  /* The field shows realtime dictation's unfinished words after the draft. An
+     edit read from the field becomes the draft without them; an edit that
+     changed them is refused (false), because the provider still owns them. */
+  const liveTextRef = useRef("");
+  const setFieldText = (value: string): boolean => {
+    const next = draftFromLiveField(value, liveTextRef.current);
+    if (next === null) return false;
+    setText(next);
+    return true;
   };
   /* The draft as a render input for the owner: only whether there is any text,
      because that is all the owner's render reads of it. */
@@ -184,8 +200,8 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      card's `ComposerBar` moves between the card and the floating PiP document
      mid-call, which remounts the textarea while this hook stays put — a one-shot
      effect would leave the new element without its IME mirror. */
-  const setTextRef = useRef(setText);
-  useLayoutEffect(() => { setTextRef.current = setText; });
+  const setTextRef = useRef(setFieldText);
+  useLayoutEffect(() => { setTextRef.current = setFieldText; });
   const detachInput = useRef<(() => void) | null>(null);
   /* The field as a render input, so a remounted one is sized on arrival: the
      autosize below otherwise re-measures only when the text changes, and a
@@ -212,50 +228,23 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     };
   }, []);
 
-  /* Grow ceiling: the desktop keeps its fixed ~6-row cap; the phone budgets
-     against the live VISIBLE viewport height so the field can open into a tall
-     multi-line input and re-measures on rotation/resize (issue #177 item 3).
-     With the on-screen keyboard up the visible viewport is roughly half the
-     screen — budgeting against the full layout height there grew the field
-     past what fits above the keyboard and pushed the picker/send controls out
-     of view (#983); on a short rotated viewport even the 160px cap overflows,
-     so the ceiling yields the chrome's share first and shrinks below it.
-     The LAYOUT height goes in beside it because the composer box's own cap is
-     written in `dvh`, which the keyboard leaves alone: with the keyboard DOWN
-     the visible viewport says the field has room it does not have, and the
-     field grew until the tools row holding Stop fell out of its own box
-     (#1483). The card composer now budgets the same way against the box it is
-     in — the conversation is a card of whatever height the board gave it, not
-     the screen — and both take the accessory region's reserve off the top, so
-     a grown draft cannot squeeze a surface the operator still has to reach
-     (#1629). One rule, two boxes. And on both the box itself takes no more
-     than the transcript's floor leaves it (2026-10-11). */
   const isMobile = useIsMobile(viewActive);
   const viewportH = useViewportHeight(viewActive);
-  const layoutH = useLayoutViewportHeight(viewActive);
-  const ceiling = isMobile
-    ? mobileComposerCeiling(viewportH, layoutH, accessorySurfaces, boxBudget, innerRows)
-    : cardComposerCeiling(boxHeight, accessorySurfaces, boxBudget === null ? null : boxBudget - innerRows);
-  /* On the phone the field stops at a whole line, so the top line of a long
-     draft is never cut by the field's edge. */
-  const maxPx = useMemo(() => {
-    if (!isMobile || !field) return ceiling;
-    const style = field.ownerDocument.defaultView?.getComputedStyle(field);
-    if (!style) return ceiling;
-    const chrome = style.boxSizing === "border-box"
-      ? parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
-      : 0;
-    return wholeLineCeiling(ceiling, parseFloat(style.lineHeight), chrome);
-  }, [isMobile, field, ceiling]);
-
   const attachments = useImageAttachments({
     onError: (message) => setStatus({ kind: "err", text: message }),
     onAdded: () => setStatus(null),
     imageCapability,
     acceptFiles,
+    uploadProject,
   });
 
   const insertSpoken = (spoken: string) => {
+    /* An operator editing inside the typed draft while dictation continues
+       keeps the caret there; the words are appended after it. */
+    const field = inputRef.current;
+    const editing = field && field.ownerDocument.activeElement === field
+      && Math.max(field.selectionStart, field.selectionEnd) < draft.current.trimEnd().length
+      ? [field.selectionStart, field.selectionEnd] as const : null;
     setText((prev) => (prev ? prev.trimEnd() + " " + spoken : spoken));
     setStatus(null);
     /* After the state-driven value updates, drop the caret at the end and
@@ -271,6 +260,10 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     requestAnimationFrame(() => {
       const el = inputRef.current;
       if (!el) return;
+      if (editing && el === field && el.ownerDocument.activeElement === el) {
+        el.setSelectionRange(editing[0], editing[1]);
+        return;
+      }
       el.focus({ preventScroll: true });
       const end = el.value.length;
       el.setSelectionRange(end, end);
@@ -280,11 +273,52 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   /* onUnclaimedText catches the cap auto-stop, whose transcript no stop()
      promise waits for — it goes into the input for review, never auto-sent.
      onLiveCommit lands realtime segments in the draft while still talking. */
+  /* A retried transcription replaces the words a failure kept in the field for the
+     same audio, where they still stand unedited; otherwise it is appended. */
+  const replaceSpoken = (text: string, shown: string) => {
+    const current = draft.current;
+    const at = shown ? current.lastIndexOf(shown) : -1;
+    if (at < 0) { if (text) insertSpoken(text); return; }
+    if (text && text !== shown) setText(current.slice(0, at) + text + current.slice(at + shown.length));
+    setStatus(null);
+  };
   const dictation = useDictation({
     onError: (message) => setStatus({ kind: "err", text: message }),
     onUnclaimedText: insertSpoken,
     onLiveCommit: insertSpoken,
+    onRecoveredText: replaceSpoken,
+    scope: dictationScope,
   });
+  useLayoutEffect(() => { liveTextRef.current = dictation.liveText; });
+
+  /* How tall the field may be. On the desktop it grows with its text up to what
+     the conversation's share leaves inside the composer's own box. On the phone
+     its height is one of two while the operator writes, and a few lines while
+     they do not (`phoneField`). Both stop at a whole line, so the top line of a
+     long draft is never cut by the field's edge. */
+  const callLive = usePhoneVoiceLive();
+  const phoneField = usePhoneField({
+    active: viewActive && isMobile,
+    column: boxColumn,
+    rows: boxRows,
+    visibleHeight: viewportH,
+    surfaces: accessorySurfaces,
+    dictating: dictation.phase === "rec" || dictation.phase === "busy",
+    call: callLive,
+  });
+  const [waiting, setWaiting] = useState<HTMLElement | null>(null);
+  const waitingHeight = useMeasuredHeight(isMobile ? null : waiting);
+  const ceiling = cardComposerCeiling(boxHeight, accessorySurfaces, boxBudget === null ? null : boxBudget - waitingHeight);
+  const cardMaxPx = useMemo(() => {
+    const style = isMobile || !field ? null : field.ownerDocument.defaultView?.getComputedStyle(field);
+    if (!style) return ceiling;
+    const chrome = style.boxSizing === "border-box"
+      ? parseFloat(style.paddingTop) + parseFloat(style.paddingBottom) + parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth)
+      : 0;
+    return wholeLineCeiling(ceiling, parseFloat(style.lineHeight), chrome);
+  }, [isMobile, field, ceiling]);
+  const maxPx = isMobile ? phoneField.lines * PHONE_LINE_PX : cardMaxPx;
+  const minPx = isMobile && phoneField.fixed ? maxPx : 0;
 
   /* Realtime dictation overlays the in-flight transcript on the draft; the
      draft itself stays clean until stop() resolves and insertSpoken appends
@@ -296,9 +330,16 @@ export function useComposer({ initialText, persistText, submit, disabled = false
      pins to the bottom on every update so the latest spoken words stay visible;
      while typing it pins only when the caret is at the end. */
   const autosize = useMemo(
-    () => ({ active: viewActive, field, maxPx, pinned: Boolean(dictation.liveText) }),
-    [viewActive, field, maxPx, dictation.liveText],
+    () => ({ active: viewActive, field, maxPx, minPx, pinned: Boolean(dictation.liveText) }),
+    [viewActive, field, maxPx, minPx, dictation.liveText],
   );
+
+  /* The Send button and Enter read `canSend`; dictation and a surface's own
+     menu actions do not, so each asks this before it takes the draft: a send
+     with a slot unfinished or failed would leave without it. The reason is the
+     line already standing under the field. */
+  const attachmentsUnsent = () => attachments.attachmentsRef.current.some((slot) => slot.status !== "ready");
+  const submitDraft = (overrideText?: string) => (attachmentsUnsent() ? undefined : submit(overrideText));
 
   /* One-tap voice send: stop the recording in flight, wait for the transcript,
      append it to whatever is already typed, then hand off to submit — no
@@ -316,7 +357,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     stop: dictation.stop,
     currentText: () => textRef.current,
     setText,
-    submit,
+    submit: submitDraft,
   });
 
   const dictationRecording = dictation.phase === "rec";
@@ -325,7 +366,7 @@ export function useComposer({ initialText, persistText, submit, disabled = false
   /* An attachment still decoding, or one that failed to read, blocks Send with a
      visible reason (issue #419): a send now would silently drop that image, so
      the composer waits for every slot to settle (or be removed/retried). */
-  const attachmentsBlocked = attachments.hasReading || attachments.hasError;
+  const attachmentsBlocked = blocked || attachments.hasReading || attachments.hasError;
   const canSend =
     !fieldsDisabled && !dictationBusy && !attachmentsBlocked
     && (dictationRecording || hasText || attachments.images.length > 0 || attachments.files.length > 0);
@@ -339,6 +380,9 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     subscribeText,
     getText,
     setText,
+    /* Applies an edit read from the field, which may show dictation's
+       unfinished words after the draft; false when the edit changed them. */
+    setFieldText,
     /* Restores an already-persisted draft from outside (a link-arrow drop)
        without re-persisting it through setText. */
     setTextState: publishText,
@@ -354,9 +398,14 @@ export function useComposer({ initialText, persistText, submit, disabled = false
     voiceSending,
     dictation,
     attachments,
+    /* The phone's field: its two heights, and what stands over it. */
+    phoneField,
+    /* What waits in the desktop's field, whose height the text gives up. */
+    measureWaiting: isMobile ? phoneField.measureWaiting : setWaiting,
     insertSpoken,
     stopAndSend,
-    submit,
+    submit: submitDraft,
+    attachmentsUnsent,
     dictationRecording,
     dictationBusy,
     fieldsDisabled,

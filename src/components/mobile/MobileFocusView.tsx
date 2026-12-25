@@ -1,6 +1,7 @@
 "use client";
 
-import { ScrollText } from "lucide-react";
+import { GLOBAL_RUNTIME_GATES } from "@/hooks/runtimeSubscriptions";
+import { Cloud, ScrollText } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { taskRelationsByPath } from "@/components/tasks/taskRelations";
@@ -10,18 +11,20 @@ import { useAccountName } from "@/hooks/useEngineAccounts";
 import { useBoardState } from "@/hooks/useBoardState";
 import { useKeyboardInset } from "@/hooks/useComposer";
 import { useNowSeconds } from "@/hooks/useNowSeconds";
-import { useRuntimeBusState, useRuntimeSessionForConversation } from "@/hooks/useRuntime";
+import { useRuntimeSelector, useRuntimeSessionForConversation } from "@/hooks/useRuntime";
 import { selectionInOrder, viewBus } from "@/hooks/viewPresenceBus";
 import { projectDisplayName } from "@/lib/displayNames";
 import type { ReviewGroup as Flow } from "@/components/flows/reviewGroup";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { useLocale } from "@/lib/i18n";
-import { conversationFrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatTitleKey } from "@/lib/roleFrames";
+import { seatKey as seatWordKey } from "@/lib/seatWords";
 import type { BoardTask } from "@/lib/tasks/types";
 import { firstLineTitle } from "@/lib/tasks/helpers";
 import type { FileEntry } from "@/lib/types";
 
 import { BranchPane } from "@/components/BranchPane";
+import { useCloudRead } from "@/hooks/cloudReadStatus";
 import { DraftAgentPane } from "@/components/DraftAgentPane";
 import { dropLegacyWorkflowDrafts } from "@/components/workflows/workflowModel";
 import { RoundDeck } from "@/components/flows/RoundDeck";
@@ -38,7 +41,10 @@ import { compactPipelineLayoutFlows } from "@/components/pipelines/pipelineModel
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { useFavorites } from "@/components/favorites/FavoritesContext";
 import { useOrchestratorSeat } from "@/components/orchestrator/useOrchestratorSeat";
+import { resolveSeatFile, seatLivenessOf } from "@/components/orchestrator/seatState";
+import { useOrchestratorIncumbent } from "@/components/orchestrator/useOrchestratorIncumbent";
 import { useSeatPanel } from "@/components/orchestrator/useSeatPanel";
+import { useSeatSurface } from "@/components/orchestrator/useSeatSurface";
 import { SessionTitle } from "@/components/session/SessionTitle";
 import { focusHandoffBus } from "@/components/attention/focusHandoffBus";
 import { deckKey } from "@/components/scheme/agentLinks";
@@ -218,8 +224,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const navState = useMobileNav();
   /* Offline is screen-level (§4.2): every conversation shows the last state
      received and the bar's meta line says so. */
-  const runtime = useRuntimeBusState();
-  const offline = runtime.enabled && runtime.connection === "offline";
+  const offline = useRuntimeSelector(state => state.enabled && state.connection === "offline", false, Object.is, true, GLOBAL_RUNTIME_GATES);
   const favoritesApi = useFavorites();
   /* The pinned pane, tagged with the project it belongs to. A project switch
      re-reads that project's remembered focus DURING the render that changes
@@ -335,13 +340,15 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   /* Presence: the phone reports the pinned pane as the sole visible transcript
      (a deck/draft carries no transcript path, so focus is null there). */
   useEffect(() => {
-    const focusedPath = activeFile ? activeFile.path : null;
+    /* Presence names transcripts of this machine; a cloud conversation is none. */
+    const shownPath = activeFile && !activeFile.cloudAttempt ? activeFile.path : null;
+    const focusedPath = shownPath;
     const boardOrder = layout.nodes.map((node) => node.file.path);
     viewBus.reportSlice({
       mode: "mobile-focus",
       focusedPath,
       selectedPaths: selectionInOrder(boardOrder, board.selection, { includeUnordered: true }),
-      visiblePaths: activeFile ? [activeFile.path] : [],
+      visiblePaths: shownPath ? [shownPath] : [],
       camera: null,
     });
   }, [activeFile, layout, board.selection]);
@@ -422,12 +429,40 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const projectCwd = useMemo(() => draftWorkingDirectory(files, project), [files, project]);
   const seatRead = useOrchestratorSeat(project, projectCwd || undefined);
   const seatStatus = seatRead.status;
-  const seatConversationId = seatStatus?.exists ? seatStatus.seat?.conversationId ?? null : null;
+  // A missing activation path may already have recovered to a catalogued
+  // generation. Keep seat actions attached to that durable conversation id.
+  const seatConversationId = seatStatus?.seat?.conversationId ?? null;
+  const seatPath = seatStatus?.seat?.path ?? null;
+  /* The seat sheet over this conversation (§4.2, §4.5): the `⋯`'s first-group
+     «Orchestrator seat» row is the phone's only route to the seat's status,
+     mandate and rotation now that the pinned row went with the strip. */
+  const [seatSheetOpen, setSeatSheetOpen] = useState(false);
+  /* The status read is enabled below; its last answer is this project's. */
+  const [seatReadWanted, setSeatReadWanted] = useState(false);
+  const seatIncumbentRead = useOrchestratorIncumbent(project, seatReadWanted);
+  const seatCurrentPath = seatIncumbentRead.incumbent?.conversationId === seatConversationId
+    ? seatIncumbentRead.incumbent?.transcriptPath ?? null
+    : null;
+  /* A pane at the path a reading already names, or one holding the seat's id at
+     its recorded path, names the seat by itself. Otherwise only the server's
+     current path says which pane holds it (a replacement may be listed under its
+     own native id), so the read is paid for here too, as it is while the sheet
+     is open. */
+  const boardNamesSeat = layout.nodes.some(({ file }) => seatCurrentPath !== null
+    ? file.path === seatCurrentPath
+    : seatStatus?.exists !== false && file.conversationId === seatConversationId && (seatPath === null || file.path === seatPath));
+  const wantsSeatRead = seatConversationId !== null && (seatSheetOpen || !boardNamesSeat);
+  if (seatReadWanted !== wantsSeatRead) setSeatReadWanted(wantsSeatRead);
   const seatKey = useMemo(() => {
     if (!seatConversationId) return null;
-    const seated = layout.nodes.find((node) => node.file.conversationId === seatConversationId);
-    return seated?.file.path ?? seatStatus?.seat?.path ?? null;
-  }, [layout.nodes, seatConversationId, seatStatus]);
+    const seated = resolveSeatFile({
+      files: layout.nodes.map((node) => node.file),
+      conversationId: seatConversationId,
+      seatPath,
+      currentPath: seatCurrentPath,
+    });
+    return seated?.path ?? seatCurrentPath ?? seatPath;
+  }, [layout.nodes, seatConversationId, seatPath, seatCurrentPath]);
   /* Everything the retired chip strip could pin is a switcher row, so removing
      the strip costs no destination: the conversations, the review-round decks
      that stand in for a folded reviewer transcript (#325 — a deck names the
@@ -483,10 +518,6 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
     [switchEntries, resolvedKey],
   );
 
-  /* The seat sheet over this conversation (§4.2, §4.5): the `⋯`'s first-group
-     «Orchestrator seat» row is the phone's only route to the seat's status,
-     mandate and rotation now that the pinned row went with the strip. */
-  const [seatSheetOpen, setSeatSheetOpen] = useState(false);
   /* The seat tick's own sheet, reached from the row inside the seat sheet
      (#1681). It REPLACES the seat sheet rather than stacking over it, and its
      close puts the seat sheet back. */
@@ -494,8 +525,22 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
   const [reportsSheetOpen, setReportsSheetOpen] = useState(false);
   const [seatHandoff, setSeatHandoff] = useState(false);
   const holdsSeat = resolvedKey !== null && seatKey !== null && resolvedKey === seatKey;
-  const seatPanel = useSeatPanel({ project, files, seat: seatRead, holdsSeat, open: seatSheetOpen });
+  const seatPanel = useSeatPanel({ project, files, seat: seatRead, holdsSeat, open: seatSheetOpen, incumbentRead: seatIncumbentRead });
   const openDecisions = useOpenDecisionCount(project);
+  /* Whether the seat's turn is idle with its host alive, read ONCE for every
+     phone surface that names the seat: the bar, the switcher row and the ⋯
+     menu head. The switcher opens over any conversation, so the seat's own
+     file and surface are read here and not only through `useSeatPanel`, which
+     answers while the seat itself is on screen. */
+  const seatFile = useMemo(
+    () => resolveSeatFile({ files, conversationId: seatConversationId, seatPath, currentPath: seatCurrentPath }),
+    [files, seatConversationId, seatPath, seatCurrentPath],
+  );
+  const seatSurface = useSeatSurface(seatFile);
+  const seatWaiting = seatPanel
+    ? seatPanel.state.kind === "live" && seatPanel.state.liveness === "waiting"
+    : seatConversationId !== null
+      && seatLivenessOf({ file: seatFile, surface: seatSurface, incumbent: null, hostLive: false }) === "waiting";
   /* A rotation confirmed from here lands in the SUCCESSOR: the incumbent stays
      live under the draft for as long as the rotation takes, so the phone waits
      for the seat read to name a conversation other than this one — and for the
@@ -578,8 +623,9 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
 
   /* ── The bar's title cell ──────────────────────────────────────────────── */
   const displayName = projectDisplayName(project, projectName);
-  /* The role frame: the seat's conversation is the orchestrator,
-     a stage attempt wears its stage's role, a review deck is a review. */
+  /* The role frame: the seat's conversation is the orchestrator (Legatus on
+     Legatus's own seat), a stage attempt wears its stage's role, a review
+     deck is a review. */
   const frameRole = activeFile
     ? conversationFrameRole({ seat: holdsSeat, stage: stage?.stage ?? null, file: activeFile })
     : activeDeck ? "reviewer" as const : null;
@@ -596,6 +642,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
         offline={offline}
         seat={holdsSeat}
         decisionWaiting={holdsSeat && openDecisions > 0}
+        seatWaiting={holdsSeat && seatWaiting}
         stage={stage}
         bump={bumpPulse?.side ?? null}
         renamed={renamed && renamed.path === activeFile.path ? renamed.title : null}
@@ -627,6 +674,8 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           title={displayName}
           entries={switchEntries}
           currentKey={resolvedKey}
+          seatWaiting={seatWaiting}
+          decisionWaiting={openDecisions > 0}
           onPick={(entry) => { close(); switchTo(entry, true); }}
           onBoard={canLeave ? () => { close(); nav.back(); } : undefined}
           onProjects={canLeave || !host ? undefined : () => nav.openSheet("projects")}
@@ -638,12 +687,14 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
       return (
         <MobileConversationMenu
           file={activeFile}
+          seatWaiting={holdsSeat && seatWaiting}
+          decisionWaiting={holdsSeat && openDecisions > 0}
           hasPinned={pinnedRelations.length > 0}
           backgroundCount={backgroundTasks.length}
           onOpenPinned={() => nav.openSheet("pinned")}
           onOpenBackground={() => nav.openSheet("background")}
           attentionCount={host?.attentionCount ?? 0}
-          onAttention={(host?.attentionCount ?? 0) > 0 || host?.noticeDot ? () => nav.openSheet("attention") : undefined}
+          onAttention={(host?.attentionCount ?? 0) > 0 ? () => nav.openSheet("attention") : undefined}
           onReports={holdsSeat ? () => nav.push({ kind: "reports" }) : undefined}
           stage={stage}
           crowned={Boolean(favoritesApi?.has(conversationIdentity(activeFile)))}
@@ -691,7 +742,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
        decisions wait (variant 3 of docs/design/operator-decision-forms.md):
        it opens the sheet with «Рішення» and «Звіти». */
     <div key={activeNode.file.path} data-testid="mobile-focused-pane" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch /> : null}
+      {holdsSeat ? <DecisionStripLine count={openDecisions} onOpen={() => openOperatorDecisions({ project })} touch project={project} /> : null}
       <ConversationRoleScope value={frameRole}>
         <BranchPane
           file={activeNode.file}
@@ -699,7 +750,7 @@ export function MobileFocusView({ project, projectName, groups, manual, files, f
           isRoot={activeNode.isRoot}
           showFavorite
           chromeInMenu
-          {...(holdsSeat ? { composerPlaceholder: t("composer.placeholderOrchestrator", { project: displayName }) } : {})}
+          {...(holdsSeat ? { composerPlaceholder: t(seatWordKey(project, "composer.placeholderOrchestrator"), { project: displayName }) } : {})}
           onClose={() => onClose(activeNode.file.path)}
           relatedTasks={relatedTasksByPath.get(activeNode.file.path)}
           onOpenTask={openPipelineTask}
@@ -874,8 +925,12 @@ const BAR_META_STATE = "min-w-0 max-w-[calc(100%-0.625rem)] truncate";
  * of the model) and takes what is left up to its own width. The model ends in
  * an ellipsis inside that; a line without the floor wraps the whole group out of
  * sight, so a model is never a single letter or a sliver.
+ *
+ * Beside a cloud glyph the floor drops by the 1rem the glyph and its gap take
+ * from the line, so the line wraps where a local agent's does and the model
+ * alone pays for the glyph.
  */
-function ChatIdentity({ file }: { file: FileEntry }) {
+function ChatIdentity({ file, working = false, besideGlyph = false }: { file: FileEntry; working?: boolean; besideGlyph?: boolean }) {
   const { t } = useLocale();
   const badge = engineBadge(file);
   const modelName = conversationModelLabel(file);
@@ -885,9 +940,9 @@ function ChatIdentity({ file }: { file: FileEntry }) {
   /* The cell ends in an ellipsis when the line has no room, so its title carries the full text, then the effort's own word. */
   const tier = effortTitle(file);
   return (
-    <span data-mobile2-chat-identity className="flex min-w-[calc(14px_+_0.5rem_+_6.5ch)] max-w-max grow basis-0 items-center gap-1">
+    <span data-mobile2-chat-identity className={`flex ${besideGlyph ? "min-w-[calc(14px_-_0.5rem_+_6.5ch)]" : "min-w-[calc(14px_+_0.5rem_+_6.5ch)]"} max-w-max grow basis-0 items-center gap-1`}>
       <span aria-hidden className="shrink-0 text-muted">·</span>
-      <ChatEngineMark file={file} />
+      <ChatEngineMark file={file} working={working} />
       <span data-mobile2-chat-model className="min-w-0 truncate" title={tier ? `${model} — ${tier}` : model}>{model}</span>
     </span>
   );
@@ -913,14 +968,15 @@ function ChatIdentity({ file }: { file: FileEntry }) {
  */
 function ChatAccountTag({ file }: { file: FileEntry }) {
   const { t } = useLocale();
-  const account = file.spawn?.accountId ?? accountIdFromPath(file.path);
+  const account = file.cloudAttempt ? file.cloudAttempt.accountId : file.spawn?.accountId ?? accountIdFromPath(file.path);
   /* #1846: a pick waiting for the next message is named here too, in the frame the sheet names it, so
      the conversation says where the next message goes with the sheet closed. */
   const runtime = useRuntimeSessionForConversation(file.conversationId, file.path);
-  const { next } = useIntendedAccount(conversationIdentity(file), account, runtime?.session.pendingReconfigure?.accountId);
+  const { next } = useIntendedAccount(conversationIdentity(file), account ?? "default", runtime?.session.pendingReconfigure?.accountId);
   /* Named by label, as the sheet's rows and the board name the same account. */
   const nameOf = useAccountName(file.engine === "codex" ? "codex" : "claude");
-  const moving = next !== account;
+  if (!account) return null;
+  const moving = next !== account && !file.cloudAttempt;
   if (!moving) {
     return (
       <span data-mobile2-chat-account className="max-w-[45%] shrink-0 truncate text-label font-medium leading-tight text-muted" title={nameOf(account)}>
@@ -958,17 +1014,37 @@ function ChatAccountTag({ file }: { file: FileEntry }) {
  * operator must not read as a running one because its own word ran out of room
  * (2026-08 audit findings 3 and 4).
  */
-export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskChange = null, seat = false, decisionWaiting = false }: { file: FileEntry; offline: boolean; stage: StagePosition | null; bump: "left" | "right" | null; renamed?: string | null; taskChange?: string | null;
+export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskChange = null, seat = false, decisionWaiting = false, seatWaiting = false }: { file: FileEntry; offline: boolean; stage: StagePosition | null; bump: "left" | "right" | null; renamed?: string | null; taskChange?: string | null;
   /** The project's orchestrator: its title is its role's name, whole, and its account is under ⋯ → Details. */
   seat?: boolean;
   /** A decision form of the seat's project is open: a finished turn reads «waiting». */
-  decisionWaiting?: boolean }) {
+  decisionWaiting?: boolean;
+  /** The seat is hosted and idle with no form open: its finished turn reads «waiting», quietly. */
+  seatWaiting?: boolean }) {
   const { t } = useLocale();
-  const bits = chatStateBits(t, file, { offline, decisionWaiting });
+  /* A cloud attempt's last step is known to its read; while that read is late nothing on the bar pulses. */
+  const cloud = file.cloudAttempt ?? null;
+  const read = useCloudRead(cloud ? file.path : null);
+  const bits = chatStateBits(t, cloud && read?.lastStepAt ? { ...file, mtime: read.lastStepAt / 1000 } : file, { offline, decisionWaiting, seatWaiting });
+  const working = bits.key === "working" && !read?.stale;
   /* While the server is being reconnected (#2071 D7) the quiet reconnecting
      line takes the meta line's place: the state it would show is the state
      from before the outage. */
   const reach = useServerReach();
+  /* The one thing a cloud agent wears that a local one does not: the glyph,
+     on the second line. It stands outside the run that wraps and truncates, so
+     the text beside it can neither push it off nor cut it. */
+  const cloudMark = cloud ? (
+    <span role="img" aria-label={t("kanban.identity.inCloud")} title={t("kanban.identity.inCloud")} data-cloud-label="" className="inline-flex shrink-0 text-secondary">
+      <Cloud className="h-3 w-3" aria-hidden />
+    </span>
+  ) : null;
+  /* The line that takes the meta line's place, when one does. */
+  const notice = reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
+    <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
+      {t("mobile2.chat.otherTask", { title: taskChange })}
+    </span>
+  ) : null;
   return (
     <span
       data-mobile2-chat-title
@@ -978,22 +1054,18 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
     >
       <span className="flex min-w-0 items-baseline gap-1.5">
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
-          {seat ? t("orchPanel.title") : cleanTitle(renamed ?? file.title, 90)}
+          {seat ? t(seatTitleKey(file.project)) : cleanTitle(renamed ?? file.title, 90)}
         </span>
-        {seat ? null : <ChatAccountTag file={file} />}
+        {seat || file.engine === "opencode" ? null : <ChatAccountTag file={file} />}
       </span>
-      {reach.kind === "reconnecting" ? <ReachLine reach={reach} /> : taskChange ? (
-        <span data-mobile2-chat-task-change="" className="min-w-0 truncate text-label font-medium leading-tight text-secondary">
-          {t("mobile2.chat.otherTask", { title: taskChange })}
-        </span>
-      ) : (
+      {notice ? (cloudMark ? <span className="flex min-w-0 items-center gap-1">{notice}{cloudMark}</span> : notice) : (
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
-          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${bits.key === "working" ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
+          <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${CHAT_TONE_DOT[bits.tone]} ${working ? "animate-pulse motion-reduce:animate-none" : ""}`} aria-hidden />
           <span data-mobile2-chat-state title={bits.phrase} className={`${BAR_META_STATE} ${CHAT_TONE_TEXT[bits.tone]}`}>{bits.phrase}</span>
           {offline ? null : (
             <>
-              <ChatIdentity file={file} />
+              <ChatIdentity file={file} working={working} besideGlyph={cloud !== null} />
               {stage?.current ? (
                 <span className="flex shrink-0 items-center gap-1">
                   <span aria-hidden className="text-muted">·</span>
@@ -1003,6 +1075,7 @@ export function ChatBarTitle({ file, offline, stage, bump, renamed = null, taskC
             </>
           )}
         </span>
+        {cloudMark}
         {/* The pending self-wake (#165). Its standing contract is that it shows
             on EVERY surface, the phone included, because a conversation that
             reads as idle is actually sleeping until a known time — and the
@@ -1046,7 +1119,7 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
         <span data-mobile2-title-text className="min-w-0 truncate text-title font-semibold leading-tight text-primary">
           {entry.label}
         </span>
-        {entry.file ? <ChatAccountTag file={entry.file} /> : null}
+        {entry.file && entry.file.engine !== "opencode" ? <ChatAccountTag file={entry.file} /> : null}
       </span>
       <span className={BAR_META_ROW}>
         <span className={BAR_META_LINE}>
@@ -1058,7 +1131,7 @@ export function EntryBarTitle({ entry, offline, bump }: { entry: SwitchEntry; of
           )}
           {/* The round on screen is a conversation like any other: it says which
               model, tier and account the sheet on this surface would change. */}
-          {!offline && entry.file ? <ChatIdentity file={entry.file} /> : null}
+          {!offline && entry.file ? <ChatIdentity file={entry.file} working={bits?.key === "working"} /> : null}
         </span>
         {/* The same standing contract as the conversation's own cell (#165). */}
         {entry.file?.pendingWakeup ? (

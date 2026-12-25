@@ -12,6 +12,7 @@ import {
   initializeRecipientInterruptionIndex,
   recipientInterruptionEvidence,
   recipientInterruptionObligationStore,
+  RecipientInterruptionEvidenceError,
   restartCutProposal,
   type InterruptionObligationInput,
 } from "./interruptionObligations";
@@ -336,6 +337,49 @@ test("recipient cut writers never scan unrelated cuts or fallback journals", asy
     expect(unrelatedReads).toBe(0);
     expect(journalScans).toBe(0);
   } finally { reader.mockRestore(); scanner.mockRestore(); }
+});
+
+test("recipient mutations redact lock queue replacement and leave the cut unwritten", async () => {
+  const obligations = path.join(directory, "recipient-mutation-lock-failure");
+  await initializeRecipientInterruptionIndex(obligations);
+  const writer = recipientInterruptionObligationStore(obligations, [releaseCut.conversationId]);
+  const pending = `${obligations}.pending.jsonl`;
+  const queue = `${pending}.write-locks`;
+  fs.rmSync(queue, { recursive: true, force: true });
+  fs.writeFileSync(queue, "replacement");
+  let failure: unknown;
+  try { writer.record(releaseCut); } catch (error) { failure = error; }
+  expect(failure).toBeInstanceOf(RecipientInterruptionEvidenceError);
+  expect(failure).toMatchObject({ category: "journal lock setup failed" });
+  expect((failure as Error).message).toBe("recipient interruption evidence is unavailable or incomplete (journal lock setup failed)");
+  expect((failure as Error).message).not.toContain(queue);
+  expect((failure as Error).cause).toMatchObject({ code: "EEXIST" });
+  fs.rmSync(queue);
+  fs.mkdirSync(queue);
+  expect(recipientInterruptionEvidence(obligations, [releaseCut.conversationId]).records).toEqual([]);
+});
+
+test("recipient lock admission classifies EDQUOT as redacted lock setup failure", async () => {
+  const obligations = path.join(directory, "recipient-lock-quota");
+  await initializeRecipientInterruptionIndex(obligations);
+  const pending = `${obligations}.pending.jsonl`;
+  const write = fs.writeFileSync;
+  const ticket = spyOn(fs, "writeFileSync").mockImplementation(((filename: unknown, ...args: unknown[]) => {
+    if (String(filename).startsWith(`${pending}.write-locks${path.sep}`)) {
+      throw Object.assign(new Error(`quota exceeded at ${String(filename)}`), { code: "EDQUOT" });
+    }
+    return Reflect.apply(write, fs, [filename, ...args]);
+  }) as typeof write);
+  try {
+    let failure: unknown;
+    try { recipientInterruptionEvidence(obligations, [releaseCut.conversationId]); }
+    catch (error) { failure = error; }
+    expect(failure).toBeInstanceOf(RecipientInterruptionEvidenceError);
+    expect(failure).toMatchObject({ category: "journal lock setup failed" });
+    expect((failure as Error).message).toBe("recipient interruption evidence is unavailable or incomplete (journal lock setup failed)");
+    expect((failure as Error).message).not.toContain(obligations);
+    expect((failure as Error).cause).toMatchObject({ code: "EDQUOT" });
+  } finally { ticket.mockRestore(); }
 });
 
 test("a failed canonical update rolls back its recipient index with its original record", async () => {
@@ -1032,4 +1076,263 @@ test("cut deduplication retains legacy pid/start equality across boot metadata",
       expect(store.record({ ...input, owner: null }).created).toBe(true);
     }
   }
+});
+
+// Keep real files and SQLite operations. Control the kernel observations that
+// would otherwise require privileged mounts and a reboot to reproduce.
+function stateDisk(obligations: string) {
+  const database = path.join(path.dirname(obligations), "state.sqlite");
+  const pending = `${obligations}.pending.jsonl`;
+  const device = BigInt(41);
+  const ctime = BigInt(101_000_000_000);
+  const disk = { marker: device, database: device, pending: device, boot: 100, inode: BigInt(12) };
+  const stat = fs.statSync;
+  const statSpy = spyOn(fs, "statSync").mockImplementation(((file: unknown, ...args: unknown[]) => {
+    const status = Reflect.apply(stat, fs, [file, ...args]) as fs.Stats | fs.BigIntStats | undefined;
+    if (status && "ctimeNs" in status) {
+      if (file === database) { status.dev = disk.database; status.ino = disk.inode; }
+      if (file === pending) { status.dev = disk.pending; status.mtimeNs = status.ctimeNs = ctime; }
+      if (file === obligations) { status.dev = disk.marker; status.ctimeNs = ctime; }
+    }
+    return status;
+  }) as typeof fs.statSync);
+  const read = fs.readFileSync;
+  const readSpy = spyOn(fs, "readFileSync").mockImplementation(((file: unknown, ...args: unknown[]) =>
+    file === "/proc/stat" ? (disk.boot ? `btime ${disk.boot}\n` : "") : Reflect.apply(read, fs, [file, ...args])) as typeof fs.readFileSync);
+  return {
+    disk, database, pending,
+    moveAll(device: bigint) { disk.database = disk.marker = disk.pending = device; },
+    restore() { readSpy.mockRestore(); statSpy.mockRestore(); },
+  };
+}
+
+// The retained generation requires both exact strings from the live files.
+function expectRetainedGenerationCanRead(obligations: string) {
+  const marker = JSON.parse(fs.readFileSync(obligations, "utf8"));
+  const database = fs.statSync(path.join(path.dirname(obligations), "state.sqlite"), { bigint: true });
+  const pending = fs.statSync(`${obligations}.pending.jsonl`, { bigint: true });
+  expect(marker.databaseIdentity).toBe(`${database.dev}:${database.ino}`);
+  expect(marker.pendingStamp).toBe([pending.dev, pending.ino, pending.size, pending.mtimeNs, pending.ctimeNs].join(":"));
+}
+
+for (const rebind of ["startup", "recipient writer", "general writer"] as const) {
+  test.skipIf(process.platform !== "linux")(`a prior-generation marker survives reboot and rollback through the ${rebind}`, async () => {
+    const obligations = path.join(directory, "renumbered-disk");
+    const fixture = stateDisk(obligations);
+    try {
+      await initializeRecipientInterruptionIndex(obligations);
+      const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+      expectRetainedGenerationCanRead(obligations);
+      const before = fs.readFileSync(obligations, "utf8");
+      fixture.disk.boot = 200;
+      fixture.moveAll(BigInt(42));
+      expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
+      expect(fs.readFileSync(obligations, "utf8")).toBe(before);
+      if (rebind === "startup") await initializeRecipientInterruptionIndex(obligations);
+      else {
+        const store = rebind === "recipient writer"
+          ? recipientInterruptionObligationStore(obligations, [cut.conversationId]) : interruptionObligationStore(obligations);
+        store.update(cut.id, { state: "discharged", resolution: "resumed after reboot" });
+        expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records)
+          .toMatchObject([{ id: cut.id, state: "discharged" }]);
+      }
+      expectRetainedGenerationCanRead(obligations);
+    } finally { fixture.restore(); }
+  });
+}
+
+test("the retained generation also reads marker stamps refreshed by writers", async () => {
+  const obligations = path.join(directory, "refreshed-journal");
+  await initializeRecipientInterruptionIndex(obligations);
+  expectRetainedGenerationCanRead(obligations);
+  const store = interruptionObligationStore(obligations);
+  const cut = store.record(releaseCut).obligation;
+  // A write with no pending file recreates the empty witness.
+  fs.unlinkSync(`${obligations}.pending.jsonl`);
+  store.update(cut.id, { state: "discharged", resolution: "completed" });
+  expectRetainedGenerationCanRead(obligations);
+  // Pending replay likewise claims its input and publishes a fresh witness.
+  fs.appendFileSync(`${obligations}.pending.jsonl`, JSON.stringify(cut) + "\n");
+  expect(store.list()).toMatchObject([{ id: cut.id, state: "discharged" }]);
+  expectRetainedGenerationCanRead(obligations);
+});
+
+for (const change of ["second database volume", "second journal volume", "same boot", "unknown boot", "new inode", "rewritten journal"] as const) {
+  test.skipIf(process.platform !== "linux" && change !== "second database volume")(`${change} refuses recipient evidence without rebinding the marker`, async () => {
+    const obligations = path.join(directory, "disk-change");
+    const fixture = stateDisk(obligations);
+    try {
+      await initializeRecipientInterruptionIndex(obligations);
+      const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+      const before = fs.readFileSync(obligations, "utf8");
+      if (change === "second database volume") {
+        const other = path.join(directory, "other");
+        fs.mkdirSync(other);
+        await initializeRecipientInterruptionIndex(path.join(other, "disk-change"));
+        // The other volume's SQLite database has the same collection and an
+        // overlapping inode number. Its empty result would drop the owed cut.
+        fs.renameSync(fixture.database, path.join(directory, "previous.sqlite"));
+        fs.renameSync(path.join(other, "state.sqlite"), fixture.database);
+        fixture.disk.database = BigInt(42);
+      } else {
+        fixture.moveAll(BigInt(42));
+        fixture.disk.boot = change === "same boot" ? 100 : change === "unknown boot" ? 0 : 200;
+        if (change === "second journal volume") fixture.disk.pending = BigInt(43);
+        if (change === "new inode") fixture.disk.inode = BigInt(13);
+        if (change === "rewritten journal") fs.appendFileSync(fixture.pending, "{}\n");
+        // A whole state directory on a new device is a copy once the database
+        // proves it is this cut's; one cut before that witness cannot.
+        if (change === "same boot" || change === "unknown boot" || change === "new inode") dropCutWitness(obligations);
+      }
+      expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
+        .toThrow("source marker missing or mismatched");
+      expect(() => recipientInterruptionObligationStore(obligations, [cut.conversationId]).update(cut.id, { state: "discharged" }))
+        .toThrow("source marker missing or mismatched");
+      const store = interruptionObligationStore(obligations);
+      expect(() => store.list()).toThrow("unavailable or incomplete");
+      expect(() => store.update(cut.id, { state: "discharged" })).toThrow("unavailable or incomplete");
+      await expect(initializeRecipientInterruptionIndex(obligations)).rejects.toThrow("unavailable or incomplete");
+      expect(fs.readFileSync(obligations, "utf8")).toBe(before);
+    } finally { fixture.restore(); }
+  });
+}
+
+test.skipIf(process.platform !== "linux")("recipient evidence rechecks the live device after reading the rows", async () => {
+  const obligations = path.join(directory, "device-changed-during-read");
+  const fixture = stateDisk(obligations);
+  try {
+    await initializeRecipientInterruptionIndex(obligations);
+    const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+    fixture.disk.boot = 200;
+    fixture.moveAll(BigInt(42));
+    const recipients = SqliteStateCollection.prototype.interruptionRecipients;
+    const query = spyOn(SqliteStateCollection.prototype, "interruptionRecipients").mockImplementation(function (
+      this: SqliteStateCollection<unknown>, ...args
+    ) {
+      const records = recipients.apply(this, args);
+      fixture.moveAll(BigInt(43));
+      return records;
+    });
+    try {
+      expect(() => recipientInterruptionEvidence(obligations, [cut.conversationId]))
+        .toThrow("source marker missing or mismatched");
+    } finally { query.mockRestore(); }
+    fixture.moveAll(BigInt(42));
+    expect(recipientInterruptionEvidence(obligations, [cut.conversationId]).records).toEqual([cut]);
+  } finally { fixture.restore(); }
+});
+
+// A source cut before the database recorded its epoch witness.
+function dropCutWitness(obligations: string) {
+  sourceSql(obligations, db => db.query("DELETE FROM state_collections WHERE collection GLOB 'interruption_source:*'").run());
+}
+
+// Copies a state directory byte for byte, as a host move or a restore does:
+// every file gets a new inode. A live SQLite shared-memory index is rebuilt
+// by its first reader, so it is left behind like an rsync of a stopped host.
+function copyStateDirectory(from: string, to: string, preserveTimes: boolean) {
+  fs.mkdirSync(to);
+  for (const entry of fs.readdirSync(from, { withFileTypes: true })) {
+    const source = path.join(from, entry.name), target = path.join(to, entry.name);
+    if (entry.isDirectory()) copyStateDirectory(source, target, preserveTimes);
+    else if (entry.isFile() && !entry.name.endsWith("-shm")) {
+      fs.writeFileSync(target, fs.readFileSync(source), { mode: fs.statSync(source).mode });
+      if (preserveTimes) { const { atime, mtime } = fs.statSync(source); fs.utimesSync(target, atime, mtime); }
+    }
+  }
+}
+
+// Reports one device number for every file under the copy, as a new disk does.
+function onNewDevice(root: string, device: bigint) {
+  const stat = fs.statSync;
+  const spy = spyOn(fs, "statSync").mockImplementation(((file: unknown, ...args: unknown[]) => {
+    const status = Reflect.apply(stat, fs, [file, ...args]) as fs.Stats | fs.BigIntStats | undefined;
+    if (status && "ctimeNs" in status && typeof file === "string" && file.startsWith(`${root}${path.sep}`)) status.dev = device;
+    return status;
+  }) as typeof fs.statSync);
+  return () => spy.mockRestore();
+}
+
+async function cutInStateDirectory(name: string) {
+  const state = path.join(directory, name);
+  fs.mkdirSync(state);
+  const obligations = path.join(state, "interruption-obligations");
+  await initializeRecipientInterruptionIndex(obligations);
+  const cut = interruptionObligationStore(obligations).record(releaseCut).obligation;
+  return { state, obligations, cut };
+}
+
+for (const device of ["same filesystem", "new filesystem"] as const)
+for (const preserveTimes of [false, true])
+test(`state dir copied to a ${device} still adopts its cuts, times preserved=${preserveTimes}`, async () => {
+  const origin = await cutInStateDirectory("origin");
+  const originMarker = fs.readFileSync(origin.obligations, "utf8");
+  const moved = path.join(directory, "moved");
+  copyStateDirectory(origin.state, moved, preserveTimes);
+  const obligations = path.join(moved, "interruption-obligations");
+  const restore = device === "new filesystem" ? onNewDevice(moved, BigInt(4_242)) : () => {};
+  try {
+    const copied = fs.readFileSync(obligations, "utf8");
+    const marker = JSON.parse(copied);
+    const database = fs.statSync(path.join(moved, "state.sqlite"), { bigint: true });
+    expect(marker.databaseIdentity).not.toBe(`${database.dev}:${database.ino}`);
+    // Readers accept the copy without writing; the fenced startup rebinds it.
+    expect(recipientInterruptionEvidence(obligations, [origin.cut.conversationId]).records).toEqual([origin.cut]);
+    expect(interruptionObligationStore(obligations).list()).toEqual([origin.cut]);
+    expect(fs.readFileSync(obligations, "utf8")).toBe(copied);
+    await initializeRecipientInterruptionIndex(obligations);
+    expectRetainedGenerationCanRead(obligations);
+    expect(JSON.parse(fs.readFileSync(obligations, "utf8"))).toMatchObject({ epoch: marker.epoch, backup: marker.backup });
+    recipientInterruptionObligationStore(obligations, [origin.cut.conversationId])
+      .update(origin.cut.id, { state: "discharged", resolution: "resumed after the move" });
+    expect(recipientInterruptionEvidence(obligations, [origin.cut.conversationId]).records)
+      .toMatchObject([{ id: origin.cut.id, state: "discharged" }]);
+  } finally { restore(); }
+  // The original directory keeps its own binding and its owed cut.
+  expect(fs.readFileSync(origin.obligations, "utf8")).toBe(originMarker);
+  expect(recipientInterruptionEvidence(origin.obligations, [origin.cut.conversationId]).records).toEqual([origin.cut]);
+});
+
+for (const mismatch of ["database of another installation", "database swapped on its own", "journal grew", "cut before the witness"] as const)
+test(`a copied state dir with a ${mismatch} still refuses without rebinding the marker`, async () => {
+  const origin = await cutInStateDirectory("origin");
+  if (mismatch === "cut before the witness") dropCutWitness(origin.obligations);
+  let obligations = path.join(directory, "moved", "interruption-obligations");
+  if (mismatch === "database swapped on its own") {
+    // Same content under a new inode, while the journal stays where it was.
+    obligations = origin.obligations;
+    const database = path.join(origin.state, "state.sqlite");
+    fs.copyFileSync(database, `${database}.restored`);
+    fs.renameSync(`${database}.restored`, database);
+  } else copyStateDirectory(origin.state, path.dirname(obligations), false);
+  if (mismatch === "database of another installation") {
+    // Same basename, same collection name, its own cutover epoch.
+    const other = await cutInStateDirectory("other");
+    for (const suffix of ["", "-wal"]) {
+      const from = path.join(other.state, `state.sqlite${suffix}`);
+      const to = path.join(path.dirname(obligations), `state.sqlite${suffix}`);
+      fs.rmSync(to, { force: true });
+      if (fs.existsSync(from)) fs.copyFileSync(from, to);
+    }
+  }
+  if (mismatch === "journal grew") fs.appendFileSync(`${obligations}.pending.jsonl`, JSON.stringify(origin.cut) + "\n");
+  const before = fs.readFileSync(obligations, "utf8");
+  expect(() => recipientInterruptionEvidence(obligations, [origin.cut.conversationId]))
+    .toThrow("source marker missing or mismatched");
+  expect(() => recipientInterruptionObligationStore(obligations, [origin.cut.conversationId]).update(origin.cut.id, { state: "discharged" }))
+    .toThrow("source marker missing or mismatched");
+  expect(() => interruptionObligationStore(obligations).update(origin.cut.id, { state: "discharged" })).toThrow("unavailable or incomplete");
+  await expect(initializeRecipientInterruptionIndex(obligations)).rejects.toThrow("unavailable or incomplete");
+  expect(fs.readFileSync(obligations, "utf8")).toBe(before);
+});
+
+test("a startup records the witness for a source cut before it, so a later copy adopts", async () => {
+  const origin = await cutInStateDirectory("origin");
+  dropCutWitness(origin.obligations);
+  await initializeRecipientInterruptionIndex(origin.obligations);
+  copyStateDirectory(origin.state, path.join(directory, "moved"), false);
+  const obligations = path.join(directory, "moved", "interruption-obligations");
+  expect(recipientInterruptionEvidence(obligations, [origin.cut.conversationId]).records).toEqual([origin.cut]);
+  await initializeRecipientInterruptionIndex(obligations);
+  expectRetainedGenerationCanRead(obligations);
 });

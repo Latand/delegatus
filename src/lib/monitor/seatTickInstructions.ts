@@ -8,7 +8,9 @@ export interface SeatTickInstructionLine {
   at: string | null;
 }
 
-type Instructions = { reason: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string };
+type Instructions = { reason: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string;
+  /** The operator's orders for this wake (seatTickOrders.ts). */
+  orders?: readonly string[] };
 
 export function seatTickInstructionLines(settings: Instructions): SeatTickInstructionLine[] {
   const { reason, instructionLines } = settings;
@@ -51,7 +53,7 @@ export function replaceSeatTickInstructions(settings: Instructions, text: string
  * unknown-author legacy lines in the operator's field until an explicit
  * operator save or a designated seat rewrite replaces them. */
 export function isSeatNote(line: SeatTickInstructionLine): boolean {
-  return line.author?.kind === "manager" || line.author?.kind === "agent";
+  return line.author?.kind === "manager" || line.author?.kind === "legatus" || line.author?.kind === "agent";
 }
 
 export function hasUnknownAuthor(line: SeatTickInstructionLine): boolean {
@@ -122,14 +124,14 @@ export function seatTickInstructionSections(settings: Instructions): string[] {
   const operator = lines.filter(line => line.author?.kind === "gateway");
   const notes = lines.filter(line => line.author && line.author.kind !== "gateway" && line.author.kind !== "unidentified");
   const unknown = lines.filter(line => !line.author || line.author.kind === "unidentified");
-  const rendered: string[] = [];
+  const rendered: string[] = settings.orders?.length ? ["", ...settings.orders] : [];
   if (operator.length) rendered.push("", "Operator instructions for every wake:", ...operator.map(line => line.text));
   if (notes.length) {
     rendered.push("", "Seat notes for every wake:");
     let previous = "";
     for (const line of notes) {
       const author = line.author!;
-      const label = author.kind === "manager" && author.seatEpoch !== null ? `Seat epoch ${author.seatEpoch}:` : "Agent session:";
+      const label = author.kind === "legatus" ? "Legatus:" : author.kind === "manager" && author.seatEpoch !== null ? `Seat epoch ${author.seatEpoch}:` : "Agent session:";
       if (label !== previous) rendered.push(label);
       rendered.push(`> ${line.text}`);
       previous = label;

@@ -1,3 +1,9 @@
 {
-  "publicationPrepare": 1
+  "publicationPrepare": 3,
+  "publicationCheckpoints": 1,
+  "publicationCpuAdmission": 1,
+  "publicationQueueResume": 1,
+  "publicationQueueRegistration": 1,
+  "publicationPrivacyAdmission": 1,
+  "publicationRunnerRoute": 1
 }

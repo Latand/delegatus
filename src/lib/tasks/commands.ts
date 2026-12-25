@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { taskDeclaration, acceptTaskSchema, retainAccountingHold } from "./accounting";
 import { textLengthError } from "@/lib/textLimits";
 import { matchesShortId } from "@/lib/shortIds";
@@ -5,11 +6,14 @@ import crypto from "node:crypto";
 import { readFindingKey } from "./finding";
 import { canonicalProject } from "@/lib/projects/aliases";
 
-import { validateTaskHoldInput, readTaskHold, storedTaskHold } from "./hold";
+import { holdParks, validateTaskHoldInput, readTaskHold, storedTaskHold } from "./hold";
+import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
+import { resolvedPrototypeSummary } from "@/lib/prototypeReview/read";
 import { isTaskAttachment } from "./attachments";
 import { taskRevision } from "./revision";
 import { taskMutationView } from "./mutationView";
 import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
+import { readDueStep, TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_FORMS, TASK_DUE_STEP_MOVE, type TaskDueStep } from "./dueStep";
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
 import { withTaskCompletion } from "./completion";
 import { countBoardTasks, taskShowsOnBoard } from "./boardVisibility";
@@ -24,7 +28,7 @@ import { assignmentAdmissionOrigin, assignmentIdentity, ensureTaskMembership, id
 import { applyLineEdits, LINE_EDIT_KEYS, type LineEdits } from "@/lib/lineEdits";
 import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import { editStoredWorkLinks, normalizeWorkLinkInput, workLinkInputs, type NormalizedWorkLink, type StoredWorkLink, type WorkLinkKind, type WorkLinkVia } from "@/lib/forge/workLinks";
-import { TASK_NOTE_LIMIT, type TaskNoteAuthor, LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, TASK_DETAILS_LIMIT, TASK_PRIORITIES, TASK_TEXT_LIMIT, type AssignmentRef, type BoardTask, type TaskAttachment, type TaskAssignment, type TaskBoardVisibility, type TaskColor, type TaskGroupHidden, type TaskSource, type TaskStatus } from "./types";
+import { TASK_NOTE_LIMIT, type TaskNoteAuthor, LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, TASK_DETAILS_LIMIT, TASK_PRIORITIES, TASK_TEXT_LIMIT, taskHasOwner, type AssignmentRef, type BoardTask, type TaskAttachment, type TaskAssignment, type TaskBoardVisibility, type TaskColor, type TaskGroupHidden, type TaskSource, type TaskStatus } from "./types";
 
 /* The caps live beside the type, which a client component can import without
    pulling this module's node dependencies into the browser bundle. */
@@ -49,6 +53,7 @@ export const BOARD_TASKS_PER_PROJECT_LIMIT = 300;
 export const RECENT_CREATES_CAP = 100;
 
 export type TaskRefusal = { ok: false; error: string; status: number; code?: string; field?: string };
+const WAITING_OPERATOR_NOTE = 'Waiting is for operator actions. Use hold kind "operator" and name the action the operator needs to take.';
 
 export type TaskCommandResult =
   /* `notes` says what a write normalized instead of refusing. */
@@ -68,6 +73,7 @@ export type CreateTaskResult =
   | TaskRefusal;
 
 export interface CreateTaskInput {
+  status?: unknown;
   accounting?: unknown;
   /** Integer estimate from 0 to 100; null leaves it absent. */
   progress?: unknown;
@@ -109,6 +115,8 @@ export interface PatchTaskInput {
   /** Integer estimate from 0 to 100; null clears, omitted preserves it. */
   progress?: unknown;
   dueReason?: unknown;
+  /** The concrete step a late move of the date commits to (`dueStep.ts`). */
+  dueStep?: unknown;
   findingKey?: unknown;
   /** Dashboard undo only, accepted with operator authority and both fences. */
   restoreHold?: unknown;
@@ -190,6 +198,9 @@ export interface PatchTaskOptions {
   seatHolding?: (task: BoardTask) => SeatHolding;
   /** For attachLinks/detachLinks; without it a bare number cannot be resolved. */
   workLinks?: (task: BoardTask) => TaskWorkLinkContext;
+  /** The lane a `dueStep` names, when the transport can read lanes; null when
+      there is no such lane. Without it the step's shape alone is checked. */
+  dueStepLane?: (pipelineId: string) => { project: string; state: string; taskIds: readonly string[] } | null;
   /** See {@link TaskCommandDeps.explicit}: a text written without it is private. */
   explicit?: boolean;
   /** Internal system cards that must remain visible may occupy an overflow band. */
@@ -317,6 +328,36 @@ function normalizeDue(dueAt: unknown, dueTz: unknown): DueResult {
   return { ok: true, dueAt: new Date(parsed).toISOString(), dueTz };
 }
 
+/**
+ * The bounds on a later date (`dueStep.ts`), for an agent writing to a task that
+ * stays open: from the third move a concrete step, from the fifth no move at
+ * all. A write that finishes the task is its fate and is never held back.
+ * `counted` says the move is held to those bounds before the date has passed,
+ * so it has to count towards them.
+ */
+function admitDueMove(task: BoardTask, input: PatchTaskInput, options: PatchTaskOptions, postponed: boolean, move: number):
+  { ok: true; step?: TaskDueStep; counted: boolean } | TaskRefusal {
+  const given = input.dueStep === undefined || input.dueStep === null ? null : readDueStep(input.dueStep);
+  if (given && !given.ok) return { ok: false, status: 400, code: "TASK_DUE_STEP_REQUIRED", field: "dueStep", error: given.error };
+  const step = given?.step;
+  const free = { ok: true as const, counted: false, ...(step ? { step } : {}) };
+  if (options.actor !== "agent" || !postponed || (input.status ?? task.status) === "done") return free;
+  if (move >= TASK_DUE_LIMIT_MOVE) {
+    return { ok: false, status: 409, code: "TASK_DUE_LIMIT", field: "dueAt", error: `This task's date has already moved ${move - 1} times, so it cannot move again. Decide its fate: finish the work and mark it done, or close it (status done, with a note saying what was dropped). Only the operator can move its date now.` };
+  }
+  if (move < TASK_DUE_STEP_MOVE) return free;
+  if (!step) {
+    return { ok: false, status: 400, code: "TASK_DUE_STEP_REQUIRED", field: "dueStep", error: `This would be move ${move} of this task's date. From move ${TASK_DUE_STEP_MOVE} a move must name a concrete step: ${TASK_DUE_STEP_FORMS}. From move ${TASK_DUE_LIMIT_MOVE} the date no longer moves.` };
+  }
+  if (step.pipelineId && options.dueStepLane) {
+    const lane = options.dueStepLane(step.pipelineId);
+    const refuse = (why: string) => ({ ok: false as const, status: 400, code: "TASK_DUE_STEP_REQUIRED", field: "dueStep", error: why });
+    if (!lane || canonicalProject(lane.project) !== canonicalProject(task.project) && !lane.taskIds.includes(task.id)) return refuse(`No pipeline ${step.pipelineId} belongs to this task's project; name the lane the step is about.`);
+    if (lane.state === "closed" || step.action === "launch" && lane.state === "completed") return refuse(`Pipeline ${step.pipelineId} is ${lane.state}, so it is no ${step.action} step; name a live one.`);
+  }
+  return { ok: true, step, counted: true };
+}
+
 /** Pure date admission, shared by pre-receipt MCP admission and the locked write. */
 export function taskDuePatch(task: BoardTask, input: PatchTaskInput, now: string, options: PatchTaskOptions = {}):
   { ok: true; patch: Partial<BoardTask> } | TaskRefusal {
@@ -348,9 +389,12 @@ export function taskDuePatch(task: BoardTask, input: PatchTaskInput, now: string
         return { ok: false, status: 400, code: "TASK_INVALID_FIELD", field: "dueReason", error: typeof input.dueReason === "string" ? textLengthError("dueReason", reason?.length ?? 0, 200, "UTF-16 code units") : "dueReason must be a string" };
       }
       const history = storedDueHistory(task.dueHistory) ?? { firstAt: task.dueAt ?? patch.dueAt, slips: 0 };
-      patch.dueHistory = slip ? { ...history, slips: history.slips + 1, last: {
+      const admitted = admitDueMove(task, input, options, !!task.dueAt && next > Date.parse(task.dueAt), history.slips + 1);
+      if (!admitted.ok) return admitted;
+      patch.dueHistory = slip || admitted.counted ? { ...history, slips: history.slips + 1, last: {
         at: now, from: task.dueAt!, to: patch.dueAt, by: options.actor ?? "operator",
         ...(reason ? { reason } : {}), ...(options.conversationId ? { conversationId: options.conversationId } : {}),
+        ...(admitted.step ? { step: admitted.step } : {}),
       } } : history;
     } else patch.dueHistory = undefined;
   }
@@ -447,6 +491,7 @@ export function createTask(
   }
   let project = normalizeProject(input.project);
   if (!project) return { ok: false, error: "project is required", status: 400 };
+  if (isLegatusProject(project)) return { ok: false, error: "the service project has no board", status: 400 };
   const text = normalizeText(input.text);
   if (!text) return { ok: false, error: "task text is required", status: 400 };
   if (text.length > TASK_TEXT_LIMIT) return textLimitError(text.length);
@@ -538,9 +583,12 @@ export function createTask(
     return boardFullError("project");
   }
 
-  const holdError = validateTaskHoldInput(input.hold);
+  const holdError = validateTaskHoldInput(input.hold, "hold", (steps.steps ?? []).map(step => step.id));
   if (holdError) return holdError;
-  const hold = readTaskHold(input.hold, now, deps.actor ?? "operator", undefined, deps.conversationId, notes);
+  const hold = readTaskHold(input.hold ?? (input.status === "blocked" ? { kind: "unstated" } : undefined),
+    now, deps.actor ?? "operator", undefined, deps.conversationId, notes);
+  const parks = hold && holdParks(hold);
+  if (input.status === "blocked" && !parks && deps.actor === "agent") notes.push(WAITING_OPERATOR_NOTE);
   const declaration = taskDeclaration(input.accounting, project, now, hold, existing, canonicalProject);
   if (!declaration.ok) return declaration;
   const id = deps.id?.() ?? crypto.randomUUID();
@@ -555,7 +603,7 @@ export function createTask(
       count: 1, lastSeenAt: now,
       ...(previous ? { previousTaskId: previous.id } : {}),
     } } : {}),
-    status: hold ? "blocked" : "inbox",
+    status: parks ? "blocked" : "inbox",
     ...(progress.progress ? { progress: progress.progress } : {}),
     ...(deps.statusActor ? { statusBy: { actor: structuredClone(deps.statusActor), from: null, at: now } } : {}),
     ...(hold ? { hold } : {}),
@@ -746,29 +794,57 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
     if (!status) return { ok: false, error: "invalid task status", status: 400 };
     patch.status = status;
   }
-  if (Object.hasOwn(input, "restoreHold")) {
-    if (options.actor !== "operator" || Object.hasOwn(input, "hold")) return { ok: false, status: 400, error: "restoreHold is reserved for fenced operator undo" };
-    patch.hold = storedTaskHold(input.restoreHold, notes);
-    if (input.restoreHold !== null && !patch.hold) return { ok: false, status: 400, error: "invalid hold snapshot" };
-  }
-  if (Object.hasOwn(input, "hold")) {
-    const holdError = validateTaskHoldInput(input.hold);
-    if (holdError) return holdError;
-    patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes);
-    if (patch.hold) patch.status = "blocked";
-    else if (!Object.hasOwn(input, "status") && task.status === "blocked") {
-      patch.status = task.assignments.some(a => ["delivered", "spawning", "handoff", "linked"].includes(a.state)) ? "assigned" : "inbox";
-    }
-  } else if (patch.status === "blocked" && !task.hold && !Object.hasOwn(input, "restoreHold")) {
-    patch.hold = readTaskHold({ kind: "unstated" }, now, options.actor ?? "operator", undefined, options.conversationId);
-  }
   if (Object.hasOwn(input, "steps")) {
     const steps = readTaskSteps(input.steps, now, options.actor ?? "operator", options.conversationId, task.steps, notes);
     if (!steps.ok) return steps;
     patch.steps = steps.steps;
   }
-  // A move away from Waiting clears the old reason.
-  if (patch.status && patch.status !== "blocked") patch.hold = undefined;
+  const restoringHold = Object.hasOwn(input, "restoreHold");
+  const writingHold = Object.hasOwn(input, "hold");
+  const ownerColumn = (): TaskStatus => taskHasOwner(task) ? "assigned" : "inbox";
+  const hasCurrentDecision = (writingHold || patch.status === "blocked")
+    && (task.prototypeReviews?.length || task.prototypeReviewReplica || task.prototypeReview)
+    && prototypeWaitsOnOperator(resolvedPrototypeSummary(task), task);
+  if (restoringHold) {
+    if (options.actor !== "operator" || Object.hasOwn(input, "hold")) return { ok: false, status: 400, error: "restoreHold is reserved for fenced operator undo" };
+    patch.hold = storedTaskHold(input.restoreHold, notes);
+    if (input.restoreHold !== null && !patch.hold) return { ok: false, status: 400, error: "invalid hold snapshot" };
+    // Undo restores provenance and hold data; it cannot restore a Waiting
+    // placement for work whose next action belongs to the seat or an agent.
+    if (patch.status === "blocked" && (!patch.hold || !(holdParks(patch.hold) || hasCurrentDecision))) patch.status = ownerColumn();
+  }
+  if (writingHold) {
+    const resultingSteps = Object.hasOwn(patch, "steps") ? patch.steps : task.steps;
+    const holdError = validateTaskHoldInput(input.hold, "hold", (resultingSteps ?? []).map(step => step.id));
+    if (holdError) return holdError;
+    patch.hold = readTaskHold(input.hold, now, options.actor ?? "operator", task.hold, options.conversationId, notes);
+    // A new operator action must not inherit the age of a form already answered.
+    if (patch.hold?.kind === "operator" && (task.hold?.kind !== "operator" || patch.hold.note !== task.hold.note)) {
+      patch.hold.since = now;
+    }
+    if (patch.hold?.kind === "operator" && !patch.hold.note.trim() && !hasCurrentDecision
+      && (patch.status === "blocked" || !patch.status && task.status === "blocked")) {
+      patch.status = ownerColumn();
+      notes.push(WAITING_OPERATOR_NOTE);
+    }
+  } else if (patch.status === "blocked" && !restoringHold) {
+    const hold = task.hold;
+    if (hold && (holdParks(hold) || options.actor === "agent")) patch.hold = hold;
+    else patch.hold = readTaskHold(hold ?? { kind: "unstated" }, now, options.actor ?? "operator", hold, options.conversationId);
+  }
+  if (!restoringHold && patch.status !== "done") {
+    const parks = patch.hold && (holdParks(patch.hold) || patch.hold.kind === "operator" && hasCurrentDecision);
+    if (patch.status === "blocked" && !parks) {
+      patch.status = ownerColumn();
+      if (options.actor === "agent") notes.push(WAITING_OPERATOR_NOTE);
+    } else if (writingHold && parks) {
+      patch.status = "blocked";
+    } else if (writingHold && !patch.status && task.status === "blocked") {
+      patch.status = ownerColumn();
+    }
+  }
+  if ((patch.status ?? task.status) === "done" ||
+    (patch.status && patch.status !== "blocked" && !Object.hasOwn(patch, "hold"))) patch.hold = undefined;
   if (Object.hasOwn(input, "pos")) {
     const pos = normalizePos(input.pos);
     if (!pos) return positionError(input.pos);
@@ -1100,12 +1176,11 @@ export function applyAssignmentPatches(
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
   const assignments = mergeAssignments(task.assignments, patches);
-  const hasOwner = assignments.some(
-    (assignment) => assignment.state === "delivered" || assignment.state === "spawning" || assignment.state === "handoff" || assignment.state === "linked",
-  );
   let status = task.status;
   if (status === "inbox" || status === "assigned") {
-    status = hasOwner ? "assigned" : "inbox";
+    /* A cloud stage keeps its task in Assigned. It never pulls one out of the
+       Inbox here: somebody returned that task while the stage ran. */
+    status = taskHasOwner({ assignments, cloudStarts: status === "assigned" ? task.cloudStarts : undefined }) ? "assigned" : "inbox";
   }
   const updated: BoardTask = {
     ...task,

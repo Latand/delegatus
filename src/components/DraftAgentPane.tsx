@@ -14,6 +14,7 @@ import {
 import { DraftRuntimePill } from "@/components/draft/DraftRuntimePill";
 import { offeredEngines, useIsMember, useMemberLaunchCatalog, useProjectAccounts } from "@/components/team/projectAccountsClient";
 import { FeedMessageRow } from "@/components/conversation/OutboxBubbles";
+import { TimelineBox } from "@/components/feed/timeline/surface";
 import { FeedSkeleton, SKELETON_BAR } from "@/components/skeletons";
 import { Select } from "@/components/ui/Select";
 import { useIsMobile } from "@/hooks/useIsMobile";
@@ -58,7 +59,7 @@ import { draftWorkingDirectory } from "./projectModel";
 import { cleanTitle } from "@/lib/title";
 import { speedBody } from "@/components/ReasoningControls";
 
-type Engine = "claude" | "codex" | "copilot";
+type Engine = "claude" | "codex" | "copilot" | "antigravity";
 
 /* The engine chips are SHARED with the orchestrator panel and the pipeline
    stage placeholder (PRD #976 slice A) — they live in
@@ -98,9 +99,10 @@ function spawnImageNegotiationValue(value: unknown): SpawnImageNegotiation | nul
   const claude = runtimeImageCapabilityValue(imageInput.claude);
   const codex = runtimeImageCapabilityValue(imageInput.codex);
   if (!claude || !codex) return null;
-  /* A server from before Copilot sends no section; nothing is claimed for it. */
+  /* A server from before Copilot or Antigravity sends no section; nothing is claimed for them. */
   const copilot = runtimeImageCapabilityValue(imageInput.copilot) ?? { ...claude, supported: false };
-  return { spawnTransport: candidate.spawnTransport, imageInput: { claude, codex, copilot } };
+  const antigravity = runtimeImageCapabilityValue(imageInput.antigravity) ?? { ...claude, supported: false };
+  return { spawnTransport: candidate.spawnTransport, imageInput: { claude, codex, copilot, antigravity } };
 }
 
 const field = (id: string, name: string) => `llvDraftPane:${id}:${name}`;
@@ -393,10 +395,10 @@ function OpeningFeed({ text, images, at, status, phone }: { text: string; images
           <span className={`h-2.5 w-1/4 ${SKELETON_BAR}`} />
         </div>
       )}
-      <div data-draft-opening="" className={`draft-opening flex min-h-0 flex-1 flex-col gap-3 overflow-hidden ${phone ? "pt-1" : ""}`}>
-        <FeedMessageRow entry={images ? { id: "draft-opening", text, images, at, state: "delivering" } : null} canonical={{ text }} />
-        <FeedSkeleton latestOnly className="!flex-none !justify-start !px-0 !pb-1 !pt-0" />
-        {status}
+      <div data-draft-opening="" className={`draft-opening -mx-3 flex min-h-0 flex-1 flex-col gap-3 overflow-hidden ${phone ? "pt-1" : ""}`}>
+        <TimelineBox className="shrink-0"><FeedMessageRow entry={images ? { id: "draft-opening", text, images, at, state: "delivering" } : null} canonical={{ text, at }} /></TimelineBox>
+        <FeedSkeleton latestOnly className="!flex-none !justify-start !pb-1 !pt-0" />
+        {status ? <div className="px-3">{status}</div> : null}
       </div>
     </>
   );
@@ -466,7 +468,7 @@ export function DraftAgentPane({
       read: (name) => readField(draftId, name),
       write: (name, value) => writeField(draftId, name, value),
     },
-    initialEngine: srcFile?.engine === "codex" || srcFile?.engine === "copilot" ? srcFile.engine : "claude",
+    initialEngine: srcFile?.engine === "codex" || srcFile?.engine === "copilot" || srcFile?.engine === "antigravity" ? srcFile.engine : "claude",
     onEngineChange: (value) => setSpawnImageNegotiation({ status: "loading", requestKey: `${project}\n${src ?? ""}\n${value}` }),
   });
   const { engine, model, effort, speed } = launch;
@@ -544,6 +546,7 @@ export function DraftAgentPane({
   const composer = useComposer({
     initialText: () => readField(draftId, "text") || (src ? t("draft.readPrompt", { src }) : ""),
     persistText: (value) => writeField(draftId, "text", value),
+    dictationScope: `llvAgentDraft:${draftId}`,
     submit: (overrideText) => send(overrideText),
     disabled: Boolean(attempt),
     imageCapability: structuredSpawnImageCapability,
@@ -956,7 +959,6 @@ export function DraftAgentPane({
           imageAriaLabel={t("draft.addImages")}
           sendLabelIdle={t("composer.launchAgent")}
           sendLabelRecording={t("draft.stopAndLaunch")}
-          sendIdleClassName="border-accent bg-accent hover:opacity-90"
           imageDisabled={spawnImagesDisabled}
           imageDisabledReason={spawnImagesReason}
           sendDisabledReason={blockedReason}

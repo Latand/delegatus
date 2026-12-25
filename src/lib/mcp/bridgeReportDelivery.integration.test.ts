@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -77,7 +78,9 @@ async function protocol(manager = true) {
     post: async () => { throw new Error("unexpected control post"); },
   }, {
     ...productionDomainDependencies,
+    attentionAuthority: () => ({ kind: "unidentified" as const }),
     callerProject: () => PROJECT,
+    workspaceProject: () => PROJECT,
     callerAttribution: () => manager ? { ...MANAGER, conversationId: activeManagerId, ...(activeDeputyId ? { via: { deputy: activeDeputyId } } : {}) } : { kind: "agent", conversationId: "conversation_worker", role: "builder" },
     authorizedSeats: () => [{ conversationId: activeManagerId, path: null, project: PROJECT }],
     operatorLocale: () => "en",
@@ -599,5 +602,100 @@ for (const order of ["C-before-B", "B-before-C", "B-before-A", "A-before-B", "re
       if (savedUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL; else process.env.LLV_VIEWER_CONTROL_URL = savedUrl;
       if (savedCapability === undefined) delete process.env[VIEWER_SPAWN_CAPABILITY_ENV]; else process.env[VIEWER_SPAWN_CAPABILITY_ENV] = savedCapability;
     }
+  });
+}
+
+/* The control ingress answers 503 mcp_evidence_unavailable on the real wire:
+   real dispatch, route, stored-report admission and bot receipts; only the Bot
+   API transport is a fake. */
+for (const { name, admission, stored, sameRequest } of [
+  { name: "refused before admission", admission: "refused", stored: false, sameRequest: false },
+  { name: "refused before admission, replayed with the same request id", admission: "refused", stored: false, sameRequest: true },
+  { name: "unknown admission, handler never ran", admission: null, stored: false, sameRequest: false },
+  { name: "answered after the bot accepted", admission: "after-send", stored: false, sameRequest: false },
+  { name: "row and receipt stored as final before the fix", admission: null, stored: true, sameRequest: true },
+  { name: "row stored as final before the fix, new request id", admission: null, stored: true, sameRequest: false },
+] as const) {
+  test(`a report whose copy met an ingress 503 is posted once on replay: ${name}`, async () => {
+    const { TelegramBotService, productionTelegramBotDependencies, setTelegramBotServiceForTests } = await import("@/lib/telegram/bot/service");
+    const { FakeBotTransport, fakeBotToken, ok } = await import("@/lib/telegram/bot/fakeTransport");
+    const transport = new FakeBotTransport();
+    const now = new Date("2026-09-25T12:00:00Z");
+    const bot = new TelegramBotService({ ...productionTelegramBotDependencies(), clones: undefined, publicationTarget: () => null, publishMessage: () => "skipped" as const,
+      signInHook: () => null, reportReplies: undefined, transportFor: () => transport, now: () => now, sleep: async () => {}, conversationTitle: () => null });
+    const chat = { id: -1000000000101, type: "supergroup", title: "Report room" };
+    transport.script("getMe", ok({ id: 4242424, is_bot: true, first_name: "Report Bot", username: "report_test_bot", can_join_groups: true, can_read_all_group_messages: false }));
+    const savedUrl = process.env.LLV_VIEWER_CONTROL_URL;
+    const savedCapability = process.env[VIEWER_SPAWN_CAPABILITY_ENV];
+    process.env[VIEWER_SPAWN_CAPABILITY_ENV] = "a".repeat(43);
+    setCallerConversationResolverForTests(() => activeManagerId);
+    const seats = spyOn(authority, "authorizedManagerSeats").mockImplementation(() => [{ conversationId: activeManagerId, path: null, project: PROJECT }]);
+    restores.push(() => seats.mockRestore());
+    setTelegramBotServiceForTests(bot);
+    const keys: unknown[] = [];
+    const viewer = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
+      keys.push((await req.clone().json()).clientRequestId);
+      if (keys.length > 1) return telegramPost(new NextRequest(req));
+      if (admission === "after-send") expect((await telegramPost(new NextRequest(req))).status).toBe(200);
+      return Response.json({ code: "mcp_evidence_unavailable", ...(admission === "refused" ? { admission } : {}) }, { status: 503 });
+    } });
+    process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${viewer.port}`;
+    wireControl = true;
+    try {
+      await bot.connect(fakeBotToken("4242424"));
+      await bot.stopPoller();
+      transport.script("getUpdates", ok([{ update_id: 1, my_chat_member: { chat, date: Math.floor(now.getTime() / 1000) - 10, new_chat_member: { status: "member" } } }]));
+      await bot.pollOnce(new AbortController().signal);
+      bot.setChat(String(chat.id), "report-room", true);
+      for (const message_id of [71, 72]) transport.script("sendMessage", ok({ message_id, date: Math.floor(now.getTime() / 1000), chat, text: "The lane finished." }));
+
+      const first = await protocol();
+      expect(await first.call()).toMatchObject({ ok: true, recorded: true, seq: 1,
+        destinations: { telegram: { state: "failed", code: "mcp_evidence_unavailable", retryable: true } } });
+      expect(transport.callsOf("sendMessage")).toHaveLength(admission === "after-send" ? 1 : 0);
+      // A proven refusal counts no bot attempt; the receipt key never moves.
+      expect(store.readBridgeReportLog().reports[0]!.telegram).toMatchObject({ state: "failed", code: "mcp_evidence_unavailable",
+        attempts: admission === "refused" ? 0 : 1, receiptAttempt: 0 });
+      await first.close();
+      if (stored) {
+        // The earlier release settled this same answer with retryable:false.
+        const db = new Database(path.join(directory, "receipts.sqlite"));
+        const changed = db.query("UPDATE mcp_receipts SET result_json = replace(result_json, '\"retryable\":true', '\"retryable\":false') WHERE result_json LIKE '%mcp_evidence_unavailable%'").run().changes;
+        db.close();
+        expect(changed).toBe(1);
+      }
+
+      const restarted = await protocol();
+      const retry = { clientRequestId: sameRequest ? ARGS.clientRequestId : "report-replay-call" };
+      expect(await restarted.call(retry)).toMatchObject({ ok: true, alreadyRecorded: true, seq: 1, destinations: { telegram: { state: "sent", messageIds: [71] } } });
+      expect(keys).toHaveLength(2);
+      expect(keys[1]).toBe(keys[0]);
+      await restarted.call(retry);
+      await restarted.call({ clientRequestId: "report-second-replay" });
+      expect(keys).toHaveLength(2);
+      expect(transport.callsOf("sendMessage")).toHaveLength(1);
+      expect(store.readBridgeReportLog().reports).toHaveLength(1);
+      expect(store.readBridgeReportLog().reports[0]!.telegram).toMatchObject({ state: "sent", messageIds: [71], receiptAttempt: 0 });
+    } finally {
+      await viewer.stop(true);
+      await bot.remove();
+      setTelegramBotServiceForTests(null);
+      setCallerConversationResolverForTests(null);
+      if (savedUrl === undefined) delete process.env.LLV_VIEWER_CONTROL_URL; else process.env.LLV_VIEWER_CONTROL_URL = savedUrl;
+      if (savedCapability === undefined) delete process.env[VIEWER_SPAWN_CAPABILITY_ENV]; else process.env[VIEWER_SPAWN_CAPABILITY_ENV] = savedCapability;
+    }
+  });
+}
+
+for (const code of ["send_uncertain", "send_partial", "chat_not_allowed"]) {
+  test(`a copy that ended ${code} is still never sent again`, async () => {
+    const p = await protocol();
+    sendRefusal = code;
+    expect(await p.call()).toMatchObject({ ok: true, destinations: { telegram: { code, retryable: false } } });
+    sendRefusal = null;
+    await p.call();
+    await p.call({ clientRequestId: "report-new-call" });
+    expect(sends).toHaveLength(1);
+    expect(delivered.size).toBe(0);
   });
 }

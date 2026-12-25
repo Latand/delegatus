@@ -2,14 +2,20 @@
 
 import { useState } from "react";
 
-import { useRuntimeSession, answerRuntime } from "@/hooks/useRuntime";
+import { useRuntimeSession, answerRuntime, type RuntimeSessionView } from "@/hooks/useRuntime";
 import { conversationIdentity } from "@/lib/accounts/identity";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
 import { AttentionCard } from "./AttentionCard";
-import { isDeadHostSession } from "./DeadHostBanner";
 import { mintIdempotencyKey, type RuntimeAttention } from "./runtimeModel";
+
+/** The host axis is dead, or fell unhosted after a crash: a question it asked
+    died with it, so its cards stand down as history. */
+export function isDeadHostSession(rv: RuntimeSessionView | null): boolean {
+  if (!rv) return false;
+  return rv.session.host === "dead" || rv.session.host === "unhosted";
+}
 
 /*
  * Issue #765, structured half: dismissal is a view decision, exactly as on the
@@ -98,7 +104,7 @@ export function ConversationAttention({ file }: { file: FileEntry }) {
      no card; the question stays in the transcript. */
   if (!runtime) return null;
 
-  /* When the host died the banner (§5) owns recovery: these cards can never be
+  /* When the host died these cards can never be
      answered (the request died with the host), so they render as inert history
      — dimmed, buttons removed, a one-line "expired" caption. No POST is ever
      attempted from an archived card. */

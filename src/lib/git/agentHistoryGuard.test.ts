@@ -1,3 +1,4 @@
+import { fixtureNoreply, seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { controllerCommitIdentityEnv } from "./controllerCommitIdentity";
 import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
 import { DELEGATUS_COAUTHOR, repositoryPublicationSource } from "./repositoryCommitIdentity";
+import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
 test("hooks stay in the shared home across a container-to-host launch and sandbox reapplication", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "guard-shared-home-"));
@@ -83,8 +85,8 @@ function fixture(engine?: "claude" | "codex", worktree = false) {
   return { root: cwd, source, machine, env, run, ok, close: () => fs.rmSync(root, { recursive: true, force: true }) };
 }
 
-function mailbox(root: string, name: string, email: string): string {
-  const repo = path.join(root, "mailbox-source"); fs.mkdirSync(repo);
+function mailbox(root: string, name: string, email: string, footer?: string): string {
+  const repo = fs.mkdtempSync(path.join(root, "mailbox-source-"));
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: path.join(root, "missing-mailbox-config"),
     GIT_AUTHOR_NAME: name, GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: name, GIT_COMMITTER_EMAIL: email,
     GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z" };
@@ -95,15 +97,19 @@ function mailbox(root: string, name: string, email: string): string {
   };
   run(["init", "-q", "-b", "mailbox"]);
   fs.writeFileSync(path.join(repo, "change.txt"), "mailbox change\n");
-  run(["add", "change.txt"]); run(["commit", "-q", "-m", "mailbox change"]);
+  run(["add", "change.txt"]);
+  run(["commit", "-q", "-m", "mailbox change", ...(footer ? ["-m", footer] : [])]);
   return run(["format-patch", "--stdout", "-1"]);
 }
 
 test("git am adds one repository coauthor and --no-verify refuses to publish without it", async () => {
   const f = fixture();
-  const userName = "Repository Fixture", userEmail = "repo-fixture@example.invalid";
+  const userName = "Repository Fixture", userEmail = fixtureNoreply;
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  seedForgeCommitAccount();
   try {
-    f.ok(["config", "user.name", userName]); f.ok(["config", "user.email", userEmail]);
+    f.ok(["config", "user.name", userName]);
     const source = await repositoryPublicationSource(f.root, f.source);
     Object.assign(f.env, agentPublicationIdentityEnv(source));
     const patch = mailbox(f.root, userName, userEmail);
@@ -116,10 +122,26 @@ test("git am adds one repository coauthor and --no-verify refuses to publish wit
     const before = f.ok(["rev-parse", "HEAD"]);
     const bypass = f.run(["am", "--no-verify", patchFile]);
     expect(bypass.exitCode).not.toBe(0);
-    expect(bypass.stderr.toString()).toContain("add a new commit on top");
+    expect(bypass.stderr.toString()).toContain("run git am without --no-verify");
     expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
     f.run(["am", "--abort"]);
-  } finally { f.close(); }
+
+    const address = ["noreply", "tools.example.invalid"].join("@");
+    const expected = `Co-Authored-By: Build Agent <${address}>`;
+    const doubled = expected.replace("<", "<<").replace(">", ">>");
+    fs.writeFileSync(patchFile, mailbox(f.root, userName, userEmail, `${doubled}\n${DELEGATUS_COAUTHOR}`));
+    const malformed = f.run(["am", "--no-verify", patchFile]);
+    expect(malformed.exitCode).not.toBe(0);
+    expect(malformed.stderr.toString()).toContain("run git am without --no-verify");
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+    f.ok(["am", "--abort"]);
+    f.ok(["am", patchFile]);
+    expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${expected}\n${DELEGATUS_COAUTHOR}`);
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    f.close();
+  }
 });
 
 test("machine-policy git am keeps its existing identity and trailer behavior under --no-verify", () => {
@@ -132,6 +154,130 @@ test("machine-policy git am keeps its existing identity and trailer behavior und
     expect(bypass.exitCode, bypass.stderr.toString()).toBe(0);
     expect(f.ok(["log", "-1", "--format=%an%n%ae"])).toBe(`${machine.GIT_AUTHOR_NAME}\n${machine.GIT_AUTHOR_EMAIL}`);
     expect(f.ok(["log", "-1", "--format=%B"])).not.toContain(DELEGATUS_COAUTHOR);
+  } finally { f.close(); }
+});
+
+test("machine-policy commits normalize attribution before a no-verify commit and after a repository hook", () => {
+  const f = fixture();
+  try {
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    const engine = `Co-Authored-By: Engine <${address}>`;
+    const signoff = `Signed-Off-By: Engine <${address}>`;
+    const plain = `Co-Authored-By: Engine ${address}`;
+    const doubled = `Signed-Off-By: Engine <<${address}>>`;
+    const other = `Reviewed-by: Reviewer <${["reviewer", "tools.example.invalid"].join("@")}>`;
+    f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", plain, "-m", `${other}\n${engine}`]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${engine}\n${other}`);
+    fs.writeFileSync(path.join(f.root, ".git/hooks/commit-msg"),
+      `#!/bin/sh\nprintf '\\n%s\\n%s\\n' '${doubled}' '${doubled}' >> "$1"\n`, { mode: 0o700 });
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${engine}\n${other}\n${signoff}`);
+  } finally { f.close(); }
+});
+
+test("trailer blocks span metadata paragraphs and validate editor output at the ref boundary", () => {
+  const f = fixture();
+  try {
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    const canonical = `Co-Authored-By: Engine <${address}>`;
+    const doubledContinuation = `Co-Authored-By: Engine\n  <<${address}>>`;
+    const base = f.ok(["rev-parse", "HEAD"]);
+    f.ok(["commit", "--no-verify", "--allow-empty", "-m", "agent work", "-m", doubledContinuation,
+      "-m", "Refs: test-123\n  continued", "-m", canonical]);
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(`agent work\n\n${canonical}\nRefs: test-123 continued`);
+    expect([...commitMessageFindings(f.root, base)]).toEqual([]);
+    const before = f.ok(["rev-parse", "HEAD"]);
+
+    const editor = path.join(f.root, "fixture-editor");
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited subject' '' '${canonical.replaceAll("'", "'\\''").replace("<", "<<").replace(">", ">>")}' > "$1"\n`, { mode: 0o700 });
+    const refused = f.run(["commit", "--no-verify", "--allow-empty", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    expect(refused.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited subject' '' '${canonical}' '# editor note' '${DELEGATUS_COAUTHOR}' > "$1"\n`, { mode: 0o700 });
+    f.ok(["commit", "--no-verify", "--allow-empty", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    const committed = f.ok(["log", "-1", "--format=%B"]);
+    expect(committed).toBe(`edited subject\n\n${canonical}\n${DELEGATUS_COAUTHOR}`);
+    expect(f.ok(["log", "-1", "--format=%(trailers:only)"])).toBe(`${canonical}\n${DELEGATUS_COAUTHOR}`);
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"], { ...f.env, GIT_EDITOR: editor });
+    expect(f.ok(["log", "-1", "--format=%B"])).toBe(committed);
+  } finally { f.close(); }
+});
+
+test("body examples stay attributable while split footer credits normalize", () => {
+  const f = fixture();
+  try {
+    const base = f.ok(["rev-parse", "HEAD"]);
+    const address = ["noreply", "vendor.example.com"].join("@");
+    const engine = `Co-authored-by: Sample Agent <${address}>`;
+    const bodyExample = `Example: literal attribution syntax\n${engine}`;
+    f.ok(["commit", "--allow-empty", "-m", "document attribution", "-m", bodyExample,
+      "-m", "Refs: test-123", "-m", DELEGATUS_COAUTHOR]);
+    const message = f.ok(["log", "-1", "--format=%B"]);
+    expect(message).toContain(bodyExample);
+    expect(message.endsWith(`Refs: test-123\n${DELEGATUS_COAUTHOR}`)).toBe(true);
+    expect(commitMessageFindings(f.root, base).has("email_address")).toBe(true);
+  } finally { f.close(); }
+});
+
+const codexCredit = `Co-Authored-By: Codex <${["noreply", "openai.com"].join("@")}>`;
+
+test.each([
+  ["Change-Id", ["Change-Id: fixture-change", codexCredit], ["Change-Id: fixture-change", codexCredit, DELEGATUS_COAUTHOR]],
+  ["Bug", ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR], ["Bug: fixture-42", codexCredit, DELEGATUS_COAUTHOR]],
+  ["See-also", ["See-also: related change"], ["See-also: related change", DELEGATUS_COAUTHOR]],
+] as const)("a %s footer keeps one managed credit through commit and amend", async (_key, input, expected) => {
+  const f = fixture();
+  const previousState = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(f.root, "state");
+  try {
+    seedForgeCommitAccount();
+    f.ok(["config", "user.name", "Repository Fixture"]);
+    const source = await repositoryPublicationSource(f.root, f.source);
+    Object.assign(f.env, agentPublicationIdentityEnv(source), {
+      GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+    });
+    const base = f.ok(["rev-parse", "HEAD"]);
+    const subject = "record agent work";
+    f.ok(["commit", "--allow-empty", "-m", subject, "-m", input.join("\n")]);
+    const commit = f.ok(["rev-parse", "HEAD"]);
+    const message = f.ok(["show", "-s", "--format=%B"]);
+    const trailers = f.ok(["show", "-s", "--format=%(trailers:only)"]);
+    const findings = [...commitMessageFindings(f.root, base)];
+
+    f.ok(["commit", "--amend", "--allow-empty", "--no-edit"]);
+    expect({ message, trailers, findings, unchanged: f.ok(["rev-parse", "HEAD"]) === commit }).toEqual({
+      message: `${subject}\n\n${expected.join("\n")}`,
+      trailers: expected.join("\n"),
+      findings: [],
+      unchanged: true,
+    });
+  } finally {
+    if (previousState === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previousState;
+    f.close();
+  }
+});
+
+test("ref guard permits historical branch creation and fast-forward but checks an edited commit", () => {
+  const f = fixture();
+  try {
+    f.ok(["checkout", "-q", "-b", "historical"], f.machine);
+    f.ok(["commit", "--allow-empty", "-m", "historical without managed attribution"], f.machine);
+    const historical = f.ok(["rev-parse", "HEAD"]);
+    f.ok(["checkout", "-q", "main"], f.env);
+    expect(f.run(["branch", "historical-tip", historical]).exitCode).toBe(0);
+    f.ok(["merge", "--ff-only", "historical"], f.env);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(historical);
+
+    f.ok(["commit", "--allow-empty", "-m", "guarded commit for editor test"], f.env);
+    const before = f.ok(["rev-parse", "HEAD"]);
+    const editor = path.join(f.root, "bad-editor");
+    const address = ["no-reply", "tools.example.invalid"].join("@");
+    fs.writeFileSync(editor, `#!/bin/sh\nprintf '%s\\n' 'edited' '' 'Co-Authored-By: Engine <<${address}>>' > "$1"\n`, { mode: 0o700 });
+    const rejected = f.run(["commit", "--no-verify", "--allow-empty", "--amend", "-e", "-m", "placeholder"], { ...f.env, GIT_EDITOR: editor });
+    expect(rejected.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
   } finally { f.close(); }
 });
 
@@ -666,5 +812,128 @@ test.each(["missing", "self symlink"])("a self-configured guard tolerates a %s f
     expect(refused.exitCode).not.toBe(0);
     expect(refused.stderr.toString()).toContain("add a new commit on top");
     expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
+  } finally { f.close(); }
+});
+
+/* Git 2.46 and later run reference-transaction while `git init` names HEAD, before the
+   repository can be opened; 2.54 adds the `preparing` phase. The hook calls below
+   replay that exchange, so an older Git here still covers it. */
+const namesHead = `${"0".repeat(40)} ref:refs/heads/main HEAD\n`;
+function hook(f: ReturnType<typeof fixture>, phase: string, input: string, cwd: string, gitDir: string) {
+  return Bun.spawnSync([path.join(f.env.LLV_AGENT_GIT_GUARD_DIR!, "reference-transaction"), phase], {
+    cwd, env: { ...f.env, GIT_DIR: gitDir }, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe" });
+}
+/** What an aborted `git init` leaves: template files and empty ref directories. */
+function unfinishedRepository(root: string, name: string) {
+  const cwd = path.join(root, name);
+  const gitDir = path.join(cwd, ".git");
+  for (const directory of ["info", "hooks", "refs/heads", "refs/tags"]) fs.mkdirSync(path.join(gitDir, directory), { recursive: true });
+  fs.writeFileSync(path.join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n");
+  return { cwd, gitDir };
+}
+function bindStage(f: ReturnType<typeof fixture>) {
+  const receipt = path.join(f.root, "stage-receipt");
+  fs.mkdirSync(receipt);
+  const owner = path.join(f.root, ".git", "delegatus-stage-owner");
+  fs.writeFileSync(path.join(receipt, "base"), f.ok(["rev-parse", "HEAD"]));
+  fs.writeFileSync(path.join(receipt, "owner"), owner);
+  fs.writeFileSync(owner, receipt);
+  Object.assign(f.env, agentPublicationIdentityEnv({ ...f.env, LLV_STAGE_GIT_RECEIPT: receipt, LLV_STAGE_GIT_WORKTREE: f.root }));
+  return receipt;
+}
+
+test.each([false, true])("a fresh folder takes git init and a first commit under the guard (stage binding=%p)", (bound) => {
+  const f = fixture();
+  try {
+    const receipt = bound ? bindStage(f) : null;
+    const fresh = path.join(f.root, "fresh");
+    f.ok(["init", "-b", "main", fresh]);
+    f.ok(["-C", fresh, "commit", "--allow-empty", "-m", "first"]);
+    expect(f.ok(["-C", fresh, "rev-list", "--count", "main"])).toBe("1");
+    // An attempt that already failed left this behind; the same command finishes it.
+    const { cwd } = unfinishedRepository(f.root, "retried");
+    f.ok(["init", "-b", "main", cwd]);
+    f.ok(["-C", cwd, "commit", "--allow-empty", "-m", "first"]);
+    f.ok(["init", "--bare", "-b", "main", path.join(f.root, "bare.git")]);
+    if (receipt) expect(fs.existsSync(path.join(receipt, "refused"))).toBe(false);
+  } finally { f.close(); }
+});
+
+test.each([false, true])("the guard lets a repository being created name HEAD in every phase (stage binding=%p)", (bound) => {
+  const f = fixture();
+  try {
+    const receipt = bound ? bindStage(f) : null;
+    const { cwd, gitDir } = unfinishedRepository(f.root, "creating");
+    for (const phase of ["preparing", "prepared", "committed", "aborted"]) {
+      if (phase === "committed") fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+      const result = hook(f, phase, namesHead, cwd, gitDir);
+      expect(result.exitCode, `${phase}: ${result.stderr}`).toBe(0);
+      expect(result.stderr.toString()).toBe("");
+    }
+    if (receipt) expect(fs.existsSync(path.join(receipt, "refused"))).toBe(false);
+  } finally { f.close(); }
+});
+
+test("a repository being created still runs the hook its template installed", () => {
+  const f = fixture();
+  try {
+    const { cwd, gitDir } = unfinishedRepository(f.root, "templated");
+    fs.writeFileSync(path.join(gitDir, "hooks", "reference-transaction"), "#!/bin/sh\necho template refused >&2\nexit 3\n", { mode: 0o700 });
+    const result = hook(f, "prepared", namesHead, cwd, gitDir);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("template refused");
+  } finally { f.close(); }
+});
+
+test("only naming HEAD in a repository being created passes unchecked", () => {
+  const f = fixture();
+  try {
+    const receipt = bindStage(f);
+    const { cwd, gitDir } = unfinishedRepository(f.root, "other");
+    const branch = `${"0".repeat(40)} ${f.ok(["rev-parse", "HEAD"])} refs/heads/main\n`;
+    expect(hook(f, "prepared", branch, cwd, gitDir).exitCode).not.toBe(0);
+    expect(hook(f, "prepared", namesHead + branch, cwd, gitDir).exitCode).not.toBe(0);
+    // A complete repository Git cannot open is broken, not new.
+    const broken = path.join(f.root, "broken");
+    f.ok(["init", "-b", "main", broken]);
+    fs.writeFileSync(path.join(broken, ".git", "HEAD"), "broken\n");
+    expect(hook(f, "prepared", namesHead, broken, path.join(broken, ".git")).exitCode).not.toBe(0);
+    // The lane's own repository keeps its fence even after losing HEAD.
+    fs.rmSync(path.join(receipt, "refused"), { force: true });
+    fs.rmSync(path.join(f.root, ".git", "HEAD"));
+    expect(hook(f, "prepared", namesHead, f.root, path.join(f.root, ".git")).exitCode).not.toBe(0);
+  } finally { f.close(); }
+});
+
+/* Git 2.46 added `symref-update`; an older Git here still covers it through the hook. */
+test.each([["a branch", false], ["a detached HEAD", true]] as const)("pointing %s at an older branch cannot drop another author's commits", (_name, detached) => {
+  const f = fixture();
+  try {
+    f.ok(["branch", "old"]);
+    const other = { ...f.machine, GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+      GIT_AUTHOR_NAME: "Fixture Author", GIT_AUTHOR_EMAIL: ["fixture", "example.invalid"].join("@") };
+    f.ok(["commit", "--allow-empty", "-m", "second"], other);
+    f.ok(["commit", "--allow-empty", "-m", "third"], other);
+    if (detached) f.ok(["checkout", "-q", "--detach"]);
+    const tip = f.ok(["rev-parse", "HEAD"]);
+    const ref = detached ? "HEAD" : "refs/heads/main";
+    const result = hook(f, "prepared", `${tip} ref:refs/heads/old ${ref}\n`, f.root, path.join(f.root, ".git"));
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("refusing to rewrite a commit");
+    const update = Bun.spawnSync(["git", "update-ref", "--no-deref", "--stdin"], { cwd: f.root, env: f.env,
+      stdin: Buffer.from(`symref-update ${ref} refs/heads/old oid ${tip}\n`), stdout: "pipe", stderr: "pipe" });
+    expect(update.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", ref])).toBe(tip);
+    expect(f.ok(["rev-list", "--count", ref])).toBe("3");
+  } finally { f.close(); }
+});
+
+test("leaving a detached HEAD for a branch is not a history rewrite", () => {
+  const f = fixture();
+  try {
+    f.ok(["commit", "--allow-empty", "-m", "second"]);
+    f.ok(["checkout", "-q", "--detach", "HEAD~1"]);
+    f.ok(["checkout", "-q", "main"]);
+    expect(f.ok(["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
   } finally { f.close(); }
 });

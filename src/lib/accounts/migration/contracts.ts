@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 /** Maximum automatic claims of one admitted message across recovery and migration. */
 export const DELIVERY_ATTEMPT_LIMIT = 12;
 
@@ -42,7 +43,7 @@ const PROJECT_KEY_PATTERN = /^-?[A-Za-z0-9][A-Za-z0-9._-]{0,126}$/;
 export function validExplicitProject(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const project = value.trim();
-  return PROJECT_KEY_PATTERN.test(project) ? project : null;
+  return PROJECT_KEY_PATTERN.test(project) || (isLegatusProject(project) && PROJECT_KEY_PATTERN.test(project.slice("legatus:".length))) ? project : null;
 }
 
 export function normalizeProjectOwnership(value: unknown): ConversationProjectOwnership | null {
@@ -83,6 +84,8 @@ export interface LaunchProfile {
   /** Explicit tool/network boundary. Null/absent preserves legacy readOnly
       interpretation for durable generations created before the axis split. */
   sandbox?: "full" | "restricted" | null;
+  /** A verified owner relay may use only its request-bound seat handoff. */
+  ownerRelayHandoffOnly?: boolean;
   allowSubagents: boolean;
   /** No automatic memory reaches this conversation: no learned rules, no
       shared-memory hook, and its engine's own memory off. Set at spawn for a
@@ -108,7 +111,7 @@ export interface LaunchProfile {
   plan: AgentPlan | null;
 }
 
-type DurableLaunchAccess = Partial<Pick<LaunchProfile, "readOnly" | "sandbox">> | null | undefined;
+type DurableLaunchAccess = Partial<Pick<LaunchProfile, "readOnly" | "sandbox" | "ownerRelayHandoffOnly">> | null | undefined;
 
 export function explicitLaunchProfileSandbox(profile: DurableLaunchAccess): "full" | "restricted" | null {
   return profile?.sandbox === "full" || profile?.sandbox === "restricted"
@@ -117,10 +120,11 @@ export function explicitLaunchProfileSandbox(profile: DurableLaunchAccess): "ful
 }
 
 export function launchProfileEngineReadOnly(profile: DurableLaunchAccess): boolean {
-  return explicitLaunchProfileSandbox(profile) === null && profile?.readOnly === true;
+  return profile?.ownerRelayHandoffOnly === true || explicitLaunchProfileSandbox(profile) === null && profile?.readOnly === true;
 }
 
 export function launchProfileCodexSandbox(profile: DurableLaunchAccess): string | null {
+  if (profile?.ownerRelayHandoffOnly === true) return "read-only";
   const sandbox = explicitLaunchProfileSandbox(profile);
   if (sandbox === "full") return "danger-full-access";
   if (sandbox === "restricted") return "workspace-write";
@@ -358,8 +362,12 @@ export interface TurnState {
 export interface DurableQuotaObservation {
   engine: QuotaEngine;
   accountId: string;
-  authenticated: boolean;
-  authCheckedAt: string;
+  /** Null with no confirmed authentication check. */
+  authenticated: boolean | null;
+  authCheckedAt: string | null;
+  /** For negative Codex auth, false preserves an ambiguous legacy result.
+      An absent marker means the row predates explicit auth provenance. */
+  confirmedSignOut?: boolean;
   limits: EngineLimits | null;
   provenance: LimitsProvenance;
   observedAt: string;
@@ -371,6 +379,14 @@ export interface DurableQuotaObservation {
   /** The provider said the limit is reached whatever the windows show; see
       `QuotaObservation.limitReached`. Absent when the reading did not say. */
   limitReached?: boolean;
+  /** Independent provenance for a provider-wide Codex hold, retained while
+      transcript quota windows advance after a failed live probe. */
+  limitReachedObservedAt?: string;
+  limitReachedSource?: "live" | "transcript" | "cache" | "unavailable";
+  /** Unix-second watermark of the newest actual quota exhaustion event ever
+      recorded for this account (Antigravity). Preserved across empty polls and
+      expired windows so older transcripts cannot resurrect an already-reset window. */
+  lastQuotaEventAt?: number;
 }
 
 export interface AccountSelectionSnapshot {

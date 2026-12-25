@@ -51,8 +51,9 @@ test("pre-push hook resolves an explicit base and runs named touched tests in a 
   execFileSync("git", ["--git-dir", remote, "fetch", f.dir, "origin/main:main"], { stdio: "pipe", env: f.env });
   f.git("remote", "add", "origin", remote);
   // Keep main at the base: both pushes must still contain a guarded change.
-  const result = spawnSync("git", ["push", "origin", "HEAD:feature"], { cwd: f.dir, env: f.env, encoding: "utf8" });
+  const result = spawnSync("git", ["push", "origin", "HEAD:feature"], { cwd: f.dir, env: { ...f.env, LLV_GATE_TEST_RUNNERS: "2" }, encoding: "utf8" });
   expect(result.status, result.stdout + result.stderr).toBe(0);
+  expect(result.stderr).toContain("pre-push: test runner cap: 2 (set LLV_GATE_TEST_RUNNERS to 1–4)");
   expect(result.stderr).toContain("pre-push: CPU admission for publication checks");
   expect(result.stderr).toMatch(/pre-push: publication checks CPU wait: \d+ ms \(excluded from execution budget\)/);
   const tests = f.calls().find(call => call.args[0] === "scripts/local-gate-tests.ts")!;

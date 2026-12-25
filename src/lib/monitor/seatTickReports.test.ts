@@ -166,6 +166,36 @@ test("a wake with a deploy and a lane owes one report naming both under its set 
   ]);
 });
 
+test("only a complete report line binds cropped lane outcomes to a delivered request", () => {
+  const lanes = [laneSettled("first-id"), laneSettled("other-id")];
+  const check = input({ ownLanes: lanes });
+  const decision = seatTickDecision(check);
+  const wake = wakeOf(decision);
+  const request = seatTickReportRequest(check, decision.state, wake.items)!;
+  const line = `- ${wake.reportLines![0]}`;
+  const plan = (frozenText: string) => seatTickWakeCommitPlan(wake, {
+    fingerprint: check.changeFingerprint, eventsThrough: 0, bridgeReports: true,
+    reportRequest: request, frozenText,
+  })!;
+  expect(plan(line.slice(0, -1)).reportsOwed).toBeUndefined();
+  const commit = plan(line);
+  expect(commit.announcedLanes).toEqual([]);
+  const land = (text: string) => seatTickWakeCommit({ ...decision.state, outstandingWake: {
+    clientMessageId: "held-report", conversationId: SEAT_A, seatEpoch: 7, operationId: null,
+    preparedAt: iso(T0), text, commit,
+  } }, commit, T0 + 2 * MINUTE, iso(T0));
+  expect(land("").reportsOwed ?? []).toEqual([]);
+  const delivered = land(line);
+  expect(delivered.reportsOwed?.map(row => row.key)).toEqual(request.outcomeKeys);
+  const later = input({ now: T0 + 70 * MINUTE, state: delivered,
+    ownLanes: lanes.map(lane => ({ ...lane, updatedAt: iso(T0 + 3 * MINUTE) })),
+    reports: reports({ latestCoversOwedAt: iso(T0 + MINUTE), occupiedIds: [idFor(request.key)] }),
+  });
+  const replay = seatTickDecision(later);
+  expect(replay.state.reportsOwed).toEqual([]);
+  expect(seatTickReportRequest(later, replay.state, wakeOf(replay).items)).toBeUndefined();
+});
+
 test("a report under the delivered set key clears every outcome delivered in that wake", () => {
   const first = landed(input({ settledDeploys: [deployed(SHA_A)], ownLanes: [laneSettled("pipeline_l1")] })).state;
   const requestKey = first.reportsOwed![0]!.requestedBy![0]!;
@@ -542,7 +572,7 @@ test("the replayed day with no report filed: every owed key is asked for in each
   const day = replayDay(false);
   /* Every wake from the first outcome on carries the owed line: the 21
      outcome wakes plus debt reminders; delivered agendas stay deduped. */
-  expect(day.wakes).toBe(47);
+  expect(day.wakes).toBe(49);
   expect(day.owedLines).toHaveLength(day.wakes);
   let before = 0;
   for (const line of day.owedLines) {

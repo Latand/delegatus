@@ -257,6 +257,42 @@ test("an edit to a stage that has not started yet is applied to its first attemp
   expect(attemptsOf("verify")[0]!.definition).toMatchObject({ "prompt": "Verify the edit" });
 });
 
+test("after an engine override the board's projection, as the client patches it in, draws the new engine on an unlaunched stage and names it as next on a launched one", async () => {
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
+  const { BoardEncoder } = await import("@/lib/boardEncoding");
+  const { applyBoardDelta } = await import("@/lib/boardDelta");
+  const { stageIdentity } = await import("@/components/kanban/stageIdentity");
+  const { loadPipelinesForProjection } = await import("./store");
+  const h = harness();
+  const id = await started(h.ports, [stage("build", "verify"), stage("verify", null)]);
+  /* The board read: the summary projection of every stored lane, encoded the
+     way /api/files sends it, and the client's copy patched from the delta. */
+  const encoder = new BoardEncoder();
+  const read = (at: number) => encoder.encode("summary", "epoch", { ...boardSummaryLanes([], loadPipelinesForProjection()), readProjection: "board-summary" }, at);
+  const before = read(1);
+  const seen = JSON.parse(before.body) as Record<string, unknown>;
+  const lane = (board: Record<string, unknown>) => (board.pipelines as Pipeline[]).find((pipeline) => pipeline.id === id)!;
+  const identity = (board: Record<string, unknown>, stageId: string) => stageIdentity(lane(board), lane(board).stages.find((item) => item.id === stageId)!);
+  expect(identity(seen, "build")).toMatchObject({ engine: "codex", model: "gpt-5.6-sol", source: "launched", next: null });
+  expect(identity(seen, "verify")).toMatchObject({ engine: "codex", model: "gpt-5.6-sol", source: "configured", next: null });
+
+  for (const stageId of ["verify", "build"]) {
+    const edited = await patchPipeline(id, { action: "override-stage", stageId, engine: "claude", model: "opus", effort: "high" }, h.ports, AGENT);
+    expect(edited.error).toBeUndefined();
+  }
+
+  const after = read(2);
+  expect(after.delta).toBeDefined();
+  const patched = applyBoardDelta(seen, JSON.parse(after.delta!.body));
+  /* The delta carries the whole answer: no reload sees anything else. */
+  expect(patched).toEqual(JSON.parse(after.body));
+  expect(identity(patched, "verify")).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high", source: "configured", modelIsDefault: true, next: null });
+  expect(identity(patched, "build")).toMatchObject({
+    engine: "codex", model: "gpt-5.6-sol", source: "launched",
+    next: { engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high" },
+  });
+});
+
 test("pass edges decide execution; reordering the array alone changes nothing that runs", async () => {
   const h = harness();
   const id = await started(h.ports, [stage("one", "two"), stage("two", null)]);

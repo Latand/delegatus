@@ -215,6 +215,90 @@ test("accounts GET is secret-free and leaves login reconciliation to the control
   expect(listCodexAccounts().find((item) => item.id === account.id)?.loginPane).not.toBeNull();
 });
 
+test("accounts GET carries Antigravity's recorded sign-in beside Claude and Codex, and never reads a model", async () => {
+  const body = await (await GET()).json() as { antigravity: { cli: string; active: string; accounts: { id: string; auth: string; plan: string | null; authPresent: boolean }[] } };
+  expect(["found", "missing"]).toContain(body.antigravity.cli);
+  expect(body.antigravity.active).toBe("default");
+  expect(body.antigravity.accounts).toHaveLength(1);
+  /* Nothing recorded in this sandbox: unknown, which the setup guide does not count as connected. */
+  expect(body.antigravity.accounts[0]).toMatchObject({ id: "default", auth: "unknown", plan: null, authPresent: false });
+});
+
+test.skipIf(process.platform === "win32")("accounts GET answers with the last CLI version while a new check is still running", async () => {
+  const { cliReport } = await import("@/lib/accounts/engineConnection");
+  const previous = { bin: process.env.LLV_ANTIGRAVITY_BIN, shims: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "cli-"));
+  const agy = path.join(dir, "agy");
+  const release = path.join(dir, "release");
+  const shown = async () => ((await (await GET()).json()) as { cliInstalls: { antigravity: { version: string | null } } }).cliInstalls.antigravity.version;
+  let checking: Promise<unknown> | undefined;
+  try {
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+    fs.writeFileSync(agy, "#!/bin/sh\necho 'agy 1.5.17'\n", { mode: 0o755 });
+    await cliReport("antigravity", { fresh: true });
+    expect(await shown()).toBe("1.5.17");
+    fs.writeFileSync(agy, `#!/bin/sh\nwhile [ ! -e '${release}' ]; do sleep 0.02; done\necho 'agy 1.6.0'\n`, { mode: 0o755 });
+    let settled = false;
+    checking = cliReport("antigravity", { fresh: true }).then(() => { settled = true; });
+    expect(await shown()).toBe("1.5.17");
+    expect(settled).toBe(false);
+    fs.writeFileSync(release, "");
+    await checking;
+    expect(await shown()).toBe("1.6.0");
+  } finally {
+    fs.writeFileSync(release, "");
+    await checking;
+    for (const [name, value] of [["LLV_ANTIGRAVITY_BIN", previous.bin], ["LLV_DOCKER_NSENTER_SHIMS", previous.shims]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+});
+
+test.skipIf(process.platform === "win32")("accounts GET reads CLI presence and path from disk, whatever an expired check said", async () => {
+  const { CLI_PROBE_TTL_MS, cliDisplayPath, cliReport } = await import("@/lib/accounts/engineConnection");
+  const previous = { bin: process.env.LLV_ANTIGRAVITY_BIN, shims: process.env.LLV_DOCKER_NSENTER_SHIMS };
+  const dir = fs.mkdtempSync(path.join(SANDBOX, "cli-presence-"));
+  const agy = path.join(dir, "agy");
+  const moved = path.join(dir, "moved-agy");
+  const release = path.join(dir, "release");
+  const shown = async () => {
+    const body = await (await GET()).json() as { antigravity: { cli: string }; cliInstalls: { antigravity: { path: string | null; version: string | null } } };
+    return { cli: body.antigravity.cli, ...body.cliInstalls.antigravity };
+  };
+  const expiredCheck = () => cliReport("antigravity", { fresh: true, now: Date.now() - 3 * 60 * CLI_PROBE_TTL_MS });
+  try {
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    delete process.env.LLV_DOCKER_NSENTER_SHIMS;
+
+    /* The command appears after a check that found none. Its version check waits
+       on the release file, so an answer before that proves GET did not wait. */
+    expect((await expiredCheck()).presence).toBe("missing");
+    fs.writeFileSync(agy, `#!/bin/sh\nwhile [ ! -e '${release}' ]; do sleep 0.02; done\necho 'agy 1.5.17'\n`, { mode: 0o755 });
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(agy), version: null });
+    fs.writeFileSync(release, "");
+    await cliReport("antigravity");
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(agy), version: "1.5.17" });
+
+    /* A command found elsewhere does not take the old one's version. */
+    fs.writeFileSync(moved, "#!/bin/sh\necho 'agy 1.6.0'\n", { mode: 0o755 });
+    process.env.LLV_ANTIGRAVITY_BIN = moved;
+    expect(await shown()).toEqual({ cli: "found", path: cliDisplayPath(moved), version: null });
+
+    /* The command disappears after a check that found it. */
+    process.env.LLV_ANTIGRAVITY_BIN = agy;
+    expect(await expiredCheck()).toMatchObject({ presence: "found", version: "1.5.17" });
+    fs.rmSync(agy);
+    expect(await shown()).toEqual({ cli: "missing", path: null, version: null });
+  } finally {
+    fs.writeFileSync(release, "");
+    await cliReport("antigravity");
+    for (const [name, value] of [["LLV_ANTIGRAVITY_BIN", previous.bin], ["LLV_DOCKER_NSENTER_SHIMS", previous.shims]] as const) {
+      if (value === undefined) delete process.env[name]; else process.env[name] = value;
+    }
+  }
+});
+
 test("retrying failed migrations requests one immediate reconciliation cycle", async () => {
   const registry = new AgentRegistry(path.join(SANDBOX, "retry-action-registry.json"));
   const conversation = registry.ensureConversation("codex", "/retry-now.jsonl", "source");
@@ -316,7 +400,7 @@ test("credential-bearing accounts project a fresh negative auth observation as s
   }));
 });
 
-test("credential-bearing accounts project a fresh failed auth check as an error", async () => {
+test("credential-bearing Codex accounts project a legacy failed quota check as unknown auth", async () => {
   const account = createManagedCodexAccount("Auth error");
   authenticateCodex(account);
   const observedAt = new Date().toISOString();
@@ -343,7 +427,7 @@ test("credential-bearing accounts project a fresh failed auth check as an error"
   };
   expect(body.codex.accounts.find((item) => item.id === account.id)).toEqual(expect.objectContaining({
     authPresent: true,
-    auth: expect.objectContaining({ state: "error" }),
+    auth: expect.objectContaining({ state: "unknown", checkedAt: null }),
   }));
 });
 
@@ -716,6 +800,49 @@ test("accounts GET marks the same reset-aware next choice when it differs from a
   expect(body.claude.accounts.find((row) => row.id === next.id)?.nextChosen).toBe(true);
 });
 
+test("Hide moves an account out of the list into the inactive rows, never as the next choice, and Show brings it back", async () => {
+  const { PATCH: setInactive } = await import("./inactive/route");
+  const { OPERATOR_COOKIE, soloBrowserSession } = await import("@/lib/agent/operatorSession");
+  const operator = { host: "localhost", "content-type": "application/json", cookie: `${OPERATOR_COOKIE}=${soloBrowserSession()}` };
+  const visibility = (body: Record<string, unknown>, headers: HeadersInit = operator) =>
+    setInactive(new NextRequest("http://localhost/api/accounts/inactive", { method: "PATCH", headers, body: JSON.stringify(body) }));
+  const active = createManagedClaudeAccount("Account A");
+  const roomy = createManagedClaudeAccount("Account B");
+  authenticateClaude(active);
+  authenticateClaude(roomy);
+  setActiveClaudeAccount(active.id);
+  bindAccountToProject("claude", roomy.id, "project-atlas");
+  const observedAt = new Date().toISOString();
+  const nowS = Math.floor(Date.now() / 1000);
+  const sample = (accountId: string, usedPercent: number) => ({ engine: "claude" as const, accountId, authenticated: true, authCheckedAt: observedAt, observedAt, bootId: "route-test",
+    provenance: { source: "live" as const, reason: null, staleSince: null }, limits: { session: null, weekly: { usedPercent, resetsAt: nowS + 86_400, windowMinutes: 10_080 }, tiers: [], plan: "max", capturedAt: nowS } });
+  agentRegistry().recordQuotaEvaluation({ engine: "claude", observations: [sample(active.id, 80), sample(roomy.id, 5)], signature: null, bootId: "route-test", now: observedAt, minimumGapMs: 60_000 });
+  type Body = { claude: { accounts: { id: string; nextChosen?: boolean }[]; inactive: { id: string; nextChosen?: boolean; projects?: { project: string }[] }[] } };
+  expect(((await (await GET()).json()) as Body).claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { ...operator, host: "evil.example", origin: "https://evil.example" })).status).toBe(403);
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true }, { host: "localhost", "content-type": "application/json" })).status).toBe(403);
+  expect((await visibility({ engine: "claude", accountId: roomy.id })).status).toBe(400);
+  expect((await visibility({ engine: "claude", accountId: "missing", inactive: true })).status).toBe(404);
+  const refused = await visibility({ engine: "claude", accountId: active.id, inactive: true });
+  expect(refused.status).toBe(409);
+  expect(((await refused.json()) as { code: string }).code).toBe("default_account");
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: true })).status).toBe(200);
+  const hidden = (await (await GET()).json()) as Body;
+  expect(hidden.claude.accounts.map(row => row.id)).not.toContain(roomy.id);
+  expect(hidden.claude.inactive.map(row => row.id)).toEqual([roomy.id]);
+  /* Its bindings ride along untouched; the next choice moves to a visible account. */
+  expect(hidden.claude.inactive[0]!.projects?.map(row => row.project)).toEqual(["project-atlas"]);
+  expect(hidden.claude.inactive[0]!.nextChosen).not.toBe(true);
+  expect(hidden.claude.accounts.find(row => row.id === active.id)?.nextChosen).toBe(true);
+
+  expect((await visibility({ engine: "claude", accountId: roomy.id, inactive: false })).status).toBe(200);
+  const shown = (await (await GET()).json()) as Body;
+  expect(shown.claude.inactive).toEqual([]);
+  expect(shown.claude.accounts.find(row => row.id === roomy.id)?.nextChosen).toBe(true);
+});
+
 test("Copilot accounts with unknown auth stay selectable until known signed out", async () => {
   const copilot = createManagedCopilotAccount("Auth state unknown");
   const body = await (await GET()).json() as { copilot: { accounts: Array<{ id: string; authPresent: boolean }> } };
@@ -866,4 +993,25 @@ test("failed Codex login exposes a safe reason without provider error text", asy
   const body = await (await GET()).json();
   expect(body.codex.accounts.find((row: { id: string }) => row.id === account.id)).toMatchObject({ loginState: "failed", loginReason: "start-failed" });
   expect(JSON.stringify(body)).not.toContain("private-provider-detail");
+});
+
+test("the panel keeps the last percentage and chooses an account again after its reset", async () => {
+  const at = Date.UTC(2026, 11, 2, 3);
+  const clock = spyOn(Date, "now").mockReturnValue(at);
+  try {
+    const account = createManagedCodexAccount("Account A");
+    authenticateCodex(account);
+    setActiveCodexAccount(account.id);
+    const reset = at / 1000 + 60;
+    const observedAt = new Date(at).toISOString();
+    agentRegistry().setEngineRouting("codex", account.id);
+    agentRegistry().recordQuotaObservation({ engine: "codex", accountId: account.id, authenticated: true,
+      authCheckedAt: observedAt, observedAt, bootId: "fixture", provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly: { usedPercent: 100, resetsAt: reset }, plan: null, capturedAt: at / 1000 } });
+    clock.mockReturnValue(reset * 1000);
+    const { codex } = await (await GET()).json();
+    expect(codex.accounts.find((row: { id: string }) => row.id === account.id)).toMatchObject({
+      nextChosen: true, limits: { state: "stale", weekly: { usedPercent: 100 }, checkedAt: observedAt },
+    });
+  } finally { clock.mockRestore(); }
 });

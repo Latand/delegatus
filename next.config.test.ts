@@ -74,6 +74,23 @@ test("the production config gives Next's TypeScript child enough heap", () => {
   }
 }, 30_000);
 
+test("only an explicit opt-out drops the production build's own type pass", () => {
+  const previous = process.env.LLV_NEXT_BUILD_TYPES;
+  try {
+    for (const [value, skipped] of [[undefined, false], ["", false], ["on", false], ["1", false], ["off", true]] as const) {
+      if (value === undefined) delete process.env.LLV_NEXT_BUILD_TYPES;
+      else process.env.LLV_NEXT_BUILD_TYPES = value;
+      const typescript = configureNext(PHASE_PRODUCTION_BUILD).typescript;
+      expect(Boolean(typescript?.ignoreBuildErrors)).toBe(skipped);
+      expect(typescript?.tsconfigPath).toBe("tsconfig.production.json");
+      expect(configureNext(PHASE_DEVELOPMENT_SERVER).typescript?.ignoreBuildErrors).toBeUndefined();
+    }
+  } finally {
+    if (previous === undefined) delete process.env.LLV_NEXT_BUILD_TYPES;
+    else process.env.LLV_NEXT_BUILD_TYPES = previous;
+  }
+});
+
 test("production checks every source root while tooling retains the full repository check", () => {
   expect(nextConfig.typescript?.tsconfigPath).toBeUndefined();
   const parse = (file: string) => {
@@ -136,6 +153,7 @@ test("every library worker is bundled and traced into standalone output", async 
     { entry: {} },
     { isServer: true, nextRuntime: "nodejs" } as Parameters<NonNullable<typeof nextConfig.webpack>>[1],
   );
+  expect(configured.plugins).toHaveLength(1);
   if (typeof configured.entry !== "function") throw new Error("webpack entries are not configurable");
   const entries = await configured.entry();
   const tracingIncludes = nextConfig.outputFileTracingIncludes?.["/*"] ?? [];

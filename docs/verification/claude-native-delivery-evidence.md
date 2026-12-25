@@ -1,7 +1,8 @@
 # Claude input during a running turn
 
-Send the decision and follow-ups through the existing composer. On verified
-Claude Code **2.1.325**, a foreground turn accepts two pending native inputs.
+Send the decision and follow-ups through the existing composer. Delegatus admits two pending
+inputs during a foreground turn on Claude Code **2.1.325**, **2.1.334**,
+**2.1.354** and **2.1.358** (`CLAUDE_NATIVE_DELIVERY_VERSIONS`).
 Both follow-ups reach stdin during the turn and its next supported tool
 boundary reads them in submission order. The existing seat inbox composer
 retains its member manifest, original operations and image ranges; arrivals
@@ -33,7 +34,85 @@ The installed binary advanced from 2.1.323 to 2.1.325 during this fix round.
 The gate correctly refused the unverified version. The final campaign uses a
 byte-identical scratch copy of the installed 2.1.325 executable, retaining its
 version and digest with the check receipts. Version 2.1.323 observations below
-remain historical; current native admission is scoped to 2.1.325.
+remain historical. Linux CI uses the same loopback fixture on the newest
+admitted version for native queued inputs, missing membership and process
+restart. The contained cases run on 2.1.358 as well.
+
+## Check a new CLI version
+
+One command checks an installed or downloaded binary, admitted or not:
+
+```sh
+bash scripts/gate-slot.sh bun scripts/verify-claude-native-delivery.ts
+bash scripts/gate-slot.sh bun scripts/verify-claude-native-delivery.ts --binary /path/to/claude
+```
+
+It runs every installed-CLI case in private directories against a loopback
+Messages API with synthetic authentication, in about one minute, and uses no
+account. It prints a JSON report with the version, the binary's SHA-256 and a
+verdict for each condition of #2742, and saves it under `LLV_EVIDENCE_DIR` when
+that is set. Exit 0 means that every condition is proven; an absent, skipped or
+failed case leaves its condition unproven. Only then add the version to
+`CLAUDE_NATIVE_DELIVERY_VERSIONS` in `src/lib/runtime/claudeNativeDelivery.ts`.
+
+Until that edit ships, a new CLI version takes messages after the turn. The
+delivery receipt of a waiting message says so: `Claude Code <version> is not
+verified to take a message during a turn`. A message waiting for a seat carries
+the same words. The CLI version itself is the `protocolVersion` of the host.
+
+## Claude Code 2.1.358, checked 2026-12-25
+
+Linux x64 binary, SHA-256
+`b4867406bbf4053e627d466a46dde08b509962e4f0cd240deefc08ed440617d5`, Bun 1.4.0,
+run as an unprivileged user. 103 cases passed, none failed or were skipped, and
+all eleven conditions in the table below are proven. The same command gave the
+same result on 2.1.354. The limits stated for 2.1.354 hold here too: a turn
+answered by the real provider was not exercised.
+
+As root the CLI refuses bypass permissions, so a container that runs the check
+as root reports failures on every version. Run it as another user.
+
+## Claude Code 2.1.354, checked 2026-12-22
+
+Linux x64 binary, SHA-256
+`90de4f327e39b750d9592f5c5254b398f43b5dbc6faa91dc688b7006966ed7e5`, Bun 1.4.0.
+102 cases passed, none failed or were skipped. The same command gave the same
+result on 2.1.334, and it refused 2.1.354 behind a wrapper that removes
+`user_message_uuids` from the CLI output.
+
+| Condition of #2742 | 2.1.354 |
+| --- | --- |
+| Every queued input keeps its own identity, also in a combined replay | proven |
+| A result closes exactly the inputs that belong to it | proven |
+| Repeated batches | proven |
+| Delayed consumption | proven |
+| Interruption | proven |
+| Permission answers and cancellation | proven |
+| Restart, with settled and with unconfirmed inputs, during a held API response and during a running tool call | proven |
+| Operation ids, original receipts and image payloads are preserved | proven |
+| Ambiguous evidence stays unconfirmed and causes no second write | proven |
+| Running state follows CLI result boundaries; a later send is written once | proven |
+| Without admission a message waits for the end of the turn | proven |
+
+After a restart inside a batch, a later message is written once and delivered,
+also after a second restart. The inputs already written to the stopped process
+stay unconfirmed: the CLI had not sent them to the API, and Delegatus never
+writes them again. A CLI stopped before it saved the first message of a new
+conversation leaves no session to resume, with or without native delivery.
+
+A turn answered by the real provider was not exercised. How a model acts on a
+message it reads in the middle of a turn is therefore unproven.
+
+Three fixture faults surfaced, because CI runs only a part of the file. The last
+two fail on 2.1.334 as well:
+
+- The fixture image had a wrong chunk checksum. 2.1.354 replaces a damaged
+  image with a text notice before the request, so the fixture now carries a
+  valid image.
+- A queued input without membership evidence keeps the `delivering` receipt for
+  up to ten minutes before it settles as `uncertain` (#4976). New writes stop at
+  the result itself. The case checks both and brings the ten minutes forward.
+- The idle retry case read stdin before the asynchronous write.
 
 ## Reproduce in isolation
 
@@ -171,7 +250,10 @@ inputs keep their writer custody. A bounded observation set retains timed-out
 or ambiguously consumed inputs; an exact late proof repairs only its originals.
 Restart loses positive in-memory writer custody and reconstructs the stronger
 fence from every unresolved durable intent. It cannot reset uncertainty into
-permission to write again.
+permission to write again. When the recorded writer process is proven dead, that
+fence covers its own inputs only: they stay unconfirmed and are never written
+again, and new inputs go to the successor. A writer that is alive or cannot be
+identified still closes the session to new inputs.
 
 The native stream reducer pauses stdout at 512 accepted work items, retaining
 the unparsed suffix and resuming after its bounded persistence window drains.

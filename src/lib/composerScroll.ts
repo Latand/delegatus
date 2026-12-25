@@ -55,47 +55,8 @@ export function keyboardInset(layoutHeight: number, visual: VisualViewportSize |
   return Math.max(0, layoutHeight - visibleViewportHeight(layoutHeight, visual));
 }
 
-/* The composer surfaces' shared grow cap (~6 rows): the fixed desktop ceiling,
-   and the phone ceiling's grow floor while the visible viewport has room for
-   it alongside the chrome below. */
+/* The cap of a composer whose conversation has no measured height. */
 export const COMPOSER_MAX_PX = 160;
-/* On the phone the field grows further — up to ~40% of the visible viewport
-   (issue #177 item 3) — so a multi-line prompt is comfortable to read while
-   typing, past which it scrolls internally. */
-const COMPOSER_MAX_VH = 0.4;
-/* The composer UNIT's own chrome, measured on the rendered phone box (#1483):
-   the tools row under the field (`data-mobile2-tools`, min-h-11 = 44px), the
-   box's own padding and border (pt-1 + pb-0.5 + two 1px edges = 8px), and the
-   bounded mobile composer form's padding and top border (py-1.5 + 1px = 13px).
-   Every pixel of it lives INSIDE the composer's own scroll box, so a field
-   taller than that box's budget minus this number pushes the tools row past
-   the box's bottom edge, where reaching Stop costs a scroll. */
-export const MOBILE_COMPOSER_UNIT_CHROME_PX = 65;
-/* Mobile v2's one bar above the conversation (§3.2) — the same 52px
-   `chatBudget.BAR_PX` publishes, kept here so this module stays free of any
-   component-layer import. */
-const MOBILE_BAR_PX = 52;
-/* The mobile chrome that must share the keyboard-open visible area with the
-   textarea: the one bar above it and the composer unit's own chrome around it.
-   Re-derived for mobile v2 (#1483) — the #983 number reserved 156px for a
-   docked focus strip, a separate conversation header and an always-visible
-   44px runtime-picker row UNDER the input, and v2 renders none of the three:
-   the strip and the header folded into the bar, and the picker became a cell
-   of the tools row inside the box. The focus root clips its overflow, so
-   whatever this chrome cannot fit is not scrolled to — it is gone. */
-export const MOBILE_COMPOSER_CHROME_PX = MOBILE_BAR_PX + MOBILE_COMPOSER_UNIT_CHROME_PX;
-/* The bounded mobile composer form's own maximum height —
-   `max-h-[min(38dvh,20rem)]` — past which the FORM scrolls internally and the
-   tools row leaves its visible box while the viewport still has room. The cap
-   reads the LAYOUT viewport height because `dvh` ignores the on-screen
-   keyboard: the keyboard shrinks the visual viewport alone (#983). */
-const MOBILE_COMPOSER_UNIT_MAX_PX = 320; /* 20rem */
-const MOBILE_COMPOSER_UNIT_MAX_VH = 0.38;
-/** How tall the phone's composer box may render before it scrolls its own
-    content, for a given LAYOUT viewport height. */
-export function mobileComposerUnitMax(layoutHeight: number): number {
-  return Math.min(MOBILE_COMPOSER_UNIT_MAX_PX, Math.round(layoutHeight * MOBILE_COMPOSER_UNIT_MAX_VH));
-}
 /* ONE RULE FOR THE ROOM ABOVE THE INPUT (#1629). The composer's box holds two
    things: the input unit — the field and the controls that send what is in it —
    and the ACCESSORY REGION above it, which is where every other surface the
@@ -142,24 +103,12 @@ export function accessoryReserve(surfaces: number, boxHeight: number): number {
    Everything else — the composer and the rows beside it that never yield —
    lives in the rest. */
 export const TRANSCRIPT_FLOOR_SHARE = 0.6;
-/* WITH THE KEYBOARD UP the box is the strip above the keyboard, a third of the
-   screen on a phone, and the 60% floor above leaves the field a 2-4 line
-   window there: the draft the operator is writing, in the one state they write
-   in (2026-10-26, iPhone 11 report). The transcript is a glance back at the
-   conversation while the keyboard is open, so its floor drops to this share and
-   the field takes the rest. Send, Attach and the tools row stay inside the
-   composer's own box either way. */
-export const KEYBOARD_TRANSCRIPT_FLOOR_SHARE = 0.4;
-/* The card composer's chrome around the field, measured on the rendered card:
-   the form's own padding and top border (py-2 + 1px = 17px), the input box's
-   padding and borders (py-1 + two 1px edges = 10px), the quiet secondary row
-   under it holding the runtime pill, the picker and the agent's controls
-   (32px) and the 6px gap above that row. Every pixel of it is inside the
-   budget with the field, so a field taller than the budget minus this number
-   and the region's reserve is one that took room from a surface the operator
-   still has to reach. The region's own gap is not here: it belongs to the
-   region, which is not always there. */
-const CARD_COMPOSER_CHROME_PX = 65;
+/* The card composer's chrome around the field: the box's padding and borders
+   (10 + 4 + 2), its row of tools with the gap above it (28 + 4) and the form's
+   own edge (12). Every pixel of it is inside the budget with the field, so a
+   field taller than the budget minus this number and the region's reserve is
+   one that took room from a surface the operator still has to reach. */
+const CARD_COMPOSER_CHROME_PX = 60;
 /* One comfortable row at the 44px tap-target height: on a visible viewport too
    small for chrome plus field, the field stays usable rather than collapsing
    to zero. */
@@ -173,9 +122,9 @@ export const COMPOSER_REST_PX = CARD_COMPOSER_CHROME_PX + COMPOSER_CEILING_FLOOR
     line): the share the transcript's floor leaves, less those rows. The class
     on the form is the bound before the box is measured; this is the bound once
     it is, and the field's ceiling is what is left inside it. */
-export function cardComposerBudget(boxHeight: number, rows = 0, floorShare = TRANSCRIPT_FLOOR_SHARE): number {
+export function cardComposerBudget(boxHeight: number, rows = 0): number {
   const others = Math.max(0, rows);
-  const share = Math.floor(boxHeight * (1 - floorShare)) - others;
+  const share = Math.floor(boxHeight * (1 - TRANSCRIPT_FLOOR_SHARE)) - others;
   return Math.max(Math.min(COMPOSER_REST_PX, boxHeight - others), share);
 }
 
@@ -218,17 +167,15 @@ export function seatGrowth({ grown, transcriptHeight, overflow, room }: { grown:
   return Math.max(0, Math.min(Math.floor(Math.max(0, room)), wanted));
 }
 
-/** The card grow ceiling: the same rule as the phone's, against the box a card
-    composer actually has. The conversation is a card of whatever height the
-    board gave it, so the budget is a share of THAT (`cardComposerBudget`), the
-    accessory region's reserve comes off it, and what is left is the field's —
-    capped, as before, at the shared ~6-row maximum, because a roomy card has
-    no reason to grow the field further.
+/** The card grow ceiling: what is left of the conversation's share for the
+    composer (`cardComposerBudget`) after its own chrome and the accessory
+    region's reserve. The card is of whatever height the board gave it, so the
+    ceiling is a share of THAT and has no other cap.
 
     `boxHeight` of zero is a composer whose conversation has not been measured,
-    or one laid out in a box with no definite height of its own — where the
+    or one laid out in a box with no definite height of its own, where the
     form's percentage budget does not resolve either. The fixed cap is the
-    bound there, exactly as it was before this rule existed.
+    bound there.
 
     `budget` is the measured box's: the card's share less the rows beside the
     composer (`cardComposerBudget`), or the seat's where the box is one that
@@ -237,53 +184,102 @@ export function cardComposerCeiling(boxHeight: number, surfaces: number, budget:
   if (!(boxHeight > 0)) return COMPOSER_MAX_PX;
   const within = budget ?? cardComposerBudget(boxHeight);
   const reserve = accessoryReserve(surfaces, within);
-  return Math.max(COMPOSER_CEILING_FLOOR_PX, Math.min(COMPOSER_MAX_PX, within - CARD_COMPOSER_CHROME_PX - reserve));
+  return Math.max(COMPOSER_CEILING_FLOOR_PX, within - CARD_COMPOSER_CHROME_PX - reserve);
 }
 
 /** A field ceiling snapped down to whole lines. A field that stops growing at
     a fraction of a line shows its newest line whole and cuts the one above it
     halfway at the scroll edge, in the state the operator is writing in.
     `chrome` is the field's own padding and border, which sit inside its
-    height; the one-row floor outranks the snap, and a line height the browser
-    does not report ("normal", or none at all) leaves the ceiling as it was. */
+    height; a line height the browser does not report ("normal", or none at
+    all) leaves the ceiling as it was. */
 export function wholeLineCeiling(ceiling: number, lineHeight: number, chrome: number): number {
   if (!(lineHeight > 0) || !(chrome >= 0)) return ceiling;
-  const lines = Math.floor((ceiling - chrome) / lineHeight);
-  return Math.min(ceiling, Math.max(COMPOSER_CEILING_FLOOR_PX, chrome + lines * lineHeight));
+  return Math.min(ceiling, chrome + Math.max(1, Math.floor((ceiling - chrome) / lineHeight)) * lineHeight);
 }
 
-/** The phone grow ceiling, from the VISIBLE viewport the operator can see
-    (#983) and the LAYOUT viewport the composer box's own `dvh` cap is written
-    against (#1483). The field grows to 40% of the visible area, floored at the
-    shared cap while there is room, and yields to whichever bound binds first:
+/* THE PHONE'S FIELD (docs/design/conversation-rewrite, "The field").
 
-    - the composer box's own budget, so the tools row under the field — chip,
-      attach, dictate, the send slot that holds Stop — always fits inside the
-      box with it. Past it the box scrolls, and every dictated chunk undoes the
-      scroll that reached Stop, which is the trap #1483 reports;
-    - the visible area under the bar, so the whole unit clears the keyboard. A
-      short rotated viewport drops the budget below the 160px cap; the field
-      then scrolls internally sooner.
+   With the keyboard away the composer takes at most 40 % of the conversation.
+   While the operator writes, the conversation keeps its last few rows and the
+   field takes the rest in one of two heights, which the grip changes; its
+   height is then fixed, so no typed, dictated or deleted line moves the page. */
 
-    `surfaces` is how many surfaces the accessory region above the field holds
-    right now; `accessoryReserve` turns that into the room they need, and it
-    comes off both shared bounds for the same reason the unit chrome does: the
-    region sits inside the box AND above the keyboard. It is the same reserve a
-    card composer takes (`cardComposerCeiling`) — one rule, two boxes.
+/** The field's line. Its text has 6 px under it, and above it 8 px, 2 under waiting pictures and none under the grip. */
+export const PHONE_LINE_PX = 22;
+const PHONE_PAD_UNDER_PX = 6;
+const PHONE_PAD_OVER_PX = 8;
+const PHONE_PAD_UNDER_PICTURES_PX = 2;
+/** The row of tools, and the row over the field. */
+const PHONE_ROW_PX = 44;
+/** What the grip's 44 px target adds: it overlaps the field's top padding. */
+const PHONE_GRIP_PX = 38;
+/** The hairline between the feed and the composer. */
+const PHONE_EDGE_PX = 1;
+/** Shorter than this with the keyboard up is a short screen. */
+export const PHONE_SHORT_COLUMN_PX = 330;
+/** Under this height waiting pictures stand in one line and the row over the field folds away for them. */
+export const PHONE_LINE_OF_PICTURES_PX = 600;
+/** What the conversation keeps while the operator writes: three rows, two on a short screen. */
+const phoneFeedFloor = (column: number) => (column < PHONE_SHORT_COLUMN_PX ? 92 : 134);
 
-    `budget` is the measured conversation's (`cardComposerBudget`): the box
-    may not take more than the transcript's floor leaves it, whatever the
-    viewport would allow. `rows` is a row the box holds besides the field and
-    the region — the own-message navigator and the undelivered chip — which
-    comes off both bounds the same way.
+export interface PhoneFieldInput {
+  /** The conversation and its composer together, in px. */
+  column: number;
+  /** Rows in that column that are neither, and never yield. */
+  rows?: number;
+  /** The field has the focus. */
+  typing: boolean;
+  /** The taller of the two heights is chosen. */
+  tall: boolean;
+  /** How far the grip is pulled right now: up is more. */
+  pull?: number;
+  /** There is something to show in the row over the field. */
+  over?: boolean;
+  /** A voice call runs: its sign stays in sight, also while the operator writes. */
+  call?: boolean;
+  /** Something waits in the field: its height, 0 for nothing. */
+  waiting?: number;
+  /** Lines the composer shows besides its rows: a refusal, a stored recording. */
+  extra?: number;
+  /** Surfaces of the accessory region (`accessoryReserve`). */
+  surfaces?: number;
+}
 
-    Below the one-row floor neither bound can be honored, and a usable field
-    outranks them: the ceiling stops there. */
-export function mobileComposerCeiling(visibleHeight: number, layoutHeight: number, surfaces = 0, budget: number | null = null, rows = 0): number {
-  const grown = Math.max(COMPOSER_MAX_PX, Math.round(visibleHeight * COMPOSER_MAX_VH));
-  const box = budget === null ? mobileComposerUnitMax(layoutHeight) : Math.min(mobileComposerUnitMax(layoutHeight), budget);
-  const reserved = accessoryReserve(surfaces, box) + Math.max(0, rows);
-  const insideTheBox = box - MOBILE_COMPOSER_UNIT_CHROME_PX - reserved;
-  const aboveTheKeyboard = visibleHeight - MOBILE_COMPOSER_CHROME_PX - reserved;
-  return Math.max(COMPOSER_CEILING_FLOOR_PX, Math.min(grown, insideTheBox, aboveTheKeyboard));
+export interface PhoneFieldRoom {
+  /** The most the composer takes, in px. */
+  budget: number;
+  /** The row over the field is shown. */
+  nav: boolean;
+  /** The grip is shown: there is a second height to change to. */
+  grip: boolean;
+  /** The most lines the field shows. */
+  lines: number;
+  /** The field takes them all at once instead of growing with the text. */
+  fixed: boolean;
+}
+
+export function phoneField({ column, rows = 0, typing, tall, pull = 0, over = false, call = false, waiting = 0, extra = 0, surfaces = 0 }: PhoneFieldInput): PhoneFieldRoom {
+  const gripless = !typing || (waiting > 0 && column < PHONE_SHORT_COLUMN_PX);
+  const nav = over && (typing ? call && gripless : call || !(waiting > 0 && column < PHONE_LINE_OF_PICTURES_PX));
+  const padOver = waiting > 0 ? PHONE_PAD_UNDER_PICTURES_PX : PHONE_PAD_OVER_PX;
+  const least = PHONE_EDGE_PX + PHONE_ROW_PX + padOver + PHONE_PAD_UNDER_PX + PHONE_LINE_PX;
+  const rest = PHONE_EDGE_PX + PHONE_ROW_PX + padOver + PHONE_PAD_UNDER_PX + (nav ? PHONE_ROW_PX : 0) + waiting + extra;
+  /* A notice in the composer is paid for by the feed, down to one row of it, not by the draft. */
+  const floor = Math.max(PHONE_ROW_PX, phoneFeedFloor(column) - extra);
+  const share = Math.floor(typing ? column - rows - floor : column * (1 - TRANSCRIPT_FLOOR_SHARE) - rows);
+  /* One line of text and what waits with it outrank the conversation's share:
+     a composer that cannot hold them cannot send them. */
+  const budget = Math.max(share, Math.min(Math.max(least, column - rows), rest + PHONE_LINE_PX));
+  const free = budget - rest - accessoryReserve(surfaces, budget);
+  const fits = (room: number) => Math.max(1, Math.floor(room / PHONE_LINE_PX));
+  if (!typing) return { budget, nav, grip: false, lines: Math.min(4, fits(free)), fixed: false };
+  const most = Math.min(12, fits(free - PHONE_GRIP_PX + (waiting > 0 ? 0 : PHONE_PAD_OVER_PX)));
+  /* The lower height shows five lines of a draft wherever there is room for them. */
+  const medium = Math.max(3, Math.min(6, Math.max(Math.floor(most * 0.6), Math.min(5, most))));
+  /* Pictures on a short screen, or a screen with room for one height only: the
+     grip would change nothing. A call keeps its row, where its sign stands. */
+  if (gripless || (most <= medium && !call)) return { budget, nav, grip: false, lines: Math.min(medium, fits(free)), fixed: true };
+  const pulled = (tall ? most : medium) + Math.round(pull / PHONE_LINE_PX);
+  return { budget, nav, grip: true, lines: Math.max(Math.min(3, most), Math.min(most, pulled)), fixed: true };
 }

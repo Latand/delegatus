@@ -1,0 +1,8 @@
+{
+  "version": "0.178.0",
+  "generator": "codex app-server generate-json-schema",
+  "sha256": {
+    "stable": "4cfe0f91dbaf6832037c569fd3645494e5fd2aac51d0af1909ea8906fe40a038",
+    "experimental": "59513e662c5d8881a33e3a9bd0f70afb55841f1053630e154c9e30635ee5f587"
+  }
+}

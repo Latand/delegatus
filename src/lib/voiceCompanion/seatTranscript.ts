@@ -188,6 +188,8 @@ export const ACTION_LINES: Record<string, ActionLine> = {
   voice_tools: input => input.action === "propose" ? "Proposed a voice tool server" : null,
   codex_cloud_environment: input => input.action === "set" ? "Changed the project's Codex cloud environment" : null,
   github_app_connect: () => "Asked to connect a GitHub repository",
+  link_propose: () => "Proposed linking another install",
+  link_share_project: () => "Shared a project with linked machines",
   pipeline_checks: (input, title) => `Changed ${input.scope === "project" ? "project default" : input.scope === "stage" ? `stage ${text(input.stageId)}` : "lane"} checks${title("pipeline", input.pipelineId)} to ${input.execution ?? "inherit"}`,
   create_pipeline: input => `Started lane${quoted(input.task ?? input.title)}`,
   pipeline_action: (input, title) => {
@@ -224,6 +226,8 @@ export const ACTION_LINES: Record<string, ActionLine> = {
   spawn_agent: input => `Started an agent${input.role ? ` (${text(input.role)})` : ""}:${quoted(input.prompt)}`,
   request_attention: input => `Asked to show the operator a ${text(input.kind) || "notice"}`,
   dismiss_attention: input => input.target ? "Cleared a needs-you flag" : null,
+  set_form_deadline: () => "Set an answer deadline on a decision form",
+  record_operator_decision: () => "Recorded a decision from chat",
   suggest_replies: () => "Offered reply drafts",
   seat_tick_settings: input => writeFields(input, ["enabled", "wakeIntervalMinutes", "untilMinutes", "reason", "monitorPrompt", "replaceLine", "removeLine", "appendLine", "autonomy", "autonomyDecision", "release", "autoRotate"]) ? "Changed wake settings" : null,
   account_project_binding: input => ["add", "remove"].includes(text(input.action)) ? "Changed account binding" : null,

@@ -4,6 +4,7 @@ import { rejectForeignHost } from "@/lib/sameOrigin";
 import { OPERATOR_COOKIE, soloBrowserSession } from "@/lib/agent/operatorSession";
 
 import { agentCapabilityClaim, internalServiceClaim } from "@/lib/agent/callerClaims";
+import { isOAuthPublicPath, OAUTH_AUTHORIZE_PATH, oauthOrigin } from "@/lib/oauth/config";
 
 import { MEMBER_REQUIRED_CODE } from "./contract";
 import { MEMBER_COOKIE, verifySessionValue } from "./sessions";
@@ -35,6 +36,25 @@ import { workspaceRouteDecision } from "./workspaceRoutes";
    the `$ACTION_ID_…` field of a multipart body. The frame path is one
    catch-all route, so every path under it is that route. */
 const SIGN_IN_ENDPOINTS = /^\/api\/team\/(?:public|session\/(?:approve|passkey|handoff|sign-out|(?:approval|telegram)(?:\/[^/]+)?)|join\/[^/]+)$/;
+/* The observer endpoint's OAuth surface (docs/design/observer-mcp-oauth.md),
+   beside the sign-in endpoints and for the same reason: each handler checks
+   what it needs itself. The public paths (discovery, registration, token,
+   revocation and the MCP endpoint, which reads its own bearer) admit a
+   signed-out client; the consent page reads the member's session itself, so
+   only the identity gate lets it through. All of them are exact paths and
+   only on the configured public origin: on any other Host the request is
+   judged like every other route, and the handlers answer 404 there anyway. */
+function isOAuthPublicEndpoint(request: ExemptRequest): boolean {
+  return isOAuthPublicPath(request.nextUrl.pathname) && oauthOrigin(request) !== null;
+}
+
+/** Whether this request is the observer's OAuth surface on the public origin,
+    the consent page included. Its write-origin rule is each handler's own. */
+export function isOAuthEndpoint(request: ExemptRequest): boolean {
+  if (request.headers.has("next-action")) return false;
+  return (isOAuthPublicPath(request.nextUrl.pathname) || request.nextUrl.pathname === OAUTH_AUTHORIZE_PATH) && oauthOrigin(request) !== null;
+}
+
 const FRAME_ENDPOINT_PREFIX = "/api/artifact/frame/";
 const EXEMPT_PAGE_PREFIXES = ["/sign-in", "/join/", "/_next/", "/brand/"] as const;
 const EXEMPT_EXACT = new Set(["/favicon.ico", "/icon.svg", "/apple-icon", "/manifest.webmanifest", "/robots.txt"]);
@@ -55,10 +75,14 @@ function isPageRead(request: ExemptRequest): boolean {
   return (request.method === "GET" || request.method === "HEAD") && !carriesServerAction(request);
 }
 
+export function isNativeFormMediaRead(request: ExemptRequest): boolean {
+  return isPageRead(request) && request.nextUrl.pathname === "/api/prototype-reviews/media";
+}
+
 export function isGateExempt(request: ExemptRequest): boolean {
   const pathname = request.nextUrl.pathname;
   if (carriesServerAction(request)) return false;
-  if (SIGN_IN_ENDPOINTS.test(pathname) || pathname.startsWith(FRAME_ENDPOINT_PREFIX)) return true;
+  if (isNativeFormMediaRead(request) || SIGN_IN_ENDPOINTS.test(pathname) || pathname.startsWith(FRAME_ENDPOINT_PREFIX) || isOAuthEndpoint(request)) return true;
   return isPageRead(request) && (EXEMPT_EXACT.has(pathname) || EXEMPT_PAGE_PREFIXES.some((prefix) => pathname === prefix || pathname.startsWith(prefix)));
 }
 
@@ -72,7 +96,7 @@ const PERIMETER_PAGE_PREFIXES = ["/sign-in/", "/join/", "/brand/"] as const;
 function isPerimeterExempt(request: ExemptRequest): boolean {
   const pathname = request.nextUrl.pathname;
   if (carriesServerAction(request)) return false;
-  if (SIGN_IN_ENDPOINTS.test(pathname)) return true;
+  if (SIGN_IN_ENDPOINTS.test(pathname) || isOAuthPublicEndpoint(request)) return true;
   return isPageRead(request) && (pathname === "/sign-in" || EXEMPT_EXACT.has(pathname) || PERIMETER_PAGE_PREFIXES.some((prefix) => pathname.startsWith(prefix)));
 }
 

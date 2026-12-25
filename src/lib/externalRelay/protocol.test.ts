@@ -41,6 +41,104 @@ test("request limits and additive fields", () => {
   ).toBe(false);
 });
 
+test("sticker rows retain optional details within the service limits", () => {
+  const row = sampleRequest.input.conversation[0];
+  const sticker = { ...row, text: "", kind: "sticker", sticker_emoji: "⭐️", sticker_format: "tgs" } as const;
+  const parse = (message: unknown) => requestSchema.safeParse({
+    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message] },
+  });
+  for (const sticker_format of ["webp", "tgs", "webm"] as const) {
+    const message = { ...sticker, sticker_format };
+    expect(parse(message).data?.input.conversation).toEqual([message]);
+  }
+  const described = { ...sticker, sticker_emoji: "😀".repeat(128), media_description: "😀".repeat(4000) };
+  expect(parse(described).data?.input.conversation).toEqual([described]);
+  for (const invalid of [{ sticker_emoji: "😀".repeat(129) }, { media_description: "😀".repeat(4001) }, { sticker_format: "gif" }])
+    expect(parse({ ...sticker, ...invalid }).success).toBe(false);
+  expect(parse(row).data?.input.conversation).toStrictEqual([row]);
+  // A kind this install does not know is kept for the agent to read, never classified away.
+  const future = parse({ ...row, kind: "future" });
+  expect(future.success).toBe(true);
+  expect(future.data?.input.conversation[0]?.kind).toBe("future");
+});
+
+test("a service event keeps kind service and its contract fields, one fixture per kind; anything else drops only the field", () => {
+  const base = sampleRequest.input.conversation[0];
+  const parse = (message: unknown) => requestSchema.safeParse({
+    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message, base] },
+  });
+  const actor = base.author.key;
+  // The relay_service_messages contract: the visible sender is the author and the actor, the text a generated label.
+  const fixtures = {
+    gift: { label: "[Gift event]", raw_type: "gift" },
+    unique_gift: { label: "[Unique gift event]", raw_type: "unique_gift" },
+    award: { label: "[Giveaway winners]", raw_type: "giveaway_winners" },
+    other: { label: "[Member joined]", raw_type: "new_chat_members" },
+  } as const;
+  for (const kind of Object.keys(fixtures) as Array<keyof typeof fixtures>) {
+    const { label, raw_type } = fixtures[kind];
+    const row = { ...base, id: `event-${kind}`, text: label, kind: "service", service: { kind, actor, raw_type } };
+    const kept = parse(row);
+    expect(kept.success).toBe(true);
+    expect(kept.data?.input.conversation[0]).toStrictEqual(row);
+  }
+  // A completed giveaway is an award too.
+  expect(parse({ ...base, id: "award-2", text: "[Giveaway completed]", kind: "service",
+    service: { kind: "award", actor, raw_type: "giveaway_completed" } }).data?.input.conversation[0]?.service)
+    .toEqual({ kind: "award", actor, raw_type: "giveaway_completed" });
+  // A row without text keeps its row with empty text.
+  const { text: _text, ...bare } = base;
+  expect(parse({ ...bare, id: "bare", kind: "service", service: { kind: "gift", actor, raw_type: "gift" } }).data?.input.conversation[0])
+    .toMatchObject({ id: "bare", text: "", kind: "service", service: { kind: "gift", actor, raw_type: "gift" } });
+  // Outside the contract: dropped fields (the draft's recipient, title, stars), a raw_type of another kind,
+  // an unknown kind, a missing field, or an actor who is not the visible sender. Only service goes; the row stays.
+  for (const service of [
+    { kind: "gift", actor, raw_type: "gift", recipient: "member-b-key", title: "Star", stars: 50 },
+    { kind: "gift", actor, raw_type: "unique_gift" },
+    { kind: "award", actor, raw_type: "gift" },
+    { kind: "boost", actor, raw_type: "boost_added" },
+    { kind: "other", actor },
+    { kind: "other", actor: "another-member-key", raw_type: "pinned_message" },
+    "gift", null,
+  ]) {
+    const parsed = parse({ ...base, id: "event", text: "[Gift event]", kind: "service", service });
+    expect(parsed.success).toBe(true);
+    expect(parsed.data?.input.conversation[0]).toEqual({ ...base, id: "event", text: "[Gift event]", kind: "service" });
+    expect(parsed.data?.input.conversation[0]?.service).toBeUndefined();
+  }
+  // An overlong kind drops only the kind.
+  const longKind = parse({ ...base, id: "event", kind: "k".repeat(65), service: { kind: "gift", actor, raw_type: "gift" } }).data?.input.conversation[0];
+  expect(longKind?.kind).toBeUndefined();
+  expect(longKind?.service).toEqual({ kind: "gift", actor, raw_type: "gift" });
+});
+
+test("reply metadata is optional and each malformed field is discarded independently", () => {
+  const row = sampleRequest.input.conversation[0];
+  const parse = (message: unknown) => requestSchema.parse({
+    ...sampleRequest, input: { ...sampleRequest.input, conversation: [message] },
+  }).input.conversation[0]!;
+  const longest = "😀".repeat(12000);
+  const quote = { text: longest, position: 0 };
+  expect(parse({ ...row, quote, external_reply_context: longest })).toStrictEqual({ ...row, quote, external_reply_context: longest });
+  const withoutPosition = { ...row, quote: { text: "Q" }, external_reply_context: "" };
+  expect(parse(withoutPosition)).toStrictEqual(withoutPosition);
+  const firstAboveSafeInteger = { ...row, quote: { text: "Q", position: 9007199254740992 } };
+  expect(parse(firstAboveSafeInteger)).toStrictEqual(firstAboveSafeInteger);
+  expect(parse(row)).toStrictEqual(row);
+
+  for (const invalid of [null, "quote", {}, { text: 1 }, { text: "" }, { text: longest + "!" },
+    { text: "Q", position: -1 }, { text: "Q", position: 0.5 }, { text: "Q", position: "0" }]) {
+    const { quote: parsedQuote, ...message } = parse({ ...row, quote: invalid, external_reply_context: longest });
+    expect(parsedQuote).toBeUndefined();
+    expect(message).toStrictEqual({ ...row, external_reply_context: longest });
+  }
+  for (const invalid of [null, 1, {}, longest + "!"]) {
+    const { external_reply_context, ...message } = parse({ ...row, quote, external_reply_context: invalid });
+    expect(external_reply_context).toBeUndefined();
+    expect(message).toStrictEqual({ ...row, quote });
+  }
+});
+
 test("F4 descriptor features survive parsing and owner I10 schemas survive unchanged", () => {
   const descriptor = { protocol: "delegatus-relay", versions: [1], name: "Test", description: "Test",
     api_base: "https://relay.example/v1", kinds: ["answer"], liveness: sampleRequest.liveness,
@@ -196,11 +294,17 @@ test("input string bounds count Unicode code points", () => {
   }
 });
 
-test("a verified owner's addressed prototype reply reaches the parser up to its 20000-character cap", () => {
-  const words = `#proto-20fbd832 ${"🙂".repeat(20_000 - [..."#proto-20fbd832 "].length)}`;
+test.each([
+  `#proto-pr_${"a".repeat(32)}`,
+  `\\#proto\\-pr\\_${"a".repeat(32)}`,
+  "#proto-20fbd832",
+])("a verified owner's addressed prototype reply with %s reaches the parser up to its 20000-character cap", ref => {
+  const reply = (length: number) => `${ref} ${"🙂".repeat(length - ref.length - 1)}`;
+  const words = reply(20_000);
   const input = { ...contextRequest.input, requester: { ...contextRequest.input.requester!, is_owner: true },
     conversation: [{ ...contextRequest.input.conversation[0]!, text: words }] };
   const passes = (change: Partial<ExternalRelayRequest["input"]> = {}) => requestSchema.safeParse({ ...contextRequest, input: { ...input, ...change } }).success;
+  expect(passes({ conversation: [{ ...input.conversation[0]!, text: reply(16_001) }] })).toBe(true);
   expect(passes()).toBe(true);
   expect(passes({ conversation: [{ ...input.conversation[0]!, text: words + "я" }] })).toBe(false);
   expect(passes({ requester: { ...input.requester, is_owner: false } })).toBe(false);

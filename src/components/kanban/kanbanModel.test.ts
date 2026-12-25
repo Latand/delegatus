@@ -186,7 +186,12 @@ test("member clock reuse preserves attention and activity boundaries in both tim
     }
   }
   expect(build(view)).toEqual(buildKanbanModel(view));
-  expect(build({ ...view, now: NOW + 1800 }).columns.assigned.cards.find(card => card.id === "task:t733")?.needsYou).toBe(true);
+  /* A stuck delivery stays the card's reason inside its window and owes the operator no answer. */
+  const stuck = build({ ...view, now: NOW + 1800 }).columns.assigned.cards.find(card => card.id === "task:t733");
+  expect(stuck?.reasons.map(reason => reason.kind)).toEqual(["delivery"]);
+  expect(stuck?.needsYou).toBe(false);
+  /* The Overview keeps it in view, named by its fault. */
+  expect(cardHasLiveWork(stuck!)).toBe(true);
   expect(build({ ...view, now: NOW + 7201 }).columns.assigned.cards.find(card => card.id === "task:t731")?.needsYou).toBe(false);
 });
 
@@ -544,6 +549,41 @@ test("cached pipeline summaries follow clock demotion, changed work and lane edi
    boundary nor an agent-work stamp yet, so the card counted no agent work at
    all and fell below a card whose agents had been quiet for minutes. The
    field values are the board's; the ids and titles are invented. */
+/* A lane paused a day ago whose running Codex attempt lost its host at the
+   pause: the transcript still ends on an open turn. The card must not say
+   «Working · 1» for it; only a host proven running is work in a paused lane. */
+test("a paused lane's stage conversation counts as working only while its host is proven running", () => {
+  const openTurn = { activity: "live" as const, lastTurn: { startedAt: (NOW - 90_000) * 1000, endedAt: null }, engine: "codex" as const };
+  const cardOf = (state: string, extra: Partial<FileEntry>) => {
+    const stageFile = file(611, { ...openTurn, ...extra });
+    const lane = { ...buildingLane("p-paused", "t-paused", { conversationId: stageFile.conversationId, agentPath: stageFile.path, startedAt: iso(NOW - 90_000) }),
+      state, ...(state === "paused" ? { pausedAt: iso(NOW - 72_000) } : {}) } as unknown as Pipeline;
+    const board = model([task("t-paused", "assigned")], [stageFile], { pipelines: [lane] });
+    const card = board.columns.assigned.cards.find((entry) => entry.task?.id === "t-paused")!;
+    return { card, board, glyph: card.pipelines[0]!.chips.find((chip) => chip.stage.id === "build")!.motion };
+  };
+
+  /* Host gone (no process), and a host the pause killed: neither is work. */
+  for (const proc of [null, "killed"] as const) {
+    const { card, board, glyph } = cardOf("paused", { proc, pid: null });
+    expect(card.working).toBe(0);
+    expect(card.members.every((member) => !member.working)).toBe(true);
+    expect(card.motion).toMatchObject({ key: "waiting", reason: "paused" });
+    expect(board.columns.assigned.working).toBe(0);
+    expect(["still", "waiting"]).toContain(glyph);
+  }
+
+  /* A paused lane whose agent really still runs keeps saying so. */
+  const alive = cardOf("paused", { proc: "running", pid: 4_611 });
+  expect(alive.card.working).toBe(1);
+  expect(alive.card.motion.key).toBe("working");
+
+  /* The rule is the paused lane's: a running lane reads the transcript as before. */
+  const running = cardOf("running", { proc: null, pid: null });
+  expect(running.card.working).toBe(1);
+  expect(running.card.motion.key).toBe("working");
+});
+
 test("a card whose stage agent is working comes first even while its row carries no agent-work stamp", () => {
   const building = file(301, {
     activity: "live", activityReason: "turn_evidence_working", proc: "running", pid: 4_301, mtime: NOW - 114,
@@ -671,14 +711,15 @@ test("the Stopped divider and the header count the same cards: stopped work nobo
   expect(model(tasks, [quiet, lately]).columns.inbox.stopped).toBe(0);
 });
 
-test("a card worked two minutes ago stands above a needs-you card parked two days ago, in Assigned and in Done", () => {
+test("a card worked two minutes ago stands above a card whose lane parked two days ago, in Assigned and in Done", () => {
   const worked = file(511, { lastAgentWorkAt: (NOW - 120) * 1000, mtime: NOW - 120 });
   for (const status of ["assigned", "done"] as const) {
     const tasks = [task("parked", status, [], { updatedAt: iso(NOW - 10) }), task("worked", status, [worked.path], { updatedAt: iso(NOW - 5 * DAY) })];
     const board = model(tasks, [worked], { pipelines: [decisionLane("lane-parked", "parked", 2 * DAY)] });
     const cards = board.columns[status].cards;
     expect(cards.map((card) => card.task!.id)).toEqual(["worked", "parked"]);
-    expect(cards[1]!.motion.key).toBe("needs-you");
+    /* A parked lane is its seat's: the card does not wait on the operator. */
+    expect(cards[1]!.motion.key).not.toBe("needs-you");
   }
 });
 
@@ -1456,9 +1497,10 @@ test("a seat conversation no task holds draws no Not-on-a-task card either (#184
   expect(unread.unlinked.length).toBe(2);
 });
 
-/* #1938: a lane parked in needs_review makes its card ask for the operator,
-   and the card's progress sentence names the verdict and both heads. */
-test("a needs_review lane's card needs the operator and says the last review failed on an unreviewed head (#1938)", () => {
+/* #1938: a lane parked in needs_review says the verdict and both heads in the
+   card's progress sentence; its stop is its seat's, so the card asks nothing
+   of the operator («Needs you» holds forms only, operator 2026-12-04). */
+test("a needs_review lane's card says the last review failed on an unreviewed head and needs nobody (#1938)", () => {
   const en = ((key: string, params?: Record<string, string | number>) => translate("en", key as never, params)) as TFunction;
   const parked = linkedPipeline("p-review", [{ state: "passed" }], {
     state: "needs_review",
@@ -1473,14 +1515,16 @@ test("a needs_review lane's card needs the operator and says the last review fai
   const bands = buildTaskBands(layout([]), { tasks, projection, untitled: "Untitled task" });
   const card = buildKanbanModel({ bands, tasks, pipelines: [parked], projection, files: [], flows: [], now: NOW })
     .columns.assigned.cards.find((candidate) => candidate.task?.id === "sorted")!;
-  expect(card.needsYou).toBe(true);
+  expect(card.needsYou).toBe(false);
+  expect(card.reasons).toEqual([]);
   const summary = card.pipelines[0]!;
   expect(pipelineProgress(en, summary, (stage) => stage.id))
     .toBe("needs review · last review fail on aaaaaaaa · current head bbbbbbbb unreviewed");
 });
 
 /* docs/design/needs-attention.md §4: a card names why it needs the operator,
-   and what someone cleared, from the same reason model the phone reads. */
+   and what someone cleared, from the same reason model the phone reads. A
+   lane's stop is not among them: it goes to its project's seat. */
 test("a card lists its reasons oldest first and keeps what was cleared, with who cleared it", () => {
   const asked = (path: string, askedAt: string) => ({ kind: "question", toolUseId: `tool-${path}`, transcriptPath: path, pid: 1, askedAt }) as never;
   const questioner = file(301, { pendingQuestion: asked("/fixture/conversation-301.jsonl", "2026-09-14T12:30:00.000Z") });
@@ -1501,7 +1545,6 @@ test("a card lists its reasons oldest first and keeps what was cleared, with who
 
   expect(card.needsYou).toBe(true);
   expect(card.reasons.map((need) => [need.subject, need.kind, need.key])).toEqual([
-    ["pipeline", "lane-decision", "pipeline:p-parked"],
     ["conversation", "question", "tool-/fixture/conversation-301.jsonl"],
   ]);
   expect(card.cleared.map((entry) => [entry.need.key, entry.by.kind])).toEqual([["tool-/fixture/conversation-302.jsonl", "manager"]]);
@@ -1513,7 +1556,7 @@ test("a card lists its reasons oldest first and keeps what was cleared, with who
   expect(result.columns.assigned.needsYou).toBe(1);
 });
 
-test("a lane cleared on the phone no longer marks the desktop card, and comes back once it moves", () => {
+test("a parked lane never marks its card, cleared or not, before or after it moves", () => {
   const parkedAt = "2026-09-14T11:30:00.000Z";
   const lane = (dismissedAt: string | null, completedAt = parkedAt) => linkedPipeline("p-hidden", [{ state: "failed", startedAt: "2026-09-14T11:00:00.000Z", completedAt }], {
     state: "needs_decision",
@@ -1523,16 +1566,16 @@ test("a lane cleared on the phone no longer marks the desktop card, and comes ba
     dismissedBy: dismissedAt ? { kind: "operator", surface: "phone" } : undefined,
   } as unknown as Partial<Pipeline>);
   const cardOf = (pipeline: Pipeline) => model([task("t-hidden", "assigned")], [], { pipelines: [pipeline] }).columns.assigned.cards.find((entry) => entry.task?.id === "t-hidden")!;
-
-  expect(cardOf(lane(null)).needsYou).toBe(true);
-  const hidden = cardOf(lane("2026-09-14T11:45:00.000Z"));
-  expect(hidden.needsYou).toBe(false);
-  expect(hidden.reasons).toEqual([]);
-  expect(hidden.cleared.map((entry) => [entry.need.kind, entry.by])).toEqual([["lane-decision", { kind: "operator", surface: "phone" }]]);
-  /* A round ended after the dismissal: a decision nobody cleared. */
-  const moved = cardOf(lane("2026-09-14T11:45:00.000Z", "2026-09-14T12:15:00.000Z"));
-  expect(moved.needsYou).toBe(true);
-  expect(moved.cleared).toEqual([]);
+  /* «Needs you» holds forms only (operator, 2026-12-04): the stop is its seat's. */
+  for (const card of [cardOf(lane(null)), cardOf(lane("2026-09-14T11:45:00.000Z")), cardOf(lane("2026-09-14T11:45:00.000Z", "2026-09-14T12:15:00.000Z"))]) {
+    expect(card.needsYou).toBe(false);
+    expect(card.motion.key).not.toBe("needs-you");
+    expect(card.reasons).toEqual([]);
+    expect(card.cleared).toEqual([]);
+  }
+  const board = model([task("t-hidden", "assigned")], [], { pipelines: [lane(null)] });
+  expect(board.columns.assigned.needsYou).toBe(0);
+  expect(board.totals.needsYou).toBe(0);
 });
 
 /* Task priority: the Inbox takes work of the last three days first, then high
@@ -1598,6 +1641,68 @@ test("done expiry uses the board clock and preserves the seat, fresh decisions a
   expect(later.offBoard.map((task) => task.id)).toEqual(["expired"]);
   const reopened = buildKanbanModel({ ...input, now: NOW + 2, statusOverrides: new Map([["expired", "assigned" as const]]) });
   expect(reopened.columns.assigned.cards.map((card) => card.task!.id)).toEqual(["expired"]);
+});
+
+test("an older finished task the operator opened stands in Done past its retention and through the board's narrowing, as stored", () => {
+  const doneAt = new Date((NOW - 30 * 24 * 60 * 60) * 1000).toISOString();
+  const rows = [
+    task("opened", "done", [], { doneAt, board: "shown", details: "Stored details" }),
+    task("quiet", "done", [], { doneAt, board: "shown" }),
+  ];
+  const projection = projectTaskWorkflows(rows, [], [], []);
+  const bands = buildTaskBands(layout([]), { tasks: rows, projection, untitled: "Task", deferDoneVisibility: true });
+  const input = { bands, tasks: rows, projection, files: [], pipelines: [], now: NOW };
+  // The stored preference alone brings neither back: both are past the window.
+  const closed = buildKanbanModel(input);
+  expect(closed.columns.done.cards).toEqual([]);
+  expect(closed.offBoard.map((entry) => entry.id).sort()).toEqual(["opened", "quiet"]);
+  const opened = buildKanbanModel({ ...input, opened: new Set(["opened"]) });
+  expect(opened.columns.done.shown.map((card) => card.task!.id)).toEqual(["opened"]);
+  expect(opened.offBoard.map((entry) => entry.id)).toEqual(["quiet"]);
+  // The card is the stored record: its completion date and details are untouched.
+  expect(opened.columns.done.shown[0]!.task).toMatchObject({ doneAt, details: "Stored details", status: "done" });
+  // The Overview's permanent filter and a reason filter keep the card the operator asked for; a search still decides.
+  const narrowed = buildKanbanModel({ ...input, opened: new Set(["opened"]), cardFilter: () => false, reasonFilter: "needs-you" });
+  expect(narrowed.columns.done.shown.map((card) => card.task!.id)).toEqual(["opened"]);
+  const searched = buildKanbanModel({ ...input, opened: new Set(["opened"]), query: "no such text" });
+  expect(searched.columns.done.shown).toEqual([]);
+  expect(searched.columns.done.cards.map((card) => card.task!.id)).toEqual(["opened"]);
+  // One builder follows the set as it changes.
+  const build = createKanbanModel();
+  expect(build(input).columns.done.cards).toEqual([]);
+  expect(build({ ...input, opened: new Set(["opened"]) }).columns.done.cards.map((card) => card.task!.id)).toEqual(["opened"]);
+  expect(build(input).columns.done.cards).toEqual([]);
+});
+
+test("an opened older task stands over the group hide its Show found, and a hide recorded after it hides the group again", () => {
+  const doneAt = new Date((NOW - 30 * 24 * 60 * 60) * 1000).toISOString();
+  const found = "2026-11-03T00:00:00.000Z";
+  const hiddenTask = (at: string) => task("grouped", "done", [], { doneAt, groupHidden: { at, by: "operator", admitted: [] } });
+  const place = (rows: BoardTask[], opened?: ReadonlySet<string> | ReadonlyMap<string, string | null>, build = buildKanbanModel) => {
+    const projection = projectTaskWorkflows(rows, [], [], []);
+    const bands = buildTaskBands(layout([]), { tasks: rows, projection, untitled: "Task", deferDoneVisibility: true });
+    const built = build({ bands, tasks: rows, projection, files: [], pipelines: [], now: NOW, opened });
+    return { done: built.columns.done.shown.map((card) => card.task!.id), hidden: built.hiddenGroups.map((card) => card.task!.id), count: built.columns.done.cards.length };
+  };
+  const rows = [hiddenTask(found)];
+  // Past its retention and hidden: on the board in no form.
+  expect(place(rows)).toEqual({ done: [], hidden: [], count: 0 });
+  // Opened with no word about a hide, or over another hide: the group stays hidden.
+  expect(place(rows, new Set(["grouped"]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place(rows, new Map([["grouped", null]]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place(rows, new Map([["grouped", "2026-11-02T00:00:00.000Z"]]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  // Opened over the hide the Show found: one card in Done, and the stored hide is as it was.
+  expect(place(rows, new Map([["grouped", found]]))).toEqual({ done: ["grouped"], hidden: [], count: 1 });
+  expect(rows[0]!.groupHidden).toEqual({ at: found, by: "operator", admitted: [] });
+  // A hide recorded after the Show hides the group again; taking it off shows the card as any other.
+  const later = [hiddenTask("2026-12-01T12:00:00.000Z")];
+  expect(place(later, new Map([["grouped", found]]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place([task("grouped", "done", [], { doneAt })], new Map([["grouped", found]]))).toEqual({ done: ["grouped"], hidden: [], count: 1 });
+  // One builder follows the Show and the later hide.
+  const build = createKanbanModel();
+  expect(place(rows, new Map([["grouped", null]]), build)).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place(rows, new Map([["grouped", found]]), build)).toEqual({ done: ["grouped"], hidden: [], count: 1 });
+  expect(place(later, new Map([["grouped", found]]), build)).toEqual({ done: [], hidden: ["grouped"], count: 0 });
 });
 
 // A finished conversation must not hide a task that has stopped.
@@ -1905,6 +2010,8 @@ test("the chart's group is the kanban's own working count, then the operator's q
   expect(timelineGroup(card(2, "working", nowMs - 1000, nowMs - 1000), nowMs)).toBe("working");
   // A live agent keeps the card on top even while it also waits for the operator.
   expect(timelineGroup(card(1, "needs-you", nowMs - 1000, nowMs), nowMs)).toBe("working");
+  // A stage in the cloud works without an agent on this machine.
+  expect(timelineGroup({ ...card(0, "stopped", null, 0), cloud: true }, nowMs)).toBe("working");
   // The operator's queue stays his however long it has stood.
   expect(timelineGroup(card(0, "needs-you", null, nowMs - 30 * span), nowMs)).toBe("needs-you");
   // Work in flight without a live agent (a lane between turns) stands, recently.

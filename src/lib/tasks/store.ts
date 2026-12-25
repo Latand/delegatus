@@ -52,7 +52,7 @@ import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
 import type { RecentCreate } from "./commands";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import type { AssignmentState, BoardTask, TaskAssignment, TaskBoardVisibility, TaskPlacement, TaskSource, TaskStatus, TaskStatusBy, TaskOrigin } from "./types";
+import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskCloudStart, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
 
 export const TASKS_FILE = statePath("tasks.json");
 
@@ -162,6 +162,12 @@ function isTaskStatusBy(value: unknown): value is TaskStatusBy {
 
 function isAssignmentState(value: unknown): value is AssignmentState {
   return value === "delivered" || value === "failed" || value === "spawning" || value === "handoff" || value === "linked";
+}
+
+function isTaskCloudStart(value: unknown): value is TaskCloudStart {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const start = value as Partial<TaskCloudStart>;
+  return typeof start.key === "string" && start.key.length > 0 && isTaskStatus(start.from);
 }
 
 function isTaskOrigin(value: unknown): value is TaskOrigin {
@@ -287,6 +293,19 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
     createdAt: raw.createdAt!,
     updatedAt: raw.updatedAt!,
   };
+  if (raw.prototypeReviewEvictions !== undefined) {
+    const evictions = raw.prototypeReviewEvictions;
+    const valid = Array.isArray(evictions) && evictions.length <= TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT && evictions.every(item => !!item && typeof item === "object"
+      && typeof item.id === "string" && /^pr_[a-f0-9]{32}$/.test(item.id)
+      && typeof item.project === "string" && typeof item.createdAt === "string" && Number.isFinite(Date.parse(item.createdAt)));
+    if (!valid) {
+      delete task.prototypeReviewEvictions;
+      task.prototypeReviewHistoryTruncated = true;
+    }
+  }
+  if (task.prototypeReviewHistoryTruncated !== undefined && typeof task.prototypeReviewHistoryTruncated !== "boolean") {
+    task.prototypeReviewHistoryTruncated = true;
+  }
   if (task.accounting !== undefined && !taskAccountingSchema.safeParse(task.accounting).success) delete task.accounting;
   if (task.findingKey !== undefined) {
     const key = readFindingKey(task.findingKey);
@@ -297,6 +316,7 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
   if (task.summary !== undefined && !isTaskSummary(task.summary)) delete task.summary;
   if (task.progress !== undefined && !isTaskProgress(task.progress)) delete task.progress;
   if (task.statusBy !== undefined && !isTaskStatusBy(task.statusBy)) delete task.statusBy;
+  if (task.cloudStarts !== undefined && !(Array.isArray(task.cloudStarts) && task.cloudStarts.every(isTaskCloudStart))) delete task.cloudStarts;
   // A rejected checklist must not survive the raw extension spread above.
   if (!steps) delete task.steps;
   const dueHistory = task.dueAt ? storedDueHistory(raw.dueHistory) : undefined;
@@ -627,6 +647,11 @@ export function loadTasksFile(filePath = TASKS_FILE): TasksFileState {
   return structuredClone(baseline.state);
 }
 
+/** Check a startup receipt without decoding task history. */
+export function hasTaskMigration(name: string, filePath = TASKS_FILE): boolean {
+  return !!taskCollection(filePath, "read")?.get(`m:${name}`);
+}
+
 /** The tick reads only overdue payloads, independently of the board snapshot. */
 export type OverdueBoardTask = BoardTask & { overdueSweep?: string };
 export function overdueTasks(project: string, nowMs: number, filePath = TASKS_FILE, shown: readonly string[] = [], cursor: OverdueTaskCursor | null = null, known: readonly string[] = shown): OverdueBoardTask[] {
@@ -762,6 +787,33 @@ function rememberTaskList(collection: SqliteStateCollection<TaskStateRow>, snaps
 export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<readonly BoardTask[]> {
   await taskCollection(filePath, "read")?.loadReadonlyAsync();
   return loadTasksForList(filePath);
+}
+
+const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
+
+/** The tasks that are not done, for the cleanup helper, which matches paths
+ * and names in them. The full list decodes every task ever written: about
+ * 480 MiB for 8,935 tasks on a production install, more than half the
+ * helper's 768 MiB cap. SQLite returns only the rows whose status is not
+ * `done` (a row it cannot classify is decoded and judged here), and the one
+ * cached answer is replaced when the collection, its file or the project
+ * aliases change. */
+export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return loadTasksForList(filePath).filter(task => task.status !== "done");
+  const aliasSnapshot = projectAliasSnapshot();
+  const key = JSON.stringify([databaseFileIdentity(collection.filename), collection.signature(), aliasSnapshot.aliases]);
+  const held = openTaskOwner.__delegatusOpenRetentionTasks;
+  if (held?.key === key) return held.tasks;
+  const canonical = projectAliasResolver(aliasSnapshot);
+  const tasks = collection.rowsWithFieldNot("t:", "status", "done").map(row => {
+    const task = coerceTask(row, canonical);
+    if (!task) throw new Error("invalid persisted task row");
+    return task;
+  });
+  const open = deepFreeze(reconcileOpenFindings(tasks).filter(task => task.status !== "done"));
+  openTaskOwner.__delegatusOpenRetentionTasks = { key, tasks: open };
+  return open;
 }
 
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
@@ -1328,15 +1380,27 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
 /** Command writes have a keyed input/output plan. A callback that explicitly
  * traverses history still gets the existing array contract, resolved lazily. */
 function writeTaskCommands<R>(filePath: string,
-  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false): R {
+  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false,
+  receipt?: {
+    read(db: import("bun:sqlite").Database): R | undefined;
+    save(db: import("bun:sqlite").Database, result: R): R;
+  },
+): R {
   assertOperationLease();
   prepareTaskWrite(filePath);
   const collection = taskCollection(filePath, "write")!;
   const sync = taskSyncWrite(filePath);
   const prepared = preparationRevision(filePath);
   let result: R;
+  let replayed = false;
   collection.patchSync((admittedDb) => {
     if (preparedRevision(filePath) !== prepared || preparationRevision(filePath) !== prepared) throw new TaskPreparationRequired("task preparation dependencies changed; retry");
+    const saved = receipt?.read(admittedDb);
+    if (saved !== undefined) {
+      result = saved;
+      replayed = true;
+      return { records: [] };
+    }
     const aliases = projectAliasSnapshot();
     const aliasKey = JSON.stringify(aliases.aliases);
     return withProjectAliasSnapshot(aliases, () => {
@@ -1569,7 +1633,12 @@ function writeTaskCommands<R>(filePath: string,
       if (preparationRevision(filePath) !== prepared) throw new FileTransactionBusyError("task preparation dependencies changed; retry");
       return { records: changed, deleteKeys, appendKeys: changed.map(taskRowKey).filter(key => key.startsWith("r:") && previous.has(key)), companion: sync?.pending() };
     });
-  }, sync ? { companion: sync.companion } : {});
+  }, {
+    ...(sync ? { companion: sync.companion } : {}),
+    ...(receipt ? { afterPersist(db: import("bun:sqlite").Database) {
+      if (!replayed) result = receipt.save(db, result);
+    } } : {}),
+  });
   return result!;
 }
 
@@ -1751,31 +1820,37 @@ export function mutateTaskSummary(...args: Parameters<TaskLocalMutationArgs>): P
 type TaskLocalMutationArgs = (taskId: string, change: (task: BoardTask) => BoardTask | undefined,
   filePath?: string, options?: { waitMs?: number; signal?: AbortSignal }) => Promise<void>;
 
-/** Advisory Telegram outcomes are installation-local. Touch one task row and
- * its cache revision, preserving editor, timestamps and linked group stamps. */
-export function mutateTaskTelegramPolls(taskId: string, reviewId: string,
-  change: (held: PrototypeReviewRound["telegramPolls"]) => PrototypeReviewRound["telegramPolls"], filePath = TASKS_FILE): void {
-  const collection = taskCollection(filePath, "read");
-  if (!collection) return;
-  collection.boundedPatch(2, tx => {
-    const raw = tx.get(`t:${taskId}`);
-    if (!raw || !coerceTask(raw)) return;
-    // Validation projects legacy defaults; retain the original stored fields.
-    const task = raw as unknown as BoardTask;
-    const round = task?.prototypeReviews?.find(round => round.id === reviewId);
-    if (!task || !round) return;
-    const before = snapshotTasks([task]);
-    const previous = JSON.stringify(round.telegramPolls);
-    const polls = change(round.telegramPolls);
-    if (JSON.stringify(polls) === previous) return;
-    round.telegramPolls = polls;
-    stampTaskRevisions([task], before, false);
-    tx.put(raw);
-  });
-}
-
 export function mutateTasksAsync<R>(mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; result: R }, filePath = TASKS_FILE): Promise<R> {
   return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => mutateTasks(mutate, filePath), { subject: "tasks" }));
+}
+
+/** Record the append's answer, including refusals, in the task transaction.
+ * Build it after the task has its committed revision. The generation comes
+ * from the MCP claim and is shared by every retry of that dispatch. */
+export function mutateTaskAppendAsync<R>(
+  generation: string,
+  mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; answer: () => R },
+  parse: (answer: unknown) => R,
+): Promise<R> {
+  return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => writeTaskCommands(TASKS_FILE, current => {
+    const { tasks, answer } = mutate(current.tasks);
+    return { state: tasks ? { ...current, tasks } : undefined, result: answer };
+  }, true, {
+    read(db) {
+      const row = db.query<{ answer_json: string }, [string]>(
+        "SELECT answer_json FROM task_append_receipts WHERE claim_generation = ?",
+      ).get(generation);
+      if (!row) return undefined;
+      const answer = parse(JSON.parse(row.answer_json));
+      return () => answer;
+    },
+    save(db, buildAnswer) {
+      const answer = buildAnswer();
+      db.query("INSERT INTO task_append_receipts (claim_generation, answer_json) VALUES (?, ?)")
+        .run(generation, JSON.stringify(answer));
+      return () => answer;
+    },
+  })(), { subject: "tasks" }));
 }
 
 /** Targeted task + companion transaction. Both leases are acquired in canonical

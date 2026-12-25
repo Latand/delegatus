@@ -45,7 +45,8 @@ import {
   stageOpenTarget,
   attemptNavTarget,
   stageAgentRowModel,
-  stageCloudTaskUrl,
+  stageAsksOperator,
+  cloudAttemptRef,
   resolveStageNavFile,
   partitionPipelineSurfaces,
   pipelineBoardProjection,
@@ -1830,7 +1831,20 @@ describe("stage agent row", () => {
   });
 });
 
-describe("stage cloud task link", () => {
+describe("a stage that asks the operator", () => {
+  const asking = (state: string, attemptState: string, summary: string | null) => pipeline({ state: state as Pipeline["state"], runs: [{ stageId: "design", attempts: [{ n: 1, state: attemptState, conversationId: "conversation_design", agentPath: null, ...(summary ? { report: { summary } } : {}) } as PipelineStageAttempt] }] });
+  test("a parked lane whose latest attempt asked a question answers in the conversation's composer", () => {
+    expect(stageAsksOperator(asking("needs_decision", "needs_decision", "Keep the header row?"), "design")).toBe(true);
+  });
+  test("a decision with no question, a stage that passed and a lane that moved on do not", () => {
+    expect(stageAsksOperator(asking("needs_decision", "needs_decision", null), "design")).toBe(false);
+    expect(stageAsksOperator(asking("needs_decision", "passed", "Keep the header row?"), "design")).toBe(false);
+    expect(stageAsksOperator(asking("running", "needs_decision", "Keep the header row?"), "design")).toBe(false);
+    expect(stageAsksOperator(asking("needs_decision", "needs_decision", "Keep the header row?"), "other")).toBe(false);
+  });
+});
+
+describe("a cloud attempt as a stage conversation", () => {
   const taskUrl = "https://example.com/cloud/tasks/task_abc123";
   const cloudRun = (attempt: Record<string, unknown>) => pipeline({
     stages: [stage("design")],
@@ -1838,33 +1852,39 @@ describe("stage cloud task link", () => {
   });
   const cloud = (over: Record<string, unknown> = {}) => ({ phase: "completed", taskId: "task_abc123", taskUrl, ...over });
 
-  test("a cloud attempt with a stored task link opens that link", () => {
+  const ref = (p: Pipeline, stageId = "design") => cloudAttemptRef(p, stageId, p.runs.find((run) => run.stageId === stageId)?.attempts.at(-1) ?? null);
+
+  test("a cloud attempt with a stored task is a conversation that keeps the task's page", () => {
     const p = cloudRun({ definition: { runtime: "codex-cloud" }, cloud: cloud() });
-    expect(stageCloudTaskUrl(p, "design")).toBe(taskUrl);
-    /* It has no conversation, so the conversation target stays empty. */
-    expect(stageAgentRowModel(p, "design").target).toBeNull();
+    expect(ref(p)).toMatchObject({ runtime: "codex-cloud", taskUrl });
+    /* It opens where a local conversation does, addressed by the attempt. */
+    expect(stageAgentRowModel(p, "design").target).toEqual({ conversationId: null, agentPath: "cloud:p1:design:1" });
   });
-  test("a cloud attempt with no stored task link, or an unusable one, offers nothing", () => {
-    expect(stageCloudTaskUrl(cloudRun({ cloud: cloud({ taskId: null, taskUrl: null, phase: "submitting" }) }), "design")).toBeNull();
-    expect(stageCloudTaskUrl(cloudRun({ cloud: cloud({ taskUrl: "javascript:alert(1)" }) }), "design")).toBeNull();
-    expect(stageCloudTaskUrl(cloudRun({ cloud: cloud({ taskUrl: "http://example.com/cloud/tasks/task_abc123" }) }), "design")).toBeNull();
-    expect(stageCloudTaskUrl(cloudRun({ cloud: cloud({ taskUrl: `${taskUrl}?token=secret` }) }), "design")).toBeNull();
+  test("a task with no usable page and no session is no conversation", () => {
+    expect(ref(cloudRun({ cloud: cloud({ taskId: null, taskUrl: null, phase: "submitting" }) }))).toBeNull();
+    expect(ref(cloudRun({ cloud: cloud({ taskUrl: "javascript:alert(1)" }) }))).toBeNull();
+    expect(ref(cloudRun({ cloud: cloud({ taskUrl: "http://example.com/cloud/tasks/task_abc123" }) }))).toBeNull();
+    expect(ref(cloudRun({ cloud: cloud({ taskUrl: `${taskUrl}?token=secret` }) }))).toBeNull();
+    /* With a session and a refused page it still reads; the page is simply absent. */
+    expect(ref(cloudRun({ cloud: cloud({ taskUrl: "javascript:alert(1)", thread: { threadId: "task_abc123", turnId: "t" } }) }))).toMatchObject({ taskUrl: null });
   });
-  test("a local stage, a stage that moved local and an unstarted stage offer none and keep the conversation", () => {
+  test("a local stage, a stage that moved local and an unstarted stage keep the conversation they had", () => {
     const local = cloudRun({ conversationId: "conversation_design", agentPath: "/fixture/design.jsonl" });
-    expect(stageCloudTaskUrl(local, "design")).toBeNull();
+    expect(ref(local)).toBeNull();
     expect(stageAgentRowModel(local, "design").target).toEqual({ conversationId: "conversation_design", agentPath: "/fixture/design.jsonl" });
-    expect(stageCloudTaskUrl(cloudRun({ cloud: cloud({ fallback: { at: new Date(0).toISOString(), reason: "cloud failed" } }) }), "design")).toBeNull();
-    expect(stageCloudTaskUrl(cloudRun({ executionRuntime: "cloud-then-local", cloud: cloud() }), "design")).toBeNull();
-    expect(stageCloudTaskUrl(cloudRun({ conversationId: "conversation_design", cloud: cloud() }), "design")).toBeNull();
-    expect(stageCloudTaskUrl(local, "unstarted")).toBeNull();
+    expect(ref(cloudRun({ cloud: cloud({ fallback: { at: new Date(0).toISOString(), reason: "cloud failed" } }) }))).toBeNull();
+    expect(ref(cloudRun({ executionRuntime: "cloud-then-local", cloud: cloud() }))).toBeNull();
+    expect(ref(cloudRun({ conversationId: "conversation_design", cloud: cloud() }))).toBeNull();
+    expect(ref(local, "unstarted")).toBeNull();
   });
-  test("only the latest attempt counts", () => {
+  test("an earlier cloud attempt stays openable among the stage's attempts", () => {
     const p = pipeline({ stages: [stage("design")], runs: [{ stageId: "design", attempts: [
-      { n: 1, state: "failed", cloud: cloud() },
+      { n: 1, state: "failed", definition: { runtime: "codex-cloud" }, cloud: cloud() },
       { n: 2, state: "passed", conversationId: "conversation_design", agentPath: null },
     ] as unknown as PipelineStageAttempt[] }] });
-    expect(stageCloudTaskUrl(p, "design")).toBeNull();
+    const model = stageAgentRowModel(p, "design");
+    expect(model.target).toEqual({ conversationId: "conversation_design", agentPath: null });
+    expect(model.earlier.map((entry) => entry.target)).toEqual([{ conversationId: null, agentPath: "cloud:p1:design:1" }]);
   });
 });
 

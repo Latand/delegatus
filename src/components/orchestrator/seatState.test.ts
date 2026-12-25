@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 
 import { translate } from "@/lib/i18n";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
+import type { SeatRecoveryAlarmView } from "@/lib/orchestrator/seatRecoveryAlarm";
+import type { SeatTransitionBlocker } from "@/lib/orchestrator/seatRecords";
 import type { OrchestratorSeat } from "@/lib/orchestrator/seats";
 import type { FileEntry } from "@/lib/types";
 
@@ -11,6 +13,7 @@ import {
   classifySeatFailure,
   deriveOrchestratorPanelState,
   deriveRotateDraftState,
+  stuckSeatIntent,
   newSeatRequestId,
   orchestratorQuietBannerEligible,
   parseSeatStatus,
@@ -24,6 +27,7 @@ import {
   seatDeputyPaths,
   seatFailureCauseOf,
   seatFailureCopy,
+  seatIncidentShows,
   seatRefsOf,
   seatRequestSettled,
   seatVacated,
@@ -411,6 +415,22 @@ describe("the server's own rotation recommendation is what the panel says (#978)
       .toMatchObject({ rotation: { level: "recommend", reasons: ["dead"], source: "client" } });
   });
 
+  test("a gone engine outranks an old hosted snapshot only for the current seat and transcript", () => {
+    const gone = incumbent({ liveness: { lifecycle: "gone", hostState: "gone", silentForMs: 0 } });
+    const cut = file({ lastTurn: { startedAt: 1_000, endedAt: null } });
+    const input = { incumbent: gone, file: cut, surface: "structured" as const, incumbentFresh: true };
+    expect(live(input)).toMatchObject({ liveness: "dead" });
+    expect(live({ ...input, surface: "unresolved" })).toMatchObject({ liveness: "dead" });
+    expect(live({ ...input, surface: "resume" })).toMatchObject({ liveness: "resumable" });
+    for (const change of [
+      { incumbentFresh: false },
+      { incumbent: { ...gone, conversationId: "conversation_previous" } },
+      { incumbent: { ...gone, transcriptPath: "previous.jsonl" } },
+      { file: file({ proc: "running" }) },
+      { file: file({ controlHost: { conversationId: cut.conversationId!, transport: "structured" } }) },
+    ]) expect(live({ ...input, ...change })).toMatchObject({ liveness: "live" });
+  });
+
   /**
    * AN IDLE PROCESS IS NOT AN ACTIVELY WORKING TURN (operator directive,
    * 2026-09-10).
@@ -493,6 +513,38 @@ describe("the rotate draft renders the same two states the create draft does (#9
       .toMatchObject({ kind: "intent-error", retry: "same" });
   });
 
+  test("a refusal by another request's pending intent shows while that intent holds the seat, and retires with it", () => {
+    const holder = "seat-autorotate-held";
+    const blockedBy = { clientRequestId: holder, seatEpoch: 1, launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    const failure = { kind: "terminal" as const, error: "in progress", clientRequestId: "req-66666666", blockedBy };
+    const pending = seat({ state: "pending", conversationId: null, intent: { clientRequestId: holder, mode: "spawn", launchId: "launch-held", error: null } });
+    expect(deriveRotateDraftState({ status: status({ seat: seat(), pending }), submitFailure: failure }))
+      .toEqual({ kind: "intent-error", error: "in progress", retry: "fresh", designatedAt: pending.designatedAt, blockedBy });
+    expect(deriveRotateDraftState({ status: status({ seat: seat() }), submitFailure: failure }))
+      .toEqual({ kind: "draft", vacated: false });
+  });
+
+  test("a pending intent is offered for closing only when closable, current and past the settle window", () => {
+    const holder = "seat-autorotate-held";
+    const pending = seat({ state: "pending", conversationId: null, designatedAt: "2026-12-10T13:21:00.000Z",
+      intent: { clientRequestId: holder, mode: "spawn", launchId: null, error: null } });
+    const blocker: SeatTransitionBlocker = { clientRequestId: holder, seatEpoch: pending.seatEpoch, launchId: null, designatedAt: pending.designatedAt,
+      automatic: true, state: "stranded", clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    const at = (iso: string) => Date.parse(iso);
+    const read = (overrides: Partial<typeof blocker> = {}, error: string | null = null) =>
+      status({ seat: seat(), pending: { ...pending, intent: { ...pending.intent, error } }, pendingBlocker: { ...blocker, ...overrides } });
+    // Reachable inside the server's own two-minute bound, from thirty seconds on.
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:21:30.000Z"))).toEqual(blocker);
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:22:30.000Z"))).toEqual(blocker);
+    expect(stuckSeatIntent(read(), at("2026-12-10T13:21:29.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({ closable: false, state: "launching" }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({ clientRequestId: "another-intent" }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({ seatEpoch: pending.seatEpoch + 1 }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(read({}, "already failed"), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+    expect(stuckSeatIntent(status({ seat: seat() }), at("2026-12-10T14:00:00.000Z"))).toBeNull();
+  });
+
   test("once the read shows where that rotation landed, the banner retires with it", () => {
     const key = "req-88888888";
     const successor = seat({ conversationId: "conversation_successor", intent: { clientRequestId: key, mode: "spawn", launchId: "launch-2", error: null } });
@@ -565,6 +617,18 @@ describe("confirm outcomes decide whether the next attempt reuses its key", () =
 
   test("an in-flight transition owned by another request is neither — the poll reports it", () => {
     expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress" }, key)).toBeNull();
+  });
+
+  test("a seat held by another request's intent is a refusal that names it; this key's own is not", () => {
+    const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 4, launchId: "launch-held", designatedAt: "2026-12-10T13:21:00.000Z",
+      automatic: true, state: "stranded" as const, clearsAt: "2026-12-10T13:23:00.000Z", closable: true };
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy }, key))
+      .toEqual({ kind: "terminal", error: "in progress", clientRequestId: key, blockedBy });
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, clientRequestId: key } }, key)).toBeNull();
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { state: "stranded" } }, key)).toBeNull();
+    // An unknown state or an unreadable time still names the holder, with nothing invented.
+    expect(classifySeatFailure(409, { error: "in progress", code: "seat_intent_in_progress", blockedBy: { ...blockedBy, state: "later", clearsAt: "soon" } }, key))
+      .toMatchObject({ blockedBy: { clientRequestId: "seat-autorotate-held", state: "unknown", clearsAt: null } });
   });
 
   test("a 5xx leaves worker existence unknown, so the retry replays the same key", () => {
@@ -651,6 +715,44 @@ describe("the dock binds the seat by its durable conversation id (#1182)", () =>
     })).toBe(successor);
   });
 
+  test("a predecessor id hit cannot stand in for a known current path", () => {
+    const predecessor = file({ path: "/transcripts/orchestrator.archived.jsonl", migratedTo: successorPath } as Partial<FileEntry>);
+    expect(resolveSeatFile({
+      files: [predecessor],
+      conversationId: "conversation_orchestrator",
+      seatPath: predecessor.path,
+      currentPath: successorPath,
+    })).toBeNull();
+    const successor = file({ path: successorPath, conversationId: "conversation_successor" });
+    expect(resolveSeatFile({
+      files: [predecessor, successor],
+      conversationId: "conversation_orchestrator",
+      seatPath: predecessor.path,
+      currentPath: successorPath,
+    })).toBe(successor);
+  });
+
+  test("a board row update cannot bind an archived activation path before the incumbent supplies its replacement", () => {
+    const archived = file({
+      path: "/transcripts/orchestrator.archived.jsonl",
+      migratedTo: successorPath,
+    } as Partial<FileEntry>);
+    expect(resolveSeatFile({
+      files: [archived],
+      conversationId: "conversation_orchestrator",
+      seatPath: archived.path,
+      currentPath: archived.path,
+    })).toBeNull();
+
+    const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
+    expect(resolveSeatFile({
+      files: [archived, successor],
+      conversationId: "conversation_orchestrator",
+      seatPath: archived.path,
+      currentPath: successor.path,
+    })).toBe(successor);
+  });
+
   test("the recorded path is a hint: it binds when nothing better answers, and never outranks the id", () => {
     const recorded = file();
     const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
@@ -659,9 +761,33 @@ describe("the dock binds the seat by its durable conversation id (#1182)", () =>
     /* The recorded path is an archived predecessor of the live generation, so
        the id's current entry wins over the entry the path names. */
     const archived = file({ migratedTo: successorPath } as Partial<FileEntry>);
+    expect(resolveSeatFile({ files: [archived], conversationId: "conversation_orchestrator", seatPath: archived.path, currentPath: null }))
+      .toBeNull();
     expect(resolveSeatFile({ files: [archived, successor], conversationId: "conversation_orchestrator", seatPath: archived.path, currentPath: null })).toBe(successor);
     /* No seat at all binds nothing, whatever the catalog holds. */
     expect(resolveSeatFile({ files: [successor], conversationId: null, seatPath: successorPath, currentPath: successorPath })).toBeNull();
+  });
+
+  test("the activation row cannot stand in for a newer generation the incumbent names", () => {
+    /* The board holds only the activation row, before its migratedTo marker
+       arrives, and the status read already names the successor. */
+    const activation = file();
+    expect(resolveSeatFile({
+      files: [activation], conversationId: "conversation_orchestrator", seatPath: activation.path, currentPath: successorPath,
+    })).toBeNull();
+  });
+
+  test("a missing incumbent path recovers the current transcript by conversation id", () => {
+    const successor = file({ path: successorPath, name: "orchestrator.successor.jsonl" });
+    expect(resolveSeatFile({
+      files: [successor], conversationId: "conversation_orchestrator", seatPath: "/transcripts/activation.jsonl",
+      currentPath: "/transcripts/activation.jsonl",
+    })).toBe(successor);
+    const archived = file({ migratedTo: successorPath, path: "/transcripts/archived.jsonl" } as Partial<FileEntry>);
+    expect(resolveSeatFile({ files: [archived, successor], conversationId: "conversation_orchestrator", seatPath: archived.path,
+      currentPath: "/transcripts/activation.jsonl" })).toBe(successor);
+    expect(resolveSeatFile({ files: [archived, successor], conversationId: "conversation_orchestrator", seatPath: archived.path,
+      currentPath: archived.path })).toBe(successor);
   });
 });
 
@@ -688,6 +814,15 @@ describe("«opening» is bounded once the status read says the host is alive (#1
     expect(deriveOrchestratorPanelState({ ...stuck, file: file(), surface: "live-root", unboundForMs: 10 * SEAT_BIND_TIMEOUT_MS }))
       .toMatchObject({ liveness: "live", bindFailure: null });
   });
+});
+
+test("a missing activation path remains resolving while lookup is pending, then becomes terminal", () => {
+  const statusWithMissingActivation = status({ seat: seat(), exists: false });
+  expect(deriveOrchestratorPanelState({ ...base, status: statusWithMissingActivation, transcriptPending: true }))
+    .toMatchObject({ kind: "live", conversationId: seat().conversationId, bindFailure: null });
+  expect(deriveOrchestratorPanelState({ ...base, status: statusWithMissingActivation, transcriptMissing: true }))
+    .toMatchObject({ kind: "live", conversationId: seat().conversationId, liveness: "missing", bindFailure: "catalog" });
+  expect(deriveOrchestratorPanelState({ ...base, status: status() })).toMatchObject({ kind: "draft", vacated: false });
 });
 
 describe("a decision the operator owes outranks every word for «it is running» (#1167)", () => {
@@ -743,6 +878,22 @@ describe("a decision the operator owes outranks every word for «it is running»
     const state = deriveOrchestratorPanelState({ ...seated, file: waiting, surface: "live-root" });
     expect(state).toMatchObject({ liveness: "stalled" });
     expect(badgeOf(state)).toBe("needs-you");
+  });
+
+  test("«needs you» is a waiting form or the seat's own turn asking: its report-log questions and a stuck delivery are not", () => {
+    const report = { id: "report-merge-order", at: new Date(NOW * 1000 - 60_000).toISOString(), seq: 1_204, body: "Which merges first?" };
+    const reporting = file({ bridgeAsks: [report], bridgeAsk: report });
+    const quiet = deriveOrchestratorPanelState({ ...seated, file: reporting, surface: "live-root" });
+    expect(quiet).toMatchObject({ attention: null, formsWaiting: false });
+    expect(badgeOf(quiet)).toBe("working");
+    const stuck = deriveOrchestratorPanelState({ ...seated, file: file({ stuckDelivery: { since: new Date(NOW * 1000 - 60_000).toISOString(), attempts: 2, state: "held" } }), surface: "live-root" });
+    expect(badgeOf(stuck)).toBe("working");
+    /* A form of the seat's project waits: the seat needs the operator. */
+    expect(badgeOf(deriveOrchestratorPanelState({ ...seated, file: reporting, surface: "live-root", formsWaiting: true }))).toBe("needs-you");
+    /* The turn's own question under an open report-log question still counts. */
+    const both = deriveOrchestratorPanelState({ ...seated, file: file({ bridgeAsks: [report], bridgeAsk: report, pendingQuestion: asked }), surface: "live-root" });
+    expect(both).toMatchObject({ attention: "tool-use-orch" });
+    expect(badgeOf(both)).toBe("needs-you");
   });
 
   test("the attention read follows the queue: stalled turns owe nothing", () => {
@@ -921,5 +1072,30 @@ describe("rotateMandateView (#2942)", () => {
     expect(uk(rotateMandateView(seatOn(3), ORCHESTRATOR_SYSTEM_PROMPT))).toMatch(new RegExp(`^Мандат v3 → v${current} · рядки: \\+\\d+ −\\d+$`));
     expect(uk(rotateMandateView(seatOn(3), "run it"))).toBe(`Мандат без змін (v3; поточний типовий — v${current})`);
     expect(uk(rotateMandateView(seatOn(null, "a"), "a"))).toBe("Мандат без змін (власні правила)");
+  });
+});
+
+describe("an open incident and a standing loss of response say one word (#4780 with #4822)", () => {
+  const alarm = (overrides: Partial<SeatRecoveryAlarmView> = {}): SeatRecoveryAlarmView => ({
+    kind: "unfinished-session", role: "legatus", projectName: "Legatus", conversationId: "conversation_orchestrator", seatEpoch: 4,
+    since: "2026-08-13T09:30:00.000Z", lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+    ...overrides,
+  });
+  const derive = (recoveryAlarm: SeatRecoveryAlarmView | null) => deriveOrchestratorPanelState({
+    ...base, status: status({ seat: seat(), ...(recoveryAlarm ? { recoveryAlarm } : {}) }), file: file(), surface: "live-root", now: NOW,
+  });
+
+  test("a seat that has not responded keeps «unresponsive» under an open incident; the incident's section still says it", () => {
+    for (const kind of ["unfinished-session", "replacement-failed"] as const) {
+      const state = derive(alarm({ kind }));
+      expect(seatBadgeOf(state as Extract<OrchestratorPanelState, { kind: "live" }>)).toBe("unresponsive");
+      expect(seatIncidentShows(state, true)).toBe(false);
+    }
+  });
+
+  test("a well seat, and one recovered with messages left to review, still take the incident's word", () => {
+    expect(seatIncidentShows(derive(null), true)).toBe(true);
+    expect(seatIncidentShows(derive(alarm({ kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null })), true)).toBe(true);
+    expect(seatIncidentShows(derive(alarm()), false)).toBe(false);
   });
 });

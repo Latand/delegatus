@@ -1,53 +1,55 @@
 import path from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { explicitLaunchProfileSandbox, type LaunchProfile } from "@/lib/accounts/migration/contracts";
+import { explicitLaunchProfileSandbox, launchProfileCodexSandbox, type LaunchProfile } from "@/lib/accounts/migration/contracts";
 import { guardedDiskCleanerProfile } from "@/lib/agent/cleanerLaunchPolicy";
 import type { AgentRegistry, AgentRegistryEntry } from "@/lib/agent/registry";
-
-export type StructuredHostAccessPolicy = boolean | { readOnly: boolean; sandbox: "full" | "restricted" };
-
-/** Explicit pipeline sandboxes are independent of repository write policy.
-    Older profiles express the sandbox through readOnly alone. */
-export function structuredHostAccessPolicy(profile: Pick<LaunchProfile, "readOnly" | "sandbox"> | null | undefined): StructuredHostAccessPolicy {
-  const sandbox = explicitLaunchProfileSandbox(profile);
-  return sandbox ? { readOnly: profile?.readOnly === true, sandbox } : profile?.readOnly === true;
-}
-
-export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
-
-export function codexSandboxSelection(policy: StructuredHostAccessPolicy) {
-  if (policy === true) return { permissionProfile: READ_ONLY_STAGE_PERMISSION_PROFILE, parent: ":read-only" } as const;
-  if (policy !== false && policy.sandbox === "restricted") {
-    return { sandbox: "workspace-write", permissionProfile: "llv-stage", parent: ":workspace" } as const;
-  }
-  return { sandbox: "danger-full-access", parent: null } as const;
-}
 
 export type CodexReconnectAccess = {
   cwd: string;
   approvalPolicy: string;
-  approvalsReviewer?: "user";
+  approvalsReviewer?: "user" | "sessionFlags";
 } & (
   | { sandbox: "danger-full-access" | "workspace-write" | "read-only"; cleaner?: true }
   | { permissionProfile: string; parent: ":workspace" | ":read-only"; cleaner?: true }
 );
 
-export function codexReconnectAccess(registry: AgentRegistry, entry: AgentRegistryEntry): CodexReconnectAccess {
-  // The transcript inventory can materialize a generation profile from its
-  // observed cwd while leaving every access field empty. Only the retained
-  // launch receipt records policy that was actually authorized at launch.
-  const receipt = registry.spawnReceiptForHost(entry.key);
-  const profile = receipt?.launchProfile;
-  if (!receipt || !profile || !path.isAbsolute(profile.cwd) || profile.cwd !== entry.cwd
+const missingPolicy = "Cannot resume Codex because the original access settings are missing or invalid.";
+
+export function assertCodexLaunchProfile(profile: LaunchProfile | undefined, cwd: string): asserts profile is LaunchProfile {
+  if (!profile || typeof profile.cwd !== "string" || !path.isAbsolute(profile.cwd) || profile.cwd !== cwd
     || (profile.sandbox != null && explicitLaunchProfileSandbox(profile) === null)
     || (profile.readOnly != null && typeof profile.readOnly !== "boolean")
+    || (profile.ownerRelayHandoffOnly != null && typeof profile.ownerRelayHandoffOnly !== "boolean")
+    || (profile.allowSubagents != null && typeof profile.allowSubagents !== "boolean")
     || (profile.permissionMode != null && !["never", "on-request", "untrusted"].includes(profile.permissionMode))) {
-    throw new CodexReconnectPolicyError("Codex reconnect launch access authorization is unavailable");
+    throw new CodexReconnectPolicyError(missingPolicy);
   }
+}
+
+/** Migration writes the successor profile directly on the host entry. A
+ * transcript scan can supply a cwd on the generation without any launch. */
+export function codexHostLaunchProfile(registry: AgentRegistry, entry: AgentRegistryEntry): LaunchProfile {
+  const receipt = registry.spawnReceiptForHost(entry.key);
+  if (receipt && (receipt.engine !== "codex" || (receipt.key && receipt.key.sessionId !== entry.key.sessionId)
+    || (receipt.artifactPath && receipt.artifactPath !== entry.artifactPath))) throw new CodexReconnectPolicyError(missingPolicy);
+  const profile = receipt ? receipt.launchProfile : entry.launchProfile;
+  assertCodexLaunchProfile(profile, entry.cwd);
+  // Model, tier and connector grants on the current host can have changed.
+  return {
+    ...(entry.launchProfile ?? profile),
+    cwd: profile.cwd, sandbox: profile.sandbox, readOnly: profile.readOnly,
+    permissionMode: profile.permissionMode, allowSubagents: profile.allowSubagents,
+    ownerRelayHandoffOnly: profile.ownerRelayHandoffOnly, agentMemoryRoleParams: profile.agentMemoryRoleParams,
+  };
+}
+
+export function codexReconnectAccess(registry: AgentRegistry, entry: AgentRegistryEntry): CodexReconnectAccess {
+  const profile = codexHostLaunchProfile(registry, entry);
+  const approvalPolicy = profile.permissionMode ?? "never";
   const access = {
     cwd: profile.cwd,
-    approvalPolicy: profile.permissionMode ?? "never",
-    ...(profile.allowSubagents === true ? {} : { approvalsReviewer: "user" as const }),
+    approvalPolicy,
+    approvalsReviewer: !profile.allowSubagents ? "user" as const : approvalPolicy === "never" ? undefined : "sessionFlags" as const,
   };
   if (profile.agentMemoryRoleParams?.mode === "disk") {
     const conversation = registry.conversationForPath(entry.artifactPath);
@@ -60,10 +62,11 @@ export function codexReconnectAccess(registry: AgentRegistry, entry: AgentRegist
       ? { ...access, sandbox: "danger-full-access", cleaner: true }
       : { ...access, permissionProfile: "llv-cleaner-", parent: ":read-only", cleaner: true };
   }
-  const selection = codexSandboxSelection(structuredHostAccessPolicy(profile));
-  return selection.parent === null
-    ? { ...access, sandbox: selection.sandbox }
-    : { ...access, permissionProfile: selection.permissionProfile, parent: selection.parent };
+  switch (launchProfileCodexSandbox(profile)) {
+    case "read-only": return { ...access, permissionProfile: "llv-read-only-stage", parent: ":read-only" };
+    case "workspace-write": return { ...access, permissionProfile: "llv-stage", parent: ":workspace" };
+    default: return { ...access, sandbox: "danger-full-access" };
+  }
 }
 
 function object(value: unknown): Record<string, unknown> | undefined {
@@ -71,7 +74,7 @@ function object(value: unknown): Record<string, unknown> | undefined {
 }
 
 export class CodexReconnectPolicyError extends Error {
-  constructor(message = "Codex reconnect effective launch policy could not be verified") {
+  constructor(message = "Cannot resume Codex because its access settings could not be verified.") {
     super(message);
     this.name = "CodexReconnectPolicyError";
   }
@@ -83,16 +86,18 @@ export class CodexReconnectPolicyError extends Error {
 export function retainedCodexLaunchAccess(access: CodexReconnectAccess, configRead: unknown, launchTempRoot?: string) {
   if (access.cleaner && !launchTempRoot) throw new CodexReconnectPolicyError();
   const cwd = access.cleaner ? path.join(path.dirname(launchTempRoot!), "cwd") : path.resolve(access.cwd);
-  const base = { cwd, approvalPolicy: access.approvalPolicy, approvalsReviewer: access.approvalsReviewer, cleaner: access.cleaner };
-  if ("sandbox" in access) return { ...base, sandbox: access.sandbox };
-
   const reply = object(configRead);
   const layers = reply?.layers;
-  if (!reply || !Array.isArray(layers) || layers.length === 0) throw new CodexReconnectPolicyError();
-  const flags = layers.filter(layer => object(object(layer)?.name)?.type === "sessionFlags");
-  if (flags.length !== 1) throw new CodexReconnectPolicyError();
-  const cli = object(object(flags[0])?.config);
-  if (!cli) throw new CodexReconnectPolicyError();
+  const flags = Array.isArray(layers) ? layers.filter(layer => object(object(layer)?.name)?.type === "sessionFlags") : [];
+  const cli = flags.length === 1 ? object(object(flags[0])?.config) : undefined;
+  // The account configuration can change while the native listener survives.
+  // Read the value pinned by the original process, including its human fallback.
+  const pinned = access.approvalsReviewer === "sessionFlags" ? cli?.approvals_reviewer : access.approvalsReviewer;
+  const reviewer = pinned === "guardian_subagent" ? "auto_review" : pinned;
+  if (access.approvalsReviewer && reviewer !== "user" && reviewer !== "auto_review") throw new CodexReconnectPolicyError();
+  const base = { cwd, approvalPolicy: access.approvalPolicy, approvalsReviewer: reviewer, cleaner: access.cleaner };
+  if ("sandbox" in access) return { ...base, sandbox: access.sandbox };
+  if (!reply || !cli) throw new CodexReconnectPolicyError();
   const id = cli.default_permissions;
   if (id === undefined && cli.permissions === undefined && !access.cleaner) {
     const config = object(reply.config);
@@ -107,26 +112,21 @@ export function retainedCodexLaunchAccess(access: CodexReconnectAccess, configRe
     ? !/^llv-cleaner-[0-9a-f-]{36}$/.test(id)
     : id !== access.permissionProfile)) throw new CodexReconnectPolicyError();
 
-  const launchProfile = object(object(cli.permissions)?.[id]);
-  const effectiveProfile = object(object(object(reply.config)?.permissions)?.[id]);
-  const filesystem = object(launchProfile?.filesystem);
-  // A profile with the expected name can still receive extra filesystem or
-  // network rules through Codex's recursive config merge. Codex also adds
-  // nullable filesystem metadata such as glob_scan_max_depth; null means the
-  // setting is absent and must not be interpreted as a writable root.
-  const withoutNullFilesystemMetadata = (value: unknown) => Object.fromEntries(
-    Object.entries(object(value) ?? {}).filter(([, item]) => item != null),
+  // Codex fills absent profile and filesystem fields with null. Compare
+  // every concrete field so a recursive config merge cannot grant extra access.
+  const concrete = (value: unknown) => Object.fromEntries(
+    Object.entries(object(value) ?? {}).filter(([, item]) => item !== null),
   );
-  const launchFilesystem = withoutNullFilesystemMetadata(filesystem);
-  const effectiveFilesystem = object(effectiveProfile?.filesystem);
-  const effectiveFilesystemWithoutNulls = withoutNullFilesystemMetadata(effectiveFilesystem);
-  const roots = Object.keys(launchFilesystem).sort();
-  if (!launchProfile || !effectiveProfile || !filesystem || !effectiveFilesystem
-    || !roots.length || roots.length > 2
-    || roots.some(root => !path.isAbsolute(root) || launchFilesystem[root] !== "write")
-    || !isDeepStrictEqual({ ...launchProfile, filesystem: launchFilesystem }, { extends: access.parent, filesystem: launchFilesystem })
-    || !isDeepStrictEqual({ ...effectiveProfile, filesystem: effectiveFilesystemWithoutNulls }, { extends: access.parent, filesystem: effectiveFilesystemWithoutNulls })
-    || !isDeepStrictEqual(effectiveFilesystemWithoutNulls, launchFilesystem)) throw new CodexReconnectPolicyError();
+  const normalize = (value: unknown) => ({
+    ...concrete(value), filesystem: concrete(object(value)?.filesystem),
+  });
+  const launch = normalize(object(cli.permissions)?.[id]);
+  const effective = normalize(object(object(reply.config)?.permissions)?.[id]);
+  const roots = Object.keys(launch.filesystem).sort();
+  if (!roots.length || roots.length > 2
+    || roots.some(root => !path.isAbsolute(root) || launch.filesystem[root] !== "write")
+    || !isDeepStrictEqual(launch, { extends: access.parent, filesystem: launch.filesystem })
+    || !isDeepStrictEqual(effective, launch)) throw new CodexReconnectPolicyError();
   return { ...base, permissions: id, parent: access.parent, roots };
 }
 

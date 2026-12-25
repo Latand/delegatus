@@ -3,7 +3,9 @@ import { buildNeedsYouQueue } from "@/components/attention/attentionQueue";
 import { needsYouSections } from "@/components/attention/needsYouPanel";
 import { conversationNeed, SYSTEM_CLEAR_CARD_SECONDS } from "@/components/attention/needReason";
 import type { FileEntry } from "@/lib/types";
-import type { Pipeline } from "@/lib/pipelines/types";
+import type { Pipeline, PipelineStageAttempt } from "@/lib/pipelines/types";
+import { prototypeReviewNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
+import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import type { BoardTask } from "@/lib/tasks/types";
 import { translate } from "@/lib/i18n/core";
 import { DismissalError } from "./dismissals";
@@ -94,7 +96,9 @@ test("a read at the audited population returns explicit partial evidence at its 
   try {
     const answer = await readNeedsYou("project-a", { kinds: ["memory"] }, "panel", input.readers);
     expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, rows: [], omissions: expect.arrayContaining(["tasks", "liveness", "row-evidence"]) });
-    expect(answer.count).toBe(1);
+    /* One memory row, and no form: the operator's count is zero. */
+    expect(answer.rowCount).toBe(1);
+    expect(answer.count).toBe(0);
     expect(answer).not.toHaveProperty("nextCursor");
     expect(Buffer.byteLength(JSON.stringify(answer))).toBeLessThanOrEqual(24_000);
     expect(input.calls).toEqual([]);
@@ -110,7 +114,7 @@ test("row evidence stops at the pinned cutoff even when timers have not run", ()
       canonicalConversationId: id => { setSystemTime(new Date(now * 1000 + 3500)); return id; },
     }, { deadlineAt: now * 1000 + 3500 });
     expect(answer).toMatchObject({ partial: true, countIsLowerBound: true, omissions: expect.arrayContaining(["row-evidence", "cleared"]) });
-    expect(answer.rows.length).toBeLessThan(answer.count);
+    expect(answer.rows.length).toBeLessThan(answer.rowCount);
     expect(answer).not.toHaveProperty("nextCursor");
   } finally { setSystemTime(); }
 });
@@ -151,6 +155,29 @@ test("the project read equals the panel projection in order, covering every row 
   expect(answer.rows.filter(r => r.kind === "decision").map(r => r.target)).toEqual([{ kind: "report", seq: 1 }, { kind: "report", seq: 2 }]);
 });
 
+test("the status count holds the open forms alone; every other row stays a diagnostic row", () => {
+  /* Zero forms and a parked lane in a project with no active seat: the operator's count is zero. */
+  const parked = { files: [], pipelines: [lane("parked", "needs_decision")], tasks: [] };
+  const stopped = needsYouAnswer(parked, null, now, "project-a", { ...ports(), tasks: [], pipelines: parked.pipelines });
+  expect(stopped).toMatchObject({ count: 0, rowCount: 1 });
+  expect(stopped.rows.map(row => row.kind)).toEqual(["lane-decision"]);
+  /* One open form beside the stops: exactly one. */
+  const form = { id: "task-form", project: "project-a", text: "Layout", status: "assigned", assignments: [],
+    prototypeReview: { latestReviewId: "round-form", waitingReviewId: "round-form", rounds: 1, title: "Layout", createdAt: at } } as unknown as BoardTask;
+  const mixed = { files: [file("memory", { memoryKill: { at } })], pipelines: [lane("parked", "needs_decision"), lane("review", "needs_review")], tasks: [form] };
+  expect(needsYouAnswer(mixed, null, now, "project-a", { ...ports(), tasks: mixed.tasks, pipelines: mixed.pipelines })).toMatchObject({ count: 1, rowCount: 4 });
+  /* The form answered and its delivery stuck: a record, never a form waiting on the operator. */
+  const answered = { ...form, prototypeReview: { latestReviewId: "round-form", waitingReviewId: null, rounds: 1, title: "Layout", createdAt: at,
+    undelivered: [{ reviewId: "round-form", title: "Layout", at }] } } as unknown as BoardTask;
+  const stuck = needsYouAnswer({ ...mixed, tasks: [answered] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines });
+  expect(stuck.count).toBe(0);
+  expect(stuck.rows.find(row => row.kind === "prototype")?.subject).toEqual({ reviewId: "round-form" });
+  /* The seat's form page reads the same count: undelivered answers wait on nobody. */
+  const page = needsYouAnswer({ ...mixed, tasks: [answered], files: [] }, null, now, "project-a", { ...ports(), tasks: [answered], pipelines: mixed.pipelines },
+    { kinds: ["prototype", "lane-decision", "lane-review"], full: true }, "stale-first", { rows: Number.MAX_SAFE_INTEGER, bytes: Infinity });
+  expect(page).toMatchObject({ count: 0, rowCount: 3 });
+});
+
 test("role-bearing rows retain localized lane labels and the conversation's question text", () => {
   for (const [role, labels] of [["builder", { en: "Builder", uk: "Білдер" }], ["legacy-fixture", { en: "legacy-fixture", uk: "legacy-fixture" }]] as const) {
     const pipeline = lane("named-role", "needs_decision");
@@ -160,7 +187,8 @@ test("role-bearing rows retain localized lane labels and the conversation's ques
     const body = { files: [question], pipelines: [pipeline], tasks: [] };
     for (const locale of ["en", "uk"] as const) {
       const answer = needsYouAnswer(body, null, now, "project-a", { ...ports(), tasks: [], pipelines: [pipeline] }, { locale });
-      expect(answer.count).toBe(2);
+      expect(answer.rowCount).toBe(2);
+      expect(answer.count).toBe(0);
       expect(answer.rows.find(row => row.kind === "lane-decision")!.line).toContain(labels[locale].toLocaleLowerCase());
       /* The question in the agent's words, and one sentence on what to do. */
       expect(answer.rows.find(row => row.kind === "question")).toMatchObject({ question: "Choose", line: translate(locale, "needs.ask.question") });
@@ -244,16 +272,194 @@ test("forge, merge and newer work are stale hints; lane detail and update blocke
   expect(needsYouEvidence(entry, ports(body)).some(e => e.code === "newer-work" && e.stale)).toBe(true);
 });
 
-test("prototype evidence names later decisions and stages without making a choice", () => {
+const prototypeTime = (offset: number) => new Date(Date.parse(at) + offset).toISOString();
+const stageAttempt = (n: number, offset: number) => ({
+  n, startedAt: prototypeTime(offset), completedAt: prototypeTime(offset + 2),
+  state: "passed", verdict: { status: "pass" },
+}) as PipelineStageAttempt;
+
+function terminalPrototype(firstStage: "visual" | "audit" = "audit") {
+  const publishing = lane("publishing", "completed");
+  const edges = [[firstStage, "prototype"], ["prototype", "proto-critic"], ["proto-critic", "proto-publish"],
+    ["proto-fix", "proto-critic"], ["proto-publish", null]] as const;
+  publishing.stages = edges.map(([id, next]) => ({ id, kind: "run", next, prompt: id })) as Pipeline["stages"];
+  publishing.stages.find(stage => stage.id === "proto-critic")!.onFail = { to: "proto-fix", maxRounds: 2, onExhausted: "park" };
+  publishing.runs = [
+    { stageId: firstStage, attempts: [stageAttempt(1, -12)] },
+    { stageId: "prototype", attempts: [stageAttempt(1, -10)] },
+    { stageId: "proto-critic", attempts: [
+      { ...stageAttempt(1, -8), state: "failed", verdict: { status: "fail" } },
+      stageAttempt(2, -4),
+    ] },
+    { stageId: "proto-fix", attempts: [stageAttempt(1, -6)] },
+    { stageId: "proto-publish", attempts: [stageAttempt(1, 299)] },
+  ];
+  publishing.cursor = null;
+  publishing.closedAt = prototypeTime(302);
+  const task = fixture().tasks[0]!;
+  delete task.prototypeReview;
+  const round: PrototypeReviewRound = {
+    id: "round-a", taskId: task.id, project: task.project, title: "Choose a layout", createdAt: prototypeTime(300),
+    source: { conversationId: "publisher", pipelineId: publishing.id, stageId: "proto-publish", attempt: 1 },
+    publicationKey: "fixture-publication", inputDigest: "fixture-digest", variants: [],
+    questions: [{ id: "layout", text: "Which layout?", options: [{ label: "Compact" }, { label: "Spacious" }] }],
+  };
+  task.prototypeReviews = [round];
+  return { task, publishing, round, body: { files: [], tasks: [task], pipelines: [publishing] } };
+}
+
+test.each(["visual", "audit"] as const)("a terminal prototype with a %s stage stays current through completion and merge", async firstStage => {
+  const { task, publishing, round, body } = terminalPrototype(firstStage);
+  const board = { ...body, tasks: withPrototypeReviewSummaries([task], new Map(), now * 1000),
+    prototypeReviewNotices: prototypeReviewNotices([task], now * 1000) };
+  const input = sources({ board: async () => board, tasks: async () => [task], pipelines: async () => [publishing] });
+  const closedAt = publishing.closedAt;
+  const attempt = publishing.runs.find(run => run.stageId === "proto-publish")!.attempts;
+  const passed = attempt[0]!;
+  publishing.state = "running";
+  publishing.cursor = { stageId: "proto-publish", state: "running", input: null, activatedBy: null };
+  publishing.closedAt = null;
+  attempt[0] = { ...passed, state: "running", completedAt: null, verdict: null };
+  setSystemTime(new Date(now * 1000));
+  try {
+    const expectCurrent = async () => {
+      const answer = await readNeedsYou("project-a", { kinds: ["prototype"], full: true }, "panel", input.readers);
+      expect(answer).toMatchObject({ count: 1, staleCount: 0, rows: [{
+        subject: { reviewId: round.id }, target: { kind: "prototype", taskId: task.id, reviewId: round.id },
+        stale: false, evidence: [],
+      }] });
+    };
+    await expectCurrent();
+    attempt[0] = passed;
+    publishing.state = "completed";
+    publishing.cursor = null;
+    publishing.closedAt = closedAt;
+    await expectCurrent();
+    publishing.merge = { state: "merged", updatedAt: prototypeTime(303) } as Pipeline["merge"];
+    await expectCurrent();
+  } finally { setSystemTime(); }
+});
+
+test.each(["proto-fix", "proto-publish", "follow-up"] as const)("work started in %s after publication supersedes the round's source", stageId => {
+  const { publishing, body } = terminalPrototype();
+  publishing.state = "running";
+  publishing.closedAt = null;
+  if (stageId === "follow-up") {
+    const publisher = publishing.stages.find(stage => stage.id === "proto-publish")!;
+    publisher.next = stageId;
+    publishing.stages.push({ ...publisher, id: stageId, next: null });
+    publishing.runs.push({ stageId, attempts: [] });
+  }
+  const run = publishing.runs.find(run => run.stageId === stageId)!;
+  run.attempts.push(stageAttempt(run.attempts.length + 1, 400));
+  const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
+  expect(answer).toMatchObject({ count: 1, staleCount: 1, rows: [{
+    subject: { reviewId: "round-a" }, stale: true, evidence: [{ code: "lane-moved-past", stale: true }],
+  }] });
+});
+
+test.each([
+  { name: "a retry of the publisher", stageId: "proto-publish", stale: true },
+  { name: "a fix activated by the publisher", stageId: "proto-fix", activation: "proto-publish", stale: true },
+  { name: "a fix activated by an unrelated attempt", stageId: "proto-fix", activation: "proto-critic", stale: false },
+  { name: "a historical retry", stageId: "proto-publish", historical: true, stale: false },
+  { name: "an unstarted fix reservation", stageId: "proto-fix", activation: "proto-publish", reserved: true, stale: false },
+  { name: "a retry tied with a legacy source", stageId: "proto-publish", legacy: true, stale: false },
+] as const)("a tied start uses durable ordering for $name", testCase => {
+  const { publishing, round, body } = terminalPrototype();
+  publishing.state = "running";
+  publishing.closedAt = null;
+  if ("legacy" in testCase) delete round.source.attempt;
+  if ("activation" in testCase && testCase.activation === "proto-publish") {
+    const publisher = publishing.runs.find(run => run.stageId === "proto-publish")!.attempts[0]!;
+    publisher.state = "failed";
+    publisher.verdict = { status: "fail" };
+    publisher.completedAt = round.createdAt;
+    publishing.stages.find(stage => stage.id === "proto-publish")!.onFail = { to: "proto-fix", maxRounds: 2, onExhausted: "park" };
+  }
+  const run = publishing.runs.find(run => run.stageId === testCase.stageId)!;
+  run.attempts.push({
+    ...stageAttempt(2, 300),
+    activatedBy: testCase.activation ? { stageId: testCase.activation, attempt: 1, edge: "fail" } : null,
+    ...("historical" in testCase ? { historical: true } : {}),
+    ...("reserved" in testCase ? { state: "pending" as const, startedAt: null, completedAt: null, verdict: null } : {}),
+  });
+  const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
+  expect(answer).toMatchObject({ count: 1, staleCount: Number(testCase.stale), rows: [{
+    subject: { reviewId: round.id }, stale: testCase.stale,
+    evidence: testCase.stale ? [{ code: "lane-moved-past", stale: true }] : [],
+  }] });
+});
+
+test("the scoped read and board report keep delivery attention through a retry and a later delivered answer", async () => {
+  const { task, publishing, round, body } = terminalPrototype();
+  const decisionAt = prototypeTime(310);
+  const delivery = { state: "failed" as const, clientMessageId: "saved-answer", conversationId: "seat", text: "Keep the compact layout",
+    failingSince: decisionAt };
+  round.decision = { chosen: [], answers: [{ questionId: "layout", options: [0] }], comment: "Keep the compact layout", at: decisionAt,
+    decidedBy: { kind: "operator" }, delivery };
+  publishing.runs.find(run => run.stageId === "proto-publish")!.attempts.push(stageAttempt(2, 390));
+  const readAt = (now + 300) * 1000;
+  const input = sources({
+    board: async () => ({ ...body, tasks: withPrototypeReviewSummaries([task], new Map(), readAt),
+      prototypeReviewNotices: prototypeReviewNotices([task], readAt) }),
+    tasks: async () => [task],
+    pipelines: async () => [publishing],
+  });
+  setSystemTime(new Date(readAt));
+  try {
+    const panel = () => readNeedsYou(task.project, { kinds: ["prototype"] }, "panel", input.readers);
+    const report = () => readNeedsYou(task.project, {}, "stale-first", input.readers);
+    const expectDeliveryAttention = async () => {
+      // A saved answer waits on nobody, so its row counts in rowCount alone.
+      const scoped = await panel();
+      const boardReport = await report();
+      expect(scoped).toMatchObject({ count: 0, rowCount: 1, staleCount: 0, rows: [{
+        id: "prototype-delivery:round-a", since: decisionAt, stale: false, subject: { reviewId: round.id },
+        target: { kind: "prototype", taskId: task.id, reviewId: round.id },
+        evidence: [expect.stringMatching(/^undelivered:/)],
+      }] });
+      expect(boardReport).toMatchObject({ count: 0, rowCount: 1, staleCount: 0, rows: scoped.rows });
+    };
+    await expectDeliveryAttention();
+    task.prototypeReviews!.push({
+      ...round, id: "round-b", createdAt: prototypeTime(391), source: { ...round.source, attempt: 2 },
+      publicationKey: "fixture-publication-next", inputDigest: "fixture-digest-next",
+      decision: {
+        chosen: [], answers: [{ questionId: "layout", options: [1] }], comment: "Use the spacious layout",
+        at: prototypeTime(395), decidedBy: { kind: "operator" },
+        delivery: { state: "sent", clientMessageId: "next-answer", conversationId: "seat", text: "Use the spacious layout" },
+      },
+    });
+    await expectDeliveryAttention();
+    for (const state of ["sent", "acknowledged"] as const) {
+      round.decision.delivery = { ...delivery, state };
+      expect(await panel()).toMatchObject({ count: 0, rows: [] });
+      expect(await report()).toMatchObject({ count: 0, rows: [] });
+    }
+  } finally { setSystemTime(); }
+});
+
+test("a newer prototype retires the earlier pending round from the open rows", () => {
+  const { task, publishing, round, body } = terminalPrototype();
+  publishing.runs.find(run => run.stageId === "proto-publish")!.attempts.push(stageAttempt(2, 400));
+  task.prototypeReviews!.push({
+    ...round, id: "round-b", createdAt: prototypeTime(400), source: { ...round.source, attempt: 2 },
+    publicationKey: "fixture-publication-next", inputDigest: "fixture-digest-next",
+  });
+  const answer = needsYouAnswer(body, null, now, "project-a", ports(body), { kinds: ["prototype"], full: true });
+  expect(answer).toMatchObject({ count: 1, staleCount: 0, rows: [{ subject: { reviewId: "round-b" }, stale: false }] });
+});
+
+test("prototype evidence names a later decision without making a choice", () => {
   const body = fixture();
   const entry = needsYouEntries(body, null, now, "project-a").find(e => e.kind === "prototype")!;
   body.tasks[0]!.prototypeReviews = [
     { id: "round-a", source: { pipelineId: "decision", stageId: "design" } },
     { id: "round-b", source: {}, decision: { at, chosen: [1] } },
   ] as BoardTask["prototypeReviews"];
-  body.pipelines[0]!.state = "completed";
   const facts = needsYouEvidence(entry, ports(body));
-  expect(facts).toEqual(expect.arrayContaining([expect.objectContaining({ code: "later-round-decided", stale: true }), expect.objectContaining({ code: "lane-moved-past", stale: true })]));
+  expect(facts).toMatchObject([{ code: "later-round-decided", stale: true }]);
 });
 
 
@@ -275,7 +481,7 @@ test("the report's bounded read finds stale rows beyond the first panel page", (
   expect(needsYouAnswer(body, null, now, "project-a", facts).rows.some(r => r.stale)).toBe(false);
   const report = needsYouAnswer(body, null, now, "project-a", facts, {}, "stale-first");
   expect(report.rows[0]).toMatchObject({ id: "q-59", stale: true });
-  expect(report.count).toBe(60);
+  expect(report.rowCount).toBe(60);
   expect(report.staleCount).toBe(1);
 });
 
@@ -289,7 +495,7 @@ test("waits routed to the seat leave the operator's count and are counted for th
   expect(answer.rows.some(r => r.kind === "ask")).toBe(false);
   expect(answer.rows.some(r => r.kind === "lane-decision")).toBe(false);
   expect(answer.routedToSeat).toBe(2);
-  expect(answer.count).toBe(needsYouAnswer(fixture(), decision, now, "project-a", ports()).count - 2);
+  expect(answer.rowCount).toBe(needsYouAnswer(fixture(), decision, now, "project-a", ports()).rowCount - 2);
   /* A stamp drawn for another wait covers nothing. */
   ask.attentionRoute = { key: "reason:an-older-ask", owner: "seat", seat: "conversation_seat" };
   expect(needsYouAnswer(body, decision, now, "project-a", ports(body)).rows.some(r => r.kind === "ask")).toBe(true);
@@ -302,7 +508,7 @@ test("a wait the seat escalated to a decision form draws no row of its own and i
   ask.attentionRoute = { key: "reason:operator-ask", owner: "form", seat: "conversation_seat", form: { taskId: "task-1", reviewId: "round-1" } };
   const answer = needsYouAnswer(body, decision, now, "project-a", ports(body));
   expect(answer.rows.some(r => r.kind === "ask")).toBe(false);
-  expect(answer.count).toBe(before.count - 1);
+  expect(answer.rowCount).toBe(before.rowCount - 1);
   expect(answer.routedToSeat).toBeUndefined();
 });
 
@@ -357,7 +563,7 @@ test("a reason Delegatus cleared stays in the cleared list and on the card with 
 
 test("a taskless round carries publishing-lane and earlier-seat facts from its notice", async () => {
   const { seatRoundNotice } = await import("@/lib/prototypeReview/model");
-  const publishing = lane("published-lane", "completed");
+  const publishing = lane("published-lane", "closed");
   const notice = seatRoundNotice({ id: "round-seat", project: "project-a", title: "Choose a direction", createdAt: at,
     source: { conversationId: "earlier-seat", pipelineId: publishing.id, stageId: "review", attempt: 1 } });
   const body = { files: [], tasks: [], pipelines: [publishing], seatDecisions: [notice] };

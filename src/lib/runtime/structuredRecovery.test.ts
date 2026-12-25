@@ -10,15 +10,22 @@ import { Database } from "bun:sqlite";
 
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { registryHostEvidence } from "@/lib/lifecycle/owners";
+import { livenessProbe } from "@/lib/agent/accountLiveness";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { RuntimeJournal } from "@/runtime-host/journal";
 
 import { UNKNOWN_RESET_RECHECK_MS } from "./accountPark";
 import type { RuntimeHostClient } from "./client";
-import { reconcileDeadStructuredRegistryHost } from "./registry";
+import { reconcileDeadStructuredRegistryHost, stopOrphanedStructuredHost, stopTerminalStructuredOrphan } from "./registry";
 import { recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { ORPHANED_HOST_IN_FLIGHT_GRACE_MS } from "./orphanedHost";
+import { FileRuntimeEventStore } from "./eventStore";
+import type { RuntimeEvent } from "./engineHost";
+import { interruptionObligationDirectory, readInterruptionObligations } from "./interruptionObligations";
+import { dispatchStructuredControl } from "./structuredControls";
 import { materializeStructuredHostAccess, structuredHostAccessPolicy, structuredResumeSessionId } from "./structuredSpawn";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 import { withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
@@ -30,7 +37,7 @@ import { cpuPriorityFromEnv, readCpuPriority } from "./cpuPriority";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { CodexAppServerHost } from "./codexAppServerHost";
 import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineHost";
-import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, structuredDeliveryHostForConversation } from "./structuredDeliveryController";
+import { bindStructuredDeliveryQueue, hasStructuredDeliveryHost, publishStructuredDeliveryHost, structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { projectHostedRestart, runtimeJournalClient, waitFor } from "./startupRecipient.fixture";
@@ -45,26 +52,33 @@ afterAll(() => fs.rmSync(sandbox, { recursive: true, force: true }));
 
 const reconnectPolicies = [
   { name: "legacy full", readOnly: false },
+  { name: "loaded full", sandboxMode: "full", loaded: true },
+  { name: "migrated restricted", sandboxMode: "restricted", migrated: true },
+  { name: "restricted handoff", sandboxMode: "restricted", handoff: true },
+  { name: "retained reviewer", sandboxMode: "restricted", reviewer: "auto_review", approval: "on-request" },
+  { name: "changed reviewer", sandboxMode: "full", reviewer: "user", approval: "on-request", drift: "reviewer", refusal: "access settings could not be verified" },
+  { name: "invalid approval", approval: "invalid", refusal: "original access settings are missing or invalid" },
   { name: "explicit full", sandboxMode: "full", approval: "on-request", generationProfile: true },
   { name: "legacy workspace-write", sandboxMode: "restricted", raw: true, approval: "untrusted" },
   { name: "legacy read-only", readOnly: true, raw: true, approval: "on-request" },
-  { name: "scan-only observed profile", scanOnly: true, generationProfile: true, refusal: "launch access authorization is unavailable" },
+  { name: "scan-only observed profile", scanOnly: true, generationProfile: true, refusal: "original access settings are missing or invalid" },
   { name: "named read-only with one legacy root", readOnly: true, oneRoot: true },
   { name: "named workspace-write with paginated replay", sandboxMode: "restricted", paginated: true, approval: "on-request" },
   { name: "already-loaded named profile", sandboxMode: "restricted", loaded: true },
-  { name: "missing authorization", missing: true, refusal: "launch access authorization is unavailable" },
-  { name: "missing native configuration", drift: "missing-config", refusal: "effective launch policy could not be verified" },
+  { name: "missing authorization", missing: true, refusal: "original access settings are missing or invalid" },
+  { name: "missing native configuration", drift: "missing-config", refusal: "access settings could not be verified" },
   { name: "unsupported native load-state proof", drift: "unsupported-load-state", refusal: "thread load state could not be verified" },
-  { name: "missing native policy", drift: "missing", refusal: "effective launch policy could not be verified" },
-  { name: "approval drift", loaded: true, drift: "approval", refusal: "effective launch policy could not be verified" },
-  { name: "wider sandbox", sandboxMode: "restricted", drift: "widened", refusal: "effective launch policy could not be verified" },
-  { name: "changed writable roots", sandboxMode: "restricted", drift: "roots", refusal: "effective launch policy could not be verified" },
-  { name: "malformed writable roots", sandboxMode: "restricted", drift: "malformed-roots", refusal: "effective launch policy could not be verified" },
-  { name: "changed named profile", sandboxMode: "restricted", drift: "profile", refusal: "effective launch policy could not be verified" },
-  { name: "merged named profile override", sandboxMode: "restricted", drift: "config", refusal: "effective launch policy could not be verified" },
+  { name: "missing native policy", drift: "missing", refusal: "access settings could not be verified" },
+  { name: "approval drift", loaded: true, drift: "approval", refusal: "access settings could not be verified" },
+  { name: "wider sandbox", sandboxMode: "restricted", drift: "widened", refusal: "access settings could not be verified" },
+  { name: "changed writable roots", sandboxMode: "restricted", drift: "roots", refusal: "access settings could not be verified" },
+  { name: "malformed writable roots", sandboxMode: "restricted", drift: "malformed-roots", refusal: "access settings could not be verified" },
+  { name: "changed named profile", sandboxMode: "restricted", drift: "profile", refusal: "access settings could not be verified" },
+  { name: "merged named profile override", sandboxMode: "restricted", drift: "config", refusal: "access settings could not be verified" },
 ] satisfies Array<{
   name: string; sandboxMode?: "full" | "restricted"; readOnly?: boolean; raw?: boolean; approval?: string;
   oneRoot?: boolean; paginated?: boolean; loaded?: boolean; missing?: boolean; scanOnly?: boolean;
+  migrated?: boolean; reviewer?: string; handoff?: boolean;
   generationProfile?: boolean; drift?: string; refusal?: string;
 }>;
 
@@ -81,7 +95,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
   fs.writeFileSync(artifactPath, "");
   fs.writeFileSync(writeLog, "");
   const profile = scenario.scanOnly ? emptyLaunchProfile({ cwd, title: "Observed Codex thread" }) : emptyLaunchProfile({ cwd,
-    title: "Authorized Codex recovery fixture",
+    title: "Authorized Codex recovery fixture", allowSubagents: !!scenario.reviewer, ownerRelayHandoffOnly: scenario.handoff,
     sandbox: scenario.sandboxMode ?? null, readOnly: scenario.readOnly ?? null, permissionMode: scenario.approval ?? null });
   const approvalPolicy = scenario.approval ?? "never";
   const access = materializeStructuredHostAccess(structuredHostAccessPolicy(profile), { NODE_ENV: "test" }, null, cwd);
@@ -91,6 +105,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
   const named = permission ? flags.permissions as Record<string, { extends: string; filesystem: Record<string, string> }> : {};
   if (permission && scenario.oneRoot) delete named[permission]!.filesystem[access.env.LLV_EVIDENCE_DIR!];
   const nativeNamed = permission && named[permission] ? { ...named[permission]!,
+    description: null, workspace_roots: null, network: null, credentials: null,
     filesystem: { ...named[permission]!.filesystem, glob_scan_max_depth: null } } : null;
   const parent = permission ? named[permission]!.extends : undefined;
   const roots = permission ? Object.keys(named[permission]!.filesystem).sort() : [];
@@ -99,10 +114,12 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
     ? { type: "workspaceWrite", networkAccess: false, writableRoots: roots, excludeTmpdirEnvVar: false, excludeSlashTmp: parent === ":read-only" }
     : sandboxMode === "read-only" ? { type: "readOnly", networkAccess: false } : { type: "dangerFullAccess" };
   const selection = permission ? { permissions: permission, approvalPolicy } : { sandbox: sandboxMode, approvalPolicy };
-  const effective = { approvalPolicy, approvalsReviewer: "user", sandbox: projectedSandbox, cwd, runtimeWorkspaceRoots: [cwd],
+  const approvalsReviewer = scenario.reviewer ?? "user";
+  const effective = { approvalPolicy, approvalsReviewer, sandbox: projectedSandbox, cwd, runtimeWorkspaceRoots: [cwd],
     activePermissionProfile: permission ? { id: permission, extends: parent } : null };
   const driftByScenario: Record<string, Record<string, unknown>> = {
     missing: { sandbox: null },
+    reviewer: { approvalsReviewer: "auto_review" },
     approval: { approvalPolicy: "on-request" },
     widened: { sandbox: { type: "dangerFullAccess" } },
     roots: { sandbox: { ...projectedSandbox, writableRoots: [path.join(cwd, "extra"), ...roots] } },
@@ -116,15 +133,14 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
     socket, threadId: sessionId, transcriptPath: artifactPath, recipient: true,
     policy: { ...scenario, loaded: scenario.loaded ?? false, selection, effective, responseDrift,
       defaults: { ...effective, approvalPolicy: approvalPolicy === "never" ? "on-request" : "never", sandbox: defaultSandbox },
-      configRead: { layers: [{ name: { type: "sessionFlags" }, config: { ...flags,
-        ...(nativeNamed ? { permissions: { ...named, [permission!]: nativeNamed } } : {}),
+      configRead: { layers: [{ name: { type: "sessionFlags" }, config: { ...flags, approvals_reviewer: approvalsReviewer,
         ...(permission ? { default_permissions: permission } : {}) } }],
         config: { permissions: scenario.drift === "config" ? { [permission!]: { ...named[permission!], network: { enabled: true } } }
           : nativeNamed ? { [permission!]: nativeNamed } : named } },
     },
   }));
   const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
-  const launchReceipt = scenario.missing || scenario.scanOnly ? null : registry.beginSpawn("codex", cwd, profile);
+  const launchReceipt = scenario.missing || scenario.scanOnly || scenario.migrated ? null : registry.beginSpawn("codex", cwd, profile);
   const conversation = scenario.generationProfile
     ? registry.ensureForkedConversation("codex", artifactPath, "default", profile)
     : registry.ensureConversation("codex", artifactPath, "default");
@@ -146,7 +162,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
     });
     registry.upsert({ key, artifactPath, cwd, accountId: "default", status: "idle", host: null, claimEpoch: 2,
       ...(scenario.missing || scenario.generationProfile ? {} : { launchProfile: profile }),
-      structuredHostOperationId: launchReceipt?.launchId ?? null,
+      structuredHostOperationId: scenario.migrated ? "migration" : launchReceipt?.launchId ?? null,
       claimOwner: null, pendingAction: null, structuredHost: { kind: "codex-app-server", ...owner, eventCursor: 0,
         protocolVersion: "0.162.1", writerClaimEpoch: 2, activeTurnRef: null, pendingAttention: [], activeFlags: [] } });
     projectHostedRestart(journal, "codex", conversation.id, sessionId, cwd, artifactPath, "idle", "dead");
@@ -182,7 +198,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
       await kickStructuredDeliveryQueue();
       expect(journal.operationResult(outcome.operationId ?? request.operationId)).toBeNull();
       expect(fs.readFileSync(artifactPath, "utf8")).toBe("");
-      const blockedBeforeResume = scenario.missing || scenario.scanOnly
+      const blockedBeforeResume = scenario.missing || scenario.scanOnly || scenario.approval === "invalid"
         || ["config", "missing-config", "unsupported-load-state"].includes(scenario.drift ?? "");
       expect(resumes).toHaveLength(blockedBeforeResume ? 0 : 1);
     } else {
@@ -190,7 +206,7 @@ for (const [index, scenario] of reconnectPolicies.entries()) test.skipIf(process
       expect(resumes).toHaveLength(scenario.paginated ? 2 : 1);
       for (const params of resumes) {
         if (scenario.loaded) expect(Object.keys(params).sort()).toEqual(["config", "threadId"]);
-        else expect(params).toMatchObject({ threadId: sessionId, cwd, approvalsReviewer: "user", ...selection });
+        else expect(params).toMatchObject({ threadId: sessionId, cwd, approvalsReviewer, ...selection });
       }
       if (scenario.paginated) expect(resumes[1]?.excludeTurns).toBeTrue();
       expect(hasStructuredDeliveryHost(key), JSON.stringify({ outcome, lastRecovery })).toBeTrue();
@@ -2345,12 +2361,14 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
   owner: ReturnType<typeof captureProcessIdentity>;
   activeTurnRef?: string | null;
   records?: string;
+  sqlite?: boolean;
 }) {
   const sessionId = crypto.randomUUID();
   const cwd = fs.mkdtempSync(path.join(sandbox, `orphan-${engine}-`));
   const artifactPath = path.join(cwd, `${sessionId}.jsonl`);
   fs.writeFileSync(artifactPath, options.records ?? "");
-  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const registry = new AgentRegistry(path.join(cwd, "registry.json"), undefined, undefined,
+    options.sqlite ? { sqliteMode: "sqlite", sqliteFilename: path.join(cwd, "agent-registry.sqlite") } : { sqliteMode: "off" });
   const conversation = registry.ensureConversation(engine, artifactPath, "default");
   const key = { engine, sessionId } as const;
   registry.upsert({
@@ -2382,6 +2400,127 @@ function orphanHostFixture(engine: "claude" | "codex", options: {
 }
 
 const ORPHAN_ADMITTED_AT = "2026-07-13T00:00:00.000Z";
+
+test.each(["turn", "background", "native"] as const)("a surviving seat keeps its %s work beyond the orphan grace", async work => {
+  const host = orphanFixtureChild();
+  const viewer = orphanFixtureChild();
+  const owner = captureProcessIdentity(viewer.pid!);
+  await stopFixtureTree(viewer);
+  const identity = captureProcessIdentity(host.pid!);
+  const record = work === "background" ? {
+    type: "user", timestamp: ORPHAN_ADMITTED_AT,
+    message: { role: "user", content: [{ tool_use_id: "fixture-job", type: "tool_result", content: "Command running in background with ID: seatjob." }] },
+    toolUseResult: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "seatjob" },
+  } : { type: "assistant", timestamp: ORPHAN_ADMITTED_AT,
+    message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use", name: "Read", id: "fixture-tool" }] } };
+  const f = orphanHostFixture("claude", { host: identity, owner, activeTurnRef: work === "turn" ? "seat-turn" : null,
+    records: JSON.stringify(record) + "\n" });
+  try {
+    const project = "seat-survivor-" + work;
+    beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+    completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: f.conversation.id, path: f.artifactPath });
+    const request = { path: f.artifactPath, conversationId: f.conversation.id, admittedAt: ORPHAN_ADMITTED_AT };
+    const now = Date.parse(ORPHAN_ADMITTED_AT);
+    for (const at of [now, now + 2 * ORPHANED_HOST_IN_FLIGHT_GRACE_MS]) {
+      await expect(recoverDeadStructuredConversation(request, f.dependencies(at))).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      expect(processIdentityStatus(identity)).toBe("alive");
+      expect(f.spawnCalls()).toBe(0);
+    }
+    // A disconnected stream can also publish a terminal row over the
+    // same live process. The claim retry must respect the same work.
+    f.registry.upsert({ ...f.registry.hostEntry(f.key)!, status: "dead" });
+    expect(await stopTerminalStructuredOrphan(f.registry, f.key)).toBeFalse();
+    expect(processIdentityStatus(identity)).toBe("alive");
+    await stopFixtureTree(host);
+    await expect(recoverDeadStructuredConversation(request, f.dependencies(now + 600_000))).resolves.toMatchObject({ spawned: true });
+    expect(f.spawnCalls()).toBe(1);
+  } finally {
+    f.registry.close();
+    if (host.exitCode === null && host.signalCode === null) await stopFixtureTree(host);
+  }
+});
+
+test.each(["designation", "new work"] as const)("orphan stop checks again before signalling after %s", async change => {
+  const host = orphanFixtureChild();
+  const viewer = orphanFixtureChild();
+  const owner = captureProcessIdentity(viewer.pid!);
+  await stopFixtureTree(viewer);
+  const identity = captureProcessIdentity(host.pid!);
+  const f = orphanHostFixture("claude", { host: identity, owner, records: JSON.stringify({
+    type: "assistant", timestamp: ORPHAN_ADMITTED_AT,
+    message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "done" }] },
+  }) + "\n" });
+  try {
+    const project = "seat-stop-race-" + (change === "designation" ? "start" : "work");
+    const designate = () => {
+      beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+      completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: f.conversation.id, path: f.artifactPath });
+    };
+    if (change === "new work") designate();
+    let changed = false;
+    const stop = await stopOrphanedStructuredHost(f.registry, f.key, {
+      now: () => Date.parse(ORPHAN_ADMITTED_AT), admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
+      recheck: () => {
+        if (change === "designation") designate();
+        else fs.appendFileSync(f.artifactPath, JSON.stringify({ type: "api-request", id: "another" }) + "\n");
+        changed = true;
+      },
+    });
+    expect(changed).toBeTrue();
+    expect(stop.state).toBe("refused");
+    expect(processIdentityStatus(identity)).toBe("alive");
+  } finally {
+    await stopFixtureTree(host);
+    f.registry.close();
+  }
+});
+
+test.each(["same", "successor", "unverified"] as const)("resume cleanup keeps the exact writer fence (%s)", async scenario => {
+  const waiter = orphanFixtureChild();
+  const owner = captureProcessIdentity(process.pid);
+  const f = orphanHostFixture("claude", { host: owner, owner, sqlite: true });
+  const { registry, key, artifactPath } = f;
+  try {
+    const entry = registry.hostEntry(key)!;
+    registry.upsert({ ...entry, status: "dead", structuredHost: { ...entry.structuredHost!, process: null }, claimOwner: null });
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd: entry.cwd, transport: "structured",
+      purpose: "resume-successor", expectedArtifactPath: artifactPath, conversationId: f.conversation.id,
+      accountId: "default", launchProfile: emptyLaunchProfile({ cwd: entry.cwd, title: "Restore the seat" }) });
+    if (begun.kind !== "created") throw new Error("expected a resume");
+    const id = begun.receipt.launchId;
+    const claim = registry.claimStructuredHost(key, owner, { allowUnhosted: true })!;
+    registry.beginStructuredHostSetup(id, owner, Date.parse(ORPHAN_ADMITTED_AT));
+    registry.recordStructuredHostSetupWaiter(id, owner, captureProcessIdentity(waiter.pid!));
+    await registry.failStructuredSpawnOffLoop(id, "fixture setup stopped", {
+      releaseSetupOwner: owner, resumeClaimEpoch: claim.claimEpoch,
+      setupCleanupEvidence: { cleanupIncomplete: true, cleanupUnresolvedPids: [waiter.pid!],
+        ...(scenario === "unverified" ? { cleanupTreeUnverified: true } : {}) },
+    });
+    const reconcile = () => registry.reconcileFailedLaunchSetup(Date.now() + 5_000);
+    await reconcile();
+    expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBeUndefined();
+    expect(registry.claimStructuredHost(key, owner)).toBeNull();
+    expect(registryHostEvidence(registry.hostEntry(key), livenessProbe()).state).toBe("gone");
+    // A root that may still run can still be stopped and proven gone.
+    expect(registry.resumeFencedUntilReboot(key)).toBeNull();
+    if (scenario === "successor") {
+      expect(registry.releaseStructuredHostClaim(key, claim.claimOwner!, claim.claimEpoch)).toBeTrue();
+      expect(registry.claimStructuredHost(key, owner)?.claimEpoch).toBe(claim.claimEpoch + 1);
+    }
+    await stopFixtureTree(waiter);
+    await reconcile();
+    expect(registry.spawnReceipt(id)?.hostSetup?.cleanupConfirmed).toBe(scenario === "unverified" ? undefined : true);
+    expect(registry.hostEntry(key)?.claimOwner).toBe(scenario === "same" ? null : claim.claimOwner);
+    expect(!!registry.claimStructuredHost(key, owner)).toBe(scenario === "same");
+    // Only the unprovable tree holds the claim for the rest of this boot.
+    // The successor's claim is its own and the same writer's was released.
+    expect(registry.resumeFencedUntilReboot(key)).toBe(scenario === "unverified"
+      ? "an earlier resume of this session failed and its processes cannot be proven gone until the machine restarts" : null);
+  } finally {
+    if (waiter.exitCode === null && waiter.signalCode === null) await stopFixtureTree(waiter);
+    registry.close();
+  }
+});
 
 test.each(["claude", "codex"] as const)("a %s host whose owner process is gone is stopped and resumed, never handed back as live", async engine => {
   const host = orphanFixtureChild();
@@ -2502,4 +2641,203 @@ test.each(["claude", "codex"] as const)("a %s host whose owner process runs is n
     fixture.registry.close();
     await Promise.all([stopFixtureTree(host), stopFixtureTree(ownerChild)]);
   }
+});
+
+/* A seat's engine that outlived a service restart. Its turn ended after its
+   owner died, so the row still names that turn and nothing will ever clear it. */
+const SEAT_SHELL = [
+  { type: "assistant", uuid: "shell-call", timestamp: "2026-07-12T23:58:00.000Z", message: { role: "assistant", model: "claude", stop_reason: "tool_use",
+    content: [{ type: "tool_use", id: "toolu_seat_shell", name: "Bash", input: { command: "while sleep 5; do :; done", description: "Watch the nightly queue", run_in_background: true } }] } },
+  { type: "user", uuid: "shell-result", timestamp: "2026-07-12T23:58:01.000Z",
+    message: { role: "user", content: [{ tool_use_id: "toolu_seat_shell", type: "tool_result", content: "Command running in background with ID: seatshell." }] },
+    toolUseResult: { stdout: "", stderr: "", interrupted: false, backgroundTaskId: "seatshell" } },
+];
+const SEAT_TURN_END = { type: "assistant", uuid: "turn-end", timestamp: "2026-07-12T23:59:00.000Z",
+  message: { role: "assistant", model: "claude", stop_reason: "end_turn", content: [{ type: "text", text: "Watching." }] } };
+const SEAT_EARLIER_END = { ...SEAT_TURN_END, uuid: "earlier-end", timestamp: "2026-07-12T23:50:00.000Z" };
+const SEAT_BACKGROUND_WAIT_MS = 2 * 60_000;
+
+async function orphanedSeatFixture(name: string, options: { records: unknown[]; activeTurnRef: string | null; tail?: string }) {
+  const host = orphanFixtureChild();
+  const viewer = orphanFixtureChild();
+  const owner = captureProcessIdentity(viewer.pid!);
+  await stopFixtureTree(viewer);
+  const identity = captureProcessIdentity(host.pid!);
+  const f = orphanHostFixture("claude", { host: identity, owner, activeTurnRef: options.activeTurnRef,
+    records: options.records.map(record => `${JSON.stringify(record)}\n`).join("") + (options.tail ?? "") });
+  const project = `orphaned-seat-${name}`;
+  beginOrchestratorSeatIntent({ project, clientRequestId: project, mandate: "coordinate work", mode: "existing" });
+  completeOrchestratorSeatIntent({ project, clientRequestId: project, conversationId: f.conversation.id, path: f.artifactPath });
+  return { ...f, identity, request: { path: f.artifactPath, conversationId: f.conversation.id, admittedAt: ORPHAN_ADMITTED_AT },
+    obligations: () => readInterruptionObligations(interruptionObligationDirectory(f.registry.filename)),
+    cleanup: async () => { f.registry.close(); if (host.exitCode === null && host.signalCode === null) await stopFixtureTree(host); } };
+}
+
+function hostLedger(sessionId: string, events: Array<Record<string, unknown>>) {
+  const store = new FileRuntimeEventStore();
+  events.forEach((event, index) => store.append(sessionId, { ...event, seq: index + 1 } as RuntimeEvent));
+}
+const ledgerFrame = (record: unknown, turnId: string | null) => ({ kind: "item", turnId, phase: "completed", item: record });
+
+test.each([
+  ["native", "3f0c1d52-turn", "ledger"], ["native", "3f0c1d52-turn", "no ledger"], ["background", "claude-background:9b1e", "ledger"],
+] as const)("a seat whose owner is gone is not held by a stale %s turn ref (%s, %s)", async (name, turnRef, ledger) => {
+  const f = await orphanedSeatFixture(`stale-${name}-${ledger.replace(" ", "-")}`, { activeTurnRef: turnRef, records: [SEAT_EARLIER_END, SEAT_TURN_END] });
+  try {
+    if (ledger === "ledger") hostLedger(f.key.sessionId, [ledgerFrame(SEAT_EARLIER_END, null), { kind: "turn-started", turnId: turnRef }]);
+    await expect(recoverDeadStructuredConversation(f.request, f.dependencies(Date.parse(ORPHAN_ADMITTED_AT)))).resolves.toMatchObject({ spawned: true });
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+    expect(await f.obligations()).toEqual([]);
+  } finally { await f.cleanup(); }
+});
+
+test.each([["agent", "seat-turn"], ["operator", "seat-turn"], ["agent", null]] as const)(
+  "a seat left with only a background shell waits two minutes from its first observation (%s message, turn ref %p)", async (sender, turnRef) => {
+  const f = await orphanedSeatFixture(`wait-${sender}-${turnRef}`, { activeTurnRef: turnRef, records: [...SEAT_SHELL, SEAT_TURN_END] });
+  const observed = Date.parse(ORPHAN_ADMITTED_AT);
+  const until = new Date(observed + SEAT_BACKGROUND_WAIT_MS).toISOString();
+  const origin = sender === "agent" ? { kind: "agent" as const, role: "builder" } : { kind: "operator" as const };
+  try {
+    await expect(recoverDeadStructuredConversation({ ...f.request, origin }, f.dependencies(observed))).rejects.toThrow(until);
+    // A later pass, a send admitted since and a restarted Viewer all read the first observation back.
+    const successor = new AgentRegistry(f.registry.filename, undefined, undefined, { sqliteMode: "off" });
+    try {
+      const last = observed + SEAT_BACKGROUND_WAIT_MS - 1;
+      const held = recoverDeadStructuredConversation({ ...f.request, origin, operationId: "a-later-send", admittedAt: new Date(last).toISOString() },
+        { ...f.dependencies(last), registry: successor });
+      await expect(held).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      await expect(held).rejects.toThrow(until);
+    } finally { successor.close(); }
+    expect(processIdentityStatus(f.identity)).toBe("alive");
+    expect(f.spawnCalls()).toBe(0);
+    expect(await f.obligations()).toEqual([]);
+
+    await expect(recoverDeadStructuredConversation({ ...f.request, origin }, { ...f.dependencies(observed + SEAT_BACKGROUND_WAIT_MS),
+      deliverCutNotice: async () => {} })).resolves.toMatchObject({ spawned: true });
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+    expect(f.spawnCalls()).toBe(1);
+    // Owed before the engine ended, so a Viewer that died here still sends it.
+    expect(await f.obligations()).toMatchObject([{ state: "owed", conversationId: f.conversation.id,
+      checkpoint: { backgroundTasks: ["background task seatshell"] }, seat: { project: `orphaned-seat-wait-${sender}-${turnRef}` } }]);
+  } finally { await f.cleanup(); }
+});
+
+test("the resumed seat is told once which background commands were cut, by their descriptions", async () => {
+  const f = await orphanedSeatFixture("notice", { activeTurnRef: "seat-turn", records: [...SEAT_SHELL, SEAT_TURN_END] });
+  const journal = new RuntimeJournal(path.join(path.dirname(f.artifactPath), "runtime.sqlite"), { structuredHosts: true });
+  const client = {
+    append: async (event: Parameters<RuntimeJournal["append"]>[0]) => journal.append(event),
+    producerCursor: async () => 0, snapshot: async () => journal.snapshot(),
+    readSession: async (identity: Parameters<RuntimeJournal["readSession"]>[0]) => journal.readSession(identity),
+    command: async (command: Parameters<RuntimeJournal["executeOperation"]>[0]) => journal.executeOperation(command),
+    effectBatch: async (kinds: string[], after: number) => journal.effectBatch(100, kinds, after),
+    operationStatus: async (id: string) => journal.operationResult(id),
+    transitionOperation: async (...args: Parameters<RuntimeJournal["transitionOperation"]>) => journal.transitionOperation(...args),
+  } as unknown as RuntimeHostClient;
+  const ledger = createFakeDeliveryLedger();
+  const successor = captureProcessIdentity(process.pid);
+  const base = f.dependencies(Date.parse(ORPHAN_ADMITTED_AT));
+  const engineColumns = f.registry.hostEntry(f.key)!.structuredHost!;
+  const recoverAt = (now: number) => recoverDeadStructuredConversation(f.request, { ...f.dependencies(now), client,
+    spawn: async input => {
+      const columns = { ...engineColumns, endpoint: "stdio:resumed", process: successor, activeTurnRef: null };
+      const claim = f.registry.claimStructuredHost(f.key, successor, { allowUnhosted: true, setupHost: { ...columns, process: null } })!;
+      f.registry.setStructuredHostClaimed(f.key, { ...columns, writerClaimEpoch: claim.claimEpoch }, "idle", claim.claimOwner!, claim.claimEpoch);
+      const host = Object.assign(new FakeEngineHost(ledger, { status: "idle", sessionKey: f.key.sessionId, endpoint: columns.endpoint, pid: successor.pid,
+        processStartIdentity: successor.startIdentity, eventCursor: 5, protocolVersion: "fixture", activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null }),
+      { setWriterFence: () => {}, onStateChange: () => () => {} });
+      await publishStructuredDeliveryHost({ key: f.key, host, writerEpoch: claim.claimEpoch } as never, async () => true);
+      return base.spawn(input);
+    } });
+  const notices = () => ledger.writes.filter(write => write.text?.includes("background work you started was still running"));
+  try {
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client, watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0 });
+    const observed = Date.parse(ORPHAN_ADMITTED_AT);
+    await expect(recoverAt(observed)).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+    await expect(recoverAt(observed + SEAT_BACKGROUND_WAIT_MS)).resolves.toMatchObject({ spawned: true });
+    for (let turn = 0; turn < 200 && notices().length === 0; turn += 1) { await kickStructuredDeliveryQueue(); await Bun.sleep(10); }
+    expect(notices()).toHaveLength(1);
+    expect(notices()[0]!.text).toContain('background task seatshell was "Watch the nightly queue"');
+    for (let turn = 0; turn < 200 && (await f.obligations())[0]?.state === "owed"; turn += 1) await Bun.sleep(10);
+    expect((await f.obligations()).map(obligation => obligation.state)).not.toContain("owed");
+
+    // Another resume of the same conversation finds nothing left to tell.
+    const { deliverOrphanedSeatCut } = await import("./orphanedSeatCut");
+    await deliverOrphanedSeatCut(f.registry, client, f.key);
+    await kickStructuredDeliveryQueue();
+    expect(notices()).toHaveLength(1);
+  } finally {
+    await bindStructuredDeliveryQueue([], { client: null });
+    await f.cleanup(); journal.close();
+  }
+});
+
+test("a stop refused before its first signal owes the seat no notice", async () => {
+  const f = await orphanedSeatFixture("withdrawn", { activeTurnRef: "seat-turn", records: [...SEAT_SHELL, SEAT_TURN_END] });
+  try {
+    const stop = await stopOrphanedStructuredHost(f.registry, f.key, {
+      now: () => Date.parse(ORPHAN_ADMITTED_AT), admittedAt: ORPHAN_ADMITTED_AT, graceMs: 0, refusedHoldMs: 100,
+      recheck: () => fs.appendFileSync(f.artifactPath, `${JSON.stringify({ type: "user", message: { role: "user", content: "<task-notification>" } })}\n`),
+    });
+    expect(stop.state).toBe("refused");
+    expect(processIdentityStatus(f.identity)).toBe("alive");
+    expect(await f.obligations()).toEqual([]);
+  } finally { await f.cleanup(); }
+});
+
+/* #5133 holds: everything here passes before and after the bounded wait. */
+test.each(["cut mid-tool", "turn the engine has not written about", "unanswered permission", "unreadable transcript", "unreadable background work", "unreadable ledger"] as const)(
+  "an orphaned seat keeps its engine through %s", async work => {
+  const f = await orphanedSeatFixture(`kept-${work.replaceAll(" ", "-")}`, {
+    activeTurnRef: "seat-turn",
+    records: work === "cut mid-tool" ? [...SEAT_SHELL, SEAT_TURN_END, { type: "user", uuid: "next", timestamp: "2026-07-12T23:59:10.000Z", message: { role: "user", content: "go on" } },
+      { type: "assistant", uuid: "open-call", timestamp: "2026-07-12T23:59:11.000Z", message: { role: "assistant", model: "claude", stop_reason: "tool_use", content: [{ type: "tool_use", id: "toolu_open", name: "Read", input: {} }] } }]
+      : work === "turn the engine has not written about" ? [SEAT_EARLIER_END]
+        : [...SEAT_SHELL, SEAT_TURN_END],
+    ...(work === "unreadable transcript" ? { tail: '{"type":"assistant","mess' } : {}),
+  });
+  try {
+    if (work === "turn the engine has not written about") hostLedger(f.key.sessionId, [ledgerFrame(SEAT_EARLIER_END, null), { kind: "turn-started", turnId: "seat-turn" }]);
+    if (work === "unreadable ledger") {
+      hostLedger(f.key.sessionId, [{ kind: "turn-started", turnId: "seat-turn" }]);
+      const directory = statePath("structured-host-events");
+      const file = fs.readdirSync(directory).map(name => path.join(directory, name)).sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0]!;
+      fs.appendFileSync(file, "not a record\n");
+    }
+    if (work === "unreadable background work") {
+      const text = fs.readFileSync(f.artifactPath, "utf8").split("\n");
+      fs.writeFileSync(f.artifactPath, ['{"backgroundTaskId": broken', ...text].join("\n"));
+    }
+    if (work === "unanswered permission") {
+      const entry = f.registry.hostEntry(f.key)!;
+      f.registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, pendingAttention: ["permission-1"] } });
+    }
+    const now = Date.parse(ORPHAN_ADMITTED_AT);
+    for (const at of [now, now + SEAT_BACKGROUND_WAIT_MS, now + 60 * 60_000]) {
+      await expect(recoverDeadStructuredConversation(f.request, f.dependencies(at))).rejects.toBeInstanceOf(StructuredOrphanGraceError);
+      expect(processIdentityStatus(f.identity)).toBe("alive");
+    }
+    expect(f.spawnCalls()).toBe(0);
+  } finally { await f.cleanup(); }
+});
+
+test.each(["background shell", "open turn"] as const)("resuming an orphaned seat with a %s says why it waits and when it is tried again", async work => {
+  const f = await orphanedSeatFixture(`resume-${work.replace(" ", "-")}`, { activeTurnRef: "seat-turn",
+    records: work === "background shell" ? [...SEAT_SHELL, SEAT_TURN_END] : [SEAT_SHELL[0]] });
+  const observed = Date.parse(ORPHAN_ADMITTED_AT);
+  const resumeAt = (now: number) => dispatchStructuredControl({ path: "", conversationId: f.conversation.id, action: "resume" }, {
+    registry: f.registry, enabled: () => true, now: () => now, republish: async () => false, kick: () => {}, onResumed: () => {},
+    recover: request => recoverDeadStructuredConversation(request, { ...f.dependencies(now), deliverCutNotice: async () => {} }),
+  });
+  try {
+    const waiting = await resumeAt(observed);
+    const retryAt = new Date(observed + (work === "background shell" ? SEAT_BACKGROUND_WAIT_MS : ORPHANED_HOST_IN_FLIGHT_GRACE_MS)).toISOString();
+    expect(waiting).toMatchObject({ status: 503, body: { code: "orphaned-host-waiting", retryable: true, retryAt } });
+    const error = (waiting!.body as { error: string }).error;
+    expect(error).toContain(retryAt);
+    expect(error).toContain(work === "background shell" ? "background task seatshell" : "a turn not proven finished");
+    if (work === "open turn") return;
+    expect(await resumeAt(Date.parse(retryAt))).toMatchObject({ status: 200, body: { outcome: "resumed", spawned: true } });
+    expect(processIdentityStatus(f.identity)).toBe("dead");
+  } finally { await f.cleanup(); }
 });

@@ -1116,6 +1116,37 @@ test("a renewed turn deadline survives a process restart and a stale admission c
   expect(Date.parse(record.deadlineAt!)).toBe(now + 100 * 60_000);
 });
 
+test("the in-turn ceiling does not replace a renewed turn deadline until that deadline has passed", () => {
+  let clock = Date.parse("2026-11-01T12:00:00Z");
+  const store = new DeliveryProgressStore(null, () => clock, noTimer);
+  const at = (minutes: number) => new Date(clock + minutes * 60_000).toISOString();
+  store.note("turn-bound-message", "conversation_turn_bound", { waitReason: "awaiting-turn" });
+  store.deadline("turn-bound-message", at(10), "turn-boundary");
+  const renewed = at(10);
+  // A sweep that sees the turn, then one that no longer does.
+  store.deadline("turn-bound-message", at(50), "in-turn-ceiling");
+  store.deadline("turn-bound-message", at(-1), "settlement-window");
+  expect(store.get("turn-bound-message")).toMatchObject({ deadlineAt: renewed, deadlinePolicy: "turn-boundary" });
+  clock += 11 * 60_000;
+  store.deadline("turn-bound-message", at(39), "in-turn-ceiling");
+  expect(store.get("turn-bound-message")).toMatchObject({ deadlineAt: at(39), deadlinePolicy: "in-turn-ceiling" });
+  store.close();
+});
+
+test("a failed-switch deadline remains fixed when a later retry writes a turn deadline", () => {
+  const now = Date.parse("2026-11-02T12:00:00Z");
+  const store = new DeliveryProgressStore(path.join(root, "failed-switch-deadline.sqlite"), () => now, noTimer);
+  try {
+    store.note("switch-bound-message", "conversation_switch_bound", { waitReason: "switch-failed" });
+    const fixed = new Date(now + 10 * 60_000).toISOString();
+    store.deadline("switch-bound-message", fixed, "failed-switch");
+    store.deadline("switch-bound-message", new Date(now + 90 * 60_000).toISOString(), "turn-boundary");
+    expect(store.get("switch-bound-message")).toMatchObject({ deadlineAt: fixed, deadlinePolicy: "failed-switch" });
+  } finally {
+    store.close();
+  }
+});
+
 test("native refusing component survives history eviction, settlement and reopening", () => {
   const filename = path.join(root, "native-refusal.sqlite");
   let clock = Date.parse("2026-11-01T12:00:00Z");
@@ -1145,4 +1176,92 @@ test("native refusing component survives history eviction, settlement and reopen
       expect(reopened.get("different")?.refusal).toMatchObject({ component: "claude-native-ledger", stage: "intent", reason: "persistence-uncertain" });
     } finally { reopened.close(); }
   } finally { store.close(); }
+});
+
+test.each([false, 0])("restore a legacy archived delivery with operation %j and no stored owner", async operation => {
+  const { restoreMissingRecordsThrough } = await import("./recordWait");
+  const directory = fs.mkdtempSync(path.join(root, "synthesized-ending-"));
+  const options = { sqliteMode: "sqlite" as const, sqliteFilename: path.join(directory, "agent-registry.sqlite") };
+  const open = () => new AgentRegistry(path.join(directory, "registry.json"), undefined, undefined, options);
+  const writer = open();
+  const now = Date.parse("2026-10-25T00:00:00Z");
+  try {
+    const conversation = writer.ensureConversation("codex", path.join(directory, "thread.jsonl"), null);
+    for (const key of ["legacy", "ordinary"]) {
+      const held = writer.holdDelivery(conversation.id, key, key, "text", [], null, { operationId: key });
+      writer.recordDeliveryOutcome(held.id, "delivered", null, "delivered");
+    }
+  } finally { writer.close(); }
+  const peer = new Database(options.sqliteFilename);
+  try {
+    // Reproduce a predecessor that persisted just the reservation. Give it
+    // a fixed physical id so a numeric operation cannot pass as a string.
+    peer.run("DELETE FROM registry_rows WHERE collection='deliveryOperationOwners' AND json_extract(value_json,'$.clientMessageId')='legacy'");
+    peer.run(`UPDATE registry_rows SET row_key='legacy-id', value_json=json_set(value_json,
+      '$.id','legacy-id','$.command.operationId',json(?),'$.deliveredAt',?,'$.createdAt',?)
+      WHERE collection='heldDeliveries' AND json_extract(value_json,'$.clientMessageId')='legacy'`,
+      [JSON.stringify(operation), new Date(now).toISOString(), new Date(now - 1000).toISOString()]);
+    peer.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.settledAt',?,'$.createdAt',?)
+      WHERE collection='deliveryOperationOwners' AND row_key='ordinary'`,
+      [new Date(now).toISOString(), new Date(now - 1000).toISOString()]);
+  } finally { peer.close(); }
+  const archiver = open();
+  try { archiver.archiveInactiveRows(); } finally { archiver.close(); }
+  const db = new Database(options.sqliteFilename);
+  try {
+    expect(db.query("SELECT collection FROM registry_cold WHERE row_key='legacy-id'").all())
+      .toEqual([{ collection: "heldDeliveries" }]);
+  } finally { db.close(); }
+  const registry = open();
+  const filename = path.join(directory, "progress.sqlite");
+  const store = new DeliveryProgressStore(filename, () => now, noTimer);
+  try {
+    expect(registry.readOnlySnapshot().deliveryOperationOwners["legacy-id"]?.terminalState).toBe("delivered");
+    expect(await restoreMissingRecordsThrough(registry, store, now)).toBe(now);
+    expect(store.get("legacy-id")).toMatchObject({ originalKey: "legacy", terminal: { state: "delivered" } });
+    expect(store.get("ordinary")?.terminal?.state).toBe("delivered");
+    expect(store.flush()).toBe(true);
+    const detached = { ...registry.readOnlySnapshot() };
+    const reader = { prepareReadOnlySnapshot: async () => detached } as unknown as typeof registry;
+    const fallback = new DeliveryProgressStore(null, () => now, noTimer);
+    try {
+      expect(await restoreMissingRecordsThrough(reader, fallback, now)).toBe(now);
+      expect(fallback.get("legacy-id")?.terminal?.state).toBe("delivered");
+      expect(fallback.get("ordinary")?.terminal?.state).toBe("delivered");
+    } finally { fallback.close(); }
+  } finally { store.close(); registry.close(); }
+  expect(readDeliveryProgress(["legacy-id"], filename).get("legacy-id")?.terminal?.state).toBe("delivered");
+});
+
+test.each([false, true])("a timed-out restoration resumes only its pinned generation, replaced=%s", async replaced => {
+  const { restoreMissingRecordsThrough } = await import("./recordWait");
+  const { registry, conversation, filename } = sweepFixture("resume-restoration-" + replaced);
+  const held = registry.holdDelivery(conversation.id, "ending", "ending-key");
+  registry.recordDeliveryOutcome(held.id, "delivered", null, "delivered");
+  const template = registry.readOnlySnapshot();
+  const owner = template.deliveryOperationOwners[held.command.operationId]!;
+  const through = Date.parse(owner.settledAt!);
+  const store = new DeliveryProgressStore(filename, () => through, noTimer);
+  const owners: typeof template.deliveryOperationOwners = {};
+  for (let i = 0; i < 256; i++) {
+    const operationId = "ending-" + i;
+    owners[operationId] = { ...owner, command: { ...owner.command, operationId } };
+  }
+  let file = { ...template, deliveryOperationOwners: owners, heldDeliveries: {} };
+  const reader = { prepareReadOnlySnapshot: async () => file } as unknown as typeof registry;
+  let clock = 0, visits = 0;
+  const presence = spyOn(store, "presence").mockImplementation(() => {
+    visits++;
+    if (visits === 3) clock = 100;
+    return "present";
+  });
+  const timer = spyOn(performance, "now").mockImplementation(() => clock);
+  try {
+    expect(await restoreMissingRecordsThrough(reader, store, through, () => {}, 100)).toBeNull();
+    expect(visits).toBe(3);
+    if (replaced) file = { ...file };
+    expect(await restoreMissingRecordsThrough(reader, store, through + 500, () => {}, 200))
+      .toBe(replaced ? through + 500 : through);
+    expect(visits).toBe(replaced ? 259 : 256);
+  } finally { timer.mockRestore(); presence.mockRestore(); store.close(); registry.close(); }
 });

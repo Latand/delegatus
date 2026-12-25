@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 
 import { TelegramBotStore, type TgMessage, type TgUpdate } from "./store";
 
@@ -38,6 +39,54 @@ function update(fields: Omit<TgUpdate, "update_id">): TgUpdate {
 
 test("the store file is owner-only before SQLite writes to it", () => {
   expect(fs.statSync(filename).mode & 0o777).toBe(0o600);
+});
+
+test("poll-loop send claim retries a held SQLite writer asynchronously without blocking its heartbeat", async () => {
+  const writer = new Database(filename, { strict: true });
+  writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  const claim = store.claimSendAsync("team-sign-in", "heartbeat-claim", String(PRIVATE.id), NOW);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(beats).toBeGreaterThan(2);
+    writer.exec("COMMIT");
+    expect(await claim).toBe(true);
+  } finally {
+    clearInterval(heartbeat);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
+test("poll-loop refusal settlement retries a held SQLite writer without blocking its heartbeat", async () => {
+  expect(store.claimSend("team-sign-in", "heartbeat-failure", String(PRIVATE.id), NOW)).toMatchObject({ claimed: true });
+  const writer = new Database(filename, { strict: true });
+  writer.exec("PRAGMA busy_timeout=0; BEGIN IMMEDIATE");
+  let beats = 0;
+  const heartbeat = setInterval(() => { beats++; }, 2);
+  const failed = store.failSendAsync("team-sign-in", "heartbeat-failure", "rate_limited", []);
+  try {
+    await new Promise(resolve => setTimeout(resolve, 35));
+    expect(beats).toBeGreaterThan(2);
+    writer.exec("COMMIT");
+    await failed;
+    expect(store.sendRow("team-sign-in", "heartbeat-failure")).toMatchObject({ state: "failed", errorCode: "rate_limited" });
+  } finally {
+    clearInterval(heartbeat);
+    if (writer.inTransaction) writer.exec("ROLLBACK");
+    writer.close();
+  }
+});
+
+test("confirmed partial send commits its messages and resumable failed state atomically", () => {
+  store.claimSend("review", "partial", String(TEAM.id), NOW, "fixed-plan");
+  store.completePartialSend({ callerKey: "review", clientRequestId: "partial", chatId: String(TEAM.id), conversationId: null,
+    now: NOW, errorCode: "rate_limited", sent: [{ messageId: 88, date: T0, text: "prefix", replyToMessageId: null, topicId: null }] });
+  expect(store.sendRow("review", "partial")).toMatchObject({ state: "failed", errorCode: "rate_limited", messageIds: [88], parts: 1 });
+  expect(store.sentMessages(String(TEAM.id), [88])).toHaveLength(1);
+  expect(store.claimSend("review", "partial", String(TEAM.id), NOW, "fixed-plan")).toMatchObject({ claimed: true, resume: { messageIds: [88] } });
+  expect(store.claimSend("review", "partial", String(OLD_GROUP.id), NOW, "fixed-plan")).toMatchObject({ claimed: false });
 });
 
 test("message intake: chats appear from what the bot sees, texts, captions and media kinds are kept", () => {
@@ -158,6 +207,43 @@ test("retention keeps the newest messages per chat and nothing older than the ho
   expect(store.chat(String(PRIVATE.id))!.storedMessages).toBe(0);
 });
 
+test("seat notice receipts survive send-history expiry while ordinary receipts are pruned", () => {
+  const created = new Date(NOW.getTime() - 40 * 86_400_000);
+  store.claimSend("prototype-review", "old-seat-notice", String(PRIVATE.id), created, "notice", { retainForever: true });
+  store.completeSend({ callerKey: "prototype-review", clientRequestId: "old-seat-notice", chatId: String(PRIVATE.id),
+    conversationId: null, sent: [{ messageId: 91, date: T0, text: "notice", replyToMessageId: null, topicId: null }], now: created });
+  store.claimSend("prototype-review", "old-review", String(PRIVATE.id), created, "review");
+  store.completeSend({ callerKey: "prototype-review", clientRequestId: "old-review", chatId: String(PRIVATE.id),
+    conversationId: null, sent: [{ messageId: 92, date: T0 + 1, text: "review", replyToMessageId: null, topicId: null }], now: created });
+
+  store.retain([], NOW, { messages: 10, days: 30 });
+
+  expect(store.sendRow("prototype-review", "old-seat-notice")).toMatchObject({ state: "sent", messageIds: [91] });
+  expect(store.sendRow("prototype-review", "old-review")).toBeNull();
+});
+
+test("a clone claim retries after restart only when dispatch never began", () => {
+  store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.postingState(db => db.query("UPDATE sends SET clone_dispatch_started=1 WHERE caller_key=? AND client_request_id=?")
+    .run("prototype-review", "pre-dispatch"));
+  expect(store.claimSend("prototype-review", "pre-dispatch", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: false, row: { cloneDispatchStarted: true } });
+
+  store.claimSend("prototype-review", "unselected", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.close();
+  store = new TelegramBotStore(filename);
+  expect(store.claimSend("prototype-review", "unselected", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toEqual({ claimed: true });
+  expect(store.sendRow("prototype-review", "unselected")).toMatchObject({ state: "pending", botId: null,
+    cloneSenderId: null, cloneDispatchStarted: false });
+
+  store.claimSend("prototype-review", "selected-before-dispatch", String(PRIVATE.id), NOW, "same payload", { retainForever: true });
+  store.postingState(db => db.query("UPDATE sends SET bot_id='clone:relay:target', clone_sender_id='sender' WHERE caller_key=? AND client_request_id=?")
+    .run("prototype-review", "selected-before-dispatch"));
+  expect(store.claimSend("prototype-review", "selected-before-dispatch", String(PRIVATE.id), NOW, "same payload",
+    { retryUnsentPending: true, retainForever: true })).toMatchObject({ claimed: true, resume: { cloneDispatchStarted: false, botId: "clone:relay:target" } });
+});
+
 test("paging is newest first, and the cursor stays stable while new messages arrive", () => {
   store.applyUpdates([1, 2, 3, 4, 5].map((id) => update({ message: message(TEAM, id, T0 + id) })), NOW);
   const first = store.messagesPage(String(TEAM.id), { limit: 2, maxChars: 1000 });
@@ -184,7 +270,7 @@ test("since bounds the page inclusively, and maxChars truncates with a flag", ()
   expect(page.messages[0]).toMatchObject({ messageId: 2, text: "a".repeat(20), truncated: true });
 });
 
-test("aliases are lowercase and unique, and clearing one turns posting off", () => {
+test("aliases are lowercase and unique, and clearing one with posting off removes it", () => {
   store.applyUpdates([update({ message: message(TEAM, 1, T0) }), update({ message: message(OLD_GROUP, 1, T0) })], NOW);
   expect(store.setChatSettings(String(TEAM.id), { alias: "Team-Reports", postAllowed: true })).toBe("ok");
   expect(store.resolveChat("TEAM-reports")).toMatchObject({ chatId: String(TEAM.id), alias: "team-reports", postAllowed: true });
@@ -195,8 +281,35 @@ test("aliases are lowercase and unique, and clearing one turns posting off", () 
   expect(store.setChatSettings(String(OLD_GROUP.id), { alias: "2026", postAllowed: false })).toBe("alias_invalid");
   expect(store.setChatSettings(String(OLD_GROUP.id), { alias: "q3-2026", postAllowed: false })).toBe("ok");
   expect(store.setChatSettings("-42", { alias: "ghost", postAllowed: true })).toBe("chat_unknown");
-  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: false })).toBe("ok");
   expect(store.chat(String(TEAM.id))).toMatchObject({ alias: null, postAllowed: false });
+});
+
+test("posting switched on with no alias assigns one from the title, numbered while taken", () => {
+  const OTHER = { id: -500000303, type: "group", title: "Team Reports" };
+  const NO_LATIN = { id: -500000404, type: "group", title: "Реліз" };
+  store.applyUpdates([update({ message: message(TEAM, 1, T0) }), update({ message: message(OTHER, 1, T0) }), update({ message: message(NO_LATIN, 1, T0) })], NOW);
+  expect(store.setChatSettings(String(TEAM.id), { alias: null, postAllowed: true })).toBe("ok");
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: "team-reports", postAllowed: true });
+  /* The same title: the suggestion is taken, so a number follows. */
+  expect(store.setChatSettings(String(OTHER.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(String(OTHER.id))).toMatchObject({ alias: "team-reports-2", postAllowed: true });
+  /* A title that suggests nothing falls back to the chat id's tail. */
+  expect(store.setChatSettings(String(NO_LATIN.id), { alias: null, postAllowed: true })).toBe("ok");
+  expect(store.chat(String(NO_LATIN.id))).toMatchObject({ alias: "chat-000404", postAllowed: true });
+  expect(store.resolveChat("chat-000404")?.chatId).toBe(String(NO_LATIN.id));
+});
+
+test("clearing the alias while posting is on names the chat again and keeps posting on; other chats keep what they have", () => {
+  store.applyUpdates([update({ message: message(TEAM, 1, T0) }), update({ message: message(OLD_GROUP, 1, T0) })], NOW);
+  expect(store.setChatSettings(String(TEAM.id), { alias: "weekly", postAllowed: true })).toBe("ok");
+  expect(store.setChatSettings(String(OLD_GROUP.id), { alias: "old-one", postAllowed: true })).toBe("ok");
+  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: "team-reports", postAllowed: true });
+  expect(store.chat(String(OLD_GROUP.id))).toMatchObject({ alias: "old-one", postAllowed: true });
+  /* Unchanged chats are not renamed when someone else's switch is turned on. */
+  expect(store.setChatSettings(String(TEAM.id), { alias: "", postAllowed: true })).toBe("ok");
+  expect(store.chat(String(TEAM.id))).toMatchObject({ alias: "team-reports", postAllowed: true });
 });
 
 test("a send key is claimed once; a failed attempt can be claimed again", () => {

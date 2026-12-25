@@ -5,7 +5,8 @@ import type { Database } from "bun:sqlite";
 
 import { statePath } from "@/lib/configDir";
 
-import type { ViewerDeploymentStatus } from "./contracts";
+import type { RuntimeOperationReceipt, RuntimeStartupOperationCursor, ViewerDeploymentStatus } from "./contracts";
+import { startupPendingOperationPage } from "./startupOperationLedger";
 
 export type DeploymentLedgerRead<T> =
   | { state: "ok"; value: T }
@@ -31,7 +32,7 @@ const UNREADABLE_LEDGER = "deployment ledger is unreadable";
  * lock, and never create the table if it is absent.
  */
 
-function ledgerPath(env: NodeJS.ProcessEnv = process.env): string {
+export function runtimeJournalPath(env: NodeJS.ProcessEnv = process.env): string {
   return env.LLV_RUNTIME_JOURNAL?.trim() || statePath("runtime-events.sqlite");
 }
 
@@ -44,12 +45,53 @@ function openLedger(env: NodeJS.ProcessEnv = process.env): Database | null {
   const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
   if (!sqlite) return null;
   try {
-    return observeSqlite(new sqlite.Database(ledgerPath(env), { readonly: true, create: false }), "deployment-ledger");
+    return observeSqlite(new sqlite.Database(runtimeJournalPath(env), { readonly: true, create: false }), "deployment-ledger");
   } catch {
     /* No journal on this host, or it is not readable from here. The caller
        reports that as unreadable rather than as an empty ledger. */
     return null;
   }
+}
+
+/** A successor Viewer can read active operations while the preceding host
+    still serves the session-evidence protocol without operation paging. */
+export function readStartupPendingOperations(after: RuntimeStartupOperationCursor, env = process.env) {
+  const db = openLedger(env);
+  if (!db) throw new Error("runtime journal is unavailable for startup operation evidence");
+  try { return startupPendingOperationPage(db, after); }
+  finally { db.close(); }
+}
+
+/** Every active operation of a preceding host's journal, read in one SQLite
+    read transaction so the pages describe one moment. The preceding host's
+    effect revision does not move with operation receipts, so a caller proves
+    the answer current by reading it again and comparing the two answers:
+    unrelated session writes leave it alone. */
+export function readStartupPendingOperationSet(env = process.env): RuntimeOperationReceipt[] {
+  const db = openLedger(env);
+  if (!db) throw new Error("runtime journal is unavailable for startup operation evidence");
+  try {
+    db.exec("BEGIN");
+    try {
+      const operations: RuntimeOperationReceipt[] = [];
+      let after: RuntimeStartupOperationCursor = { eventSeq: 0, rowId: 0 };
+      for (;;) {
+        const page = startupPendingOperationPage(db, after);
+        operations.push(...page.pendingOperations);
+        const next = page.pendingOperationsNext;
+        if (!next) return operations;
+        if (next.eventSeq < after.eventSeq || next.eventSeq === after.eventSeq && next.rowId <= after.rowId) {
+          throw new Error("structured startup operation cursor did not advance");
+        }
+        after = next;
+      }
+    } finally { db.exec("COMMIT"); }
+  } finally { db.close(); }
+}
+
+/** The facts startup reads from an active operation receipt. */
+export function startupPendingOperationSetDigest(operations: readonly RuntimeOperationReceipt[]): string {
+  return JSON.stringify(operations.map(receipt => [receipt.operationId, receipt.conversationId, receipt.kind, receipt.status]).sort());
 }
 
 function unreadable<T>(): DeploymentLedgerRead<T> {
@@ -142,26 +184,31 @@ const NEWEST_DEPLOYMENT_FIRST = `
  * from it told an orchestrator that production had rolled back while the four
  * newest deploys had all succeeded (#1262), which invites a rollback hunt
  * against a healthy production. Both reads now order by
- * {@link NEWEST_DEPLOYMENT_FIRST}; this one asks the store for exactly one
- * record, so only that record has to be readable: a corrupt row further down
- * the ledger is not this answer.
+ * {@link NEWEST_DEPLOYMENT_FIRST}. The tick also needs a small projection
+ * window from this same read. A corrupt older status cannot invalidate the
+ * newest one, and callers asking only for the latest still decode one row.
  */
 export function latestLedgerDeployment(
   env: NodeJS.ProcessEnv = process.env,
-): DeploymentLedgerRead<ViewerDeploymentStatus | null> {
-  let checkout: ViewerDeploymentStatus | null;
-  try { checkout = checkoutDeployments(env.LLV_STATE_DIR ? join(env.LLV_STATE_DIR, "self-update") : statePath("self-update")).at(-1) ?? null; }
+  includeRecent = false,
+): DeploymentLedgerRead<ViewerDeploymentStatus | null> & { recent?: ViewerDeploymentStatus[] } {
+  const limit = includeRecent ? 20 : 1;
+  let checkout: ViewerDeploymentStatus[];
+  try { checkout = checkoutDeployments(env.LLV_STATE_DIR ? join(env.LLV_STATE_DIR, "self-update") : statePath("self-update")).slice(-limit).reverse(); }
   catch { return unreadable(); }
+  const last = checkout[0] ?? null;
   const db = openLedger(env);
-  if (!db) return checkout ? { state: "ok", value: checkout } : unreadable();
+  if (!db) return last ? { state: "ok", value: last, ...(includeRecent ? { recent: checkout } : {}) } : unreadable();
   try {
     prepareDeploymentTimes(db);
-    const row = db.query<{ id: string; state_json: string }, [string]>(
-      `SELECT id, state_json FROM entities WHERE kind = ?${NEWEST_DEPLOYMENT_FIRST} LIMIT 1`,
-    ).get("deployment");
-    if (!row) return { state: "ok", value: checkout };
-    const status = deploymentStatus(row.state_json, row.id, db);
-    return status ? { state: "ok", value: checkout && Date.parse(checkout.createdAt) > Date.parse(status.createdAt) ? checkout : status } : unreadable();
+    const rows = db.query<{ id: string; state_json: string }, [string, number]>(
+      `SELECT id, state_json FROM entities WHERE kind = ?${NEWEST_DEPLOYMENT_FIRST} LIMIT ?`,
+    ).all("deployment", limit);
+    const statuses = rows.map(row => deploymentStatus(row.state_json, row.id, db));
+    const newest = statuses[0];
+    if (newest === null) return unreadable();
+    const value = !newest || (last && Date.parse(last.createdAt) > Date.parse(newest.createdAt)) ? last : newest;
+    return { state: "ok", value, ...(includeRecent ? { recent: [...checkout, ...statuses.filter(row => row !== null)] } : {}) };
   } catch {
     return unreadable();
   } finally {

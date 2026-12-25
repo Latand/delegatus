@@ -6,7 +6,7 @@ import { readMessagesPage } from "@/lib/session/messagesPage";
 import { stagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { prepareControllerArtifactDirectory } from "./controllerArtifacts";
 import { settleAttemptAccounting } from "./attemptAccounting";
-import { switchOperationKey } from "./runtimeSwitchFence";
+import { openRuntimeSwitch, switchOperationKey } from "./runtimeSwitchFence";
 import type { PipelinePorts } from "./engine";
 import type { AgentRegistry } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
@@ -36,9 +36,10 @@ export function runtimeSwitchControlAcknowledgement(result: StructuredControlRes
   if ("outcome" in result.body && result.body.outcome === "withdrawn") return "already-current";
 }
 
-const OPEN = new Set(["requested", "cutting", "switching", "continuing"]);
-const BUDGET = 10 * 60_000;
-export const openRuntimeSwitch = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => OPEN.has(item.phase));
+export { openRuntimeSwitch };
+/** One budget bounds a switch and, separately, the cleanup its retry owes. */
+export const RUNTIME_SWITCH_BUDGET_MS = 10 * 60_000;
+const BUDGET = RUNTIME_SWITCH_BUDGET_MS;
 export const pendingRuntimeSwitchRetry = (attempt: PipelineStageAttempt) => attempt.runtimeSwitches?.find(item => item.retry && !item.retry.completedAt);
 
 /** Legacy parks have no verdict; current mechanical parks retain the switch's reason. */
@@ -83,10 +84,31 @@ export function runtimeTargetsEqual(a: PipelineRuntimeSeat, b: PipelineRuntimeSe
   return a.engine === b.engine && a.model === b.model && a.effort === b.effort && a.accountId === b.accountId
     && tier(a.serviceTier) === tier(b.serviceTier);
 }
+function legacyUncutEvidenceMarker(item: PipelineRuntimeSwitch): string | undefined {
+  if (item.inPlace && item.phase === "committed" && !item.cutAt && !item.continuationDispatch
+    && !item.continuationKey && item.continuedAt === item.settledAt
+    && (item.tierCut === "turn-ended" || item.tierCut === "cancelled" || item.tierCut === "none")) return item.continuedAt;
+}
 export function attemptEvidenceFloor(attempt: PipelineStageAttempt): string | null {
-  let floor = attempt.runtimeEvidenceSince ?? attempt.startedAt;
-  if (attempt.startedAt && (!floor || Date.parse(attempt.startedAt) > Date.parse(floor))) floor = attempt.startedAt;
-  return attempt.runtimeSwitches?.reduce((floor, item) => item.continuedAt && (!floor || Date.parse(item.continuedAt) > Date.parse(floor)) ? item.continuedAt : floor, floor) ?? floor;
+  const switches = attempt.runtimeSwitches ?? [];
+  let floor = attempt.startedAt;
+  const raiseFloor = (at?: string) => {
+    if (at && (!floor || Date.parse(at) > Date.parse(floor))) floor = at;
+  };
+  // Older releases recorded the tier settlement as a continuation even when
+  // the original turn kept running. The matching cached floor came from it.
+  const cachedFloor = attempt.runtimeEvidenceSince;
+  if (cachedFloor && switches.some(item => legacyUncutEvidenceMarker(item) === cachedFloor)) {
+    const first = switches[0];
+    // An evicted continuation must have settled before the first retained switch.
+    if (first && first.seq > 1) raiseFloor(first.requestedAt);
+  } else {
+    raiseFloor(cachedFloor);
+  }
+  for (const item of switches) {
+    if (!legacyUncutEvidenceMarker(item)) raiseFloor(item.continuedAt);
+  }
+  return floor;
 }
 export function attemptAccountPin(stage: PipelineStage, attempt: PipelineStageAttempt): string | null {
   if (attempt.runtimeAccountPin !== undefined) return attempt.runtimeAccountPin;
@@ -95,7 +117,7 @@ export function attemptAccountPin(stage: PipelineStage, attempt: PipelineStageAt
 }
 export { switchOperationKey };
 
-export async function hasRuntimeSwitchKill(client: Pick<RuntimeHostClient, "effectBatch" | "operationStatus">, conversationId: string, since: string, ignoredOperationIds: readonly string[] = [], operatorOnly = false): Promise<boolean> {
+export async function hasRuntimeSwitchKill(client: Pick<RuntimeHostClient, "effectBatch" | "operationStatus">, conversationId: string, since: string, ignoredOperationIds: readonly string[] = [], operatorOnly = false, includePendingEarlierOperatorStop = false): Promise<boolean> {
   const kinds = operatorOnly ? ["runtime.kill-boundary", "runtime.interrupt-boundary", "runtime.stop-boundary"] : ["runtime.kill-boundary"];
   let cursor = 0;
   while (true) {
@@ -105,7 +127,15 @@ export async function hasRuntimeSwitchKill(client: Pick<RuntimeHostClient, "effe
       // Admission time survives receipt compaction in both modes. Ordinary
       // switch checks read completed physical kills; recovery reads stop intent.
       const admittedAt = typeof effect.payload.admittedAt === "string" ? Date.parse(effect.payload.admittedAt) : NaN;
-      if (Number.isFinite(admittedAt) && admittedAt < Date.parse(since)) continue;
+      if (Number.isFinite(admittedAt) && admittedAt < Date.parse(since)) {
+        if (operatorOnly && includePendingEarlierOperatorStop && effect.payload.origin === "operator"
+          && (effect.payload.originAuthenticated === true || effect.payload.originAuthenticated === 1)) {
+          const result = await client.operationStatus(effect.payload.operationId);
+          if (!result?.receipt) throw new Error("earlier authenticated stop has no retained receipt; continuation is fenced");
+          if (["pending", "queued", "delivering", "applying"].includes(result.receipt.status)) return true;
+        }
+        continue;
+      }
       if (!operatorOnly && Number.isFinite(admittedAt)) return true;
       if (operatorOnly && effect.payload.origin === "system") continue;
       if (operatorOnly && effect.payload.origin === "unknown") throw new Error("legacy stop authorship is unavailable; continuation is fenced");
@@ -275,7 +305,9 @@ export async function driveRuntimeSwitch(
       const conversationId = record.from.conversationId;
       const tierKey = switchOperationKey(record, "tier");
       const commitInPlace = async (how: NonNullable<PipelineRuntimeSwitch["tierCut"]>) => {
-        record.tierCut = how; record.continuedAt ??= now;
+        // No new native turn started. Preserve the running turn's evidence floor
+        // so its completion and any report it submitted remain visible.
+        record.tierCut = how;
         if (!record.turbo) {
           delete attempt.effectiveRole.preferredServiceTier; delete attempt.effectiveRole.serviceTierSource;
           attempt.effectiveRole.serviceTier = (record.appliedServiceTier === undefined ? record.to.serviceTier : record.appliedServiceTier) ?? undefined;
@@ -313,14 +345,18 @@ export async function driveRuntimeSwitch(
           const afterCancel = await ports.runtimeSwitchTierCut?.(conversationId, tierKey, record.cutTurnId) ?? "unknown";
           if (afterCancel === "cut") { record.tierCut = "cut"; record.cutAt = now; record.phase = "continuing"; await persist(); await resume(continueKey); }
           else if (afterCancel === "cancelled" || afterCancel === "turn-ended") await commitInPlace(afterCancel);
-          else { await persist(); ports.scheduleTick?.(1000); }
+          else await park("the native cut outcome could not be confirmed after cancellation");
         }
         else { await persist(); ports.scheduleTick?.(1000); }
         return;
       }
       if (state === "cut") { record.tierCut = "cut"; record.cutAt = now; record.phase = "continuing"; await persist(); await resume(continueKey); return; }
-      if (state === "unknown" && record.cutTurnId && !expired) { await persist(); ports.scheduleTick?.(1000); return; }
-      /* The turn ended on its own, the cut was withdrawn or a restart lost it: the tier stands for the next turn. */
+      if (state === "unknown" || state === "host-gone") {
+        if (expired) await park("the native cut outcome could not be confirmed; stage completion needs recovery");
+        else { await persist(); ports.scheduleTick?.(1000); }
+        return;
+      }
+      /* The turn ended on its own or the cut was withdrawn. */
       await commitInPlace(state);
       return;
     }

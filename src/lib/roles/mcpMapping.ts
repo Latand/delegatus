@@ -1,27 +1,23 @@
 import { codexServiceTierRefusal, tierOffers } from "@/lib/accounts/codexServiceTiers";
 import { listCodexAccounts } from "@/lib/accounts/codex";
-import fs from "node:fs";
-import path from "node:path";
-
-import { statePath } from "@/lib/configDir";
 import { effortScale } from "@/lib/agent/efforts";
 import { launchModelIds } from "@/lib/agent/models";
 
 import { ROLE_VARIANT_DEFAULTS } from "./paramConfig";
 import { ROLE_DEFAULTS } from "./defaults";
 import type { RoleMappingPatch } from "./store";
-import type { RoleConfig, RoleDefinition, RoleId, RoleRegistrySnapshot, RoleVariantId } from "./types";
+import type { RoleConfig, RoleId, RoleRegistrySnapshot } from "./types";
 
 /* What an agent may write into the role mapping over MCP (#2019). The store
    accepts any `gpt-*` id and any Claude family; a caller that cannot see the
    picker needs the launch catalogue itself, and a refusal that names it. */
 
-const MAPPING_ENGINES = ["claude", "codex"] as const;
+const MAPPING_ENGINES = ["claude", "codex", "antigravity"] as const;
 type MappingEngine = typeof MAPPING_ENGINES[number];
 
 /** Every model a role row may run on, with the efforts each accepts. */
 export function roleLaunchChoices(): Record<MappingEngine, Record<string, readonly string[]>> {
-  const choices = { claude: {}, codex: {} } as Record<MappingEngine, Record<string, readonly string[]>>;
+  const choices = { claude: {}, codex: {}, antigravity: {} } as Record<MappingEngine, Record<string, readonly string[]>>;
   for (const engine of MAPPING_ENGINES) {
     for (const model of launchModelIds(engine)) choices[engine][model] = effortScale(engine, model) ?? [];
   }
@@ -78,6 +74,7 @@ export function roleMappingViolations(patch: Partial<Record<RoleId, RoleMappingP
     resets; the default answer stays inside the MCP answer budget without them. */
 export function roleRegistryAnswer(snapshot: RoleRegistrySnapshot, options: { detail?: boolean } = {}): Record<string, unknown> {
   return {
+    ...(snapshot.project ? { project: snapshot.project, projectRows: snapshot.projectRows ?? {} } : {}),
     revision: snapshot.revision,
     health: snapshot.health,
     roles: snapshot.roles.map((role) => {
@@ -95,54 +92,14 @@ export function roleRegistryAnswer(snapshot: RoleRegistrySnapshot, options: { de
   };
 }
 
-/* ── the audit log ───────────────────────────────────────────────────────── */
+export { roleMappingRow } from "./store";
 
-export type RoleMappingAuditRow = { row: string; before: unknown; after: unknown };
-
-export type RoleMappingAuditEntry = {
-  at: string;
-  actor: { kind: string; conversationId: string | null; role: string | null; via?: { deputy: string } };
-  clientRequestId: string | null;
-  revisionBefore: string;
-  revisionAfter: string;
-  rows: RoleMappingAuditRow[];
-};
-
-/** Append-only, one JSON object per line, beside role-presets.json. */
-export const roleMappingAuditFile = () => statePath("role-presets-audit.jsonl");
-
-export function appendRoleMappingAudit(entry: RoleMappingAuditEntry): void {
-  const file = roleMappingAuditFile();
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, JSON.stringify(entry) + "\n", "utf8");
-}
-
-const SHIPPED_TEXT = "shipped";
-const OVERRIDDEN_TEXT = "override";
-
-/** The mapping rows whose runtime differs between two merged registries, each
-    with both sides. A prompt scaffold row records only whether the shipped text
-    is in force, since the text itself is not writable over this surface. */
-export function changedMappingRows(before: readonly RoleDefinition[], after: readonly RoleDefinition[]): RoleMappingAuditRow[] {
-  const rows: RoleMappingAuditRow[] = [];
-  const differs = (left: unknown, right: unknown) => JSON.stringify(left) !== JSON.stringify(right);
-  for (const next of after) {
-    const previous = before.find((role) => role.id === next.id);
-    if (!previous) continue;
-    if (differs(previous.config, next.config)) rows.push({ row: next.id, before: previous.config, after: next.config });
-    for (const key of Object.keys(next.variants ?? {}) as RoleVariantId[]) {
-      if (differs(previous.variants?.[key], next.variants?.[key])) {
-        rows.push({ row: `${next.id}:${key}`, before: previous.variants?.[key] ?? null, after: next.variants?.[key] ?? null });
-      }
-    }
-    if (previous.promptScaffold !== next.promptScaffold) {
-      const shipped = ROLE_DEFAULTS.find((role) => role.id === next.id)!.promptScaffold;
-      rows.push({
-        row: `${next.id}:promptScaffold`,
-        before: previous.promptScaffold === shipped ? SHIPPED_TEXT : OVERRIDDEN_TEXT,
-        after: next.promptScaffold === shipped ? SHIPPED_TEXT : OVERRIDDEN_TEXT,
-      });
-    }
-  }
-  return rows;
-}
+/* The audit log lives with the store, which appends to it for every writer
+   (./audit.ts); the MCP surface names the same pieces from here. */
+export {
+  appendRoleMappingAudit,
+  changedMappingRows,
+  roleMappingAuditFile,
+  type RoleMappingAuditEntry,
+  type RoleMappingAuditRow,
+} from "./audit";

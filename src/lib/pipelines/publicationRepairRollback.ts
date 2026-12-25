@@ -9,6 +9,21 @@ import { CONTROLLER_ARTIFACT_PATHSPECS } from "./controllerArtifacts";
 
 type Repair = NonNullable<PipelineStageAttempt["publicationRepair"]>;
 
+/** Named by the commit it keeps, like the worktree backup refs: a later
+ * commit of the same repair gets its own ref and never replaces this one. */
+export function retainedPublicationRepairRef(pipelineId: string, sha: string): string {
+  return `refs/delegatus/publication-repairs/${pipelineId}/${sha}`;
+}
+
+/** Idempotent, so a controller that stopped between the ref and its lane
+ * checkpoint writes the same ref again. */
+export async function retainPublicationRepairHead(pipeline: Pipeline, sha: string, exec: ExecPort): Promise<boolean> {
+  const ref = retainedPublicationRepairRef(pipeline.id, sha);
+  await exec("git", ["update-ref", "--no-deref", ref, sha], pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+  const result = await exec("git", ["rev-parse", "--verify", "--quiet", ref], pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+  return result.code === 0 && result.stdout.trim() === sha;
+}
+
 // The child verifies the last snapshot after the executor's own awaited fences.
 // Synchronous metadata checks and Git writes stay outside the Viewer event loop.
 const WRITE_GUARD = `
@@ -221,6 +236,9 @@ export async function restoreRejectedPublicationRepair(
         && await restoredSubset(rollback.tree, current.tree, rollback.afterTree);
       if (!original && !restored && !partial) return preserve;
       if (expectedHead !== baseline.sha) {
+        // The branch is about to leave this commit, so another ref keeps it.
+        if (!await retainPublicationRepairHead(pipeline, expectedHead!, exec)) return preserve;
+        await assertIdle();
         // The intent survives a restart on either side of this ref write.
         // Its child rechecks head, branch, index and files after all awaits.
         await git(["update-ref", "--no-deref", `refs/heads/${baseline.branch}`, baseline.sha, expectedHead!]);

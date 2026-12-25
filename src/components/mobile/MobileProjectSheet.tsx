@@ -1,10 +1,12 @@
 "use client";
 
-import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MoreHorizontal, TriangleAlert, X } from "lucide-react";
+import { Archive, Check, ChevronRight, Crown, Folder, FolderPlus, Hand, Layers, Loader2, MessageSquarePlus, MoreHorizontal, TriangleAlert, X } from "lucide-react";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from "react";
 
+import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { Badge } from "@/components/ui/Badge";
 import type { CreateProjectOutcome, CreateProjectRequestOptions } from "@/hooks/useProjectCuration";
+import { projectNamesakePlaces } from "@/lib/displayNames";
 import { useLocale } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 import type { Pipeline } from "@/lib/pipelines/types";
@@ -20,7 +22,11 @@ import { buildProjectSummaries, OVERVIEW, partitionCrownedSummaries, projectKey,
 import { MobileWorkspaceSwitch, WorkspaceDot, workspaceErrorText, type WorkspaceCounts, type WorkspaceRailState } from "../team/WorkspaceSwitch";
 import { groupAll, workspaceScope } from "../team/workspaceFilter";
 import { workingAgentCounts } from "../workingAgents";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { ResourcesFooter } from "../ResourcesFooter";
+import type { RailSystemRows } from "../legatus/railSystem";
+import { SeatTickDot } from "../orchestrator/SeatTickBody";
+import { NeedsMark } from "../ProjectRail";
 import { BoardRowsSkeleton } from "../skeletons";
 import { fmtAge } from "../utils";
 import { MobileSheet, MobileSheetDivider, MobileSheetRow, MobileSheetSection } from "./MobileSheet";
@@ -70,6 +76,8 @@ export interface MobileProjectSheetProps {
   onToggleCrown?: (project: string, crowned: boolean) => void;
   /** Each project's folder, beside the catalog's own, for Rename. */
   projectCwds?: Readonly<Record<string, string>>;
+  /** The system group after Overview: Legatus and New agent. */
+  system?: RailSystemRows;
 }
 
 /** A press held for half a second (or the browser's own long press, which arrives as contextmenu) opens a row's menu; the click it ends in does nothing else. */
@@ -121,10 +129,14 @@ export function MobileProjectSheet({
   actions,
   onToggleCrown,
   projectCwds,
+  system,
 }: MobileProjectSheetProps) {
   const { t } = useLocale();
+  /* The Legatus screen stands where the Overview is drawn; while it is up, Overview is not the page. */
+  const overviewShown = selected === OVERVIEW && !system?.legatusSelected;
   const summaries = useMemo(
-    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now)),
+    () => buildProjectSummaries(files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts, workingAgentCounts(files, now))
+      .filter(({ project }) => !isLegatusProject(project)),
     [files, now, workflows, projectCatalog, pipelines, projectDisplayNames, needsYouCounts],
   );
   /* A chosen workspace narrows the list before the crowned, rest and archive
@@ -183,6 +195,7 @@ export function MobileProjectSheet({
     for (const [project, cwd] of Object.entries(projectCwds ?? {})) if (!known.has(project)) known.set(project, cwd);
     return known;
   }, [projectCatalog, projectCwds]);
+  const places = useMemo(() => projectNamesakePlaces(summaries, roots), [summaries, roots]);
   const menuSummary = menuFor ? summaries.find((summary) => summary.project === menuFor) ?? null : null;
   /* The long-press hint, once per browser: read when the list first opens, remembered at once. */
   const [hint, setHint] = useState(false);
@@ -204,6 +217,8 @@ export function MobileProjectSheet({
 
   const row = (summary: ProjectSummary, quiet = false) => {
     const current = summary.project === selected;
+    const place = places.get(summary.project);
+    const spokenName = place ? `${summary.displayName}, ${place}` : summary.displayName;
     const isCrowned = crownedProjects.has(summary.project);
     /* The open project's ⋯ stands on its row, in its check's place: a phone has no hover to show it later. */
     const door = canMenu && current;
@@ -211,9 +226,15 @@ export function MobileProjectSheet({
       <MobileSheetRow
         key={summary.project}
         icon={isCrowned ? <Crown className="h-[18px] w-[18px] fill-crown text-crown" aria-hidden /> : <Folder className="h-[18px] w-[18px]" aria-hidden />}
-        label={summary.displayName}
+        label={place ? (
+          /* Another project has this name (#37): the second line is the part of the path that tells them apart, whole. */
+          <span className="flex min-w-0 flex-col py-1.5">
+            <span className="truncate">{summary.displayName}</span>
+            <span data-mobile2-project-place="" className="whitespace-normal break-words text-label font-medium text-muted">{place}</span>
+          </span>
+        ) : summary.displayName}
         selected={current}
-        ariaLabel={t("mobile2.projects.select", { name: summary.displayName })}
+        ariaLabel={t("mobile2.projects.select", { name: spokenName })}
         attrs={{ "data-mobile2-project": summary.project, "data-mobile2-quiet": quiet ? "1" : undefined }}
         trailing={
           <>
@@ -240,7 +261,7 @@ export function MobileProjectSheet({
         onSelect={() => onSelect(summary.project)}
       />
     );
-    const label = t("rail.row.actions", { name: summary.displayName });
+    const label = t("rail.row.actions", { name: spokenName });
     return (
       <div key={summary.project} data-mobile2-project-row={summary.project}>
         <div className="relative">
@@ -294,13 +315,17 @@ export function MobileProjectSheet({
 
   return (
     /* The phone has no rail, so the rail's resources block rides at the foot of
-       the sheet that stands in for it: memory pressure, the agent hosts and
-       what Delegatus itself holds stay one tap away (#1817). */
+       the sheet that stands in for it, folded to one line so the list has the
+       sheet: memory pressure, the agent hosts and what Delegatus itself holds
+       open from that line (#1817). It stands flush under the list and on the
+       sheet's foot. The dividers and headings are dense, so five projects
+       stand whole on a 640 px page. */
     <MobileSheet
       name="projects"
       title={t("mobile2.projects.title")}
       onClose={onClose}
-      footer={<div className="-mx-4 min-w-0 flex-1"><ResourcesFooter /></div>}
+      tall
+      footer={<div className="-mx-4 -mb-1.5 -mt-2.5 min-w-0 flex-1"><ResourcesFooter fold /></div>}
     >
       {workspace && counts ? (
         <>
@@ -310,23 +335,47 @@ export function MobileProjectSheet({
             expanded={switchOpen}
             onToggle={() => setSwitchOpen((value) => !value)}
           />
-          <MobileSheetDivider />
+          <MobileSheetDivider dense />
         </>
       ) : null}
       <MobileSheetRow
         icon={<Layers className="h-[18px] w-[18px]" aria-hidden />}
         label={t("mobile2.projects.overview")}
-        selected={selected === OVERVIEW}
+        selected={overviewShown}
         attrs={{ "data-mobile2-project": OVERVIEW }}
         trailing={
           <>
             <span>{t("mobile2.projects.count", { count: active.length })}</span>
-            {selected === OVERVIEW ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+            {overviewShown ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
           </>
         }
         onSelect={() => onSelect(OVERVIEW)}
       />
-      <MobileSheetDivider />
+      {system ? (
+        <>
+          <MobileSheetRow
+            icon={<span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>}
+            label={t("legatus.rail.row")}
+            selected={system.legatusSelected}
+            attrs={{ "data-mobile2-legatus": "" }}
+            trailing={
+              <>
+                {system.tickTone ? <SeatTickDot tone={system.tickTone} className="h-2 w-2" /> : null}
+                <NeedsMark count={system.needs} label={t("legatus.grid.needsAria", { count: system.needs })} />
+                {system.legatusSelected ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null}
+              </>
+            }
+            onSelect={() => { system.onOpenLegatus(); onClose(); }}
+          />
+          <MobileSheetRow
+            icon={<MessageSquarePlus className="h-[18px] w-[18px] text-accent" aria-hidden />}
+            label={<span className="text-secondary">{t("legatus.rail.newAgent")}</span>}
+            attrs={{ "data-mobile2-new-agent": "" }}
+            onSelect={() => { system.onNewAgent(); onClose(); }}
+          />
+        </>
+      ) : null}
+      <MobileSheetDivider dense />
       {hint ? (
         <div data-mobile2-project-hint="" className="flex items-center gap-3 pl-4">
           <Hand className="h-[18px] w-[18px] shrink-0 text-secondary" aria-hidden />
@@ -346,7 +395,7 @@ export function MobileProjectSheet({
       {listHidden || sections ? null : crowned.map((summary) => row(summary))}
       {listHidden ? null : sections ? sections.map((section) => (
         <div key={section.workspace?.id ?? "unassigned"} data-mobile2-workspace-section={section.workspace?.id ?? "unassigned"}>
-          <MobileSheetSection count={section.rows.length}>
+          <MobileSheetSection dense count={section.rows.length}>
             {section.workspace ? <WorkspaceDot color={section.workspace.color} size={8} /> : null}
             <span className="min-w-0 truncate">{section.workspace ? section.workspace.name : t("workspaces.unassigned")}</span>
           </MobileSheetSection>
@@ -358,7 +407,7 @@ export function MobileProjectSheet({
       ) : null}
       {!loaded && !summaries.length ? <BoardRowsSkeleton variant="list" rows={4} className="flex-none" /> : null}
       {catalogFailures > 0 && !summaries.length ? <div className="px-4 py-3 text-ui font-semibold text-danger">{t("catalog.unreachable")}</div> : null}
-      <MobileSheetDivider />
+      <MobileSheetDivider dense />
       {archived.length ? (
         <MobileSheetRow
           icon={<Archive className="h-[18px] w-[18px]" aria-hidden />}
@@ -404,7 +453,7 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
   const [name, setName] = useState("");
   const [existingOpen, setExistingOpen] = useState(false);
   const [root, setRoot] = useState("");
-  const { dirs, setQuery: setSuggestQuery, onQueryChange } = useDirectorySuggestions(existingOpen);
+  const { dirs, wsl, setQuery: setSuggestQuery, onQueryChange } = useDirectorySuggestions(existingOpen);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [twin, setTwin] = useState<string | null>(null);
@@ -477,10 +526,12 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
       {existingOpen && !target.member ? (
         <DirectoryPicker
           id="mobile-create-root"
+          popupRef={revealFolderPopup}
           value={root}
           dirs={dirs}
           disabled={busy}
           ariaLabel={t("rail.newProjectRoot")}
+          wsl={wsl}
           onQueryChange={onQueryChange}
           onChange={(next) => {
             setRoot(next);
@@ -517,4 +568,22 @@ function CreateProjectRows({ onCreate, onCreated }: { onCreate: CreateProject; o
       )}
     </form>
   );
+}
+
+/* The absolute popup extends past the form. Keep it inside the sheet body
+   when it opens and when directory suggestions or the footer arrive later. */
+function revealFolderPopup(popup: HTMLDivElement | null) {
+  const body = popup?.closest<HTMLElement>("[data-mobile2-sheet-body]");
+  if (!popup || !body) return;
+  const reveal = () => {
+    const bounds = body.getBoundingClientRect();
+    const box = popup.getBoundingClientRect();
+    if (box.bottom > bounds.bottom) body.scrollTop += Math.min(box.bottom - bounds.bottom, box.top - bounds.top);
+  };
+  reveal();
+  if (typeof ResizeObserver === "undefined") return;
+  const observer = new ResizeObserver(reveal);
+  observer.observe(popup);
+  observer.observe(body);
+  return () => observer.disconnect();
 }

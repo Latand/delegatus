@@ -85,7 +85,7 @@ export interface DeliveryProgressRecord {
   lastProgressAt: string;
   /** When the background settlement will end it if nothing else does. */
   deadlineAt: string | null;
-  deadlinePolicy: "settlement-window" | "in-turn-ceiling" | "turn-boundary" | null;
+  deadlinePolicy: "settlement-window" | "in-turn-ceiling" | "turn-boundary" | "failed-switch" | null;
   /** When the queue looks at it next; the watchdog runs a pass once this is overdue. */
   nextWakeAt: string | null;
   /** Set when an active phase ran past the stall bound. */
@@ -370,10 +370,16 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
   deadline(operationId: string, deadlineAt: string | null, policy: DeliveryProgressRecord["deadlinePolicy"]): void {
     const current = this.record(operationId);
     if (!current || current.terminal || (current.deadlineAt === deadlineAt && current.deadlinePolicy === policy)) return;
-    // A delayed admission/checkpoint cannot erase a later live-turn observation.
-    // Explicit workflow cutoffs are enforced independently by settlement.
-    if (current.deadlinePolicy === "turn-boundary" && current.deadlineAt && deadlineAt
-      && Date.parse(current.deadlineAt) > Date.parse(deadlineAt)) return;
+    // A live turn can extend an ordinary wait. A failed switch has its own
+    // fixed bound from admission and remains authoritative across retries.
+    if (current.deadlinePolicy === "failed-switch" && policy !== "failed-switch") return;
+    /* A renewed boundary stands until it passes. The in-turn ceiling falls
+       later, but it lasts only while a look sees the turn: written over the
+       boundary it left nothing once the turn ended, and the settlement sweep
+       closed the message before the queue could hand it over. */
+    const boundary = current.deadlinePolicy === "turn-boundary" && current.deadlineAt ? Date.parse(current.deadlineAt) : null;
+    if (policy !== "failed-switch" && boundary !== null && deadlineAt
+      && (boundary > Date.parse(deadlineAt) || (policy !== "turn-boundary" && boundary > this.now()))) return;
     this.put({ ...current, deadlineAt, deadlinePolicy: policy, updatedAt: new Date(this.now()).toISOString() });
   }
 

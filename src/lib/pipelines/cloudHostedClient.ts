@@ -3,21 +3,24 @@ import { effortScale } from "@/lib/agent/efforts";
 import { setTimeout as delay } from "node:timers/promises";
 import { cloudInputTurn, splitCloudInput } from "./cloudStageInput";
 import { spawn } from "node:child_process";
+import { gunzipSync } from "node:zlib";
 import { createHash, randomUUID } from "node:crypto";
 import { createInterface } from "node:readline";
 import WebSocket from "ws";
-import { HostedCloudError, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedRegistryConnectRefusal, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText,
+import { HostedCloudError, HostedHeadChanged, HostedSessionTimeout, HostedRpcRefusal, HostedEnvironmentOffline, HostedLoginChanged, HostedRateLimit, HostedRegistryConnectRefusal, HostedReplyTooLarge, hostedHttpFailure, hostedNetworkFailure, hostedPreparationFailure, hostedRpcFailure, scrubCloudText, cloudDiagnosticText, withoutSecrets,
   type HostedCloudFailure } from "./cloudHostedErrors";
 import { codexAccountBinary } from "@/lib/accounts/codexAppServer";
 import { signalDetachedProcessGroup } from "@/lib/processGroup";
 import { withoutUnsupportedApiCredentials } from "@/lib/environmentIsolation";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import { demandCloudEnvironment } from "@/lib/projects/cloudEnvironmentDemand";
-import { CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess } from "./cloudStage";
+import { CLOUD_SAVE_COMMAND_MS, CLOUD_SAVE_STEP_MS, CLOUD_STAGE_TIMEOUT_MS, validCloudThreadReference, type CloudStageClient, type CloudTaskAccess, type CloudTranscriptPage } from "./cloudStage";
 
 // Desktop app protocol, verified against the hosted service; not a public API.
 const ENDPOINT = "https://codex-cloud-backend.chatgpt.com";
 const MAX_FRAME = 16 * 1024 * 1024;
+/** Diff bytes per container read: 8,000 base64 characters, inside the 8,192 output cap. */
+export const DIFF_CHUNK_BYTES = 6000;
 type Row = Record<string, unknown>;
 type Auth = { token: string; account?: string };
 export function hostedCloudPrincipal(auth: Auth): string {
@@ -41,6 +44,8 @@ export type HostedCloudDependencies = {
   uuid: () => string;
   /** Abortable startup waits; injected by provider fakes. */
   waitForEnvironment?: (signal: AbortSignal) => Promise<void>;
+  /** The export's per-step deadline; provider fakes shorten it. */
+  exportStepMs?: number;
 };
 const row = (value: unknown): Row => value && typeof value === "object" && !Array.isArray(value) ? value as Row : {};
 
@@ -102,7 +107,7 @@ async function catalogue(url: string, auth: Auth, scope: HostedCloudGuard, depen
   if (!response.ok) {
     try { await response.body?.cancel(); } catch { /* The HTTP refusal is already decisive. */ }
     if (response.status === 404) throw new CloudEnvironmentMissingError();
-    throw hostedHttpFailure(response.status);
+    throw hostedHttpFailure(response.status, response.headers.get("retry-after"));
   }
   let detail: Row;
   try { detail = await configuration(response); }
@@ -183,7 +188,8 @@ export class HostedConnection {
   private rerouted = false;
   private failure: HostedCloudError | undefined;
   constructor(private ws: WebSocket, private input: HostedCloudGuard, private secrets: readonly (string | undefined)[] = []) {
-    ws.on("error", () => this.fail("socket error", "unavailable"));
+    // A frame past `maxPayload` ends the socket here, before any message event.
+    ws.on("error", (error?: NodeJS.ErrnoException) => this.fail(error?.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH" ? new HostedReplyTooLarge("Codex Cloud") : "socket error", "unavailable"));
     ws.on("close", () => this.fail("socket closed", "unavailable"));
     ws.on("message", bytes => {
       const data = Array.isArray(bytes) ? Buffer.concat(bytes) : Buffer.from(bytes as ArrayBuffer);
@@ -240,7 +246,7 @@ export class HostedConnection {
       const stopped = () => finish(new HostedCloudError("Codex Cloud handshake stopped", "invalid"));
       const refused = (_request: unknown, response: import("node:http").IncomingMessage) => {
         // Preserve the HTTP cause before termination emits socket error/close.
-        finish(hostedHttpFailure(response.statusCode ?? 0));
+        finish(hostedHttpFailure(response.statusCode ?? 0, response.headers["retry-after"]));
         response.resume(); this.ws.terminate();
       };
       this.ws.once("open", opened); this.ws.once("error", failed); this.ws.once("close", closed);
@@ -330,23 +336,34 @@ export async function openHostedCloudSession(input: HostedCloudGuard & { account
     client = new HostedConnection(dependencies.socket(auth), scope, [auth.token, auth.account]);
     await client.open();
     guard(scope);
-    return { client, auth, scope, close };
+    // A transfer that keeps arriving restarts the deadline; a stalled one still ends.
+    return { client, auth, scope, close, progress: () => { timer.refresh(); } };
   } catch (error) { close(); throw scope.signal.reason instanceof HostedSessionTimeout ? scope.signal.reason : error; }
+}
+
+/** A transcript continuation names its turn, so paging crosses from one turn to the one before it. */
+function transcriptPosition(before: string): [string, string | null] {
+  let value: unknown;
+  try { value = JSON.parse(before); } catch { value = null; }
+  requireCloud(Array.isArray(value) && value.length === 2 && typeof value[0] === "string" && /^[A-Za-z0-9_-]{1,160}$/.test(value[0])
+    && (value[1] === null || typeof value[1] === "string" && value[1].length > 0), "transcript position invalid");
+  return [value[0], value[1]];
 }
 
 /** Each controller job owns one bounded socket. There is no credential/session cache. */
 export function createHostedCloudStageClient(dependencies: HostedCloudDependencies = hostedCloudDependencies): CloudStageClient {
-  async function using<T>(input: HostedCloudGuard & { account: AccountContext }, run: (client: HostedConnection, auth: Auth, scope: HostedCloudGuard) => Promise<T>, receipt = false, timeoutMs = 30_000): Promise<T> {
+  async function using<T>(input: HostedCloudGuard & { account: AccountContext }, run: (client: HostedConnection, auth: Auth, scope: HostedCloudGuard, progress: () => void) => Promise<T>, receipt = false, timeoutMs = 30_000): Promise<T> {
     let session: Awaited<ReturnType<typeof openHostedCloudSession>> | undefined;
     try {
       session = await openHostedCloudSession(input, timeoutMs, dependencies);
-      const result = await run(session.client, session.auth, session.scope);
+      const result = await run(session.client, session.auth, session.scope, session.progress);
       if (!receipt) guard(session.scope);
       return result;
     } catch (error) {
       if (input.signal.aborted || session?.scope.signal.aborted) throw new HostedCloudError("Codex Cloud operation timed out", "unavailable");
       // Provider codes and scrubbed messages were already reduced to their record.
-      if (error instanceof HostedCloudError && error.diagnostic) throw error;
+      // A session deadline keeps its type, so a held task's read is retried.
+      if (error instanceof HostedSessionTimeout || error instanceof HostedCloudError && error.diagnostic) throw error;
       // Never forward dependency errors, URLs, auth stderr or raw RPC payloads.
       const message = error instanceof Error && /^Codex Cloud [A-Za-z0-9 ()/-]+$/.test(error.message)
         ? error.message : "Codex Cloud transport failed";
@@ -354,9 +371,9 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       throw new Error(message);
     } finally { session?.close(); }
   }
-  async function execute(client: HostedConnection, environment: Row, script: string, processId = dependencies.uuid()) {
+  async function execute(client: HostedConnection, environment: Row, script: string, processId = dependencies.uuid(), timeoutMs = 15_000) {
     return client.rpc("command/exec", { environmentId: text(environment.environmentId, "environment instance missing"),
-      processId, command: ["sh", "-lc", script], cwd: text(environment.cwd, "environment cwd missing"), outputBytesCap: 8192, timeoutMs: 15_000 });
+      processId, command: ["sh", "-lc", script], cwd: text(environment.cwd, "environment cwd missing"), outputBytesCap: 8192, timeoutMs });
   }
   async function connectAndExecute(client: HostedConnection, environment: Row, script: string, scope: HostedCloudGuard) {
     // This exact registry-offline refusal proves no command was dispatched.
@@ -375,8 +392,10 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       }
     }
   }
-  async function command(client: HostedConnection, environment: Row, script: string) {
-    const result = await execute(client, environment, script);
+  async function command(client: HostedConnection, environment: Row, script: string, timeoutMs?: number) {
+    const result = await execute(client, environment, script, undefined, timeoutMs);
+    // 124 is the provider's own command deadline: the container answered and may finish next time.
+    if (result.exitCode === 124) throw new HostedCloudError("Codex Cloud environment command timed out", "unavailable");
     requireCloud(result.exitCode === 0 && typeof result.stdout === "string", "environment command failed");
     return result.stdout;
   }
@@ -408,6 +427,22 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       cursor = turns.nextCursor;
     }
     throw new Error("Codex Cloud recorded turn not found");
+  }
+  /** The turn recorded before `turnId`, so a transcript reads past the turn it opened on. */
+  async function earlierTurn(client: HostedConnection, threadId: string, turnId: string): Promise<string | null> {
+    let cursor: unknown, found = false;
+    for (let page = 0; page < 100; page++) {
+      const turns = await client.rpc("thread/turns/list", { threadId, itemsView: "notLoaded", limit: 20, sortDirection: "desc", ...(cursor ? { cursor } : {}) });
+      requireCloud(Array.isArray(turns.data), "turn list changed");
+      for (const turn of turns.data.map(row)) {
+        if (found) return text(turn.id, "turn id missing");
+        found = turn.id === turnId;
+      }
+      if (!turns.nextCursor) return null;
+      requireCloud(JSON.stringify(cursor) !== JSON.stringify(turns.nextCursor), "turn cursor repeated");
+      cursor = turns.nextCursor;
+    }
+    return null;
   }
   return {
     prepareEnvironment: async input => {
@@ -528,8 +563,15 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
     readFinalMessage: input => using(input, async (client, auth) => {
       const { threadId, turn, model, environment } = await status(client, input);
       requireCloud(turn.status === "completed" && turn.error == null, "turn is not completed");
-      const head = await command(client, environment, `git rev-parse HEAD`);
-      requireCloud(head.trim() === input.headSha, "reviewed head changed");
+      // The thread record answers without the hosted container; only this head
+      // check needs it. A container the provider reports offline cannot have
+      // moved the head, so the message is still read from the record.
+      try {
+        const head = await command(client, environment, `git rev-parse HEAD`);
+        requireCloud(head.trim() === input.headSha, "reviewed head changed");
+      } catch (error) {
+        if (!(error instanceof HostedEnvironmentOffline)) throw error;
+      }
       let cursor: unknown, message = "", size = 0;
       for (let page = 0; page < 100; page++) {
         const items = await client.rpc("thread/items/list", { threadId, turnId: turn.id, limit: 100, sortDirection: "asc", ...(cursor ? { cursor } : {}) });
@@ -547,30 +589,78 @@ export function createHostedCloudStageClient(dependencies: HostedCloudDependenci
       }
       throw new Error("Codex Cloud item pagination limit");
     }),
+    // Reads only: the thread, its turn list and one item page. A running turn
+    // is never resumed, steered or given a command for a person who watches it.
+    readTranscript: input => using<CloudTranscriptPage>(input, async (client, auth) => {
+      if (input.environmentPrincipal && input.environmentPrincipal !== hostedCloudPrincipal(auth)) throw new HostedLoginChanged("Codex Cloud");
+      const { threadId, turn } = await status(client, input);
+      const [turnId, cursor] = input.before ? transcriptPosition(input.before) : [text(turn.id, "turn id missing"), null];
+      const items = await client.rpc("thread/items/list", { threadId, turnId, limit: Math.min(100, input.limit), sortDirection: "desc", ...(cursor ? { cursor } : {}) });
+      requireCloud(Array.isArray(items.data), "item list changed");
+      requireCloud(!items.nextCursor || typeof items.nextCursor === "string" && items.nextCursor !== cursor, "item cursor repeated");
+      const time = (value: unknown) => typeof value === "number" && Number.isFinite(value) && Math.abs(value) < 8.64e15 ? new Date(value).toISOString() : null;
+      const entries = items.data.map(row).map(entry => {
+        requireCloud(entry.turnId === turnId, "item belongs to another turn");
+        const item = row(entry.item), started = time(entry.startedAtMs), completed = time(entry.completedAtMs);
+        // Item ids are only known to be unique within a turn, and an item without one is told apart by its content.
+        const id = typeof item.id === "string" && item.id ? item.id : createHash("sha256").update(JSON.stringify(item)).digest("hex").slice(0, 32);
+        return { id: `${turnId}:${id}`, at: started ?? completed, endedAt: completed, payload: item };
+      });
+      const older = items.nextCursor ? null : await earlierTurn(client, threadId, turnId);
+      return { entries, before: items.nextCursor ? JSON.stringify([turnId, items.nextCursor]) : older ? JSON.stringify([older, null]) : null,
+        scrub: value => withoutSecrets(value, [auth.token, auth.account]) };
+    }).catch(error => {
+      // The engine reads such a refusal by its kind; a window has to rest the account.
+      throw error instanceof HostedRpcRefusal && error.throttle ? new HostedRateLimit(error.message, error.category, error.throttle.retryAfterMs) : error;
+    }),
     // Export all changed paths, including new files. The lane owns the commit.
-    readDiff: input => using(input, async (client, auth) => {
+    // A failed or interrupted turn is over too, and its edits exist only here.
+    // The patch is compressed in the container: each read costs a round trip.
+    readDiff: input => using(input, async (client, auth, _scope, progress) => {
       const { turn, environment } = await status(client, input);
-      requireCloud(turn.status === "completed" && turn.error == null, "turn is not completed");
+      requireCloud(turn.status === "completed" && turn.error == null || turn.status === "failed" || turn.status === "interrupted", "turn is not completed");
       const snapshot = `delegatus-review-${input.thread!.turnId}.patch`;
-      const script = `import hashlib,json,pathlib,subprocess\np=pathlib.Path(subprocess.check_output(['git','rev-parse','--absolute-git-dir']).decode().strip())/${JSON.stringify(snapshot)}\nsubprocess.run(['git','add','--intent-to-add','--','.'],check=True)\nwith p.open('wb') as f: subprocess.run(['git','diff','--binary','--full-index','--no-ext-diff','--no-textconv',${JSON.stringify(input.headSha)},'--'],stdout=f,check=True)\nb=p.read_bytes()\nassert len(b)<=16777216\nprint(json.dumps({'bytes':len(b),'sha256':hashlib.sha256(b).hexdigest()}))`;
-      const manifest = row(JSON.parse(await command(client, environment, `python3 -c ${shell(script)}`)));
+      const script = `import gzip,hashlib,json,pathlib,subprocess
+def verify_head():
+ if subprocess.check_output(['git','rev-parse','HEAD']).decode().strip()!=${JSON.stringify(input.headSha)}:
+  print(json.dumps({'headChanged':True}))
+  raise SystemExit
+verify_head()
+p=pathlib.Path(subprocess.check_output(['git','rev-parse','--absolute-git-dir']).decode().strip())/${JSON.stringify(snapshot)}
+subprocess.run(['git','add','--intent-to-add','--','.'],check=True)
+with p.open('wb') as f: subprocess.run(['git','diff','--binary','--full-index','--no-ext-diff','--no-textconv',${JSON.stringify(input.headSha)},'--'],stdout=f,check=True)
+verify_head()
+b=p.read_bytes()
+assert len(b)<=16777216
+z=gzip.compress(b)
+p.write_bytes(z)
+print(json.dumps({'bytes':len(b),'packed':len(z),'sha256':hashlib.sha256(b).hexdigest()}))`;
+      const manifest = row(JSON.parse(await command(client, environment, `python3 -c ${shell(script)}`, CLOUD_SAVE_COMMAND_MS)));
+      if (manifest.headChanged === true) throw new HostedHeadChanged();
       requireCloud(Number.isSafeInteger(manifest.bytes) && Number(manifest.bytes) >= 0 && Number(manifest.bytes) <= MAX_FRAME
+        && Number.isSafeInteger(manifest.packed) && Number(manifest.packed) > 0 && Number(manifest.packed) <= MAX_FRAME + 65536
         && /^[a-f0-9]{64}$/.test(String(manifest.sha256)), "diff manifest invalid");
-      const chunks: Buffer[] = [], digest = createHash("sha256");
-      for (let offset = 0; offset < Number(manifest.bytes); offset += 3072) {
-        const count = Math.min(3072, Number(manifest.bytes) - offset);
+      progress();
+      const chunks: Buffer[] = [];
+      for (let offset = 0; offset < Number(manifest.packed); offset += DIFF_CHUNK_BYTES) {
+        const count = Math.min(DIFF_CHUNK_BYTES, Number(manifest.packed) - offset);
         const read = `import base64,pathlib,subprocess\np=pathlib.Path(subprocess.check_output(['git','rev-parse','--absolute-git-dir']).decode().strip())/${JSON.stringify(snapshot)}\nwith p.open('rb') as f:\n f.seek(${offset}); b=f.read(${count})\nprint(base64.b64encode(b).decode())`;
-        const encoded = (await command(client, environment, `python3 -c ${shell(read)}`)).trim();
+        const encoded = (await command(client, environment, `python3 -c ${shell(read)}`, CLOUD_SAVE_COMMAND_MS)).trim();
         const bytes = Buffer.from(encoded, "base64");
         requireCloud(bytes.length === count && bytes.toString("base64") === encoded, "diff chunk invalid");
-        chunks.push(bytes); digest.update(bytes);
+        chunks.push(bytes);
+        progress();
       }
-      requireCloud(digest.digest("hex") === manifest.sha256, "diff checksum mismatch");
-      const bytes = Buffer.concat(chunks), patch = bytes.toString("utf8");
+      let bytes: Buffer;
+      // The declared size bounds the expansion; one byte more than it refuses.
+      try { bytes = gunzipSync(Buffer.concat(chunks), { maxOutputLength: Number(manifest.bytes) + 1 }); }
+      catch { throw new Error("Codex Cloud diff compression invalid"); }
+      requireCloud(bytes.length === manifest.bytes && createHash("sha256").update(bytes).digest("hex") === manifest.sha256, "diff checksum mismatch");
+      const patch = bytes.toString("utf8");
       requireCloud(Buffer.from(patch, "utf8").equals(bytes), "diff text encoding invalid");
       requireCloud(!patch.includes(auth.token), "diff contains credential");
       return patch;
-    }),
+    }, false, dependencies.exportStepMs ?? CLOUD_SAVE_STEP_MS),
   };
 }
 

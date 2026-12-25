@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { NextRequest } from "next/server";
 import { sqliteRegistryFixture, registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
 import { REGISTRY_WRITER_BUSY, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { executeSpawnRequest, productionSpawnCommandDependencies } from "@/lib/agent/spawnCommand";
@@ -17,9 +18,10 @@ import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { reportSpawnHeaders } from "@/lib/telegram/reportSpawn";
 import { accountManager } from "@/lib/accounts/manager";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { runClaimedRequest } from "@/lib/externalRelay/runner";
-import { contextRequest } from "@/lib/externalRelay/request.fixture";
+import { contextRequest, relayReply } from "@/lib/externalRelay/request.fixture";
 import { clonePairing, cloneReceipt } from "@/lib/externalRelay/clone.fixture";
 import { startTestRelay } from "@/lib/externalRelay/testRelay";
 import { updateRelayStore } from "@/lib/externalRelay/store";
@@ -30,13 +32,70 @@ import { setMcpHttpDependenciesForTests } from "@/lib/mcp/http";
 import { POST as mcpPost } from "@/app/api/mcp/route";
 import { RuntimeJournal } from "@/runtime-host/journal";
 import type { RuntimeHostClient } from "./client";
-import { CodexSocketTransport } from "./codexSocketTransport";
+import { startRetainedCustodyProcess } from "./structuredSpawn.custody.fixture";
 import { spawnManagedEngine } from "./agentSignalSandbox";
-import { spawnStructuredConversation, type SpawnedStructuredHost } from "./structuredSpawn";
+import { captureStructuredSetupCleanupTree, SPAWN_NOTHING_STARTED, spawnStructuredConversation, terminalizeStaleStructuredSpawns, type SpawnedStructuredHost } from "./structuredSpawn";
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanups.splice(0).reverse()) await close(); });
 const FAILURE = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody)`;
+
+for (const withheld of [true, false]) {
+  test(`deferred setup evidence survives another writer refusal and a terminal receipt (withheld=${withheld})`, async () => {
+    const storage = sqliteRegistryFixture("deferred-setup", { sqliteWriterDeadlineMs: 100 });
+    const { registry, root } = storage;
+    const holder = registryLockHolder(storage.sqliteFilename, "deferred-setup-fixture");
+    const waiter = Bun.spawn([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+    try {
+      const { receipt } = beginLegacySpawnFixture(registry, {
+        engine: "claude", transport: "structured", cwd: root, clientAttemptId: "deferred-setup-fixture",
+      });
+      const { launchId, admissionOwner } = receipt;
+      const now = Date.parse("2026-11-13T12:00:00Z");
+      registry.beginStructuredHostSetup(launchId, admissionOwner!, now);
+      registry.recordStructuredHostSetup(launchId, admissionOwner!);
+      const identity = captureProcessIdentity(waiter.pid);
+      expect(processIdentityStatus(identity)).toBe("alive");
+      await holder.hold();
+      try {
+        expect(() => registry.recordStructuredHostSetupWaiter(launchId, admissionOwner!, identity)).toThrow(FAILURE);
+        waiter.kill("SIGKILL");
+        await waiter.exited;
+        expect(processIdentityStatus(identity)).toBe("dead");
+        await registry.retainDeferredSetupFailure(registry.spawnReceipt(launchId)!, admissionOwner!, FAILURE, {
+          refused: [{ identity, engine: false }],
+          ...(withheld ? { startWithheld: [identity] } : {}),
+        });
+        expect(await registry.reconcileDeferredSetupFailures(1, () => {})).toEqual({ examined: 1, terminalized: [] });
+        expect(registry.spawnReceipt(launchId)).toMatchObject({ state: "starting", hostSetup: { processes: [] } });
+      } finally { await holder.release(); }
+
+      // A stale-receipt pass can terminalize the launch before the handoff is replayed.
+      expect(registry.failStructuredSpawn(launchId, "fixture recovery ended the launch").claimed).toBe(true);
+      const terminal = registry.spawnReceipt(launchId)!;
+      expect(terminal.admissionOwner).toEqual(admissionOwner);
+      expect(terminal.hostSetup?.cleanupConfirmed).toBeUndefined();
+      const reap = () => terminalizeStaleStructuredSpawns(registry, null, { now: () => now, repairFailures: false });
+      expect(await reap()).toMatchObject({ examined: 1, terminalized: [] });
+      const settled = registry.spawnReceipt(launchId)!;
+      expect(settled).toMatchObject({ launchId, state: "failed", error: terminal.error, hostSetup: { processes: [identity] } });
+      expect(settled.admissionOwner).toEqual(withheld ? null : admissionOwner);
+      expect(settled.hostSetup?.cleanupConfirmed).toBe(withheld ? true : undefined);
+      if (withheld) expect(settled.hostSetup?.startWithheld).toEqual([identity]);
+      else expect(settled.hostSetup?.cleanupTreeUnverified).toBe(true);
+      expect(await reap()).toMatchObject({ examined: 0, terminalized: [] });
+      expect(registry.spawnReceipt(launchId)).toEqual(settled);
+    } finally {
+      if (waiter.exitCode === null && waiter.signalCode === null) waiter.kill("SIGKILL");
+      await waiter.exited;
+      await holder.close();
+      registry.close();
+      storage.cleanup();
+    }
+  }, 15_000);
+}
+
+type PreHostWriter = "registry.rotateSpawnCapabilityForReceipt" | "registry.setReceiptViewerMcpTransport";
 
 interface CustodyControl {
   queued: (filename: string) => Promise<void>;
@@ -45,9 +104,14 @@ interface CustodyControl {
   sleep: (ms: number, now: number) => Promise<number>;
 }
 
-async function fixture(held: "released" | "expired" | "revoked" | "owner-released" | "pipeline" | "stalled" | "repeat" | "retained" | "retained-concurrent" | "retained-expired" | "retained-revoked" | "retained-owner-released" | "native-retained" | "native-retained-expired" | "native-retained-concurrent" | "socket-retained" | "socket-retained-expired" | "native-retained-fence" | "native-retained-fence-expired" | "socket-retained-fence" | "socket-retained-fence-expired" = "released", retryMs?: number, queuedDeadlineMs?: number, control?: CustodyControl) {
+async function fixture(held: "released" | "late-release" | "expired" | "revoked" | "owner-released" | "pipeline" | "stalled" | "repeat" | "retained" | "retained-concurrent" | "retained-expired" | "retained-revoked" | "retained-owner-released" | "native-retained" | "native-retained-expired" | "native-retained-concurrent" | "socket-retained" | "socket-retained-expired" | "native-retained-fence" | "native-retained-fence-expired" | "socket-retained-fence" | "socket-retained-fence-expired" | "late-contention" | "expired-once" | "concurrent-permit" = "released", retryMs?: number, queuedDeadlineMs?: number, control?: CustodyControl, preHostWriter?: PreHostWriter) {
   const retainingFence = held.includes("-fence");
+  const observed: Array<{ starts: number; accountLock: boolean }> = [];
+  const atPermit = Promise.withResolvers<void>();
+  let permitArrivals = 0;
+  let permitRelease: Promise<void> | undefined;
   const retainingSocket = held.startsWith("socket-retained");
+  const custodyRetryLimitMs = 5_000;
   const retainingNative = held.startsWith("native-retained") || retainingSocket;
   const retaining = held.startsWith("retained") || retainingNative;
   const nativeProcesses: ReturnType<typeof captureProcessIdentity>[] = [];
@@ -64,7 +128,14 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
     for (const key of Object.keys(process.env)) if (!(key in saved)) delete process.env[key];
     Object.assign(process.env, saved);
   });
-  const storage = sqliteRegistryFixture("launch-custody");
+  let writerClockMs = 0;
+  let preHostWriterHeld = false;
+  const storage = sqliteRegistryFixture("launch-custody", preHostWriter ? {
+    // Give initial SDK admission its normal deadline. Expire the SQLite
+    // clock only while the intended writer owns the lock.
+    sqliteWriterDeadlineMs: 5_000,
+    writerClock: () => (writerClockMs += preHostWriterHeld ? 5_000 : 5),
+  } : {});
   cleanups.push(storage.cleanup);
   const { registry, root } = storage;
   // TASKS_FILE is captured when the module loads. Each registry fixture uses
@@ -78,7 +149,7 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
     LLV_RUNTIME_HOST_SOCKET: path.join(root, "unused.sock") });
   const holder = control
     ? { hold: () => control.hold(storage.sqliteFilename), release: control.release }
-    : registryLockHolder(storage.sqliteFilename);
+    : registryLockHolder(storage.sqliteFilename, preHostWriter ? "migration.stop.sweep" : "fixture.slow-writer");
   if ("close" in holder) cleanups.push(() => holder.close());
   let nativeWriter: Database | undefined;
   const releaseNativeWriter = () => {
@@ -87,23 +158,32 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
   };
   cleanups.push(releaseNativeWriter);
   if (retainingNative) {
-    const record = registry.recordStructuredHostSetup.bind(registry);
+    const recordPermit = registry.recordStructuredHostSetup.bind(registry);
+    const recordWaiter = registry.recordStructuredHostSetupWaiter.bind(registry);
     let collided = false, waiterSeen = false;
-    const records = spyOn(registry, "recordStructuredHostSetup").mockImplementation((launchId, owner, native) => {
-      if (native && !waiterSeen) {
-        nativeProcesses.push(native); waiterSeen = true;
-        cleanups.push(() => { if (processIdentityStatus(native) === "alive") process.kill(native.pid, "SIGKILL"); });
-      }
-      if (!collided && (retainingFence ? !native && waiterSeen : native)) {
+    const permits = spyOn(registry, "recordStructuredHostSetup").mockImplementation((launchId, owner, native) => {
+      if (!collided && retainingFence && !native && waiterSeen) {
         collided = true;
-        // Contend exactly at the production waiter's first PID write, after
-        // the outer pre-exec fence has passed. No engine permit exists yet.
+        // Contend at the actual permit write after the waiter was retained.
         nativeWriter = new Database(storage.sqliteFilename);
         nativeWriter.exec("BEGIN IMMEDIATE");
       }
-      return record(launchId, owner, native);
+      return recordPermit(launchId, owner, native);
     });
-    cleanups.push(() => records.mockRestore());
+    const waiters = spyOn(registry, "recordStructuredHostSetupWaiter").mockImplementation((launchId, owner, waiter) => {
+      if (!waiterSeen) {
+        nativeProcesses.push(waiter); waiterSeen = true;
+        cleanups.push(() => { if (processIdentityStatus(waiter) === "alive") process.kill(waiter.pid, "SIGKILL"); });
+      }
+      if (!collided && !retainingFence) {
+        collided = true;
+        // Refuse the production waiter's custody write before its mutation.
+        nativeWriter = new Database(storage.sqliteFilename);
+        nativeWriter.exec("BEGIN IMMEDIATE");
+      }
+      return recordWaiter(launchId, owner, waiter);
+    });
+    cleanups.push(() => { permits.mockRestore(); waiters.mockRestore(); });
   }
 
   const journal = new RuntimeJournal(path.join(root, "runtime.sqlite"), { structuredHosts: true });
@@ -127,6 +207,26 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
   let submitted: Record<string, unknown> = {};
   const submissions = new Map<string, Record<string, unknown>>();
   const spec = { engine: "claude", model: "opus", cwd: root, title: "Inspect fixture", prompt: "Inspect fixture", mcpServers: [] };
+  let preHostRefusals = 0;
+  if (preHostWriter) {
+    const write = registry.deliveryWriteOrBusy.bind(registry);
+    const admission = spyOn(registry, "deliveryWriteOrBusy").mockImplementation(async (correlation, action) => {
+      if (correlation.label !== preHostWriter || preHostRefusals) return write(correlation, action);
+      await holder.hold();
+      preHostWriterHeld = true;
+      try { return await write(correlation, action); }
+      catch (error) {
+        expect((error as Error).message).toContain(`${REGISTRY_WRITER_BUSY} (${preHostWriter}); holder=migration.stop.sweep`);
+        preHostRefusals++;
+        if (held === "revoked") authorized = false;
+        throw error;
+      } finally {
+        preHostWriterHeld = false;
+        await holder.release();
+      }
+    });
+    cleanups.push(() => admission.mockRestore());
+  }
   const launch = async (body: Record<string, unknown>, authorize?: () => void) => {
     submitted = body;
     submissions.set(String(body.clientAttemptId), body);
@@ -162,6 +262,13 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
         }, {
           now: () => clock,
           sleep: async ms => {
+            observed.push({ starts, accountLock: accountMutationHeld() });
+            if (held === "late-contention" || held === "concurrent-permit") {
+              delays.push(ms); waits++; clock += ms;
+              if (held === "late-contention") await holder.release();
+              else await (permitRelease ??= holder.release());
+              return;
+            }
             if (!retaining) {
               expect(starts).toBe(0);
               expect(sends).toBe(0);
@@ -169,7 +276,11 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
                 hostSetup: { phase: "preparing", processes: [] } });
             } else {
               expect(registry.spawnReceipt(input.receipt.launchId)).toMatchObject({ state: "starting",
-                hostSetup: retainingNative && !retainingFence ? { phase: "preparing", processes: [] } : { phase: "executing", processes: [{}] } });
+                hostSetup: retainingSocket
+                  ? retainingFence ? { phase: "preparing", processes: [{}] } : { phase: "preparing", processes: [] }
+                  : retainingNative && !retainingFence
+                    ? { phase: "executing", execPermitGranted: true, processes: [] }
+                    : { phase: "executing", execPermitGranted: true, processes: [{}] } });
             }
             delays.push(ms); waits++;
             if (control) {
@@ -183,13 +294,16 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
             if (held === "stalled") clock += 5_000;
             if (held === "revoked" || held === "retained-revoked") authorized = false;
             if (retainingNative) {
-              if (!held.endsWith("expired") || clock >= Date.parse("2026-11-13T12:00:02Z")) releaseNativeWriter();
-            } else if ((held !== "expired" && held !== "retained-expired")
-              || (retaining && clock >= Date.parse("2026-11-13T12:00:02Z"))) await holder.release();
+              if (!held.endsWith("expired") || clock >= Date.parse("2026-11-13T12:00:00Z") + custodyRetryLimitMs) releaseNativeWriter();
+            } else if (held === "late-release" ? clock >= Date.parse("2026-11-13T12:00:02.250Z")
+              : held !== "expired" && held !== "expired-once" && held !== "retained-expired"
+                || retaining && clock >= Date.parse("2026-11-13T12:00:00Z") + custodyRetryLimitMs) await holder.release();
             if (held === "retained-concurrent") custodyResolved.resolve();
             if (held === "retained-owner-released") {
+              // The releasing owner snapshots the live roots before its own stop.
+              const proof = captureStructuredSetupCleanupTree(registry.spawnReceipt(input.receipt.launchId)!.hostSetup!.processes);
               await stopFirstNative!();
-              registry.confirmStructuredHostSetupCleanup(input.receipt.launchId, input.receipt.admissionOwner!);
+              registry.confirmStructuredHostSetupCleanup(input.receipt.launchId, input.receipt.admissionOwner!, proof);
               expect(registry.releaseStartingStructuredSpawn(input.receipt.launchId, input.receipt.admissionOwner!).released).toBe(true);
             }
             if (held === "owner-released") registry.releaseStartingStructuredSpawn(input.receipt.launchId, input.receipt.admissionOwner!);
@@ -197,7 +311,11 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
           startHost: async current => {
             launchIds.push(current.receipt.launchId);
             const ordinal = ++attempts;
-            if (!retaining) await holder.hold();
+            if (held === "concurrent-permit") {
+              /* Both launches reach the exec permit while one writer holds the lock. */
+              if (++permitArrivals === 2) { await holder.hold(); atPermit.resolve(); }
+              await atPermit.promise;
+            } else if (!retaining && !preHostWriter && !(held === "expired-once" && ordinal > 1)) await holder.hold();
             let child: ChildProcessWithoutNullStreams | undefined;
             let close: (() => Promise<void>) | undefined;
             try {
@@ -207,43 +325,9 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
                 clock += 5_000;
               }
               if (retainingNative) {
-                if (retainingSocket) {
-                  const directory = fs.openSync(root, "r");
-                  cleanups.push(() => fs.closeSync(directory));
-                  // The real socket adapter needs a short Unix socket name.
-                  process.env.HOME = `/proc/${process.pid}/fd/${directory}`;
-                  const transport = await CodexSocketTransport.launch(process.execPath, ["--no-env-file", "-e", `
-                    const fs = require("node:fs");
-                    const file = process.argv.at(-1).slice("unix://".length);
-                    Bun.serve({ unix: file, fetch(req, server) { if (server.upgrade(req)) return; return new Response(); },
-                      websocket: { message() {} } });
-                    fs.chmodSync(file, 0o600);
-                    fs.appendFileSync(process.env.CUSTODY_MARKER, process.env.CUSTODY_LAUNCH + "\\n");
-                  `], { env: { ...account.env, CUSTODY_MARKER: path.join(root, "native-starts"), CUSTODY_LAUNCH: current.receipt.launchId } });
-                  child = transport as unknown as ChildProcessWithoutNullStreams;
-                  const identity = captureProcessIdentity(transport.pid);
-                  close = async () => {
-                    if (processIdentityStatus(identity) === "alive") {
-                      const ended = new Promise<void>(resolve => transport.once("exit", () => resolve()));
-                      transport.kill("SIGKILL"); await ended;
-                    }
-                    transport.disconnect();
-                    // The native exit event can precede its independent wait
-                    // owner and stderr drain. Reap both before fixture teardown.
-                    await transport.stderrDrained;
-                    const deadline = performance.now() + 3_000;
-                    while (nativeProcesses.some(process => processIdentityStatus(process) === "alive")
-                      && performance.now() < deadline) await new Promise(resolve => setTimeout(resolve, 10));
-                    expect(nativeProcesses.every(process => processIdentityStatus(process) === "dead")).toBe(true);
-                  };
-                } else {
-                  child = await spawnManagedEngine(process.execPath, ["--no-env-file", "-e",
-                    "require('node:fs').appendFileSync(process.argv.at(-2), process.argv.at(-1)+'\\n'); setInterval(() => {}, 1000)",
-                    "--", path.join(root, "native-starts"), current.receipt.launchId], { env: account.env }, null);
-                  const owned = child;
-                  const closed = new Promise<void>(resolve => owned.once("close", () => resolve()));
-                  close = async () => { if (owned.exitCode === null && owned.signalCode === null) owned.kill("SIGKILL"); await closed; };
-                }
+                ({ child, close } = await startRetainedCustodyProcess({
+                  socket: retainingSocket, root, env: account.env, launchId: current.receipt.launchId, nativeProcesses,
+                }));
                 starts++;
                 cleanups.push(close!);
                 nativeProcesses.push(captureProcessIdentity(child.pid!));
@@ -280,6 +364,11 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
             let healthRead = false;
             return { engine: "claude", identity: { sessionId },
               health: async () => {
+                if (held === "late-contention" && !healthRead) {
+                  /* The engine took longer to start than one custody wait, then meets a second brief writer. */
+                  clock += 8_000;
+                  await holder.hold();
+                }
                 if (retaining && !retainingNative && ordinal === 1 && !healthRead) {
                   await holder.hold();
                 }
@@ -306,22 +395,25 @@ async function fixture(held: "released" | "expired" | "revoked" | "owner-release
         }).finally(() => {
           // The sibling must not release the lock held across health(). That
           // lock belongs to the retry wake or the failing host's cleanup.
-          if (!retaining) return holder.release();
+          if (!retaining && held !== "concurrent-permit") return holder.release();
         });
       },
     });
     return { status: response.status, body: await response.json() as Record<string, unknown> };
   };
-  return { root, registry, launch, spec, launchIds, journal, delays, nativeProcesses, submitted: () => submitted,
+  return { observed, root, registry, launch, spec, launchIds, journal, delays, nativeProcesses, submitted: () => submitted,
     submission: (clientAttemptId: string) => submissions.get(clientAttemptId)!,
     drain: async () => { for (const work of pending.splice(0)) await work(); },
     drainConcurrent: async () => { await Promise.all(pending.splice(0).map(work => work())); },
+    preHostRefusals: () => preHostRefusals,
     counts: () => ({ attempts, starts, sends, waits }),
   };
 }
 
-for (const held of ["released", "expired"] as const) test(`owner relay launch with custody writer ${held}`, async () => {
-  const f = await fixture(held);
+for (const [held, preHostWriter] of [
+  ["released", undefined], ["expired", undefined], ["released", "registry.rotateSpawnCapabilityForReceipt"],
+] as const) test(`owner relay launch with writer ${preHostWriter ?? "spawn.setup-custody"} ${held}`, async () => {
+  const f = await fixture(held, undefined, undefined, undefined, preHostWriter);
   const delivered: string[] = [];
   const service = await startTestRelay((req, body) => {
     if (req.url!.endsWith("/send")) { delivered.push((body as { text: string }).text); return { body: cloneReceipt() }; }
@@ -351,10 +443,11 @@ for (const held of ["released", "expired"] as const) test(`owner relay launch wi
       const receipt = Object.values(f.registry.readOnlySnapshot().receipts)[0]!;
       return receipt.state === "failed"
         ? { state: "failed", failure: { kind: "launch-failed", detail: receipt.error! } }
-        : { state: "ended", finalText: "Fixture answer" };
+        : { state: "ended", finalText: relayReply("Fixture answer") };
     },
     stop: async () => {},
   } });
+  expect(f.preHostRefusals()).toBe(preHostWriter ? 1 : 0);
   expect(result?.outcome).toBe("answered");
   expect(delivered).toEqual([held === "released" ? "Fixture answer" : "Please try again."]);
   expect(f.counts().starts).toBe(held === "released" ? 1 : 0);
@@ -362,7 +455,7 @@ for (const held of ["released", "expired"] as const) test(`owner relay launch wi
   expect(Object.values(f.registry.readOnlySnapshot().receipts)).toHaveLength(1);
   expect(new Set(f.launchIds).size).toBe(1);
   const original = Object.values(f.registry.readOnlySnapshot().receipts)[0]!;
-  expect(original).toMatchObject(held === "released" ? { state: "completed" } : { state: "failed", error: FAILURE });
+  expect(original).toMatchObject(held === "released" ? { state: "completed" } : { state: "failed", error: expect.stringContaining(FAILURE) });
   // Replaying the relay claim cannot acquire another launch or send a reply twice.
   expect(await runClaimedRequest(relay, request, undefined, { leaseWorker: false })).toEqual(result);
   expect(f.counts().starts).toBe(held === "released" ? 1 : 0);
@@ -401,15 +494,18 @@ async function connect(f: Awaited<ReturnType<typeof fixture>>) {
     dispatches: () => dispatches };
 }
 
-for (const held of ["released", "expired", "revoked"] as const) test(`SDK spawn_agent with custody writer ${held}`, async () => {
-  const f = await fixture(held);
+for (const [held, preHostWriter] of [
+  ["released", undefined], ["expired", undefined], ["revoked", undefined],
+  ["released", "registry.setReceiptViewerMcpTransport"], ["revoked", "registry.setReceiptViewerMcpTransport"],
+] as const) test(`SDK spawn_agent with writer ${preHostWriter ?? "spawn.setup-custody"} ${held}`, async () => {
+  const f = await fixture(held, undefined, undefined, undefined, preHostWriter);
   const sdk = await connect(f);
   const answer = await sdk.call();
   expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
   await f.drain();
   const receipts = Object.values(f.registry.readOnlySnapshot().receipts);
   expect(receipts).toHaveLength(1);
-  expect(new Set(f.launchIds).size).toBe(1);
+  expect(new Set(f.launchIds).size).toBe(preHostWriter && held === "revoked" ? 0 : 1);
   expect(f.counts().starts).toBe(held === "released" ? 1 : 0);
   expect(f.counts().sends).toBe(held === "released" ? 1 : 0);
   if (held === "released") {
@@ -417,16 +513,32 @@ for (const held of ["released", "expired", "revoked"] as const) test(`SDK spawn_
     expect(receipts[0]!.hostSetup!.processes).toHaveLength(1);
     expect(Object.values(f.registry.readOnlySnapshot().entries)).toHaveLength(1);
   }
-  else expect(receipts[0]).toMatchObject({ state: "failed", error: held === "expired" ? FAILURE : "fixture authority revoked" });
-  if (held !== "expired") expect(f.counts().waits).toBe(1);
+  else expect(receipts[0]).toMatchObject({ state: "failed", error: held === "expired" ? expect.stringContaining(FAILURE) : "fixture authority revoked" });
+  expect(f.preHostRefusals()).toBe(preHostWriter ? 1 : 0);
+  if (held !== "expired") expect(f.counts().waits).toBe(preHostWriter ? 0 : 1);
   else {
     expect(f.counts().waits).toBeGreaterThan(1);
-    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(2_000);
+    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(5_000);
     expect(Math.max(...f.delays)).toBeLessThanOrEqual(250);
   }
   expect((await sdk.call()).isError).not.toBe(true);
   expect(sdk.dispatches()).toBe(1);
   expect(Object.values(f.registry.readOnlySnapshot().receipts)).toHaveLength(1);
+}, 30_000);
+
+test("SDK spawn_agent keeps its original key when the setup writer outlasts the short wait", async () => {
+  const f = await fixture("late-release");
+  const sdk = await connect(f);
+  expect((await sdk.call()).isError).not.toBe(true);
+  const original = Object.values(f.registry.readOnlySnapshot().receipts)[0]!;
+  await f.drain();
+  expect(f.delays.reduce((sum, delay) => sum + delay, 0)).toBeGreaterThan(2_000);
+  expect(f.counts()).toMatchObject({ attempts: 1, starts: 1, sends: 1 });
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([
+    { launchId: original.launchId, conversationId: original.conversationId, state: "completed" },
+  ]);
+  expect((await sdk.call()).isError).not.toBe(true);
+  expect(sdk.dispatches()).toBe(1);
 }, 30_000);
 
 for (const mode of ["retained-concurrent", "native-retained-concurrent"] as const)
@@ -481,11 +593,16 @@ test(`post-health custody retry preserves final refusal: ${outcome}`, async () =
   expect(receipts[0]!.hostSetup!.processes.every(process => processIdentityStatus(process) === "dead")).toBe(true);
   expect(f.journal.operationResult(`spawn_message_${receipts[0]!.launchId}`)).toBeNull();
   if (outcome === "expired") {
-    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(2_000);
-    expect(receipts[0]).toMatchObject({ state: "failed", error: FAILURE });
+    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(5_000);
+    /* Read before matching: the matcher may rewrite the field it matched. */
+    const refusal = receipts[0]!.error!;
+    expect(receipts[0]!.state).toBe("failed");
+    expect(refusal).toStartWith(`${FAILURE}; holder=`);
+    /* The engine had started, so the refusal makes no claim that it had not. */
+    expect(refusal).not.toContain(SPAWN_NOTHING_STARTED);
     expect(await replayInNewProcess(f.submitted())).toMatchObject({ starts: 0, deferred: 0,
-      body: { launchId: receipts[0]!.launchId, conversationId: receipts[0]!.conversationId, state: "failed", error: FAILURE },
-      receipts: [{ state: "failed", error: FAILURE }] });
+      body: { launchId: receipts[0]!.launchId, conversationId: receipts[0]!.conversationId, state: "failed", error: refusal },
+      receipts: [{ state: "failed", error: refusal }] });
   } else if (outcome === "revoked") expect(receipts[0]).toMatchObject({ state: "failed", error: "fixture authority revoked" });
   else expect(receipts[0]).toMatchObject({ state: "starting", admissionOwner: null });
   expect((await sdk.call()).isError).not.toBe(true);
@@ -506,6 +623,7 @@ async function assignFixtureTask(root: string) {
 for (const adapter of ["native", "socket"] as const)
 for (const boundary of ["PID", "fence"] as const)
 for (const expired of [false, true]) test.skipIf(adapter === "socket" && process.platform !== "linux")(`native PID custody retries only its write: ${adapter} ${boundary} expired=${expired}`, async () => {
+  const retryLimitMs = 5_000;
   const f = await fixture(`${adapter}-retained${boundary === "fence" ? "-fence" : ""}${expired ? "-expired" : ""}`);
   const taskId = await assignFixtureTask(f.root);
   const sdk = await connect(f);
@@ -515,7 +633,7 @@ for (const expired of [false, true]) test.skipIf(adapter === "socket" && process
   const receipts = Object.values(f.registry.readOnlySnapshot().receipts);
   expect(receipts).toHaveLength(1);
   expect(receipts[0]).toMatchObject({ launchId: original.launchId, conversationId: original.conversationId,
-    state: expired ? "failed" : "completed", error: expired ? FAILURE : null });
+    state: expired ? "failed" : "completed", error: expired ? expect.stringContaining(FAILURE) : null });
   expect(f.counts().attempts).toBe(1);
   expect(f.counts().starts).toBe(expired ? 0 : 1);
   expect(f.counts().sends).toBe(expired ? 0 : 1);
@@ -523,7 +641,9 @@ for (const expired of [false, true]) test.skipIf(adapter === "socket" && process
   if (expired) expect(fs.existsSync(path.join(f.root, "native-starts"))).toBe(false);
   else expect(fs.readFileSync(path.join(f.root, "native-starts"), "utf8")).toBe(`${original.launchId}\n`);
   if (expired) {
-    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(2_000);
+    expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(retryLimitMs);
+    expect(receipts[0]).toMatchObject({ admissionOwner: null,
+      hostSetup: { cleanupConfirmed: true, startWithheld: [f.nativeProcesses[0]], processes: [f.nativeProcesses[0]] } });
     expect(f.nativeProcesses.every(process => processIdentityStatus(process) === "dead")).toBe(true);
   } else expect(receipts[0]!.hostSetup!.processes).toHaveLength(2);
   const replay = await replayInNewProcess(f.submitted());
@@ -538,12 +658,12 @@ for (const expired of [false, true]) test.skipIf(adapter === "socket" && process
   expect(sdk.dispatches()).toBe(1);
 }, 30_000);
 
-test("a pipeline launch leaves contention to its existing durable recovery without another wait", async () => {
+test("a pipeline launch replays a briefly contended custody write without dispatching twice", async () => {
   const f = await fixture("pipeline");
   const sdk = await connect(f);
   await sdk.call(); await f.drain();
-  expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 0 });
-  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: FAILURE }]);
+  expect(f.counts()).toEqual({ attempts: 1, starts: 1, sends: 1, waits: 1 });
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "completed", error: null }]);
 });
 
 test("custody retry keeps a shorter caller budget", async () => {
@@ -552,7 +672,7 @@ test("custody retry keeps a shorter caller budget", async () => {
   await sdk.call(); await f.drain();
   expect(f.delays).toEqual([25, 15]);
   expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 2 });
-  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: FAILURE }]);
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: expect.stringContaining(FAILURE) }]);
 });
 
 test("queued recovery retries custody independently from its single runtime admission attempt", async () => {
@@ -644,7 +764,7 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   expect(pinned).toHaveLength(1);
   const launchId = pinned[0].launchId;
   const cutoff = phase === "caller" ? Date.parse(pinned[0].queuedPinnedSpawn.admissionDeadlineAt)
-    : Date.parse("2026-11-13T12:00:02Z");
+    : Date.parse("2026-11-13T12:00:00Z") + 5_000;
   if (phase === "caller") {
     expect(cutoff).toBe(Date.parse("2026-11-13T12:00:00.100Z"));
     send(0);
@@ -656,14 +776,17 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   const initial = receipts();
   expect(initial).toHaveLength(1);
   expect(initial[0]).toMatchObject({ state: "starting", hostSetup: phase === "post-health"
-    ? { phase: "executing", processes: [{}] } : { phase: "preparing", processes: [] } });
+    ? { phase: "executing", execPermitGranted: true, processes: [{}] }
+    : phase === "native-PID" ? { phase: "executing", execPermitGranted: true, processes: [] }
+      : { phase: "preparing", processes: [] } });
   if (phase === "caller" || phase === "post-health") send(0);
   const waiting = phase === "native-PID" || phase === "socket-PID" ? first : await next();
-  expect(waiting).toMatchObject({ action: "wait", ms: 25, now: cutoff - (phase === "caller" ? 100 : 2_000) });
+  expect(waiting).toMatchObject({ action: "wait", ms: 25,
+    now: cutoff - (phase === "caller" ? 100 : 5_000) });
   // The parent owns the lock and clock independently of the launch process.
   // Its wake crosses the original writer deadline without another child loop.
   const wake = cutoff + (release === "after" ? 1 : -1);
-  if (phase === "caller") expect(wake - waiting.now!).toBeLessThan(2_000);
+  if (phase === "caller") expect(wake - waiting.now!).toBeLessThan(5_000);
   expect(wake >= cutoff).toBe(release === "after");
   expect(entries()).toBe(0);
   expect(fs.existsSync(path.join(root, "native-starts"))).toBe(phase === "post-health");
@@ -678,7 +801,7 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   expect(final).toHaveLength(1);
   expect(final[0].launchId).toBe(launchId);
   const expected = release === "after"
-    ? { state: "failed", error: FAILURE, hostSetup: { processes: phase === "post-health" ? [{}] : [] } }
+    ? { state: "failed", error: expect.stringContaining(FAILURE), hostSetup: { processes: phase === "caller" ? [] : [{}] } }
     : { state: "completed", hostSetup: { processes: phase === "native-PID" || phase === "socket-PID" ? [{}, {}] : [{}] } };
   expect(final[0]).toMatchObject(expected);
   expect(result).toMatchObject({ replay: { receipts: [{ state: expected.state }] } });
@@ -686,7 +809,7 @@ for (const release of ["before", "after"] as const) test.skipIf(phase === "socke
   expect(fs.existsSync(path.join(root, "native-starts"))).toBe(release === "before" || phase === "post-health");
   expect(final[0].conversationId).toBe(pinned[0].conversationId);
   if (release === "after") {
-    expect(result).toMatchObject({ replay: { receipts: [{ error: FAILURE }] } });
+    expect(result).toMatchObject({ replay: { receipts: [{ error: expect.stringContaining(FAILURE) }] } });
     expect((result as unknown as { nativeProcesses: Parameters<typeof processIdentityStatus>[0][] })
       .nativeProcesses.every(identity => processIdentityStatus(identity) === "dead")).toBe(true);
     expect(final[0].hostSetup.cleanupConfirmed).toBe(true);
@@ -720,7 +843,7 @@ test("a delayed wake spends the original custody deadline before another write",
   await sdk.call(); await f.drain();
   expect(f.delays).toEqual([25]);
   expect(f.counts()).toEqual({ attempts: 1, starts: 0, sends: 0, waits: 1 });
-  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: FAILURE }]);
+  expect(Object.values(f.registry.readOnlySnapshot().receipts)).toMatchObject([{ state: "failed", error: expect.stringContaining(FAILURE) }]);
 });
 
 test("a completed writer wait permits a later uncontended exec check", async () => {
@@ -737,9 +860,78 @@ test("an expired launch keeps its terminal refusal when the same request returns
   const sdk = await connect(f);
   await sdk.call(); await f.drain();
   const replay = await replayInNewProcess(f.submitted());
-  expect(replay).toMatchObject({ status: 200, starts: 0, deferred: 0, receipts: [{ state: "failed", error: FAILURE }] });
+  expect(replay).toMatchObject({ status: 200, starts: 0, deferred: 0, receipts: [{ state: "failed", error: expect.stringContaining(FAILURE) }] });
   expect(replay.receipts).toHaveLength(1);
   expect(f.counts().starts).toBe(0);
+});
+
+/** The waits a launch recorded for its custody writes, as the Viewer log carries them. */
+function custodyWaitRecords() {
+  const lines: string[] = [];
+  const warn = spyOn(console, "warn").mockImplementation((line: unknown) => {
+    if (String(line).startsWith("[registry] spawn.setup-custody")) lines.push(String(line));
+  });
+  cleanups.push(() => warn.mockRestore());
+  return lines;
+}
+const states = (f: Awaited<ReturnType<typeof fixture>>) => Object.values(f.registry.readOnlySnapshot().receipts)
+  .map(row => ({ state: row.state, error: row.error }));
+
+test("each brief writer is waited out, however long the engine took to start after the first", async () => {
+  const f = await fixture("late-contention");
+  const records = custodyWaitRecords();
+  const sdk = await connect(f);
+  await sdk.call(); await f.drain();
+  expect(states(f)).toEqual([{ state: "completed", error: null }]);
+  expect(f.counts()).toEqual({ attempts: 1, starts: 1, sends: 1, waits: 2 });
+  /* The first wait preceded any native process, the second followed exec; neither held the account lock. */
+  expect(f.observed).toEqual([{ starts: 0, accountLock: false }, { starts: 1, accountLock: false }]);
+  expect(records).toHaveLength(2);
+  for (const record of records) expect(record).toMatch(/waited 25ms .* holder=fixture\.slow-writer pid=\d+/);
+});
+
+test("a writer held past the deadline before exec starts nothing, and a new request starts", async () => {
+  const f = await fixture("expired-once");
+  const records = custodyWaitRecords();
+  const sdk = await connect(f);
+  await sdk.call({ clientRequestId: "custody-first" }); await f.drain();
+  const [failed] = states(f);
+  expect(failed).toMatchObject({ state: "failed" });
+  expect(failed!.error).toStartWith(`${FAILURE}; holder=fixture.slow-writer `);
+  expect(failed!.error).toContain(SPAWN_NOTHING_STARTED);
+  expect(f.counts()).toMatchObject({ attempts: 1, starts: 0, sends: 0 });
+  expect(f.delays.reduce((sum, ms) => sum + ms, 0)).toBe(5_000);
+  expect(records).toHaveLength(1);
+  expect(records[0]).toMatch(/waited 5000ms .*wrote nothing.* holder=fixture\.slow-writer pid=\d+/);
+
+  await sdk.call({ clientRequestId: "custody-repeat" }); await f.drain();
+  expect(states(f).map(row => row.state)).toEqual(["failed", "completed"]);
+  expect(f.counts()).toMatchObject({ attempts: 2, starts: 1, sends: 1 });
+});
+
+test("two launches refused at the exec permit together both start, once each", async () => {
+  const f = await fixture("concurrent-permit");
+  const sdk = await connect(f);
+  await sdk.call({ clientRequestId: "custody-first" });
+  await sdk.call({ clientRequestId: "custody-second" });
+  await f.drainConcurrent();
+  expect(states(f)).toEqual([{ state: "completed", error: null }, { state: "completed", error: null }]);
+  expect(f.counts()).toMatchObject({ attempts: 2, starts: 2, sends: 2 });
+  expect(f.counts().waits).toBeGreaterThanOrEqual(2);
+});
+
+test("a custody write refused for any reason but a busy writer fails at once", async () => {
+  const f = await fixture("released");
+  const write = spyOn(f.registry, "recordStructuredHostSetup").mockImplementation(() => {
+    throw new Error("structured setup custody changed");
+  });
+  cleanups.push(() => write.mockRestore());
+  const sdk = await connect(f);
+  await sdk.call(); await f.drain();
+  expect(states(f)).toEqual([{ state: "failed", error: "structured setup custody changed" }]);
+  expect(f.delays).toEqual([]);
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(f.counts()).toMatchObject({ attempts: 1, starts: 0, sends: 0 });
 });
 
 async function replayInNewProcess(body: Record<string, unknown>) {

@@ -1,12 +1,15 @@
+import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
+import { proveSetupExit, validSetupScope, type SetupExitProof, type SetupScope } from "./setupTreeProof";
 import { incomingDeliveryOutcome, normalizeIncomingDeliveryHealth, type IncomingDeliveryHealth } from "@/lib/runtime/incomingDeliveryHealth";
 import { invalidateAgentState } from "@/lib/agentState/invalidation";
-import type { AgentProjection, AgentStateJournal, AgentStateMetrics } from "@/lib/agentState/model";
-import { validNativePromptAnchor } from "@/lib/agentState/model";
-import { normalizeAgentStateRows } from "@/lib/agentState/store";
+import type { AgentProjection, AgentStateJournal, AgentStateMetrics, AgentStateMetricsRow } from "@/lib/agentState/model";
+import { agentStateMetricsForStorage, emptyAgentStateMetrics, validNativePromptAnchor } from "@/lib/agentState/model";
+import { copyAgentStateRow, normalizeAgentStateMetrics, normalizeAgentStateRows } from "@/lib/agentState/store";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation } from "@/lib/runtime/engineHost";
 import { recordedAgentScope, recordedScopeProcess, normalizeAgentScope, sameAgentScope, type AgentScopeIdentity } from "@/lib/runtime/agentScope";
 import { registryWriterDetail } from "./registryWriter";
+import { STRUCTURED_CLAIM_PREFIX, structuredClaimIdentity } from "./structuredClaimIdentity";
 import { normalizeCleanerSandboxObservation, type CleanerSandboxObservation } from "./cleanerLaunchPolicy";
 import { assertMemberLaunchAllowed, memberLaunchRevocationId } from "@/lib/team/memberLaunchAuthority";
 import { worktreeProtection, type WorktreeProtection } from "./worktreeProtection";
@@ -16,6 +19,7 @@ import { hostExitWriterPending, readHostExit, reclaimHostExit, type HostExitReco
 import { StateLockDeferredError, stateLockAttempt, stateLockDeferral, waitForStateLock } from "@/lib/state/lockWait";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { performanceSpans } from "@/lib/performanceSpans";
+import { recordRetirementSample, RETIREMENT_CYCLE_BATCHES } from "./registryArchiveRetirement";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
 import { normalizeHostMemory, type HostMemoryState } from "@/lib/runtime/agentMemoryState";
 import { structuredSetupStartedAt } from "@/lib/runtime/admissionBudget";
@@ -31,22 +35,27 @@ import { statePath } from "@/lib/configDir";
 import { stagedLaunchRecovery } from "@/lib/runtime/stagedRecovery";
 import { deepFreeze } from "@/lib/deepFreeze";
 import { assertNotOperatorStateUnderTest, assertStateStartupMutation, mayRunStateStartupMutation, MCP_PROBE_READ_ONLY_ENV } from "@/lib/stateOwnership";
-import { hotStateWriterRevision } from "@/lib/state/hotStateAuthority";
+import { hotStateWriterRevision, withHotStateAuthorityAttempt } from "@/lib/state/hotStateAuthority";
+import { writeJsonDurablyIfCurrent } from "@/lib/state/durableJson";
 import { assertStateMutationAllowed, stateMutationActivationOpen } from "@/lib/state/stateMutationBarrier";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import {
+  bootEpochProvesExit,
   captureProcessIdentity,
   processIdentityMayOwn,
   processIdentityStatus,
   sameRecordedProcessIdentity,
+  systemBootEpoch,
   type ProcessIdentity,
 } from "@/lib/processIdentity";
+import { procBackend } from "@/lib/proc";
 import { durableSemanticTitle, firstMeaningfulPromptLine, SPAWN_TITLE_REQUIRED_ERROR } from "@/lib/title";
 import { ACCOUNT_MUTATION_ADMISSION_WAIT_MS, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { readRetiredAccountIds, retiredAccountIds } from "@/lib/accounts/accountsStore";
 import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
+import type { CarrierSource } from "@/lib/accounts/projectAccountsView";
 import { accountProjectBindings, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { admitAutomaticAccountTarget, placedAccountHolds } from "@/lib/accounts/projectSelection";
 import {
@@ -91,7 +100,10 @@ import {
   type IdentityWaveSeat,
 } from "./identityWaveMigration";
 import { mcpServersForStoredSession, reboundAssembledMcpGrants, reboundEntryMcpGrant, reboundStoredMcpGrants, storedTelegramSeatGrantFor, type McpGrantPolicy } from "./mcpAllowlist";
-import { accountHasLiveSessions, liveAccountConversationIds, staleUndeliverableHeldDeliveryIds, type AccountLivenessOptions } from "./accountLiveness";
+import {
+  accountHasLiveSessions, conversationIsLive, entryIsLive, liveAccountConversationIds, livenessProbe, receiptIsLive,
+  staleUndeliverableHeldDeliveryIds, uncertainDeliveryPastGrace, type AccountLivenessOptions,
+} from "./accountLiveness";
 import { loadSpawnNestingPolicy } from "./nestingPolicy";
 import {
   SpawnAdmissionError,
@@ -118,32 +130,44 @@ import {
   type RegistryBackendResolution,
 } from "./registryBackendIdentity";
 import {
+  ANTIGRAVITY_AGENT_STATES_ACCESS,
+  ANTIGRAVITY_JSON_STATES,
+  antigravityStatesHandleForRecord,
+  registryConversationForStorage,
+  registryEntryForStorage,
+  type AntigravityAgentStatesMutable,
+  type AntigravityAgentStatesView,
   SqliteAgentRegistryStore,
   registryCollectionPage, type RowCollection,
-  registryRowsMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex,
+  registryRowKeys, registryRowsMatching, registryHotKeysMatching, registryKeysMatching, registryKeysMatchingBounded, registryOpenDeliveryKeys, registryHasDeliveryPredecessor, registryHasLookupIndex, registryConversationsForPath, registryHasPathIndex, registryKeysMentioning,
   registryConversationsForEntryKey, registryConversationKeysForEntryKey, registryHasEntryKeyIndex,
-  sqliteRegistryStoreImported, registryLivenessRows, registryRowProjection,
-  type RegistryDeliveryCompactionChanges, type RegistryRowProjector,
+  sqliteRegistryStoreImported, registryLivenessRows, hotRegistryRows, type StartupFallbackSweep, type SpawnMarkerBackup, SpawnMarkerBackupChangedError,
+  type RegistryDeliveryCompactionChanges,
+  type RegistrySnapshotPreparationOptions, type NativeCallerArtifactPreparationOptions,
   type SqliteRegistryReplacement,
   type SqliteRegistrySnapshot,
 } from "./sqliteRegistryStore";
 import { structuredTerminationDecision } from "./structuredTerminationDecision";
 import { identityMaterializationFence } from "./identityMaterialization";
 import type { ResumePaneRecord } from "@/lib/resumePanesFile";
-import { normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
+import { DELIVERY_REASON_LIMIT, normalizeRuntimeDeliveryFailure, type RuntimeDeliveryFailure, type RuntimeDeliveryMode } from "@/lib/runtime/contracts";
 import { parseMessageOrigin, sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 import { normalizePendingPermissions, normalizePendingQuestions, normalizePendingToolUses, type PendingPermissionRequest, type PendingQuestionRequest, type PendingToolUse } from "@/lib/runtime/permissionRequests";
 import type { ProviderRetryEvidence } from "@/lib/runtime/engineHost";
+import { sendFailureNoticeOpen } from "@/lib/runtime/sendFailureNotice";
+import { DELIVERY_NEVER_HANDED_OVER } from "@/lib/runtime/unverifiedDeliveryReasons";
 import { assertStructuredTextEnvelope, parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { admitRecoveredLaunch, admitReservedLaunch, productionLaunchMembershipPorts, settleFailedLaunch } from "@/lib/tasks/launchMembership";
 import { proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { loadTasksByIds } from "@/lib/tasks/store";
+import type { JournaledDeliveries } from "@/lib/lifecycle/journal";
+import type { LifecycleDelivery } from "@/lib/lifecycle/projector";
 import type { LaunchFailureReporting } from "@/lib/tasks/launchFailureReporting";
 
 export type AgentHostStatus = "starting" | "live" | "idle" | "handoff" | "unhosted" | "dead";
 
-const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host",
-  "termination-survivors", "signal-domain", "agent-scope", "unhosted", "live-native", "writer-owned"] as const;
+const STRUCTURED_CLAIM_REFUSALS = ["missing-entry", "adoption-pending", "missing-host", "work-settled",
+  "termination-survivors", "signal-domain", "agent-scope", "unhosted", "live-native", "writer-owned", "archived-writer"] as const;
 export type StructuredHostClaimRefusal = typeof STRUCTURED_CLAIM_REFUSALS[number];
 
 /** Optional per-attempt output, filled at the branch that refuses the claim. */
@@ -191,7 +215,7 @@ export interface StructuredHostColumns {
   scope?: AgentScopeIdentity;
   /** Why the recorded host ended (#2790); kept with the terminal row. */
   ended?: HostEndCause;
-  kind: "codex-app-server" | "claude-broker" | "copilot-acp";
+  kind: "codex-app-server" | "claude-broker" | "copilot-acp" | "antigravity-acp";
   endpoint: string;
   process: ProcessIdentity | null;
   eventCursor: number;
@@ -219,7 +243,7 @@ export interface StructuredHostColumns {
   releaseHandoffClaimEpoch?: number;
 }
 
-const STRUCTURED_CLAIM_PREFIX = "structured-host:";
+export { structuredClaimIdentity };
 
 function structuredClaimOwner(identity: ProcessIdentity): string {
   // Upgrade only our own verified token; never stamp a foreign legacy identity
@@ -231,24 +255,8 @@ function structuredClaimOwner(identity: ProcessIdentity): string {
   return `${STRUCTURED_CLAIM_PREFIX}${JSON.stringify(identity)}`;
 }
 
-export function structuredClaimIdentity(owner: string): ProcessIdentity | null {
-  if (!owner.startsWith(STRUCTURED_CLAIM_PREFIX)) return null;
-  try {
-    const identity = JSON.parse(owner.slice(STRUCTURED_CLAIM_PREFIX.length)) as Partial<ProcessIdentity>;
-    return Number.isInteger(identity.pid) && identity.pid! > 0
-      ? {
-          pid: identity.pid!,
-          startIdentity: typeof identity.startIdentity === "string" ? identity.startIdentity : null,
-          ...(typeof identity.bootEpoch === "string" ? { bootEpoch: identity.bootEpoch } : {}),
-        }
-      : null;
-  } catch {
-    return null;
-  }
-}
-
 /** Indexed by generation; cleanup custody survives any change of claimant. */
-function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
+export function unfinishedStructuredAdoption(file: RegistryFile, key: SessionKey): boolean {
   return registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(receipt =>
     receipt.key?.engine === key.engine && receipt.hostSetup?.adoptionClaimEpoch !== undefined
       && !receipt.hostSetup.cleanupConfirmed);
@@ -295,6 +303,9 @@ export interface AgentRegistryEntry {
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
   structuredHostOperationId?: string | null;
+  /** Migration revoked this generation's writer. Its original custody stays
+      recorded until native teardown has accounted for the process tree. */
+  structuredWriterRetired?: true;
   updatedAt: string;
 }
 
@@ -341,6 +352,8 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  /** A reservation becomes wakeable when its structured launch payload commits. */
+  operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
   proactiveTaskIds?: string[];
   /** Terminal native evidence retained with this launch, including an open
@@ -350,6 +363,8 @@ export interface SpawnReceipt {
   launchId: string;
   /** Client-owned idempotency key. Legacy callers leave this null. */
   clientAttemptId: string | null;
+  /** The authenticated MCP control request that reserved this launch. */
+  mcpDispatchId?: string;
   /** Controller provenance for a scheduled Cleaner launch, derived by the
       spawn route from its durable run record and retained for recovery. */
   scheduledCleanerRunId?: string;
@@ -399,12 +414,45 @@ export interface SpawnReceipt {
   parentSource: "explicit" | "inferred-caller" | null;
   /** Admission-attested explicit Telegram grant from an operator seat. */
   telegramSeatGrant?: boolean;
+  /** Authority to deploy one commit for the life of this launch. */
+  deployGrant?: DeployerGrant | null;
   createdAt: string;
   /** Runtime admission acknowledged; the host's setup ceiling starts here. */
   hostSetupStartedAt?: string;
+  /** The exact pre-host writer boundary refused before setup admission. Kept
+      with the receipt so journal compaction cannot erase this no-effect proof. */
+  preHostWriterRefusal?: true;
+  /** A pipeline snapshot check refused this reservation before native dispatch. */
+  snapshotRefusedBeforeDispatch?: true;
   /** Pre-session custody. `preparing` proves no engine exec was admitted;
       `executing` without process evidence remains an uncertain launch. */
-  hostSetup?: { phase: "preparing" | "executing"; processes: ProcessIdentity[]; cleanupConfirmed?: true; adoptionClaimEpoch?: number };
+  hostSetup?: {
+    phase: "preparing" | "executing";
+    processes: ProcessIdentity[];
+    cleanupConfirmed?: true;
+    /** Cleanup failed; reconciliation must retain the captured process identities. */
+    cleanupIncomplete?: true;
+    /** A tree could not be captured; a later dead-root check cannot replace it. */
+    cleanupTreeUnverified?: true;
+    /** Descendants captured before cleanup can orphan them from their setup roots. */
+    cleanupSurvivors?: ProcessIdentity[];
+    /** PIDs whose identity could not be captured; stay fenced while any PID exists. */
+    cleanupUnresolvedPids?: number[];
+    /** Actual native membership observed during setup, before cleanup. */
+    cleanupScope?: SetupScope;
+    /** Roots covered by a pre-termination snapshot, verified stop or
+        subsequent proof of whole-tree exit. */
+    cleanupCovered?: ProcessIdentity[];
+    execPermitGranted?: true;
+    execProcessRecorded?: true;
+    /** Reaped waiters whose owner never published permission to start. */
+    startWithheld?: ProcessIdentity[];
+    /** Guarded fallback roots verified gone before any native exec ACK was attempted. */
+    execAckWithheld?: ProcessIdentity[];
+    adoptionClaimEpoch?: number;
+    /** Unstaged resume owns the predecessor's writer until cleanup settles. */
+    resumeClaimEpoch?: number;
+  };
   /** Revocation tombstone observed by the admission writer. Legacy means none. */
   memberRevocationId?: string | null;
   state: "starting" | "pane-bound" | "host-verified" | "prompt-delivered" | "path-pending" | "completed" | "failed" | "conflicted";
@@ -469,12 +517,40 @@ export interface SpawnReceipt {
 }
 
 interface StructuredSpawnFailureOptions {
+  snapshotRefusedBeforeDispatch?: true;
   /** A synchronous refusal before acceptance already reached its caller. */
   announce?: boolean;
   retainRegisteredHost?: boolean;
+  /** Release this exact owner atomically after its confirmed setup cleanup. */
+  releaseSetupOwner?: ProcessIdentity;
+  /** Custody observed by the launch owner when the earlier cleanup write was refused. */
+  setupCleanupEvidence?: StructuredSetupCleanupEvidence;
+  resumeClaimEpoch?: number;
   startingRecovery?: { now: number; timeoutMs: number };
   /** A recovery observation must still hold inside the failure transaction. */
   recoveryFence?: (file: RegistryFile, receipt: SpawnReceipt) => boolean;
+}
+
+export interface StructuredSetupCleanupEvidence {
+  cleanupScope?: SetupScope;
+  refused?: { identity: ProcessIdentity; engine: boolean }[];
+  startWithheld?: ProcessIdentity[];
+  execAckWithheld?: ProcessIdentity[];
+  cleanupIncomplete?: true;
+  cleanupTreeUnverified?: true;
+  cleanupSurvivors?: ProcessIdentity[];
+  cleanupUnresolvedPids?: number[];
+  /** Roots a pre-termination snapshot or a verified owned stop covered. */
+  cleanupCovered?: ProcessIdentity[];
+}
+
+interface DeferredStructuredSpawnFailure {
+  launchId: string;
+  conversationId: string;
+  setupStartedAt: string;
+  owner: ProcessIdentity;
+  reason: string;
+  evidence: StructuredSetupCleanupEvidence;
 }
 
 interface StructuredSpawnFailureClaim {
@@ -563,7 +639,7 @@ export interface DurableConversationMembership {
       parse the materialized transcript with its owning engine. Pipeline
       stages run Claude or Codex; Copilot is not a stage engine yet. */
   runtime?: {
-    engine: Extract<AgentEngine, "claude" | "codex">;
+    engine: Extract<AgentEngine, "claude" | "codex" | "antigravity">;
     model: string | null;
     effort: string | null;
   } | null;
@@ -573,6 +649,8 @@ export interface DurableConversationMembership {
 export type DurableMembershipInput = Omit<DurableConversationMembership, "conversationId" | "createdAt">;
 
 export interface SpawnRequest {
+  /** Project of a direct operator launch, attested by the Viewer. */
+  operatorLaunchWakeProject?: string;
   engine: AgentEngine;
   cwd: string;
   transport?: "tmux" | "structured" | null;
@@ -581,6 +659,7 @@ export interface SpawnRequest {
   ownStartingActuation?: boolean;
   launchProfile?: Partial<LaunchProfile>;
   clientAttemptId?: string | null;
+  mcpDispatchId?: string;
   /** Trusted in-process marker; request bodies cannot set receipt provenance. */
   scheduledCleanerRunId?: string | null;
   requestDigest?: string | null;
@@ -594,6 +673,8 @@ export interface SpawnRequest {
   parentSource?: "explicit" | "inferred-caller" | null;
   /** Requested by the launch route only after it checks the parent seat. */
   telegramSeatGrant?: boolean;
+  /** Attested by the spawn route and timestamped when it reserves the receipt. */
+  deployGrant?: DeployerGrantApproval | null;
   parentSessionKey?: SessionKey | null;
   parentArtifactPath?: string | null;
   role?: string | null;
@@ -818,6 +899,10 @@ export interface RegistryConversation {
   /** The failed account switch holding this conversation's messages (#1846). */
   switchHold?: ConversationSwitchHold | null;
   migration: ConversationMigration | null;
+  /** Last automatic paid-credit reseat, committed with its intent. Hygiene
+      may clear the migration and archive the stopped intent; this bounded
+      receipt keeps an unchanged dead generation waiting for fresh evidence. */
+  creditGuardReseat?: { intentId: string; evidence: string };
   /** Explicit Stop/Keep decision for one target at one routing revision. A
       null `targetId` is a withdrawal that kept its place: no opt-out stands,
       and a stop decided before it whose sweep reaches the conversation later
@@ -829,10 +914,11 @@ export interface RegistryConversation {
       the engine is settled for this conversation: a stop at or below it has
       nothing left to decide here, whatever the conversation looks like when
       the stop's sweep arrives. Written when the conversation starts, or
-      before its account changes, while a stop still has opt-outs to write
+      before its account changes, while a stop still has opt-outs to write or
+      an engine-wide switch still waits for messages
       ({@link stopsPassedAtBirth}, {@link settleStopOptOuts}). Absent on a
-      conversation no such stop was writing over: it stood as it stands now
-      when every stop still writing was decided. */
+      conversation neither was standing over: it stood as it stands now when
+      every such decision was made. */
   stopsSettledThrough?: number;
   /** Set when a successor conversation terminally retired this one (issue
       #383). Null for every non-superseded conversation, including all legacy
@@ -930,7 +1016,9 @@ export interface DeliveryOperationOwner {
 
       Null on the ordinary row a reservation writes for itself. */
   retryOfOperationId: string | null;
+  /** This owner currently contributes one to the recipient's uncertain count. */
   incomingUncertaintyObserved?: true;
+  incomingUncertaintyAcknowledgement?: DeliveryUncertaintyAcknowledgement;
   incomingHealthOutcome?: "delivered" | "failed" | "unverified";
   terminalState: Extract<HeldDelivery["state"], "delivered" | "failed"> | null;
   /** Kept on the owner rather than only on the reservation, because the
@@ -954,6 +1042,55 @@ export interface DeliveryOperationOwner {
       delivery-progress-and-drain.md, A2): the composer's Queue-for-Codex
       hand-off. Its `deliveryId` is its own operation id. */
   directAdmission?: "native-queue-add";
+}
+
+export interface DeliveryUncertaintyAcknowledgement {
+  at: string;
+  /** `rotation`: closed with the outcome «superseded by rotation» because the
+      recipient was a seat conversation a rotation replaced over a day before;
+      `conversationId` names the successor seat. Never a delivery. */
+  by: { kind: "operator" | "seat" | "rotation"; conversationId: string | null };
+}
+
+/** How long a send to a rotated-out seat conversation keeps its uncertainty
+    open before it closes as superseded by rotation. */
+export const ROTATED_UNCONFIRMED_DELIVERY_TTL_MS = 24 * 60 * 60_000;
+
+type UnconfirmedTranscriptProof = { generationId: string; path: string; current: () => boolean; waitDeadlineAt: number };
+type UnconfirmedDeliveryOutcome = Omit<Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number], "conversationId">;
+
+function matchesUnconfirmedTranscript(
+  file: RegistryFile, id: ViewerConversationId, prior: DeliveryOperationOwner, proof: UnconfirmedTranscriptProof,
+): boolean {
+  const owner = file.deliveryOperationOwners[prior.command.operationId];
+  if (!owner || !canReconcileUnconfirmedDelivery(owner)
+    || resolveConversationAlias(file, owner.conversationId) !== id
+    || owner.deliveryId !== prior.deliveryId || owner.requestDigest !== prior.requestDigest
+    || owner.createdAt !== prior.createdAt || owner.settledAt !== prior.settledAt
+    || owner.evidenceText !== prior.evidenceText || owner.evidenceImageCount !== prior.evidenceImageCount
+    || owner.targetGenerationId !== proof.generationId) return false;
+  const delivery = ownsItsSettlement(owner) ? undefined : file.heldDeliveries[owner.deliveryId];
+  return (!delivery || delivery.state === "failed" && !terminalDeliveryFailureIsAbsorbing(delivery)
+      && (!delivery.generationId || delivery.generationId === proof.generationId))
+    && !!file.conversations[id]?.generations.some(generation => generation.id === proof.generationId && generation.path === proof.path);
+}
+
+function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUncertaintyAcknowledgement | undefined {
+  if (!value || typeof value !== "object") return;
+  const { at, by } = value as Partial<DeliveryUncertaintyAcknowledgement>;
+  if (typeof at !== "string" || !Number.isFinite(Date.parse(at))
+    || (by?.kind !== "operator" && by?.kind !== "seat" && by?.kind !== "rotation")
+    || (typeof by.conversationId !== "string" && (by.kind !== "operator" || by.conversationId !== null))) return;
+  return { at, by: { kind: by.kind, conversationId: by.conversationId } };
+}
+
+/** Reconciliation only upgrades a terminal send whose arrival was unknown. */
+export function canReconcileUnconfirmedDelivery(owner: DeliveryOperationOwner): boolean {
+  return owner.incomingUncertaintyObserved === true
+    && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || owner.terminalDisposition === null)
+    && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
+    && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
+    && (owner.command.kind === "send" || owner.command.kind === "steer");
 }
 
 /** What a direct-admission row is about, when no reservation or earlier row
@@ -1027,7 +1164,7 @@ export interface RegistryFile {
   _jsonStoreId?: string | null;
   agentStates: Record<string, AgentProjection>;
   agentStateJournal: Record<string, AgentStateJournal>;
-  agentStateMetrics: Record<string, AgentStateMetrics>;
+  agentStateMetrics: Record<string, AgentStateMetricsRow>;
   entries: Record<string, AgentRegistryEntry>;
   receipts: Record<string, SpawnReceipt>;
   lineageEdges: Record<string, SpawnLineageEdge>;
@@ -1049,7 +1186,7 @@ export interface RegistryFile {
   conversationAliases: Record<string, ViewerConversationId>;
   conversationRevision: Record<AgentEngine, number>;
   migrationIntents: Record<string, MigrationIntent>;
-  engineRouting: Record<AgentEngine, { activeAccountId: string | null; revision: number }>;
+  engineRouting: Record<AgentEngine, EngineRoute>;
   autoBalance: Record<AgentEngine, AutoBalancePolicy>;
   quotaObservations: Record<AgentEngine, Record<string, DurableQuotaObservation>>;
   heldDeliveries: Record<string, HeldDelivery>;
@@ -1065,6 +1202,8 @@ export interface RegistryFile {
 export type McpCallerRegistryRows = Pick<RegistryFile, "conversations" | "entries"> & {
   nativeGenerationAmbiguous?: true;
   nativeHostsIncomplete?: true;
+  /** The completed bounded lookup found more host evidence than it can inspect. */
+  nativeHostsLookupLimitExceeded?: true;
   nativeArtifact?: string;
 };
 
@@ -1268,7 +1407,8 @@ interface MigrationReadinessIndex {
 function migrationReadinessIndex(file: RegistryFile): MigrationReadinessIndex {
   const uncertainDeliveryConversationIds = new Set<ViewerConversationId>();
   const pendingDeliveryConversationIds = new Set<ViewerConversationId>();
-  for (const delivery of Object.values(file.heldDeliveries)) {
+  for (const key of registryRowKeys(file.heldDeliveries)) {
+    const delivery = file.heldDeliveries[key]!;
     if (delivery.state === "delivery-uncertain") uncertainDeliveryConversationIds.add(delivery.conversationId);
     if (delivery.state !== "delivered") pendingDeliveryConversationIds.add(delivery.conversationId);
   }
@@ -1315,11 +1455,52 @@ const SYSTEM_LOCK_TIMING: RegistryLockTiming = {
 };
 
 /** A provider-history fork observation, which groups by walking every Codex conversation. */
-function providerForkObservation(observation: ConversationObservation): boolean {
+function providerForkObservation(observation: Pick<ConversationObservation, "engine" | "forkSourceThreadId" | "forkIntent">): boolean {
   return observation.engine === "codex"
     && typeof observation.forkSourceThreadId === "string"
     && observation.forkSourceThreadId.length > 0
     && (observation.forkIntent ?? "provider-history") === "provider-history";
+}
+
+/** Global merges and the matching of ambiguous path-pending launches need
+    the complete scan. A paged writer must leave those decisions to the
+    catalog reconciler, including when a peer introduced new work. */
+type InventoryCandidate = Pick<ConversationObservation, "engine" | "path" | "forkSourceThreadId" | "startedAt" | "parentArtifactPath">;
+const INVENTORY_PENDING_RECEIPTS_PER_PATH = 4;
+type InventoryWriteOptions = {
+  snapshot: false;
+  inventoryPage?: true;
+  firstNativePaths?: ReadonlySet<string>;
+  correlatePending?: true;
+  /** Split forward references without replaying turn, receipt or account writes. */
+  lineage?: "defer" | "only";
+};
+
+function inventoryNeedsCatalog(file: RegistryFile, observation: InventoryCandidate, store: SqliteAgentRegistryStore,
+  pathPending: boolean, correlatePending = false): boolean {
+  const nativeId = sessionKeyFromTranscript(observation.engine, observation.path)?.sessionId;
+  const pendingReceipts = store.inventoryPendingArtifactReceipts(
+    observation.path, observation.engine, INVENTORY_PENDING_RECEIPTS_PER_PATH + 1,
+  );
+  if (store.inventoryPathIsAmbiguous(observation.path)
+    || (observation.parentArtifactPath && store.inventoryPathIsAmbiguous(observation.parentArtifactPath))
+    || pendingReceipts.length > INVENTORY_PENDING_RECEIPTS_PER_PATH
+    || (nativeId && store.inventoryNativeOwnerIsAmbiguous(`${observation.engine}:${nativeId}`))) return true;
+  const exact = registryConversationsForPath(file, observation.path)
+    .filter(row => row.engine === observation.engine);
+  if (providerForkObservation(observation) && !exact.some(row => row.providerForkPaths.includes(observation.path))) return true;
+  if (!correlatePending && observation.engine === "codex" && pathPending && observation.startedAt
+    && !exact.some(row => !scannerAllocatedProvisionalOwner(row, observation.path))
+    && store.inventoryHasRecentPathPending(Date.parse(observation.startedAt), PATH_CORRELATION_WINDOW_MS)) return true;
+  const provisional = exact.filter(row => scannerAllocatedProvisionalOwner(row, observation.path));
+  if (!provisional.length) return false;
+  if (!nativeId) return false;
+  return registryConversationsForEntryKey(file, `${observation.engine}:${nativeId}`)
+    .some(row => row.id !== provisional[0]!.id);
+}
+
+function inventoryHasPathPending(file: RegistryFile): boolean {
+  return registryCollectionPage(file, "receipts", "", 1, { field: "state", value: "path-pending" }).length > 0;
 }
 
 function correlatePathPendingReceipts(file: RegistryFile, observations: ConversationObservation[], keyed = false): Map<string, string> {
@@ -1466,9 +1647,9 @@ function migrationReadinessSignature(
   engine: AgentEngine,
   paths: ReadonlySet<string>,
 ): string {
-  /* Account migration covers Claude and Codex; Copilot has no migration scope
-     (docs/design/copilot-engine.md, slices 2–4). */
-  if (engine === "copilot") return "";
+  /* Account migration covers Claude and Codex; Copilot and Antigravity have no
+     migration scope. */
+  if (engine === "copilot" || engine === "antigravity") return "";
   const conversations = [...new Map([...paths].flatMap(path => registryConversationsForPath(file, path))
     .filter(conversation => conversation.engine === engine && paths.has(conversation.generations.at(-1)?.path ?? ""))
     .map(conversation => [conversation.id, conversation])).values()];
@@ -1514,10 +1695,39 @@ function advanceMigrationScopeRevision(
   previousSignature: string,
   paths: ReadonlySet<string>,
 ): void {
-  if (engine === "copilot") return;
+  if (engine === "copilot" || engine === "antigravity") return;
   if (migrationReadinessSignature(file, engine, paths) === previousSignature) return;
   file.conversationRevision[engine] += 1;
   file.engineRouting[engine].revision += 1;
+}
+
+/** Where an engine's new work goes by default, and the engine-wide switch the
+    operator made to that account while conversations were inactive. */
+export interface EngineRoute {
+  activeAccountId: string | null;
+  revision: number;
+  /** An engine-wide switch moves active conversations itself and leaves the
+      inactive ones for their next message. That promise is recorded here, one
+      per engine, so a message can tell it from the default account having
+      changed. `order` is the switch's place among the decisions of the engine:
+      a conversation placed at or behind it ({@link RegistryConversation.stopsSettledThrough})
+      started, or was given its account, after the switch. Gone as soon as the
+      engine's default becomes another account. */
+  switchOnMessage?: { order: number };
+}
+
+/** Points an engine's default at `accountId`. A switch still waiting for
+    messages named the previous default, so another one ends it. */
+function routeEngineTo(route: EngineRoute, accountId: string | null): void {
+  if (route.activeAccountId !== accountId) delete route.switchOnMessage;
+  route.activeAccountId = accountId;
+  route.revision += 1;
+}
+
+/** Whether the operator's engine-wide switch still owes this conversation its move. */
+function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryConversation): boolean {
+  const awaited = file.engineRouting[conversation.engine].switchOnMessage;
+  return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
 }
 
 export interface MigrationOptOut {
@@ -1530,6 +1740,10 @@ export interface MigrationOptOut {
     by key, so the registry's write lock is held for this many rows at most
     (docs/design/viewer-stalls-root-cause.md, section 4.1). */
 export const MIGRATION_STOP_SLICE_ROWS = 32;
+const MIGRATION_STOP_SWEEP_ROWS = 16;
+// A competing writer polls SQLite every 5 ms. Give it a chance to acquire
+// between slices even when the migration worker has no other work ready.
+const MIGRATION_STOP_SWEEP_GAP_MS = 8;
 
 /**
  * The ids of the conversations of one reading that match, found a few
@@ -1575,6 +1789,7 @@ function stopSweepCovers(
   sweep: MigrationStopSweep,
 ): boolean {
   if (!sweep.optOut || conversation.engine !== intent.engine) return false;
+  if (intent.scope === "conversation" && conversation.migration?.intentId !== intent.id) return false;
   const settled = conversation.stopsSettledThrough;
   if (settled !== undefined && sweep.order !== undefined && settled >= sweep.order) return false;
   return conversation.generations.at(-1)?.accountId !== intent.targetId;
@@ -1613,6 +1828,32 @@ function migrationDecidedBefore(
     millisecond has the same time and another place, and is another sweep. */
 function stopSweepKey(sweep: MigrationStopSweep): string {
   return `${sweep.stampedAt}#${sweep.order ?? ""}`;
+}
+
+/** Recovery evidence excludes probe clocks and the migration's own writes.
+ * A fresh observation of the same limits cannot authorize the same dead
+ * generation again. Admission sequence survives delivery compaction. */
+function creditGuardReseatEvidence(file: RegistryFile, conversation: RegistryConversation, targetId: string, cutId?: string): string {
+  const source = conversation.generations.at(-1)!;
+  const quota = (id: string | null) => {
+    const observation = id ? file.quotaObservations[conversation.engine][id] : undefined;
+    const limits = observation?.limits;
+    const window = (value: NonNullable<typeof limits>["weekly"]) => value
+      ? [value.usedPercent, value.resetsAt, value.windowMinutes ?? null] : null;
+    return [observation?.authenticated ?? null, limits?.plan ?? null,
+      observation?.limitReached ?? false,
+      observation?.resetCredits ? [observation.resetCredits.availableCount, observation.resetCredits.expiresAt] : null,
+      limits?.credits ? [limits.credits.hasCredits, limits.credits.balance, limits.credits.unlimited] : null,
+      window(limits?.session ?? null), window(limits?.weekly ?? null),
+      (limits?.tiers ?? []).map(tier => [tier.tier, window(tier)]).sort((a, b) => String(a[0]).localeCompare(String(b[0]))),
+      window(limits?.flagship ?? null)];
+  };
+  const entry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: source.id })];
+  return crypto.createHash("sha256").update(JSON.stringify([conversation.id, source.id, source.path, source.accountId,
+    source.launchProfile.model, source.launchProfile.effort, source.launchProfile.fast, source.launchProfile.serviceTier ?? null,
+    [conversation.turn.state, conversation.turn.source, conversation.turn.terminalAt],
+    targetId, entry?.claimEpoch ?? null, entry?.structuredHost?.writerClaimEpoch ?? null,
+    conversation.deliveryAdmissionSeq ?? 0, cutId ?? null, quota(source.accountId), quota(targetId)])).digest("hex");
 }
 
 /** The opt-out a stop decided, as its sweep writes it. */
@@ -1664,7 +1905,7 @@ function pendingStopSweeps(file: RegistryFile, engine: AgentEngine): MigrationIn
  */
 function standingMigrationOptOut(
   conversation: RegistryConversation,
-  sweeps: readonly MigrationIntent[],
+  sweeps: Iterable<MigrationIntent>,
 ): RegistryConversation["migrationOptOut"] {
   let standing = conversation.migrationOptOut;
   for (const intent of sweeps) {
@@ -1680,11 +1921,16 @@ function standingMigrationOptOut(
 /**
  * The place a conversation takes when it starts while a stop of its engine
  * still has opt-outs to write: behind every such stop, none of which was
- * decided over it. With no stop writing there is nothing to be placed behind,
- * and the conversation is stored without a place.
+ * decided over it. An engine-wide switch waiting for messages
+ * ({@link EngineRoute.switchOnMessage}) places it the same way. With neither
+ * there is nothing to be placed behind, and the conversation is stored
+ * without a place.
  */
-function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine): Pick<RegistryConversation, "stopsSettledThrough"> {
-  return pendingStopSweeps(file, engine).length ? { stopsSettledThrough: file.conversationRevision[engine] } : {};
+function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine,
+  sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, engine)): Pick<RegistryConversation, "stopsSettledThrough"> {
+  const iterator = sweeps[Symbol.iterator]();
+  try { return iterator.next().done && !file.engineRouting[engine].switchOnMessage ? {} : { stopsSettledThrough: file.conversationRevision[engine] }; }
+  finally { iterator.return?.(); }
 }
 
 /**
@@ -1694,13 +1940,22 @@ function stopsPassedAtBirth(file: RegistryFile, engine: AgentEngine): Pick<Regis
  * was on when the intent stopped; once the account changes, the sweep could
  * no longer read that from the row. So the newest of those decisions is
  * written here, as the sweep would have written it, and the conversation is
- * placed behind every stop there is ({@link stopSweepCovers}). One
- * conversation, read by key.
+ * placed behind every stop there is ({@link stopSweepCovers}), and behind an
+ * engine-wide switch waiting for messages, which spoke of the old account.
+ * One conversation, read by key.
  */
-function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation): void {
-  const sweeps = pendingStopSweeps(file, conversation.engine);
-  if (!sweeps.length) return;
-  conversation.migrationOptOut = standingMigrationOptOut(conversation, sweeps);
+function settleStopOptOuts(file: RegistryFile, conversation: RegistryConversation,
+  sweeps: Iterable<MigrationIntent> = pendingStopSweeps(file, conversation.engine)): void {
+  let hasSweep = false;
+  const observed = function* () {
+    for (const sweep of sweeps) {
+      hasSweep = true;
+      yield sweep;
+    }
+  };
+  const standing = standingMigrationOptOut(conversation, observed());
+  if (!hasSweep && !file.engineRouting[conversation.engine].switchOnMessage) return;
+  conversation.migrationOptOut = standing;
   conversation.stopsSettledThrough = file.conversationRevision[conversation.engine];
 }
 
@@ -2056,7 +2311,9 @@ function migrationEnrollmentAdmission(
   intent: MigrationIntent,
 ): MigrationEnrollmentAdmission {
   if (intent.origin !== "auto") return { kind: "accepted" };
-  if (conversation.engine === "copilot") return { kind: "refused", reason: "account migration does not cover Copilot conversations" };
+  if (conversation.engine === "copilot" || conversation.engine === "antigravity") {
+    return { kind: "refused", reason: `account migration does not cover ${conversation.engine === "antigravity" ? "Antigravity" : "Copilot"} conversations` };
+  }
   const project = conversationProjectKey(conversation.projectOwnership, source.launchProfile);
   try {
     const resolution = admitAutomaticAccountTarget({
@@ -2168,9 +2425,11 @@ function commitDeliveryDecision(
     ? migrationHeldDelivery(file, conversation, delivery, migration)
     : (delivery.state === "assigned" || delivery.state === "delivery-uncertain") && delivery.generationId === predecessor.id;
   if (!owned) return "leave";
-  const owners = Object.entries(file.deliveryOperationOwners).filter(([, owner]) => owner.deliveryId === delivery.id);
   const own = file.deliveryOperationOwners[delivery.command.operationId];
   if (!own || own.deliveryId !== delivery.id) return "leave";
+  /* A legacy delivery's own owner has no stored row for the index to find. */
+  const owners = [...new Set([delivery.command.operationId, ...registryKeysMatching(file, "deliveryOperationOwners", "deliveryId", delivery.id)])]
+    .map((operationId) => [operationId, file.deliveryOperationOwners[operationId]!] as const);
   if (owners.some(([, owner]) => owner.terminalState !== null || owner.terminalDisposition !== null)) return "leave";
   if (delivery.state === "delivery-uncertain"
     || delivery.attempts > 0
@@ -2247,12 +2506,13 @@ function rearmRolledBackMigrationDeliveries(
   file: RegistryFile,
   conversation: RegistryConversation,
   assignedAt: string,
+  deliveryIds: readonly string[],
 ): void {
   const current = conversation.generations.at(-1);
-  for (const delivery of Object.values(file.heldDeliveries)) {
-    if (delivery.conversationId !== conversation.id
-      || delivery.state === "delivered"
-      || delivery.state === "failed") continue;
+  for (const id of deliveryIds) {
+    const delivery = file.heldDeliveries[id];
+    if (!delivery || resolveConversationAlias(file, delivery.conversationId) !== conversation.id
+      || !["held", "assigned", "delivery-uncertain"].includes(delivery.state)) continue;
     if (!current || delivery.state === "delivery-uncertain") {
       terminalizeHeldDelivery(file, delivery, ROLLED_BACK_MIGRATION_DELIVERY_REASON);
       continue;
@@ -2285,6 +2545,302 @@ function registryReceiptsReferencing(file: RegistryFile, id: string): SpawnRecei
 }
 
 const CLAIMABLE_RECEIPT_STATES = new Set(["starting", "pane-bound", "host-verified", "prompt-delivered", "path-pending"]);
+
+type LaunchSetupReceipt = Pick<SpawnReceipt, "hostSetup" | "key" | "state" | "admissionOwner">;
+
+export function unconfirmedLaunchSetup(receipt: LaunchSetupReceipt) {
+  return !receipt.key && !receipt.hostSetup?.cleanupConfirmed ? receipt.hostSetup : undefined;
+}
+
+export function missingSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  return (setup.phase === "executing" || setup.execPermitGranted === true)
+    && (setup.processes.length === 0 || !setupHasExecProcessEvidence(setup));
+}
+
+/** Before execProcessRecorded was added, the waiter was persisted before the
+    exec permit and the native engine identity was appended after it. Two
+    distinct recorded identities therefore prove that historical exec crossed
+    its boundary; a waiter-only receipt remains ambiguous. */
+function setupHasExecProcessEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>): boolean {
+  if (setup.execProcessRecorded === true) return true;
+  // The guarded fallback can retain both a launcher and its wait owner
+  // without either having executed the engine.
+  if (setup.execAckWithheld?.length) return false;
+  const withheld = setup.startWithheld;
+  if (withheld?.length) return setup.processes.every(process => withheld.some(waiter => sameSetupProcess(process, waiter)));
+  const first = setup.processes[0];
+  if (!first) return false;
+  if (setup.processes.some(identity => identity.pid !== first.pid)) return true;
+  // A repeated PID needs two observed start tokens to prove it was reused.
+  const starts = new Set(setup.processes.map(identity => identity.startIdentity).filter(Boolean));
+  return starts.size >= 2;
+}
+
+function sameSetupProcess(left: ProcessIdentity, right: ProcessIdentity): boolean {
+  return left.bootEpoch === right.bootEpoch && sameRecordedProcessIdentity(left, right);
+}
+
+function retainSetupProcess(setup: NonNullable<SpawnReceipt["hostSetup"]>, identity: ProcessIdentity, engine: boolean): void {
+  if (!setup.processes.some(process => sameRecordedProcessIdentity(process, identity))) setup.processes.push(clone(identity));
+  if (engine) {
+    setup.phase = "executing";
+    setup.execPermitGranted = true;
+    setup.execProcessRecorded = true;
+    delete setup.cleanupConfirmed;
+  }
+}
+
+/** A local PID lookup can clear setup custody only in the recorded domain. */
+export function setupProcessMayOwn(identity: ProcessIdentity): boolean {
+  const current = systemBootEpoch();
+  if (!identity.bootEpoch || !current) return true;
+  if (identity.bootEpoch === current) return processIdentityMayOwn(identity);
+  return !bootEpochProvesExit(identity.bootEpoch, current);
+}
+
+function recordSetupCleanupEvidence(setup: NonNullable<SpawnReceipt["hostSetup"]>, evidence: StructuredSetupCleanupEvidence): void {
+  if (evidence.cleanupIncomplete) setup.cleanupIncomplete = true;
+  if (evidence.cleanupTreeUnverified) setup.cleanupTreeUnverified = true;
+  if (evidence.cleanupScope && validSetupScope(evidence.cleanupScope)) setup.cleanupScope = clone(evidence.cleanupScope);
+  if (evidence.cleanupSurvivors?.length) {
+    const known = new Set((setup.cleanupSurvivors ?? []).map(identity => `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`));
+    for (const identity of normalizeStructuredTerminationSurvivors(evidence.cleanupSurvivors)!) {
+      const key = `${identity.pid}:${identity.startIdentity}:${identity.bootEpoch ?? ""}`;
+      if (!known.has(key)) (setup.cleanupSurvivors ??= []).push(clone(identity));
+      known.add(key);
+    }
+    setup.cleanupSurvivors!.sort((left, right) => left.pid - right.pid
+      || String(left.startIdentity).localeCompare(String(right.startIdentity)));
+  }
+  if (evidence.cleanupUnresolvedPids?.length) {
+    setup.cleanupUnresolvedPids = [...new Set([...(setup.cleanupUnresolvedPids ?? []), ...evidence.cleanupUnresolvedPids])].sort((a, b) => a - b);
+  }
+  const withheldExec = normalizeStructuredTerminationSurvivors(evidence.execAckWithheld ?? [])!
+    .filter(identity => identity.startIdentity && identity.bootEpoch);
+  for (const { identity, engine } of evidence.refused ?? []) {
+    normalizeStructuredTerminationSurvivors([identity]);
+    retainSetupProcess(setup, identity, engine && !withheldExec.some(root => sameSetupProcess(root, identity)));
+  }
+  for (const root of withheldExec) {
+    if (setup.processes.some(process => sameSetupProcess(process, root))
+      && !setup.execAckWithheld?.some(process => sameSetupProcess(process, root))) {
+      (setup.execAckWithheld ??= []).push(root);
+    }
+  }
+  for (const waiter of normalizeStructuredTerminationSurvivors(evidence.startWithheld ?? [])!) {
+    if (setup.processes.some(process => sameSetupProcess(process, waiter))
+      && !setup.startWithheld?.some(process => sameSetupProcess(process, waiter))) {
+      (setup.startWithheld ??= []).push(waiter);
+    }
+  }
+  for (const root of normalizeStructuredTerminationSurvivors(evidence.cleanupCovered ?? [])!) {
+    if (!setup.cleanupCovered?.some(known => sameCoveredProcess(known, root))) (setup.cleanupCovered ??= []).push(root);
+  }
+}
+
+/** Identities from the custody writer and from a process snapshot may differ
+    only in whether the boot epoch was captured. */
+function sameCoveredProcess(left: ProcessIdentity, right: ProcessIdentity): boolean {
+  return left.pid === right.pid && left.startIdentity === right.startIdentity
+    && (left.bootEpoch === undefined || right.bootEpoch === undefined || left.bootEpoch === right.bootEpoch);
+}
+
+function setupExecAckWithheld(setup: NonNullable<SpawnReceipt["hostSetup"]>, root: ProcessIdentity): boolean {
+  return !!root.startIdentity && !!root.bootEpoch
+    && !!setup.execAckWithheld?.some(waiter => sameSetupProcess(waiter, root));
+}
+
+/** Recorded launch roots without positive proof that their process tree is
+    gone. A setup without an exec permit never let an engine start, and a
+    withheld waiter never received its permit. Adoption and staged hosts keep
+    their own custody. A root that is merely dead proves nothing: its detached
+    descendants may have been reparented away from every later census. */
+function unprovenSetupRoots(receipt: Pick<SpawnReceipt, "key">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>): ProcessIdentity[] {
+  if (receipt.key || setup.adoptionClaimEpoch !== undefined || setup.execPermitGranted !== true) return [];
+  return setup.processes.filter(root => !setup.startWithheld?.some(waiter => sameCoveredProcess(waiter, root))
+    && !setup.cleanupCovered?.some(covered => sameCoveredProcess(covered, root))
+    && !setupExecAckWithheld(setup, root));
+}
+
+function setupProcessesGone(setup: NonNullable<SpawnReceipt["hostSetup"]>, withheldExec = false): boolean {
+  return (!missingSetupProcess(setup) || withheldExec)
+    && !setup.processes.some(setupProcessMayOwn)
+    && !setup.cleanupSurvivors?.some(setupProcessMayOwn)
+    && !setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid));
+}
+
+/** Reconciliation supplies proof only for the unchanged setup it inspected.
+    Subsequent readers, including older Viewers, rely on persisted coverage. */
+export function setupTreeProvenGone(receipt: Pick<SpawnReceipt, "key">,
+  setup: NonNullable<SpawnReceipt["hostSetup"]>, proof?: SetupExitProof): boolean {
+  // The fallback launcher may have stopped before native exec. Accept that
+  // proof only for the exact unstaged roots the launcher observed and reaped.
+  const withheldExec = !receipt.key && setup.adoptionClaimEpoch === undefined && setup.processes.length > 0
+    && setup.processes.every(root => setupExecAckWithheld(setup, root));
+  if (!setupProcessesGone(setup, withheldExec)) return false;
+  if (!setup.cleanupTreeUnverified) return unprovenSetupRoots(receipt, setup).length === 0;
+  return proof === "previous boot" || !!proof && !!setup.cleanupScope && setup.cleanupScope.uid === process.getuid?.();
+}
+
+/** The single write decision for setup cleanup confirmation. The launch owner
+    records unverified roots until independent evidence covers them. */
+function settleSetupCleanup(receipt: SpawnReceipt, setup: NonNullable<SpawnReceipt["hostSetup"]>,
+  evidence: StructuredSetupCleanupEvidence | undefined, owner: boolean, proof?: SetupExitProof): boolean {
+  if (evidence) recordSetupCleanupEvidence(setup, evidence);
+  if (owner) {
+    const unproven = unprovenSetupRoots(receipt, setup).filter(root => !setupProcessMayOwn(root));
+    if (unproven.length) {
+      setup.cleanupUnresolvedPids = [...new Set([...(setup.cleanupUnresolvedPids ?? []), ...unproven.map(root => root.pid)])]
+        .sort((left, right) => left - right);
+      setup.cleanupIncomplete = true;
+      setup.cleanupTreeUnverified = true;
+    }
+  }
+  if (evidence?.cleanupIncomplete || !setupTreeProvenGone(receipt, setup, proof)) {
+    if (evidence?.cleanupIncomplete) setup.cleanupIncomplete = true;
+    delete setup.cleanupConfirmed;
+    return false;
+  }
+  if (setup.cleanupTreeUnverified) {
+    recordSetupCleanupEvidence(setup, { cleanupCovered: unprovenSetupRoots(receipt, setup) });
+    delete setup.cleanupTreeUnverified;
+  }
+  delete setup.cleanupIncomplete;
+  setup.cleanupConfirmed = true;
+  return true;
+}
+
+function launchSetupAdmissionOwner(receipt: LaunchSetupReceipt): ProcessIdentity | null {
+  // Failed launches, including cancellations, retain their native process
+  // evidence. The controller that admitted them may serve for days after exit.
+  const admission = CLAIMABLE_RECEIPT_STATES.has(receipt.state)
+    || (receipt.state !== "failed" && unconfirmedLaunchSetup(receipt))
+    ? receipt.admissionOwner : null;
+  return admission && Number.isInteger(admission.pid) && admission.pid > 0 ? admission : null;
+}
+
+export function launchSetupIdentities(receipt: LaunchSetupReceipt): ProcessIdentity[] {
+  return [launchSetupAdmissionOwner(receipt), ...(unconfirmedLaunchSetup(receipt)?.processes ?? [])].filter((identity): identity is ProcessIdentity =>
+    !!identity && Number.isInteger(identity.pid) && identity.pid > 0);
+}
+
+function unstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  // A resume successor is admitted with the transcript it resumes as its
+  // artifact path. That path existed before setup, so it stages nothing.
+  const resumedSource = receipt.purpose === "resume-successor" && !!receipt.artifactPath
+    && receipt.artifactPath === receipt.resumeSourcePath;
+  return receipt.transport === "structured"
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.completionMode
+    && (resumedSource || !receipt.artifactPath && receipt.artifactLifecycle !== "materialized")
+    && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
+const ABANDONED_SETUP_ERROR = "structured setup died unadopted: every recorded setup process exited before identity staging";
+
+/** A pre-identity structured setup whose recorded roots, survivors and
+    unresolved pids are all gone. The setup census terminalizes it only in
+    the same write that confirms whole-tree exit; the admitting Viewer's
+    liveness does not matter, because no setup process remains to stage it. */
+function abandonedStartingSetup(receipt: SpawnReceipt): boolean {
+  const setup = receipt.hostSetup;
+  return receipt.state === "starting" && !receipt.queuedPinnedSpawn && unstagedStructuredSetup(receipt)
+    && !!setup && setup.processes.length > 0 && !setup.cleanupConfirmed
+    && setupProcessesGone(setup);
+}
+
+function failedUnstagedStructuredSetup(receipt: SpawnReceipt): boolean {
+  return receipt.state === "failed" && unstagedStructuredSetup(receipt);
+}
+
+function ownsDeferredSetupFailure(receipt: SpawnReceipt | null | undefined, failure: DeferredStructuredSpawnFailure): receipt is SpawnReceipt {
+  return !!receipt?.admissionOwner && !!receipt.hostSetup && receipt.purpose === "launch"
+    && (receipt.state === "starting" || receipt.state === "failed") && unstagedStructuredSetup(receipt)
+    && receipt.conversationId === failure.conversationId && receipt.hostSetupStartedAt === failure.setupStartedAt
+    && receipt.admissionOwner.bootEpoch === failure.owner.bootEpoch
+    && sameRecordedProcessIdentity(receipt.admissionOwner, failure.owner);
+}
+
+function hasSetupCleanupEvidence(evidence: StructuredSetupCleanupEvidence): boolean {
+  return !!(evidence.refused?.length || evidence.startWithheld?.length || evidence.execAckWithheld?.length
+    || evidence.cleanupCovered?.length
+    || evidence.cleanupSurvivors?.length || evidence.cleanupUnresolvedPids?.length
+    || evidence.cleanupIncomplete || evidence.cleanupTreeUnverified);
+}
+
+/** Failed before staging, with complete, confirmed setup custody if it began. */
+export function failedUnstagedLaunchSetup(receipt: SpawnReceipt): boolean {
+  const setup = receipt.hostSetup;
+  return receipt.purpose === "launch" && failedUnstagedStructuredSetup(receipt)
+    && (setup ? setup.cleanupConfirmed === true && !setup.cleanupIncomplete && setupTreeProvenGone(receipt, setup)
+      : !receipt.hostSetupStartedAt);
+}
+
+function settleOwnedSetupFailure(receipt: SpawnReceipt, owner: ProcessIdentity | undefined,
+  evidence: StructuredSetupCleanupEvidence | undefined): void {
+  if (!owner || !receipt.admissionOwner || !sameRecordedProcessIdentity(receipt.admissionOwner, owner) || !receipt.hostSetup) return;
+  if (evidence) settleSetupCleanup(receipt, receipt.hostSetup, evidence, true);
+  if (receipt.hostSetup.cleanupConfirmed && failedUnstagedLaunchSetup(receipt)) receipt.admissionOwner = null;
+}
+
+function failedResumeSetup(receipt: SpawnReceipt): boolean {
+  // A resume reserves its existing transcript before staging an identity.
+  return receipt.purpose === "resume-successor" && receipt.state === "failed" && receipt.transport === "structured"
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.completionMode
+    && !!receipt.resumeSourcePath && (!receipt.artifactPath || receipt.artifactPath === receipt.resumeSourcePath)
+    && receipt.hostSetup?.adoptionClaimEpoch === undefined;
+}
+
+function failedLaunchSetupCanBeConfirmed(receipt: SpawnReceipt, proof?: SetupExitProof) {
+  const setup = unconfirmedLaunchSetup(receipt);
+  // A preparing receipt can predate recording its waiter. Recovery needs
+  // recorded process evidence before it writes a cleanup confirmation.
+  return (failedUnstagedStructuredSetup(receipt) || failedResumeSetup(receipt) && setup?.resumeClaimEpoch)
+    && setup && setup.processes.length > 0
+    && (!setup.execAckWithheld?.length || receipt.admissionOwner && !setupProcessMayOwn(receipt.admissionOwner))
+    && setupTreeProvenGone(receipt, setup, proof);
+}
+
+const LAUNCH_SETUP_CLEANUP_BATCH = 32;
+
+/** Receipts of one transcript read per page while looking for its resume
+    fence, and the pages read before the answer becomes unknown. Claim
+    refusals carry no setup and are skipped, so they cannot hide a fence
+    unless a transcript gathers thousands of them. */
+const RESUME_FENCE_PAGE = 128;
+const RESUME_FENCE_PAGE_LIMIT = 64;
+
+/** Whether this resume holds its predecessor's writer claim until the machine
+    boots again. Its admitting process must still hold exactly that claim, its
+    recorded processes must all be gone, and its tree must be unprovable on
+    this boot: no captured launch scope, and roots recorded on the current
+    boot. The resume may have failed, or runtime evidence may have settled it
+    afterwards (route recovery) while its setup cleanup stayed unverified,
+    which is the shape the 2026-12-16 seat left. A scope proof that may still
+    arrive, or a root that may still run, is not such a fence. */
+function resumeSetupFencedUntilReboot(receipt: SpawnReceipt, entry: AgentRegistryEntry, holder: ProcessIdentity, boot: string): boolean {
+  const setup = receipt.hostSetup;
+  const admitted = receipt.admissionOwner;
+  if (!setup || !admitted || receipt.engine !== entry.key.engine || receipt.resumeSourcePath !== entry.artifactPath) return false;
+  const recovered = receipt.purpose === "resume-successor" && receipt.transport === "structured" && receipt.state === "completed"
+    && !!receipt.key && sessionKeyId(receipt.key) === sessionKeyId(entry.key) && receipt.artifactPath === entry.artifactPath
+    && setup.adoptionClaimEpoch === undefined;
+  if (!failedResumeSetup(receipt) && !recovered) return false;
+  // Writers since #5133 record the claim epoch; older and recovered receipts may not.
+  return (setup.resumeClaimEpoch === undefined || setup.resumeClaimEpoch === entry.claimEpoch)
+    && admitted.pid === holder.pid && admitted.startIdentity === holder.startIdentity && admitted.bootEpoch === holder.bootEpoch
+    && !setup.cleanupConfirmed && setup.cleanupTreeUnverified === true && !setup.cleanupScope
+    && setup.processes.length > 0 && setup.processes.every(root => root.bootEpoch === boot)
+    && setupProcessesGone(setup);
+}
+
+interface LaunchSetupVerdict {
+  launchId: string;
+  roots: { pid: number; status: ReturnType<typeof processIdentityStatus> }[];
+  proof?: SetupExitProof;
+  verdict: "would-confirm" | "leave-alone" | "confirmed";
+  reason?: string;
+}
 
 /** The same provisioning states in keyed reads and held startup views. */
 export function registryOpenSpawnReceipts(file: RegistryFile): SpawnReceipt[] {
@@ -2327,7 +2883,7 @@ function terminalizeHeldDelivery(
   delivery.generationId = null;
   delivery.assignedAt = null;
   delivery.deliveredAt = null;
-  delivery.error = terminalReason.slice(0, 240);
+  delivery.error = terminalReason.slice(0, DELIVERY_REASON_LIMIT);
   failInitialSpawnReceiptForDelivery(file, delivery);
   syncDeliveryOperationOwnerState(file, delivery, uncertain ? "unverified" : "lost");
 }
@@ -2678,11 +3234,11 @@ const EMPTY: RegistryFile = {
   legacyResumePanes: { serverPid: null, panes: {} },
   conversations: {},
   conversationAliases: {},
-  conversationRevision: { claude: 0, codex: 0, copilot: 0 },
+  conversationRevision: { claude: 0, codex: 0, copilot: 0, antigravity: 0 },
   migrationIntents: {},
-  engineRouting: { claude: { activeAccountId: null, revision: 0 }, codex: { activeAccountId: null, revision: 0 }, copilot: { activeAccountId: null, revision: 0 } },
-  autoBalance: { claude: emptyPolicy(), codex: emptyPolicy(), copilot: emptyPolicy() },
-  quotaObservations: { claude: {}, codex: {}, copilot: {} },
+  engineRouting: { claude: { activeAccountId: null, revision: 0 }, codex: { activeAccountId: null, revision: 0 }, copilot: { activeAccountId: null, revision: 0 }, antigravity: { activeAccountId: null, revision: 0 } },
+  autoBalance: { claude: emptyPolicy(), codex: emptyPolicy(), copilot: emptyPolicy(), antigravity: emptyPolicy() },
+  quotaObservations: { claude: {}, codex: {}, copilot: {}, antigravity: {} },
   heldDeliveries: {},
   deliveryOperationOwners: {},
   deliveryEvidenceCompactions: {},
@@ -2752,7 +3308,7 @@ const LIVE_CHILD_RECEIPT_STATES = new Set<SpawnReceipt["state"]>([
   "prompt-delivered",
   "path-pending",
 ]);
-const LIVE_CHILD_HOST_STATES = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
+export const LIVE_CHILD_HOST_STATES: ReadonlySet<AgentHostStatus> = new Set<AgentHostStatus>(["starting", "live", "idle", "handoff"]);
 export const SPAWN_STARTING_ADMISSION_LEASE_MS = 2 * 60_000;
 
 function childEntries(
@@ -2812,13 +3368,23 @@ function nativeGenerationId(pathname: string): string {
   return path.basename(pathname).match(/([0-9a-f-]{36})(?:\.jsonl)?$/i)?.[1] ?? crypto.randomUUID();
 }
 
-function normalizeGeneration(value: NativeGeneration, policy?: McpGrantPolicy): NativeGeneration {
-  return {
+function normalizeGeneration(value: NativeGeneration, policy?: McpGrantPolicy, engine?: AgentEngine): NativeGeneration {
+  const raw = value as NativeGeneration & { antigravityAccountId?: unknown };
+  const restoredAccountId = engine === "antigravity"
+    && value.accountId === null
+    && typeof raw.antigravityAccountId === "string"
+    && raw.antigravityAccountId.length > 0
+    ? raw.antigravityAccountId
+    : value.accountId;
+  const normalized: NativeGeneration & { antigravityAccountId?: unknown } = {
     ...value,
+    accountId: restoredAccountId,
     launchProfile: emptyLaunchProfile(value.launchProfile ?? {}, policy),
     historyHash: typeof value.historyHash === "string" ? value.historyHash : null,
     host: value.host && typeof value.host === "object" ? value.host : null,
   };
+  delete normalized.antigravityAccountId;
+  return normalized;
 }
 
 function normalizeProviderRetry(value: unknown): ProviderRetryEvidence | null {
@@ -2836,7 +3402,7 @@ function normalizeProviderRetry(value: unknown): ProviderRetryEvidence | null {
 function normalizeStructuredHost(value: unknown): StructuredHostColumns | null {
   if (!value || typeof value !== "object") return null;
   const host = value as Partial<StructuredHostColumns>;
-  if (host.kind !== "codex-app-server" && host.kind !== "claude-broker" && host.kind !== "copilot-acp") return null;
+  if (host.kind !== "codex-app-server" && host.kind !== "claude-broker" && host.kind !== "copilot-acp" && host.kind !== "antigravity-acp") return null;
   const eventCursor = (value as Record<string, unknown>).eventCursor;
   if (eventCursor !== undefined && (!Number.isSafeInteger(eventCursor) || (eventCursor as number) < 0)) {
     throw new Error("structured host event cursor is invalid");
@@ -2915,7 +3481,7 @@ function preserveStructuredScope(current: StructuredHostColumns | null | undefin
   return { ...next, scope };
 }
 
-function normalizeStructuredTerminationSurvivors(value: unknown): ProcessIdentity[] | undefined {
+function normalizeStructuredTerminationSurvivors(value: unknown, minimumPid = 2): ProcessIdentity[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error("structured termination survivor evidence is malformed");
   return value.map((identity: unknown) => {
@@ -2923,7 +3489,7 @@ function normalizeStructuredTerminationSurvivors(value: unknown): ProcessIdentit
       throw new Error("structured termination survivor identity is malformed");
     }
     const candidate = identity as Partial<ProcessIdentity>;
-    if (!Number.isSafeInteger(candidate.pid) || candidate.pid! <= 1
+    if (!Number.isSafeInteger(candidate.pid) || candidate.pid! < minimumPid
       || (typeof candidate.startIdentity !== "string" && candidate.startIdentity !== null)
       || (candidate.bootEpoch !== undefined && typeof candidate.bootEpoch !== "string" && candidate.bootEpoch !== null)) {
       throw new Error("structured termination survivor identity is malformed");
@@ -2934,6 +3500,39 @@ function normalizeStructuredTerminationSurvivors(value: unknown): ProcessIdentit
       ...(candidate.bootEpoch === undefined ? {} : { bootEpoch: candidate.bootEpoch }),
     };
   });
+}
+
+function parseDeferredSetupFailure(text: string): DeferredStructuredSpawnFailure {
+  const record = JSON.parse(text) as Partial<DeferredStructuredSpawnFailure> | null;
+  const evidence = record?.evidence;
+  if (!record || typeof record.launchId !== "string" || !record.launchId
+    || typeof record.conversationId !== "string" || !record.conversationId
+    || typeof record.setupStartedAt !== "string" || !Number.isFinite(Date.parse(record.setupStartedAt))
+    || typeof record.reason !== "string" || !record.reason
+    || !evidence || typeof evidence !== "object" || Array.isArray(evidence)
+    || !hasSetupCleanupEvidence(evidence)) throw new Error("invalid deferred setup failure");
+  normalizeStructuredTerminationSurvivors([record.owner], 1);
+  if (evidence.cleanupScope !== undefined && !validSetupScope(evidence.cleanupScope)) throw new Error("invalid setup scope");
+  for (const field of ["startWithheld", "execAckWithheld", "cleanupSurvivors", "cleanupCovered"] as const) {
+    normalizeStructuredTerminationSurvivors(evidence[field]);
+  }
+  if (evidence.refused !== undefined) {
+    if (!Array.isArray(evidence.refused)) throw new Error("invalid refused setup identities");
+    for (const item of evidence.refused) {
+      if (typeof item?.engine !== "boolean") throw new Error("invalid refused setup identity");
+      normalizeStructuredTerminationSurvivors([item.identity]);
+    }
+  }
+  if (evidence.cleanupUnresolvedPids !== undefined
+    && (!Array.isArray(evidence.cleanupUnresolvedPids)
+      || evidence.cleanupUnresolvedPids.some(pid => !Number.isSafeInteger(pid) || pid <= 0))) {
+    throw new Error("invalid unresolved setup identities");
+  }
+  if ((evidence.cleanupIncomplete !== undefined && evidence.cleanupIncomplete !== true)
+    || (evidence.cleanupTreeUnverified !== undefined && evidence.cleanupTreeUnverified !== true)) {
+    throw new Error("invalid deferred setup flags");
+  }
+  return record as DeferredStructuredSpawnFailure;
 }
 
 function storedPaneAgent(value: AgentRegistryEntry): ProcessIdentity | null {
@@ -2961,8 +3560,20 @@ export function storedPaneAgentRuns(
 
 function normalizeEntry(value: AgentRegistryEntry, policy?: McpGrantPolicy): AgentRegistryEntry {
   const terminationSurvivors = normalizeStructuredTerminationSurvivors(value.structuredTerminationSurvivors);
-  return {
+  const raw = value as AgentRegistryEntry & { antigravityAccountId?: unknown };
+  const restoredAccountId = value.key?.engine === "antigravity"
+    && value.accountId === null
+    && typeof raw.antigravityAccountId === "string"
+    && raw.antigravityAccountId.length > 0
+    ? raw.antigravityAccountId
+    : value.accountId;
+  const normalized: AgentRegistryEntry & {
+    antigravityAccountId?: unknown;
+    antigravityProjection?: unknown;
+    antigravityProjections?: unknown;
+  } = {
     ...value,
+    accountId: restoredAccountId,
     ...(value.launchProfile ? { launchProfile: emptyLaunchProfile(value.launchProfile, policy) } : {}),
     /* A row written while agents ran in terminal panes names a pane as its
        host. Nothing can reach that pane any more, so the row loads without a
@@ -2975,6 +3586,10 @@ function normalizeEntry(value: AgentRegistryEntry, policy?: McpGrantPolicy): Age
     ...(value.structuredHost?.exitProcess ? { hostExitProcess: value.structuredHost.exitProcess } : {}),
     ...(terminationSurvivors === undefined ? {} : { structuredTerminationSurvivors: terminationSurvivors }),
   };
+  delete normalized.antigravityAccountId;
+  delete normalized.antigravityProjection;
+  delete normalized.antigravityProjections;
+  return normalized;
 }
 
 function normalizeLineageEdge(value: SpawnLineageEdge): SpawnLineageEdge {
@@ -3003,7 +3618,7 @@ function normalizeMemberships(value: unknown): RegistryFile["memberships"] {
         || typeof row.role !== "string" || !row.role
         || typeof row.slot !== "string" || !row.slot) return [];
       const runtime = row.runtime && typeof row.runtime === "object"
-        && (row.runtime.engine === "claude" || row.runtime.engine === "codex")
+        && (row.runtime.engine === "claude" || row.runtime.engine === "codex" || row.runtime.engine === "antigravity")
         ? {
             engine: row.runtime.engine,
             model: typeof row.runtime.model === "string" ? row.runtime.model : null,
@@ -3118,7 +3733,7 @@ function normalizeSwitchHold(value: unknown): ConversationSwitchHold | null {
 
 function normalizeConversation(value: RegistryConversation, policy?: McpGrantPolicy): RegistryConversation {
   const generations = Array.isArray(value.generations)
-    ? value.generations.map((generation) => normalizeGeneration(generation, policy))
+    ? value.generations.map((generation) => normalizeGeneration(generation, policy, value.engine))
     : [];
   const current = generations.at(-1);
   const legacyContinuity = (value.migration as (ConversationMigration & { continuityPaths?: unknown }) | null)?.continuityPaths;
@@ -3198,6 +3813,10 @@ function normalizeConversation(value: RegistryConversation, policy?: McpGrantPol
     reconfigureWithdrawals: normalizeReconfigureWithdrawals((value as Partial<RegistryConversation>).reconfigureWithdrawals),
     switchHold: normalizeSwitchHold((value as Partial<RegistryConversation>).switchHold),
     migration,
+    creditGuardReseat: value.creditGuardReseat && typeof value.creditGuardReseat.intentId === "string"
+      && value.creditGuardReseat.intentId.length > 0 && typeof value.creditGuardReseat.evidence === "string"
+      && /^[a-f0-9]{64}$/.test(value.creditGuardReseat.evidence)
+      ? { intentId: value.creditGuardReseat.intentId, evidence: value.creditGuardReseat.evidence } : undefined,
     migrationOptOut,
     supersededBy,
     agentRole: normalizeAgentRole((value as Partial<RegistryConversation>).agentRole),
@@ -3325,7 +3944,10 @@ export function conversationRegistryEntries<C extends "heldDeliveries" | "delive
 ): Array<[string, RegistryFile[C][string]]> {
   const rows = file[collection] as Record<string, RegistryFile[C][string]>;
   return registryKeysMatching(file, collection, "conversationId", conversationIdentities(file, id))
-    .flatMap((key) => rows[key] ? [[key, rows[key]!] as [string, RegistryFile[C][string]]] : []);
+    .flatMap((key) => {
+      const row = rows[key];
+      return row ? [[key, row] as [string, RegistryFile[C][string]]] : [];
+    });
 }
 
 /** Recovery hydrates only this message key and recipient. The bound refuses
@@ -3346,7 +3968,10 @@ export function deliveryRegistryEntriesForKey<C extends "heldDeliveries" | "deli
     const keys = registryKeysMatchingBounded(file, collection, filters, DELIVERY_KEY_ROW_LIMIT + 1);
     if (keys.length > DELIVERY_KEY_ROW_LIMIT) throw new Error("delivery key recovery exceeds its row budget");
     const rows = file[collection] as Record<string, RegistryFile[C][string]>;
-    return keys.flatMap(key => rows[key] ? [[key, rows[key]!] as [string, RegistryFile[C][string]]] : []);
+    return keys.flatMap(key => {
+      const row = rows[key];
+      return row ? [[key, row] as [string, RegistryFile[C][string]]] : [];
+    });
   }));
 }
 
@@ -3431,6 +4056,13 @@ function normalizeHeldDelivery(value: HeldDelivery): HeldDelivery {
   };
 }
 
+function deliveriesForOperation(file: RegistryFile, operationId: string): HeldDelivery[] {
+  const named = registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId);
+  const legacy = file.heldDeliveries[operationId];
+  if (legacy?.command.operationId === operationId && !named.some(row => row.id === legacy.id)) named.push(legacy);
+  return named;
+}
+
 function terminalDeliveryState(
   delivery: HeldDelivery | null | undefined,
 ): Extract<HeldDelivery["state"], "delivered" | "failed"> | null {
@@ -3443,6 +4075,19 @@ function discardableDeliveryFailure(error: string | null, disposition: DeliveryT
   reason = OPERATOR_DISCARDED_DELIVERY_REASON): boolean {
   return error === reason || disposition === "unverified" || (disposition === null
     && !error?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX));
+}
+
+/** The in-memory reader returns the same startup identities as SQLite: only
+ * what is needed to revisit a reservation after compaction. */
+export function terminalDeliveryPage(file: RegistryFile, after: string, limit: number) {
+  return registryCollectionPage(file, "heldDeliveries", after, limit,
+    { field: "state", value: ["delivery-uncertain", "failed"] }).map(id => {
+    const delivery = file.heldDeliveries[id]!;
+    const operationId = delivery.command.operationId;
+    const owner = file.deliveryOperationOwners[operationId];
+    return { id, operationId, conversationId: delivery.conversationId, state: delivery.state,
+      settledAt: owner?.deliveryId === id && owner.terminalState === "failed" ? owner.settledAt : null };
+  });
 }
 
 function terminalDeliveryFailureIsAbsorbing(delivery: HeldDelivery): boolean {
@@ -3474,7 +4119,8 @@ function syncDeliveryOperationOwnerState(
   owner.terminalState = terminalState;
   if (terminalState === null) {
     delete owner.incomingHealthOutcome;
-    if (delivery.state === "delivery-uncertain" && !owner.incomingUncertaintyObserved) recordIncomingDeliveryOwner(file, owner, true);
+    if (delivery.state === "delivery-uncertain" && !owner.incomingUncertaintyObserved
+      && !owner.incomingUncertaintyAcknowledgement) recordIncomingDeliveryOwner(file, owner, true);
     owner.terminalDisposition = null;
     owner.terminalReason = null;
     delete owner.primaryFailure;
@@ -3496,22 +4142,58 @@ function recordIncomingDeliveryOwner(file: RegistryFile, owner: DeliveryOperatio
   const conversation = file.conversations[resolveConversationAlias(file, owner.conversationId)];
   const state = !pendingUncertainty && owner.terminalState === "delivered" ? "delivered"
     : !pendingUncertainty && owner.terminalDisposition === "lost" ? "failed" : "unverified";
+  const counted = state === "unverified" && !owner.incomingUncertaintyAcknowledgement;
   if (conversation) {
     const admissionSeq = owner.admissionSeq ?? file.heldDeliveries[owner.deliveryId]?.admissionSeq;
-    const health = pendingUncertainty && conversation.incomingDeliveryHealth ? { ...conversation.incomingDeliveryHealth }
-      : incomingDeliveryOutcome(conversation.incomingDeliveryHealth, state, now(), owner.terminalReason, admissionSeq);
+    const previous = owner.incomingUncertaintyObserved && !counted
+      ? incomingHealthWithAdoptedOwners(file, conversation) : conversation.incomingDeliveryHealth;
+    const health = pendingUncertainty && previous ? { ...previous }
+      : incomingDeliveryOutcome(previous, state, now(), owner.terminalReason, admissionSeq);
     const operationId = owner.command.operationId;
-    health.lastOperationId = operationId.length <= 200 ? operationId : undefined;
-    if (state === "failed" && (admissionSeq === undefined || conversation.incomingDeliveryHealth?.lastOutcomeAdmissionSeq === undefined
-      || admissionSeq >= conversation.incomingDeliveryHealth.lastOutcomeAdmissionSeq)) health.episodeId = health.failures > 1
-      ? conversation.incomingDeliveryHealth?.episodeId
+    const ordered = admissionSeq === undefined || previous?.lastOutcomeAdmissionSeq === undefined || admissionSeq >= previous.lastOutcomeAdmissionSeq;
+    if (ordered || pendingUncertainty) health.lastOperationId = operationId.length <= 200 ? operationId : undefined;
+    if (state === "failed" && ordered) health.episodeId = health.failures > 1
+      ? previous?.episodeId
       : operationId.length <= 200 ? operationId : `sha256:${crypto.createHash("sha256").update(operationId).digest("hex")}`;
-    health.uncertain = Math.max(0, (health.uncertain ?? 0) + Number(state === "unverified") - Number(owner.incomingUncertaintyObserved === true));
+    health.uncertain = Math.max(0, (health.uncertain ?? 0) + Number(counted) - Number(owner.incomingUncertaintyObserved === true));
     conversation.incomingDeliveryHealth = health;
   }
   if (!pendingUncertainty) owner.incomingHealthOutcome = state;
-  if (state === "unverified") owner.incomingUncertaintyObserved = true;
+  if (counted) owner.incomingUncertaintyObserved = true;
   else delete owner.incomingUncertaintyObserved;
+}
+
+/** Older fork adoption could move a counted owner without its contribution.
+    Retained owners establish a floor, and the stored count can include older
+    owners whose records were compacted. */
+function* adoptedDeliveryOwners(file: RegistryFile, id: ViewerConversationId, indexed?: SqliteAgentRegistryStore) {
+  if (!indexed) {
+    const ids = conversationIdentities(file, id);
+    if (ids.length > 1) yield* registryRowsMatching(file, "deliveryOperationOwners", "conversationId", ids);
+    return;
+  }
+  if (!registryKeysMatchingBounded(file, "conversationAliases", [{ field: "alias", value: id }], 1).length) return;
+  for (const value of indexed.inventoryIdentities(id)) {
+    for (const key of indexed.reaperMatchingKeys("deliveryOperationOwners", { field: "conversationId", value })) {
+      const owner = indexed.reaperRow("deliveryOperationOwners", key);
+      if (owner) yield owner;
+    }
+  }
+}
+
+function incomingHealthWithAdoptedOwners(file: RegistryFile, conversation: RegistryConversation,
+  indexed?: SqliteAgentRegistryStore): IncomingDeliveryHealth | undefined {
+  const health = conversation.incomingDeliveryHealth;
+  let retained = 0;
+  let lastAt: string | null = null;
+  for (const owner of adoptedDeliveryOwners(file, conversation.id, indexed)) {
+    if (!owner.incomingUncertaintyObserved) continue;
+    retained++;
+    const at = owner.settledAt ?? owner.createdAt;
+    if (!lastAt || at > lastAt) lastAt = at;
+  }
+  if (!lastAt || retained <= (health?.uncertain ?? 0)) return health;
+  return { ...(health ?? incomingDeliveryOutcome(undefined, "unverified", lastAt, null)), uncertain: retained };
 }
 
 function placeDeliveryForRetryInFile(
@@ -3583,22 +4265,6 @@ function initialSpawnReceiptOf(file: RegistryFile, delivery: HeldDelivery): Spaw
   return receipt;
 }
 
-/* What the failed-launch convergence can tell from a delivery alone: whose
-   first message it is, and which side of the join it could still owe. A
-   settled first message owes nothing, so its receipt is never read. */
-const INITIAL_SPAWN_DELIVERIES: RegistryRowProjector<"heldDeliveries", { launchId: string; failed: boolean } | null> = {
-  id: "initial-spawn-deliveries-v1", collection: "heldDeliveries",
-  project: (delivery) => {
-    const clientMessageId = delivery.clientMessageId;
-    if (!clientMessageId || !clientMessageId.startsWith("spawn_")) return null;
-    const launchId = clientMessageId.slice("spawn_".length);
-    if (delivery.command.operationId !== `spawn_message_${launchId}`) return null;
-    if (delivery.state === "failed") return { launchId, failed: true };
-    return delivery.attempts === 0 && (delivery.state === "held" || delivery.state === "assigned")
-      ? { launchId, failed: false } : null;
-  },
-};
-
 /** A terminal first-message delivery failure makes its launch receipt terminal
     too. Leaving the receipt path-pending would keep the operator card live
     without a retry action even though its only prompt can no longer arrive. */
@@ -3606,12 +4272,48 @@ function failInitialSpawnReceiptForDelivery(file: RegistryFile, delivery: HeldDe
   if (delivery.state !== "failed") return;
   const receipt = initialSpawnReceiptOf(file, delivery);
   if (!receipt || ["completed", "failed", "conflicted"].includes(receipt.state)) return;
+  // Deadline admission already proved no journal command was created. Keep
+  // that staged identity live until its reaper settles the original runtime
+  // operation and fences projection cleanup. Other terminal delivery causes
+  // retain the existing immediate receipt behavior.
+  if (receipt.transport === "structured" && stagedLaunchRecovery(receipt)
+    && delivery.error?.startsWith("staged launch publication deadline expired")) return;
   receipt.state = "failed";
   receipt.error = delivery.error ?? "initial prompt delivery failed";
   markFailedLaunchReporting(receipt);
   const bound = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
   if (!receipt.hostSetup || receipt.hostSetup.cleanupConfirmed
     || (bound?.structuredHost?.process && bound.structuredHostOperationId === receipt.launchId)) receipt.admissionOwner = null;
+}
+
+/** Fresh spawn admissions running in this process, from the durable
+    reservation through the membership record, by launch id. */
+const spawnAdmissionsInFlight = new Set<string>();
+
+/** How long a reservation whose task membership never committed keeps a live
+    admission owner. The admission's own writer deadline is 30 seconds, after
+    which its owner has recorded membership, failed the receipt or released
+    custody; an owner still recorded past this bound holds nothing. */
+export const UNCONSUMED_ADMISSION_OWNER_BOUND_MS = 2 * 60_000;
+
+/** Whether a reservation whose membership is not yet committed may still be
+    committing it: its admission runs in this process, or a live owner holds it
+    inside the bound. Such a launch is never retired; it admits or fails by
+    itself. */
+export function spawnReceiptAdmissionLive(receipt: SpawnReceipt, ownerAlive: (owner: ProcessIdentity) => boolean,
+  nowMs = Date.now()): boolean {
+  if (receipt.state !== "starting" || receipt.membershipAdmitted !== false || receipt.key || receipt.pane) return false;
+  if (spawnAdmissionsInFlight.has(receipt.launchId)) return true;
+  if (!receipt.admissionOwner || !ownerAlive(receipt.admissionOwner)) return false;
+  const created = Date.parse(receipt.createdAt);
+  return !Number.isFinite(created) || nowMs - created < UNCONSUMED_ADMISSION_OWNER_BOUND_MS;
+}
+
+/** See {@link AgentRegistry.spawnReceiptDispatchStranded}. */
+export function spawnReceiptStranded(receipt: SpawnReceipt, ownerAlive: (owner: ProcessIdentity) => boolean): boolean {
+  return receipt.transport === "structured" && receipt.state === "starting" && !receipt.key && !receipt.pane
+    && !receipt.rejection && receipt.membershipAdmitted !== false && !receipt.hostSetupStartedAt && !receipt.queuedPinnedSpawn
+    && (!receipt.admissionOwner || !ownerAlive(receipt.admissionOwner));
 }
 
 function markFailedLaunchReporting(receipt: SpawnReceipt, announce = true): void {
@@ -3631,11 +4333,12 @@ function markFailedLaunchReporting(receipt: SpawnReceipt, announce = true): void
     Only attempts-zero held/assigned rows are failed from receipt evidence. An
     attempted/uncertain delivery keeps its ambiguity and settles from its own
     journal outcome. Returns changed delivery ids and is idempotent. */
-function terminalizeFailedSpawnDeliveriesInFile(file: RegistryFile, onlyLaunchId?: string): string[] {
+function terminalizeFailedSpawnDeliveriesInFile(file: RegistryFile, onlyLaunchId?: string, onlyDeliveryId?: string): string[] {
   const changed: string[] = [];
   /* A launch's first message carries its launch in its operation id, so one
      launch's failure reads that row by index, not every retained delivery. */
-  const deliveries = onlyLaunchId === undefined
+  const selected = onlyDeliveryId === undefined ? undefined : file.heldDeliveries[onlyDeliveryId];
+  const deliveries = onlyDeliveryId !== undefined ? (selected ? [selected] : []) : onlyLaunchId === undefined
     ? Object.values(file.heldDeliveries)
     : registryRowsMatching(file, "heldDeliveries", "command.operationId", `spawn_message_${onlyLaunchId}`);
   for (const delivery of deliveries) {
@@ -3698,15 +4401,15 @@ function inspectDeliveryReservation(
   commandInput: HeldDeliveryCommandInput,
 ): DeliveryReservationInspection {
   const canonicalId = resolveConversationAlias(file, conversationId);
-  let existing = clientMessageId ? conversationRows(file, "heldDeliveries", canonicalId).find((item) =>
-    resolveConversationAlias(file, item.conversationId) === canonicalId
-    && item.clientMessageId === clientMessageId) : undefined;
+  let existing = clientMessageId ? deliveryRegistryEntriesForKey(file, "heldDeliveries", clientMessageId, [canonicalId])
+    .find(([, item]) => resolveConversationAlias(file, item.conversationId) === canonicalId
+      && item.clientMessageId === clientMessageId)?.[1] : undefined;
   const requestedCommand = canonicalHeldDeliveryCommand(commandInput, existing?.id ?? "pending-delivery");
   // An identified relay owns its receipt as that authenticated sender. Ordinary
   // historical sends retain their stamp-upgrade compatibility, but neither an
   // operator nor another sender can acquire a relay's reservation (or vice versa).
   const boundRelay = (command: HeldDeliveryCommand): boolean => command.origin?.kind === "agent"
-    && (command.origin.role === "orchestrator" || command.origin.role === "gateway")
+    && (command.origin.role === "orchestrator" || command.origin.role === "gateway" || command.origin.role === "legatus")
     && Boolean(command.origin.conversationId);
   const sameRelayOwner = (command: HeldDeliveryCommand): boolean =>
     (!boundRelay(command) && !boundRelay(requestedCommand))
@@ -3715,8 +4418,10 @@ function inspectDeliveryReservation(
   // Reservation retention must not release an authenticated author's key.
   // Check the longer-lived owner even when a new caller has no operation ID,
   // before the runtime journal can replay another author's receipt under it.
-  if (clientMessageId && conversationRows(file, "deliveryOperationOwners", canonicalId)
-    .some(owner => owner.clientMessageId === clientMessageId && !sameRelayOwner(owner.command))) {
+  const owners = clientMessageId ? deliveryRegistryEntriesForKey(file, "deliveryOperationOwners", clientMessageId, [canonicalId])
+    .filter(([, owner]) => owner.clientMessageId === clientMessageId
+      && resolveConversationAlias(file, owner.conversationId) === canonicalId) : [];
+  if (owners.some(([, owner]) => !sameRelayOwner(owner.command))) {
     throw new DeliveryReservationConflictError();
   }
   const requestDigest = heldDeliveryRequestDigest(canonicalId, text, requestedCommand);
@@ -3740,6 +4445,23 @@ function inspectDeliveryReservation(
     existing = undefined;
   }
   let terminalOperationRetry: DeliveryOperationOwner | null = null;
+  // Reservation and journal retention can both have elapsed. A surviving
+  // original still answers an exact replay. A different payload after
+  // expiry remains a fresh admission. A retry is never the original.
+  if (!existing && !supersededFailed) {
+    for (const [operationId, owner] of owners) {
+      if (owner.retryOfOperationId || operationId === commandInput.operationId) continue;
+      const matches = requestedDigests.has(owner.requestDigest)
+        && (!owner.contentDigest || !contentDigest || owner.contentDigest === contentDigest);
+      if (owner.terminalState === "failed" && owner.terminalDisposition !== "unverified"
+        && owner.terminalReason !== CORRUPT_HELD_DELIVERY_IMAGES_ERROR) continue;
+      if (!matches && owner.terminalState === "delivered") continue;
+      if (!matches || !owner.terminalState || terminalOperationRetry || commandInput.operationId) {
+        throw new DeliveryReservationConflictError();
+      }
+      terminalOperationRetry = clone(owner);
+    }
+  }
   if (!existing && commandInput.operationId) {
     const ownedDelivery = registryRowsMatching(file, "heldDeliveries", "command.operationId", requestedCommand.operationId)[0];
     const operationOwner = file.deliveryOperationOwners[requestedCommand.operationId]
@@ -3799,8 +4521,8 @@ function terminalDeliveryReplay(
     generationId: null,
     attempts: 0,
     assignedAt: null,
-    deliveredAt: retry.terminalState === "delivered" ? retry.createdAt : null,
-    error: retry.terminalState === "failed" ? "delivery failed" : null,
+    deliveredAt: retry.terminalState === "delivered" ? retry.settledAt ?? retry.createdAt : null,
+    error: retry.terminalState === "failed" ? retry.terminalReason ?? "delivery failed" : null,
   };
 }
 
@@ -3840,6 +4562,7 @@ function normalizeDeliveryOperationOwners(
         : owner.terminalState === "delivered" || owner.terminalState === "failed"
           ? owner.terminalState
           : terminalDeliveryState(settledDelivery);
+      const acknowledgement = normalizeDeliveryUncertaintyAcknowledgement(owner.incomingUncertaintyAcknowledgement);
       owners[operationId] = {
         conversationId: owner.conversationId as ViewerConversationId,
         runtimeConversationId: typeof owner.runtimeConversationId === "string" && owner.runtimeConversationId.startsWith("conversation_")
@@ -3887,6 +4610,7 @@ function normalizeDeliveryOperationOwners(
           : referencedDelivery?.deliveredAt ?? settledDelivery?.deliveredAt ?? null,
         ...(["delivered", "failed", "unverified"].includes(owner.incomingHealthOutcome ?? "") ? { incomingHealthOutcome: owner.incomingHealthOutcome } : {}),
         ...(owner.incomingUncertaintyObserved === true ? { incomingUncertaintyObserved: true as const } : {}),
+        ...(acknowledgement ? { incomingUncertaintyAcknowledgement: acknowledgement } : {}),
         ...(owner.directAdmission === "native-queue-add" ? { directAdmission: owner.directAdmission } : {}),
         ...(owner.delivery === "interrupt-then-turn-started" ? { delivery: owner.delivery } : {}),
         ...(owner.delivery === "interrupt-then-turn-started" && typeof owner.interruptedTurnId === "string" && owner.interruptedTurnId
@@ -3974,6 +4698,14 @@ function dropCompactedHeldDelivery(file: RegistryFile, delivery: HeldDelivery): 
   delete file.heldDeliveries[delivery.id];
 }
 
+/** Counted in the recipient's alarm, or named by a warning its sender still has open. */
+function deliveryOwnerHeldByAlarm([operationId, owner]: [string, DeliveryOperationOwner]): boolean {
+  if (owner.incomingUncertaintyObserved) return true;
+  if (owner.terminalState !== "failed" || owner.command.origin?.kind !== "agent") return false;
+  // A warning that cannot be read may still be open.
+  try { return sendFailureNoticeOpen(operationId); } catch { return true; }
+}
+
 function compactDeliveryOperationOwners(
   file: RegistryFile,
   onlyConversationId?: ViewerConversationId,
@@ -4004,7 +4736,16 @@ function compactDeliveryOperationOwners(
       Number(right.terminalDisposition === "unverified") - Number(left.terminalDisposition === "unverified")
       || right.createdAt.localeCompare(left.createdAt)
       || rightId.localeCompare(leftId));
-    for (const [operationId, owner] of owners.slice(DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT)) {
+    /* A receipt an open alarm still refers to is the only thing that can close
+       that alarm, so the others go first. The bound holds either way: when the
+       alarms alone fill it, the oldest of them leave. */
+    const excess = owners.length - DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT;
+    const dropped: typeof owners = [];
+    for (let index = owners.length - 1; index >= 0 && dropped.length < excess; index -= 1) {
+      if (!deliveryOwnerHeldByAlarm(owners[index]!)) dropped.push(...owners.splice(index, 1));
+    }
+    if (dropped.length < excess) dropped.push(...owners.splice(DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT));
+    for (const [operationId, owner] of dropped) {
       recordDroppedDeliveryEvidence(file, owner.conversationId, owner.clientMessageId);
       delete file.deliveryOperationOwners[operationId];
     }
@@ -4159,6 +4900,16 @@ function conversationOwnsPath(conversation: RegistryConversation, artifactPath: 
     || conversation.continuityPaths.includes(artifactPath);
 }
 
+/** The first other conversation of the same engine that holds this path, read
+    through the path index: a write that claims one transcript has no use for
+    the rest of the history. */
+function otherConversationOwningPath(
+  file: RegistryFile, conversation: RegistryConversation, pathname: string,
+): RegistryConversation | undefined {
+  return registryConversationsForPath(file, pathname)
+    .find((candidate) => candidate.id !== conversation.id && candidate.engine === conversation.engine);
+}
+
 function addConversationContinuityPath(conversation: RegistryConversation, pathname: string): void {
   if (conversation.generations.some((generation) => generation.path === pathname)) return;
   if (!conversation.continuityPaths.includes(pathname)) conversation.continuityPaths.push(pathname);
@@ -4188,8 +4939,7 @@ function adoptContinuityPathProvenance(
   conversation: RegistryConversation,
   pathname: string,
 ): void {
-  const provisionalOwner = Object.values(file.conversations).find((candidate) =>
-    candidate.id !== conversation.id && candidate.engine === conversation.engine && conversationOwnsPath(candidate, pathname));
+  const provisionalOwner = otherConversationOwningPath(file, conversation, pathname);
   if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, pathname)) {
     throw new Error("migration continuity path has another durable owner");
   }
@@ -4214,10 +4964,16 @@ function conversationDurabilityScore(file: RegistryFile, conversation: RegistryC
   score += registryKeysMatching(file, "receipts", "conversationId", conversation.id).length * 20;
   score += registryKeysMatching(file, "receipts", "parentConversationId", conversation.id).length * 5;
   if (file.lineageEdges[conversation.id]) score += 10;
-  for (const edge of Object.values(file.lineageEdges)) if (edge.parentConversationId === conversation.id) score += 5;
+  score += registryKeysMatching(file, "lineageEdges", "parentConversationId", conversation.id).length * 5;
   if (file.memberships[conversation.id]?.length) score += 10;
-  for (const delivery of Object.values(file.heldDeliveries)) if (delivery.conversationId === conversation.id) score += 5;
-  for (const owner of Object.values(file.deliveryOperationOwners)) if (owner.conversationId === conversation.id) score += 5;
+  const deliveries = registryRowsMatching(file, "heldDeliveries", "conversationId", conversation.id);
+  score += deliveries.length * 5;
+  const owners = new Set(registryKeysMatching(file, "deliveryOperationOwners", "conversationId", conversation.id));
+  /* A legacy delivery's own owner has no stored row for the index to find. */
+  for (const { command: { operationId } } of deliveries) {
+    if (file.deliveryOperationOwners[operationId]?.conversationId === conversation.id) owners.add(operationId);
+  }
+  score += owners.size * 5;
   return score;
 }
 
@@ -4444,8 +5200,10 @@ function stageOrRecordSupersedenceInFile(
  * same transaction. A still-live chain end keeps its edge pending; a vanished
  * party or a would-be cycle resolves the intent as unrecordable.
  */
-function commitPendingSupersedenceInFile(file: RegistryFile): void {
-  for (const [key, pending] of Object.entries(file.pendingSupersedence)) {
+function commitPendingSupersedenceInFile(file: RegistryFile, keys = Object.keys(file.pendingSupersedence)): void {
+  for (const key of keys) {
+    const pending = file.pendingSupersedence[key];
+    if (!pending) continue;
     const predecessor = resolveConversationAlias(file, pending.predecessorConversationId);
     const successor = resolveConversationAlias(file, pending.successorConversationId);
     if (!file.conversations[predecessor] || !file.conversations[successor]) {
@@ -4562,16 +5320,27 @@ function snapshotConversationLookup(
   };
 }
 
+function mergedIncomingHealth(file: RegistryFile, target: RegistryConversation, owner: RegistryConversation,
+  indexed?: SqliteAgentRegistryStore): IncomingDeliveryHealth | undefined {
+  const targetHealth = incomingHealthWithAdoptedOwners(file, target, indexed);
+  const ownerHealth = incomingHealthWithAdoptedOwners(file, owner, indexed);
+  if (!targetHealth && !ownerHealth?.uncertain) return;
+  return { ...(targetHealth ?? ownerHealth!),
+    uncertain: (targetHealth?.uncertain ?? 0) + (ownerHealth?.uncertain ?? 0) };
+}
+
 function adoptProvisionalOwner(
   file: RegistryFile,
   owner: RegistryConversation,
   target: RegistryConversation,
   pathname: string,
+  indexed?: { store: SqliteAgentRegistryStore; health: IncomingDeliveryHealth | undefined },
 ): boolean {
   if (!scannerAllocatedProvisionalOwner(owner, pathname)) return false;
   /* The owner's opt-out can still be on its way from a stop's sweep, and the
      sweep will not find the owner once it is adopted. */
-  const ownerOptOut = standingMigrationOptOut(owner, pendingStopSweeps(file, owner.engine));
+  const ownerOptOut = standingMigrationOptOut(owner, indexed
+    ? indexed.store.inventoryStopSweeps(owner.engine) : pendingStopSweeps(file, owner.engine));
   if (ownerOptOut && (!target.migrationOptOut || migrationDecidedBefore(target.migrationOptOut, ownerOptOut))) {
     target.migrationOptOut = { ...ownerOptOut };
   }
@@ -4583,33 +5352,78 @@ function adoptProvisionalOwner(
   if (!owner.deliveryEvidenceTracked) target.deliveryEvidenceTracked = false;
   const admissionSeq = Math.max(target.deliveryAdmissionSeq ?? 0, owner.deliveryAdmissionSeq ?? 0);
   if (admissionSeq > 0) target.deliveryAdmissionSeq = admissionSeq;
-  for (const receipt of registryReceiptsReferencing(file, owner.id)) {
-    if (receipt.conversationId === owner.id) receipt.conversationId = target.id;
-    if (receipt.parentConversationId === owner.id) receipt.parentConversationId = target.id;
-    if (receipt.launchProfile.parentConversationId === owner.id) {
-      receipt.launchProfile = { ...receipt.launchProfile, parentConversationId: target.id };
+  const health = indexed ? indexed.health : mergedIncomingHealth(file, target, owner);
+  if (health) target.incomingDeliveryHealth = health;
+  if (!indexed) reassignProvisionalReferences(file, owner.id, target.id, provisionalReferences(file, owner.id, target.id));
+  file.conversationAliases[owner.id] = target.id;
+  delete file.conversations[owner.id];
+  file.conversationRevision[target.engine] += 1;
+  file.engineRouting[target.engine].revision += 1;
+  return true;
+}
+
+type AdoptionCollection = "receipts" | "lineageEdges" | "memberships" | "heldDeliveries" | "deliveryOperationOwners"
+  | "entries" | "conversations" | "conversationAliases";
+
+/** The rows an adoption can change: the ones that name the adopted owner, and
+    the two identities' own edge and memberships, which are merged. Undefined
+    for a file held whole, whose collections are walked instead. */
+function provisionalReferences(
+  file: RegistryFile, ownerId: ViewerConversationId, targetId: ViewerConversationId,
+): Partial<Record<AdoptionCollection, string[]>> | undefined {
+  const conversations = registryKeysMentioning(file, "conversations", ownerId);
+  if (!conversations) return undefined;
+  const mentioning = (collection: "lineageEdges" | "memberships" | "entries") => registryKeysMentioning(file, collection, ownerId)!;
+  return {
+    receipts: registryReceiptsReferencing(file, ownerId).map(receipt => receipt.launchId),
+    lineageEdges: [...new Set([ownerId, targetId, ...mentioning("lineageEdges")])],
+    memberships: [...new Set([ownerId, targetId, ...mentioning("memberships")])],
+    heldDeliveries: registryKeysMatching(file, "heldDeliveries", "conversationId", ownerId),
+    deliveryOperationOwners: registryKeysMatching(file, "deliveryOperationOwners", "conversationId", ownerId),
+    entries: mentioning("entries"),
+    conversations,
+    conversationAliases: registryKeysMatching(file, "conversationAliases", "alias", ownerId),
+  };
+}
+
+function reassignProvisionalReferences(file: RegistryFile, ownerId: ViewerConversationId, targetId: ViewerConversationId,
+  indexed?: Partial<Record<AdoptionCollection, string[]>>): void {
+  const rows = <C extends AdoptionCollection>(collection: C) => {
+    const data = file[collection] as Record<string, RegistryFile[C][string]>;
+    const keys = indexed ? indexed[collection] ?? [] : Object.keys(data);
+    return keys.flatMap(key => data[key] === undefined ? [] : [[key, data[key]!] as const]);
+  };
+  const receipts = indexed ? rows("receipts").map(([, row]) => row) : registryReceiptsReferencing(file, ownerId);
+  for (const receipt of receipts) {
+    if (receipt.conversationId === ownerId) receipt.conversationId = targetId;
+    if (receipt.parentConversationId === ownerId) receipt.parentConversationId = targetId;
+    if (receipt.launchProfile.parentConversationId === ownerId) {
+      receipt.launchProfile = { ...receipt.launchProfile, parentConversationId: targetId };
     }
   }
   const reassignedEdges: RegistryFile["lineageEdges"] = {};
-  for (const edge of Object.values(file.lineageEdges)) {
+  for (const [, edge] of rows("lineageEdges")) {
     const reassigned = {
       ...edge,
-      childConversationId: edge.childConversationId === owner.id ? target.id : edge.childConversationId,
-      parentConversationId: edge.parentConversationId === owner.id ? target.id : edge.parentConversationId,
-      reviewsConversationId: edge.reviewsConversationId === owner.id ? target.id : edge.reviewsConversationId,
+      childConversationId: edge.childConversationId === ownerId ? targetId : edge.childConversationId,
+      parentConversationId: edge.parentConversationId === ownerId ? targetId : edge.parentConversationId,
+      reviewsConversationId: edge.reviewsConversationId === ownerId ? targetId : edge.reviewsConversationId,
     };
     if (reassigned.childConversationId === reassigned.parentConversationId) continue;
     const existing = reassignedEdges[reassigned.childConversationId];
-    if (!existing || edge.childConversationId === target.id) reassignedEdges[reassigned.childConversationId] = reassigned;
+    if (!existing || edge.childConversationId === targetId) reassignedEdges[reassigned.childConversationId] = reassigned;
   }
-  file.lineageEdges = reassignedEdges;
+  if (indexed) {
+    for (const key of indexed.lineageEdges ?? []) if (!reassignedEdges[key]) delete file.lineageEdges[key];
+    Object.assign(file.lineageEdges, reassignedEdges);
+  } else file.lineageEdges = reassignedEdges;
   const reassignedMemberships: RegistryFile["memberships"] = {};
-  for (const [conversationId, memberships] of Object.entries(file.memberships)) {
-    const reassignedConversationId = conversationId === owner.id ? target.id : conversationId as ViewerConversationId;
+  for (const [conversationId, memberships] of rows("memberships")) {
+    const reassignedConversationId = conversationId === ownerId ? targetId : conversationId as ViewerConversationId;
     const rows = memberships.map((membership) => ({
       ...membership,
       conversationId: reassignedConversationId,
-      parentConversationId: membership.parentConversationId === owner.id ? target.id : membership.parentConversationId,
+      parentConversationId: membership.parentConversationId === ownerId ? targetId : membership.parentConversationId,
     }));
     const destination = reassignedMemberships[reassignedConversationId] ?? [];
     for (const row of rows) {
@@ -4619,35 +5433,33 @@ function adoptProvisionalOwner(
     }
     reassignedMemberships[reassignedConversationId] = destination;
   }
-  file.memberships = reassignedMemberships;
-  for (const delivery of Object.values(file.heldDeliveries)) {
-    if (delivery.conversationId === owner.id) delivery.conversationId = target.id;
+  if (indexed) {
+    if (indexed.memberships?.includes(ownerId)) delete file.memberships[ownerId];
+    Object.assign(file.memberships, reassignedMemberships);
+  } else file.memberships = reassignedMemberships;
+  for (const [, delivery] of rows("heldDeliveries")) {
+    if (delivery.conversationId === ownerId) delivery.conversationId = targetId;
   }
-  for (const operationOwner of Object.values(file.deliveryOperationOwners)) {
-    if (operationOwner.conversationId === owner.id) {
-      operationOwner.conversationId = target.id;
+  for (const [, operationOwner] of rows("deliveryOperationOwners")) {
+    if (operationOwner.conversationId === ownerId) {
+      operationOwner.conversationId = targetId;
     }
   }
-  for (const entry of Object.values(file.entries)) {
-    if (entry.launchProfile?.parentConversationId === owner.id) {
-      entry.launchProfile = { ...entry.launchProfile, parentConversationId: target.id };
+  for (const [, entry] of rows("entries")) {
+    if (entry.launchProfile?.parentConversationId === ownerId) {
+      entry.launchProfile = { ...entry.launchProfile, parentConversationId: targetId };
     }
   }
-  for (const conversation of Object.values(file.conversations)) {
+  for (const [, conversation] of rows("conversations")) {
     for (const generation of conversation.generations) {
-      if (generation.launchProfile.parentConversationId === owner.id) {
-        generation.launchProfile = { ...generation.launchProfile, parentConversationId: target.id };
+      if (generation.launchProfile.parentConversationId === ownerId) {
+        generation.launchProfile = { ...generation.launchProfile, parentConversationId: targetId };
       }
     }
   }
-  for (const [alias, destination] of Object.entries(file.conversationAliases)) {
-    if (destination === owner.id) file.conversationAliases[alias] = target.id;
+  for (const [alias, destination] of rows("conversationAliases")) {
+    if (destination === ownerId) file.conversationAliases[alias] = targetId;
   }
-  file.conversationAliases[owner.id] = target.id;
-  delete file.conversations[owner.id];
-  file.conversationRevision[target.engine] += 1;
-  file.engineRouting[target.engine].revision += 1;
-  return true;
 }
 
 /**
@@ -4792,7 +5604,7 @@ function normalizeQueuedPinnedSpawn(value: unknown, policy?: McpGrantPolicy): Qu
     || !candidate.accountId
     || (candidate.locale !== "en" && candidate.locale !== "uk")
     || !spec
-    || (spec.engine !== "claude" && spec.engine !== "codex" && spec.engine !== "copilot")
+    || (spec.engine !== "claude" && spec.engine !== "codex" && spec.engine !== "copilot" && spec.engine !== "antigravity")
     || typeof spec.command !== "string"
     || typeof spec.cwd !== "string"
     || typeof spec.windowName !== "string"
@@ -4852,8 +5664,23 @@ function normalizePendingOrchestratorSeatIdentity(value: unknown): IdentityWaveS
 }
 
 function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnReceipt {
+  const wake = value.operatorLaunchWake;
+  if (wake !== undefined && (!wake || typeof wake.project !== "string" || !wake.project
+    || !["reserved", "pending", "recorded"].includes(wake.state))) throw new Error("operator launch wake is malformed");
   if (value.hostSetup && (!["preparing", "executing"].includes(value.hostSetup.phase)
     || !Array.isArray(value.hostSetup.processes)
+    || value.hostSetup.startWithheld !== undefined && !Array.isArray(value.hostSetup.startWithheld)
+    || value.hostSetup.execAckWithheld !== undefined && !Array.isArray(value.hostSetup.execAckWithheld)
+    || value.hostSetup.cleanupSurvivors !== undefined && !Array.isArray(value.hostSetup.cleanupSurvivors)
+    || value.hostSetup.cleanupCovered !== undefined && !Array.isArray(value.hostSetup.cleanupCovered)
+    || value.hostSetup.cleanupUnresolvedPids !== undefined && (!Array.isArray(value.hostSetup.cleanupUnresolvedPids)
+      || value.hostSetup.cleanupUnresolvedPids.some(pid => !Number.isSafeInteger(pid) || pid <= 0))
+    || value.hostSetup.cleanupIncomplete !== undefined && value.hostSetup.cleanupIncomplete !== true
+    || value.hostSetup.cleanupTreeUnverified !== undefined && value.hostSetup.cleanupTreeUnverified !== true
+    || value.hostSetup.execPermitGranted !== undefined && value.hostSetup.execPermitGranted !== true
+    || value.hostSetup.execProcessRecorded !== undefined && value.hostSetup.execProcessRecorded !== true
+    || value.hostSetup.resumeClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.resumeClaimEpoch)
+      || value.hostSetup.resumeClaimEpoch < 1 || value.purpose !== "resume-successor")
     || value.hostSetup.adoptionClaimEpoch !== undefined && (!Number.isSafeInteger(value.hostSetup.adoptionClaimEpoch)
       || value.hostSetup.adoptionClaimEpoch < 1))) throw new Error("structured setup custody is malformed");
   if (value.proactiveTaskIds !== undefined && (!Array.isArray(value.proactiveTaskIds)
@@ -4871,8 +5698,30 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     ...value,
     hostSetup: value.hostSetup ? { phase: value.hostSetup.phase,
       processes: normalizeStructuredTerminationSurvivors(value.hostSetup.processes)!,
+      ...(value.hostSetup.resumeClaimEpoch === undefined ? {} : { resumeClaimEpoch: value.hostSetup.resumeClaimEpoch }),
+      ...(value.hostSetup.cleanupScope && validSetupScope(value.hostSetup.cleanupScope)
+        ? { cleanupScope: value.hostSetup.cleanupScope } : {}),
       ...(value.hostSetup.adoptionClaimEpoch === undefined ? {} : { adoptionClaimEpoch: value.hostSetup.adoptionClaimEpoch }),
-      ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}) } : undefined,
+      ...(value.hostSetup.execPermitGranted === true ? { execPermitGranted: true } : {}),
+      ...(value.hostSetup.execProcessRecorded === true ? { execProcessRecorded: true } : {}),
+      ...(value.hostSetup.startWithheld === undefined ? {} : {
+        startWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.startWithheld),
+      }),
+      ...(value.hostSetup.execAckWithheld === undefined ? {} : {
+        execAckWithheld: normalizeStructuredTerminationSurvivors(value.hostSetup.execAckWithheld),
+      }),
+      ...(value.hostSetup.cleanupSurvivors === undefined ? {} : {
+        cleanupSurvivors: normalizeStructuredTerminationSurvivors(value.hostSetup.cleanupSurvivors),
+      }),
+      ...(value.hostSetup.cleanupCovered === undefined ? {} : {
+        cleanupCovered: normalizeStructuredTerminationSurvivors(value.hostSetup.cleanupCovered),
+      }),
+      ...(value.hostSetup.cleanupUnresolvedPids === undefined ? {} : {
+        cleanupUnresolvedPids: [...new Set(value.hostSetup.cleanupUnresolvedPids)].sort((a, b) => a - b),
+      }),
+      ...(value.hostSetup.cleanupConfirmed === true ? { cleanupConfirmed: true } : {}),
+      ...(value.hostSetup.cleanupIncomplete === true ? { cleanupIncomplete: true } : {}),
+      ...(value.hostSetup.cleanupTreeUnverified === true ? { cleanupTreeUnverified: true } : {}) } : undefined,
     memoryCap: memoryCap ?? undefined,
     clientAttemptId: typeof value.clientAttemptId === "string" ? value.clientAttemptId : null,
     requestDigest: typeof value.requestDigest === "string" ? value.requestDigest : null,
@@ -4927,9 +5776,11 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       : null,
     parentSource: value.parentSource === "explicit" || value.parentSource === "inferred-caller" ? value.parentSource : null,
     telegramSeatGrant: value.telegramSeatGrant === true,
+    deployGrant: value.agentRole === "deployer" && (!value.purpose || value.purpose === "launch")
+      ? normalizeDeployerGrant(value.deployGrant) : null,
     state,
     artifactLifecycle: value.artifactLifecycle === "materialized" ? "materialized" : "pending",
-    key: value.key && typeof value.key === "object" && (value.key.engine === "claude" || value.key.engine === "codex" || value.key.engine === "copilot") && typeof value.key.sessionId === "string" ? value.key : null,
+    key: value.key && typeof value.key === "object" && (value.key.engine === "claude" || value.key.engine === "codex" || value.key.engine === "copilot" || value.key.engine === "antigravity") && typeof value.key.sessionId === "string" ? value.key : null,
     pane,
     verifiedHost: value.verifiedHost && typeof value.verifiedHost === "object" && value.verifiedHost.kind === "tmux" ? value.verifiedHost : null,
     target: pane?.paneId ?? (typeof value.target === "string" && /^%\d+$/.test(value.target) ? value.target : null),
@@ -4948,6 +5799,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(Array.isArray(value.failureReporting.taskIds) ? { taskIds: value.failureReporting.taskIds.filter((id): id is string => typeof id === "string") } : {}),
     } } : {}),
     ...(value.failureRepairState === "pending" || value.failureRepairState === "handled" ? { failureRepairState: value.failureRepairState } : {}),
+    ...(value.snapshotRefusedBeforeDispatch === true ? { snapshotRefusedBeforeDispatch: true as const } : {}),
     membershipAdmitted: value.membershipAdmitted === false ? false : true,
     ...(normalizeCleanerSandboxObservation(value.cleanerSandbox) ? { cleanerSandbox: normalizeCleanerSandboxObservation(value.cleanerSandbox) } : {}),
     launchProfile: receiptLaunchProfile(value, policy),
@@ -5082,6 +5934,7 @@ function upgradeV1(parsed: Omit<Partial<RegistryFile>, "version">, policy?: McpG
       claude: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
       codex: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
       copilot: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
+      antigravity: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
     },
     entries: (parsed.entries as RegistryFile["entries"]) ?? {},
     receipts: Object.fromEntries(Object.entries((parsed.receipts as RegistryFile["receipts"]) ?? {}).map(([id, receipt]) => [id, normalizeReceipt(receipt, policy)])),
@@ -5121,7 +5974,7 @@ export function normalizeRegistry(
         ? parsed._jsonStoreId : null,
       agentStates: normalizeAgentStateRows(parsed.agentStates, "projection"),
       agentStateJournal: normalizeAgentStateRows(parsed.agentStateJournal, "journal"),
-      agentStateMetrics: normalizeAgentStateRows(parsed.agentStateMetrics, "metrics"),
+      agentStateMetrics: normalizeAgentStateRows(parsed.agentStateMetrics, "metrics", true),
       entries: Object.fromEntries(Object.entries(parsed.entries).map(([id, entry]) => [id, normalizeEntry(entry, policy)])),
       receipts: Object.fromEntries(Object.entries(parsed.receipts).map(([id, receipt]) => [id, normalizeReceipt(receipt, policy)])),
       lineageEdges: parsed.lineageEdges && typeof parsed.lineageEdges === "object"
@@ -5145,11 +5998,12 @@ export function normalizeRegistry(
       migrationIntents: parsed.migrationIntents && typeof parsed.migrationIntents === "object" ? parsed.migrationIntents : {},
       engineRouting: normalizeEngineRouting(parsed.engineRouting),
       autoBalance: parsed.autoBalance && typeof parsed.autoBalance === "object"
-        ? { claude: normalizePolicy(parsed.autoBalance.claude), codex: normalizePolicy(parsed.autoBalance.codex), copilot: normalizePolicy(parsed.autoBalance.copilot) }
+        ? { claude: normalizePolicy(parsed.autoBalance.claude), codex: normalizePolicy(parsed.autoBalance.codex), copilot: normalizePolicy(parsed.autoBalance.copilot), antigravity: normalizePolicy(parsed.autoBalance.antigravity) }
         : {
             claude: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
             codex: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
             copilot: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
+            antigravity: emptyPolicy(LEGACY_POLICY_RESTARTED_AT),
           },
       quotaObservations: parsed.quotaObservations && typeof parsed.quotaObservations === "object"
         ? normalizeQuotaObservations(parsed.quotaObservations)
@@ -5162,7 +6016,41 @@ export function normalizeRegistry(
         : {},
       pendingSupersedence: normalizePendingSupersedence(parsed.pendingSupersedence),
   });
-  return deferStoredGrantDecision ? normalized : reboundStoredMcpGrants(normalized, policy);
+  const result = deferStoredGrantDecision ? normalized : reboundStoredMcpGrants(normalized, policy);
+  const rawAgStates = (parsed as { antigravityAgentStates?: unknown }).antigravityAgentStates;
+  const entryMirroredRaw: Record<string, unknown> = {};
+  for (const rawEntry of Object.values(parsed.entries)) {
+    const entryObj = rawEntry as {
+      antigravityProjection?: { subject?: unknown };
+      antigravityProjections?: Record<string, { subject?: unknown }>;
+    } | null | undefined;
+    const single = entryObj?.antigravityProjection;
+    if (single && typeof single === "object" && typeof single.subject === "string" && single.subject.length > 0) {
+      entryMirroredRaw[single.subject] = single;
+    }
+    const multi = entryObj?.antigravityProjections;
+    if (multi && typeof multi === "object" && !Array.isArray(multi)) {
+      for (const [key, candidate] of Object.entries(multi)) {
+        if (candidate && typeof candidate === "object" && typeof candidate.subject === "string" && candidate.subject.length > 0) {
+          entryMirroredRaw[candidate.subject] = candidate;
+        } else if (key.length > 0 && candidate && typeof candidate === "object") {
+          entryMirroredRaw[key] = candidate;
+        }
+      }
+    }
+  }
+  const hasEntryMirrors = Object.keys(entryMirroredRaw).length > 0;
+  if (rawAgStates !== undefined || hasEntryMirrors) {
+    const fromEntries = hasEntryMirrors ? normalizeAgentStateRows(entryMirroredRaw, "projection") : {};
+    const fromTopLevel = rawAgStates !== undefined ? normalizeAgentStateRows(rawAgStates, "projection") : {};
+    Object.defineProperty(result, ANTIGRAVITY_JSON_STATES, {
+      configurable: true,
+      enumerable: false,
+      writable: true,
+      value: { ...fromEntries, ...fromTopLevel },
+    });
+  }
+  return result;
 }
 
 /* A registry persisted before an engine existed (Copilot, #2045) carries no
@@ -5178,6 +6066,7 @@ function normalizeEngineRouting(value: unknown): RegistryFile["engineRouting"] {
     routing[engine] = {
       activeAccountId: typeof route.activeAccountId === "string" ? route.activeAccountId : null,
       revision: Number.isSafeInteger(route.revision) ? route.revision : 0,
+      ...(Number.isSafeInteger(route.switchOnMessage?.order) ? { switchOnMessage: { order: route.switchOnMessage!.order } } : {}),
     };
   }
   return routing;
@@ -5196,6 +6085,24 @@ function normalizeQuotaObservations(value: Partial<RegistryFile["quotaObservatio
   for (const engine of Object.keys(observations) as AgentEngine[]) {
     const stored = value[engine];
     if (stored && typeof stored === "object") observations[engine] = stored;
+  }
+  // Older Codex failures could record sign-out without provider proof. Treat
+  // those ambiguous negatives as unknown; live and explicit sign-outs survive.
+  for (const [id, row] of Object.entries(observations.codex)) {
+    if (row?.authenticated !== false || row.confirmedSignOut === true || !row.provenance) continue;
+    const { source, reason } = row.provenance;
+    if (reason === "transcript-fallback" || reason === "quota-probe-failed" || reason === "quota-probe-timeout"
+      || source === "transcript" && reason?.includes("fallback")) {
+      const capturedAt = row.limits?.capturedAt;
+      const observedAt = source === "transcript" && reason === "transcript-fallback" && typeof capturedAt === "number"
+        && capturedAt >= 0 && capturedAt <= 8.64e12
+        ? new Date(Math.round(capturedAt * 1_000)).toISOString()
+        : row.observedAt;
+      if (observations.codex === value.codex) observations.codex = { ...observations.codex };
+      const normalized = { ...row, authenticated: null, authCheckedAt: null, observedAt };
+      delete normalized.confirmedSignOut;
+      observations.codex[id] = normalized;
+    }
   }
   return observations;
 }
@@ -5260,25 +6167,59 @@ function compactLaunchProfile(profile: LaunchProfile): Partial<LaunchProfile> {
 }
 
 function serializeRegistry(value: RegistryFile, sqliteRevision?: number): string {
+  const agStates = (value as RegistryFile & { [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection> })[ANTIGRAVITY_JSON_STATES];
+  const hasAgStates = Boolean(agStates && Object.keys(agStates).length > 0);
+  // In pure JSON (`off`) mode (`sqliteRevision === undefined`), also mirror all
+  // Antigravity projections onto their owning entry (`antigravityProjections`,
+  // keyed by subjectId so multiple retained process generations under one
+  // `entryKey` all survive!) because prior releases spread `{ ...value }` in
+  // `normalizeEntry`, preserving them even when they drop unknown top-level keys.
+  // Omit from `entries` in SQLite/dual-write modes so prior releases'
+  // `assertSqliteParity` matches SQLite byte-for-byte.
+  const entryProjectionsByKey = new Map<string, Record<string, AgentProjection>>();
+  if (sqliteRevision === undefined && hasAgStates && agStates) {
+    for (const [subject, projection] of Object.entries(agStates)) {
+      if (projection && typeof projection.entryKey === "string") {
+        let bucket = entryProjectionsByKey.get(projection.entryKey);
+        if (!bucket) {
+          bucket = {};
+          entryProjectionsByKey.set(projection.entryKey, bucket);
+        }
+        bucket[subject] = projection;
+      }
+    }
+  }
   const storage = {
     _jsonStoreId: value._jsonStoreId,
     ...value,
     ...(sqliteRevision === undefined ? {} : { _sqliteRevision: sqliteRevision }),
-    entries: Object.fromEntries(Object.entries(value.entries).map(([id, entry]) => [id, {
-      ...entry,
-      ...(entry.launchProfile ? { launchProfile: compactLaunchProfile(entry.launchProfile) } : {}),
-    }])),
+    agentStates: Object.fromEntries(
+      Object.entries(value.agentStates).filter(([, row]) => row?.facts?.engine !== "antigravity"),
+    ),
+    ...(hasAgStates ? { antigravityAgentStates: agStates } : {}),
+    entries: Object.fromEntries(Object.entries(value.entries).map(([id, entry]) => {
+      const storedEntry = registryEntryForStorage(entry);
+      const mirroredProjections = entryProjectionsByKey.get(id);
+      return [id, {
+        ...storedEntry,
+        ...(storedEntry.launchProfile ? { launchProfile: compactLaunchProfile(storedEntry.launchProfile) } : {}),
+        ...(mirroredProjections ? { antigravityProjections: mirroredProjections } : {}),
+      }];
+    })),
     receipts: Object.fromEntries(Object.entries(value.receipts).map(([id, receipt]) => [id, {
       ...receipt,
       launchProfile: compactLaunchProfile(receipt.launchProfile),
     }])),
-    conversations: Object.fromEntries(Object.entries(value.conversations).map(([id, conversation]) => [id, {
-      ...conversation,
-      generations: conversation.generations.map((generation) => ({
-        ...generation,
-        launchProfile: compactLaunchProfile(generation.launchProfile),
-      })),
-    }])),
+    conversations: Object.fromEntries(Object.entries(value.conversations).map(([id, conversation]) => {
+      const storedConversation = registryConversationForStorage(conversation);
+      return [id, {
+        ...storedConversation,
+        generations: storedConversation.generations.map((generation) => ({
+          ...generation,
+          launchProfile: compactLaunchProfile(generation.launchProfile),
+        })),
+      }];
+    })),
   };
   return JSON.stringify(storage) + "\n";
 }
@@ -5524,8 +6465,11 @@ export class AgentRegistry {
   private readonly sqliteMode: AgentRegistrySqliteMode;
   private readonly writerDeadlineMs: number | undefined;
   private writerAdmissionTail: Promise<void> = Promise.resolve();
+  private launchSetupCleanupAfter = "";
+  private deferredSetupFailureAfter = "";
   private readonly mcpGrantPolicy: McpGrantPolicy | undefined;
   private readonly sqliteStore: SqliteAgentRegistryStore | null;
+  private antigravityStuckCount: number | undefined;
   private lastDeliveryCompactionChangeId: number | null = null;
   private nextDeliveryCompactionAt: number | null = null;
   /** Synchronous writer admission lends its JSON claim to the mutation. */
@@ -5620,6 +6564,10 @@ export class AgentRegistry {
       onRowPayloadRead: storage.onSqliteRowPayloadRead,
       onRowPayloadParse: storage.onSqliteRowPayloadParse,
       onRevisionQuery: storage.onSqliteRevisionQuery,
+      /* The files projection worker reads the registry once per build and
+         replays the journal between builds; retaining a parse of every hot
+         row was the largest part of its resident memory. */
+      retainRowParses: process.env.LLV_FILES_RESPONSE_WORKER !== "1" && process.env.LLV_FILE_SCANNER_WORKER !== "1",
     });
     if (probeReader && backend.pendingJsonImport) {
       throw new RegistryReadError("the registry is waiting for the serving Viewer to import it");
@@ -5636,10 +6584,12 @@ export class AgentRegistry {
     if (this.sqliteMode === "off" && mayRunStartupMaintenance) {
       this.cleanupStaleTempFiles();
       this.compactAtStartup();
+      this.migrateLegacyJsonAntigravityAccountIds();
     }
     if (this.sqliteMode === "dual-write" && mayRunStartupMaintenance) {
       this.cleanupStaleTempFiles();
       this.synchronizeDualWriteStartup(storage.beforeDualWriteStartupReplace);
+      this.migrateLegacyJsonAntigravityAccountIds();
     }
     if (this.sqliteMode === "read") {
       const sqlite = this.sqliteStore!.snapshot();
@@ -5676,6 +6626,40 @@ export class AgentRegistry {
        install an identity a reader would then trust. */
     if ((backend.source === "environment" || backend.source === "default") && mayRunStartupMaintenance) {
       publishRegistryBackendIdentity(filename, this.sqliteMode, sqliteFilename);
+    }
+  }
+
+  private migrateLegacyJsonAntigravityAccountIds(): void {
+    try {
+      if (!fs.existsSync(this.filename)) return;
+      const rawText = fs.readFileSync(this.filename, "utf8");
+      if (!rawText.includes('"antigravity"')) return;
+      const parsed = JSON.parse(rawText) as {
+        antigravityAgentStates?: Record<string, unknown>;
+        entries?: Record<string, {
+          key?: { engine?: string };
+          accountId?: unknown;
+          antigravityProjection?: unknown;
+          antigravityProjections?: unknown;
+        }>;
+        conversations?: Record<string, { engine?: string; generations?: Array<{ accountId?: unknown }> }>;
+      };
+      const needsEntryMigration = Object.values(parsed.entries ?? {}).some(
+        (entry) => entry?.key?.engine === "antigravity" && typeof entry.accountId === "string" && entry.accountId.length > 0,
+      );
+      const needsConvMigration = Object.values(parsed.conversations ?? {}).some(
+        (conv) => conv?.engine === "antigravity" && Array.isArray(conv.generations)
+          && conv.generations.some((gen) => typeof gen?.accountId === "string" && gen.accountId.length > 0),
+      );
+      const needsTopLevelProjectionRestore = this.sqliteMode === "off"
+        && (!parsed.antigravityAgentStates || Object.keys(parsed.antigravityAgentStates).length === 0)
+        && Object.values(parsed.entries ?? {}).some(
+          (entry) => entry?.antigravityProjection !== undefined || entry?.antigravityProjections !== undefined,
+        );
+      if (!needsEntryMigration && !needsConvMigration && !needsTopLevelProjectionRestore) return;
+      this.mutate(() => {}, { deliveryOnly: true });
+    } catch {
+      /* Best-effort compatibility rewrite; normal reads/writes still normalize safely. */
     }
   }
 
@@ -5868,6 +6852,20 @@ export class AgentRegistry {
     return sqliteMirrorRevision(this.filename);
   }
 
+  /** The journal position of the newest change to any of `collections`, or
+      null when this registry keeps no journal (JSON mode). */
+  latestChangeIn(collections: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeIn(collections) ?? null; }
+    catch { return null; }
+  }
+
+  /** The journal position of the newest change outside `ignored`, or null when
+      this registry keeps no journal (JSON mode). */
+  latestChangeOutside(ignored: readonly import("./sqliteRegistryStore").RowCollection[]): number | null {
+    try { return this.sqliteStore?.latestChangeOutside(ignored) ?? null; }
+    catch { return null; }
+  }
+
   storageDiagnostics(): AgentRegistryStorageDiagnostics {
     const revision = this.sqliteStore?.revision() ?? null;
     const mirrorRevision = this.currentMirrorRevision();
@@ -6000,6 +6998,17 @@ export class AgentRegistry {
       this.assertSqliteParity(sqlite);
       this.compactAtStartupLocked(sqlite.revision);
       const file = readFile(this.filename, this.mcpGrantPolicy);
+      if (!(ANTIGRAVITY_JSON_STATES in file)) {
+        const recovered = this.sqliteStore!.readAllAntigravityAgentStates();
+        if (Object.keys(recovered).length > 0) {
+          Object.defineProperty(file, ANTIGRAVITY_JSON_STATES, {
+            configurable: true,
+            enumerable: false,
+            writable: true,
+            value: recovered,
+          });
+        }
+      }
       beforeReplace?.();
       const replacement = this.sqliteStore!.replace(file, sqlite.revision, { noWait: accountMutationHeld() });
       if (!replacement.replaced) {
@@ -6346,7 +7355,12 @@ export class AgentRegistry {
     }
   }
 
-  private mutate<T>(fn: (file: RegistryFile) => T, options: { deliveryOnly?: boolean } = {}): T {
+  private mutate<T>(fn: (file: RegistryFile) => T, options: {
+    deliveryOnly?: boolean;
+    deferPendingSupersedence?: boolean;
+    skipColdKeyInitialization?: boolean;
+    spawnMarkerRepair?: { key: string; launchId: string; backup: SpawnMarkerBackup };
+  } = {}): T {
     noteWriterAdmitted();
     const startedAt = performance.now();
     const result = this.mutateStorage(fn, options);
@@ -6360,21 +7374,31 @@ export class AgentRegistry {
     return result;
   }
 
-  private mutateStorage<T>(fn: (file: RegistryFile) => T, options: { deliveryOnly?: boolean }): T {
+  private mutateStorage<T>(fn: (file: RegistryFile) => T, options: {
+    deliveryOnly?: boolean;
+    deferPendingSupersedence?: boolean;
+    skipColdKeyInitialization?: boolean;
+    spawnMarkerRepair?: { key: string; launchId: string; backup: SpawnMarkerBackup };
+  }): T {
     /* Host-state mutations sweep staged supersedence edges (issue #383) after
        their own writes, so whichever transition marks a predecessor host dead —
        terminate, recovery, reconcile — retires its round in that same
        transaction, and an operator's discard within `fn` is final. */
+    const maintenanceWorker = this.sqliteMode === "sqlite" && process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1";
     const mutator = (file: RegistryFile): T => {
       const result = fn(file);
       // Delivery-only transitions cannot change the host eligibility used by
       // supersedence. Host mutations still settle every staged edge atomically.
-      if (!options.deliveryOnly) commitPendingSupersedenceInFile(file);
+      if (!options.deliveryOnly && !options.deferPendingSupersedence && !maintenanceWorker) commitPendingSupersedenceInFile(file);
       return result;
     };
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") {
       const operationName = new Error().stack?.split("\n")[3]?.match(/at (\w+)/)?.[1] ?? "anonymous";
-      const mutation = this.sqliteStore!.mutate(mutator, false, { operationName, noWait: accountMutationHeld() });
+      const mutation = this.sqliteStore!.mutate(mutator, false, {
+        operationName, noWait: accountMutationHeld(),
+        skipColdKeyInitialization: options.skipColdKeyInitialization ?? maintenanceWorker,
+        spawnMarkerRepair: options.spawnMarkerRepair,
+      });
       if (this.sqliteMode === "read") {
         this.mirrorDirty = this.lastMirroredRevision === null || mutation.revision > this.lastMirroredRevision;
         if (this.mirrorDirty) this.scheduleRollbackMirrorForCadence();
@@ -6460,14 +7484,14 @@ export class AgentRegistry {
    * mutation share the admitted transaction. Stores without a SQLite writer run it at once.
    */
   private async whenWriterHeld<T>(
-    correlation: { label: string; operationId?: string | null },
+    correlation: { label: string; operationId?: string | null; waitDeadlineAt?: number },
     operation: () => T,
     correlate?: (value: T) => { label: string; operationId?: string | null } | null,
   ): Promise<{ acquired: true; value: T } | { acquired: false }> {
     const startedAt = performance.now();
     return withViewerOperation("registry.write", () => this.withWriterAdmissionQueue(
       remaining => this.whenWriterAdmitted(correlation, operation, correlate, remaining),
-      this.writerDeadlineMs ?? 5_000,
+      Math.min(this.writerDeadlineMs ?? 5_000, Math.max(0, (correlation.waitDeadlineAt ?? Infinity) - Date.now())),
       () => {
         recordBlockingWait({ site: "registry-lock-async", synchronous: false,
           durationMs: performance.now() - startedAt, correlation, subject: "agent-registry", refused: true });
@@ -6555,7 +7579,7 @@ export class AgentRegistry {
 
   /** {@link deliveryWrite} for a coordinator step: the value, or
       {@link RegistryWriterBusyError} when the lock stayed held. */
-  async deliveryWriteOrBusy<T>(correlation: { label: string; operationId?: string | null }, write: () => T): Promise<T> {
+  async deliveryWriteOrBusy<T>(correlation: { label: string; operationId?: string | null; waitDeadlineAt?: number }, write: () => T): Promise<T> {
     const written = await this.whenWriterHeld(correlation, write);
     if (!written.acquired) throw new RegistryWriterBusyError(correlation.label, this.writerHolderDetail());
     return written.value;
@@ -6571,6 +7595,18 @@ export class AgentRegistry {
   private withMutationBatch<T>(write: () => T): T {
     return this.sqliteMode === "read" || this.sqliteMode === "sqlite"
       ? this.sqliteStore!.withMutationBatch(write) : write();
+  }
+
+  /** Whether a writer on this SQLite path also fences delivery mutations. */
+  deliveryWriterSharesDatabase(databaseFilename: string): boolean {
+    if (this.sqliteMode !== "read" && this.sqliteMode !== "sqlite") return false;
+    try {
+      // SQLite WAL paths follow symlinks. Compare canonical paths so a
+      // hard link with separate WAL and shared-memory files cannot match.
+      return fs.realpathSync(this.sqliteStore!.filename) === fs.realpathSync(databaseFilename);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -6652,9 +7688,18 @@ export class AgentRegistry {
     return { versions, owners, conversationsByPath };
   }
 
-  worktreeProtectionSnapshot(): WorktreeProtection {
+  /** `within` lets SQLite skip the rows that work elsewhere; the JSON file
+      answers with every row. */
+  worktreeProtectionSnapshot(within?: readonly string[]): WorktreeProtection {
     return this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
-      ? this.sqliteStore.worktreeProtectionSnapshot() : worktreeProtection(this.readOnlySnapshot());
+      ? this.sqliteStore.worktreeProtectionSnapshot(within) : worktreeProtection(this.readOnlySnapshot());
+  }
+
+  /** Changes with every SQLite commit, from any process; null when the registry
+      answers from its JSON file and a snapshot has to be read again. */
+  worktreeProtectionStamp(): string | null {
+    return this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+      ? this.sqliteStore.worktreeProtectionStamp() : null;
   }
 
   /** Prepare the recovery lookups through asynchronous writer admission. */
@@ -6663,7 +7708,7 @@ export class AgentRegistry {
   }
 
   /** Production boot and the candidate gate share the cooperative first view. */
-  async prepareReadOnlySnapshot(signal?: AbortSignal, options: { recoveryIndexes?: boolean } = {}): Promise<RegistryFile> {
+  async prepareReadOnlySnapshot(signal?: AbortSignal, options: RegistrySnapshotPreparationOptions = {}): Promise<RegistryFile> {
     signal?.throwIfAborted();
     if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
       return (await this.sqliteStore.prepareReadOnlySnapshot(signal, options)).file;
@@ -6673,7 +7718,62 @@ export class AgentRegistry {
 
   private readKeyed<T>(reader: (file: RegistryFile) => T, options: { skipColdKeyInitialization?: boolean } = {}): T {
     return measureRegistryRead("registry.keyed", () => this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
-      ? this.sqliteStore.read(reader, options) : reader(this.readOnlySnapshot()), true);
+      ? this.sqliteStore.read(reader, {
+        skipColdKeyInitialization: options.skipColdKeyInitialization ?? process.env.LLV_ACCOUNT_CONTROLLER_INVENTORY_WORKER === "1",
+      }) : reader(this.readOnlySnapshot()), true);
+  }
+
+  /** The one-shot scanner only needs paths, project attribution and parentage.
+   * Project these synchronously inside a read transaction. No lazy row or
+   * lookup may escape. In-process scans keep sharing the Viewer's snapshot. */
+  readForFileScan<T>(project: (file: RegistryFile) => T): T {
+    return process.env.LLV_FILE_SCANNER_WORKER === "1"
+      ? this.readKeyed(project, { skipColdKeyInitialization: true })
+      : project(this.readOnlySnapshot());
+  }
+
+  /** What the lifecycle journal still has to learn: holds it has no event for,
+      the outcome of every hold it left open, read by key, and the newest rows.
+      Work follows the holds; settled history is never enumerated. */
+  lifecycleDeliveries(journaled: JournaledDeliveries): LifecycleDelivery[] {
+    const limit = 20, holdPage = 256;
+    return this.readKeyed(file => {
+      const held = new Set<string>(), unrecorded: string[] = [];
+      for (let after = ""; unrecorded.length < holdPage;) {
+        const page = registryCollectionPage(file, "heldDeliveries", after, holdPage, { field: "state", value: "held" });
+        for (const key of page) {
+          held.add(key);
+          if (!journaled.recorded(key)) unrecorded.push(key);
+        }
+        if (page.length < holdPage) break;
+        after = page.at(-1)!;
+      }
+      const recent = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+        ? this.sqliteStore.recentDeliveryKeys(limit)
+        : Object.keys(file.heldDeliveries).slice(-limit);
+      const rows = new Map<string, LifecycleDelivery>();
+      for (const { id, conversationId } of journaled.open) {
+        if (held.has(id)) continue;
+        const row = file.heldDeliveries[id];
+        if (row) { if (row.state !== "held") rows.set(id, row); continue; }
+        /* The operation owner keeps the outcome of a compacted row. The bounded
+           selection seeks the deliveryId index of the current rows, archived
+           ones included; the archive itself has none. Its limit is all the
+           settled owners a recipient retains, so no retry is cut off. */
+        const owners = registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+          { field: "deliveryId", value: id }, { field: "custodyState", value: "terminal" },
+        ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => file.deliveryOperationOwners[key]!);
+        const owner = owners.find(item => item.terminalState === "delivered") ?? owners[0];
+        const at = owner?.settledAt ?? now();
+        rows.set(id, {
+          id, conversationId: (owner?.conversationId ?? conversationId) as ViewerConversationId,
+          state: owner?.terminalState ?? "failed", createdAt: at, assignedAt: null, deliveredAt: null, ...(owner ? {} : { lost: true }),
+        });
+      }
+      for (const key of [...unrecorded, ...recent]) rows.set(key, file.heldDeliveries[key]!);
+      return [...rows.values()].map(({ id, conversationId, state, attempts, createdAt, assignedAt, deliveredAt, lost }) =>
+        ({ id, conversationId, state, attempts, createdAt, assignedAt, deliveredAt, lost }));
+    }, { skipColdKeyInitialization: true });
   }
 
   /** Ordered controller discovery, with predicates applied before payloads are
@@ -6802,6 +7902,44 @@ export class AgentRegistry {
       receipts. It must not hydrate unrelated retained history. */
   activityConversationSnapshot(artifactPath: string): RegistryFile {
     return this.scopedConversationSnapshot({ path: artifactPath }, "attribution");
+  }
+
+  /** The inventory sidecar can write pages without maintaining a JSON mirror
+      only when the authoritative store is SQLite. */
+  usesPagedInventory(): boolean {
+    return this.sqliteMode === "sqlite";
+  }
+
+  /** One path's inventory facts from the same read transaction. In particular,
+      an unknown path can still have a receipt and a registered host. */
+  inventoryPathFacts(engine: MigrationEngine, artifactPath: string, parentPath: string | null) {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new Error("paged inventory requires the SQLite registry");
+    return this.readKeyed(file => {
+      const owner = store.inventoryPathOwner(artifactPath);
+      const conversation = owner ? file.conversations[owner] ?? null : null;
+      const generation = conversation?.generations.at(-1);
+      const entry = generation?.path === artifactPath ? file.entries[`${engine}:${generation.id}`] : undefined;
+      const parent = parentPath ? store.inventoryPathOwner(parentPath) : undefined;
+      const profile = conversation?.generations.find(row => row.path === artifactPath)?.launchProfile
+        ?? (conversation?.continuityPaths.includes(artifactPath) ? generation?.launchProfile : undefined);
+      const receipt = profile ? undefined : registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: artifactPath },
+      ], 1)[0];
+      return {
+        conversation,
+        accountId: store.inventoryPathAccountId(artifactPath, engine),
+        parentId: parent ? file.conversations[parent]?.id ?? null : null,
+        profile: profile ?? (receipt ? file.receipts[receipt]?.launchProfile : undefined),
+        hosted: store.inventoryHasActiveHost(artifactPath),
+        pendingArtifactReceipt: store.inventoryPendingArtifactReceipts(artifactPath, engine, 1)[0] ?? null,
+        terminalHost: entry?.artifactPath === artifactPath
+          && (entry.status === "dead" || entry.status === "unhosted")
+          && entry.host === null && (entry.structuredHost?.process ?? null) === null
+          && entry.claimOwner === null && entry.pendingAction === null,
+        lastDeliveredAt: conversation ? store.inventoryLastDeliveredAt(conversation.id) : null,
+      };
+    }, { skipColdKeyInitialization: true });
   }
 
   /** Liveness needs every generation and artifact-path owner for one
@@ -7017,11 +8155,179 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Terminal owners retain the admitted message and its server-stamped origin. */
+  recentTerminalDeliveryOwners(conversationId: ViewerConversationId): DeliveryOperationOwner[] {
+    return this.readKeyed(file => {
+      const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
+      return ids.flatMap(id => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+        { field: "conversationId", value: id }, { field: "custodyState", value: "terminal" },
+      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => clone(file.deliveryOperationOwners[key]!)));
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** The recipient's deliveries whose outcome nobody confirmed: the operation
+      owners its `incomingDeliveryHealth.uncertain` counts, open or settled as
+      unverified, in admission order. Bounded keyed reads; nothing is changed. */
+  unconfirmedDeliveryOwners(conversationId: ViewerConversationId): DeliveryOperationOwner[] {
+    return this.readKeyed(file => {
+      const ids = conversationIdsResolvingTo(file, resolveConversationAlias(file, conversationId));
+      const keys = new Set(ids.flatMap(id => ["pending", "terminal"].flatMap(custodyState => registryKeysMatchingBounded(file, "deliveryOperationOwners", [
+        { field: "conversationId", value: id }, { field: "custodyState", value: custodyState },
+      ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT))));
+      return [...keys].flatMap(key => {
+        const owner = file.deliveryOperationOwners[key];
+        return owner?.incomingUncertaintyObserved ? [clone(owner)] : [];
+      }).sort((left, right) => (left.admissionSeq ?? 0) - (right.admissionSeq ?? 0) || left.createdAt.localeCompare(right.createdAt));
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** Clear just the reviewed operation. Its transport outcome and replay
+      fences are retained, and any later settlement observes the same mark. */
+  async acknowledgeUnconfirmedDelivery(
+    conversationId: ViewerConversationId,
+    operationId: string,
+    authorize: () => DeliveryUncertaintyAcknowledgement["by"],
+  ): Promise<{ changed: boolean; acknowledgement: DeliveryUncertaintyAcknowledgement } | null> {
+    authorize();
+    return this.withUnconfirmedDeliveryWriter({ label: "delivery.acknowledge", operationId }, () =>
+      this.mutate(file => {
+        const by = authorize();
+        const id = resolveConversationAlias(file, conversationId);
+        const owner = file.deliveryOperationOwners[operationId];
+        if (!owner || resolveConversationAlias(file, owner.conversationId) !== id) return null;
+        if (owner.incomingUncertaintyAcknowledgement) return { changed: false, acknowledgement: clone(owner.incomingUncertaintyAcknowledgement) };
+        const conversation = file.conversations[id];
+        const health = conversation && incomingHealthWithAdoptedOwners(file, conversation);
+        if (!owner.incomingUncertaintyObserved || !health) return null;
+        const acknowledgement = { at: new Date(this.now()).toISOString(), by };
+        owner.incomingUncertaintyAcknowledgement = acknowledgement;
+        delete owner.incomingUncertaintyObserved;
+        conversation!.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+        return { changed: true, acknowledgement: clone(acknowledgement) };
+      }, { deliveryOnly: true }));
+  }
+
+  /** Close the unconfirmed deliveries of a seat conversation a rotation
+      replaced, admitted before `before` (16.12). Nobody reads that
+      conversation again, so its alarm is closed with the outcome «superseded
+      by rotation», attributed to the successor. Like an acknowledgement it
+      keeps the transport outcome and replay fences: such a send is never
+      reported as delivered. `authorize` is rechecked inside the write.
+      Answers the operation ids it closed. */
+  async closeUnconfirmedDeliveriesSupersededByRotation(
+    conversationId: ViewerConversationId,
+    successorConversationId: string,
+    before: number,
+    authorize: () => boolean,
+  ): Promise<string[]> {
+    const candidates = this.unconfirmedDeliveryOwners(conversationId)
+      .filter(owner => Date.parse(owner.createdAt) < before).map(owner => owner.command.operationId);
+    if (!candidates.length || !authorize()) return [];
+    return this.withUnconfirmedDeliveryWriter({ label: "delivery.supersede-by-rotation" }, () =>
+      this.mutate(file => {
+        if (!authorize()) return [];
+        const id = resolveConversationAlias(file, conversationId);
+        const conversation = file.conversations[id];
+        if (!conversation) return [];
+        const at = new Date(this.now()).toISOString();
+        const closed: string[] = [];
+        for (const operationId of candidates) {
+          const owner = file.deliveryOperationOwners[operationId];
+          if (!owner?.incomingUncertaintyObserved || owner.incomingUncertaintyAcknowledgement
+            || resolveConversationAlias(file, owner.conversationId) !== id || !(Date.parse(owner.createdAt) < before)) continue;
+          const health = incomingHealthWithAdoptedOwners(file, conversation);
+          if (!health) continue;
+          owner.incomingUncertaintyAcknowledgement = { at, by: { kind: "rotation", conversationId: successorConversationId } };
+          delete owner.incomingUncertaintyObserved;
+          conversation.incomingDeliveryHealth = { ...health, uncertain: Math.max(0, (health.uncertain ?? 0) - 1) };
+          closed.push(operationId);
+        }
+        return closed;
+      }, { deliveryOnly: true }));
+  }
+
+  /** The JSON backends normally wait in mutate(). These callers also need
+      writer admission before they can hand evidence to the runtime journal. */
+  private async withUnconfirmedDeliveryWriter<T>(
+    correlation: { label: string; operationId?: string; waitDeadlineAt?: number }, write: () => T,
+  ): Promise<T> {
+    if (this.sqliteMode === "read" || this.sqliteMode === "sqlite" || accountMutationHeld() || this.admittedJsonWriter) {
+      return this.deliveryWriteOrBusy(correlation, write);
+    }
+    return withWaitCorrelation(correlation, async () => {
+      const deadlineMs = Math.min(this.writerDeadlineMs ?? 5_000, (correlation.waitDeadlineAt ?? Infinity) - Date.now());
+      let claim: RegistryLockClaim;
+      try {
+        if (deadlineMs <= 0) throw new RegistryWriterBusyError(correlation.label);
+        claim = await this.acquireLockAsync(`${this.filename}.write-lock`, captureProcessIdentity(process.pid), deadlineMs);
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== "registry operation admission deadline exceeded") throw error;
+        throw new RegistryWriterBusyError(correlation.label, this.writerHolderDetail());
+      }
+      this.admittedJsonWriter = claim;
+      try { return write(); }
+      finally { this.admittedJsonWriter = null; this.releaseLock(claim); }
+    });
+  }
+
+  /** Fence the proof before journal arbitration and again when projecting its
+      decision. An absent journal uses the same guarded projection. */
+  async reconcileUnconfirmedDeliveries(
+    conversationId: ViewerConversationId,
+    owners: readonly DeliveryOperationOwner[],
+    proof: UnconfirmedTranscriptProof,
+    arbitrate?: (owners: readonly DeliveryOperationOwner[]) => Promise<readonly UnconfirmedDeliveryOutcome[]>,
+  ): Promise<string[]> {
+    const correlation = { label: "delivery.reconcile-unconfirmed", waitDeadlineAt: proof.waitDeadlineAt };
+    const current = () => Date.now() <= proof.waitDeadlineAt && proof.current();
+    const eligible = arbitrate ? await this.withUnconfirmedDeliveryWriter(correlation, () => this.readKeyed(file => {
+      if (!current()) return [];
+      const id = resolveConversationAlias(file, conversationId);
+      return owners.filter(owner => matchesUnconfirmedTranscript(file, id, owner, proof));
+    }, { skipColdKeyInitialization: true })) : owners;
+    if (!eligible.length || !current()) return [];
+    const outcomes: readonly UnconfirmedDeliveryOutcome[] = arbitrate ? await arbitrate(eligible) : eligible.map(owner => ({
+      operationId: owner.command.operationId, state: "delivered", disposition: "delivered",
+    }));
+    if (!outcomes.length) return [];
+    const expected = new Map(eligible.map(owner => [owner.command.operationId, owner]));
+    return this.withUnconfirmedDeliveryWriter(correlation, () => {
+      this.recordDeliveryOutcomesForOperations(outcomes.map(outcome => ({ conversationId, ...outcome })), (file, id, operationId) => {
+        const prior = expected.get(operationId);
+        return !!prior && matchesUnconfirmedTranscript(file, id, prior, proof);
+      }, current);
+      return this.readKeyed(file => {
+        const id = resolveConversationAlias(file, conversationId);
+        return outcomes.flatMap(outcome => {
+          const owner = file.deliveryOperationOwners[outcome.operationId];
+          return owner && resolveConversationAlias(file, owner.conversationId) === id
+            && owner.terminalState === outcome.state
+            && (outcome.state === "delivered" || owner.terminalReason === (outcome.error ?? null))
+            ? [outcome.operationId] : [];
+        });
+      }, { skipColdKeyInitialization: true });
+    });
+  }
+
   heldDeliveryById(id: string): HeldDelivery | undefined {
     return this.readKeyed(file => {
       const row = file.heldDeliveries[id];
       return row && clone(row);
     }, { skipColdKeyInitialization: true });
+  }
+
+  /** Original relay ids are deterministic. Check their owner before loading any delivery history. */
+  hasDeliveryOperation(operationId: string): boolean {
+    return this.readKeyed(file => !!file.deliveryOperationOwners[operationId], { skipColdKeyInitialization: true });
+  }
+
+  /** A reservation's replay fence outlives terminal owner retention. */
+  hasLegatusReservation(operationId: string): boolean {
+    return this.sqliteStore?.hasLegatusReservation(operationId) === true || this.hasDeliveryOperation(operationId);
+  }
+
+  deliveryRetrySource(operationId: string): string | null {
+    return this.readKeyed(file => file.deliveryOperationOwners[operationId]?.retryOfOperationId ?? null, { skipColdKeyInitialization: true });
   }
 
   deliverySnapshotForOperation(operationId: string, options: { recipientEvidence?: boolean } = {}): RegistryFile {
@@ -7032,8 +8338,12 @@ export class AgentRegistry {
         result.deliveryOperationOwners[operationId] = clone(owner);
         const delivery = file.heldDeliveries[owner.deliveryId];
         if (delivery) result.heldDeliveries[delivery.id] = clone(delivery);
+        if (owner.retryOfOperationId) {
+          const originalOwner = file.deliveryOperationOwners[owner.retryOfOperationId];
+          if (originalOwner) result.deliveryOperationOwners[owner.retryOfOperationId] = clone(originalOwner);
+        }
       }
-      for (const delivery of registryRowsMatching(file, "heldDeliveries", "command.operationId", operationId)) result.heldDeliveries[delivery.id] = clone(delivery);
+      for (const delivery of deliveriesForOperation(file, operationId)) result.heldDeliveries[delivery.id] = clone(delivery);
       /* Receipt-only readers need a held conversation's switch phase.
          Settlement also needs the recipient generations and host turn state,
          including a compacted attempt's old generation after succession. */
@@ -7046,6 +8356,7 @@ export class AgentRegistry {
         const conversation = file.conversations[canonical];
         for (const identity of conversationIdentities(file, canonical)) {
           if (file.conversationAliases[identity]) result.conversationAliases[identity] = file.conversationAliases[identity]!;
+          if (options.recipientEvidence && file.memberships[identity]) result.memberships[identity] = clone(file.memberships[identity]);
         }
         if (!conversation) continue;
         result.conversations[canonical] = clone(conversation);
@@ -7114,10 +8425,12 @@ export class AgentRegistry {
     return snapshotSpawnsFromRegistry(this.readOnlySnapshot(), launchIds);
   }
 
-  /** One keyed recipient row; no retained delivery history is hydrated. */
+  /** A keyed recipient read, with legacy fork-adoption recovery scoped to aliases. */
   incomingDeliveryHealth(conversationId: string): IncomingDeliveryHealth | null {
-    return this.readKeyed(file => normalizeIncomingDeliveryHealth(
-      file.conversations[resolveConversationAlias(file, conversationId as ViewerConversationId)]?.incomingDeliveryHealth) ?? null);
+    return this.readKeyed(file => {
+      const conversation = file.conversations[resolveConversationAlias(file, conversationId as ViewerConversationId)];
+      return conversation ? normalizeIncomingDeliveryHealth(incomingHealthWithAdoptedOwners(file, conversation)) ?? null : null;
+    });
   }
 
   /** Monitor-only bounded lineage projection; JSON backends cannot prove a bounded read. */
@@ -7193,6 +8506,17 @@ export class AgentRegistry {
       .filter(entry => Boolean(entry.structuredHost)).length);
   }
 
+  workerConversationAliases(ids: readonly string[]): Map<string, string> {
+    return this.readKeyed(file => {
+      const result = new Map<string, string>();
+      for (const id of ids) {
+        const canonical = resolveConversationAlias(file, id as ViewerConversationId);
+        for (const alias of conversationIdsResolvingTo(file, canonical)) result.set(alias, canonical);
+      }
+      return result;
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Latest launch directories for worker counting, without registry inventory. */
   workerSeatContexts(ids: readonly string[]): Map<string, { conversationId: string; directories: string[] }> {
     if (this.sqliteStore && (this.sqliteMode === "sqlite" || this.sqliteMode === "read")) return this.sqliteStore.workerSeatContexts(ids);
@@ -7214,6 +8538,32 @@ export class AgentRegistry {
       const entry = file.entries[id];
       return entry ? detachedRow(entry) : null;
     });
+  }
+
+  /** Native switch inventory. Read host generations, turns and membership in
+      one indexed snapshot while the old Viewer still owns the apply. */
+  deploymentHostTurns() {
+    return this.readKeyed(file => registryHotKeysMatching(file, "entries", "structuredHost.kind",
+      ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"]).flatMap(hostKey => {
+        const entry = file.entries[hostKey];
+        if (!entry?.structuredHost) return [];
+        const conversation = registryConversationsForEntryKey(file, hostKey).find(row =>
+          !row.supersededBy && row.engine === entry.key.engine && row.generations.at(-1)?.id === entry.key.sessionId);
+        const releasedBusy = (entry.status === "dead" || entry.status === "unhosted") && entry.host === null
+          && conversation?.turn.state === "busy" && (entry.key.engine === "claude" || entry.key.engine === "codex");
+        if (!releasedBusy && !LIVE_CHILD_HOST_STATES.has(entry.status)) return [];
+        const membership = conversation && file.memberships[conversation.id];
+        const pipeline = membership?.find(row => row.kind === "pipeline");
+        const reviewer = membership?.find(row => row.kind === "flow" && row.role === "reviewer");
+        const stage = pipeline ? { pipelineId: pipeline.containerId, stageId: pipeline.stageId, attempt: pipeline.round } : null;
+        return [{ conversationId: conversation?.id ?? null, hostKey, claimEpoch: entry.claimEpoch,
+          process: entry.structuredHost!.process ? { ...entry.structuredHost!.process } : null,
+          turnRef: entry.structuredHost!.activeTurnRef, stage,
+          ...(reviewer ? { reviewer: { flowId: reviewer.containerId, round: reviewer.round } } : {}),
+          watching: releasedBusy || !!conversation && conversation.turn.state !== "busy" && !entry.structuredHost!.activeTurnRef,
+          owner: stage ? "pipeline controller" as const : reviewer
+            ? "review flow" as const : ["codex", "claude"].includes(entry.key.engine) ? "structured startup" as const : "operator" as const }];
+      }), { skipColdKeyInitialization: true });
   }
 
   /** Current credential identity for the seat's stdio MCP heartbeat. */
@@ -7253,6 +8603,24 @@ export class AgentRegistry {
     });
   }
 
+  /** Host liveness paired with an idempotent launch receipt. Setup completion
+      alone never proves that the structured agent has exited. */
+  spawnHostStateForClientAttempt(clientAttemptId: string): "live" | "dead" | "unknown" {
+    return this.readKeyed(file => {
+      const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
+      if (!receipt) return "unknown";
+      if (receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted") return "dead";
+      if (!receipt.key) return "unknown";
+      const entry = file.entries[sessionKeyId(receipt.key)];
+      if (!entry || entry.status === "dead" || entry.status === "unhosted") return "dead";
+      const host = entry.structuredHost;
+      const identity = host?.exitProcess ?? host?.process ?? entry.hostExitProcess;
+      if (!identity) return "unknown";
+      const status = processIdentityStatus(identity);
+      return status === "alive" ? "live" : status === "dead" ? "dead" : "unknown";
+    }, { skipColdKeyInitialization: true });
+  }
+
   /** Bounded original operations for an explicit pipeline history repair.
       This is not a dispatch grant; the caller must validate every receipt. */
   pipelineSpawnHistory(base: string): SpawnReceipt[] {
@@ -7275,7 +8643,7 @@ export class AgentRegistry {
   }
 
   spawnReceipt(launchId: string): SpawnReceipt | null {
-    return this.readKeyed(file => clone(file.receipts[launchId] ?? null));
+    return this.readKeyed(file => clone(file.receipts[launchId] ?? null), { skipColdKeyInitialization: true });
   }
 
   /** Active disk cleaner host generations keep their source launch receipt
@@ -7370,9 +8738,9 @@ export class AgentRegistry {
     return { snapshot, rootConversationId: liveRootSession({ conversations: Object.values(snapshot.conversations), configuredRootId })?.conversationId ?? null };
   }
 
-  async prepareNativeCallerArtifacts(): Promise<void> {
+  async prepareNativeCallerArtifacts(signal?: AbortSignal, options?: NativeCallerArtifactPreparationOptions): Promise<void> {
     if (this.sqliteMode === "read" || this.sqliteMode === "sqlite") {
-      await this.sqliteStore?.prepareNativeCallerArtifacts();
+      await this.sqliteStore?.prepareNativeCallerArtifacts(signal, options);
     }
   }
 
@@ -7383,6 +8751,46 @@ export class AgentRegistry {
         ?? registryRowsMatching(file,"receipts","pendingSpawnCapability.digest",digest)[0];
       return receipt ? resolveConversationAlias(file,receipt.conversationId) : null;
     });
+  }
+
+  /** Whether the external relay launched this conversation to answer in
+      Telegram: its launch keeps the relay's own attempt name for good, while
+      the relay's ledger names only the runs it still holds. */
+  relayLaunchedConversation(conversationId: string): boolean {
+    return this.readKeyed(file => registryReceiptsForConversation(file, conversationId)
+      .some(receipt => receipt.clientAttemptId?.startsWith("relay-owner-") === true));
+  }
+
+  /** Check the current capability and its launch history in one keyed read.
+      Pending successor capabilities can identify a caller without holding a grant. */
+  deployerLaunchForDigest(digest: string, callerId: ViewerConversationId): {
+    launchId: string; grant: DeployerGrant | null; retired: boolean; project: string | null; cwd: string | null;
+  } | null {
+    return this.readKeyed(file => {
+      const receipt = registryRowsMatching(file, "receipts", "spawnCapabilityDigest", digest)[0];
+      if (receipt?.agentRole !== "deployer") return null;
+      const canonical = resolveConversationAlias(file, receipt.conversationId);
+      if (canonical !== resolveConversationAlias(file, callerId)) return null;
+      if (receipt.purpose !== "launch" || !receipt.deployGrant) {
+        return { launchId: receipt.launchId, grant: null, retired: false, project: null, cwd: null };
+      }
+      const conversation = file.conversations[canonical];
+      const host = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
+      // Stop updates the host row before the receipt adopts its exit evidence.
+      const exitProcess = host?.hostExitProcess ?? host?.structuredHost?.exitProcess ?? host?.structuredHost?.process;
+      const retired = !!receipt.hostExit || receipt.state === "failed" || receipt.state === "conflicted"
+        || host?.status === "dead" || host?.status === "unhosted"
+        || !!exitProcess && processIdentityStatus(exitProcess) === "dead"
+        || !!readHostExit(exitProcess)?.exit
+        || !!conversation?.supersededBy
+        || registryReceiptsForConversation(file, canonical).some(other => other.launchId !== receipt.launchId
+          && (other.createdAt > receipt.createdAt || other.createdAt === receipt.createdAt && other.purpose !== "launch"));
+      return {
+        launchId: receipt.launchId, grant: clone(receipt.deployGrant), retired,
+        project: conversation?.projectOwnership?.project ?? null,
+        cwd: conversation?.generations.at(-1)?.launchProfile?.cwd ?? receipt.cwd,
+      };
+    }, { skipColdKeyInitialization: true });
   }
 
   /** One startup host and its membership identities, under a keyed read
@@ -7449,14 +8857,505 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  startupFallbackSweep(journal: string | null): StartupFallbackSweep | null {
+    return this.sqliteMode === "sqlite" || this.sqliteMode === "read" ? this.sqliteStore!.startupFallbackSweep(journal) : null;
+  }
+
+  finishStartupFallbackSweep(sweep: StartupFallbackSweep): boolean {
+    return (this.sqliteMode === "sqlite" || this.sqliteMode === "read") && this.sqliteStore!.finishStartupFallbackSweep(sweep);
+  }
+
+  /** Approval is checked before preparation and again after every writer wait.
+   * Each batch releases its transaction before yielding to other work. */
+  async retireSupersededArchive(): Promise<number> {
+    if (this.sqliteMode !== "sqlite") return 0;
+    assertStateStartupMutation(path.dirname(this.filename),"agent registry archive retirement");
+    const observation = this.sqliteStore!.prepareArchiveRetirement();
+    if (!observation) return 0;
+    let retired = 0;
+    for (let batch = 0; batch < RETIREMENT_CYCLE_BATCHES; batch++) {
+      if ((batch || !observation.rows.length) && !this.sqliteStore!.archiveRetirementDue(observation.generation,this.now())) break;
+      const queued = performance.now();
+      const result = await this.deliveryWrite({ label: "registry.retire" }, () => {
+        const admitted = performance.now();
+        const work = { observed:0,due:0 };
+        let count: number | undefined;
+        try {
+          count = this.sqliteStore!.retireSupersededArchive(batch === 0 ? observation : undefined,this.now(),batch,observation.generation,work);
+          return count;
+        } finally {
+          recordRetirementSample({ waitMs:admitted-queued,transactionMs:performance.now()-admitted,
+            failed:count === undefined,retired:count ?? 0,...work });
+        }
+      });
+      if (!result.acquired) break;
+      retired += result.value;
+      if (!result.value) break;
+      if (batch+1 < RETIREMENT_CYCLE_BATCHES) await new Promise<void>(resolve => setImmediate(resolve));
+    }
+    return retired;
+  }
+
   /** Existing reaper hygiene owns these bounded storage-only moves. */
-  archiveInactiveRows(limit?: number): number {
+  archiveInactiveRows(limit?: number, bounded = false): number {
     assertStateStartupMutation(path.dirname(this.filename),"agent registry archive");
-    return this.sqliteMode === "sqlite" ? this.sqliteStore!.archiveInactive(limit) : 0;
+    return this.sqliteMode === "sqlite" ? this.sqliteStore!.archiveInactive(limit, bounded) : 0;
   }
 
   openSpawnReceipts(): SpawnReceipt[] {
     return this.readKeyed(file => clone(registryOpenSpawnReceipts(file)));
+  }
+
+  *reaperKeys(kind: Parameters<SqliteAgentRegistryStore["reaperKeys"]>[0]): Generator<string> {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) return;
+    let after = "";
+    for (;;) {
+      const keys = store.reaperKeys(kind, after, 32);
+      if (!keys.length) return;
+      yield* keys;
+      after = keys.at(-1)!;
+    }
+  }
+
+  reaperEntry(key: string): AgentRegistryEntry | undefined {
+    return this.sqliteStore?.reaperRow("entries", key);
+  }
+
+  reaperDelivery(key: string): HeldDelivery | undefined {
+    return this.sqliteStore?.reaperRow("heldDeliveries", key);
+  }
+
+  reaperIntent(key: string): MigrationIntent | undefined {
+    return this.sqliteStore?.reaperRow("migrationIntents", key);
+  }
+
+  reaperConversation(key: string): RegistryConversation | undefined {
+    return this.sqliteStore?.reaperRow("conversations", key);
+  }
+
+  *reaperMigrationConversations(intentId: string): Generator<RegistryConversation> {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("conversations", { field: "migration.intentId", value: intentId })) {
+      const conversation = store.reaperRow("conversations", key);
+      if (conversation?.migration?.intentId === intentId) yield conversation;
+    }
+  }
+
+  *reaperMigrationDeliveries(conversationId: ViewerConversationId): Generator<HeldDelivery> {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("heldDeliveries", { field: "conversationId", value: conversationId },
+      ["held", "assigned", "delivery-uncertain"])) {
+      const delivery = store.reaperRow("heldDeliveries", key);
+      if (delivery?.conversationId === conversationId && ["held", "assigned", "delivery-uncertain"].includes(delivery.state)) yield delivery;
+    }
+  }
+
+  reaperMigrationView(conversation: RegistryConversation): RegistryFile {
+    const view = normalizeRegistry({ version: 2, entries: {}, receipts: {} });
+    const source = conversation.generations.find(generation => generation.id === conversation.migration?.sourceGenerationId);
+    if (source) {
+      const key = `${conversation.engine}:${source.id}`;
+      const entry = this.reaperEntry(key);
+      if (entry) view.entries[key] = entry;
+    }
+    return view;
+  }
+
+  reaperHasLiveEntry(path: string, engine: AgentEngine, probe: ReturnType<typeof livenessProbe>): boolean {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("entries", { field: "artifactPath", value: path }, ["starting", "live", "idle", "handoff"])) {
+      const entry = store.reaperRow("entries", key);
+      if (entry?.key.engine === engine && entryIsLive(entry, probe)) return true;
+    }
+    return false;
+  }
+
+  reaperHasLiveReceipt(id: string, probe: ReturnType<typeof livenessProbe>, engine?: AgentEngine): boolean {
+    const store = this.sqliteStore!;
+    for (const key of store.reaperMatchingKeys("receipts", { field: "conversationId", value: id })) {
+      if (!engine && !store.reaperReceiptHasLiveness(key)) continue;
+      const receipt = store.reaperRow("receipts", key);
+      if (!receipt || (engine && receipt.engine !== engine)) continue;
+      const entryKey = receipt.key && sessionKeyId(receipt.key);
+      const entry = entryKey && store.reaperRow("entries", entryKey);
+      if (receiptIsLive({ entries: entryKey && entry ? { [entryKey]: entry } : {} }, receipt, probe)) return true;
+    }
+    return false;
+  }
+
+  *reaperOpenSpawnReceipts(): Generator<SpawnReceipt> {
+    for (const id of this.reaperKeys("open")) {
+      const receipt = this.spawnReceipt(id);
+      if (receipt) yield receipt;
+    }
+  }
+
+  reaperFailedSpawnDelivery(key: string): void {
+    this.mutate(file => terminalizeFailedSpawnDeliveriesInFile(file, undefined, key),
+      { skipColdKeyInitialization: true, deferPendingSupersedence: true });
+  }
+
+  reaperCancelLostSourceDelivery(expected: HeldDelivery, reason: string, canCancel: () => boolean): void {
+    this.mutate(file => {
+      const current = file.heldDeliveries[expected.id];
+      if (!current || current.command.operationId !== expected.command.operationId || current.state !== expected.state
+        || current.attempts !== expected.attempts || current.assignedAt !== expected.assignedAt
+        || current.generationId !== expected.generationId || !canCancel()) return;
+      terminalizeHeldDelivery(file, current, reason);
+      for (const other of this.reaperMigrationDeliveries(current.conversationId)) {
+        if (other.id !== current.id) return;
+      }
+      this.rollbackConversationMigrationInFile(file, current.conversationId);
+    }, { skipColdKeyInitialization: true, deferPendingSupersedence: true });
+  }
+
+  /** The liveness predicate retains only the selected delivery's owner.
+      Each witness is decoded transiently while the writer holds its fence. */
+  private reaperStaleDelivery(file: RegistryFile, delivery: HeldDelivery, options: AccountLivenessOptions): boolean {
+    const store = this.sqliteStore!;
+    const probe = livenessProbe(options);
+    if (!uncertainDeliveryPastGrace(delivery, probe)) return false;
+    const canonical = store.inventoryCanonicalId(delivery.conversationId);
+    const conversation = file.conversations[canonical];
+    if (!conversation) return false;
+    return !conversationIsLive(file, conversation, new Set(), probe, "current", undefined, {
+      hasLivePath: () => {
+        function* paths() {
+          for (const generation of conversation!.generations) yield generation.path;
+          yield* conversation!.continuityPaths;
+        }
+        for (const value of paths()) {
+          if (this.reaperHasLiveEntry(value, conversation.engine, probe)) return true;
+        }
+        return false;
+      },
+      *deliveries() {
+        for (const value of store.inventoryIdentities(canonical)) {
+          for (const field of ["conversationId", "runtimeConversationId"] as const) {
+            for (const key of store.reaperMatchingKeys("heldDeliveries", { field, value }, ["held", "assigned", "delivery-uncertain"])) {
+              const row = store.reaperRow("heldDeliveries", key);
+              if (row) yield row;
+            }
+          }
+        }
+      },
+      hasLiveReceipt: () => {
+        for (const value of store.inventoryIdentities(canonical)) {
+          if (this.reaperHasLiveReceipt(value, probe)) return true;
+        }
+        return false;
+      },
+    });
+  }
+
+  private deferredSetupFailureDirectory(): string {
+    return `${this.filename}.setup-failures`;
+  }
+
+  /** Preserve the launch owner's evidence even when the registry writer is unavailable. */
+  async retainDeferredSetupFailure(receipt: SpawnReceipt, owner: ProcessIdentity, reason: string,
+    evidence: StructuredSetupCleanupEvidence): Promise<void> {
+    if (!receipt.hostSetupStartedAt || !hasSetupCleanupEvidence(evidence) || !receipt.admissionOwner
+      || !sameRecordedProcessIdentity(owner, receipt.admissionOwner)) return;
+    const failure: DeferredStructuredSpawnFailure = {
+      launchId: receipt.launchId, conversationId: receipt.conversationId, setupStartedAt: receipt.hostSetupStartedAt,
+      owner: receipt.admissionOwner, reason, evidence,
+    };
+    if (!ownsDeferredSetupFailure(receipt, failure)) return;
+    const directory = this.deferredSetupFailureDirectory();
+    await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
+    const written = await writeJsonDurablyIfCurrent(path.join(directory, `${crypto.randomUUID()}.json`), failure,
+      () => ownsDeferredSetupFailure(this.spawnReceipt(receipt.launchId), failure));
+    if (written && process.platform !== "win32") {
+      const parent = await fs.promises.open(path.dirname(directory), "r");
+      try { await parent.sync(); } finally { await parent.close(); }
+    }
+  }
+
+  /** Replay only the small queue of proofs awaiting the registry writer. The
+      transaction rechecks the original setup even if another process read the
+      same proof or terminalized the receipt before this pass. */
+  async reconcileDeferredSetupFailures(limit: number, assertActive: () => void): Promise<{ examined: number; terminalized: string[] }> {
+    const directory = this.deferredSetupFailureDirectory();
+    const names = await fs.promises.readdir(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") console.error("[spawn] deferred setup failures could not be listed", { code: error.code });
+      return [];
+    });
+    const sorted = names.filter(name => /^[a-f0-9-]{36}\.json$/.test(name)).sort();
+    const start = Math.max(0, sorted.findIndex(name => name > this.deferredSetupFailureAfter));
+    const records: Array<{ filename: string; failure: DeferredStructuredSpawnFailure }> = [];
+    const selected = sorted.slice(start, start + Math.min(limit, LAUNCH_SETUP_CLEANUP_BATCH));
+    for (const name of selected) {
+      assertActive();
+      const filename = path.join(directory, name);
+      try {
+        records.push({ filename, failure: parseDeferredSetupFailure(await fs.promises.readFile(filename, "utf8")) });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+          console.error("[spawn] deferred setup failure could not be read", { record: name });
+        }
+      }
+      this.deferredSetupFailureAfter = name;
+    }
+    const examined = records.length;
+    if (!records.length) return { examined, terminalized: [] };
+    assertActive();
+    const written = await this.deliveryWrite({ label: "spawn.recover-setup-failure", operationId: records[0]!.failure.launchId }, () => {
+      assertActive();
+      return this.mutate(file => {
+        const terminalized: SpawnReceipt[] = [];
+        for (const { failure } of records) {
+          const current = file.receipts[failure.launchId];
+          if (!ownsDeferredSetupFailure(current, failure)) continue;
+          if (current.state === "failed") {
+            settleOwnedSetupFailure(current, failure.owner, failure.evidence);
+          } else {
+            const claim = this.claimStructuredSpawnFailure(file, failure.launchId, failure.reason, {
+              releaseSetupOwner: failure.owner, setupCleanupEvidence: failure.evidence,
+            });
+            if (claim.claimed && claim.receipt) terminalized.push(claim.receipt);
+          }
+        }
+        return terminalized;
+      });
+    });
+    if (!written.acquired) return { examined, terminalized: [] };
+    // The SQLite commit now owns the evidence. Removing an obsolete record
+    // also requires the transaction's observation of its changed owner.
+    for (const { filename } of records) {
+      await fs.promises.rm(filename, { force: true }).catch((error: NodeJS.ErrnoException) => {
+        console.error("[spawn] settled setup failure record could not be removed", { record: path.basename(filename), code: error.code });
+      });
+    }
+    for (const receipt of written.value) this.reportFailedLaunch(receipt);
+    return { examined, terminalized: written.value.map(receipt => receipt.launchId) };
+  }
+
+  /** Fresh custody at the deploy cut, including exec with missing evidence. */
+  launchSetupBlocker(): string | null {
+    return this.readKeyed(file => {
+      const keys = (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+        ? this.sqliteStore!.launchSetupKeys({ after: "", limit: LAUNCH_SETUP_CLEANUP_BATCH + 1 })
+        : Object.keys(file.receipts).filter(key => {
+          const receipt = file.receipts[key]!;
+          return (CLAIMABLE_RECEIPT_STATES.has(receipt.state) && !!receipt.admissionOwner)
+            || (!receipt.key && !!receipt.hostSetup && !receipt.hostSetup.cleanupConfirmed);
+        }).sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH + 1);
+      // Inspect the bounded lookahead row too. A page boundary is not a
+      // launch blocker; only its persisted custody evidence can hold deploy.
+      for (const key of keys) {
+        const receipt = file.receipts[key];
+        if (!receipt) continue;
+        const setup = unconfirmedLaunchSetup(receipt);
+        const admission = launchSetupAdmissionOwner(receipt);
+        // Keep the fence through writer contention. Only a committed proof
+        // removes the unverified flag and retires this row from the index.
+        if ((setup && (setup.cleanupTreeUnverified || setup.execAckWithheld?.length || !setupProcessesGone(setup)))
+          || (admission && processIdentityMayOwn(admission))) {
+          return receipt.launchId;
+        }
+      }
+      // The indexed census is deliberately bounded. If there are more
+      // possible owners than this request can inspect, preserve the fence
+      // under a known launch id until a later cadence can establish absence.
+      if (keys.length > LAUNCH_SETUP_CLEANUP_BATCH) return file.receipts[keys[LAUNCH_SETUP_CLEANUP_BATCH]!]?.launchId ?? keys[LAUNCH_SETUP_CLEANUP_BATCH]!;
+      return null;
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** Why resuming this session cannot take its writer claim until the
+      machine boots again, or null. A resume whose setup failed keeps the
+      predecessor's claim until its setup tree is proven gone, and a tree
+      whose roots died before any census, with no captured launch scope, is
+      proven gone only by a new boot. While the process that admitted it
+      lives, every claim of this boot is refused as writer-owned, so a seat is
+      replaced instead of retried. A live host, a claim held by anyone else, a
+      dead holder (its claim is granted), an operation still open on this
+      transcript, or an incomplete read all answer null. */
+  resumeFencedUntilReboot(key: SessionKey): string | null {
+    const boot = systemBootEpoch();
+    if (!boot) return null;
+    return this.readKeyed(file => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.host || host.process || !entry.claimOwner || entry.pendingAction
+        || host.writerClaimEpoch !== entry.claimEpoch || entry.structuredTerminationSurvivors?.length
+        || (entry.status !== "dead" && entry.status !== "unhosted")) return null;
+      const holder = structuredClaimIdentity(entry.claimOwner);
+      if (!holder || !this.ownerAlive(holder)) return null;
+      let fenced = false;
+      let after = "";
+      for (let page = 0; page < RESUME_FENCE_PAGE_LIMIT; page++) {
+        const keys = registryCollectionPage(file, "receipts", after, RESUME_FENCE_PAGE, { field: "artifactPath", value: entry.artifactPath });
+        for (const id of keys) {
+          const receipt = file.receipts[id];
+          if (!receipt) continue;
+          // An operation still in flight on this transcript may be the claim's user.
+          if (CLAIMABLE_RECEIPT_STATES.has(receipt.state)) return null;
+          if (!fenced && resumeSetupFencedUntilReboot(receipt, entry, holder, boot)) fenced = true;
+        }
+        if (keys.length < RESUME_FENCE_PAGE) {
+          return fenced ? "an earlier resume of this session failed and its processes cannot be proven gone until the machine restarts" : null;
+        }
+        after = keys.at(-1)!;
+      }
+      console.error("[agent registry] resume fence unknown: the transcript's receipts exceed the read bound", {
+        key: sessionKeyId(key), receipts: RESUME_FENCE_PAGE * RESUME_FENCE_PAGE_LIMIT,
+      });
+      return null;
+    });
+  }
+
+  launchSetupPipeline(launchId: string): { id: string; stageId: string | null } | null {
+    return this.readKeyed(file => {
+      const receipt = file.receipts[launchId];
+      const membership = receipt && file.memberships[receipt.conversationId]?.find(row => row.kind === "pipeline");
+      return membership ? { id: membership.containerId, stageId: membership.stageId } : null;
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** Advance even past live and unverifiable receipts so a later dead setup
+      gets a turn. The cursor only schedules work; the receipt grants custody. */
+  async reconcileFailedLaunchSetup(waitDeadlineAt: number): Promise<void> {
+    if (Date.now() >= waitDeadlineAt) return;
+    await this.reconcileSetupPage(this.launchSetupCleanupAfter, waitDeadlineAt, "deploy");
+  }
+
+  /** One-shot repair has its own cursor and never writes unrelated setups. */
+  async repairUnverifiedLaunchSetups(apply: boolean, report: (result: LaunchSetupVerdict) => void): Promise<void> {
+    let after = "";
+    do {
+      const page = await this.reconcileSetupPage(after, Date.now() + 10_000, apply ? "apply" : "dry-run");
+      for (const verdict of page.verdicts.values()) report(verdict);
+      after = page.next;
+    } while (after);
+  }
+
+  private async reconcileSetupPage(after: string, waitDeadlineAt: number, mode: "deploy" | "apply" | "dry-run") {
+    const verdicts = new Map<string, LaunchSetupVerdict>();
+    const { rows, next } = this.readKeyed(file => {
+      if (Date.now() >= waitDeadlineAt) return { rows: [], next: after };
+      const keys = (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+        ? this.sqliteStore!.launchSetupKeys({ after, limit: LAUNCH_SETUP_CLEANUP_BATCH })
+        : Object.keys(file.receipts).filter(key => key > after && (file.receipts[key]!.state === "failed"
+          && (unconfirmedLaunchSetup(file.receipts[key]!) || file.receipts[key]!.hostSetup?.cleanupConfirmed
+            && file.receipts[key]!.admissionOwner) || abandonedStartingSetup(file.receipts[key]!)))
+          .sort().slice(0, LAUNCH_SETUP_CLEANUP_BATCH);
+      const next = keys.length === LAUNCH_SETUP_CLEANUP_BATCH ? keys.at(-1)! : "";
+      const rows = keys.flatMap(key => {
+        const receipt = file.receipts[key];
+        const abandoned = !!receipt && abandonedStartingSetup(receipt);
+        if (!receipt || (receipt.state !== "failed" && !abandoned) || !receipt.hostSetup) return [];
+        const unstaged = abandoned || failedUnstagedStructuredSetup(receipt);
+        const unverified = unconfirmedLaunchSetup(receipt)?.cleanupTreeUnverified;
+        const rootsGone = unverified && setupProcessesGone(receipt.hostSetup);
+        // An abandoned setup is inspected; only a whole-tree proof changes it.
+        if (!abandoned && unverified) {
+          if (mode === "deploy" && (!unstaged || !receipt.hostSetup.processes.length
+            || !rootsGone)) return [];
+        } else if (!abandoned && (mode !== "deploy" || !(failedLaunchSetupCanBeConfirmed(receipt)
+          || receipt.hostSetup.cleanupConfirmed
+            && !receipt.hostSetup.cleanupIncomplete && receipt.admissionOwner
+            && setupTreeProvenGone(receipt, receipt.hostSetup)))) return [];
+        return [{
+          launchId: receipt.launchId, conversationId: receipt.conversationId, key: detachedRow(receipt.key),
+          abandoned, unstaged, rootsGone,
+          spawnCapabilityDigest: receipt.spawnCapabilityDigest, hostSetupStartedAt: receipt.hostSetupStartedAt,
+          owner: detachedRow(receipt.admissionOwner), setup: detachedRow(receipt.hostSetup),
+        }];
+      });
+      return { next, rows };
+    }, { skipColdKeyInitialization: true });
+    if (mode === "deploy") this.launchSetupCleanupAfter = next;
+    // Inspect at most one bounded page outside the writer. Once a scope is
+    // empty and both roots are dead, no member remains that can fork.
+    const inspected = await Promise.all(rows.map(async row => {
+      const proof = row.rootsGone && row.unstaged && Date.now() < waitDeadlineAt
+        ? await proveSetupExit(row.setup.processes, row.setup.cleanupScope) : undefined;
+      return { ...row, proof };
+    }));
+    const candidates = inspected.filter(row => {
+      if (!row.setup.cleanupTreeUnverified && !row.abandoned) return true;
+      const reason = !row.unstaged ? "setup already staged or adopted"
+        : !row.setup.processes.length || missingSetupProcess(row.setup) ? "missing process evidence"
+        : row.setup.cleanupTreeUnverified && !row.rootsGone ? "live or unresolved process"
+        : Date.now() >= waitDeadlineAt ? "deadline expired"
+        : !setupTreeProvenGone(row, row.setup, row.proof) ? "whole-tree exit unverified" : undefined;
+      if (mode !== "deploy") verdicts.set(row.launchId, {
+        launchId: row.launchId, proof: row.proof,
+        roots: row.setup.processes.map(root => ({ pid: root.pid, status: processIdentityStatus(root) })),
+        verdict: reason ? "leave-alone" : "would-confirm", reason,
+      });
+      return !reason;
+    });
+    if (!candidates.length || mode === "dry-run" || mode === "deploy" && Date.now() >= waitDeadlineAt) return { next, verdicts };
+    const correlation = { label: "spawn.reconcile-setup-cleanup", operationId: candidates[0]!.launchId, waitDeadlineAt };
+    const confirm = () => this.mutate(file => {
+      const confirmed: string[] = [];
+      const failed: SpawnReceipt[] = [];
+      for (const observed of candidates) {
+        if (Date.now() >= waitDeadlineAt) break;
+        const current = file.receipts[observed.launchId];
+        if (!current || current.conversationId !== observed.conversationId
+          || current.spawnCapabilityDigest !== observed.spawnCapabilityDigest
+          || current.hostSetupStartedAt !== observed.hostSetupStartedAt
+          || !isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)
+          || !isDeepStrictEqual(detachedRow(current.hostSetup), observed.setup)) continue;
+        if (observed.abandoned) {
+          // Re-read under the writer. Fail only a setup whose cleanup this
+          // write confirms; without proof the receipt stays untouched.
+          if (!abandonedStartingSetup(current) || !setupTreeProvenGone(current, current.hostSetup!, observed.proof)) continue;
+          const claim = this.claimStructuredSpawnFailure(file, observed.launchId, ABANDONED_SETUP_ERROR, {});
+          if (!claim.claimed || !claim.receipt) continue;
+          failed.push(claim.receipt);
+        }
+        if (!(failedLaunchSetupCanBeConfirmed(current, observed.proof)
+            || current.state === "failed" && current.hostSetup?.cleanupConfirmed
+              && !current.hostSetup.cleanupIncomplete && current.admissionOwner)) continue;
+        if (current.hostSetup && !settleSetupCleanup(current, current.hostSetup, undefined, false, observed.proof)) continue;
+        confirmed.push(observed.launchId);
+        if (current.hostSetup) {
+          current.hostSetup.cleanupUnresolvedPids = current.hostSetup.cleanupUnresolvedPids?.filter(pid => procBackend.pidAlive(pid));
+        }
+        // A failed resume never staged its own key. Its source path, owner
+        // and both epochs must still identify the same terminal predecessor.
+        const epoch = current.hostSetup?.resumeClaimEpoch;
+        if (epoch && failedResumeSetup(current) && current.admissionOwner && current.resumeSourcePath) {
+          const conversation = file.conversations[resolveConversationAlias(file, current.conversationId)];
+          const source = conversation?.generations.find(generation => generation.path === current.resumeSourcePath);
+          const entry = source && file.entries[sessionKeyId({ engine: current.engine, sessionId: source.id })];
+          if (entry?.claimEpoch === epoch && entry.structuredHost?.writerClaimEpoch === epoch
+            && entry.claimOwner === structuredClaimOwner(current.admissionOwner)
+            && entry.artifactPath === current.resumeSourcePath && !entry.host && !entry.structuredHost.process
+            && !entry.structuredTerminationSurvivors?.length && !entry.pendingAction
+            && (entry.status === "dead" || entry.status === "unhosted")) {
+            invalidateAgentState(this.filename, entry.key);
+            entry.claimOwner = null;
+            entry.updatedAt = now();
+          }
+          current.admissionOwner = null;
+        }
+        if (failedUnstagedLaunchSetup(current)
+          && current.admissionOwner
+          && isDeepStrictEqual(detachedRow(current.admissionOwner), observed.owner)) {
+          current.admissionOwner = null;
+        }
+      }
+      return { confirmed, failed };
+    }, { deliveryOnly: true, skipColdKeyInitialization: true });
+    const written = this.sqliteMode === "read" || this.sqliteMode === "sqlite"
+      ? await this.whenWriterHeld(correlation, confirm) : this.deliveryWriteNow(correlation, confirm);
+    if (written.acquired) for (const receipt of written.value.failed) this.reportFailedLaunch(receipt);
+    for (const result of verdicts.values()) {
+      if (result.verdict !== "would-confirm") continue;
+      if (written.acquired && written.value.confirmed.includes(result.launchId)) result.verdict = "confirmed";
+      else {
+        result.verdict = "leave-alone";
+        result.reason = written.acquired ? "custody changed or proof expired" : "writer unavailable";
+      }
+    }
+    return { next, verdicts };
   }
 
   /** Includes terminal setup that still owns cleanup; the liveness index
@@ -7479,18 +9378,83 @@ export class AgentRegistry {
     });
   }
 
-  agentStateRead<T>(read: (file: RegistryFile) => T): T {
-    return this.readKeyed(read);
+  private jsonAntigravityStatesRecord(file: RegistryFile): Record<string, AgentProjection> {
+    const tagged = file as RegistryFile & { [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection> };
+    if (!tagged[ANTIGRAVITY_JSON_STATES]) {
+      const recovered = this.sqliteMode === "dual-write" && this.sqliteStore
+        ? this.sqliteStore.readAllAntigravityAgentStates()
+        : {};
+      Object.defineProperty(file, ANTIGRAVITY_JSON_STATES, {
+        configurable: true,
+        enumerable: false,
+        writable: true,
+        value: recovered,
+      });
+    }
+    return tagged[ANTIGRAVITY_JSON_STATES]!;
   }
 
-  agentStateWrite<T>(write: (file: RegistryFile) => T): T {
-    return this.mutate(write, { deliveryOnly: true });
+  agentStateRead<T>(read: (file: RegistryFile, antigravityStates: AntigravityAgentStatesView) => T): T {
+    return this.readKeyed(file => {
+      const sqliteHandle = (file as RegistryFile & { [ANTIGRAVITY_AGENT_STATES_ACCESS]?: AntigravityAgentStatesView })[ANTIGRAVITY_AGENT_STATES_ACCESS];
+      if (sqliteHandle) return read(file, sqliteHandle);
+      const tagged = file as RegistryFile & { [ANTIGRAVITY_JSON_STATES]?: Record<string, AgentProjection> };
+      const jsonRecord = tagged[ANTIGRAVITY_JSON_STATES]
+        ?? (this.sqliteMode === "dual-write" && this.sqliteStore ? this.sqliteStore.readAllAntigravityAgentStates() : {});
+      return read(file, antigravityStatesHandleForRecord(jsonRecord));
+    });
+  }
+
+  agentStateProcessEntries(): AgentRegistryEntry[] {
+    const kinds = ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"];
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return measureRegistryRead("registry.keyed", () => this.sqliteStore!.readAgentStateProcessEntries(kinds, copyAgentStateRow), true);
+    }
+    return this.readKeyed(file => registryRowsMatching(file, "entries", "structuredHost.kind", kinds)
+      .filter(entry => entry.structuredHost?.process).map(entry => copyAgentStateRow(entry)));
+  }
+
+  agentStateMetricsRead(): AgentStateMetrics {
+    return this.readKeyed(file => this.currentAgentStateMetrics(file));
+  }
+
+  private currentAgentStateMetrics(file: RegistryFile): AgentStateMetrics {
+    const metrics = normalizeAgentStateMetrics(file.agentStateMetrics.current) ?? emptyAgentStateMetrics();
+    if (this.antigravityStuckCount !== undefined) metrics.stuckByEngine.antigravity = this.antigravityStuckCount;
+    return metrics;
+  }
+
+  agentStateWrite<T>(write: (file: RegistryFile, readMetrics: () => AgentStateMetrics, antigravityStates: AntigravityAgentStatesMutable) => T): T {
+    let nextAntigravityCount: number | undefined;
+    const result = this.mutate(file => {
+      // SQLite tracks changed rows lazily. For a whole-file write, compare to
+      // the input here so compaction and mirrors can serialize history as-is.
+      const previous = this.sqliteMode === "off" || this.sqliteMode === "dual-write"
+        ? clone(file.agentStateMetrics) : null;
+      const storedCount = file.agentStateMetrics.current?.stuckByEngine.antigravity;
+      const sqliteHandle = (file as RegistryFile & { [ANTIGRAVITY_AGENT_STATES_ACCESS]?: AntigravityAgentStatesMutable })[ANTIGRAVITY_AGENT_STATES_ACCESS];
+      const antigravityStates = sqliteHandle ?? antigravityStatesHandleForRecord(this.jsonAntigravityStatesRecord(file));
+      const result = write(file, () => this.currentAgentStateMetrics(file), antigravityStates);
+      const count = file.agentStateMetrics.current?.stuckByEngine.antigravity;
+      nextAntigravityCount = count === storedCount ? this.antigravityStuckCount ?? count : count;
+      if (previous) {
+        for (const [key, metrics] of Object.entries(file.agentStateMetrics)) {
+          const before = previous[key];
+          if (isDeepStrictEqual(before, metrics)) continue;
+          const stored = agentStateMetricsForStorage(metrics);
+          file.agentStateMetrics[key] = before && isDeepStrictEqual(stored, agentStateMetricsForStorage(before)) ? before : stored;
+        }
+      }
+      return result;
+    }, { deliveryOnly: true });
+    if (nextAntigravityCount !== undefined) this.antigravityStuckCount = nextAntigravityCount;
+    return result;
   }
 
   /** Revocation inspects current hosted rows without loading cold history. */
   memberHostEntries(memberId: string): AgentRegistryEntry[] {
     return this.readKeyed(file => registryRowsMatching(file, "entries", "structuredHost.kind",
-      ["codex-app-server", "claude-broker", "copilot-acp"])
+      ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"])
       .filter(entry => !entry.launchProfile || entry.launchProfile.workspace?.memberId === memberId && !entry.launchProfile.workspace.fromMessage).map(entry => clone(entry)));
   }
 
@@ -7498,7 +9462,7 @@ export class AgentRegistry {
   structuredHostEntries(prepared?: RegistryFile): AgentRegistryEntry[] {
     const file = prepared ?? this.readOnlySnapshot();
     return registryRowsMatching(file, "entries", "structuredHost.kind",
-      ["codex-app-server", "claude-broker", "copilot-acp"]).map(entry => clone(entry));
+      ["codex-app-server", "claude-broker", "copilot-acp", "antigravity-acp"]).map(entry => clone(entry));
   }
 
   diagnosticSpawnAttempt(launchId?: string, conversationId?: string): string | undefined {
@@ -7634,25 +9598,32 @@ export class AgentRegistry {
     });
   }
 
-  terminalizeAbandonedSpawnEntries(options: { now: number; timeoutMs: number; limit: number }): string[] {
+  terminalizeAbandonedSpawnEntries(options: { now: number; timeoutMs: number; limit: number; paged?: boolean }): string[] {
+    const store = options.paged && this.usesPagedInventory() ? this.sqliteStore : null;
     return this.mutate(file => {
       const terminalized: string[] = [];
-      for (const entry of registryRowsMatching(file,"entries","status","starting")) {
+      const candidates = store ? this.reaperKeys("starting")
+        : registryKeysMatching(file, "entries", "status", "starting");
+      for (const key of candidates) {
         if (terminalized.length >= options.limit) break;
+        const entry = store ? store.reaperRow("entries", key) : file.entries[key];
+        if (!entry || entry.status !== "starting") continue;
         const updatedAt = Date.parse(entry.updatedAt);
         if (!Number.isFinite(updatedAt) || options.now-updatedAt < options.timeoutMs
           || entry.pendingAction !== "spawn" || entry.host || entry.structuredHost || entry.structuredHostOperationId || entry.claimOwner
           || entry.structuredTerminationSurvivors?.length) continue;
-        const receipts = [...registryRowsMatching(file,"receipts","artifactPath",entry.artifactPath),
-          ...registryRowsMatching(file,"receipts","key.sessionId",entry.key.sessionId).filter(receipt => receipt.key?.engine === entry.key.engine)];
-        if (receipts.length) continue;
-        entry.status = "dead";
-        entry.pendingAction = null;
-        entry.updatedAt = new Date(options.now).toISOString();
+        const hasReceipt = store ? store.reaperHasStartingReceipt(entry.artifactPath, entry.key)
+          : registryRowsMatching(file,"receipts","artifactPath",entry.artifactPath).length > 0
+          || registryRowsMatching(file,"receipts","key.sessionId",entry.key.sessionId).some(receipt => receipt.key?.engine === entry.key.engine);
+        if (hasReceipt) continue;
+        const current = file.entries[key]!;
+        current.status = "dead";
+        current.pendingAction = null;
+        current.updatedAt = new Date(options.now).toISOString();
         terminalized.push(sessionKeyId(entry.key));
       }
       return terminalized;
-    });
+    }, { skipColdKeyInitialization: Boolean(store), deferPendingSupersedence: Boolean(store) });
   }
 
   rotateSpawnCapabilityForReceipt(launchId: string): string {
@@ -7780,6 +9751,9 @@ export class AgentRegistry {
       () => check(`${caller} admission`), { waitMs: remaining() });
     if (!written.acquired) throw busy(`${caller} admission`);
     const result = written.value;
+    // Only this invocation's fresh reservation is its own admission in flight.
+    const inFlight = result.kind === "created" ? result.receipt.launchId : null;
+    if (inFlight) spawnAdmissionsInFlight.add(inFlight);
     try {
       if (result.kind === "created" || result.kind === "replay") {
         await new Promise<void>(resolve => setImmediate(resolve));
@@ -7809,12 +9783,17 @@ export class AgentRegistry {
       // Only this invocation's fresh reservation carries dispatch custody.
       // Replays belong to their original dispatcher. Release by exact owner
       // so a later claimant or a settled host keeps its custody.
-      if (result.kind === "created" && result.receipt.admissionOwner) {
-        await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
-          this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+      try {
+        if (result.kind === "created" && result.receipt.admissionOwner) {
+          await this.deliveryWriteOrBusy({ label: `${caller} admission release`, operationId: result.receipt.launchId }, () =>
+            this.releaseSpawnActuation(result.receipt.launchId, result.receipt.admissionOwner!));
+        }
+      } finally {
+        if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
       }
       throw error;
     }
+    if (inFlight) spawnAdmissionsInFlight.delete(inFlight);
     return result;
   }
 
@@ -7977,11 +9956,43 @@ export class AgentRegistry {
   }
 
   /** Terminalize only a reservation whose task membership never committed and
-      which has no host binding. The state check and owner release are one CAS. */
-  retireUnconsumedSpawn(clientAttemptId: string, reason: string): boolean {
+      which has no host binding. The state check and owner release are one CAS.
+      With `fenceLiveAdmission`, a reservation whose admission may still be
+      committing its membership ({@link spawnReceiptAdmissionLive}) is kept, so
+      that launch admits or fails by itself. */
+  retireUnconsumedSpawn(clientAttemptId: string, reason: string, options: { fenceLiveAdmission?: boolean } = {}): boolean {
     return this.mutate((file) => {
       const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
       if (!receipt || receipt.membershipAdmitted !== false || receipt.state !== "starting" || receipt.key || receipt.pane) return false;
+      if (options.fenceLiveAdmission && spawnReceiptAdmissionLive(receipt, this.ownerAlive)) return false;
+      receipt.state = "failed";
+      receipt.error = reason;
+      markFailedLaunchReporting(receipt, false);
+      receipt.admissionOwner = null;
+      terminalizeFailedSpawnDeliveriesInFile(file, receipt.launchId);
+      return true;
+    });
+  }
+
+  /** A reservation whose membership committed but whose dispatch custody is
+      gone: still `starting`, never bound to a host, no queued payload a
+      reaper owns, and no live admission owner. Only a same-key spawn replay
+      can claim it again; nothing else ever dispatches it. */
+  spawnReceiptDispatchStranded(receipt: SpawnReceipt): boolean {
+    return spawnReceiptStranded(receipt, this.ownerAlive);
+  }
+
+  /** See {@link spawnReceiptAdmissionLive}. */
+  spawnReceiptAdmissionLive(receipt: SpawnReceipt): boolean {
+    return spawnReceiptAdmissionLive(receipt, this.ownerAlive);
+  }
+
+  /** Terminalize a stranded reservation under one compare-and-set, so a
+      replay that claimed it in the meantime keeps its launch. */
+  retireStrandedSpawn(clientAttemptId: string, reason: string): boolean {
+    return this.mutate((file) => {
+      const receipt = registryRowsMatching(file, "receipts", "clientAttemptId", clientAttemptId)[0];
+      if (!receipt || !spawnReceiptStranded(receipt, this.ownerAlive)) return false;
       receipt.state = "failed";
       receipt.error = reason;
       markFailedLaunchReporting(receipt, false);
@@ -8054,7 +10065,7 @@ export class AgentRegistry {
       const memoryProject = designatedSeatMembership?.containerId
         ?? explicitProject ?? existingConversation?.projectOwnership?.project ?? profile.project;
       if (designatedSeatMembership && memoryProject
-        && (memoryRole === "orchestrator" || memoryRole === "maintainer")) {
+        && (memoryRole === "orchestrator" || memoryRole === "maintainer" || memoryRole === "legatus")) {
         /* Designation is an explicit role transition. A conversation adopted
            from a stage must shed that stage's selector and clean-memory flag.
            The role label alone is insufficient: pipeline stages may use the
@@ -8063,7 +10074,7 @@ export class AgentRegistry {
         profile.learnedRules = { project: memoryProject, roleId: memoryRole };
       } else if (roleIsClean(memoryRole)) {
         profile.cleanMemory = true;
-      } else if ((memoryRole === "orchestrator" || memoryRole === "maintainer")
+      } else if ((memoryRole === "orchestrator" || memoryRole === "maintainer" || memoryRole === "legatus")
         && !profile.cleanMemory && !profile.learnedRules && memoryProject) {
         profile.learnedRules = { project: memoryProject, roleId: memoryRole };
       } else if (!designatedSeatMembership && !memoryRole) {
@@ -8223,7 +10234,10 @@ export class AgentRegistry {
         .flatMap(id => registryReceiptsForConversation(file, id).flatMap(row => row.failureReporting?.taskIds ?? [])))];
       const receipt: SpawnReceipt = {
         launchId: crypto.randomUUID(),
+        ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
+          ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
+        ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
         requestDigest: input.requestDigest ?? null,
@@ -8254,6 +10268,13 @@ export class AgentRegistry {
           ? input.parentSource
           : null,
         telegramSeatGrant,
+        deployGrant: !rejection && !conversationId && purpose === "launch" && childRole === "deployer" && input.deployGrant
+          ? normalizeDeployerGrant({
+            ...input.deployGrant,
+            issuedAt: createdAt,
+            expiresAt: new Date(Date.parse(createdAt) + DEPLOYER_GRANT_TTL_MS).toISOString(),
+          })
+          : null,
         createdAt,
         ...(profile.workspace && !profile.workspace.fromMessage
           ? { memberRevocationId: memberLaunchRevocationId(profile.workspace.memberId) } : {}),
@@ -8374,9 +10395,30 @@ export class AgentRegistry {
         throw new Error("queued pinned spawn payload conflicts with its durable receipt");
       }
       receipt.queuedPinnedSpawn = normalized;
+      if (receipt.operatorLaunchWake?.state === "reserved") receipt.operatorLaunchWake.state = "pending";
       receipt.launchProfile = emptyLaunchProfile({ ...receipt.launchProfile, title: queuedTitle }, this.mcpGrantPolicy);
       return clone(receipt);
     });
+  }
+
+  pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return this.sqliteStore.pendingOperatorLaunchWakes(limit);
+    }
+    // The deprecated JSON backends already read the snapshot into memory.
+    return this.readKeyed(file => Object.values(file.receipts)
+      .filter(receipt => receipt.operatorLaunchWake?.state === "pending")
+      .slice(0, limit)
+      .map(receipt => ({ launchId: receipt.launchId, conversationId: receipt.conversationId, project: receipt.operatorLaunchWake!.project })));
+  }
+
+  async recordOperatorLaunchWakes(launchIds: readonly string[], waitDeadlineAt?: number): Promise<void> {
+    await this.deliveryWriteOrBusy({ label: "registry.recordOperatorLaunchWakes", waitDeadlineAt }, () => this.mutate(file => {
+      for (const id of launchIds) {
+        const wake = file.receipts[id]?.operatorLaunchWake;
+        if (wake?.state === "pending") wake.state = "recorded";
+      }
+    }));
   }
 
   /** Defer unbound work and release its lease atomically. A later owner wins. */
@@ -8463,27 +10505,57 @@ export class AgentRegistry {
           if (entry?.claimOwner !== structuredClaimOwner(owner) || entry.claimEpoch !== receipt.hostSetup.adoptionClaimEpoch)
             throw new Error("structured adoption custody changed");
         } else if (receipt.state !== "starting") throw new Error("structured setup is no longer admitted");
+        receipt.hostSetup.phase = "executing";
+        receipt.hostSetup.execPermitGranted = true;
+        delete receipt.hostSetup.cleanupConfirmed;
         return;
       }
-      receipt.hostSetup.phase = "executing";
-      delete receipt.hostSetup.cleanupConfirmed;
-      if (native && !receipt.hostSetup.processes.some(process => sameRecordedProcessIdentity(process, native))) {
-        receipt.hostSetup.processes.push(clone(native));
-      }
+      retainSetupProcess(receipt.hostSetup, native, true);
     }));
-    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody");
+    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody", this.writerHolderDetail());
   }
 
-  confirmStructuredHostSetupCleanup(launchId: string, owner: ProcessIdentity): void {
-    this.mutate(file => {
+  /** Retain a native waiter before granting the engine exec permit. Its death
+      can prove a pre-exec refusal safe without confusing the waiter for the
+      engine process itself. */
+  recordStructuredHostSetupWaiter(launchId: string, owner: ProcessIdentity, waiter: ProcessIdentity): void {
+    normalizeStructuredTerminationSurvivors([waiter]);
+    const written = this.deliveryWriteNow({ label: "spawn.setup-custody", operationId: launchId }, () => this.mutate(file => {
+      const receipt = file.receipts[launchId];
+      if (!receipt?.hostSetup || !receipt.admissionOwner
+        || !sameRecordedProcessIdentity(receipt.admissionOwner, owner)) throw new Error("structured setup waiter custody changed");
+      assertMemberLaunchAllowed(receipt);
+      if (receipt.hostSetup.adoptionClaimEpoch !== undefined) {
+        const entry = receipt.key ? file.entries[sessionKeyId(receipt.key)] : null;
+        if (entry?.claimOwner !== structuredClaimOwner(owner) || entry.claimEpoch !== receipt.hostSetup.adoptionClaimEpoch)
+          throw new Error("structured adoption custody changed");
+      } else if (receipt.state !== "starting") throw new Error("structured setup is no longer admitted");
+      retainSetupProcess(receipt.hostSetup, waiter, false);
+    }));
+    if (!written.acquired) throw new RegistryWriterBusyError("spawn.setup-custody", this.writerHolderDetail());
+  }
+
+  /** Save evidence from the launch owner even if a process may still run. */
+  confirmStructuredHostSetupCleanup(launchId: string, owner: ProcessIdentity, evidence?: StructuredSetupCleanupEvidence): boolean {
+    return this.mutate(file => {
       const receipt = file.receipts[launchId];
       if (!receipt?.admissionOwner || !sameRecordedProcessIdentity(receipt.admissionOwner, owner))
         throw new Error("structured setup custody changed");
-      if (receipt.hostSetup?.phase === "executing" && !receipt.hostSetup.processes.length)
-        throw new Error("structured setup native evidence is unavailable");
-      if (receipt.hostSetup?.processes.some(process => processIdentityStatus(process) !== "dead"))
+      const setup = receipt.hostSetup;
+      if (!setup) return true;
+      // The launch owner reports what it observed; that report is judged by
+      // the one proof rule. An authority that ran its own Stop ladder first
+      // (revocation, adoption, pre-exec interrupted recovery) confirms its own
+      // stop, but that confirmation never makes a failed launch retirable:
+      // retirement and owner release ask setupTreeProvenGone themselves.
+      if (evidence) return settleSetupCleanup(receipt, setup, evidence, true);
+      if (missingSetupProcess(setup)) return false;
+      if (setup.processes.some(setupProcessMayOwn) || setup.cleanupSurvivors?.some(setupProcessMayOwn)
+        || setup.cleanupUnresolvedPids?.some(pid => procBackend.pidAlive(pid)))
         throw new Error("structured setup process cleanup is not confirmed");
-      if (receipt.hostSetup) receipt.hostSetup.cleanupConfirmed = true;
+      delete setup.cleanupIncomplete;
+      setup.cleanupConfirmed = true;
+      return true;
     });
   }
 
@@ -8823,23 +10895,20 @@ export class AgentRegistry {
       return conflict("spawn_identity_conflict");
     }
     if (receipt.purpose === "migration-successor") {
-      const provisionalOwner = Object.values(file.conversations).find((candidate) => candidate.id !== conversation.id
-        && candidate.engine === conversation.engine && conversationOwnsPath(candidate, entry.artifactPath));
+      const provisionalOwner = otherConversationOwningPath(file, conversation, entry.artifactPath);
       if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, entry.artifactPath)) {
         return conflict("spawn_artifact_conflict");
       }
       addConversationContinuityPath(conversation, entry.artifactPath);
     }
     if (receipt.purpose === "launch") {
-      const provisionalOwner = Object.values(file.conversations).find((candidate) => candidate.id !== conversation.id
-        && candidate.engine === conversation.engine && conversationOwnsPath(candidate, entry.artifactPath));
+      const provisionalOwner = otherConversationOwningPath(file, conversation, entry.artifactPath);
       if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, entry.artifactPath)) {
         return conflict("spawn_artifact_conflict");
       }
     }
     if (receipt.purpose === "resume-successor" && !conversationOwnsPath(conversation, entry.artifactPath)) {
-      const provisionalOwner = Object.values(file.conversations).find((candidate) => candidate.id !== conversation.id
-        && candidate.engine === conversation.engine && conversationOwnsPath(candidate, entry.artifactPath));
+      const provisionalOwner = otherConversationOwningPath(file, conversation, entry.artifactPath);
       if (provisionalOwner && !adoptProvisionalOwner(file, provisionalOwner, conversation, entry.artifactPath)) {
         return conflict("spawn_artifact_conflict");
       }
@@ -9083,66 +11152,70 @@ export class AgentRegistry {
     launchId: string,
     evidence?: Omit<AgentRegistryEntry, "updatedAt">,
   ): SpawnSettlement {
-    return this.mutate((file) => {
-      const receipt = file.receipts[launchId];
-      if (!receipt) throw new Error("unknown spawn receipt");
-      if (receipt.state === "conflicted" || receipt.retryClaim) {
-        return { kind: "conflict", receipt: clone(receipt), code: "spawn_identity_conflict" };
-      }
-      // An unstaged resume can lose admission to startup adoption before it
-      // records a key. Its recovery evidence identifies the existing entry;
-      // that entry's writer fence still governs late receipt settlement.
-      const storedKey = receipt.key ?? evidence?.key;
-      const stored = storedKey ? file.entries[sessionKeyId(storedKey)] : null;
-      let storedEvidence: Omit<AgentRegistryEntry, "updatedAt"> | null = null;
-      if (stored) {
-        const { updatedAt, ...entry } = stored;
-        void updatedAt;
-        storedEvidence = entry;
-      }
-      if (storedEvidence && (storedEvidence.structuredHost?.process || storedEvidence.claimOwner)
-        && receipt.accountId !== storedEvidence.accountId
-        && (receipt.transport !== "structured" || storedEvidence.structuredHostOperationId !== launchId)) {
-        // Only this launch's staged writer can retain an admitted fallback.
-        // A stale receipt cannot rebind another operation's owned writer.
-        return { kind: "conflict", receipt: clone(receipt), code: "spawn_identity_conflict" };
-      }
-      /* Runtime snapshots prove delivery and session identity, while the
-         registry remains authoritative for an active writer claim. Merge the
-         live claim inside this mutation so synthesized evidence cannot clear
-         ownership between its read and late-success settlement. */
-      const candidate = evidence && storedEvidence ? {
-        ...evidence,
-        ...(storedEvidence.structuredHostOperationId !== undefined
-          ? { structuredHostOperationId: storedEvidence.structuredHostOperationId }
-          : {}),
-        ...(storedEvidence.structuredHost?.process || storedEvidence.claimOwner ? {
-          host: storedEvidence.host,
-          structuredHost: storedEvidence.structuredHost,
-          claimEpoch: storedEvidence.claimEpoch,
-          claimOwner: storedEvidence.claimOwner,
-          pendingAction: storedEvidence.pendingAction,
-        } : {}),
-      } : evidence ?? storedEvidence;
-      if (!candidate
-        || (receipt.key && sessionKeyId(receipt.key) !== sessionKeyId(candidate.key))
-        || (receipt.artifactPath && receipt.artifactPath !== candidate.artifactPath)) {
-        return { kind: "conflict", receipt: clone(receipt), code: "spawn_identity_conflict" };
-      }
-      /* A route-recovered launch is terminal. Preserve only a handoff marker
-         that the incumbent writer deliberately set; every other action was
-         the launch's own stale publication marker and must not make the
-         completed host look as though it is still registering. */
-      const settledCandidate = {
-        ...candidate,
-        pendingAction: storedEvidence?.pendingAction === "handoff" ? "handoff" as const : null,
-      };
-      if (receipt.state === "failed") {
-        receipt.state = receipt.key ? "path-pending" : "starting";
-        receipt.error = null;
-      }
-      return this.settleSpawnInFile(file, launchId, settledCandidate, "route-recovered");
-    });
+    return this.mutate(file => this.recoverStructuredSpawnEvidenceInFile(file, launchId, evidence));
+  }
+
+  private recoverStructuredSpawnEvidenceInFile(
+    file: RegistryFile, launchId: string, evidence?: Omit<AgentRegistryEntry, "updatedAt">,
+  ): SpawnSettlement {
+    const receipt = file.receipts[launchId];
+    if (!receipt) throw new Error("unknown spawn receipt");
+    if (receipt.state === "conflicted" || receipt.retryClaim) {
+      return { kind: "conflict", receipt: clone(receipt), code: "spawn_identity_conflict" };
+    }
+    // An unstaged resume can lose admission to startup adoption before it
+    // records a key. Its recovery evidence identifies the existing entry;
+    // that entry's writer fence still governs late receipt settlement.
+    const storedKey = receipt.key ?? evidence?.key;
+    const stored = storedKey ? file.entries[sessionKeyId(storedKey)] : null;
+    let storedEvidence: Omit<AgentRegistryEntry, "updatedAt"> | null = null;
+    if (stored) {
+      const { updatedAt, ...entry } = stored;
+      void updatedAt;
+      storedEvidence = entry;
+    }
+    if (storedEvidence && (storedEvidence.structuredHost?.process || storedEvidence.claimOwner)
+      && receipt.accountId !== storedEvidence.accountId
+      && (receipt.transport !== "structured" || storedEvidence.structuredHostOperationId !== launchId)) {
+      // Only this launch's staged writer can retain an admitted fallback.
+      // A stale receipt cannot rebind another operation's owned writer.
+      return { kind: "conflict", receipt: clone(receipt), code: "spawn_identity_conflict" };
+    }
+    /* Runtime snapshots prove delivery and session identity, while the
+       registry remains authoritative for an active writer claim. Merge the
+       live claim inside this mutation so synthesized evidence cannot clear
+       ownership between its read and late-success settlement. */
+    const candidate = evidence && storedEvidence ? {
+      ...evidence,
+      ...(storedEvidence.structuredHostOperationId !== undefined
+        ? { structuredHostOperationId: storedEvidence.structuredHostOperationId }
+        : {}),
+      ...(storedEvidence.structuredHost?.process || storedEvidence.claimOwner ? {
+        host: storedEvidence.host,
+        structuredHost: storedEvidence.structuredHost,
+        claimEpoch: storedEvidence.claimEpoch,
+        claimOwner: storedEvidence.claimOwner,
+        pendingAction: storedEvidence.pendingAction,
+      } : {}),
+    } : evidence ?? storedEvidence;
+    if (!candidate
+      || (receipt.key && sessionKeyId(receipt.key) !== sessionKeyId(candidate.key))
+      || (receipt.artifactPath && receipt.artifactPath !== candidate.artifactPath)) {
+      return { kind: "conflict", receipt: clone(receipt), code: "spawn_identity_conflict" };
+    }
+    /* A route-recovered launch is terminal. Preserve only a handoff marker
+       that the incumbent writer deliberately set; every other action was
+       the launch's own stale publication marker and must not make the
+       completed host look as though it is still registering. */
+    const settledCandidate = {
+      ...candidate,
+      pendingAction: storedEvidence?.pendingAction === "handoff" ? "handoff" as const : null,
+    };
+    if (receipt.state === "failed") {
+      receipt.state = receipt.key ? "path-pending" : "starting";
+      receipt.error = null;
+    }
+    return this.settleSpawnInFile(file, launchId, settledCandidate, "route-recovered");
   }
 
   settleSpawn(launchId: string, entry: Omit<AgentRegistryEntry, "updatedAt">, completionMode: NonNullable<SpawnReceipt["completionMode"]> = "route-completed"): SpawnSettlement {
@@ -9216,12 +11289,18 @@ export class AgentRegistry {
           const canonicalId = resolveConversationAlias(file, receipt.conversationId);
           const isFirstMessage = (row: { conversationId: ViewerConversationId; clientMessageId: string | null }) =>
             row.clientMessageId === messageId && resolveConversationAlias(file, row.conversationId) === canonicalId;
-          const deliveries = Object.values(file.heldDeliveries).filter(delivery =>
-            delivery.command.operationId === messageOperation || isFirstMessage(delivery));
+          const deliveries = [...new Map([
+            ...registryRowsMatching(file, "heldDeliveries", "command.operationId", messageOperation),
+            ...conversationRows(file, "heldDeliveries", canonicalId).filter(isFirstMessage),
+          ].map(delivery => [delivery.id, delivery])).values()];
           if (deliveries.some(delivery => initialSpawnReceiptOf(file, delivery)?.launchId !== launchId || delivery.attempts !== 0
             || (delivery.state !== "held" && delivery.state !== "assigned"))) return false;
-          for (const [operationId, owner] of Object.entries(file.deliveryOperationOwners)) {
-            if (operationId !== messageOperation && !isFirstMessage(owner)) continue;
+          // A legacy delivery's own owner has no stored row for the index to find.
+          const operationIds = new Set([messageOperation, ...deliveries.map(delivery => delivery.command.operationId),
+            ...conversationRegistryEntries(file, "deliveryOperationOwners", canonicalId).map(([operationId]) => operationId)]);
+          for (const operationId of operationIds) {
+            const owner = file.deliveryOperationOwners[operationId];
+            if (!owner || (operationId !== messageOperation && !isFirstMessage(owner))) continue;
             const delivery = deliveries.find(delivery => delivery.id === owner.deliveryId
               && delivery.command.operationId === operationId && delivery.requestDigest === owner.requestDigest);
             if (!delivery || operationId !== messageOperation || owner.command.operationId !== messageOperation
@@ -9238,9 +11317,7 @@ export class AgentRegistry {
           // A generation id can come from an older transcript filename while
           // the receipt holds the native key. Include every owner of its paths
           // instead of treating the filename-derived id as its only writer.
-          const keys = new Set(Object.entries(file.entries)
-            .filter(([, entry]) => paths.includes(entry.artifactPath))
-            .map(([key]) => key));
+          const keys = new Set(registryKeysMatching(file, "entries", "artifactPath", paths.filter(pathname => pathname !== null)));
           for (const generation of conversation?.generations ?? []) {
             const key = sessionKeyId({ engine: conversation!.engine, sessionId: generation.id });
             if (file.entries[key]) keys.add(key);
@@ -9323,30 +11400,22 @@ export class AgentRegistry {
   /** The read half of {@link terminalizeFailedSpawnDeliveries}. */
   failedSpawnDeliveryCandidates(): boolean {
     const snapshot = this.readOnlySnapshot();
-    /* A failed first message is a candidate only while its launch is open, and
-       an open launch is always among the liveness rows. That keeps the pass
-       from reading the receipt of every launch that ever failed. */
-    let openLaunches: Set<string> | null = null;
-    const hasCandidate = registryRowProjection(snapshot, INITIAL_SPAWN_DELIVERIES).some(
-      ([key, initial]) => {
-        if (!initial) return false;
-        if (initial.failed) {
-          openLaunches ??= new Set(registryLivenessRows(snapshot).receipts.map((receipt) => receipt.launchId));
-          if (!openLaunches.has(initial.launchId)) return false;
-        }
+    // Either an unattempted delivery or its launch must still be open.
+    // Probe the other side by its durable key, even before archival.
+    for (const [, delivery] of hotRegistryRows(snapshot, "heldDeliveries")) {
+      if (delivery.attempts || (delivery.state !== "held" && delivery.state !== "assigned")) continue;
+      const receipt = initialSpawnReceiptOf(snapshot, delivery);
+      if (receipt?.state === "failed" || receipt?.state === "conflicted") return true;
+    }
+    for (const [, receipt] of hotRegistryRows(snapshot, "receipts")) {
+      if (receipt.purpose !== "launch" || ["completed", "failed", "conflicted"].includes(receipt.state)) continue;
+      const keys = registryKeysMatching(snapshot, "heldDeliveries", "command.operationId", `spawn_message_${receipt.launchId}`);
+      for (const key of keys) {
         const delivery = snapshot.heldDeliveries[key];
-        if (!delivery) return false;
-        const receipt = initialSpawnReceiptOf(snapshot, delivery);
-        if (!receipt) return false;
-        if (delivery.state === "failed") {
-          return !["completed", "failed", "conflicted"].includes(receipt.state);
-        }
-        return (receipt.state === "failed" || receipt.state === "conflicted")
-          && delivery.attempts === 0
-          && (delivery.state === "held" || delivery.state === "assigned");
-      },
-    );
-    return hasCandidate;
+        if (delivery?.state === "failed" && initialSpawnReceiptOf(snapshot, delivery)) return true;
+      }
+    }
+    return false;
   }
 
   /** Atomically claims terminal failure and returns only the host identity this
@@ -9385,108 +11454,187 @@ export class AgentRegistry {
     error: string,
     options: StructuredSpawnFailureOptions,
   ): StructuredSpawnFailureClaim {
-    return this.mutate((file) => {
-      const receipt = file.receipts[launchId];
-      if (!receipt) return { claimed: false, receipt: null, cleanup: null };
-      if (receipt.state === "completed" || receipt.state === "failed" || receipt.state === "conflicted") {
+    return this.mutate(file => this.claimStructuredSpawnFailure(file, launchId, error, options));
+  }
+
+  private claimStructuredSpawnFailure(
+    file: RegistryFile, launchId: string, error: string, options: StructuredSpawnFailureOptions,
+  ): StructuredSpawnFailureClaim {
+    const receipt = file.receipts[launchId];
+    if (!receipt) return { claimed: false, receipt: null, cleanup: null };
+    if (receipt.state === "completed" || receipt.state === "failed" || receipt.state === "conflicted") {
+      return { claimed: false, receipt: clone(receipt), cleanup: null };
+    }
+    if (options.recoveryFence && !options.recoveryFence(file, receipt)) {
+      return { claimed: false, receipt: clone(receipt), cleanup: null };
+    }
+    if (options.startingRecovery) {
+      // Recovery's journal read yielded. The current receipt and admission
+      // owner decide inside this mutation, before any runtime failure write.
+      const { now: recoveryNow, timeoutMs } = options.startingRecovery;
+      const createdAt = structuredSetupStartedAt(receipt);
+      const withinSetupBound = !Number.isFinite(createdAt) || recoveryNow - createdAt < timeoutMs;
+      if (receipt.state !== "starting" || receipt.key || receipt.queuedPinnedSpawn
+        || (withinSetupBound && receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) {
         return { claimed: false, receipt: clone(receipt), cleanup: null };
       }
-      if (options.recoveryFence && !options.recoveryFence(file, receipt)) {
-        return { claimed: false, receipt: clone(receipt), cleanup: null };
-      }
-      if (options.startingRecovery) {
-        // Recovery's journal read yielded. The current receipt and admission
-        // owner decide inside this mutation, before any runtime failure write.
-        const { now: recoveryNow, timeoutMs } = options.startingRecovery;
-        const createdAt = structuredSetupStartedAt(receipt);
-        const withinSetupBound = !Number.isFinite(createdAt) || recoveryNow - createdAt < timeoutMs;
-        if (receipt.state !== "starting" || receipt.key || receipt.queuedPinnedSpawn
-          || (withinSetupBound && receipt.admissionOwner && this.ownerAlive(receipt.admissionOwner))) {
-          return { claimed: false, receipt: clone(receipt), cleanup: null };
-        }
-      }
-      receipt.state = "failed";
-      receipt.error = error;
-      markFailedLaunchReporting(receipt, options.announce !== false);
-      if (receipt.queuedPinnedSpawn) {
-        receipt.launchProfile = emptyLaunchProfile(
-          receipt.queuedPinnedSpawn.spec.launchProfile,
-          this.mcpGrantPolicy,
-        );
-        receipt.queuedPinnedSpawn = null;
-      }
-      /* A structured spawn that fails can never deliver its initial message, so
-         its still-`held` `spawn_<launchId>` reservation is terminalized in the
-         same transaction (issue #653) rather than left as an eternal owed
-         delivery. */
-      terminalizeFailedSpawnDeliveriesInFile(file, launchId);
-      if (!receipt.key || !receipt.artifactPath) {
-        return { claimed: true, receipt: clone(receipt), cleanup: null };
-      }
-      const entry = file.entries[sessionKeyId(receipt.key)];
-      if (!entry || entry.artifactPath !== receipt.artifactPath) {
-        return { claimed: true, receipt: clone(receipt), cleanup: null };
-      }
-      if (typeof entry.structuredHostOperationId === "string"
-        && entry.structuredHostOperationId !== launchId) {
-        return { claimed: true, receipt: clone(receipt), cleanup: null };
-      }
-      const releaseRegisteredHost = entry.structuredHostOperationId === launchId;
-      const legacyOwner = entry.structuredHostOperationId == null && entry.pendingAction === "spawn";
-      if (!releaseRegisteredHost && !legacyOwner) {
-        return { claimed: true, receipt: clone(receipt), cleanup: null };
-      }
-      const cleanup = {
-        key: clone(receipt.key),
-        process: clone(entry.structuredHost?.process ?? null),
-        releaseRegisteredHost,
-      };
-      const retainedSurvivors = entry.structuredTerminationSurvivors ?? [];
-      /* A foreground launch can prove its transcript will never materialize
-         while the host still refuses release. The receipt must settle so the
-         stage can retry, and the exact process identity must remain listed
-         so the Viewer can finish the reap without an operator searching the
-         process table. Only this launch's registered live host qualifies.
-         A captured descendant has the same preservation requirement: clearing
-         the root row would strand its identity and let a resume start a twin. */
-      if (retainedSurvivors.length > 0
-        || recordedAgentScope(entry.structuredHost)
-        || (entry.structuredHost?.signalDomain && entry.structuredHost.signalDomain.retired !== true)
-        || (options.retainRegisteredHost === true
-        && releaseRegisteredHost
-        && entry.structuredHost?.process)) {
-        entry.pendingAction = null;
-        entry.updatedAt = now();
-        return { claimed: true, receipt: clone(receipt), cleanup };
-      }
-      const preservesResumeCursor = receipt.purpose === "resume-successor"
-        && receipt.resumeSourcePath === receipt.artifactPath
-        && (entry.structuredHost?.eventCursor ?? 0) > 0;
-      const terminalStructuredHost = preservesResumeCursor && entry.structuredHost ? {
-        ...entry.structuredHost,
-        endpoint: "stdio:released",
-        process: null,
-        activeTurnRef: null,
-        pendingAttention: [],
-        activeFlags: [],
-      } : null;
-      const changedHostPaths = activeHostPathsChangedByEntry(file, sessionKeyId(receipt.key), {
-        ...entry,
-        host: null,
-        structuredHost: terminalStructuredHost,
-        status: "dead",
-        claimOwner: null,
-        pendingAction: null,
-      });
-      const readinessBefore = migrationReadinessSignature(file, receipt.key.engine, changedHostPaths);
-      entry.host = null;
-      entry.structuredHost = terminalStructuredHost;
-      entry.status = "dead";
-      entry.claimOwner = null;
+    }
+    receipt.state = "failed";
+    receipt.error = error;
+    if (options.snapshotRefusedBeforeDispatch && !receipt.hostSetup && !receipt.hostSetupStartedAt
+      && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath) {
+      receipt.snapshotRefusedBeforeDispatch = true;
+    }
+    settleOwnedSetupFailure(receipt, options.releaseSetupOwner, options.setupCleanupEvidence);
+    if (options.resumeClaimEpoch && receipt.hostSetup && failedResumeSetup(receipt)
+      && receipt.admissionOwner && options.releaseSetupOwner
+      && sameRecordedProcessIdentity(receipt.admissionOwner, options.releaseSetupOwner)) {
+      receipt.hostSetup.resumeClaimEpoch = options.resumeClaimEpoch;
+    }
+    const refusalCause = error.replace(/^structured spawn interrupted before identity staging: /, "");
+    if (!receipt.hostSetup && !receipt.hostSetupStartedAt && !receipt.key && !receipt.pane
+      && !receipt.verifiedHost && !receipt.artifactPath
+      && ["registry.rotateSpawnCapabilityForReceipt", "registry.setReceiptViewerMcpTransport", "spawn.begin-host-setup"]
+        .some(label => refusalCause === `${REGISTRY_WRITER_BUSY} (${label})`
+          || refusalCause.startsWith(`${REGISTRY_WRITER_BUSY} (${label}); holder=`))) {
+      receipt.preHostWriterRefusal = true;
+    }
+    markFailedLaunchReporting(receipt, options.announce !== false);
+    if (receipt.queuedPinnedSpawn) {
+      receipt.launchProfile = emptyLaunchProfile(
+        receipt.queuedPinnedSpawn.spec.launchProfile,
+        this.mcpGrantPolicy,
+      );
+      receipt.queuedPinnedSpawn = null;
+    }
+    /* A structured spawn that fails can never deliver its initial message, so
+       its still-`held` `spawn_<launchId>` reservation is terminalized in the
+       same transaction (issue #653) rather than left as an eternal owed
+       delivery. */
+    terminalizeFailedSpawnDeliveriesInFile(file, launchId);
+    const cleanup = this.settleFailedLaunchEntry(file, receipt, options.retainRegisteredHost === true);
+    return { claimed: true, receipt: clone(receipt), cleanup };
+  }
+
+  private settleFailedLaunchEntry(
+    file: RegistryFile, receipt: SpawnReceipt, retainRegisteredHost = false,
+  ): StructuredSpawnFailureClaim["cleanup"] {
+    const launchId = receipt.launchId;
+    if (!receipt.key || !receipt.artifactPath) return null;
+    const entry = file.entries[sessionKeyId(receipt.key)];
+    if (!entry || entry.artifactPath !== receipt.artifactPath) {
+      return null;
+    }
+    if (typeof entry.structuredHostOperationId === "string"
+      && entry.structuredHostOperationId !== launchId) {
+      return null;
+    }
+    const releaseRegisteredHost = entry.structuredHostOperationId === launchId;
+    const legacyOwner = entry.structuredHostOperationId == null && entry.pendingAction === "spawn";
+    if (!releaseRegisteredHost && !legacyOwner) {
+      return null;
+    }
+    const cleanup = {
+      key: clone(receipt.key),
+      process: clone(entry.structuredHost?.process ?? null),
+      releaseRegisteredHost,
+    };
+    const retainedSurvivors = entry.structuredTerminationSurvivors ?? [];
+    /* A foreground launch can prove its transcript will never materialize
+       while the host still refuses release. The receipt must settle so the
+       stage can retry, and the exact process identity must remain listed
+       so the Viewer can finish the reap without an operator searching the
+       process table. Only this launch's registered live host qualifies.
+       A captured descendant has the same preservation requirement: clearing
+       the root row would strand its identity and let a resume start a twin. */
+    if (retainedSurvivors.length > 0
+      || recordedAgentScope(entry.structuredHost)
+      || (entry.structuredHost?.signalDomain && entry.structuredHost.signalDomain.retired !== true)
+      || (retainRegisteredHost
+      && releaseRegisteredHost
+      && entry.structuredHost?.process)) {
+
       entry.pendingAction = null;
       entry.updatedAt = now();
-      advanceMigrationScopeRevision(file, receipt.key.engine, readinessBefore, changedHostPaths);
-      return { claimed: true, receipt: clone(receipt), cleanup };
+      return cleanup;
+    }
+    const preservesResumeCursor = receipt.purpose === "resume-successor"
+      && receipt.resumeSourcePath === receipt.artifactPath
+      && (entry.structuredHost?.eventCursor ?? 0) > 0;
+    const terminalStructuredHost = preservesResumeCursor && entry.structuredHost ? {
+      ...entry.structuredHost,
+      endpoint: "stdio:released",
+      process: null,
+      activeTurnRef: null,
+      pendingAttention: [],
+      activeFlags: [],
+    } : null;
+    const changedHostPaths = activeHostPathsChangedByEntry(file, sessionKeyId(receipt.key), {
+      ...entry,
+      host: null,
+      structuredHost: terminalStructuredHost,
+      status: "dead",
+      claimOwner: null,
+      pendingAction: null,
+    });
+    const readinessBefore = migrationReadinessSignature(file, receipt.key.engine, changedHostPaths);
+    entry.host = null;
+    entry.structuredHost = terminalStructuredHost;
+    entry.status = "dead";
+    entry.claimOwner = null;
+    entry.pendingAction = null;
+    entry.updatedAt = now();
+    advanceMigrationScopeRevision(file, receipt.key.engine, readinessBefore, changedHostPaths);
+    return cleanup;
+  }
+
+  staleSpawnMarkerMatchesBackup(key: string, launchId: string, backup: SpawnMarkerBackup): boolean {
+    return this.sqliteMode === "sqlite" && this.sqliteStore!.spawnMarkerMatchesBackup({ key, launchId, backup });
+  }
+
+  settleStaleSpawnMarker(
+    key: string, launchId: string, backup: SpawnMarkerBackup, outcome: "clear" | "recover" | "fail",
+    recheck: (file: RegistryFile, receipt: SpawnReceipt) => string | null,
+  ): string {
+    assertStateStartupMutation(path.dirname(this.filename), "registry spawn marker settlement");
+    assertStateMutationAllowed(path.dirname(this.filename));
+    if (process.env.LLV_STATE_OWNER === "viewer" && (!stateMutationActivationOpen() || !viewerReleaseOwnsTraffic())) {
+      throw new Error("spawn marker settlement requires the current Viewer release");
+    }
+    if (this.sqliteMode !== "sqlite") return "registry-unavailable";
+    const conflict = new Error("staged launch transcript evidence conflicts with the registry");
+    try {
+      return this.mutate(file => {
+        const receipt = file.receipts[launchId];
+        if (!receipt || (outcome === "clear" ? !["failed", "conflicted"].includes(receipt.state) : receipt.state !== "path-pending")) return "receipt-changed";
+        const refusal = recheck(file, receipt);
+        if (refusal) return refusal;
+        if (!this.staleSpawnMarkerMatchesBackup(key, launchId, backup)) return "changed-since-backup";
+        if (outcome === "clear") return this.settleFailedLaunchEntry(file, receipt) ? "settled" : "owner-changed";
+        if (outcome === "recover") {
+          if (this.recoverStructuredSpawnEvidenceInFile(file, launchId).kind !== "settled") throw conflict;
+          return "recovered";
+        }
+        const failed = this.claimStructuredSpawnFailure(file, launchId, "closed pipeline launch ended before its first turn", { announce: false });
+        return failed.claimed ? "failed" : "receipt-changed";
+      }, { deliveryOnly: true, spawnMarkerRepair: { key, launchId, backup } });
+    } catch (error) {
+      if (error === conflict) return "evidence-conflicted";
+      if (error instanceof SpawnMarkerBackupChangedError) return "changed-since-backup";
+      throw error;
+    }
+  }
+
+  restoreSettledSpawnMarkers(launchId: string): ReturnType<SqliteAgentRegistryStore["restoreSettledSpawnMarkers"]> {
+    const directory = path.dirname(this.filename);
+    assertStateStartupMutation(directory, "registry spawn marker restore");
+    assertStateMutationAllowed(directory);
+    if (this.sqliteMode !== "sqlite") return "missing-journal";
+    return withHotStateAuthorityAttempt(directory, () => {
+      if (process.env.LLV_STATE_OWNER === "viewer" && (!stateMutationActivationOpen() || !viewerReleaseOwnsTraffic())) {
+        throw new Error("spawn marker restore requires the current Viewer release");
+      }
+      return this.sqliteStore!.restoreSettledSpawnMarkers(launchId);
     });
   }
 
@@ -9832,18 +11980,21 @@ export class AgentRegistry {
    * would put a second writer on the same session.
    */
   repairHostlessSpawnMarkers(isRunning: (launchId: string) => boolean): number {
-    const candidates = (file: RegistryFile) => Object.values(file.receipts)
-      .filter((receipt) => receipt.purpose === "launch" && receipt.transport === null)
-      .map((receipt) => receipt.launchId)
-      .filter((launchId) => this.hostlessSpawnMarker(file, launchId) !== null);
-    const pending = candidates(this.readOnlySnapshot()).filter((launchId) => !isRunning(launchId));
+    const file = this.readOnlySnapshot();
+    const pending = registryLivenessRows(file).entries.flatMap(entry => {
+      if (entry.pendingAction !== "spawn") return [];
+      return registryRowsMatching(file, "receipts", "key.sessionId", entry.key.sessionId)
+        .filter(receipt => receipt.purpose === "launch" && this.hostlessSpawnMarker(file, receipt.launchId) === entry)
+        .map(receipt => receipt.launchId);
+    }).filter(launchId => !isRunning(launchId));
     if (pending.length === 0) return 0;
     const ended = new Set(pending);
     return this.mutate((file) => {
       let repaired = 0;
-      for (const launchId of candidates(file)) {
-        if (!ended.has(launchId)) continue;
-        this.clearHostlessSpawnMarker(file, this.hostlessSpawnMarker(file, launchId)!);
+      for (const launchId of ended) {
+        const marker = this.hostlessSpawnMarker(file, launchId);
+        if (!marker || file.receipts[launchId]?.purpose !== "launch") continue;
+        this.clearHostlessSpawnMarker(file, marker);
         repaired += 1;
       }
       return repaired;
@@ -9943,6 +12094,7 @@ export class AgentRegistry {
         || entry.claimOwner !== claimOwner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch
+        || (entry.structuredWriterRetired && (!releaseClaim || (status !== "dead" && status !== "unhosted")))
         || (entry.structuredTerminationSurvivors?.length ?? 0) > 0) return null;
       let normalizedHost = normalizeStructuredHost(preserveStructuredScope(entry.structuredHost, structuredHost));
       const handoffClaimEpoch = entry.structuredHost.releaseHandoffClaimEpoch;
@@ -9981,14 +12133,15 @@ export class AgentRegistry {
 
   /** Records a release handoff for one exact active engine. The process fence
       prevents an old registration from appointing a replacement that took the
-      same session key concurrently. */
-  markStructuredHostHandoff(key: SessionKey, expected: Readonly<ProcessIdentity>): boolean {
+      same session key concurrently. Publish any required cut after checking
+      that fence and before committing the handoff marker. */
+  markStructuredHostHandoff(key: SessionKey, expected: Readonly<ProcessIdentity>, publishCut?: () => void): boolean {
     invalidateAgentState(this.filename, key);
     return this.mutate((file) => {
       const entry = file.entries[sessionKeyId(key)];
       const structuredHost = entry?.structuredHost;
       const current = structuredHost?.process;
-      if (!entry?.claimOwner || !structuredHost || !current || expected.startIdentity === null
+      if (!entry?.claimOwner || entry.structuredWriterRetired || !structuredHost || !current || expected.startIdentity === null
         || !sameRecordedProcessIdentity(current, expected)) return false;
       const replacement = {
         ...entry,
@@ -10000,6 +12153,7 @@ export class AgentRegistry {
       };
       const changedHostPaths = activeHostPathsChangedByEntry(file, sessionKeyId(key), replacement);
       const readinessBefore = migrationReadinessSignature(file, key.engine, changedHostPaths);
+      publishCut?.();
       entry.pendingAction = replacement.pendingAction;
       entry.structuredHost = replacement.structuredHost;
       entry.updatedAt = now();
@@ -10008,15 +12162,15 @@ export class AgentRegistry {
     });
   }
 
-  /** Why a claimed write was refused: true when the caller still owns the
-      writer fence and only a captured termination tree holds the row. */
+  /** A refused checkpoint can still hold native custody while teardown is
+      pending. Keep its claim available to the identity-fenced stop. */
   structuredHostWriteHeldByTermination(key: SessionKey, claimOwner: string, claimEpoch: number): boolean {
     return this.readKeyed(file => {
       const entry = file.entries[sessionKeyId(key)];
       return entry?.claimOwner === claimOwner
       && entry.claimEpoch === claimEpoch
       && entry.structuredHost?.writerClaimEpoch === claimEpoch
-      && (entry.structuredTerminationSurvivors?.length ?? 0) > 0;
+      && (entry.structuredWriterRetired === true || (entry.structuredTerminationSurvivors?.length ?? 0) > 0);
     });
   }
 
@@ -10024,6 +12178,7 @@ export class AgentRegistry {
     return this.readKeyed(file => {
       const entry = file.entries[sessionKeyId(key)];
       return entry?.claimOwner === claimOwner
+      && entry.structuredWriterRetired !== true
       && entry.claimEpoch === claimEpoch
       && entry.structuredHost?.writerClaimEpoch === claimEpoch;
     });
@@ -10042,6 +12197,8 @@ export class AgentRegistry {
       setupHost?: StructuredHostColumns;
       setupEntry?: Pick<AgentRegistryEntry, "artifactPath" | "cwd" | "accountId" | "launchProfile">;
       decision?: StructuredHostClaimDecision;
+      /** Startup selected this generation solely because a send was open. */
+      requiredDelivery?: ViewerConversationId;
     } = {},
   ): AgentRegistryEntry | null {
     invalidateAgentState(this.filename, key);
@@ -10058,6 +12215,17 @@ export class AgentRegistry {
           claimEpoch: 0, claimOwner: null, pendingAction: "resume" as const, updatedAt: now() }
         : null);
       if (!entry) return refuse("missing-entry");
+      if (options.requiredDelivery) {
+        const conversation = file.conversations[options.requiredDelivery];
+        const canonical = resolveConversationAlias(file, options.requiredDelivery);
+        if (!conversation || conversation.supersededBy || conversation.engine !== key.engine
+          || conversation.generations.at(-1)?.id !== key.sessionId
+          || !conversationIdsResolvingTo(file, canonical).some(id =>
+            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length)) {
+          return refuse("work-settled");
+        }
+      }
+      if (entry.structuredWriterRetired) return refuse("archived-writer");
       // Every claimant (boot, resume and retry) must retain the predecessor's
       // writer epoch until native setup has confirmed cleanup.
       if (unfinishedStructuredAdoption(file, key)) return refuse("adoption-pending");
@@ -10168,6 +12336,39 @@ export class AgentRegistry {
         || entry.claimOwner !== owner
         || entry.claimEpoch !== claimEpoch
         || entry.structuredHost.writerClaimEpoch !== claimEpoch) return false;
+      entry.claimOwner = null;
+      entry.updatedAt = now();
+      return true;
+    });
+  }
+
+  /**
+   * Releases a resume setup claim that nothing can still finish.
+   *
+   * A resume claims the row for this process with pending host columns
+   * (`stdio:pending`, no process) before it starts the engine. When that
+   * setup died before staging its identity, the receipt was failed later by
+   * the setup census and the claim stayed on the row, owned by this very
+   * Viewer, which is alive: every later resume of the conversation was
+   * refused as writer-owned until the Viewer restarted. Released only when
+   * the claim is this process's own, the row records no engine and no
+   * adoption cleanup, and no open launch other than `exceptLaunchId` names
+   * this row. The claim epoch stays, so a late step of the abandoned setup is
+   * fenced off by its epoch. True when released.
+   */
+  releaseAbandonedResumeSetupClaim(key: SessionKey, owner: ProcessIdentity, exceptLaunchId: string): boolean {
+    invalidateAgentState(this.filename, key);
+    return this.mutate((file) => {
+      const entry = file.entries[sessionKeyId(key)];
+      const host = entry?.structuredHost;
+      if (!entry || !host || entry.claimOwner !== structuredClaimOwner(owner)
+        || host.process !== null || host.endpoint !== "stdio:pending" || host.writerClaimEpoch !== entry.claimEpoch
+        || (entry.structuredTerminationSurvivors?.length ?? 0) > 0 || recordedAgentScope(host)
+        || unfinishedStructuredAdoption(file, key)) return false;
+      const open = (receipt: SpawnReceipt) => receipt.launchId !== exceptLaunchId
+        && CLAIMABLE_RECEIPT_STATES.has(receipt.state);
+      if (registryRowsMatching(file, "receipts", "key.sessionId", key.sessionId).some(open)
+        || registryRowsMatching(file, "receipts", "artifactPath", entry.artifactPath).some(open)) return false;
       entry.claimOwner = null;
       entry.updatedAt = now();
       return true;
@@ -10297,7 +12498,7 @@ export class AgentRegistry {
       remain an interoperability detail and can change on every account move. */
   ensureConversation(engine: AgentEngine, artifactPath: string, accountId: string | null): RegistryConversation {
     return this.mutate((file) => {
-      const existing = Object.values(file.conversations).find((conversation) => conversation.engine === engine && conversationOwnsPath(conversation, artifactPath));
+      const existing = registryConversationsForPath(file, artifactPath).find((conversation) => conversation.engine === engine);
       if (existing) return clone(existing);
       const createdAt = now();
       const conversation: RegistryConversation = {
@@ -10339,10 +12540,47 @@ export class AgentRegistry {
   /** One inventory transaction owns identity allocation, launch-profile
       backfill, account provenance, and authoritative turn observations. */
   reconcileConversations(observations: ConversationObservation[]): RegistryFile;
-  reconcileConversations(observations: ConversationObservation[], options: { snapshot: false }): void;
-  reconcileConversations(observations: ConversationObservation[], options?: { snapshot: false }): RegistryFile | void {
+  reconcileConversations(observations: ConversationObservation[], options: InventoryWriteOptions): void;
+  reconcileConversations(observations: ConversationObservation[], options?: InventoryWriteOptions): RegistryFile | void {
     return this.mutate((file) => {
+      const store = options?.inventoryPage ? this.sqliteStore : null;
+      if (options?.inventoryPage) {
+        if (!store || !this.usesPagedInventory() || !registryHasPathIndex(file) || !registryHasEntryKeyIndex(file)) {
+          throw new RegistryReadError("paged inventory requires the indexed SQLite registry");
+        }
+        const pathPending = inventoryHasPathPending(file);
+        if (options.correlatePending && registryCollectionPage(file, "receipts", "", 33, { field: "state", value: "path-pending" }).length > 32) return;
+        // Correlation needs the whole candidate set, including ambiguous
+        // artifacts, before any individual observation can be admitted.
+        if (options.correlatePending && observations.some(observation =>
+          inventoryNeedsCatalog(file, observation, store, pathPending, true))) return;
+        if (!options.correlatePending) {
+          observations = observations.filter(observation => !inventoryNeedsCatalog(file, observation, store, pathPending));
+        }
+        if (!observations.length) return;
+      }
       const scopeChanged = new Set<AgentEngine>();
+      const observedLineage = new Map<string, string>();
+      const canonical = (id: ViewerConversationId) => store
+        ? store.inventoryCanonicalId(id) as ViewerConversationId : resolveConversationAlias(file, id);
+      const lineageWouldCycle = (child: string, parent: string): boolean => {
+        const next = (id: string) => {
+          const target = observedLineage.get(id) ?? (store
+            ? store.inventoryLineageParent(id) : file.lineageEdges[id]?.parentConversationId);
+          return target ? canonical(target as ViewerConversationId) : undefined;
+        };
+        // Walk from both ends of a cycle detector without retaining the
+        // ancestors in the transaction's lazy row cache.
+        let current: string | undefined = parent;
+        let fast: string | undefined = parent;
+        while (current) {
+          if (current === child) return true;
+          current = next(current);
+          fast = fast ? next(next(fast) ?? "") : undefined;
+          if (current && current === fast) return true;
+        }
+        return false;
+      };
       const firstPathByNativeSession = new Map<string, string>();
       /* Over a store with path and generation identity indexes, each
          observation reads its owners and receipts by index. Indexing every
@@ -10351,8 +12589,9 @@ export class AgentRegistry {
          Provider-fork grouping still walks the collection, so a batch that
          carries a fork takes the complete index. */
       const keyed = registryHasPathIndex(file) && registryHasEntryKeyIndex(file)
-        && !observations.some(providerForkObservation);
-      const pathPendingLaunches = correlatePathPendingReceipts(file, observations, keyed);
+        && (options?.inventoryPage || !observations.some(providerForkObservation));
+      const pathPendingLaunches = options?.inventoryPage && !options.correlatePending
+        ? new Map<string, string>() : correlatePathPendingReceipts(file, observations, keyed);
       const conversationsByPath = new Map<string, RegistryConversation[]>();
       const conversationsByNativeSession = new Map<string, RegistryConversation[]>();
       const pathOwnersOf = (pathname: string): RegistryConversation[] => keyed
@@ -10361,6 +12600,8 @@ export class AgentRegistry {
       const nativeOwnersOf = (nativeSessionId: string): RegistryConversation[] => keyed
         ? registryConversationsForEntryKey(file, nativeSessionId)
         : conversationsByNativeSession.get(nativeSessionId) ?? [];
+      const preferredOwner = (rows: RegistryConversation[]) => options?.inventoryPage
+        ? (rows.length === 1 ? rows[0]! : null) : preferredConversationOwner(file, rows);
       const indexConversation = (conversation: RegistryConversation) => {
         if (keyed) return;
         for (const generation of conversation.generations) {
@@ -10381,7 +12622,7 @@ export class AgentRegistry {
       /* Provider-fork history is grouped before identity allocation (#708):
          once the fork is a continuity path of its source conversation, the
          path index below finds an owner and no lookalike root is minted. */
-      if (adoptProviderForkHistory(file, observations, conversationsByPath, indexConversation)) scopeChanged.add("codex");
+      if (!options?.inventoryPage && adoptProviderForkHistory(file, observations, conversationsByPath, indexConversation)) scopeChanged.add("codex");
       const resumeReceiptsByConversation = new Map<ViewerConversationId, SpawnReceipt[]>();
       const resumeReceiptsOf = (conversationId: ViewerConversationId): SpawnReceipt[] => keyed
         ? registryRowsMatching(file, "receipts", "conversationId", conversationIdsResolvingTo(file, conversationId))
@@ -10400,10 +12641,15 @@ export class AgentRegistry {
       };
       refreshResumeReceiptIndex();
       const migrationReceiptByPath = new Map<string, SpawnReceipt>();
-      const migrationReceiptFor = (engine: AgentEngine, pathname: string): SpawnReceipt | undefined => keyed
-        ? registryRowsMatching(file, "receipts", "artifactPath", pathname).find((receipt) => receipt.engine === engine
+      const migrationReceiptFor = (engine: AgentEngine, pathname: string): SpawnReceipt | undefined => {
+        if (store) {
+          const key = store.inventoryMigrationReceipt(pathname, engine);
+          return key ? file.receipts[key] : undefined;
+        }
+        return keyed ? registryRowsMatching(file, "receipts", "artifactPath", pathname).find((receipt) => receipt.engine === engine
           && receipt.purpose === "migration-successor" && receipt.state !== "failed" && receipt.state !== "conflicted")
-        : migrationReceiptByPath.get(`${engine}:${pathname}`);
+          : migrationReceiptByPath.get(`${engine}:${pathname}`);
+      };
       if (!keyed) for (const receipt of Object.values(file.receipts)) {
         const receiptPath = receipt.artifactPath ? `${receipt.engine}:${receipt.artifactPath}` : null;
         if (receiptPath && receipt.purpose === "migration-successor"
@@ -10413,10 +12659,15 @@ export class AgentRegistry {
         }
       }
       const pendingStructuredReceiptsByPath = new Map<string, SpawnReceipt[]>();
-      const pendingStructuredReceiptsFor = (engine: AgentEngine, pathname: string): SpawnReceipt[] => keyed
-        ? registryRowsMatching(file, "receipts", "artifactPath", pathname).filter((receipt) => receipt.engine === engine
+      const pendingStructuredReceiptsFor = (engine: AgentEngine, pathname: string): SpawnReceipt[] => {
+        if (store) {
+          return store.inventoryPendingArtifactReceipts(pathname, engine, INVENTORY_PENDING_RECEIPTS_PER_PATH)
+            .flatMap(key => file.receipts[key]?.artifactLifecycle === "pending" ? [file.receipts[key]!] : []);
+        }
+        return keyed ? registryRowsMatching(file, "receipts", "artifactPath", pathname).filter((receipt) => receipt.engine === engine
           && receipt.transport === "structured" && receipt.artifactLifecycle === "pending")
-        : pendingStructuredReceiptsByPath.get(`${engine}:${pathname}`) ?? [];
+          : pendingStructuredReceiptsByPath.get(`${engine}:${pathname}`) ?? [];
+      };
       if (!keyed) for (const receipt of Object.values(file.receipts)) {
         if (receipt.transport !== "structured" || receipt.artifactLifecycle !== "pending" || !receipt.artifactPath) continue;
         const pathKey = `${receipt.engine}:${receipt.artifactPath}`;
@@ -10424,7 +12675,7 @@ export class AgentRegistry {
         receipts.push(receipt);
         pendingStructuredReceiptsByPath.set(pathKey, receipts);
       }
-      for (const observation of observations) {
+      for (const observation of options?.lineage === "only" ? [] : observations) {
         for (const receipt of pendingStructuredReceiptsFor(observation.engine, observation.path)) {
           receipt.artifactLifecycle = "materialized";
         }
@@ -10454,10 +12705,11 @@ export class AgentRegistry {
           file.conversations[candidate.id] === candidate
           && candidate.engine === observation.engine
           && conversationOwnsPath(candidate, observation.path));
-        let exactOwner = preferredConversationOwner(file, exactOwners);
+        if (options?.inventoryPage && exactOwners.length > 1) continue;
+        let exactOwner = preferredOwner(exactOwners);
         if (exactOwner) {
           let ownerAdopted = false;
-          for (const duplicate of exactOwners) {
+          for (const duplicate of options?.inventoryPage ? [] : exactOwners) {
             if (duplicate.id !== exactOwner.id && scannerAllocatedProvisionalOwner(duplicate, observation.path)) {
               ownerAdopted = adoptProvisionalOwner(file, duplicate, exactOwner, observation.path) || ownerAdopted;
             }
@@ -10467,15 +12719,18 @@ export class AgentRegistry {
         const nativeSessionId = nativeId ? `${observation.engine}:${nativeId}` : null;
         const firstObservedPath = nativeSessionId ? firstPathByNativeSession.get(nativeSessionId) : undefined;
         if (nativeSessionId && firstObservedPath === undefined) firstPathByNativeSession.set(nativeSessionId, observation.path);
-        const nativeOwner = nativeId ? preferredConversationOwner(file, nativeOwnersOf(`${observation.engine}:${nativeId}`)
+        const nativeOwners = nativeId ? nativeOwnersOf(`${observation.engine}:${nativeId}`)
           .filter((candidate) => file.conversations[candidate.id] === candidate
-            && candidate.generations.some((generation) => generation.id === nativeId))) : null;
+            && candidate.generations.some((generation) => generation.id === nativeId)) : [];
+        if (options?.inventoryPage && nativeOwners.length > 1) continue;
+        const nativeOwner = preferredOwner(nativeOwners);
         const resumeInventoryFenced = nativeOwner !== null
           && !resumeCanRebaseMigration(nativeOwner.migration)
-          && resumeReceiptsOf(nativeOwner.id).some(receiptStillAwaitsResumeSuccessor);
+          && (store ? store.inventoryAwaitsResume(nativeOwner.id)
+            : resumeReceiptsOf(nativeOwner.id).some(receiptStillAwaitsResumeSuccessor));
         let conversation = exactOwner ?? nativeOwner ?? null;
         let adoptedSuccessorPath = false;
-        if (!resumeInventoryFenced && exactOwner && nativeOwner && exactOwner.id !== nativeOwner.id
+        if (!options?.inventoryPage && !resumeInventoryFenced && exactOwner && nativeOwner && exactOwner.id !== nativeOwner.id
           && adoptProvisionalOwner(file, exactOwner, nativeOwner, observation.path)) {
           exactOwner = nativeOwner;
           conversation = nativeOwner;
@@ -10501,7 +12756,9 @@ export class AgentRegistry {
           && nativeGeneration) {
           const generation = nativeGeneration;
           if (generation.path !== observation.path) {
-            if (firstObservedPath === undefined || firstObservedPath === observation.path) {
+            if (options?.firstNativePaths
+              ? options.firstNativePaths.has(observation.path)
+              : firstObservedPath === undefined || firstObservedPath === observation.path) {
               if (!nativeOwner.continuityPaths.includes(generation.path)) nativeOwner.continuityPaths.push(generation.path);
               generation.path = observation.path;
               nativeOwner.continuityPaths = nativeOwner.continuityPaths.filter((pathname) => pathname !== generation.path);
@@ -10537,6 +12794,7 @@ export class AgentRegistry {
               accountId: observation.accountId,
               launchProfile: emptyLaunchProfile({
                 ...observation.launchProfile,
+                ...(store ? { parentConversationId: null } : {}),
                 title: durableSemanticTitle(observation.launchProfile.title),
               }),
               historyHash: null,
@@ -10556,13 +12814,13 @@ export class AgentRegistry {
             delegationDepth: null,
             turn: { ...observation.turn, observedAt: observation.observedAt },
             deliveryEvidenceTracked: true,
-            ...stopsPassedAtBirth(file, observation.engine),
+            ...stopsPassedAtBirth(file, observation.engine, store?.inventoryStopSweeps(observation.engine)),
             createdAt,
             updatedAt: createdAt,
           };
           file.conversations[conversation.id] = conversation;
           indexConversation(conversation);
-          recordObservedLineage(file, conversation, observation.path, observation.observedAt);
+          if (!store) recordObservedLineage(file, conversation, observation.path, observation.observedAt);
           scopeChanged.add(observation.engine);
           continue;
         }
@@ -10580,7 +12838,9 @@ export class AgentRegistry {
           // this whole custody interval, even if inventory later returns to it.
           generation.quotaCustody = { ...generation.quotaCustody, endedAt: observation.observedAt };
         }
-        if (observedAccountId !== generation.accountId) settleStopOptOuts(file, conversation);
+        if (observedAccountId !== generation.accountId) {
+          settleStopOptOuts(file, conversation, store?.inventoryStopSweeps(conversation.engine));
+        }
         generation.accountId = observedAccountId;
         generation.launchProfile = {
           ...generation.launchProfile,
@@ -10597,12 +12857,12 @@ export class AgentRegistry {
           project: observation.launchProfile.project ?? generation.launchProfile.project,
           parentConversationId: lineage?.source === "viewer-spawn"
             ? lineage.parentConversationId
-            : observedParentConversationId ?? generation.launchProfile.parentConversationId,
+            : (store ? null : observedParentConversationId) ?? generation.launchProfile.parentConversationId,
           role: generation.launchProfile.role === "root" || observation.launchProfile.role === "root" ? "root" : "worker",
           goal: observation.launchProfile.goal ?? generation.launchProfile.goal,
           plan: observation.launchProfile.plan ?? generation.launchProfile.plan,
         };
-        recordObservedLineage(file, conversation, observation.path, observation.observedAt);
+        if (!store) recordObservedLineage(file, conversation, observation.path, observation.observedAt);
         const turnBaseStillCurrent = observation.expectedTurnObservedAt === undefined
           || observation.expectedTurnObservedAt === conversation.turn.observedAt;
         if (turnBaseStillCurrent && observationIsCurrent(conversation.turn.observedAt, observation.observedAt)) {
@@ -10623,28 +12883,19 @@ export class AgentRegistry {
          atomically. Authoritative viewer-spawn edges are preserved; self-edges
          and cycles are refused. */
       const ownerForPath = (pathname: string, engine: AgentEngine): RegistryConversation | null =>
-        preferredConversationOwner(file, pathOwnersOf(pathname).filter((candidate) =>
+        preferredOwner(pathOwnersOf(pathname).filter((candidate) =>
           file.conversations[candidate.id] === candidate
           && candidate.engine === engine
           && conversationOwnsPath(candidate, pathname)));
-      const lineageWouldCycle = (childId: ViewerConversationId, parentId: ViewerConversationId): boolean => {
-        const seen = new Set<ViewerConversationId>();
-        let current: ViewerConversationId | undefined = parentId;
-        while (current && !seen.has(current)) {
-          if (current === childId) return true;
-          seen.add(current);
-          const next: ViewerConversationId | undefined = file.lineageEdges[current]?.parentConversationId;
-          current = next ? resolveConversationAlias(file, next) : undefined;
-        }
-        return false;
-      };
-      for (const observation of observations) {
-        if (!observation.parentArtifactPath) continue;
+      for (const observation of options?.lineage === "defer" ? [] : observations) {
+        if (!observation.parentArtifactPath && !(store && observation.launchProfile.parentConversationId)) continue;
         const child = ownerForPath(observation.path, observation.engine);
         if (!child || file.lineageEdges[child.id]?.source === "viewer-spawn") continue;
-        const parent = ownerForPath(observation.parentArtifactPath, observation.engine);
-        if (!parent) continue;
-        const parentId = resolveConversationAlias(file, parent.id);
+        const candidate = observation.parentArtifactPath
+          ? ownerForPath(observation.parentArtifactPath, observation.engine)?.id
+          : observation.launchProfile.parentConversationId;
+        if (!candidate) continue;
+        const parentId = canonical(candidate);
         if (parentId === child.id || lineageWouldCycle(child.id, parentId)) continue;
         const generation = child.generations.find((candidate) => candidate.path === observation.path)
           ?? child.generations.at(-1);
@@ -10654,6 +12905,7 @@ export class AgentRegistry {
         }
         const beforeParent = file.lineageEdges[child.id]?.parentConversationId ?? null;
         recordObservedLineage(file, child, observation.path, observation.observedAt);
+        if (file.lineageEdges[child.id]) observedLineage.set(child.id, file.lineageEdges[child.id]!.parentConversationId);
         if ((file.lineageEdges[child.id]?.parentConversationId ?? null) !== beforeParent) {
           scopeChanged.add(observation.engine);
         }
@@ -10663,14 +12915,104 @@ export class AgentRegistry {
         file.engineRouting[engine].revision += 1;
       }
       return options?.snapshot === false ? undefined : clone(file);
-    });
+    }, { skipColdKeyInitialization: options?.inventoryPage, deferPendingSupersedence: options?.inventoryPage });
   }
 
-  conversationForPath(artifactPath: string): RegistryConversation | null {
+  /** Inventory pages leave this corpus-wide repair to registry maintenance.
+      The ordinary host mutations still settle their edges atomically. */
+  async reconcilePendingSupersedence(): Promise<void> {
+    let after = "";
+    for (;;) {
+      const keys = this.readKeyed(file => registryCollectionPage(file, "pendingSupersedence", after, 32),
+        { skipColdKeyInitialization: true });
+      if (!keys.length) return;
+      const written = await this.deliveryWrite({ label: "registry.pending-supersedence" }, () => this.mutate(file =>
+        commitPendingSupersedenceInFile(file, keys), { deferPendingSupersedence: true, skipColdKeyInitialization: true }));
+      if (!written.acquired) return;
+      after = keys.at(-1)!;
+      await yieldToRuntime();
+    }
+  }
+
+  inventoryCatalogCandidates<T extends InventoryCandidate>(observations: readonly T[]): T[] {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new RegistryReadError("catalog repair selection requires the SQLite registry");
+    return this.readKeyed(file => {
+      const pathPending = inventoryHasPathPending(file);
+      return observations.filter(observation => inventoryNeedsCatalog(file, observation, store, pathPending));
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** One fork is durable before board placement is attempted. A fresh worker
+      can rediscover the marker and finish the board write independently. */
+  repairInventoryProviderFork(observation: InventoryCandidate & { observedAt: string }): void {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory() || !providerForkObservation(observation)) return;
+    const mutation = { skipColdKeyInitialization: true, deferPendingSupersedence: true };
+    // Both the reference rewrites and the canonical alias commit together.
+    // An interrupted repair leaves all raw references on their original ID.
+    store.withMutationBatch(() => {
+      const selected = this.readKeyed(file => {
+        const sourceId = store.inventoryForkSource(observation.forkSourceThreadId!);
+        if (!sourceId || store.inventoryPathIsAmbiguous(observation.path)) return;
+        const source = file.conversations[sourceId];
+        if (!source || source.engine !== "codex"
+          || source.generations.some(generation => generation.path === observation.path)
+          || source.providerForkPaths.includes(observation.path)) return;
+        const nativeId = sessionKeyFromTranscript("codex", observation.path)?.sessionId;
+        if (nativeId && store.inventoryNativeOwnerIsAmbiguous(`codex:${nativeId}`)) return;
+        const seat = nativeId ? registryConversationsForEntryKey(file, `codex:${nativeId}`)[0] : undefined;
+        if (seat && seat.id !== source.id && !scannerAllocatedProvisionalOwner(seat, observation.path)) return;
+        const ownerId = store.inventoryPathOwner(observation.path);
+        const owner = ownerId ? file.conversations[ownerId] : undefined;
+        if (owner && owner.id !== source.id && (owner.engine !== "codex" || !scannerAllocatedProvisionalOwner(owner, observation.path))) return;
+        // Count each side before the first page moves owners or aliases.
+        const merge = owner && owner.id !== source.id ? owner : undefined;
+        return { sourceId: source.id, mergeId: merge?.id,
+          health: merge ? mergedIncomingHealth(file, source, merge, store) : undefined };
+      }, mutation);
+      if (!selected) return;
+      const { sourceId, mergeId } = selected;
+      if (mergeId) {
+        for (const keys of store.inventoryAdoptionReferencePages(mergeId, sourceId)) {
+          this.mutate(file => reassignProvisionalReferences(file, mergeId, sourceId, keys), mutation);
+        }
+      }
+      this.mutate(file => {
+        const source = file.conversations[sourceId]!;
+        if (mergeId && !adoptProvisionalOwner(file, file.conversations[mergeId]!, source, observation.path,
+          { store, health: selected.health })) {
+          throw new RegistryReadError("provisional fork owner changed during repair");
+        }
+        addProviderForkHistoryPath(source, observation.path);
+        if (observationIsCurrent(source.updatedAt, observation.observedAt)) source.updatedAt = observation.observedAt;
+        file.conversationRevision.codex += 1;
+        file.engineRouting.codex.revision += 1;
+      }, mutation);
+    }, true);
+  }
+
+  inventoryAdoptedFork(path: string): RegistryConversation | null {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) return null;
+    return this.readKeyed(file => {
+      const owner = store.inventoryPathOwner(path);
+      const conversation = owner ? file.conversations[owner] : undefined;
+      return conversation?.providerForkPaths.includes(path) ? { ...conversation, providerForkPaths: [path] } : null;
+    }, { skipColdKeyInitialization: true });
+  }
+
+  inventoryPathPendingStamp(): string {
+    const store = this.sqliteStore;
+    if (!store || !this.usesPagedInventory()) throw new RegistryReadError("catalog repair stamp requires the SQLite registry");
+    return store.inventoryPathPendingStamp();
+  }
+
+  conversationForPath(artifactPath: string, options?: { skipColdKeyInitialization?: boolean }): RegistryConversation | null {
     return this.readKeyed(file => {
       const conversation = registryConversationsForPath(file, artifactPath)[0];
       return conversation ? conversationAsStopped(file, conversation) : null;
-    });
+    }, options);
   }
 
   /** One request's aliases, conversation and staged-path receipts, under the
@@ -10691,8 +13033,25 @@ export class AgentRegistry {
   }
 
   /** Alias resolution needs no conversation payload or grant normalization. */
+  /** Resolve a decision's aliases against the same registry generation. The
+      resolver is valid only for the synchronous duration of the callback. */
+  withConversationAliases<T>(read: (resolve: (id: string) => string) => T): T {
+    return this.readKeyed(file => read(id => resolveConversationAlias(file, id as ViewerConversationId)),
+      { skipColdKeyInitialization: true });
+  }
+
+  /** Board disclosure checks use keyed rows and aliases from one registry read. */
+  withBoardCallerLookup<T>(read: (lookup: Pick<ConversationLookup, "conversation" | "canonicalConversationId">) => T): T {
+    return this.readKeyed(file => read({
+      canonicalConversationId: id => resolveConversationAlias(file, id),
+      conversation: id => file.conversations[resolveConversationAlias(file, id)] ?? null,
+    }), { skipColdKeyInitialization: true });
+  }
+
   canonicalConversationId(id: ViewerConversationId): ViewerConversationId {
-    return this.readKeyed(file => resolveConversationAlias(file, id), { skipColdKeyInitialization: true });
+    const store = this.usesPagedInventory() ? this.sqliteStore : null;
+    return this.readKeyed(file => store ? store.inventoryCanonicalId(id) as ViewerConversationId
+      : resolveConversationAlias(file, id), { skipColdKeyInitialization: true });
   }
 
   /** Records the terminal predecessor → successor edge (issue #383) outside
@@ -10758,11 +13117,11 @@ export class AgentRegistry {
 
   /** The conversation as it stands, a stop that has not reached it yet
       included ({@link conversationAsStopped}). */
-  conversation(id: ViewerConversationId): RegistryConversation | null {
+  conversation(id: ViewerConversationId, options?: { skipColdKeyInitialization?: boolean }): RegistryConversation | null {
     return this.readKeyed(file => {
       const conversation = file.conversations[resolveConversationAlias(file, id)];
       return conversation ? conversationAsStopped(file, conversation) : null;
-    });
+    }, options);
   }
 
   /** Album sources need only the addressed conversation and its aliases.
@@ -10787,7 +13146,7 @@ export class AgentRegistry {
     }));
   }
 
-  launchProfileForPath(artifactPath: string): LaunchProfile | null {
+  launchProfileForPath(artifactPath: string, options?: { skipColdKeyInitialization?: boolean }): LaunchProfile | null {
     return this.readKeyed(snapshot => {
       for (const conversation of registryConversationsForPath(snapshot, artifactPath)) {
         const generation = conversation.generations.find((item) => item.path === artifactPath);
@@ -10799,7 +13158,7 @@ export class AgentRegistry {
       }
       const receipt = registryRowsMatching(snapshot, "receipts", "artifactPath", artifactPath)[0];
       return receipt ? clone(receipt.launchProfile) : null;
-    });
+    }, options);
   }
 
   /** Durable account ownership for a transcript path (issue #891, phase 0).
@@ -10817,10 +13176,11 @@ export class AgentRegistry {
           if (current?.accountId) return current.accountId;
         }
       }
-      const receipt = registryRowsMatching(file, "receipts", "artifactPath", artifactPath)
-        .find((item) => item.engine === engine);
-      return receipt?.accountId ?? null;
-    });
+      const key = registryKeysMatchingBounded(file, "receipts", [
+        { field: "artifactPath", value: artifactPath }, { field: "engine", value: engine },
+      ], 1)[0];
+      return key ? file.receipts[key]?.accountId ?? null : null;
+    }, { skipColdKeyInitialization: true });
   }
 
   updateConversationLaunchProfile(
@@ -11110,19 +13470,58 @@ export class AgentRegistry {
     }
     return withAccountMutationLock(() => this.mutate((file) => {
       const route = file.engineRouting[engine];
-      route.activeAccountId = accountId;
-      route.revision += 1;
+      routeEngineTo(route, accountId);
       return route.revision;
     }));
   }
 
-  engineRouting(engine: AgentEngine): { activeAccountId: string | null; revision: number } {
+  busyAccountCarriers(): CarrierSource[] {
+    return this.readKeyed(file => {
+      if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+        return this.sqliteStore.busyAccountCarriers();
+      }
+      return Object.values(file.conversations).flatMap((row): CarrierSource[] => {
+        const latest = row.generations.at(-1);
+        if (row.turn.state !== "busy" || !latest?.accountId || (row.engine !== "claude" && row.engine !== "codex")) return [];
+        return [{
+          engine: row.engine,
+          busy: true,
+          path: latest.path,
+          accountId: latest.accountId,
+          ownership: row.projectOwnership,
+          launchProfile: latest.launchProfile,
+        }];
+      });
+    }, { skipColdKeyInitialization: true });
+  }
+
+  /** Both engines must choose from routing and quota at the same revision. */
+  projectAccountSelectionFacts() {
+    return this.readKeyed(file => ({
+      engineRouting: file.engineRouting,
+      quotaObservations: file.quotaObservations,
+    }), { skipColdKeyInitialization: true });
+  }
+
+  engineRouting(engine: AgentEngine): EngineRoute {
     return this.readKeyed(file => clone(file.engineRouting[engine]));
+  }
+
+  migrationIntent(id: string): MigrationIntent | null {
+    return this.readKeyed(file => clone(file.migrationIntents[id] ?? null));
   }
 
   /** Both compatibility routes from one read transaction. */
   engineRoutingSnapshot(): RegistryFile["engineRouting"] {
-    return this.readKeyed(file => clone(file.engineRouting));
+    return this.readKeyed(file => clone(file.engineRouting), { skipColdKeyInitialization: true });
+  }
+
+  hasViewerWorkerLaunchPrompt(path: string): boolean {
+    const store = this.usesPagedInventory() ? this.sqliteStore : null;
+    if (store) return store.inventoryHasWorkerLaunchPrompt(path);
+    return this.readKeyed(file => registryRowsMatching(file, "receipts", "artifactPath", path).some(receipt =>
+      receipt.purpose === "launch" && receipt.launchProfile.role === "worker" && receipt.state === "completed"),
+    { skipColdKeyInitialization: true });
   }
 
   migrationScope(engine: MigrationEngine, targetId: string): MigrationScopeCounts {
@@ -11219,8 +13618,7 @@ export class AgentRegistry {
       }
       const route = file.engineRouting[engine];
       if (route.activeAccountId === accountId) {
-        route.activeAccountId = fallbackAccountId;
-        route.revision += 1;
+        routeEngineTo(route, fallbackAccountId);
       }
       const retiredIntentIds = new Set<string>();
       for (const intent of Object.values(file.migrationIntents)) {
@@ -11318,10 +13716,10 @@ export class AgentRegistry {
         };
         file.migrationIntents[intent.id] = intent;
       }
-      route.activeAccountId = input.targetId;
-      route.revision += 1;
+      routeEngineTo(route, input.targetId);
 
       let scoped = 0;
+      let awaitingMessage = false;
       const settlingLaunches = settlingLaunchAccounts(file);
       /* A stop whose sweep has not written every opt-out yet still decided
          them, so each conversation is read with the opt-out that stands for
@@ -11364,7 +13762,10 @@ export class AgentRegistry {
            it (#2051): a migration now would hold that message behind a move
            that waits for the turn it starts. Finalization enrolls it into this
            drain once the message is delivered. */
-        if (settlingLaunches.has(conversation.id) && settlingLaunches.get(conversation.id) === source.accountId) continue;
+        if (settlingLaunches.has(conversation.id) && settlingLaunches.get(conversation.id) === source.accountId) {
+          awaitingMessage = true;
+          continue;
+        }
         /* The decision the engine-wide loop was missing, taken here at the
            per-conversation boundary because that is the only place the project
            is known: this conversation's own project's pool, and whether the
@@ -11381,7 +13782,10 @@ export class AgentRegistry {
           bindings,
         }).kind !== "available") continue;
         const readiness = migrationReadiness(file, conversation);
-        if ((input.scope ?? "all") === "active" && readiness === "deferred") continue;
+        if ((input.scope ?? "all") === "active" && readiness === "deferred") {
+          awaitingMessage = true;
+          continue;
+        }
         scoped += 1;
         queueAbandonedMigrationCleanup(file, conversation, changedAt);
         conversation.migration = conversationMigrationForIntent(
@@ -11395,16 +13799,25 @@ export class AgentRegistry {
       }
       for (const stopped of withdrawn) stopped.stopSweep = { ...stopped.stopSweep!, optOut: false };
       if (scoped === 0) intent.state = "complete";
+      /* The conversations left out above move with their next message, because
+         the operator asked for the whole engine. An automatic migration asks
+         for nobody, so a message never carries one out. */
+      if (input.origin === "manual" && awaitingMessage) {
+        route.switchOnMessage = { order: nextMigrationDecisionOrder(file, input.engine) };
+      }
       return clone(intent);
     }));
   }
 
   /**
-   * The lazy half of the same automatic move (#1279): a send arrives, this
-   * conversation is still on the account it was launched on, the engine's
-   * routing has since moved, and the Viewer decides BY ITSELF that the work
-   * should follow. Nobody named this conversation and nobody named its project,
-   * so it is an automatic selection and obeys the automatic rule.
+   * What a send does about the account (#1279): this conversation runs on one
+   * account and the engine's routing names another. While its own account is
+   * allowed for the project and has room, the send stays there, with a project
+   * binding or without one. It follows routing in two cases: the account can
+   * no longer serve the work, or the operator switched the whole engine while
+   * the conversation was inactive ({@link EngineRoute.switchOnMessage}).
+   * Nobody named this conversation and nobody named its project, so the target
+   * obeys the automatic rule in both.
    *
    * Read the record before anything moves: an unreadable one throws, because
    * "the boundary cannot be seen" must never arrive at this seam wearing the
@@ -11439,7 +13852,7 @@ export class AgentRegistry {
     settleStoppedMigration(file, conversation);
     if (conversation.pinnedAccountId) return clone(conversation);
     /* Account migration covers Claude and Codex only. */
-    if (conversation.engine === "copilot") return clone(conversation);
+    if (conversation.engine === "copilot" || conversation.engine === "antigravity") return clone(conversation);
     const targetId = file.engineRouting[conversation.engine].activeAccountId;
     const source = conversation.generations.at(-1);
     if (!targetId || !source || source.accountId === null || source.accountId === targetId) return clone(conversation);
@@ -11463,10 +13876,11 @@ export class AgentRegistry {
       observations: Object.values(file.quotaObservations[conversation.engine]),
       bindings,
     }).kind !== "available") return clone(conversation);
-    /* Past its first message the same holds: the pool placed this thread by
-       room, and while that account is still allowed and still has room a
-       send keeps it there rather than following routing into a migration. */
-    if (placedAccountHolds({
+    /* Past its first message the same holds: the thread was placed by room, in
+       a bound project and in an unbound one, and while that account is still
+       allowed and still has room a send keeps it there. Only the operator's
+       own engine-wide switch, by its record, moves it from there. */
+    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
@@ -11551,12 +13965,15 @@ export class AgentRegistry {
     reconfigureOwner?: { operationId: string; revision: number },
     profile?: Pick<LaunchProfile, "model" | "effort" | "fast" | "serviceTier">,
     creditGuard?: true,
+    creditGuardCutId?: string,
   ): RegistryConversation {
     return this.mutate((file) => {
       const canonicalId = resolveConversationAlias(file, id);
       const conversation = file.conversations[canonicalId];
       if (!conversation) throw new Error("viewer conversation is unknown");
-      if (conversation.engine === "copilot") throw new Error("account migration does not cover Copilot conversations");
+      if (conversation.engine === "copilot" || conversation.engine === "antigravity") {
+        throw new Error(`account migration does not cover ${conversation.engine === "antigravity" ? "Antigravity" : "Copilot"} conversations`);
+      }
       settleStoppedMigration(file, conversation);
       if (reconfigureOwner
         && (conversation.reconfigure?.operationId !== reconfigureOwner.operationId
@@ -11566,6 +13983,12 @@ export class AgentRegistry {
       }
       const source = conversation.generations.at(-1);
       if (!source || source.accountId === null || source.accountId === targetId) return clone(conversation);
+      const guardEvidence = creditGuard && !reconfigureOwner ? creditGuardReseatEvidence(file, conversation, targetId, creditGuardCutId) : null;
+      const previousGuard = conversation.creditGuardReseat;
+      const sourceEntry = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: source.id })];
+      if (guardEvidence && previousGuard?.evidence === guardEvidence
+        && (!sourceEntry || sourceEntry.status === "dead" || sourceEntry.status === "unhosted")
+        && file.migrationIntents[previousGuard.intentId]?.state === "stopped") return clone(conversation);
       /* A pane's profile and reseat commit together. A refused writer or a
          failed reseat leaves both untouched, with no separate rollback. */
       if (profile) writeConversationLaunchProfile(file, conversation, source, profile);
@@ -11599,6 +14022,11 @@ export class AgentRegistry {
         queueAbandonedMigrationCleanup(file, conversation, changedAt);
         conversation.migration = { ...conversation.migration, pendingContinuityPaths: [] };
       }
+
+      // An explicit reseat that joins an existing migration is a no-op. Keep
+      // the automatic dead-generation receipt until a new operation is truly
+      // accepted, or cleanup can make the unchanged guard retry it again.
+      if (!guardEvidence && previousGuard) delete conversation.creditGuardReseat;
 
       const changedAt = now();
       /* Naming the target withdraws the opt-out from it, written already or
@@ -11646,6 +14074,7 @@ export class AgentRegistry {
       queueAbandonedMigrationCleanup(file, conversation, changedAt);
       conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt);
       if (creditGuard) conversation.migration.creditGuard = true;
+      if (guardEvidence) conversation.creditGuardReseat = { intentId: intent.id, evidence: guardEvidence };
       adoptFencedDeliveries(file, conversation, replaced, reconfigureOwner ? conversation.reconfigure ?? null : null);
       conversation.updatedAt = changedAt;
       file.conversationRevision[conversation.engine] += 1;
@@ -11915,6 +14344,13 @@ export class AgentRegistry {
       if (!predecessor) throw new Error("viewer conversation has no native generation");
       const committedAt = now();
       const committedHost = successor.host ?? expectedReceipt.host;
+      if (predecessor.id !== successor.id && predecessor.accountId !== successor.accountId) {
+        const source = file.entries[sessionKeyId({ engine: conversation.engine, sessionId: predecessor.id })];
+        if (source?.structuredHost && source.artifactPath === predecessor.path) {
+          source.structuredWriterRetired = true;
+          source.updatedAt = committedAt;
+        }
+      }
       predecessor.archivedAt = committedAt;
       const generation: NativeGeneration = {
         ...successor,
@@ -11929,6 +14365,7 @@ export class AgentRegistry {
       };
       settleStopOptOuts(file, conversation);
       conversation.generations.push(generation);
+      if (!migration.creditGuard) delete conversation.creditGuardReseat;
       conversation.continuityPaths = conversation.continuityPaths.filter((pathname) => pathname !== generation.path);
       const committedContinuityPaths = new Set(migration.pendingContinuityPaths);
       conversation.abandonedContinuityPaths = conversation.abandonedContinuityPaths.filter(
@@ -12011,7 +14448,7 @@ export class AgentRegistry {
     return this.readKeyed((file) => {
       const intent = file.migrationIntents[id];
       return intent?.state === "stopped" && intent.stopSweep ? stopSweepKey(intent.stopSweep) : null;
-    });
+    }, { skipColdKeyInitialization: true });
   }
 
   /**
@@ -12072,6 +14509,45 @@ export class AgentRegistry {
     return stopped;
   }
 
+  /** Hygiene records the stop before sweeping owners, using the same marker
+   * that fences new delivery and migration writes during an interrupted stop. */
+  async reaperStopMigrationIntent(id: string, revision: number, reason: string, canStop: () => boolean): Promise<boolean> {
+    const stopped = await this.deliveryWrite({ label: "migration.stop" }, () => this.mutate(file => {
+      const intent = file.migrationIntents[id];
+      if (intent?.state !== "draining" || intent.revision !== revision || !canStop()) return false;
+      stopMigrationIntentInFile(file, id, revision, reason, []);
+      return true;
+    }, { skipColdKeyInitialization: true, deferPendingSupersedence: true }));
+    if (stopped.acquired && stopped.value) await this.reaperContinueMigrationStop(id);
+    return stopped.acquired && stopped.value;
+  }
+
+  async reaperContinueMigrationStop(id: string): Promise<void> {
+    const intent = this.reaperIntent(id);
+    if (intent?.state !== "stopped" || !intent.stopSweep) return;
+    const sweepKey = stopSweepKey(intent.stopSweep);
+    const mutation = { deliveryOnly: true, skipColdKeyInitialization: true };
+    const store = this.sqliteStore!;
+    let slice: ViewerConversationId[] = [];
+    const write = async (rows: ViewerConversationId[]) => {
+      const result = await this.deliveryWrite({ label: "migration.stop.sweep" }, () => this.mutate(file =>
+        sweepStoppedMigrationIntentInFile(file, id, sweepKey, rows, STOPPED_MIGRATION_DELIVERY_REASON), mutation));
+      await yieldToRuntime();
+      return result.acquired && result.value;
+    };
+    for (const key of store.reaperMatchingKeys("conversations", { field: "engine", value: intent.engine })) {
+      const conversation = store.reaperRow("conversations", key);
+      if (!conversation || !stopSweepOwes(conversation, intent, intent.stopSweep)) continue;
+      slice.push(conversation.id);
+      if (slice.length < MIGRATION_STOP_SWEEP_ROWS) continue;
+      if (!await write(slice)) return;
+      slice = [];
+    }
+    if (slice.length && !await write(slice)) return;
+    await this.deliveryWrite({ label: "migration.stop.sweep" }, () => this.mutate(file =>
+      finishStoppedMigrationSweepInFile(file, id, sweepKey), mutation));
+  }
+
   /**
    * Writes what a stopped intent's sweep still owes. Answers false when the
    * write lock was refused before the sweep ended, or no current view of the
@@ -12092,17 +14568,50 @@ export class AgentRegistry {
     if (!reading) return true;
     if (reading === "behind") return false;
     const ids = await conversationIdsWhere(reading.conversations, reading.owes);
-    for (let offset = 0; offset < ids.length; offset += MIGRATION_STOP_SLICE_ROWS) {
-      const slice = ids.slice(offset, offset + MIGRATION_STOP_SLICE_ROWS);
+    const indexed = this.sqliteMode === "read" || this.sqliteMode === "sqlite";
+    const rowsPerWrite = indexed ? MIGRATION_STOP_SWEEP_ROWS : MIGRATION_STOP_SLICE_ROWS;
+    const mutation = { deliveryOnly: true, skipColdKeyInitialization: indexed };
+    for (let offset = 0; offset < ids.length; offset += rowsPerWrite) {
+      const slice = ids.slice(offset, offset + rowsPerWrite);
       const written = await this.deliveryWrite({ label: "migration.stop.sweep" },
-        () => this.mutate((file) => sweepStoppedMigrationIntentInFile(file, id, reading.sweepKey, slice, reason), { deliveryOnly: true }));
+        () => this.mutate((file) => sweepStoppedMigrationIntentInFile(file, id, reading.sweepKey, slice, reason), mutation));
       if (!written.acquired) return false;
       if (!written.value) return true;
-      await yieldToRuntime();
+      if (indexed) await Bun.sleep(MIGRATION_STOP_SWEEP_GAP_MS);
+      else await yieldToRuntime();
     }
     const finished = await this.deliveryWrite({ label: "migration.stop.sweep" },
-      () => this.mutate((file) => finishStoppedMigrationSweepInFile(file, id, reading.sweepKey), { deliveryOnly: true }));
+      () => this.mutate((file) => finishStoppedMigrationSweepInFile(file, id, reading.sweepKey), mutation));
     return finished.acquired;
+  }
+
+  accountsPanelSnapshot() {
+    return this.readKeyed(file => {
+      const phases = new Map<string, Map<string, number>>();
+      const count = (id: string, phase: string, n: number) => {
+        let row = phases.get(id);
+        if (!row) phases.set(id, row = new Map());
+        row.set(phase, (row.get(phase) ?? 0) + n);
+      };
+      const store = this.sqliteMode === "read" || this.sqliteMode === "sqlite" ? this.sqliteStore : null;
+      if (!store) {
+        for (const { migration } of Object.values(file.conversations)) {
+          if (migration) count(migration.intentId, migration.phase, 1);
+        }
+      }
+      const migrationIntents = registryRowsMatching(file, "migrationIntents", "state", "draining")
+        .filter(intent => intent.scope !== "conversation");
+      const failed = store?.failedAccountMigrationIds() ?? [...phases.keys()].filter(id => phases.get(id)?.has("failed-recoverable"));
+      for (const id of failed) {
+        const intent = file.migrationIntents[id];
+        if (intent?.state === "complete" && intent.scope !== "conversation") migrationIntents.push(intent);
+      }
+      if (store) for (const intent of migrationIntents) {
+        for (const row of store.accountMigrationPhaseCounts(intent.id)) count(intent.id, row.phase, row.count);
+      }
+      return { phases, migrationIntents, engineRouting: file.engineRouting,
+        autoBalance: file.autoBalance, quotaObservations: file.quotaObservations };
+    }, { skipColdKeyInitialization: true });
   }
 
   autoBalancePolicy(engine: AgentEngine): AutoBalancePolicy {
@@ -12537,9 +15046,31 @@ export class AgentRegistry {
 
   /** Startup selects only unsettled outcomes; each operation is re-read
       before its existing settlement guard runs. */
-  terminalDeliveryCandidates(): HeldDelivery[] {
-    return this.readKeyed(file => clone(registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"])),
-      { skipColdKeyInitialization: true });
+  async selectTerminalDeliveries(visit: (page: ReturnType<typeof terminalDeliveryPage>) => Promise<void>, limit: number) {
+    const scan = async (source: SqliteAgentRegistryStore | RegistryFile) => {
+      let after = "";
+      for (;;) {
+        const rows = this.terminalDeliveryCandidates(after, limit, source);
+        if (!rows.length) return;
+        after = rows.at(-1)!.id;
+        await visit(rows);
+      }
+    };
+    if (this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")) {
+      return this.sqliteStore.withPagedReader(scan);
+    }
+    await scan(this.readOnlySnapshot());
+  }
+
+  terminalDeliveryCandidates(after = "", limit = 16, source?: SqliteAgentRegistryStore | RegistryFile) {
+    if (source instanceof SqliteAgentRegistryStore) {
+      return source.read(() => source.terminalDeliveryHeaders(after, limit), { skipColdKeyInitialization: true });
+    }
+    if (source) return terminalDeliveryPage(source, after, limit);
+    const store = this.sqliteStore;
+    return this.readKeyed(file => store && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
+      ? store.terminalDeliveryHeaders(after, limit)
+      : terminalDeliveryPage(file, after, limit), { skipColdKeyInitialization: true });
   }
 
   terminalizeHeldDelivery(id: string, reason: string): HeldDelivery {
@@ -12580,23 +15111,26 @@ export class AgentRegistry {
       if (!delivery || delivery.command.operationId !== expected.command.operationId
         || delivery.attempts !== expected.attempts || delivery.assignedAt !== expected.assignedAt
         || delivery.generationId !== expected.generationId
-        || !staleUndeliverableHeldDeliveryIds(file, options).includes(expected.id)) return null;
+        || !(this.usesPagedInventory() ? this.reaperStaleDelivery(file, delivery, options)
+          : staleUndeliverableHeldDeliveryIds(file, options).includes(expected.id))) return null;
       return this.recordDeliveryOutcomeInFile(file, delivery.id, "failed",
-        "delivery-uncertain abandoned: owning migration settled with no live host or receipt (#652)");
-    }, { deliveryOnly: true });
+        "delivery-uncertain abandoned: owning migration settled with no live host or receipt (#652)",
+        undefined, undefined, undefined, this.usesPagedInventory());
+    }, { deliveryOnly: true, skipColdKeyInitialization: this.usesPagedInventory() });
   }
 
   /** Ends a reservation only while it is still `held` under the operation the
       caller saw, decided inside the write transaction: a withdrawal that waited
       for the writer can find the row already claimed by an attempt, and then
       it leaves the row as it is (docs/design/delivery-progress-and-drain.md,
-      C2). `too-late` when it was delivered, `unknown` for any other state. */
-  withdrawHeldDelivery(id: string, operationId: string | null, reason: string): "withdrawn" | "too-late" | "unknown" {
+      C2). A seat handoff may also withdraw an exact assignment that has never been claimed. */
+  withdrawHeldDelivery(id: string, operationId: string | null, reason: string, includeUnclaimedAssignment = false): "withdrawn" | "too-late" | "unknown" {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];
       if (!delivery) return "unknown";
       if (delivery.state === "delivered") return "too-late";
-      if (delivery.state !== "held" || (operationId !== null && delivery.command.operationId !== operationId)) return "unknown";
+      const unclaimed = includeUnclaimedAssignment && operationId !== null && delivery.state === "assigned" && delivery.attempts === 0;
+      if ((!unclaimed && delivery.state !== "held") || (operationId !== null && delivery.command.operationId !== operationId)) return "unknown";
       terminalizeHeldDelivery(file, delivery, reason);
       return "withdrawn";
     }, { deliveryOnly: true });
@@ -13052,7 +15586,7 @@ export class AgentRegistry {
           && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX))) return clone(owner);
       owner.terminalState = state;
       owner.terminalDisposition = state === "delivered" ? "delivered" : disposition ?? null;
-      owner.terminalReason = error?.slice(0, 240) ?? null;
+      owner.terminalReason = error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
       owner.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
       owner.settledAt = now();
       recordIncomingDeliveryOwner(file, owner);
@@ -13113,26 +15647,34 @@ export class AgentRegistry {
     disposition?: DeliveryTerminalDisposition,
     route?: DeliveryRoute | null,
     primaryFailure?: RuntimeDeliveryFailure,
+    boundedHygiene = false,
   ): HeldDelivery {
     const delivery = file.heldDeliveries[id];
     if (!delivery) throw new Error("held delivery is unknown");
     if (delivery.state === "delivered" || terminalDeliveryFailureIsAbsorbing(delivery)) {
       return clone(delivery);
     }
-    const conversation = file.conversations[resolveConversationAlias(file, delivery.conversationId)];
+    const conversation = file.conversations[boundedHygiene
+      ? this.sqliteStore!.inventoryCanonicalId(delivery.conversationId) : resolveConversationAlias(file, delivery.conversationId)];
     const paths = new Set([conversation?.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
-    const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";
+    const signature = conversation && !boundedHygiene ? migrationReadinessSignature(file, conversation.engine, paths) : "";
     delivery.state = state;
     delivery.deliveredAt = state === "delivered" ? now() : null;
-    delivery.error = error?.slice(0, 240) ?? null;
+    delivery.error = error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
     delivery.primaryFailure = state === "failed" ? normalizeRuntimeDeliveryFailure(primaryFailure) : undefined;
     if (state === "delivered") delivery.text = "";
     if (state === "failed") failInitialSpawnReceiptForDelivery(file, delivery);
-    if (conversation) advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
+    if (conversation) {
+      if (!boundedHygiene) advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
+      else if (conversation.engine === "codex" || conversation.engine === "claude") {
+        file.conversationRevision[conversation.engine] += 1;
+        file.engineRouting[conversation.engine].revision += 1;
+      }
+    }
     syncDeliveryOperationOwnerState(file, delivery, disposition, true);
     if (state === "delivered") recordDeliveryRoute(deliveryOwner(file, delivery), route);
     const settled = clone(delivery);
-    if (state === "delivered" || state === "failed") compactDeliveryReservations(file, delivery.conversationId, this.now());
+    if (!boundedHygiene && (state === "delivered" || state === "failed")) compactDeliveryReservations(file, delivery.conversationId, this.now());
     return settled;
   }
 
@@ -13180,26 +15722,26 @@ export class AgentRegistry {
       route?: DeliveryRoute | null;
       primaryFailure?: RuntimeDeliveryFailure;
     }[],
+    accepts?: (file: RegistryFile, id: ViewerConversationId, operationId: string, delivery: HeldDelivery | undefined) => boolean,
+    current?: () => boolean,
   ): (HeldDelivery | null)[] {
     return this.mutate((file) => {
       const keyFor = (candidateConversationId: ViewerConversationId, candidateOperationId: string) =>
         `${resolveConversationAlias(file, candidateConversationId)}\u0000${candidateOperationId}`;
       const deliveries = new Map<string, HeldDelivery>();
-      // Select each recipient once in collection order. Legacy commands can
-      // derive their operation ID during normalization, so selecting raw stored
-      // operation IDs would miss acknowledgements for those deliveries.
-      const canonicalIds = [...new Set(outcomes.map(outcome => resolveConversationAlias(file, outcome.conversationId)))];
+      const operations = [...new Set(outcomes.map(outcome => outcome.operationId))];
       const candidates = registryHasLookupIndex(file)
-        ? canonicalIds.flatMap(id => conversationRows(file, "heldDeliveries", id))
+        ? operations.flatMap(id => deliveriesForOperation(file, id))
         : outcomes.length ? Object.values(file.heldDeliveries) : [];
       for (const delivery of candidates) {
         const key = keyFor(delivery.conversationId, delivery.command.operationId);
         if (!deliveries.has(key)) deliveries.set(key, delivery);
       }
-      const compactConversations = new Set<ViewerConversationId>();
+      if (current && !current()) return outcomes.map(() => null);
       const settled = outcomes.map((outcome) => {
         const canonicalId = resolveConversationAlias(file, outcome.conversationId);
         const delivery = deliveries.get(keyFor(canonicalId, outcome.operationId));
+        if (accepts && !accepts(file, canonicalId, outcome.operationId, delivery)) return null;
         const discarded = outcome.state === "failed" && outcome.error === OPERATOR_DISCARDED_DELIVERY_REASON;
         if (!delivery) {
           const owner = file.deliveryOperationOwners[outcome.operationId];
@@ -13212,7 +15754,7 @@ export class AgentRegistry {
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
             && outcome.state === "delivered" && outcome.disposition === "delivered"
-            && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
+            && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || accepts && owner.terminalDisposition === null)
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
             && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) {
             owner.terminalState = "delivered";
@@ -13221,10 +15763,30 @@ export class AgentRegistry {
             delete owner.primaryFailure;
             owner.settledAt = now();
             recordIncomingDeliveryOwner(file, owner);
+            recordDeliveryRoute(owner, outcome.route);
+          }
+          if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
+            && outcome.state === "failed" && outcome.disposition === "lost" && outcome.error === DELIVERY_NEVER_HANDED_OVER
+            && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
+            && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON) {
+            owner.terminalDisposition = "lost";
+            owner.terminalReason = outcome.error;
+            recordIncomingDeliveryOwner(file, owner);
           }
           return null;
         }
         if (delivery.state === "delivered") return clone(delivery);
+        /* An outage ended this send as unverified before its journal could be
+           asked. The journal has since proved it was never handed over, so the
+           record says so and the alarm stops counting it. */
+        if (delivery.state === "failed" && outcome.state === "failed" && outcome.disposition === "lost"
+          && outcome.error === DELIVERY_NEVER_HANDED_OVER && !terminalDeliveryFailureIsAbsorbing(delivery)
+          && file.deliveryOperationOwners[outcome.operationId]?.terminalDisposition !== "lost") {
+          delivery.error = outcome.error;
+          delivery.primaryFailure = undefined;
+          syncDeliveryOperationOwnerState(file, delivery, "lost", true);
+          return clone(delivery);
+        }
         const retryRecovered = delivery.state === "failed"
           && outcome.state === "delivered"
           && !terminalDeliveryFailureIsAbsorbing(delivery);
@@ -13237,7 +15799,7 @@ export class AgentRegistry {
         const signature = conversation ? migrationReadinessSignature(file, conversation.engine, paths) : "";
         delivery.state = outcome.state;
         delivery.deliveredAt = outcome.state === "delivered" ? now() : null;
-        delivery.error = outcome.error?.slice(0, 240) ?? null;
+        delivery.error = outcome.error?.slice(0, DELIVERY_REASON_LIMIT) ?? null;
         delivery.primaryFailure = outcome.state === "failed" ? normalizeRuntimeDeliveryFailure(outcome.primaryFailure) : undefined;
         if (discarded) {
           delivery.text = "";
@@ -13253,14 +15815,12 @@ export class AgentRegistry {
           if (owner) owner.evidenceText = "";
         }
         if (outcome.state === "delivered") recordDeliveryRoute(deliveryOwner(file, delivery), outcome.route);
-        compactConversations.add(delivery.conversationId);
         return clone(delivery);
       });
-      for (const compactConversationId of compactConversations) {
-        compactDeliveryReservations(file, compactConversationId, this.now());
-      }
+      // The regular compactor follows both journal changes. Running the
+      // recipient-wide sweep here rereads the same history for every page.
       return settled;
-    });
+    }, { deliveryOnly: !!accepts });
   }
 
   discardDelivery(id: string): void {
@@ -13426,11 +15986,17 @@ export class AgentRegistry {
     }, { deliveryOnly: true }));
   }
 
-  requeueUnactuatedDelivery(id: string, cause?: string): HeldDelivery {
+  /** `refundAttempt`: the pass that claimed it only waited for a bounded
+      orphan stop, so its claim does not count toward the attempt limit. */
+  requeueUnactuatedDelivery(id: string, cause?: string, refundAttempt = false): HeldDelivery {
     return this.mutate((file) => {
       const delivery = file.heldDeliveries[id];
       if (!delivery) throw new Error("held delivery is unknown");
+      const claimed = delivery.state === "delivery-uncertain";
       const retained = placeDeliveryForRetryInFile(file, delivery, true);
+      if (refundAttempt && claimed && delivery.attempts > 0 && (retained.state === "assigned" || retained.state === "held")) {
+        delivery.attempts -= 1;
+      }
       if (cause && (retained.state === "assigned" || retained.state === "held") && !retained.error) {
         delivery.error = cause.slice(0, 240);
       }
@@ -13446,31 +16012,79 @@ export class AgentRegistry {
     }, { deliveryOnly: true });
   }
 
-  rollbackConversationMigration(id: ViewerConversationId, expectedRevision?: number): RegistryConversation {
-    return this.mutate((file) => {
-      const canonicalId = resolveConversationAlias(file, id);
-      const conversation = file.conversations[canonicalId];
-      settleStoppedMigration(file, conversation);
-      if (!conversation?.migration) throw new Error("conversation has no migration");
-      if (expectedRevision !== undefined && conversation.migration.revision !== expectedRevision) throw new Error("migration revision is stale");
-      const paths = new Set([conversation.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
-      const signature = migrationReadinessSignature(file, conversation.engine, paths);
-      const rolledAt = now();
-      queueAbandonedMigrationCleanup(file, conversation, rolledAt);
-      const route = file.engineRouting[conversation.engine];
-      if (route.activeAccountId === conversation.migration.targetId) {
-        conversation.migrationOptOut = {
-          targetId: conversation.migration.targetId,
-          updatedAt: rolledAt,
-          order: nextMigrationDecisionOrder(file, conversation.engine),
-        };
+  /** The delivery-only drain has no successor provider. Recheck ownership,
+      phase and pending sends in the same mutation, since two different
+      switches can share a revision and phase changes need not increment it. */
+  releaseUnadvancedSwitch(id: ViewerConversationId, expected: ConversationMigration, lostReason: string,
+    idle: (entry: AgentRegistryEntry | null, pathname: string) => boolean): boolean {
+    return this.mutate(file => {
+      const current = file.conversations[resolveConversationAlias(file, id)];
+      const pending = current?.migration;
+      const source = current?.generations.at(-1);
+      if (!current || !pending || !source || pending.operationId !== expected.operationId
+        || pending.revision !== expected.revision || pending.phase !== expected.phase
+        || !CANCELLABLE_SWITCH_PHASES.has(pending.phase) || pending.providerReceipt
+        || pending.sourceGenerationId !== source.id) return false;
+      const intent = file.migrationIntents[pending.intentId];
+      if (!intent || intent.state === "stopped"
+        || registryOpenDeliveryKeys(file, current.id, ["delivery-uncertain"], "", 1).length) return false;
+      const held = registryOpenDeliveryKeys(file, current.id, ["held"], "", 100)
+        .map(key => file.heldDeliveries[key]!).filter(row => row.fencedBy === pending.operationId);
+      if (!held.length) return false;
+      // Lazy routing records a manual engine intent with a generated request key.
+      const automatic = engineScopedIntent(intent) && (intent.origin === "auto"
+        || intent.requestIds.some(key => key.startsWith("lazy:") && key.endsWith(`:${current.id}`)));
+      if (current.reconfigure?.status === "applying") return false;
+      if (automatic && !pending.creditGuard) {
+        this.rollbackConversationMigrationInFile(file, current.id, pending.revision);
+        return true;
       }
-      rearmRolledBackMigrationDeliveries(file, conversation, rolledAt);
-      conversation.migration = { ...conversation.migration, phase: "rolled-back", error: null, errorCode: null, updatedAt: rolledAt };
-      conversation.updatedAt = rolledAt;
-      advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
-      return clone(conversation);
-    });
+      // An owned switch stays intact. A verified idle host cannot emit a
+      // turn end, so close only sends never handed to the runtime.
+      if (pending.phase !== "waiting-turn"
+        || !idle(file.entries[sessionKeyId({ engine: current.engine, sessionId: source.id })] ?? null, source.path)) return false;
+      for (const row of held) {
+        if (row.attempts !== 0 || row.assignedAt !== null || ownsItsSettlement(file.deliveryOperationOwners[row.command.operationId])) continue;
+        this.recordDeliveryOutcomeInFile(file, row.id, "failed", lostReason, "lost", null, {
+          status: "failed", reason: "Not delivered. The host is idle and the account switch cannot advance while automatic migration is disabled.",
+        });
+      }
+      return false;
+    }, { deliveryOnly: true });
+  }
+
+  rollbackConversationMigration(id: ViewerConversationId, expectedRevision?: number): RegistryConversation {
+    return this.mutate(file => this.rollbackConversationMigrationInFile(file, id, expectedRevision));
+  }
+
+  private rollbackConversationMigrationInFile(file: RegistryFile, id: ViewerConversationId, expectedRevision?: number): RegistryConversation {
+    const canonicalId = resolveConversationAlias(file, id);
+    const conversation = file.conversations[canonicalId];
+    settleStoppedMigration(file, conversation);
+    if (!conversation?.migration) throw new Error("conversation has no migration");
+    if (expectedRevision !== undefined && conversation.migration.revision !== expectedRevision) throw new Error("migration revision is stale");
+    const paths = new Set([conversation.generations.at(-1)?.path].filter((pathname): pathname is string => Boolean(pathname)));
+    const signature = migrationReadinessSignature(file, conversation.engine, paths);
+    const rolledAt = now();
+    queueAbandonedMigrationCleanup(file, conversation, rolledAt);
+    const route = file.engineRouting[conversation.engine];
+    if (route.activeAccountId === conversation.migration.targetId) {
+      conversation.migrationOptOut = {
+        targetId: conversation.migration.targetId,
+        updatedAt: rolledAt,
+        order: nextMigrationDecisionOrder(file, conversation.engine),
+      };
+    }
+    const deliveryIds = registryOpenDeliveryKeys(file, conversation.id,
+      ["held", "assigned", "delivery-uncertain"], "", 100);
+    // The admission path caps live deliveries for one conversation at 100;
+    // indexed state selection keeps retained terminal history out of this
+    // transaction and gives the follow-on work a hard row bound.
+    rearmRolledBackMigrationDeliveries(file, conversation, rolledAt, deliveryIds);
+    conversation.migration = { ...conversation.migration, phase: "rolled-back", error: null, errorCode: null, updatedAt: rolledAt };
+    conversation.updatedAt = rolledAt;
+    advanceMigrationScopeRevision(file, conversation.engine, signature, paths);
+    return clone(conversation);
   }
 
   /** Disarms rolled-back residue (#972) after its delivery fence is no longer
@@ -13483,15 +16097,26 @@ export class AgentRegistry {
       settleStoppedMigration(file, conversation);
       const migration = conversation?.migration;
       if (!conversation || !migration || migration.phase !== "rolled-back" || migration.intentId !== intentId) return false;
-      const hasPendingDelivery = Object.values(file.heldDeliveries).some((delivery) =>
-        resolveConversationAlias(file, delivery.conversationId) === conversation.id
-        && ["held", "assigned", "delivery-uncertain"].includes(delivery.state));
-      if (hasPendingDelivery) return false;
+      const store = this.usesPagedInventory() ? this.sqliteStore : null;
+      const states = ["held", "assigned", "delivery-uncertain"];
+      if (store) {
+        for (const value of store.inventoryIdentities(conversation.id)) {
+          for (const key of store.reaperMatchingKeys("heldDeliveries", { field: "conversationId", value }, states)) {
+            // The stop above may have cancelled a delivery before SQLite sees the write.
+            const delivery = file.heldDeliveries[key];
+            if (delivery && states.includes(delivery.state)) return false;
+          }
+        }
+      } else {
+        const hasPendingDelivery = Object.values(file.heldDeliveries).some((delivery) =>
+          resolveConversationAlias(file, delivery.conversationId) === conversation.id && states.includes(delivery.state));
+        if (hasPendingDelivery) return false;
+      }
       conversation.migration = null;
       conversation.updatedAt = now();
       file.conversationRevision[conversation.engine] += 1;
       return true;
-    });
+    }, { skipColdKeyInitialization: this.usesPagedInventory(), deferPendingSupersedence: this.usesPagedInventory() });
   }
 }
 

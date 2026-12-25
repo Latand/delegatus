@@ -21,7 +21,7 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
     return run.stdout.toString();
   };
   try {
-    write(".gitignore", "/dist\n/.next/\n/node_modules/\n.env*\n");
+    write(".gitignore", "/dist\n/.next/\n/node_modules/\n/public/diagram-frame/dist/\n.env*\n");
     write("package.json", JSON.stringify({ name: "fixture-standalone", version: "1.0.0", files: ["bin", "dist"], bin: { fixture: "bin/entry.mjs" } }));
     write("bin/entry.mjs", '#!/usr/bin/env bun\nimport "../dist/mcp-server.mjs";');
     write("dist/mcp-server.mjs", `import { createInterface } from "node:readline";
@@ -30,7 +30,7 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
         if (m.id) console.log(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: m.method === "tools/list"
           ? { tools: [{ name: "fixture_tool" }] } : { protocolVersion: "2024-11-05", serverInfo: { name: "fixture" } } }));
       });`);
-    for (const name of ["public/audio/cue.mp3", "vendor/fixture.txt", "dist/runtime-host.mjs", "dist/gate/owned-runner.ts", "dist/standalone/.next/server.js"]) write(name, "// fixture");
+    for (const name of ["public/audio/cue.mp3", "public/diagram-frame/dist/renderer.js", "vendor/fixture.txt", "dist/runtime-host.mjs", "dist/gate/owned-runner.ts", "dist/standalone/.next/server.js"]) write(name, "// fixture");
     write("dist/standalone/.gitignore", "/dist\n/.next/\n");
     write("dist/standalone/.env.local", "fixture configuration");
     write("dist/standalone/.next/cache/compiler.pack", "fixture compiler cache");
@@ -41,6 +41,7 @@ test("npm preserves assembled entries when Next traces the checkout ignore file"
     expect(list()).not.toContain("dist/standalone/dist/mcp-server.mjs");
     expect(list()).not.toContain("dist/standalone/.next/server.js");
     await assembleStandaloneRuntime(work, standalone);
+    expect(list()).toContain("dist/standalone/public/diagram-frame/dist/renderer.js");
     expect(list()).not.toContain("dist/standalone/.env.local");
     expect(list()).not.toContain("dist/standalone/.next/cache/compiler.pack");
     const packed = JSON.parse(command(["npm", "pack", "--ignore-scripts", "--json"]))[0].filename;

@@ -1,7 +1,7 @@
 import { expect } from "bun:test";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import type { ExecPort } from "@/lib/workflows/provision";
-import { fs, path, realExec, engineModule, tickPipelines, loadPipelines, savePipelines, finishReported, realWorktreeLane } from "./engine.fixture";
+import { fs, path, realExec, engineModule, tickPipelines, loadPipelines, savePipelines, seedLegacyTerminalRecheck, finishReported, realWorktreeLane } from "./engine.fixture";
 
 
 const REMOTE = "https://github.com/example/widgets.git";
@@ -69,10 +69,10 @@ async function fixture(task?: string, reviewBudget = false) {
     }
     return realExec(command, args.map(a => a === REMOTE ? f.origin : a), cwd, env, options);
   };
-  const finish = async (summary = "Stage implementation summary.", n = 1, verdict: "pass" | "fail" = "pass") => {
+  const finish = async (summary = "Stage implementation summary.", n = 1, verdict: "pass" | "fail" = "pass", result: string | undefined = summary.length <= 160 ? summary : undefined, findings: Array<{ severity: "P0" | "P1" | "P2" | "P3"; text: string }> = [{ severity: "P2", text: "Update the checks." }]) => {
     f.h.setConversationActive(false);
-    await engineModule.reportStageCompletion({ verdict, summary,
-      ...(verdict === "fail" ? { findings: [{ severity: "P2" as const, text: "Update the checks." }] } : {}) },
+    await engineModule.reportStageCompletion({ verdict, summary, result,
+      ...(verdict === "fail" ? { findings } : {}) },
     { kind: "agent", role: n === 2 ? "reviewer" : "builder", conversationId: `conversation_stage_${n}` }, f.h.ports);
     await tickPipelines([finishReported(f.h, `/codex/stage-${n}.jsonl`, verdict, summary)], f.h.ports);
     return loadPipelines().find(p => p.id === f.id)!;
@@ -108,6 +108,24 @@ async function finalBudgetFixFixture() {
     await f.commit();
     return f;
   } catch (error) { f.close(); throw error; }
+}
+
+
+async function startLegacyRecheck(f: Awaited<ReturnType<typeof finalBudgetFixFixture>>) {
+  seedLegacyTerminalRecheck();
+  // Let the controller launch the fourth conversation as review attempt two.
+  // Suppress migration of the pending cursor only until that launch.
+  const lane = loadPipelines().find(row => row.id === f.id)!;
+  const edge = lane.stages.find(stage => stage.id === "review")!.onFail!;
+  const previous = edge.onExhausted;
+  edge.onExhausted = "stop-after-fix";
+  savePipelines([lane]);
+  await tickPipelines([], f.h.ports);
+  const started = loadPipelines().find(row => row.id === f.id)!;
+  const restored = started.stages.find(stage => stage.id === "review")!.onFail!;
+  if (previous === undefined) delete restored.onExhausted;
+  else restored.onExhausted = previous;
+  savePipelines([started]);
 }
 
 
@@ -205,4 +223,4 @@ async function inspectionFixture(mode: "timeout" | "empty" | "signal" | "spawn" 
   return { ...f, checks: () => checks, sends, advance: (ms: number) => { clock += ms; }, recover: () => { recover = true; }, adopt: () => { adopt = true; } };
 }
 
-export { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary, publicSummary, rewritingFixture, inspectionFixture };
+export { REMOTE, isBodyPatch, fixture, originalBudgetBody, fixSummary, finalBudgetFixFixture, startLegacyRecheck, withoutGitProof, publishedHeadFixture, forkFixture, unsafeSummary, publicSummary, rewritingFixture, inspectionFixture };

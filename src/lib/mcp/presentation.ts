@@ -328,6 +328,11 @@ export function describeMcpCall(
     };
   }
 
+  if (toolName === "show_visual") {
+    const title = compact(string(args.title));
+    return { icon: "tool", verb: t("mcp.verb.showing"), title: title ? t("mcp.call.showVisualTitled", { title }) : t("mcp.call.showVisual"), subtitle: "", links: [] };
+  }
+
   if (toolName === "search_transcripts") {
     const query = compact(string(args.query));
     const total = typeof result.total === "number" ? `${result.total} ${result.order === "relevance" ? "conversations" : "matches"}` : "";
@@ -607,7 +612,7 @@ export function describeMcpCall(
   }
 
   if (toolName === "dismiss_attention") {
-    if (args.target === undefined) return { icon: "task", verb: t("mcp.verb.reading"), title: t("mcp.call.waitingForYou"), subtitle: replaySubtitle(result, `${typeof result.count === "number" ? result.count : 0} rows · ${typeof result.staleCount === "number" ? result.staleCount : 0} with stale evidence`), links: [] };
+    if (args.target === undefined) return { icon: "task", verb: t("mcp.verb.reading"), title: t("mcp.call.waitingForYou"), subtitle: replaySubtitle(result, `${typeof result.rowCount === "number" ? result.rowCount : typeof result.count === "number" ? result.count : 0} rows · ${typeof result.staleCount === "number" ? result.staleCount : 0} with stale evidence`), links: [] };
     /* A needs-you flag cleared off the operator's board, or brought back: what
        kind of thing, and whether anything actually moved. */
     const target = record(args.target);

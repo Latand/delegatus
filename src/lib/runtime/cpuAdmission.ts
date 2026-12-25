@@ -2,6 +2,7 @@ import { observeSqlite, parseSqliteJson } from "@/lib/sqliteReadAttribution";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import { readCpuPriority, type CpuPrioritySource } from "./cpuPriority";
 import type { TaskPriority } from "../tasks/types";
@@ -13,9 +14,9 @@ import { cpuOwnerIdentity, cpuOwnerStatus, cpuOwnerExited, signalSandboxContext 
 export const CPU_QUEUE_MAX_WAIT_MS = 10 * 60_000;
 export const CPU_QUEUE_SPACING_MS = 2_000;
 export const CPU_STAGE_POLL_MS = 5_000;
-/** A waiting stage polls every five seconds. An ownerless ticket nobody has
- * polled for this long stops counting ahead of others, for every release
- * sharing the file; it keeps its row. */
+/** A waiting stage polls every five seconds. Ownerless tickets, bounded Linux
+ * gate waiters and unverifiable owners that stop polling keep their rows but
+ * stop counting ahead of others, for every release sharing the file. */
 export const CPU_QUEUE_UNPOLLED_MS = 60_000;
 /** An ownerless ticket unpolled for this long, and held by no fence, is
  * removed; so is a ticket whose owner no kernel check here can prove alive. */
@@ -24,6 +25,31 @@ export const CPU_QUEUE_ABANDONED_MS = 24 * 60 * 60_000;
 export const CPU_QUEUE_STALE_GRACE_MS = 60_000;
 const BOUNDED_GATE_PREFIX = "command:bounded:";
 export const ACTIVE_GATE_PREFIX = "command:gate-active:";
+/** True when unified cgroup membership names the declared service or a child. */
+export function cgroupScopeContainsUnit(scope: string, unit: string): boolean {
+  if (!/^[A-Za-z0-9_.@:-]+\.(?:service|scope)$/.test(unit)) return false;
+  return scope.split("\n").some(line => {
+    if (!line.startsWith("0::/")) return false;
+    const membership = line.slice(3).replace(/\/$/, "");
+    return membership === `/${unit}` || membership.endsWith(`/${unit}`) || membership.includes(`/${unit}/`);
+  });
+}
+const PUBLICATION_LAUNCHES = "publication_launch_proofs";
+/** More live publications than this never run on one machine. */
+const PUBLICATION_LAUNCH_LIMIT = 64;
+/** The per-launch secret the Viewer puts into the exec environment of a
+ * publication preparer it spawns. Its queue row stores only the digest. */
+export const PUBLICATION_LAUNCH_PROOF_ENV = "LLV_GATE_PUBLICATION_LAUNCH_PROOF";
+export function publicationLaunchDigest(proof: string): string {
+  return createHash("sha256").update(proof).digest("hex");
+}
+function readPublicationLaunch(stored: string): ProcessIdentity | null {
+  try {
+    const identity = JSON.parse(stored) as ProcessIdentity | null;
+    return identity && Number.isSafeInteger(identity.pid) && identity.pid > 0 && typeof identity.startIdentity === "string"
+      && typeof identity.bootEpoch === "string" && identity.bootEpoch ? identity : null;
+  } catch { return null; }
+}
 /** `stalledMs` is set only while the head is past its bound and nothing is admitted. */
 export type CpuQueueWait = { since: number; position: number; waitedMs: number; heldBy: "queue" | "pressure"; priority?: TaskPriority; stalledMs?: number };
 /** Recent kernel capacity evidence from before admission. Any intervening
@@ -37,8 +63,63 @@ function matchesUrgentStage(decision: UrgentStageDecision): boolean {
   try { return decision.currentRevision() === decision.evidence.revision; }
   catch { return false; } // A state reader with no current evidence cannot authorize an early start.
 }
-type Ticket = { seq: number; fifo_seq: number; key: string; since: number; owner: string | null; priority: number; source: string | null; polled: number | null; low_pressure: number };
+type Ticket = { seq: number; fifo_seq: number; key: string; since: number; owner: string | null; priority: number; source: string | null; polled: number | null; low_pressure: number; linux_poll: string | null };
+const boundedLinuxGateWaiter = (row: Ticket) =>
+  process.platform === "linux" && row.low_pressure === 1 && row.key.startsWith(BOUNDED_GATE_PREFIX);
+type LinuxGatePoll = { domain: string; ms: number };
+/** A time namespace shows CLOCK_BOOTTIME plus its own offset. Null when this
+ * process is in a time namespace whose offset cannot be read. */
+function linuxBootOffsetMs(): number | null {
+  try {
+    const offset = /^boottime\s+(-?\d+)\s+(\d+)\s*$/m.exec(fs.readFileSync("/proc/self/timens_offsets", "utf8"));
+    return offset ? Number(offset[1]) * 1000 + Number(offset[2]) / 1_000_000 : null;
+  } catch {
+    // A kernel without time namespaces has neither file and no offset.
+    return fs.existsSync("/proc/self/ns/time") ? null : 0;
+  }
+}
+function openLinuxGateClock(): (() => LinuxGatePoll | null) | null {
+  try {
+    const epoch = systemBootEpoch()?.split(":")[1];
+    const ffi = process.getBuiltinModule?.("bun:ffi") as typeof import("bun:ffi") | undefined;
+    const offset = linuxBootOffsetMs();
+    if (!epoch || !ffi || offset === null) return null;
+    // Samples are kept on the host's boot clock, so helpers in different time
+    // namespaces of one boot age a ticket on the same clock.
+    const domain = `${epoch}:host-boottime`;
+    const library = ffi.dlopen("libc.so.6", { clock_gettime: { args: ["i32", "ptr"], returns: "i32" } });
+    const time = new BigInt64Array(2);
+    return () => {
+      // CLOCK_BOOTTIME is shared by the independent helpers and is immune to
+      // wall-clock steps. Bun's hrtime starts over in each helper.
+      if (library.symbols.clock_gettime(7, ffi.ptr(time)) !== 0) return null;
+      return { domain, ms: Number(time[0]) * 1000 + Number(time[1]) / 1_000_000 - offset };
+    };
+  } catch { return null; }
+}
+let readLinuxGateClock: ReturnType<typeof openLinuxGateClock> | undefined;
+function linuxGateClock(): LinuxGatePoll | null {
+  if (readLinuxGateClock === undefined) readLinuxGateClock = openLinuxGateClock();
+  return readLinuxGateClock?.() ?? null;
+}
+const linuxPollStamp = (poll: LinuxGatePoll) => `${poll.domain}:${poll.ms}`;
+function linuxPollAge(row: Ticket, clock: LinuxGatePoll | null): number | null {
+  if (!clock || !row.linux_poll) return null;
+  const split = row.linux_poll.lastIndexOf(":");
+  if (split <= 0 || row.linux_poll.slice(0, split) !== clock.domain || split === row.linux_poll.length - 1) return null;
+  const ms = Number(row.linux_poll.slice(split + 1));
+  return Number.isFinite(ms) && ms >= 0 && ms <= clock.ms ? clock.ms - ms : null;
+}
 type GateSlot = { slot: number | null; cap: number };
+type GateCheck = {
+  cap: number;
+  publication?: string;
+  slot?: number | null;
+  lastBeforeProbe: number | null;
+  occupiedSlots?: number;
+  firstSlotOnly?: boolean;
+  firstSlotBusy?: boolean;
+};
 type ActiveGateSlot = GateSlot & { key: string; owner: string };
 /** The queue judges owners with these; `log` receives one line for each ticket
  * it removes or passes over because of its owner. */
@@ -65,17 +146,30 @@ const TICKETS_FIFO = `CREATE TRIGGER tickets_fifo AFTER INSERT ON tickets BEGIN
       END`;
 export type CpuSlotLease = { owner: ProcessIdentity; slot: string };
 
+export const DEFAULT_GATE_LOCK_DIRECTORY = "/var/tmp";
+
+/** A configured pool must have the same location in every checkout. */
+export function configuredGateLockDirectory(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const absolute = process.platform === "win32"
+    ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+(?:[\\/]|$))/i.test(value)
+    : path.isAbsolute(value);
+  if (!absolute) throw new Error("LLV_GATE_LOCK_DIR must be an absolute path");
+  return value;
+}
+
 /** A continuation retains its parent's admission only while the kernel
  * proves that exact process still holds the slot. Service handoff preserves
  * this proof even though the worker is reparented to the user manager. */
 export function inheritedCpuSlot(env = process.env): CpuSlotLease | null {
+  const directory = configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR) ?? DEFAULT_GATE_LOCK_DIRECTORY;
   if (process.platform !== "linux") return null;
   try {
     const lease = JSON.parse(env.LLV_GATE_SLOT_LEASE ?? "null") as CpuSlotLease | null;
     if (!lease || typeof lease.slot !== "string" || !path.isAbsolute(lease.slot) || !lease.owner || !Number.isSafeInteger(lease.owner.pid) || lease.owner.pid < 1) return null;
-    const match = /^llv-heavy-gate\.slot([1-9]\d*)\.lock$/.exec(path.basename(lease.slot));
-    if (!match || Number(match[1]) > Number(env.LLV_GATE_SLOTS ?? 6)
-      || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(env.LLV_GATE_LOCK_DIR ?? "/var/tmp")) return null;
+    // The cap applies to new admissions. This slot is already counted.
+    if (!/^llv-heavy-gate\.slot[1-9]\d*\.lock$/.test(path.basename(lease.slot))
+      || fs.realpathSync(path.dirname(lease.slot)) !== fs.realpathSync(directory)) return null;
     const context = signalSandboxContext(env);
     const proc = context?.hostProc ?? "/proc";
     if (cpuOwnerStatus(lease.owner, env) !== "alive") return null;
@@ -91,10 +185,11 @@ export function inheritedCpuSlot(env = process.env): CpuSlotLease | null {
 }
 export function cpuSlotForOwner(owner: ProcessIdentity, env = process.env): CpuSlotLease | null {
   if (process.platform !== "linux") return null;
+  let slot: string;
   try {
-    const slot = fs.readlinkSync(path.join(signalSandboxContext(env)?.hostProc ?? "/proc", String(owner.pid), "fd", "9"));
-    return inheritedCpuSlot({ ...env, LLV_GATE_SLOT_LEASE: JSON.stringify({ owner, slot }) });
+    slot = fs.readlinkSync(path.join(signalSandboxContext(env)?.hostProc ?? "/proc", String(owner.pid), "fd", "9"));
   } catch { return null; }
+  return inheritedCpuSlot({ ...env, LLV_GATE_SLOT_LEASE: JSON.stringify({ owner, slot }) });
 }
 
 const homeSymbol = Symbol.for("delegatus.cpuAdmission.home");
@@ -127,17 +222,20 @@ export function machineHome(): string {
 /** Shared by the live Viewer and gate-slot, including children with
  * sandboxed HOME. Every other instance passes its state directory and keeps
  * its own queue there (cpuAdmissionScope.ts). */
-export function cpuAdmissionFile(isolatedStateDir?: string | null): string {
-  if (!process.env.LLV_GATE_LOCK_DIR && isolatedStateDir) return path.join(isolatedStateDir, "cpu-gate", "admission.sqlite");
-  if (!process.env.LLV_GATE_LOCK_DIR && /\.test\.[cm]?[jt]sx?$/.test(process.argv[1] ?? "")) {
+export function cpuAdmissionFile(isolatedStateDir?: string | null, env: Readonly<Record<string, string | undefined>> = process.env): string {
+  const directory = configuredGateLockDirectory(env.LLV_GATE_LOCK_DIR);
+  // Use the same filesystem traversal as the shell, including symlinks.
+  if (directory) return `${directory}${path.sep}admission.sqlite`;
+  if (isolatedStateDir) return path.join(isolatedStateDir, "cpu-gate", "admission.sqlite");
+  if (/\.test\.[cm]?[jt]sx?$/.test(process.argv[1] ?? "")) {
     // Bun's test process names its first file as argv[1]. Gate helpers name
     // their own script, so the outer heavy command still shares the machine queue.
-    if (!process.env.LLV_STATE_DIR) throw new Error("Test CPU admission requires an isolated LLV_STATE_DIR or LLV_GATE_LOCK_DIR");
-    return path.join(process.env.LLV_STATE_DIR, "cpu-gate", "admission.sqlite");
+    if (!env.LLV_STATE_DIR) throw new Error("Test CPU admission requires an isolated LLV_STATE_DIR or LLV_GATE_LOCK_DIR");
+    return path.join(env.LLV_STATE_DIR, "cpu-gate", "admission.sqlite");
   }
   // The passwd home is stable when agent/test commands sandbox HOME. It is
   // mounted writable into the Viewer image; /var/tmp there is read-only.
-  return path.join(process.env.LLV_GATE_LOCK_DIR || path.join(machineHome(), ".cache", "delegatus-cpu"), "admission.sqlite");
+  return path.join(machineHome(), ".cache", "delegatus-cpu", "admission.sqlite");
 }
 
 /** Admission is committed under SQLite's writer lock, before a caller starts.
@@ -165,7 +263,7 @@ export class CpuAdmissionQueue {
   constructor(file: string, private readonly now = Date.now, private readonly spacingMs = CPU_QUEUE_SPACING_MS, private readonly maxWaitMs = CPU_QUEUE_MAX_WAIT_MS, private readonly unpolledMs = CPU_QUEUE_UNPOLLED_MS,
     private readonly observer: CpuOwnerObserver = {
       status: processIdentityStatus, exited: identity => procBackend.processExited(identity.pid),
-    }, busyTimeoutMs = 5_000) {
+    }, busyTimeoutMs = 5_000, private readonly linuxClock = linuxGateClock) {
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
     const sqlite = process.getBuiltinModule?.("bun:sqlite") as typeof import("bun:sqlite") | undefined;
     if (!sqlite?.Database) throw new Error("CPU admission requires the supported Bun runtime");
@@ -181,8 +279,9 @@ export class CpuAdmissionQueue {
         const triggers = new Map(this.db.query<{ name: string; sql: string }, []>("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all().map(row => [row.name, row.sql]));
         const columns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(tickets)").all().map(row => row.name));
         const cutoverColumns = new Set(this.db.query<{ name: string }, []>("PRAGMA table_info(legacy_gate_cutover)").all().map(row => row.name));
-        return triggers.has("legacy_gate_retired") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
-          && ["priority", "source", "low_pressure", "aging", "fifo_seq"].every(name => columns.has(name)) && cutoverColumns.has("admission");
+        return triggers.has("legacy_gate_retired") && triggers.has("tickets_linux_poll_reset") && triggers.get("tickets_fifo") === TICKETS_FIFO && triggers.get("tickets_poll") === TICKETS_POLL
+          && ["priority", "source", "low_pressure", "aging", "fifo_seq", "linux_poll", "gate_cap", "gate_first_slot_only"].every(name => columns.has(name)) && cutoverColumns.has("admission")
+          && !!this.db.query("SELECT 1 FROM sqlite_master WHERE name = 'deferred_publications_expiry'").get();
       };
       if (!schemaReady()) {
         const opened = this.now();
@@ -190,6 +289,11 @@ export class CpuAdmissionQueue {
           // Another opener may have finished while this one waited.
           if (schemaReady()) return;
           this.db.exec("CREATE TABLE IF NOT EXISTS tickets (seq INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE NOT NULL, since INTEGER NOT NULL, owner TEXT)");
+          this.db.exec(`CREATE TABLE IF NOT EXISTS deferred_publications (
+            publication TEXT PRIMARY KEY, since INTEGER NOT NULL, fifo_seq INTEGER NOT NULL, deferred INTEGER NOT NULL
+          );
+          CREATE INDEX IF NOT EXISTS deferred_publications_fifo ON deferred_publications(fifo_seq);
+          CREATE INDEX IF NOT EXISTS deferred_publications_expiry ON deferred_publications(deferred)`);
           this.db.exec("CREATE TABLE IF NOT EXISTS suspended (key TEXT PRIMARY KEY)");
           this.db.exec("CREATE TABLE IF NOT EXISTS admission (id INTEGER PRIMARY KEY, last INTEGER)");
           this.db.exec("INSERT OR IGNORE INTO admission VALUES (1, NULL)");
@@ -219,6 +323,12 @@ export class CpuAdmissionQueue {
           // Set by a ticket's own check: it starts only while measured pressure is
           // low. Helpers that predate the column leave it 0, the old behaviour.
           if (!columns.some(column => column.name === "low_pressure")) this.db.exec("ALTER TABLE tickets ADD COLUMN low_pressure INTEGER NOT NULL DEFAULT 0");
+          // Legacy checkers still publish wall-clock polls through tickets_poll.
+          // Their writes invalidate the boot-clock sample, even for a repeated
+          // wall timestamp. This release writes its sample after that update.
+          if (!columns.some(column => column.name === "linux_poll")) this.db.exec("ALTER TABLE tickets ADD COLUMN linux_poll TEXT");
+          this.db.exec(`CREATE TRIGGER IF NOT EXISTS tickets_linux_poll_reset AFTER UPDATE OF polled ON tickets
+            WHEN NEW.linux_poll IS NOT NULL BEGIN UPDATE tickets SET linux_poll = NULL WHERE key = NEW.key; END`);
           // Only a ticket checked by an aging-aware owner may gain effective rank.
           // Legacy owners keep comparing task rank/seq and cannot act on its age.
           if (!columns.some(column => column.name === "aging")) this.db.exec("ALTER TABLE tickets ADD COLUMN aging INTEGER NOT NULL DEFAULT 0");
@@ -226,6 +336,10 @@ export class CpuAdmissionQueue {
             this.db.exec("ALTER TABLE tickets ADD COLUMN fifo_seq INTEGER");
             this.db.exec("UPDATE tickets SET fifo_seq = seq");
           }
+          // An older wrapper leaves this NULL and retains its place under the
+          // ordering it knows. Only a waiter with a known cap can be skipped.
+          if (!columns.some(column => column.name === "gate_cap")) this.db.exec("ALTER TABLE tickets ADD COLUMN gate_cap INTEGER");
+          if (!columns.some(column => column.name === "gate_first_slot_only")) this.db.exec("ALTER TABLE tickets ADD COLUMN gate_first_slot_only INTEGER NOT NULL DEFAULT 0");
           this.db.exec("CREATE TABLE IF NOT EXISTS ticket_order (id INTEGER PRIMARY KEY CHECK (id = 1), next INTEGER NOT NULL)");
           if (!this.db.query("SELECT 1 FROM ticket_order WHERE id = 1").get()) {
             const next = this.db.query<{ next: number }, []>("SELECT COALESCE(MAX(fifo_seq), 0) + 1 AS next FROM tickets").get()!.next;
@@ -270,6 +384,18 @@ export class CpuAdmissionQueue {
     }
   }
   close(): void { this.db.close(); }
+  cancelWaitingCommand(key: string, owner: ProcessIdentity): void {
+    this.db.query("DELETE FROM tickets WHERE key = ? AND owner = ?").run(key, JSON.stringify(owner));
+  }
+  private resumePublication(key: string, owner: ProcessIdentity, publication: string, now: number): void {
+    this.db.query("DELETE FROM deferred_publications WHERE deferred < ?").run(now - CPU_QUEUE_ABANDONED_MS);
+    // A concurrent wrapper may still own the original ticket. Only restore
+    // its FIFO sequence once the runnable row has gone.
+    this.db.query(`INSERT OR IGNORE INTO tickets (key, owner, since, fifo_seq, polled)
+      SELECT ?, ?, since, fifo_seq, ? FROM deferred_publications AS saved WHERE publication = ?
+      AND NOT EXISTS (SELECT 1 FROM tickets WHERE fifo_seq = saved.fifo_seq)`)
+      .run(key, JSON.stringify(owner), now, publication);
+  }
   cancel(key: string): void {
     this.db.query("DELETE FROM stage_admissions WHERE key = ?").run(key);
     this.db.query("DELETE FROM suspended WHERE key = ?").run(key);
@@ -303,7 +429,7 @@ export class CpuAdmissionQueue {
     const elapsed = now - Math.max(headSince + this.maxWaitMs, last ?? 0);
     return elapsed > CPU_QUEUE_STALE_GRACE_MS ? elapsed : undefined;
   }
-  /** A ready command stays at the head while its outer slot is unavailable. */
+  /** An unavailable slot holds a command without changing its FIFO age. */
   slotWait(key: string): { waitedMs: number; stalledMs?: number } {
     const row = this.db.query<{ since: number; last: number | null }, [string]>(
       "SELECT since, last FROM tickets CROSS JOIN admission WHERE key = ? AND admission.id = 1",
@@ -361,9 +487,52 @@ export class CpuAdmissionQueue {
       return read();
     }).immediate();
   }
-  waitingGateOwners(): string[] {
-    return this.db.query<{ owner: string }, []>(`SELECT DISTINCT owner FROM tickets
-      WHERE owner IS NOT NULL AND key GLOB 'command:*' AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*'`).all().map(row => row.owner);
+  waitingGateTickets(): { key: string; owner: string }[] {
+    return this.db.query<{ key: string; owner: string }, []>(`SELECT key, owner FROM tickets
+      WHERE owner IS NOT NULL AND key GLOB 'command:*' AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*'`).all();
+  }
+  /** The Viewer records each publication preparer it starts by the kernel
+   * identity of the process it spawned, the operation it handed that process
+   * and the digest of a secret it put only into that process's exec
+   * environment. Gate helpers read the rows to tell the preparer's cleanup
+   * runner from a legacy holder, whatever bytes the lane's checkout carries.
+   * A row proves nothing alone: a reader must match it to a live process that
+   * still carries the same operation and the secret behind the digest, which
+   * a row written for a process the Viewer did not launch cannot name.
+   * Older releases never read this table. */
+  recordPublicationLaunch(identity: ProcessIdentity, operation: string, proofDigest: string): void {
+    // Probe the processes before taking the writer, as check() does.
+    const ended = this.publicationLaunchRows().filter(row => {
+      const launch = readPublicationLaunch(row.identity);
+      return !launch || this.observer.status(launch) === "dead";
+    }).map(row => row.identity);
+    this.db.transaction(() => {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS ${PUBLICATION_LAUNCHES} (identity TEXT PRIMARY KEY, operation TEXT NOT NULL, proof TEXT NOT NULL, recorded INTEGER NOT NULL)`);
+      const remove = this.db.query(`DELETE FROM ${PUBLICATION_LAUNCHES} WHERE identity = ?`);
+      for (const row of ended) remove.run(row);
+      this.db.query(`INSERT OR REPLACE INTO ${PUBLICATION_LAUNCHES} VALUES (?, ?, ?, ?)`).run(JSON.stringify(identity), operation, proofDigest, this.now());
+      // A Viewer that dies before forgetting leaves its row until the process
+      // is seen dead. The newest rows are the live publications.
+      this.db.query(`DELETE FROM ${PUBLICATION_LAUNCHES} WHERE identity NOT IN
+        (SELECT identity FROM ${PUBLICATION_LAUNCHES} ORDER BY recorded DESC, rowid DESC LIMIT ?)`).run(PUBLICATION_LAUNCH_LIMIT);
+    }).immediate();
+  }
+  forgetPublicationLaunch(identity: ProcessIdentity): void {
+    if (!this.hasPublicationLaunches()) return;
+    this.db.query(`DELETE FROM ${PUBLICATION_LAUNCHES} WHERE identity = ?`).run(JSON.stringify(identity));
+  }
+  publicationLaunches(): { identity: ProcessIdentity; operation: string; proof: string }[] {
+    return this.publicationLaunchRows().flatMap(row => {
+      const identity = readPublicationLaunch(row.identity);
+      return identity && /^[0-9a-f]{64}$/.test(row.proof) ? [{ identity, operation: row.operation, proof: row.proof }] : [];
+    });
+  }
+  private hasPublicationLaunches(): boolean {
+    return this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(PUBLICATION_LAUNCHES) !== null;
+  }
+  private publicationLaunchRows(): { identity: string; operation: string; proof: string }[] {
+    if (!this.hasPublicationLaunches()) return [];
+    return this.db.query<{ identity: string; operation: string; proof: string }, []>(`SELECT identity, operation, proof FROM ${PUBLICATION_LAUNCHES}`).all();
   }
   activeGateSlots(): ActiveGateSlot[] {
     if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'gate_slots'").get()) return [];
@@ -416,7 +585,7 @@ export class CpuAdmissionQueue {
     }).immediate();
   }
   check(key: string, pressureAllows: boolean, owner?: ProcessIdentity, consume = true, source?: CpuPrioritySource, requireLowPressure = false,
-    gateSlot?: GateSlot & { lastBeforeProbe: number | null }, urgentStage?: UrgentStageDecision): CpuQueueWait | null {
+    gate?: GateCheck, urgentStage?: UrgentStageDecision): CpuQueueWait | null {
     // Process probes and reads of the task database must not hold this
     // queue's writer. Re-read the rows under the lock and match observations
     // by their exact owner/binding and observed rank. Peers may poll or reorder
@@ -434,15 +603,21 @@ export class CpuAdmissionQueue {
       }
     };
     const sampledAt = this.now();
+    let sampledClock: LinuxGatePoll | null | undefined;
+    const preflightClock = () => sampledClock === undefined ? sampledClock = this.linuxClock() : sampledClock;
     const sampledTickets = new Map(this.db.query<Ticket, [string]>("SELECT * FROM tickets WHERE (source IS NOT NULL AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)) OR key = ?").all(key).map(row => [row.key, row]));
     for (const row of sampledTickets.values()) {
       const observed = owners.get(row.owner!);
       if (observed?.dead) continue;
       // The calling ticket returns from a hold and refreshes its binding below.
       if (row.key === key) { if (!source && row.source) rank(row.source); continue; }
-      const quiet = sampledAt - (row.polled ?? (row.owner === null ? sampledAt : row.since));
-      if ((quiet > this.unpolledMs || quiet > CPU_QUEUE_ABANDONED_MS)
-        && (row.owner === null || observed?.status === "unverified")) continue;
+      const wallQuiet = sampledAt - (row.polled ?? (row.owner === null ? sampledAt : row.since));
+      // Without a boot clock here, the poll's wall-clock age applies.
+      const quiet = boundedLinuxGateWaiter(row) && row.owner !== null && preflightClock()
+        ? linuxPollAge(row, preflightClock()) ?? 0 : wallQuiet;
+      const unverifiable = row.owner === null || observed?.status === "unverified";
+      if (quiet > this.unpolledMs && (unverifiable || boundedLinuxGateWaiter(row))
+        || quiet > CPU_QUEUE_ABANDONED_MS && unverifiable) continue;
       if (row.source) rank(row.source);
     }
     if (source) rank(JSON.stringify(source));
@@ -450,6 +625,8 @@ export class CpuAdmissionQueue {
     const decisions: string[] = [];
     const wait = this.db.transaction(() => {
       const now = this.now();
+      let committedClock: LinuxGatePoll | null | undefined;
+      const clock = () => committedClock === undefined ? committedClock = this.linuxClock() : committedClock;
       const activeSlots = this.activeGateSlots();
       const gateHolders = new Set(activeSlots.map(gate => gate.key));
       // A release that predates polls released these from a hold since the last check.
@@ -466,26 +643,45 @@ export class CpuAdmissionQueue {
         }
         // An owner recorded in another PID namespace, or one the kernel will
         // not describe, is never proven alive or dead here, so its polls stand
-        // for it as for an ownerless ticket. One the kernel shows alive keeps
-        // its place however long it waits.
-        if (status !== "unverified" || row.key === key) continue;
-        const quiet = now - (row.polled ?? row.since);
-        if (quiet > CPU_QUEUE_ABANDONED_MS) {
+        // for it as for an ownerless ticket. A stopped Linux gate wrapper can
+        // also be alive without making progress on its bounded wait.
+        if (row.key === key || status !== "unverified" && !boundedLinuxGateWaiter(row)) continue;
+        let quiet = now - (row.polled ?? row.since);
+        const sample = boundedLinuxGateWaiter(row) ? clock() : null;
+        if (sample) {
+          const age = linuxPollAge(row, sample);
+          // An older writer or a reboot gets one full interval from
+          // observation. Initialize it under the writer lock.
+          if (age === null) this.db.query("UPDATE tickets SET linux_poll = ? WHERE key = ?").run(linuxPollStamp(sample), row.key);
+          quiet = age ?? 0;
+        }
+        if (status === "unverified" && quiet > CPU_QUEUE_ABANDONED_MS) {
           this.cancel(row.key);
           decisions.push(`removed ${row.key}: its owner process ${identity.pid} cannot be verified from here and has not checked in for ${Math.round(quiet / 3_600_000)} h`);
         } else if (quiet > this.unpolledMs && !this.db.query("SELECT 1 FROM suspended WHERE key = ?").get(row.key)) {
           this.db.query("INSERT INTO suspended VALUES (?)").run(row.key);
           this.db.query("INSERT INTO unpolled VALUES (?)").run(row.key);
-          decisions.push(`passed over ${row.key}: its owner process ${identity.pid} cannot be verified from here and has not checked in for ${Math.round(quiet / 1_000)} s; its next check returns it to its place`);
+          const reason = status === "unverified" ? " cannot be verified from here and" : "";
+          decisions.push(`passed over ${row.key}: its owner process ${identity.pid}${reason} has not checked in for ${Math.round(quiet / 1_000)} s; its next check returns it to its place`);
         }
       }
+      if (gate?.publication && owner && !sampledTickets.has(key)) this.resumePublication(key, owner, gate.publication, now);
       // The insert is the poll: tickets_poll stamps an existing row with `now`.
       this.db.query("INSERT OR IGNORE INTO tickets (key, since, owner) VALUES (?, ?, ?)").run(key, now, owner ? JSON.stringify(owner) : null);
       this.db.query("DELETE FROM suspended WHERE key = ?").run(key);
       this.db.query("DELETE FROM stage_admissions WHERE key = ?").run(key);
       this.touch(key);
+      if (owner && requireLowPressure && process.platform === "linux" && key.startsWith(BOUNDED_GATE_PREFIX)) {
+        const sample = clock();
+        if (sample) this.db.query("UPDATE tickets SET linux_poll = ? WHERE key = ?").run(linuxPollStamp(sample), key);
+      }
       this.db.query("UPDATE tickets SET aging = 1 WHERE key = ? AND aging = 0").run(key);
       this.db.query("UPDATE tickets SET low_pressure = ? WHERE key = ? AND low_pressure IS NOT ?").run(requireLowPressure ? 1 : 0, key, requireLowPressure ? 1 : 0);
+      if (gate) {
+        const firstSlotOnly = Number(gate.firstSlotOnly === true);
+        this.db.query("UPDATE tickets SET gate_cap = ?, gate_first_slot_only = ? WHERE key = ? AND (gate_cap IS NOT ? OR gate_first_slot_only IS NOT ?)")
+          .run(gate.cap, firstSlotOnly, key, gate.cap, firstSlotOnly);
+      }
       if (source) {
         const binding = JSON.stringify(source);
         this.db.query("UPDATE tickets SET source = ? WHERE key = ? AND source IS NOT ?").run(binding, key, binding);
@@ -523,6 +719,13 @@ export class CpuAdmissionQueue {
         this.orderLegacyTicketsByPriority();
       }
       const ticket = this.db.query<Ticket, [string]>("SELECT * FROM tickets WHERE key = ?").get(key)!;
+      if (gate?.publication && owner && ticket.owner === JSON.stringify(owner)) {
+        // Save with registration. A later lock timeout can prevent every exit
+        // write, and a peer will reap the dead wrapper's runnable ticket.
+        this.db.query(`INSERT INTO deferred_publications (publication, since, fifo_seq, deferred)
+          VALUES (?, ?, ?, ?) ON CONFLICT(publication) DO UPDATE SET deferred = excluded.deferred
+          WHERE deferred_publications.fifo_seq = excluded.fifo_seq`).run(gate.publication, ticket.since, ticket.fifo_seq, now);
+      }
       const waitedMs = Math.max(0, now - ticket.since);
       const budget = Math.max(0, this.maxWaitMs - waitedMs);
       // Owned commands and ownerless starts share spacing, but only count
@@ -543,18 +746,25 @@ export class CpuAdmissionQueue {
       // older pressure-only shells, which cannot act on an expired hold.
       const passLegacyGates = key.startsWith(BOUNDED_GATE_PREFIX) && budget === 0;
       const gateFilter = passLegacyGates ? `AND (low_pressure = 0 OR key GLOB '${BOUNDED_GATE_PREFIX}*')` : "";
-      const counted = `${lane} AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*' ${gateFilter} AND (${agedClass} < ? OR (${agedClass} = ? AND fifo_seq <= ?)) AND (? = 0 OR low_pressure = 0 OR key = ?) AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)`;
-      const args: [number, number, number, number, number, number, number, number, string] = [now, this.maxWaitMs, effectiveClass, now, this.maxWaitMs, effectiveClass, ticket.fifo_seq, passesLowPressure, key];
+      const last = this.lastAdmission();
+      const slotObservationChanged = gate !== undefined && gate.lastBeforeProbe !== last;
+      // A waiter with a full cap keeps its ticket and is counted again as soon
+      // as capacity returns. Equal-cap peers always keep their existing order.
+      const fullThrough = gate && !slotObservationChanged ? Math.min(gate.occupiedSlots ?? 0, gate.cap - 1) : 0;
+      // A first-slot reservation still keeps its full lifetime cap. Skip its
+      // ticket only with a fresh observation of slot one busy and room elsewhere.
+      const skipFirstSlotOnly = gate?.occupiedSlots !== undefined && !slotObservationChanged && !gate.firstSlotOnly && gate.firstSlotBusy === true;
+      const counted = `${lane} AND key NOT GLOB '${ACTIVE_GATE_PREFIX}*' ${gateFilter} AND (gate_cap IS NULL OR gate_cap > ?) AND (? = 0 OR gate_first_slot_only = 0) AND (${agedClass} < ? OR (${agedClass} = ? AND fifo_seq <= ?)) AND (? = 0 OR low_pressure = 0 OR key = ?) AND key NOT IN (SELECT key FROM suspended) AND key NOT IN (SELECT key FROM stage_admissions)`;
+      const args: [number, number, number, number, number, number, number, number, number, number, string] =
+        [fullThrough, Number(skipFirstSlotOnly), now, this.maxWaitMs, effectiveClass, now, this.maxWaitMs, effectiveClass, ticket.fifo_seq, passesLowPressure, key];
       const ahead = this.db.query<{ n: number }, typeof args>(`SELECT COUNT(*) AS n FROM tickets WHERE ${counted}`).get(...args)!;
       const head = this.db.query<{ since: number }, [...typeof args, number, number]>(`SELECT since FROM tickets WHERE ${counted} ORDER BY ${agedClass}, fifo_seq LIMIT 1`).get(...args, now, this.maxWaitMs)!;
       const position = ahead.n;
-      const last = this.lastAdmission();
       const spacing = last === null ? 0 : Math.max(0, last + this.spacingMs - now);
       // The durable wait bound lifts the pressure hold in both lanes.
       // Readiness and claim still require the same queue position and spacing.
-      const slotObservationChanged = gateSlot !== undefined && gateSlot.lastBeforeProbe !== last;
-      const portableSlots = gateSlot?.slot === null ? activeSlots.filter(gate => gate.slot === null) : [];
-      const portableFull = gateSlot?.slot === null && portableSlots.length >= Math.min(gateSlot.cap, ...portableSlots.map(gate => gate.cap));
+      const portableSlots = gate?.slot === null ? activeSlots.filter(active => active.slot === null) : [];
+      const portableFull = gate?.slot === null && portableSlots.length >= Math.min(gate.cap, ...portableSlots.map(active => active.cap));
       const ready = !observationChanged && !slotObservationChanged && !portableFull && position === 1 && spacing === 0;
       const evidence = urgentStage?.evidence;
       const canStartUrgently = ready && !pressureAllows && budget > 0 && consume && evidence?.hasCapacity === true
@@ -568,15 +778,19 @@ export class CpuAdmissionQueue {
           // recoverable admission until their own start checkpoint is read.
           if (!owner && (key.startsWith("stage:") || key.startsWith("workflow:"))) {
             this.db.query("INSERT OR IGNORE INTO stage_admissions VALUES (?)").run(key);
-          } else this.cancel(key);
-          if (gateSlot && owner) {
+          } else {
+            this.cancel(key);
+            // Slotless claims from older wrappers also consume the ticket.
+            if (owner) this.db.query("DELETE FROM deferred_publications WHERE fifo_seq = ?").run(ticket.fifo_seq);
+          }
+          if (gate?.slot !== undefined && owner) {
             // Earlier legacy claims are covered by the probe and last check.
             // A later legacy claim sees this head until the owner exits. Its
             // negative FIFO sequence keeps it ahead even when peers age to 0.
             this.db.query(`INSERT INTO tickets (key, since, owner, priority, low_pressure, fifo_seq)
               VALUES (?, ?, ?, -1, 1, -(SELECT next FROM ticket_order WHERE id = 1))`)
               .run(`${ACTIVE_GATE_PREFIX}${key}`, now, JSON.stringify(owner));
-            this.recordGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, gateSlot);
+            this.recordGateSlot(`${ACTIVE_GATE_PREFIX}${key}`, { slot: gate.slot, cap: gate.cap });
             this.db.exec("UPDATE ticket_order SET next = next + 1 WHERE id = 1");
           }
           this.db.query("UPDATE admission SET last = ? WHERE id = 1").run(now);

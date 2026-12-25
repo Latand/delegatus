@@ -162,6 +162,24 @@ For CLI-combined independent writes, result membership proves consumption. For t
 
 An interrupted/error result establishes only what the observed CLI contract actually acknowledges. The implementation acceptance must distinguish consumed, attempted and cancelled inputs. No blanket confirmation of every written input is allowed. Inputs absent from its authoritative evidence remain unconfirmed.
 
+### Arrival before the result
+
+A result names its inputs only when the turn ends, and one tool call can run for longer than any fixed budget. Receipts therefore also settle from the recipient transcript, as soon as it shows that the CLI read the input (`src/lib/runtime/claudeTranscriptArrival.ts`). One of three records proves an arrival:
+
+- a prompt-mode `queued_command` attachment whose `source_uuid` is the input UUID;
+- a `queue-operation` `remove` record with reason `absorbed_mid_turn` whose `commandUuid` is the input UUID;
+- a user record that opens a turn under the input UUID, or names it in `mergedSendUuids`.
+
+The record must belong to the same session and hold exactly the content that was handed over. The UUID is generated for one write, so a record proves one send and two sends of the same words need two records. An `enqueue` record, a removal for any other reason, a task notification and the same text under another UUID prove nothing.
+
+This proof settles the receipt and nothing else. Turn ownership, the outstanding inputs and their capacity still wait for the validated result, so `delivered` in the ledger is not set by it. The stdout replay echo is still no proof; it only brings the next transcript check forward.
+
+The broker checks the transcript while such an input waits. An unchanged file costs one stat, and a changed file is read backward from its end to the previous check, or to the hand-over. After proof the operation leaves the outbox, which ends the periodic queue kicks for it.
+
+The wait is bounded by the ten-minute settlement window. The window renews while the turn the input was written behind still runs, because the input can still be read at the next tool boundary; the queue already renews its `turn-boundary` deadline on the same condition. A turn whose own input was never seen to arrive is not known to run and extends nothing. When that turn has ended, one last window remains. Then the send settles as uncertain, as before, and its text is never written again. A turn that itself hangs is a matter for the turn-silence checks.
+
+The queue's last look before it records an unanswered send as uncertain, the receipt read after a restart (`confirmedSend.ts`) and the seat's unconfirmed count (`seatDeliveryReconciliation.ts`) use the same rule. For a send without a persisted input UUID the seat count compares the exact text recorded after the send was admitted. Each record then proves one send, and sends already known as delivered take their records first.
+
 ## Turn ownership and admission
 
 Replace the assumption that each queued input owns one terminal result with an ordered set of written inputs plus one current CLI batch. The original turn reference remains stable for that batch. New input does not mint another running turn just because it was written or echoed.
@@ -231,6 +249,14 @@ For a replacement queue executor or a Viewer transport restart with a surviving 
 The inspected main releases a Claude stdio host during Viewer demotion: `releaseStructuredDeliveryHostsForDemotion`, `handOverHostForDemotion`, broker `releaseAndReap` and `finishRelease`. A Viewer restart therefore cannot be described as universally preserving the same native process. Before adoption, respect the existing writer claim and release fence, recorded process start identity and complete captured process tree. A leader exit alone does not prove all writers or inherited pipes ended. Use the existing owned release/reap proof and process-identity checks, including refusal when the tree cannot be captured. Preserve any owed continuation separately from an original message receipt; a continuation is no evidence that the original input arrived.
 
 After host death, reopen the existing journal and ledger and resume only through the supported adoption path. Preserve original input IDs and image references. New unactuated entries may proceed after a safe boundary. A possibly written entry without exact evidence remains unconfirmed and fenced. No automatic replay under a fresh operation ID is part of recovery.
+
+### Unanswered API requests
+
+`agent_activity` reports `claude_api_request_stalled` when a stable Claude tail still ends at a timestamped API request after the existing stall interval, ten minutes by default. The compact and full answers carry `apiRequestAt` and measure `stalledForMs` from that request. Newer streamed activity supersedes the request-only tail. Provider retry, operator attention and known tool work retain their own activity states.
+
+An exact native terminal receipt also closes the request for the current writer. It must match the canonical prompt preceding the request and the registered process. Activity can report the proven idle turn, and resume reuses the broker without requesting a replacement. Recovery repeats the receipt check before signalling, including after survivor capture.
+
+Explicit resume can replace the owned Claude process after verifying the same generation, request, process and captured tree through the existing termination path. Live termination requires the Linux process-tree proof used by host retirement. On adoption, an exact canonical prompt can confirm a dead writer's idle-origin native input under its original receipt. The saved UUID, session, payload digest and request ordering all have to agree. A queued-origin echo or an unresolved input keeps its fence. When arrival is proven and the original turn still lacks a terminal result, resume reports `held` with `claude-delivery-unresolved` across retries and adoption. Independent follow-ups can drain under their existing operations.
 
 ## Parallel changes and implementation base
 

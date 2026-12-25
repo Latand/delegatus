@@ -5,6 +5,7 @@ import path from "node:path";
 import { QUIET_DIAGNOSTICS_ENV } from "@/lib/startupDiagnostics";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { discardUnsupportedApiCredentials } from "@/lib/environmentIsolation";
+import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
 import { STATE_OWNER_ENV, underOperatorRoot } from "@/lib/stateOwnership";
 
 import { LEGACY_APP_DIR } from "../../../bin/appDir.mjs";
@@ -89,6 +90,10 @@ export function withAgentConfigSandbox(
   home?: string,
 ): NodeJS.ProcessEnv {
   Object.assign(env, agentPublicationIdentityEnv(source));
+  const cacheDefaults = packageCacheDefaults(source);
+  for (const name of PACKAGE_CACHE_KEYS) {
+    env[name] = source[name] || env[name] || cacheDefaults[name];
+  }
   discardUnsupportedApiCredentials(env);
   const realConfigRoot = configRootFor(source);
   const root = agentConfigSandboxRoot(source, home);

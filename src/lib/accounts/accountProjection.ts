@@ -1,6 +1,6 @@
 import { modelTierWindows } from "@/lib/types";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining, quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 
 /**
  * The per-account block `GET /api/accounts` sends for one durable quota
@@ -13,7 +13,7 @@ import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migrat
 export function currentObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   if (!observation) return false;
   const observedAge = now - Date.parse(observation.observedAt);
-  const authAge = now - Date.parse(observation.authCheckedAt);
+  const authAge = now - Date.parse(observation.authCheckedAt ?? "");
   return Number.isFinite(observedAge) && Number.isFinite(authAge)
     && observedAge >= 0 && authAge >= 0
     && observedAge <= AUTO_BALANCE_FRESH_MS && authAge <= AUTO_BALANCE_FRESH_MS;
@@ -21,12 +21,20 @@ export function currentObservation(observation: DurableQuotaObservation | undefi
 
 export function currentLiveObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   return (observation?.provenance.source === "live"
-    || (observation?.engine === "copilot" && observation.provenance.source === "transcript"))
-    && currentObservation(observation, now);
+    || ((observation?.engine === "copilot" || observation?.engine === "antigravity") && observation.provenance.source === "transcript"))
+    && currentObservation(observation, now)
+    && (observation.engine !== "codex" || codexWindowsAreLive(observation.limits, Date.parse(observation.observedAt), now));
 }
 
 export function liveFreshObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   return observation?.authenticated === true && currentLiveObservation(observation, now);
+}
+
+export function freshQuotaObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
+  if (!observation || !liveFreshObservation(observation, now)) return false;
+  const { limits } = observation;
+  return ![limits?.session, limits?.weekly, ...modelTierWindows(limits)]
+    .some(window => quotaWindowExpired(window, now, Date.parse(observation.observedAt)));
 }
 
 export type AccountAuthState = "authenticated" | "signed_out" | "unknown" | "error";
@@ -50,10 +58,19 @@ export interface AccountObservationProjection {
 
 export function accountProjection(observation: DurableQuotaObservation | undefined, authPresent: boolean, now: number): AccountObservationProjection {
   const eligible = liveFreshObservation(observation, now);
+  const limitsFresh = freshQuotaObservation(observation, now);
   const authCurrent = currentObservation(observation, now);
   const reauthenticationRequired = authCurrent && observation?.provenance.reason === "oauth-reauthentication-required";
   let authState: AccountAuthState = "unknown";
-  if (eligible) authState = "authenticated";
+  if (observation?.engine === "codex") {
+    const authAge = now - Date.parse(observation.authCheckedAt ?? "");
+    if (!authPresent) authState = "signed_out";
+    else if (authAge >= 0 && authAge <= AUTO_BALANCE_FRESH_MS && observation.authenticated !== null) {
+      if (observation.authenticated) authState = "authenticated";
+      else if (codexSignOutConfirmed(observation)) authState = "signed_out";
+      else if (authCurrent) authState = "error";
+    }
+  } else if (eligible) authState = "authenticated";
   else if (!authPresent || reauthenticationRequired) authState = "signed_out";
   else if (authCurrent && observation?.authenticated === false) {
     authState = observation.provenance.source === "live" ? "signed_out" : "error";
@@ -65,7 +82,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: Date.parse(observation.observedAt),
-    authCheckedAt: Date.parse(observation.authCheckedAt),
+    authCheckedAt: Date.parse(observation.authCheckedAt ?? ""),
   }, now) : null;
   const creditTime = observation?.limits?.credits?.observedAt;
   return {
@@ -82,7 +99,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
       checkedAt: observation?.authCheckedAt ?? null,
     },
     limits: {
-      state: eligible ? "fresh" : observation?.limits ? "stale" : "unavailable",
+      state: limitsFresh ? "fresh" : observation?.limits ? "stale" : "unavailable",
       session: observation?.limits?.session ?? null,
       weekly: observation?.limits?.weekly ?? null,
       tiers: modelTierWindows(observation?.limits),
@@ -92,6 +109,6 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     // No client parses this block any more — every capacity chip is reconciled
     // from the window rows above. Dropping it from the wire is a route change
     // this lane is scoped away from (issue #1018 follow-up).
-    effective: effective ? { ...effective, freshness: eligible ? "fresh" : "stale" } : null,
+    effective: effective ? { ...effective, freshness: limitsFresh ? "fresh" : "stale" } : null,
   };
 }

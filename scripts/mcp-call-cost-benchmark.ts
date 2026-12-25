@@ -326,7 +326,6 @@ const {GET:conversationsGET}=await import('@/app/api/conversations/route');
 const memoryRoutes=await import('@/app/api/search/memory/route');
 const transcriptRoutes=await import('@/app/api/search/transcripts/route');
 const {createAttentionRequest}=await import('@/lib/attention/store');
-const {awaitAttentionArrival,answerAttentionRequest}=await import('@/lib/attention/service');
 const restoreTick=registerPipelineTick(async()=>{});
 const at='2026-10-02T00:00:00.000Z',sha='a'.repeat(40),project='audit-project';
 const transcripts=path.join(process.env.LLV_CODEX_HOME!,'sessions','2026','10','02');fs.mkdirSync(transcripts,{recursive:true});
@@ -422,11 +421,9 @@ try{
  for(let i=0;i<5;i++)await call('create_pipeline',{task:'Audit admission fixture '+i,spec:'Acceptance statement. '.repeat(100),src:transcript,repoDir:process.env.COST_REPO,autoStart:false,stages:[{id:'build',kind:'run',prompt:'Audit only',next:null}]},'draft-admission');
  for(let i=0;i<2;i++){
   const target={kind:'point',project,x:0,y:0};
-  const created=createAttentionRequest({rootId:'audit-root',origin:'root-agent',target,frameAtCreation:{project,rect:{x:0,y:0,w:400,h:600},boardRevision:null},intent:'show',reason:'Audit arrival',directedAt:'audit-device',directedAtSession:'audit-view'} as any);
+  const created=createAttentionRequest({rootId:'audit-root',origin:'root-agent',target,frameAtCreation:{project,rect:{x:0,y:0,w:400,h:600},boardRevision:null},intent:'show',reason:'Audit notice',offeredTo:[],delivery:'notice'} as any);
   (domain as any).authorizedSeats=()=>[];(domain as any).findAttentionByOperation=()=>created.request;
-  (domain as any).awaitAttentionArrival=(id:any,options:any)=>awaitAttentionArrival(id,options);
-  const timer=setTimeout(()=>answerAttentionRequest(created.request.id,{kind:'arrive',deviceId:'audit-device',returnPoint:{deviceId:'audit-device',mode:'scheme',camera:{x:0,y:0,zoom:1},focusedPath:null,capturedAt:new Date().toISOString()},resolution:'exact'} as any),1200);
-  try{await call('request_attention',{target,reason:'Audit arrival'},'browser-arrival1200');}finally{clearTimeout(timer);}
+  await call('request_attention',{target,reason:'Audit notice'},'attention-notice');
  }
  const groups=new Map<string,any[]>();for(const m of measurements){const k=m.tool+'/'+m.scenario;if(!groups.has(k))groups.set(k,[]);groups.get(k)!.push(m);}
  const q=(a:number[],p:number)=>a.toSorted((x,y)=>x-y)[Math.max(0,Math.ceil(a.length*p)-1)];

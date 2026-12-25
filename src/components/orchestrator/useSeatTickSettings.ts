@@ -31,7 +31,7 @@ export interface SeatTickChange {
   /** Turbo (docs/design/turbo-mode.md): saved on its own, at once, never with the panel's Save. */
   turbo?: Record<string, unknown>;
   release?: { enabled?: boolean; askBeforePublish?: boolean; minChanges?: number | string | null; minGapHours?: number | string | null; hold?: string | null };
-  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null };
+  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; maxAgeHours?: number | string | null };
   enabled?: boolean;
   /**
    * Minutes, or `null` for the default — and a `string` for an entry that is
@@ -45,6 +45,8 @@ export interface SeatTickChange {
   clearUnknownInstructions?: boolean;
   replaceOtherInstructions?: boolean;
   removeSeatNotes?: SeatNoteRemoval[];
+  /** Orders to end, by id (docs/design/operator-decisions-table.md §3.9). */
+  strikeOrders?: string[];
   untilMinutes?: number | null;
   /**
    * The board maintenance timer (#2162). `intervalHours` follows the same
@@ -235,7 +237,9 @@ function optimistic(answer: SeatTickSettingsAnswer, change: SeatTickChange): Sea
     ...(answer.autoRotate && change.autoRotate ? { autoRotate: { ...answer.autoRotate,
       ...(change.autoRotate.enabled !== undefined ? { enabled: change.autoRotate.enabled } : {}),
       ...(typeof change.autoRotate.thresholdPercent === "number" ? { thresholdPercent: change.autoRotate.thresholdPercent } : {}),
-      ...(change.autoRotate.thresholdPercent === null ? { thresholdPercent: answer.autoRotate.defaultPercent } : {}) } } : {}),
+      ...(change.autoRotate.thresholdPercent === null ? { thresholdPercent: answer.autoRotate.defaultPercent } : {}),
+      ...(typeof change.autoRotate.maxAgeHours === "number" ? { maxAgeHours: change.autoRotate.maxAgeHours } : {}),
+      ...(change.autoRotate.maxAgeHours === null ? { maxAgeHours: answer.autoRotate.defaultAgeHours ?? 6 } : {}) } } : {}),
     settings,
     effective: {
       ...answer.effective,
@@ -247,8 +251,26 @@ function optimistic(answer: SeatTickSettingsAnswer, change: SeatTickChange): Sea
   };
 }
 
-export function useSeatTickSettings(project: string, enabled: boolean, view: "panel" | "summary" = "panel"): SeatTickSettingsRead {
+/** The newer of two readings of one project, by the moment the server made them. */
+function newest(first: SeatTickSettingsAnswer | null, second: SeatTickSettingsAnswer | null): SeatTickSettingsAnswer | null {
+  if (!first || !second) return first ?? second;
+  return Date.parse(second.at) > Date.parse(first.at) ? second : first;
+}
+
+/**
+ * `carried` is a summary the caller already holds, which arrived with a read it
+ * makes anyway (the Legatus screen's one read). While it is given, this hook
+ * neither reads nor polls for itself: the caller's read is the refresh, so a
+ * screen of thirty cards makes no request per card. The newer of the carried
+ * reading and this tab's own (a save's read-back) is the one shown, so a card
+ * shows its saved value at once and the next screen read, being newer, takes
+ * over. Writes go through the route as they always did.
+ */
+export function useSeatTickSettings(project: string, enabled: boolean, view: "panel" | "summary" = "panel", carried: SeatTickSettingsAnswer | null = null): SeatTickSettingsRead {
   const key = `${project}:${view}`;
+  const carriedNow = view === "summary" && carried?.project === project && carried.view === "summary" ? carried : null;
+  const carriedRef = useRef(carriedNow);
+  useEffect(() => { carriedRef.current = carriedNow; }, [carriedNow]);
   const [stored, setStored] = useState<{ project: string; answer: SeatTickSettingsAnswer } | null>(
     () => {
       const cached = keptReading(key);
@@ -278,14 +300,15 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
   /* For the save paths, which run outside render and read the newest answer. */
   const kept = useCallback((): SeatTickSettingsAnswer | null => {
     const cached = readings.get(key) ?? null;
-    return cached && cached === own.current ? cached : keptReading(key);
+    return newest(cached && cached === own.current ? cached : keptReading(key), carriedRef.current);
   }, [key]);
 
   /* Answers carry the project they answered for, so a project switch drops the
      previous project's reading HERE, in render — never a frame of another
      project's schedule under this project's name. */
   const cachedNow = readings.get(key) ?? null;
-  const current = readings.has(key) ? (cachedNow && cachedNow === ownShown ? cachedNow : keptReading(key)) : (stored && stored.project === key ? stored.answer : null);
+  const held = readings.has(key) ? (cachedNow && cachedNow === ownShown ? cachedNow : keptReading(key)) : (stored && stored.project === key ? stored.answer : null);
+  const current = newest(held, carriedNow);
   const shown = pending && pending.project === key ? pending.answer : current;
 
   const settle = useCallback((target: string, answer: SeatTickSettingsAnswer) => {
@@ -310,8 +333,19 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
     }
   }, [project, view, settle]);
 
+  /* The carried reading is also this tab's cached one, as a read of its own would
+     leave it, so the panel's overtaken-record rule sees it. */
   useEffect(() => {
-    if (!enabled) return;
+    if (carriedNow && newest(readings.get(key) ?? null, carriedNow) === carriedNow) {
+      readings.delete(key);
+      readings.set(key, carriedNow);
+      while (readings.size > 64) readings.delete(readings.keys().next().value!);
+    }
+  }, [key, carriedNow]);
+
+  const reads = enabled && carriedNow === null;
+  useEffect(() => {
+    if (!reads) return;
     const controller = new AbortController();
     const load = () => {
       void fetchSeatTickSettings(project, controller.signal, view)
@@ -328,7 +362,7 @@ export function useSeatTickSettings(project: string, enabled: boolean, view: "pa
       controller.abort();
       setOwn(null);
     };
-  }, [project, enabled, view, settle, setOwn]);
+  }, [project, reads, view, settle, setOwn]);
 
   const write = useCallback(async (change: SeatTickChange): Promise<boolean> => {
     inFlight.current = true;

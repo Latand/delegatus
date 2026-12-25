@@ -18,9 +18,11 @@ import type { McpToolArgs, McpToolName } from "./server";
  *    (`@/lib/bridge/types`), so a non-orchestrator report is visibly attributed
  *    and can never impersonate the manager's voice. That happens in the
  *    binding, from the same identity resolved here.
- *  - DEPLOY EXECUTION. Only the designated orchestrator seat executes
- *    `deploy_exact_sha`; that authority is derived and refused in the deploy
- *    binding itself, from the same server-attributed identity chain.
+ *  - DEPLOY EXECUTION. The designated orchestrator seat, or a deployer launch
+ *    holding a live deploy grant for the approved SHA
+ *    (docs/design/deployer-deploy-grant.md), executes `deploy_exact_sha`; that
+ *    authority is derived and refused in the deploy binding itself, from the
+ *    same server-attributed identity chain.
  *  - BOARD ARCHIVING. `conversation_action archive|unarchive` is admitted only
  *    for the operator root and a durably designated orchestrator seat. The
  *    action retains conversation_action's existing cross-project reach.
@@ -141,18 +143,17 @@ export function permitMcpTool(
 }
 
 /**
- * Who may move the operator's screen (#873 review, finding 1).
+ * Who may ask for the operator's attention (#873 review, finding 1).
  *
- * `request_attention` navigates the operator's one active view the moment it
- * is called — there is no confirmation surface left to stand between a caller
- * and the camera. That is an OPERATION contract in the B+ sense (like deploy
+ * `request_attention` puts a notice in front of the operator the moment it is
+ * called; it never moves their view. That is an OPERATION contract in the B+ sense (like deploy
  * execution above), not a tool-availability gate: the tool stays on every
  * session's surface, and the binding itself refuses executions the durable
  * identity does not entitle.
  *
  * Entitled: the operator's own root/gateway session, and the validated
  * designated orchestrator seat for the project the target lives in. Refused,
- * with nothing written and nothing moved: unidentified callers, ordinary
+ * with nothing written and nothing shown: unidentified callers, ordinary
  * workers, and an orchestrator whose seat names a DIFFERENT project than the
  * target (cross-project). Revoked, superseded and unknown identities never
  * appear in the validated seat list at all (`@/lib/orchestrator/authority`
@@ -179,7 +180,7 @@ export function permitAttentionHandoff(
     return {
       allowed: false,
       refusedAs: "unidentified",
-      error: "request_attention moves the operator's screen, and no durable evidence names this caller; only the root session or the designated orchestrator may direct it",
+      error: "request_attention puts a notice in front of the operator, and no durable evidence names this caller; only the root session or the designated orchestrator may raise one",
     };
   }
   const held = seats.filter((seat) => seat.conversationId === authority.conversationId);
@@ -187,7 +188,7 @@ export function permitAttentionHandoff(
     return {
       allowed: false,
       refusedAs: "worker",
-      error: "request_attention moves the operator's screen; a worker session may not direct it — signal the orchestrator or the root session instead",
+      error: "request_attention puts a notice in front of the operator; a worker session may not raise one — signal the orchestrator or the root session instead",
     };
   }
   /* A seat with no recorded project is the legacy single-instance designation:

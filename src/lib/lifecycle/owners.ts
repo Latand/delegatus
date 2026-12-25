@@ -13,7 +13,7 @@
    for R6b, this Viewer's own identity and the session keys it holds a host for. */
 import { identityAlive, type LivenessProbe } from "@/lib/agent/accountLiveness";
 import type { AgentRegistryEntry, RegistryFile, SpawnReceipt } from "@/lib/agent/registry";
-import { resolveConversationAlias, structuredClaimIdentity } from "@/lib/agent/registry";
+import { launchSetupIdentities, resolveConversationAlias, structuredClaimIdentity } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { registryRowProjection } from "@/lib/agent/sqliteRegistryStore";
 import type { Flow, Round } from "@/lib/flows/types";
@@ -103,7 +103,10 @@ export function registryHostEvidence(
 ): { state: "alive" | "gone" | "unknown"; kind: "structured" | "none"; pid: number | null } {
   if (!entry) return { state: "unknown", kind: "none", pid: null };
   const { owners, ownerless } = entryOwners(entry, probe);
-  const live = owners.find(owner => ownerProcessAlive(owner, probe));
+  // Setup retains cleanup custody even after an engine exits. A Viewer
+  // holding that fence cannot serve as the terminal row's delivery host.
+  const terminal = entry.status === "dead" || entry.status === "unhosted";
+  const live = owners.find(owner => (!terminal || owner.role !== "setup") && ownerProcessAlive(owner, probe));
   if (live) return { state: "alive", kind: "structured", pid: live.pid };
   const recorded = owners[0];
   if (recorded) return { state: "gone", kind: "structured", pid: recorded.pid };
@@ -172,12 +175,12 @@ const entryPath = {
 };
 
 const receiptOwnership = {
-  id: "owner-census.receipt.v1",
+  id: "owner-census.receipt.v2",
   collection: "receipts" as const,
   project: (row: SpawnReceipt) => ({
     launchId: row.launchId, conversationId: row.conversationId, engine: row.engine,
     key: row.key, artifactPath: row.artifactPath, cwd: row.cwd, state: row.state,
-    admissionOwner: row.admissionOwner, queuedPinnedSpawn: Boolean(row.queuedPinnedSpawn),
+    setupIdentities: launchSetupIdentities(row), queuedPinnedSpawn: Boolean(row.queuedPinnedSpawn),
     agent: row.verifiedHost?.agent, panePid: row.pane?.panePid,
   }),
 };
@@ -304,10 +307,10 @@ function collectOwners(registry: CensusRegistry, flows: readonly Flow[], probe: 
       binding: canonical(registry, receipt.conversationId), engine: receipt.engine, cwd: receipt.cwd,
     };
     const kind = "structured" as const;
-    if (open && usable(receipt.admissionOwner)) {
-      const admission = receipt.admissionOwner;
+    if (receipt.setupIdentities.length) {
+      const admission = receipt.setupIdentities[0]!;
       owners.push({ ...base, id: `admission:${receipt.launchId}:${admission.pid}:${admission.startIdentity}`, role: "setup", kind,
-        pid: admission.pid, identities: [admission] });
+        pid: admission.pid, identities: receipt.setupIdentities });
     } else if (open && !receipt.queuedPinnedSpawn) {
       /* A launch queued for account capacity has released its admission and
          started nothing, so it holds nothing (R2). */

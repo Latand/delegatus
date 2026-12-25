@@ -315,8 +315,14 @@ A completed lane is **eligible** when all of these hold:
    - the operator **accepted** it (`skip-stage` on it, or `accept-head`).
      `accept-head` arrives in S2, and S3 is built after S2 (§8), so the
      runner reads a record that already exists;
-3. at least one review stage exists. A lane with no review (a design stage
-   alone, a one-shot build) never merges on its own.
+3. if the graph declares a review gate, at least one review stage ran. An
+   ordinary completed lane whose graph has no review gate can queue its PR
+   under the same project setting, automatically or through `retry-merge`.
+   A read-only architect stage with declared outputs, no fail edge and no
+   captured review SHA counts as a design producer. When its revision is
+   published, the queue starts the base update from that revision.
+   Refresh lanes, proactive lanes and Git-only landing retain their review
+   requirements.
 
 Then the PR must be green (§4.3). A lane in `needs_review` or `needs_decision`
 has not completed, so it is never eligible.
@@ -442,13 +448,13 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    (`docs/design/merge-queue-refresh-capacity.md` §5) the runner updates a PR
    in the lane's own repository and branch, whose finished lane still owns the
    delivery, by itself: `git merge-tree` of the base tip into the PR head,
-   `git commit-tree` under the machine identity with dates pinned to the
+   `git commit-tree` under the owner's GitHub noreply identity with dates pinned to the
    recorded request, the exact commit recorded in `merge.updates[]` before a
    fast-forward push, then the required checks on that head and the merge. One
    such update runs per repository and base tip. A textual conflict, a fork, a
    proactive lane, or a lane without a checkout starts the same owned,
    visible refresh pipeline used for conflicts. It merges the forge's saved
-   base into the delivery branch locally, under the enforced machine identity,
+   base into the delivery branch locally under the owner's GitHub noreply identity,
    then runs resolution review and publication checks. GitHub update-branch is
    forbidden: its merge identity can fail the privacy gate. The original leaves
    the repository queue while the successor runs. The successor waits for its
@@ -473,23 +479,25 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    at most one merge per repository, and a PR keeps its own check-settle clock.
 6. **Merged elsewhere**: when the forge sweep or a read sees the PR `MERGED`,
    whoever merged it, the record becomes `merged` with `by: "outside"`.
-   Since 2026-10-15, a closed PR also qualifies through the batch merger's
-   `Landed on main as <sha> through #N` receipt from a repository collaborator.
+   For a closed PR the watcher first reads the merger's retained run record.
+   A merged member must match the repository, PR number, head and base.
+   When the record is unavailable, the repository owner's
+   `Landed on main as <sha> through #N` comment can supply the landing SHA.
    The watcher verifies that the named batch merged into the PR's base, the
    landing SHA is an ancestor of its merge commit, and that commit remains
-   reachable from the base. It replays the reviewed PR head onto the landing's
-   parent using their shared history and requires the resulting tree to equal
-   the landing tree. This preserves the changed occurrence within each file
-   while allowing nearby edits and shifted line positions from a clean rebase.
-   It then reverse-merges the landing from the current base tree. The resulting
-   diff must reverse the entire patch: a full or partial revert, an older
-   head's receipt, or another lane's SHA keeps the stop. Whitespace, paths,
-   modes and binary payloads participate in verification. The base tip is pinned
-   during verification and read again before accepting it; a moving base waits
-   for another read.
+   reachable from the base. A local member row binds the original head to its
+   individual landing commit. For a reviewed lane using a comment, the watcher
+   also replays the reviewed patch onto the landing's parent and checks the
+   resulting tree at the landing commit. This preserves the changed occurrence
+   within each file while allowing nearby edits and shifted line positions.
+   A later edit or revert on the base preserves the historical landing.
+   The watcher pins the base tip during verification and reads it again before
+   accepting the result.
    Git reads and object fetches leave the checkout, index and refs untouched.
    It records the individual landing SHA. Existing
-   closed-PR stops are rechecked once per minute; a missing or unproved receipt
+   closed-PR stops are rechecked at most two per sweep, oldest due first.
+   A sweep also performs at most two initial PR reads across repositories. Each
+   recheck schedules the next read at least a minute later. A missing or unproved receipt
    keeps the stop. Queued and stopped lanes both admit the narrowly proved PR
    head preceding a terminal read-only stage's local declared-output commit,
    using the same evidence as an open PR. A failed read never proves a landing.
@@ -750,7 +758,7 @@ starts. S2 needs S1's engine; S3 edits the same components as S2 and reads the
   orchestrator needs to pause merges during an incident.
 - **A per-pipeline merge override** ("never merge this one"). `stop-after-fix`
   and `accept-head` already give the operator a look before merge where they
-  asked for one, and a lane with no review stage never merges.
+  asked for one.
 - **A "Fix these findings" button on a parked card.** With the default changed,
   the lanes that still park are the ones whose creator chose it, and the issue
   names only the two buttons.

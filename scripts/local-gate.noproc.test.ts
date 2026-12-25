@@ -104,6 +104,62 @@ test("without /proc a stopped step's root and helper are proven gone through sig
   expect((error as Error).message).toMatch(/"touched tests" was still running after \d+ s and was stopped; nothing was judged$/);
   for (const pid of pids) expect(await gone(pid), String(pid)).toBeTrue();
 }, 30_000);
+test.each(["single", "nested"])("without /proc cancellation finds a %s step token after an argv lookalike", async mode => {
+  const dir = real.mkdtempSync(path.join(tmpdir(), "gate-noproc-token-")); roots.push(dir);
+  const tokenFile = path.join(dir, "token");
+  const cancel = new AbortController();
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  delete env.LLV_GATE_STEP;
+  const pending = runSteps("pre-push", [{ name: "touched tests", command: [] }], {
+    root: dir, deadline: null, logDir: dir, say: () => {}, cancel: cancel.signal,
+    prepare: () => ({ env, command: [
+      "bash", "-c", 'printf "%s" "$LLV_GATE_STEP" > "$1.tmp"; mv "$1.tmp" "$1"; exec sleep 60', "step", tokenFile,
+    ] }),
+  }).then(() => null, (caught: unknown) => caught);
+  try {
+    const readyBy = Date.now() + 5_000;
+    while (!real.existsSync(tokenFile) && Date.now() < readyBy) await Bun.sleep(10);
+    const inherited = real.readFileSync(tokenFile, "utf8");
+    const binding = mode === "nested" ? `${inherited},nested-fixture` : inherited;
+    const decoy = "LLV_GATE_STEP=argv-fixture";
+    const spawnOutsideTree = (token: string, ...args: string[]) => Bun.spawn(["sh", "-c", "read -r ignored", decoy, ...args], {
+      env: { ...env, LLV_GATE_STEP: token }, stdio: ["pipe", "ignore", "ignore"],
+    });
+    const helper = spawnOutsideTree(binding);
+    const peer = spawnOutsideTree(`${inherited}-different`);
+    const exact = `LLV_GATE_STEP=${inherited}`;
+    const argvPeer = spawnOutsideTree("unrelated", exact);
+    // ps flattens spaces in values too. Two apparent environment bindings
+    // cannot identify an owner, regardless of which one comes first.
+    const ambiguous = Bun.spawn(["sh", "-c", "read -r ignored"], {
+      env: { ...env, LLV_GATE_STEP: "unrelated", NOTE: `text ${exact}` }, stdio: ["pipe", "ignore", "ignore"],
+    });
+    const fields = (pid: number) => {
+      const args = ["-ww", "-o", "command=", "-p", String(pid), process.platform === "linux" ? "e" : "-E"];
+      const row = realChild.spawnSync("ps", args, { encoding: "utf8" });
+      expect(row.status).toBe(0);
+      return row.stdout.trim().split(/\s+/).filter(field => field.startsWith("LLV_GATE_STEP="));
+    };
+    expect(fields(helper.pid)).toEqual([decoy, `LLV_GATE_STEP=${binding}`]);
+    expect(fields(argvPeer.pid)).toEqual([decoy, exact, "LLV_GATE_STEP=unrelated"]);
+    expect(fields(ambiguous.pid).sort()).toEqual([exact, "LLV_GATE_STEP=unrelated"].sort());
+    expect(running(helper.pid)).toBeTrue();
+    expect(running(peer.pid)).toBeTrue();
+    expect(running(argvPeer.pid)).toBeTrue();
+    expect(running(ambiguous.pid)).toBeTrue();
+    cancel.abort();
+    expect(await pending).toBeNull();
+    expect(running(helper.pid)).toBeFalse();
+    await helper.exited;
+    expect(helper.signalCode).toBe("SIGKILL");
+    expect(running(peer.pid)).toBeTrue();
+    expect(running(argvPeer.pid)).toBeTrue();
+    expect(running(ambiguous.pid)).toBeTrue();
+  } finally {
+    cancel.abort();
+    await pending;
+  }
+}, 30_000);
 test("with neither /proc nor ps the stop says it could not find the step's processes, never that they stopped", async () => {
   psBroken = true;
   const dir = real.mkdtempSync(path.join(tmpdir(), "gate-noproc-")); roots.push(dir);

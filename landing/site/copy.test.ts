@@ -27,10 +27,30 @@ for (const agent of ["claude", "codex"]) {
     expect(ukrainian.slice(0, ukrainian.indexOf("Наприкінці встановлення"))).toBe(prompt.slice(0, prompt.indexOf("At the end of the install")));
   });
 }
+for (const agent of ["claude", "codex"]) {
+  test(`${agent} prompt sets up WSL 2 itself on native Windows instead of stopping`, () => {
+    for (const lang of ["en", "uk"]) {
+      const prompt = installPrompt(agent, lang);
+      const flat = prompt.replace(/\s+/g, " ");
+      expect(flat).toContain("On native Windows, run `wsl --list --verbose`");
+      expect(flat).toContain("distribution at version 2");
+      expect(flat).toContain("from an elevated Windows PowerShell and ask me to approve the Windows prompt");
+      expect(flat).toContain("`wsl --install` on a fresh setup");
+      expect(flat).toContain("`wsl --install -d Ubuntu` if WSL exists without a distribution");
+      expect(flat).not.toContain("wsl --status");
+      expect(flat).toContain("a reboot may be needed and continue after it as the regular Linux user");
+      expect(flat).toContain("finish any first-run account prompt");
+      expect(flat).toContain("Once its Linux shell launches, run every step above inside WSL 2");
+      expect(flat).toContain("without asking me to do it by hand");
+      expect(prompt).not.toContain("stop after step 1");
+      expect(prompt).not.toContain("tell me to run this inside WSL 2");
+    }
+  });
+}
 test("desktop-specific advice names only the verified Codex bundle and Claude separate installer", () => {
   expect(installPrompt("claude")).toContain("Claude Desktop requires a separate Claude Code CLI");
   expect(installPrompt("codex")).toContain("/Applications/Codex.app/Contents/Resources/codex");
-  expect(installPrompt("codex")).toContain("curl -fsSL https://chatgpt.com/codex/install.sh | sh");
+  expect(installPrompt("codex")).toContain('curl -fsSL https://chatgpt.com/codex/install.sh -o "$installer" && sh "$installer" </dev/null');
   expect(installPrompt("codex")).not.toContain("bun add -g @openai/codex");
 });
 
@@ -50,47 +70,64 @@ test("footer offers either CLI and narrates the install in the prompt's order", 
   for (const key of ["foot.line", "foot.does"]) expect(html).toContain(`data-i18n="${key}">${en[key]}</p>`);
 });
 
-test("hero runs the official CLIs, the description fits a search snippet, and the page's fallbacks match", () => {
+/* The approved round-3 page, which the hero and the sections above the frames copy word for word. */
+const PROTOTYPE = new URL("../../docs/design/prototypes/landing-video/round-3/", import.meta.url);
+function prototypeText(file: string): string {
+  const html = fs.readFileSync(new URL(file, PROTOTYPE), "utf8");
+  const attributes = [...html.matchAll(/(?:aria-label|alt|content)="([^"]*)"/g)].map((match) => match[1]!);
+  const text = html.replace(/<script[\s\S]*?<\/script>|<style[\s\S]*?<\/style>/g, "").replace(/<[^>]+>/g, "");
+  return [text, ...attributes].join(" | ")
+    .replace(/&nbsp;/g, " ").replace(/&quot;/g, '"').replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&")
+    .replace(/[ \t\n]+/g, " ");
+}
+
+test("the hero, the film, the four items, the board and the install heading are the approved page's words", () => {
+  const all = strings();
+  const files = { en: "film.html", uk: "film-uk.html" } as const;
+  const player = fs.readFileSync(new URL("player.js", PROTOTYPE), "utf8");
+  for (const lang of ["en", "uk"] as const) {
+    const approved = prototypeText(files[lang]);
+    const keys = Object.keys(all[lang]!).filter((key) => /^(meta\.title|nav\.(skip|label|why|board|install)|hero\.|film\.|merge\.|board\.|start\.)/.test(key));
+    expect(keys.length).toBeGreaterThan(40);
+    for (const key of keys) {
+      const text = all[lang]![key]!.replace(/[ \t\n]+/g, " ");
+      /* The caption track's name is the prototype player's. */
+      expect(key === "film.track" ? player : approved, `${lang} ${key}`).toContain(text);
+    }
+  }
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  expect(html).toContain(`<title>${all.en!["meta.title"]}</title>`);
+  for (const key of ["hero.title", "hero.sub", "merge.p1", "board.text", "start.text"]) {
+    expect(html, key).toContain(`data-i18n="${key}">${all.en![key]}<`);
+  }
+});
+
+test("the description fits a search snippet and the page's fallback matches", () => {
   const { en, uk } = strings();
-  expect(en["hero.promise"]).toContain("Runs the official CLIs");
-  expect(uk["hero.promise"]).toContain("Запускає офіційні CLI");
-  expect(en["hero.sub"]).toContain("You see every agent and can step in.");
-  expect(uk["hero.sub"]).toContain("Ти бачиш усіх агентів і можеш втрутитися.");
   for (const lang of [en, uk]) {
     expect(lang["meta.description"].length).toBeLessThanOrEqual(155);
     expect(lang["meta.description"]).toMatch(/Free and open source|Безкоштовно, з відкритим кодом/);
   }
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  for (const key of ["hero.sub", "hero.promise"]) expect(html).toContain(`data-i18n="${key}">${en[key]}</p>`);
   expect(html).toContain(`<meta name="description" content="${en["meta.description"]}">`);
 });
 
-test("every string the page and the hero's demo name exists in both languages", () => {
+test("every string the page and its scripts name exists in both languages", () => {
   const { en, uk } = strings();
   expect(Object.keys(uk).sort()).toEqual(Object.keys(en).sort());
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  const demo = fs.readFileSync(new URL("./boardDemo.js", import.meta.url), "utf8");
+  const scripts = ["film.js", "main.js"].map((file) => fs.readFileSync(new URL(`./${file}`, import.meta.url), "utf8")).join("\n");
   const named = [
-    ...[...html.matchAll(/data-i18n(?:-aria)?="([^"]+)"/g)].map((match) => match[1]!),
-    ...[...demo.matchAll(/\bt\("([^"]+)"\)/g)].map((match) => match[1]!),
-    /* The demo also builds these names from parts. */
-    ...["build", "review", "verify", "col.inbox", "col.progress", "col.waiting", "col.done", "t1", "t2", "t3", "sum1", "sum2", ...["inbox", "progress", "done"].flatMap((column) => [`empty.${column}.t`, `empty.${column}.b`])].map((key) => `d.${key}`),
+    ...[...html.matchAll(/data-i18n(?:-aria|-alt)?="([^"]+)"/g)].map((match) => match[1]!),
+    ...[...scripts.matchAll(/strings\[\w+\]\["([^"]+)"\]/g)].map((match) => match[1]!),
+    ...[...scripts.matchAll(/\bt\("([^"]+)"\)/g)].map((match) => match[1]!),
   ];
   expect(named.length).toBeGreaterThan(60);
+  expect(named).toContain("film.track");
   for (const key of named) {
     expect(en[key], key).toBeString();
     expect(uk[key], key).toBeString();
   }
-});
-
-test("the demo's merge names the setting the FAQ says is off by default", () => {
-  const { en, uk } = strings();
-  expect(en["faq.a4"]).toContain("Merging on a passed review is off by default");
-  expect(en["demo.c6"]).toStartWith("Merging on a passed review is on here");
-  expect(uk["faq.a4"]).toContain("Мердж після успішного рев’ю за замовчуванням вимкнений");
-  expect(uk["demo.c6"]).toStartWith("Мердж після успішного рев’ю тут увімкнений");
-  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
-  expect(html).toContain(`data-i18n="demo.c6">${en["demo.c6"]}</span>`);
 });
 
 test("a phone frame takes no touch outside full screen and no script scrolls the page for it", () => {
@@ -132,6 +169,26 @@ test("the new sections' fallback text is the English copy", () => {
   const { en } = strings();
   const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
   for (const key of Object.keys(en).filter((name) => /^(auto|mem|use)\.(title|c\d|tab\d|note)$/.test(name))) {
+    expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
+  }
+});
+
+test("both app downloads link to the newest-release routes and name their platform and file", () => {
+  const { en, uk } = strings();
+  const html = fs.readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const links = Object.fromEntries([...html.matchAll(/data-download="(\w+)" href="([^"]+)"/g)].map((match) => [match[1]!, match[2]!]));
+  expect(Object.keys(links).sort()).toEqual(["deb", "mac"]);
+  /* landing/worker.ts redirects both; a release number in the page would go stale. */
+  expect(links).toEqual({ mac: "/download/mac", deb: "/download/deb" });
+  expect(html).not.toContain("/releases/download/");
+  /* The footer shows a version only once npm has named it. */
+  expect(html).toContain('<span hidden><span data-i18n="foot.version">version</span> <span class="num" data-version></span></span>');
+  /* A no-break space keeps each format with its platform when the label wraps. */
+  expect(en["app.mac"]).toBe("Download for macOS\u00a0(.dmg)");
+  expect(en["app.deb"]).toBe("Download for Debian/Ubuntu\u00a0(.deb)");
+  expect(uk["app.mac"]).toEndWith(" macOS\u00a0(.dmg)");
+  expect(uk["app.deb"]).toEndWith(" Debian/Ubuntu\u00a0(.deb)");
+  for (const key of ["app.lead", "app.mac", "app.macNeeds", "app.deb", "app.debNeeds", "app.firstOpen"]) {
     expect(html, key).toContain(`data-i18n="${key}">${en[key]}<`);
   }
 });

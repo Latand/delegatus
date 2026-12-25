@@ -1,4 +1,5 @@
 import { expect, test, harness, create, tickPipelines, loadPipelines, savePipelines, patchPipeline, PASS_TEXT, fs, path } from "./engine.fixture";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
 import { accountQuotaVerdict } from "@/lib/accounts/headlessSelection";
 import { ProjectAccountRefusedError } from "@/lib/accounts/manager";
@@ -9,7 +10,7 @@ import type { FlowEngine } from "@/lib/flows/types";
 async function suspendedFixture(pinned = true) {
   const h = harness();
   h.ports.roleLookup = () => ({ engine: "codex", model: "gpt-6-astra", effort: "medium", serviceTier: "ultrafast", promptScaffold: "Build" });
-  const pools: Record<FlowEngine, string[]> = { codex: ["account-a"], claude: ["account-a", "account-c"] };
+  const pools: Record<FlowEngine, string[]> = { codex: ["account-a"], claude: ["account-a", "account-c"], antigravity: [] };
   const now = Date.parse("2026-10-28T09:00:00Z");
   h.ports.now = () => new Date(now).toISOString();
   const observations: DurableQuotaObservation[] = (["codex", "claude"] as const).flatMap(engine =>
@@ -25,7 +26,7 @@ async function suspendedFixture(pinned = true) {
     const selected = selectProjectAccount({ ...request, engine, now,
       accounts: observations.filter(row => row.engine === engine).map(row => ({ id: row.accountId, authPresent: true })),
       observations: observations.filter(row => row.engine === engine),
-      bindings: pools[engine].map(accountId => ({ project: request.project!, engine, accountId, createdAt: h.ports.now() })) });
+      bindings: engine === "antigravity" ? [] : pools[engine].map(accountId => ({ project: request.project!, engine, accountId, createdAt: h.ports.now() })) });
     return selected.kind === "available" ? { kind: "available", account: { engine, accountId: selected.accountId!, kind: "managed",
       home: process.env.LLV_STATE_DIR!, transcriptRoot: process.env.LLV_STATE_DIR!, env: { NODE_ENV: "test" } } } : selected;
   };
@@ -58,7 +59,7 @@ async function suspendedFixture(pinned = true) {
   return { h, lane, pools, observations, exhaust, current, attempts, override, retry };
 }
 
-test.each([false, true])("a suspended stage retries on its configured runtime before the old reset, pause=%s", async pause => {
+for (const pause of [false, true]) test(`a suspended stage retries on its configured runtime before the old reset, pause=${pause}`, async () => {
   const f = await suspendedFixture();
   expect((await patchPipeline(f.lane.id, { action: "override-stage", stageId: "build", engine: "claude", model: "opus", effort: "high",
     account: null, serviceTier: null, applyNow: true, expectedAttempt: 1 }, f.h.ports)).status).toBe(409);
@@ -128,7 +129,7 @@ test.each(["stop", "delivery", "withdrawal"] as const)("explicit suspended retry
   expect(f.h.spawnInputs[1]!.role.engine).toBe("claude");
 });
 
-test.each([1, 2])("a report recorded at suspended retry stop %s wins over its replacement", async reportAt => {
+for (const reportAt of [1, 2]) test(`a report recorded at suspended retry stop ${reportAt} wins over its replacement`, async () => {
   const f = await suspendedFixture();
   await f.override();
   const stop = f.h.ports.stopStageAgent;
@@ -169,7 +170,7 @@ test("pause cancellation with a provider wait has an effective explicit retry", 
   expect(f.attempts()[1]!.providerWait).toBeUndefined();
 });
 
-test.each([null, "account-b"])("same-engine explicit retry honors the configured account %s and keeps the old account held", async account => {
+for (const account of [null, "account-b"]) test(`same-engine explicit retry honors the configured account ${account} and keeps the old account held`, async () => {
   const f = await suspendedFixture();
   f.pools.codex.push("account-b");
   f.h.ports.roleLookup = () => ({ engine: "codex", model: "gpt-6.1-sol", effort: "high", promptScaffold: "Build" });
@@ -227,7 +228,7 @@ test("target binding revoked during the last stop holds the retry until it is re
   expect(f.attempts()[1]!.accountId).toBe("account-c");
 });
 
-test.each([false, true])("a fresh controller consumes a pending explicit retry from the persisted stage definition, changed=%s", async changed => {
+for (const changed of [false, true]) test(`a fresh controller consumes a pending explicit retry from the persisted stage definition, changed=${changed}`, async () => {
   const f = await suspendedFixture(changed);
   if (changed) await f.override();
   else f.pools.codex.push("account-b");
@@ -268,7 +269,7 @@ test.each([false, true])("a fresh controller consumes a pending explicit retry f
     process.exit(0);
   `], { env: { ...process.env, LLV_TEST_RETRY_ACCOUNTS: snapshot }, stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(30_000) });
   const [code, stdout, stderr] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
-  expect({ code, stderr }).toEqual({ code: 0, stderr: "" });
+  assertStateChildSuccess(code, stderr);
   expect(JSON.parse(stdout.trim())).toEqual([{ n: 1, engine: "codex", account: changed ? "account-a" : null }, { n: 2, engine: changed ? "claude" : "codex", account: null }]);
   f.h.ports.conversationDeliveryOutstanding = () => false;
   await tickPipelines([], f.h.ports);
@@ -344,7 +345,7 @@ test("an unlaunched guarded replacement rebinds itself to the current runtime wi
   expect(f.h.spawnInputs[1]!.requestedAccountId).toBeNull();
 });
 
-test.each([false, true])("operator stops fence explicit recovery only after its authorization, later=%s", async later => {
+for (const later of [false, true]) test(`operator stops fence explicit recovery only after its authorization, later=${later}`, async () => {
   const f = await suspendedFixture();
   await f.override();
   const now = Date.parse(f.h.ports.now());

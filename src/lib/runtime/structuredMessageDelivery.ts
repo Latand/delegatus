@@ -1,9 +1,11 @@
+import { LEGATUS_ACCESS_CHANGED, legatusDispatchAllowed, refuseTickLegatusAgenda } from "@/lib/monitor/legatusRelay";
+import { withClaudeVideoDigests } from "./videoAttachmentIntake";
 import { settlementDeadlineForRow } from "./sendSettlement";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds, proactiveConversationContext } from "@/lib/tasks/proactiveExecution";
 import { seatRecipientVerdict, seatRecipientVerdictAsync, SEND_SEAT_REVOKED_REASON } from "@/lib/orchestrator/seatChannel";
 import { spawnDiagnosticError, spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { DeliveryAdmissionRefusedError, type DeliveryAdmissionGuard } from "@/lib/deliveryAdmission";
-import { ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
+import { isLegatusHandoffKey, LEGATUS_HANDOFF_REVOKED, ownerRelayOperationAuthorized, ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
 import crypto from "node:crypto";
 import path from "node:path";
 
@@ -41,6 +43,7 @@ import type { MessageOrigin } from "./messageOrigin";
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, type RuntimeHostClient } from "./client";
 import {
   isStructuredHostKind,
+  LIVE_CONTEXT_NOT_ACKNOWLEDGED,
   RUNTIME_IDEMPOTENCY_KEY_LIMIT,
   runtimeIdempotencyKeyAdmissible,
   type RuntimeOperationReceipt,
@@ -91,6 +94,9 @@ export interface StructuredMessageRequest {
   admissionGuardAsync?: () => Promise<void>;
   /** The autonomous caller's authority fence during replacement host publication. */
   recoveryAuthorityGuard?: () => void;
+  /** A persisted checkout cut carries a unique, one-time admission proof for
+      its deterministic recovery key, including on legacy conversation rows. */
+  freshCheckoutCutAdmission?: true;
   path: string;
   conversationId?: string | null;
   clientMessageId?: string | null;
@@ -143,6 +149,10 @@ export type StructuredMessageResult =
 export interface StructuredMessageDependencies {
   /** Trusted caller fence, repeated immediately before first-prompt dispatch. */
   authorizeDispatch?: () => void | Promise<void>;
+  /** Synchronous authority check at the socket write, after connection admission. */
+  authorizeBeforeWrite?: () => void;
+  /** Runtime journal fence for a staged launch's first prompt admission. */
+  admissionDeadline?: number;
   /** Controller-only eligibility, checked after runtime reads and before admission. */
   idleContinuationAllowed?: () => boolean | Promise<boolean>;
   /** The actuation section a caller already holds for this conversation (the migration drain), handed down
@@ -151,7 +161,10 @@ export interface StructuredMessageDependencies {
   enabled?: () => boolean;
   client?: () => RuntimeHostClient | null;
   registry?: () => AgentRegistry;
-  kick?: (freshAdmission?: boolean, conversationId?: string) => void;
+  kick?: (freshAdmission?: boolean, conversationId?: string, operationId?: string) => unknown;
+  /** Resolves only after the operation-scoped queue receives the bound host's
+      injection response. A generic wake callback cannot satisfy this contract. */
+  injectionAck?: (conversationId: string, operationId: string) => Promise<void>;
   requestMigrationTick?: () => void;
   startupFailed?: () => boolean;
   startupRecovered?: () => void;
@@ -217,7 +230,7 @@ function settleRecord(progress: DeliveryProgressPort | null, operationId: string
  */
 export function payloadRefusal(
   capability: RuntimeImageCapability,
-  engine: "claude" | "codex" | "copilot",
+  engine: "claude" | "codex" | "copilot" | "antigravity",
   refs: readonly StructuredImageRef[],
   wantsImages = refs.length > 0,
 ): { error: string; status: number } | null {
@@ -260,6 +273,10 @@ async function endReservationForRequest(
 
 function acceptedHeld(operationId: string, target: string | null = null, spawned = false): Extract<StructuredMessageResult, { outcome: "held" }> {
   return { ok: true, structured: true, target, outcome: "held", operationId, ...(spawned ? { spawned: true } : {}) };
+}
+
+function injectionAckUnavailable(operationId: string, error: string): StructuredMessageResult {
+  return { ok: false, structured: true, outcome: "failed", error, status: 503, operationId, transportUncertain: true };
 }
 
 /** A send whose only route was restarting a settled stage attempt's host ends
@@ -342,6 +359,9 @@ export interface HeldForRetry {
   cause: string;
   /** What the send waits on meanwhile, for its progress record. */
   waitReason?: DeliveryWaitReason;
+  /** The wait is an orphaned host's grace or held stop, which carries its own
+      deadline: the drain gives the attempt back instead of spending it. */
+  orphanStop?: true;
 }
 
 /** A payload the host the drain reached cannot take (Note 2): never
@@ -479,6 +499,10 @@ class ReservationWriterBusyError extends Error {
 }
 
 function deliveryFailure(error: unknown): Extract<StructuredMessageResult, { ok: false }> {
+  if ((error as { code?: string } | null)?.code === "STAGED_LAUNCH_DEADLINE") return refusedBeforeReservation({
+    ok: false, structured: true, outcome: "failed", error: error instanceof Error ? error.message : "staged launch publication deadline expired",
+    status: 408,
+  });
   if (error instanceof ReservationWriterBusyError) return refusedBeforeReservation({
     ok: false, structured: true, outcome: "failed", error: error.message, status: 503,
   });
@@ -529,11 +553,37 @@ function refusedIdempotencyKey(key: string): Extract<StructuredMessageResult, { 
   });
 }
 
-function commandInput(request: StructuredMessageRequest) {
+/** Automated senders targeting a busy Antigravity conversation default to
+    `queue` so they never cancel an active turn unless they explicitly asked
+    to interrupt or steer (docs/design/antigravity-engine.md §3.3). */
+export function defaultStructuredSendPolicy(
+  request: Pick<StructuredMessageRequest, "kind" | "policy" | "origin">,
+  engine: AgentEngine | null | undefined,
+): NonNullable<StructuredMessageRequest["policy"]> {
+  if (request.policy) return request.policy;
+  if (
+    engine === "antigravity"
+    && request.kind !== "steer"
+    && request.kind !== "inject"
+    && request.origin
+    && request.origin.kind !== "operator"
+  ) {
+    return "queue";
+  }
+  return "interrupt-active";
+}
+
+function commandInput(request: StructuredMessageRequest, engine?: AgentEngine | null) {
+  const resolvedPolicy = request.policy ?? (engine && request.kind !== "inject"
+    ? (() => {
+      const effective = defaultStructuredSendPolicy(request, engine);
+      return effective === "interrupt-active" ? undefined : effective;
+    })()
+    : undefined);
   return {
     ...(request.operationId ? { operationId: request.operationId } : {}),
     ...(request.kind ? { kind: request.kind } : {}),
-    ...(request.policy ? { policy: request.policy } : {}),
+    ...(resolvedPolicy ? { policy: resolvedPolicy } : {}),
     ...(request.turnId !== undefined ? { turnId: request.turnId } : {}),
     ...(request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
     ...(request.origin ? { origin: request.origin } : {}),
@@ -550,6 +600,7 @@ type PersistedMessageOwner = {
 async function persistedCurrentOwner(
   request: Pick<StructuredMessageRequest, "conversationId" | "path">,
   registry: AgentRegistry,
+  options: { exitedHost?: boolean } = {},
 ): Promise<PersistedMessageOwner | null> {
   const conversation = request.conversationId?.startsWith("conversation_")
     ? registry.conversation(request.conversationId as ViewerConversationId)
@@ -560,6 +611,12 @@ async function persistedCurrentOwner(
   const entry = snapshot.entries[`${conversation.engine}:${generation.id}`];
   if (!entry || entry.artifactPath !== generation.path) return null;
   if (entry.structuredHost !== null && entry.structuredHost !== undefined) {
+    return { kind: "structured", conversation };
+  }
+  /* Startup clears a dead host's claim and keeps the exit of its process on
+     the row. That row still names the conversation's owner, and recovery
+     itself refuses one whose old agent process may still run. */
+  if (options.exitedHost && (entry.status === "dead" || entry.status === "unhosted") && entry.hostExitProcess) {
     return { kind: "structured", conversation };
   }
   return null;
@@ -606,6 +663,9 @@ interface HeldAdmissionWait {
     spawn admission refuses that account, so reseating onto it would fail the
     message. An unreadable accounts registry keeps the routing as it is. */
 function deliveryRoutingAccountId(registry: AgentRegistry, engine: AgentEngine): string | null {
+  // The delivery-only drain has no successor provider. A lazy switch
+  // would hold this send indefinitely, even on an idle structured host.
+  if (process.env.LLV_ACCOUNT_CONTROLLER_DISABLED === "1") return null;
   const routed = registry.engineRouting(engine).activeAccountId;
   if (!routed || (engine !== "claude" && engine !== "codex")) return routed;
   const retired = readRetiredAccountIds(engine);
@@ -710,7 +770,7 @@ async function holdDuringRuntimeSynchronization(
       payloadKind,
       refs,
       contentDigest,
-      commandInput(request),
+      commandInput(request, conversation.engine),
     );
     if (replay?.state === "delivered") {
       return deliveredReservationReplay(replay, idempotencyKey, conversation.id, false);
@@ -738,7 +798,7 @@ async function holdDuringRuntimeSynchronization(
         payloadKind,
         refs,
         contentDigest,
-        commandInput(request),
+        commandInput(request, conversation.engine),
         { recoveryIntent: allowReclaimed ? "reclaimed-host" : null, admissionGuard: request.admissionGuard,
           ...(needsAccountReseat ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
         request.admissionGuardAsync,
@@ -763,7 +823,7 @@ async function holdDuringRuntimeSynchronization(
         payloadKind,
         refs,
         contentDigest,
-        commandInput(request),
+        commandInput(request, conversation.engine),
       );
       if (raced) return raced;
       (admission.storeImages ?? ((images) => runtimeImageStore().putMany(images)))(rawImages);
@@ -862,7 +922,7 @@ function requestMigrationProgress(
 }
 
 function deliveredReservationReplay(
-  reservation: HeldDelivery,
+  reservation: Pick<HeldDelivery, "command" | "runtimeConversationId" | "createdAt"> & { deliveredAt?: string | null },
   idempotencyKey: string,
   target: ViewerConversationId | null,
   spawned: boolean,
@@ -901,9 +961,9 @@ function uncertainReservationFailure(reservation: HeldDelivery): StructuredMessa
   };
 }
 
-function requestDeliveryDrain(kick: () => void | Promise<void>): void {
+function requestDeliveryDrain(kick: () => unknown): void {
   try {
-    void Promise.resolve(kick()).catch((error) => {
+    void Promise.resolve().then(kick).catch((error) => {
       spawnDiagnosticError("[structured delivery] drain request failed", error);
     });
   } catch (error) {
@@ -1140,6 +1200,11 @@ async function deliverHeldAttempt(
 ): Promise<HeldStructuredMessageOutcome> {
   const operationId = request.command?.operationId
     ?? registry.readOnlySnapshot().heldDeliveries[request.deliveryId]?.command.operationId ?? request.deliveryId;
+  const legatusHandoff = isLegatusHandoffKey(request.clientMessageId) || isLegatusHandoffKey(operationId);
+  const assertLegatusAuthority = () => {
+    if (!ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId))
+      throw new DeliveryAdmissionRefusedError(LEGATUS_HANDOFF_REVOKED);
+  };
   const seatAuthority = () => {
     const id = request.conversationId ?? reservationFor(registry, operationId)?.conversationId;
     if (!id) return { kind: "unknown" as const, reason: "orchestrator seat authority is unavailable" };
@@ -1160,28 +1225,33 @@ async function deliverHeldAttempt(
     const authority = await seatRecipientVerdictAsync(conversationIdsResolvingTo(snapshot, canonical),
       value => lookup.canonicalConversationId(value as ViewerConversationId));
     if (authority.kind === "unknown") return heldForRetry(authority.reason);
-    if (authority.kind === "open") return undefined;
+    const allowed = legatusDispatchAllowed(operationId, (request.command ?? delivery?.command)?.origin, id, registry);
+    if (authority.kind === "open" && allowed) return undefined;
+    const reason = authority.kind === "revoked" ? SEND_SEAT_REVOKED_REASON : LEGATUS_ACCESS_CHANGED;
     if (!delivery) return "failed" as const;
     const runtime = (dependencies.client ?? runtimeHostClient)();
     if (!runtime) return heldForRetry("seat withdrawal awaits the runtime journal");
     const journal = await runtime.operationStatus(operationId);
     if (journal) {
       const { withdrawRuntimeWake } = await import("@/lib/orchestrator/seatChannel");
-      if (await withdrawRuntimeWake(operationId, SEND_SEAT_REVOKED_REASON, runtime) !== "withdrawn")
+      if (await withdrawRuntimeWake(operationId, reason, runtime) !== "withdrawn")
         return heldForRetry("seat withdrawal awaits journal settlement");
     }
     const ended = await registry.deliveryWrite({ label: "delivery.seat-cutoff", operationId },
-      () => registry.recordDeliveryOutcome(delivery.id, "failed", SEND_SEAT_REVOKED_REASON, "lost"));
+      () => registry.recordDeliveryOutcome(delivery.id, "failed", reason, "lost"));
+    if (ended.acquired && reason === LEGATUS_ACCESS_CHANGED)
+      await refuseTickLegatusAgenda(id, delivery.clientMessageId ?? "", operationId);
     return ended.acquired ? "failed" as const : heldForRetry("seat withdrawal awaits the registry writer");
   };
   const initialAuthority = await authorityFence();
   if (initialAuthority !== undefined) return initialAuthority;
   const refuseOwnerPrompt = async (): Promise<HeldStructuredMessageOutcome | undefined> => {
-    if (ownerFirstPromptAllowed(registry, operationId)) return undefined;
+    if (legatusHandoff ? ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId)
+      : ownerFirstPromptAllowed(registry, operationId)) return undefined;
     const delivery = reservationFor(registry, operationId);
     if (!delivery) return "failed";
     const ended = await registry.deliveryWrite({ label: "delivery.owner-cutoff", operationId },
-      () => registry.terminalizeHeldDelivery(delivery.id, "owner relay first prompt authorization revoked"));
+      () => registry.terminalizeHeldDelivery(delivery.id, legatusHandoff ? LEGATUS_HANDOFF_REVOKED : "owner relay first prompt authorization revoked"));
     return ended.acquired ? "failed" : heldForRetry("owner first prompt cancellation awaits the registry writer");
   };
   const refused = await refuseOwnerPrompt();
@@ -1252,6 +1322,7 @@ async function deliverHeldAttempt(
         origin: request.command?.origin,
         operationId: request.command?.operationId ?? request.deliveryId,
         authorityGuard: () => {
+          if (legatusHandoff) assertLegatusAuthority();
           if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
           if (!deputyDrainAuthorityCurrent(request, operationId, registry)) {
             throw new DeliveryAdmissionRefusedError("deputy-delivery-authority-changed");
@@ -1287,7 +1358,14 @@ async function deliverHeldAttempt(
         if (authority !== undefined) return authority;
         return journal ? "delivery-uncertain" : { outcome: "rejected", cause };
       }
-      return heldForRetry(`${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`);
+      const failure = `${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : String(error)}`;
+      /* An orphan with work in flight is stopped when its grace ends, and a
+         refused stop holds the send to its own bound. Nothing was dispatched;
+         the send waits for that stop instead of spending its attempts. */
+      if (error instanceof StructuredOrphanGraceError || error instanceof StructuredOrphanStopRefusedError && error.holding) {
+        return { ...heldForRetry(failure, "recovering-host"), orphanStop: true };
+      }
+      return heldForRetry(failure);
     }
   }
   try {
@@ -1324,29 +1402,37 @@ async function deliverHeldAttempt(
       policy: "interrupt-active" as const,
     };
     progress.wait("dispatching");
-    if (!ownerFirstPromptAllowed(registry, operationId))
+    if (legatusHandoff ? !ownerRelayOperationAuthorized(operationId, request.conversationId, request.clientMessageId)
+      : !ownerFirstPromptAllowed(registry, operationId))
       return await refuseOwnerPrompt() ?? heldForRetry("owner first prompt authorization changed");
     const fenced = await deputyDrainDispatchFence(request, operationId, registry, () => {
-      if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
+      const authorize = () => {
+        if (seatAuthority().kind !== "open") throw new DeliveryAdmissionRefusedError("orchestrator-recipient-revoked");
+        if (!legatusDispatchAllowed(operationId, command.origin, request.conversationId, registry))
+          throw new DeliveryAdmissionRefusedError(LEGATUS_ACCESS_CHANGED);
+        if (legatusHandoff) assertLegatusAuthority();
+      };
+      authorize();
       return client.command({
-      kind: command.kind,
-      operationId: command.operationId,
-      conversationId: request.runtimeConversationId ?? request.conversationId,
-      idempotencyKey: continuationJournalKey(command, request.clientMessageId),
-      text: content.content.text,
-      ...(refs.length ? { images: refs } : {}),
-      contentDigest: content.contentDigest,
-      /* Same rule on the drain path (#1560). `canonicalHeldDeliveryCommand`
-         always fills a policy in, so a persisted injection replayed from before
-         holds were refused would die here too. */
-      ...(command.kind === "inject" ? {} : { policy: command.policy }),
-      ...(command.turnId !== undefined ? { turnId: command.turnId } : {}),
-      ...(command.onlyIfIdle ? { onlyIfIdle: command.onlyIfIdle } : {}),
-      /* #1117: the authorship persisted on the held record survives the
-         migration hold — the drained message re-attributes exactly as admitted. */
-      ...(command.origin ? { origin: command.origin } : {}),
-      ...(command.roleMemoryRevision ? { roleMemoryRevision: command.roleMemoryRevision } : {}),
-    }); });
+        kind: command.kind,
+        operationId: command.operationId,
+        conversationId: request.runtimeConversationId ?? request.conversationId,
+        idempotencyKey: continuationJournalKey(command, request.clientMessageId),
+        text: content.content.text,
+        ...(refs.length ? { images: refs } : {}),
+        contentDigest: content.contentDigest,
+        /* Same rule on the drain path (#1560). `canonicalHeldDeliveryCommand`
+           always fills a policy in, so a persisted injection replayed from before
+           holds were refused would die here too. */
+        ...(command.kind === "inject" ? {} : { policy: command.policy }),
+        ...(command.turnId !== undefined ? { turnId: command.turnId } : {}),
+        ...(command.onlyIfIdle ? { onlyIfIdle: command.onlyIfIdle } : {}),
+        /* #1117: the authorship persisted on the held record survives the
+           migration hold — the drained message re-attributes exactly as admitted. */
+        ...(command.origin ? { origin: command.origin } : {}),
+        ...(command.roleMemoryRevision ? { roleMemoryRevision: command.roleMemoryRevision } : {}),
+      }, authorize);
+    });
     if ("blocked" in fenced) return fenced.blocked;
     const result = fenced.dispatched;
     if (result.receipt.status === "queued" || result.receipt.status === "pending") progress.admitted();
@@ -1360,6 +1446,10 @@ async function deliverHeldAttempt(
     if (latest.receipt.status === "failed" || latest.receipt.status === "rejected") return "failed";
     return "delivery-uncertain";
   } catch {
+    if (legatusHandoff) {
+      const ownerRefusal = await refuseOwnerPrompt();
+      if (ownerRefusal !== undefined) return ownerRefusal;
+    }
     const refused = await authorityFence();
     if (refused !== undefined) return refused;
     return "delivery-uncertain";
@@ -1444,6 +1534,17 @@ export async function enqueueStructuredMessage(
   });
   if (deputyRefusal) return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", ...deputyRefusal });
   if (!(dependencies.enabled ?? structuredHostsEnabled)()) return null;
+  /* A Claude recipient reads an attached video as key frames and a local
+     transcript, folded in before the images are stored and the digest taken.
+     A Codex host decides for itself at dispatch (videoInputItems). */
+  if (!dependencies.idleContinuationAllowed && /\.(?:mp4|mov|webm)\b/i.test(request.text)) {
+    try {
+      const snapshot = (dependencies.registry ?? agentRegistry)().conversationDeliverySnapshot(request);
+      const lookup = readOnlyConversationLookupFromSnapshot(snapshot);
+      const target = request.conversationId ? lookup.conversation(request.conversationId as ViewerConversationId) : lookup.conversationForPath(request.path);
+      if (target?.engine === "claude") request = await withClaudeVideoDigests(request);
+    } catch { /* the message goes as it is; its paths still name the video */ }
+  }
   const imageAdmission = admitRuntimeImagePayload({ images: request.images ?? [] });
   if (imageAdmission.error) {
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: imageAdmission.error.error, status: imageAdmission.error.status });
@@ -1539,7 +1640,7 @@ export async function enqueueStructuredMessage(
        forever on an unhosted session. Recover only the durable current owner,
        without reserving a send that the drain could deliver past this guard. */
     if (!session || session.host === "dead" || session.host === "unhosted") {
-      const owner = await persistedCurrentOwner(request, registry);
+      const owner = await persistedCurrentOwner(request, registry, { exitedHost: true });
       if (owner?.kind !== "structured") return continuationRefused("no durable structured owner is available for recovery");
       const retired = supersededRejection(registry, owner.conversation);
       if (retired) return retired;
@@ -1549,7 +1650,8 @@ export async function enqueueStructuredMessage(
         return continuationRefused("runtime session is not the conversation's current generation");
       }
       const key = request.clientMessageId?.trim();
-      if (key && registry.deliveryAdmissionForKey(owner.conversation.id, key).outcome !== "not-executed") {
+      if (key && registry.deliveryAdmissionForKey(owner.conversation.id, key).outcome !== "not-executed"
+        && !(request.freshCheckoutCutAdmission && request.operationId?.startsWith("checkout_merger_"))) {
         return continuationRefused("an earlier continuation admission must be reconciled before host recovery");
       }
       const overlong = key ? refusedIdempotencyKey(key) : null;
@@ -1683,7 +1785,7 @@ export async function enqueueStructuredMessage(
       refs.length ? "runtime-images" : "text",
       refs,
       content.contentDigest,
-      commandInput(request),
+      commandInput(request, conversation.engine),
     );
     if (!terminalReplay && request.admissionGuard
       && registry.deliveryAdmissionForKey(conversation.id, idempotencyKey).outcome !== "admitted") request.admissionGuard();
@@ -1706,16 +1808,71 @@ export async function enqueueStructuredMessage(
      it before any recovery, rearm or admission note can move its clocks. */
   const queueLeads = (reservation: HeldDelivery) => admissionRecordStanding(progress, reservation.command.operationId,
     record => record.executorId === null && actingOperation(reservation.conversationId) !== reservation.command.operationId).standing === "leave";
+  const requestInjectionAck = async (reservation: HeldDelivery): Promise<void> => {
+    if (dependencies.injectionAck) {
+      await dependencies.injectionAck(reservation.runtimeConversationId, reservation.command.operationId);
+      return;
+    }
+    requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
+    throw new Error("operation-scoped injection acknowledgement is unavailable");
+  };
   const liveReplay = async (reservation: HeldDelivery | null): Promise<StructuredMessageResult | null> => {
     if (!reservation || (reservation.state !== "assigned" && reservation.state !== "delivery-uncertain")
       || typeof client.operationStatus !== "function") return null;
     let result: RuntimeOperationResult | null = null;
     try { result = await client.operationStatus(reservation.command.operationId); } catch { /* the queue's standing record still owns its attempt */ }
+    if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
+      && ["delivered", "turn-started", "steered"].includes(result.receipt.status)) {
+      return { ok: true, structured: true, target: conversation.id, outcome: "delivered",
+        operationId: result.operationId, receipt: result.receipt };
+    }
+    if (reservation.command.kind === "inject" && result?.operationId === reservation.command.operationId
+      && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+      return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
+        status: 409, operationId: result.operationId, receipt: result.receipt };
+    }
     if (!result || result.operationId !== reservation.command.operationId
       || !["queued", "pending", "delivering"].includes(result.receipt.status)) {
+      if (reservation.command.kind === "inject") {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "context injection status is unavailable; writer acknowledgement was not established",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
       if (!queueLeads(reservation)) return null;
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
       return acceptedHeld(reservation.command.operationId, conversation.id);
+    }
+    if (reservation.command.kind === "inject") {
+      /* Replays share the original operation. They must wait for its writer
+         decision, and a still-pristine admission can be refused atomically. */
+      let writerAcknowledged = false;
+      try {
+        await requestInjectionAck(reservation);
+        writerAcknowledged = true;
+      }
+      catch { /* Resolve from the journal; a wake failure is not a verdict. */ }
+      try { result = await client.operationStatus(reservation.command.operationId); }
+      catch { result = null; }
+      if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+        return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? "context injection refused",
+          status: 409, operationId: result.operationId, receipt: result.receipt };
+      }
+      if (result && (result.receipt.status === "pending" || result.receipt.status === "queued")) {
+        try {
+          result = await client.transitionOperation(reservation.command.operationId, "failed", {
+            reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+          }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+        } catch { try { result = await client.operationStatus(reservation.command.operationId); } catch { result = null; } }
+        if (result && (result.receipt.status === "failed" || result.receipt.status === "rejected")) {
+          return { ok: false, structured: true, outcome: "failed", error: result.receipt.reason ?? LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+            status: 409, operationId: result.operationId, receipt: result.receipt };
+        }
+      }
+      if (!result || (result.receipt.status !== "delivered"
+        && !(result.receipt.status === "delivering" && writerAcknowledged))) {
+        return { ok: false, structured: true, outcome: "failed", error: "context injection awaits writer acknowledgement",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
     }
     requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
     return { ok: true, structured: true, target: conversation.id,
@@ -1751,7 +1908,7 @@ export async function enqueueStructuredMessage(
       refs.length ? "runtime-images" : "text",
       refs,
       content.contentDigest,
-      commandInput(request),
+      commandInput(request, conversation.engine),
     );
     if (replay) return replay;
     if (request.admissionGuard
@@ -1777,7 +1934,7 @@ export async function enqueueStructuredMessage(
         refs.length ? "runtime-images" : "text",
         refs,
         content.contentDigest,
-        commandInput(request),
+        commandInput(request, conversation.engine),
         { admissionGuard: request.admissionGuard,
           ...(needsAccountReseat && request.kind !== "inject" ? { reseatToActiveAccount: { launchId: request.launchId } } : {}) },
         request.admissionGuardAsync,
@@ -1830,6 +1987,33 @@ export async function enqueueStructuredMessage(
    * simply inject again once the switch has landed.
    */
   if (request.kind === "inject" && deliveryFence(conversation) === "held") {
+    /* A resend of a key whose injection was already admitted. While that
+       reservation is unsettled a rolled-back switch returns it to this thread,
+       and a "nothing was reserved" answer would invite a second insertion
+       under a new key, so the resend names the original operation. A settled
+       one answers its recorded ending. Changed text under a settled key was
+       never reserved and gets the refusal below. */
+    const admitted = registry.deliveryAdmissionForKey(conversation.id, idempotencyKey);
+    if (admitted.outcome === "admitted") {
+      if (admitted.state !== "failed" && admitted.state !== "delivered") {
+        return injectionAckUnavailable(admitted.operationId, "this context injection was already admitted and its account switch is still pending");
+      }
+      const rows = registry.conversationDeliverySnapshot({ conversationId: conversation.id });
+      const reserved = rows.heldDeliveries[admitted.deliveryId];
+      const owner = rows.deliveryOperationOwners[admitted.operationId];
+      const settled = reserved ?? owner;
+      if (settled?.command.kind === "inject" && settled.contentDigest === content.contentDigest) {
+        if (admitted.state === "delivered") return deliveredReservationReplay(settled, idempotencyKey, conversation.id, false);
+        return {
+          ok: false,
+          structured: true,
+          outcome: "failed",
+          error: reserved?.error || owner?.terminalReason || "context injection failed",
+          status: 409,
+          operationId: admitted.operationId,
+        };
+      }
+    }
     return refusedBeforeReservation({
       ok: false,
       structured: true,
@@ -1871,7 +2055,9 @@ export async function enqueueStructuredMessage(
         if (reseatReservation) {
           const failure = deliveryFailure(error);
           const settled = await endReservationForRequest(registry, progress, reseatReservation, failure.error);
-          if (!settled.ended) return acceptedHeld(reseatReservation.command.operationId);
+          if (!settled.ended) return request.kind === "inject"
+            ? injectionAckUnavailable(reseatReservation.command.operationId, "context injection refusal awaits the registry writer")
+            : acceptedHeld(reseatReservation.command.operationId);
           return { ...failure, operationId: reseatReservation.command.operationId };
         }
         return refusedBeforeReservation(deliveryFailure(error));
@@ -1934,7 +2120,9 @@ export async function enqueueStructuredMessage(
       const failure = `${deliverabilityFailureMessage({ condition: "reclaimed" })}: ${error instanceof Error ? error.message : "structured host recovery failed"}`;
       if (recoveryReservation && (error instanceof StructuredResumeUnpublishedError || error instanceof CodexReconnectPolicyError)) {
         const settled = await endReservationForRequest(registry, progress, recoveryReservation, failure);
-        if (!settled.ended) return acceptedHeld(recoveryReservation.command.operationId);
+        if (!settled.ended) return request.kind === "inject"
+          ? injectionAckUnavailable(recoveryReservation.command.operationId, "context injection refusal awaits the registry writer")
+          : acceptedHeld(recoveryReservation.command.operationId);
         return {
           ok: false,
           structured: true,
@@ -1952,6 +2140,8 @@ export async function enqueueStructuredMessage(
         detail: `starting a host failed: ${error instanceof Error ? error.message : String(error)}`,
       });
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
+      if (request.kind === "inject") return injectionAckUnavailable(recoveryReservation.command.operationId,
+        "context injection is waiting for host recovery; writer acknowledgement was not established");
       return {
         ok: true,
         structured: true,
@@ -1966,7 +2156,9 @@ export async function enqueueStructuredMessage(
       const settled = recoveryReservation
         ? await endReservationForRequest(registry, progress, recoveryReservation, failure)
         : null;
-      if (recoveryReservation && settled && !settled.ended) return acceptedHeld(recoveryReservation.command.operationId);
+      if (recoveryReservation && settled && !settled.ended) return request.kind === "inject"
+        ? injectionAckUnavailable(recoveryReservation.command.operationId, "context injection refusal awaits the registry writer")
+        : acceptedHeld(recoveryReservation.command.operationId);
       return {
         ok: false,
         structured: true,
@@ -2003,7 +2195,9 @@ export async function enqueueStructuredMessage(
   const refuseReservedPayload = async (error: string, status: number): Promise<StructuredMessageResult> => {
     if (recoveryReservation) {
       const settled = await endReservationForRequest(registry, progress, recoveryReservation, error, "checking");
-      if (!settled.ended) return acceptedHeld(recoveryReservation.command.operationId, null, recoveredHost);
+      if (!settled.ended) return request.kind === "inject"
+        ? injectionAckUnavailable(recoveryReservation.command.operationId, "context injection refusal awaits the registry writer")
+        : acceptedHeld(recoveryReservation.command.operationId, null, recoveredHost);
       return { ok: false, structured: true, outcome: "failed", error, status, operationId: recoveryReservation.command.operationId };
     }
     return { ok: false, structured: true, outcome: "failed", error, status };
@@ -2033,7 +2227,9 @@ export async function enqueueStructuredMessage(
       const rearmed = await registry.deliveryWrite({ label: "delivery.rearm", operationId: uncertain.command.operationId },
         () => queueLeads(uncertain) ? null : registry.retryUncertainDelivery(uncertain.id));
       if (!rearmed.acquired) return uncertainReservationFailure(uncertain);
-      if (!rearmed.value) return acceptedHeld(uncertain.command.operationId, conversation.id);
+      if (!rearmed.value) return uncertain.command.kind === "inject"
+        ? injectionAckUnavailable(uncertain.command.operationId, "context injection retry awaits the registry writer")
+        : acceptedHeld(uncertain.command.operationId, conversation.id);
       reservation = rearmed.value;
     }
     if (reservation.state === "held") {
@@ -2051,7 +2247,8 @@ export async function enqueueStructuredMessage(
            held injection with its own reason, or a rollback returns it to
            this thread. Never replayed into the successor's. */
         if (!released.acquired) {
-          return acceptedHeld(injected.command.operationId, recoveredHost ? null : conversation.id, recoveredHost);
+          return injectionAckUnavailable(injected.command.operationId,
+            "context injection refusal awaits the registry writer");
         }
         settleRecord(progress, injected.command.operationId, "failed", "injected context cannot be held across an account switch");
         return {
@@ -2169,27 +2366,41 @@ export async function enqueueStructuredMessage(
         // Nothing reached the journal: terminalize the reservation so recovery
         // cannot dispatch this first prompt later as an uncertain send.
         const privacyChanged = error instanceof RoleMemoryChanged;
-        const refusal = privacyChanged ? error.message : "autonomous first prompt authorization revoked";
+        const launchDeadlineExpired = (error as { code?: string } | null)?.code === "STAGED_LAUNCH_DEADLINE";
+        const refusal = privacyChanged || launchDeadlineExpired
+          ? error instanceof Error ? error.message : "first prompt admission refused"
+          : "autonomous first prompt authorization revoked";
         // Authorization ran before this call's journal admission. Only an
         // absent operation and the unchanged first claim prove that no earlier
         // attempt could have delivered it. Unknown journal outcomes stay fenced.
         let journalAbsent = false;
-        if (privacyChanged) {
+        if (privacyChanged || launchDeadlineExpired) {
           try { journalAbsent = await client.operationStatus(assigned.command.operationId) === null; }
           catch { /* Unavailable evidence retains the uncertain outcome. */ }
         }
         const ended = await registry.deliveryWrite({ label: "delivery.owner-cutoff", operationId: assigned.command.operationId },
           () => {
             const current = registry.deliverySnapshotForOperation(assigned.command.operationId).heldDeliveries[assigned.id];
-            if (privacyChanged && journalAbsent && current?.attempts === 1
+            if ((privacyChanged || launchDeadlineExpired) && journalAbsent && current?.attempts === 1
               && current.generationId === claimed.generationId && current.state === "delivery-uncertain") {
               return registry.recordDeliveryOutcome(assigned.id, "failed", refusal, "lost");
             }
             return registry.terminalizeHeldDelivery(assigned.id, refusal);
           });
         if (!ended.acquired) return "caller-revocation-pending" as const;
-        return privacyChanged ? "role-memory-changed" as const : "caller-revoked" as const;
+        return privacyChanged ? "role-memory-changed" as const
+          : launchDeadlineExpired ? "staged-launch-deadline-expired" as const : "caller-revoked" as const;
       }
+      const legatusHandoff = isLegatusHandoffKey(idempotencyKey) || isLegatusHandoffKey(assigned.command.operationId);
+      const assertLegatusAuthority = () => {
+        if (!ownerRelayOperationAuthorized(assigned.command.operationId, assigned.runtimeConversationId, idempotencyKey))
+          throw new DeliveryAdmissionRefusedError(LEGATUS_HANDOFF_REVOKED);
+      };
+      if (legatusHandoff) assertLegatusAuthority();
+      const beforeWrite = legatusHandoff ? () => {
+        dependencies.authorizeBeforeWrite?.();
+        assertLegatusAuthority();
+      } : dependencies.authorizeBeforeWrite;
       commandResult = await client.command({
         kind: assigned.command.kind,
         operationId: assigned.command.operationId,
@@ -2203,18 +2414,19 @@ export async function enqueueStructuredMessage(
            the send default here refused every injection at the journal, with
            `thread/inject_items` never called. The default stays exactly what it
            was for every other kind. */
-        ...(assigned.command.kind === "inject" ? {} : { policy: request.policy ?? "interrupt-active" }),
+        ...(assigned.command.kind === "inject" ? {} : { policy: assigned.command.policy ?? defaultStructuredSendPolicy(request, conversation.engine) }),
         ...(request.turnId !== undefined ? { turnId: request.turnId } : {}),
         ...(request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
         ...(request.runtime ? { runtime: request.runtime } : {}),
         ...(request.selectedContext ? { selectedContext: request.selectedContext } : {}),
         ...(request.origin ? { origin: request.origin } : {}),
         ...(request.roleMemoryRevision ? { roleMemoryRevision: request.roleMemoryRevision } : {}),
-      });
+      }, beforeWrite, dependencies.admissionDeadline);
       return commandResult;
     }, dependencies.actuationLease ?? null);
     if (admitted === "caller-revoked") return { ok: false, structured: true, outcome: "failed", error: "autonomous first prompt authorization revoked", status: 403 };
     if (admitted === "role-memory-changed") return { ok: false, structured: true, outcome: "failed", error: "Role-memory privacy changed; retrying before dispatch", status: 409 };
+    if (admitted === "staged-launch-deadline-expired") return { ok: false, structured: true, outcome: "failed", error: "staged launch publication deadline expired before the first prompt", status: 408 };
     if (admitted === "caller-revocation-pending") return { ok: false, structured: true, outcome: "failed", error: "autonomous first prompt cancellation awaits the registry writer", status: 503, operationId: assigned.command.operationId, transportUncertain: true };
     if (admitted === "continuation-cancelled") return continuationRefused("stage eligibility changed before runtime admission");
     if (admitted && "admissionFailure" in admitted) return admitted.admissionFailure;
@@ -2236,10 +2448,74 @@ export async function enqueueStructuredMessage(
           : { reason: "conversation-busy", detail: "an earlier delivery on this conversation is still being claimed" });
       (dependencies.requestMigrationTick ?? requestAccountMigrationTick)();
       requestDeliveryDrain(dependencies.kick ?? kickStructuredDeliveryQueue);
+      if (assigned.command.kind === "inject") {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "context injection is waiting for the registry writer; writer acknowledgement was not established",
+          status: 503, operationId: reservation.command.operationId, transportUncertain: true };
+      }
       return acceptedHeld(reservation.command.operationId, recoveredHost ? null : conversation.id, recoveredHost);
     }
-    const result = admitted;
-    const receipt = result.receipt;
+    let result = admitted;
+    let receipt = result.receipt;
+    const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
+    /* A context bound to a live turn cannot be reported as accepted from the
+       journal projection alone. The writer may already have observed the turn
+       end while that projection still says running. Wait for this fresh queue
+       pass to reach the writer's pre-write decision and native acknowledgement;
+       if it cannot, remove the still-pristine journal effect and return a
+       refusal so the composer restores its draft and attachments. */
+    let writerAcknowledged = false;
+    if (assigned.command.kind === "inject"
+      && (receipt.status === "pending" || receipt.status === "queued" || receipt.status === "delivering")) {
+      try {
+        if (dependencies.injectionAck) await dependencies.injectionAck(assigned.runtimeConversationId, result.operationId);
+        else {
+          requestDeliveryDrain(kick);
+          throw new Error("operation-scoped injection acknowledgement is unavailable");
+        }
+        writerAcknowledged = true;
+      } catch {
+        // Resolve from the journal below; a failed wake alone proves nothing.
+      }
+      let current: RuntimeOperationResult | null = null;
+      try { current = await client.operationStatus(result.operationId); } catch { /* Keep the original answer unknown. */ }
+      if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
+        result = current;
+        receipt = current.receipt;
+      } else if (current && (current.receipt.status === "delivered"
+        || (current.receipt.status === "delivering" && writerAcknowledged))) {
+        // `delivering` is returned only after executeInjection has received the
+        // writer's acknowledgement; canonical read-back settles separately.
+        result = current;
+        receipt = current.receipt;
+      } else if (current && (current.receipt.status === "pending" || current.receipt.status === "queued")) {
+        try {
+          current = await client.transitionOperation(result.operationId, "failed", {
+            reason: LIVE_CONTEXT_NOT_ACKNOWLEDGED,
+          }, { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+          result = current;
+          receipt = current.receipt;
+        } catch {
+          try { current = await client.operationStatus(result.operationId); } catch { current = null; }
+          if (current && (current.receipt.status === "failed" || current.receipt.status === "rejected")) {
+            result = current;
+            receipt = current.receipt;
+          } else if (current && (current.receipt.status === "delivered"
+            || (current.receipt.status === "delivering" && writerAcknowledged))) {
+            result = current;
+            receipt = current.receipt;
+          } else {
+            return { ok: false, structured: true, outcome: "failed",
+              error: "current-turn context delivery is awaiting a writer decision", status: 503,
+              operationId: result.operationId, transportUncertain: true };
+          }
+        }
+      } else {
+        return { ok: false, structured: true, outcome: "failed",
+          error: "current-turn context delivery could not be confirmed", status: 503,
+          operationId: result.operationId, transportUncertain: true };
+      }
+    }
     if (receipt.status === "rejected" || receipt.status === "failed" || receipt.status === "uncertain") {
       if (claimedReservationId && receipt.status !== "uncertain") {
         /* Off the loop; refused, the reservation stays `delivery-uncertain`
@@ -2280,9 +2556,10 @@ export async function enqueueStructuredMessage(
     }
     // Only a newly committed pending operation owns an immediate admission
     // wake. Replays and observer kicks retain the listing failure backoff.
-    const kick = dependencies.kick ?? kickStructuredDeliveryQueue;
-    if (result.replayed === false && (receipt.status === "queued" || receipt.status === "pending")) kick(true, assigned.runtimeConversationId);
-    else kick();
+    if (result.replayed === false && (receipt.status === "queued" || receipt.status === "pending")) {
+      const wake = kick(true, assigned.runtimeConversationId);
+      if (assigned.command.kind !== "inject") void Promise.resolve(wake);
+    } else void Promise.resolve(kick());
     const outcome = receipt.status === "delivering" || receipt.status === "delivered" ? receipt.status : "queued";
     return {
       ok: true,
@@ -2299,6 +2576,25 @@ export async function enqueueStructuredMessage(
     const handedOver = commandResult as RuntimeOperationResult | null;
     const claimedOperation = claimedOperationId as string | null;
     if (!handedOver) {
+      const code = (error as { code?: string } | null)?.code;
+      if ((code === "STAGED_LAUNCH_DEADLINE" || code === LEGATUS_HANDOFF_REVOKED) && claimedOperation) {
+        let journalAbsent = false;
+        try { journalAbsent = await client.operationStatus(claimedOperation) === null; }
+        catch { /* Keep the claim uncertain when the journal cannot prove absence. */ }
+        const reservation = reservationFor(registry, claimedOperation);
+        const label = code === LEGATUS_HANDOFF_REVOKED ? "delivery.owner-cutoff" : "delivery.staged-launch-cutoff";
+        const ended = await registry.deliveryWrite({ label, operationId: claimedOperation }, () => {
+          const current = registry.deliverySnapshotForOperation(claimedOperation).heldDeliveries[reservation?.id ?? ""];
+          if (!journalAbsent || !reservation || current?.attempts !== 1
+            || current.generationId !== reservation.generationId || current.state !== "delivery-uncertain") return false;
+          return registry.recordDeliveryOutcome(reservation.id, "failed", failure.error, "lost");
+        });
+        if (ended.acquired && ended.value) {
+          settleRecord(progress, claimedOperation, "failed", failure.error);
+          return { ok: false, structured: true, outcome: "failed", error: failure.error,
+            status: code === LEGATUS_HANDOFF_REVOKED ? 403 : 408, operationId: claimedOperation };
+        }
+      }
       /* Thrown before the runtime answered, after the claim: the command may
          have reached the journal, so the send stays uncertain and keeps the
          operation it was accepted with (P7). Its record says so, counts the

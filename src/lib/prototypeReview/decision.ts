@@ -5,7 +5,9 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { nativeAssociationCurrent } from "@/lib/attention/nativeCallerSources";
 import { NATIVE_ASSOCIATION_AUTHORIZATION_ERROR } from "@/lib/attention/nativeAssociationForm";
 import { NextRequest } from "next/server";
-import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
+import { legatusDecisionRule } from "@/lib/memory/legatusCitation";
+import { RoleMemoryRefusal } from "@/lib/memory/roleStore";
+import { conversationHostPOST, sendRecordedLegatusDecision } from "@/app/api/conversation-host/handlers";
 import { handleRuntimeRetry } from "@/lib/runtime/http";
 import { SEND_DISCARDED_REASON, SEND_LOST_REASON, SEND_UNVERIFIED_REASON, SEND_UNRECORDED_REASON, SEND_UNSETTLEABLE_REASON, journalVerdict, resolveOriginalSend, resolveSendReceipt } from "@/lib/runtime/sendSettlement";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -14,11 +16,12 @@ import { findSeatRound } from "./seatRounds";
 import { runtimeHostClient } from "@/lib/runtime/client";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { activeDeliveryActor, telegramOwnerActor, authenticatedOwner, teamActor } from "@/lib/team";
+import { assertWorkspaceProject, WorkspaceRefusal } from "@/lib/team/workspaceRoute";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
 import { runsElsewhere } from "@/lib/links/linked";
-import { prototypeReviewSummary } from "./model";
+import { prototypeReviewSummary, prototypeWaitsOnOperator } from "./model";
 import { PrototypeError, PROTOTYPE_LIMITS } from "./input";
 import { decisionLock, findPrototypeRound, mutatePrototypeRound, withPrototypeState } from "./store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -32,6 +35,15 @@ import { telegramPostSignals } from "./telegramPostSignals";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import { redactMonitorText } from "@/lib/monitor/redact";
+import { legatusDecisionsEnabled } from "@/lib/operator/settings";
+import { legatusSeatForProject } from "@/lib/orchestrator/legatusSeat";
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { existingPrototypeDismissal } from "@/lib/attention/dismissals";
+import { explicitIssueReportApproval, ISSUE_REPORT_QUESTION_ID, issueReportOptions } from "@/lib/issueReports/approvalForm";
+import { issueReportOperatorProof, issueReportPairedOwner } from "@/lib/issueReports/policy";
+import { legatusOperatorOnlyForm, operatorOnlySeatQuestions } from "./legatusEligibility";
+import { legatusDecisionOrigin, recordedLegatusDelivery, type PrototypeRoundRef } from "./legatusDelivery";
+import { sameMessageOrigin } from "@/lib/runtime/messageOrigin";
 
 /** The wake controller credits only complete bullets after recipient confirmation.
  * Its bounded item versions bind the exact saved answer and message key to a
@@ -52,17 +64,21 @@ function wakeSeatCurrent(project: string, receipt: NonNullable<PrototypeDecision
   return seat?.conversationId === receipt.conversationId && seat.seatEpoch === receipt.seatEpoch;
 }
 
-export type PrototypeDeliveryContext = NextRequest | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void };
-const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "operator-in-process" || request.kind === "autonomous-seat");
+export type PrototypeDeliveryContext = NextRequest
+  | { kind: "oauth-member"; memberId: string; authorize: (project?: string) => void }
+  | { kind: "operator-in-process"; telegramUserId?: string; authorize: () => void } | { kind: "autonomous-seat"; conversationId: string; project: string; authorize: () => void }
+  | { kind: "legatus"; conversationId: string; ruleId?: string; via?: "deadline"; authorize: (project?: string) => void;
+      approveIssueReport?: (round: PrototypeReviewRound) => PrototypeDecision["issueReportApproval"] };
+const inProcess = (request: PrototypeDeliveryContext): request is Extract<PrototypeDeliveryContext, { kind: string }> => "kind" in request && (request.kind === "oauth-member" || request.kind === "operator-in-process" || request.kind === "autonomous-seat" || request.kind === "legatus");
 
 /** The persisted delivery text: retries use these exact bytes. A changed
     decision whose earlier message may already have reached the seat says it
     replaces that one. */
 export function prototypeDecisionText(task: { id: string; text: string } | null, round: PrototypeReviewRound,
-  decision: Pick<PrototypeDecision, "chosen" | "comment" | "answers" | "skipped" | "rejected" | "recommendedWithReservation">, amends?: { at: string }, actor: "operator" | "seat" = "operator"): string {
+  decision: Pick<PrototypeDecision, "chosen" | "comment" | "answers" | "skipped" | "rejected" | "recommendedWithReservation">, amends?: { at: string }, actor: "operator" | "seat" | "legatus" = "operator"): string {
   const amendment = amends ? ` (amended)\nThis replaces the decision of ${amends.at} on the same round.` : "";
   const header = task && round.taskId !== null ? `Prototype review decision${amendment}\nTask: ${task.id} — ${task.text.split("\n")[0]}`
-    : `${actor === "seat" ? "Seat" : "Operator"} decision${amendment}\nAsked: ${round.title}, ${round.createdAt.slice(11,16)} UTC`;
+    : `${actor === "legatus" ? "Legatus" : actor === "seat" ? "Seat" : "Operator"} decision${amendment}\nAsked: ${round.title}, ${round.createdAt.slice(11,16)} UTC`;
   const chosen = round.variants.filter(v => decision.chosen.includes(v.number)).map(v => `${v.number} — ${v.name}`).join(", ");
   const rejection = `Rejected: none of the variants fits. Publish a new prototype round${round.taskId === null ? "" : " on this task"} that applies the corrections below; build no variant of this round.`;
   const footer = `\n\n${decision.rejected ? "Corrections" : "Comment"}:\n${decision.comment}\n\nEnd of prototype review decision.`;
@@ -72,7 +88,7 @@ export function prototypeDecisionText(task: { id: string; text: string } | null,
     if (answer.skipped) return `${i + 1}. ${q.text}${q.multiple ? " (several allowed)" : ""}\n   Skipped by the ${actor}: already decided or no longer relevant — do not ask again.`;
     const selected = answer.options.map(index => `   ${String.fromCharCode(97 + index)}) ${q.options[index]!.label}${q.options[index]!.recommended ? " (recommended)" : ""}`);
     if (answer.other && !answer.customText) selected.push("   Other: see the comment");
-    if (answer.customText) selected.push(`   ${actor === "seat" ? "Seat's" : "Owner's"} custom note:\n${answer.customText}`);
+    if (answer.customText) selected.push(`   ${actor === "legatus" ? "Legatus's" : actor === "seat" ? "Seat's" : "Owner's"} custom note:\n${answer.customText}`);
     return `${i + 1}. ${q.text}${q.multiple ? " (several allowed)" : ""}\n${selected.join("\n")}`;
   }).join("\n");
   return `${header}\nRound: ${round.title}\n\nAnswers:${decision.recommendedWithReservation ? " recommended with reservation; resolve the owner's open point below." : decision.skipped ? " skipped, use your recommendations." : ""}\n${answers}${decision.rejected ? `\n\n${rejection}` : round.variants.length ? `\n\nChosen: ${chosen || "none"}` : ""}${footer}`;
@@ -94,8 +110,8 @@ export interface PrototypeDeliveryResult { state: PrototypeDeliveryState; operat
     the send names the person who decided as its trusted actor. */
 export interface PrototypeDelivery {
   recover(decision: PrototypeDecision): Promise<PrototypeDeliveryResult | null>;
-  send(decision: PrototypeDecision): Promise<PrototypeDeliveryResult>;
-  retry(decision: PrototypeDecision): Promise<PrototypeDeliveryResult>;
+  send(decision: PrototypeDecision, round?: PrototypeRoundRef): Promise<PrototypeDeliveryResult>;
+  retry(decision: PrototypeDecision, round?: PrototypeRoundRef): Promise<PrototypeDeliveryResult>;
   /** Fence and verify the old execution before following a replacement seat. */
   retire?(decision: PrototypeDecision): Promise<PrototypeDeliveryResult>;
 }
@@ -112,18 +128,27 @@ const viewerRequest = (pathname: string, body?: unknown) => new NextRequest(new 
 });
 const journalRequiresVerification = (reason: string | null | undefined) =>
   reason === SEND_DISCARDED_REASON || reason === SEND_UNVERIFIED_REASON || reason === SEND_UNRECORDED_REASON || reason === SEND_UNSETTLEABLE_REASON;
+function decisionDeliveryOrigin(decision: PrototypeDecision) {
+  const author = decision.decidedBy;
+  if (author?.kind === "legatus") return legatusDecisionOrigin(author.conversationId);
+  return author?.kind === "agent" ? author : { kind: "operator" as const };
+}
+
 export const prototypeDelivery: PrototypeDelivery = {
   async recover(decision) {
     const delivery = decision.delivery;
     let operationId = delivery.operationId;
     if (!operationId) {
-      const original = await resolveOriginalSend({ conversationId: delivery.conversationId!, clientMessageId: delivery.clientMessageId, text: delivery.text, origin: decision.decidedBy?.kind === "agent" ? { kind: "agent", conversationId: decision.decidedBy.conversationId } : { kind: "operator" } });
+      const original = await resolveOriginalSend({ conversationId: delivery.conversationId!, clientMessageId: delivery.clientMessageId,
+        text: delivery.text, origin: decisionDeliveryOrigin(decision) });
       if (original.kind === "absent") {
         // The admission ledger also remembers compacted keys. Absence in the
         // active rows alone cannot authorize another send after retention.
         const admission = await withPrototypeState(() => agentRegistry().deliveryAdmissionForKey(delivery.conversationId!,delivery.clientMessageId));
         if (admission.outcome === "not-executed") return null;
         if (admission.outcome !== "admitted") return { state: "uncertain" };
+        // A compacted key cannot prove who authored the recorded operation.
+        if (decision.decidedBy?.kind === "legatus") return { state: "uncertain" };
         operationId = admission.operationId;
       } else if (original.kind === "found") operationId = original.operationId;
       else return { state: "uncertain" };
@@ -138,7 +163,8 @@ export const prototypeDelivery: PrototypeDelivery = {
       if (journal && journal.operationId !== operationId) {
         const linked = await withPrototypeState(() => {
           const owner = agentRegistry().deliverySnapshotForOperation(journal.operationId).deliveryOperationOwners[journal.operationId];
-          return !!owner?.retryOfOperationId && owner.conversationId === delivery.conversationId && owner.clientMessageId === delivery.clientMessageId;
+          return !!owner?.retryOfOperationId && owner.conversationId === delivery.conversationId && owner.clientMessageId === delivery.clientMessageId
+            && (decision.decidedBy?.kind !== "legatus" || sameMessageOrigin(owner.command.origin, decisionDeliveryOrigin(decision)));
         });
         if (!linked) return { state: "uncertain", operationId };
         const retry = await resolveSendReceipt(journal.operationId);
@@ -171,22 +197,33 @@ export const prototypeDelivery: PrototypeDelivery = {
     if (verdict?.state === "delivered") return { state: "sent", operationId: journal!.operationId };
     return { state: verdict?.disposition === "lost" ? "failed" : "uncertain", operationId: journal?.operationId ?? operationId };
   },
-  async send(decision) {
+  async send(decision, round) {
+    if (decision.decidedBy?.kind === "legatus") {
+      if (!round) return { state: "failed" };
+      return prototypeDeliveryResponse(await sendRecordedLegatusDecision(round, decision.delivery.clientMessageId));
+    }
     return prototypeDeliveryResponse(await conversationHostPOST(viewerRequest("/api/conversation-host", { conversationId: decision.delivery.conversationId,
       clientMessageId: decision.delivery.clientMessageId, text: decision.delivery.text, policy: "steer-or-queue", images: [] }),
     { actor: decision.decidedBy ?? { kind: "operator" } }));
   },
-  async retry(decision) {
+  async retry(decision, round) {
     const operationId = decision.delivery.operationId!;
     return prototypeDeliveryResponse(await handleRuntimeRetry(viewerRequest(`/api/runtime/operations/${operationId}`), operationId, undefined, () => {
       if (!prototypeAuthorCurrent(decision)) throw new PrototypeError("decision author is no longer authorized", 403);
+      if (decision.decidedBy?.kind === "legatus") {
+        const saved = round && recordedLegatusDelivery(round, decision.delivery.clientMessageId);
+        if (!saved || saved.delivery.operationId !== operationId || saved.delivery.conversationId !== decision.delivery.conversationId
+          || saved.delivery.text !== decision.delivery.text || saved.origin.conversationId !== decision.decidedBy.conversationId) {
+          throw new PrototypeError("the recorded Legatus decision changed before retry", 409);
+        }
+      }
     }));
   },
 };
 
 function prototypeAuthorCurrent(decision: PrototypeDecision): boolean {
-  const actor = decision.decidedBy ?? { kind: "operator" as const };
-  if (actor.kind === "agent") return true;
+  const actor = decision.decidedBy ?? { kind: "operator" };
+  if (actor.kind === "agent" || actor.kind === "legatus") return true;
   if (!activeDeliveryActor(actor)) return false;
   if (!decision.telegramUserId) return true;
   const owner = telegramOwnerActor(decision.telegramUserId);
@@ -212,8 +249,32 @@ export async function refreshPrototypeDelivery(taskId: string | null,reviewId: s
 }
 
 const messageKey = (reviewId: string, revision: number) => revision === 1 ? `${seatMessageKeys.decision}${reviewId}` : `${seatMessageKeys.decision}${reviewId}:${revision}`;
-function decidedBy(request: PrototypeDeliveryContext): NonNullable<PrototypeDecision["decidedBy"]> {
+export function browserDecisionActor(request: NextRequest, project: string | null, expectedProject?: string) {
+  const actor = teamActor(request);
+  if (actor.kind === "anonymous") throw new PrototypeError("sign in required", 401);
+  if ((actor.kind !== "member" && actor.kind !== "operator") || !directOperatorActivityAuthority(request).ok
+    || request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER)) throw new PrototypeError("only the operator may decide prototypes", 403);
+  if (!project || (expectedProject !== undefined && canonicalProject(project) !== expectedProject)) throw new PrototypeError("review not found", 404);
+  try { assertWorkspaceProject(request, project); }
+  catch (error) {
+    if (error instanceof WorkspaceRefusal) throw new PrototypeError("workspace access denied", 403);
+    throw error;
+  }
+  return actor;
+}
+
+function decidedBy(request: PrototypeDeliveryContext, project: string, expectedProject?: string): NonNullable<PrototypeDecision["decidedBy"]> {
   if (inProcess(request)) {
+    if (request.kind === "oauth-member") return { kind: "member", memberId: request.memberId };
+    if (request.kind === "legatus") {
+      try {
+        const citation = legatusDecisionRule(project, request.conversationId, request.ruleId);
+        return { kind: "legatus", conversationId: request.conversationId, ...citation, ...(request.via === "deadline" ? { via: "deadline" as const } : {}) };
+      } catch (error) {
+        if (error instanceof RoleMemoryRefusal) throw new PrototypeError(error.message, 409);
+        throw error;
+      }
+    }
     if (request.kind === "autonomous-seat") return { kind: "agent", conversationId: request.conversationId };
     if (request.telegramUserId !== undefined) {
       const actor = telegramOwnerActor(request.telegramUserId);
@@ -222,8 +283,7 @@ function decidedBy(request: PrototypeDeliveryContext): NonNullable<PrototypeDeci
     }
     return { kind: "operator" };
   }
-  const actor = teamActor(request);
-  return actor.kind === "member" ? { kind: "member", memberId: actor.memberId } : { kind: "operator" };
+  return browserDecisionActor(request, project, expectedProject);
 }
 /**
  * Records the operator's decision and answers at once; the message to the
@@ -234,20 +294,44 @@ function decidedBy(request: PrototypeDeliveryContext): NonNullable<PrototypeDeci
  * an amendment under a key of its own.
  */
 export function decidePrototype(request: PrototypeDeliveryContext,taskId: string | null,input: DecidePrototypeInput | { reviewId: string; retry: true },
-  world: PrototypeWorld = prototypeWorld): boolean {
+  world: PrototypeWorld = prototypeWorld, expectedProject?: string): boolean {
   const reviewId = input.reviewId;
   if (!/^pr_[a-f0-9]{32}$/.test(reviewId)) throw new PrototypeError("invalid review id");
   if (inProcess(request)) request.authorize();
   return mutatePrototypeRound(taskId,reviewId,(round,task) => {
+    const project = task?.project ?? round.project;
+    let issueReportApproval: PrototypeDecision["issueReportApproval"];
     if (inProcess(request)) {
-      request.authorize();
+      request.authorize(project);
+      if (request.kind === "legatus") {
+        const seat = legatusSeatForProject(request.conversationId, project);
+        if (!legatusDecisionsEnabled() || !seat) {
+          throw new PrototypeError("Legatus decisions require the enabled setting and the current Legatus seat's project access", 403);
+        }
+        if (taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)) {
+          issueReportApproval = request.approveIssueReport?.(round);
+        }
+        const ownReportForm = issueReportApproval && project === seat.project;
+        if (round.nativeAssociation || (isLegatusProject(project) && !ownReportForm) || !round.questions?.length || round.variants.length
+          // An answer timer the operator could see and cancel may still settle Legatus's own question.
+          || (request.via === "deadline" ? operatorOnlySeatQuestions(round, !!issueReportApproval) : legatusOperatorOnlyForm(round, !!issueReportApproval))
+          || "retry" in input || input.originalReply !== undefined || input.reject || input.recommendedWithReservation) {
+          throw new PrototypeError("Legatus cannot decide this form", 403);
+        }
+        if (round.decision) throw new PrototypeError("prototype round is already decided", 409);
+        const hidden = existingPrototypeDismissal(reviewId);
+        if (hidden?.taskId === taskId || (task && !prototypeWaitsOnOperator(prototypeReviewSummary(task.prototypeReviews ?? []), task))) {
+          throw new PrototypeError("prototype round is no longer waiting", 409);
+        }
+      }
       if (request.kind === "autonomous-seat" && (round.nativeAssociation || canonicalOrchestratorProject(task?.project ?? round.project ?? "") !== request.project)) throw new PrototypeError("autonomy cannot decide this form", 403);
-      if (task && (runsElsewhere(task) || (!round.decision && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id))) {
+      if (task && (runsElsewhere(task) || (request.kind !== "oauth-member" && !round.decision && prototypeReviewSummary(task.prototypeReviews ?? [])?.waitingReviewId !== round.id))) {
         throw new PrototypeError("prototype round is no longer waiting", 409);
       }
     }
     let nativeAssociationApproval: PrototypeDecision["nativeAssociationApproval"];
     if (round.nativeAssociation) {
+      if (inProcess(request) && request.kind === "oauth-member") throw new PrototypeError(NATIVE_ASSOCIATION_AUTHORIZATION_ERROR, 403);
       if (inProcess(request)) nativeAssociationApproval = "paired-owner";
       else {
         if (!directOperatorActivityAuthority(request).ok || request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) || !authenticatedOwner(request, ownerReviewDestination().chatId)) {
@@ -256,6 +340,10 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
         nativeAssociationApproval = "owner-session";
       }
     }
+    const actor = decidedBy(request, project, expectedProject);
+    const reportOperatorProof = taskId === null && round.questions?.some(question => question.id === ISSUE_REPORT_QUESTION_ID)
+      && (inProcess(request) ? request.kind === "operator-in-process" && !!request.telegramUserId && issueReportPairedOwner() === request.telegramUserId : issueReportOperatorProof(request))
+      ? true : undefined;
     if ("retry" in input) {
       if (!round.decision) throw new PrototypeError("save a decision before retrying");
       if (prototypeDeliverySettled(round.decision.delivery)) return false;
@@ -265,7 +353,6 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
       round.decision.delivery.startedAt = new Date().toISOString();
       // An authenticated person explicitly adopts this exact saved reply. A
       // legacy operator record alone supplies no member identity for recovery.
-      const actor = decidedBy(request);
       if ((!round.decision.decidedBy || round.decision.decidedBy.kind === "operator") && actor.kind === "member") {
         round.decision.decidedBy = actor;
         delete round.decision.telegramUserId;
@@ -289,6 +376,9 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     let answers: PrototypeDecision["answers"];
     try { if (questionnaire) answers = input.skip ? recommendedAnswers(round.questions!) : normalizePrototypeAnswers(round.questions!, input.answers, input.comment, ownerReply, ownerReply || inProcess(request) && request.kind === "autonomous-seat"); }
     catch (error) { throw new PrototypeError((error as Error).message); }
+    if (issueReportApproval && (input.skip || !explicitIssueReportApproval(answers, ISSUE_REPORT_QUESTION_ID, issueReportOptions(round)))) {
+      throw new PrototypeError("Choose the exact report approval option explicitly or leave this form for the operator", 403);
+    }
     const skipped = input.skip ? true : undefined;
     const chosen = [...input.chosen].sort((a,b) => a-b);
     if (round.nativeAssociation && !input.skip && !input.reject && !input.recommendedWithReservation
@@ -301,27 +391,36 @@ export function decidePrototype(request: PrototypeDeliveryContext,taskId: string
     const prior = round.decision;
     /* The same answers from someone else are a decision of their own: a person
        who confirms what an agent chose becomes the one who decided it. */
-    if (prior && JSON.stringify(prior.decidedBy ?? { kind: "operator" }) === JSON.stringify(decidedBy(request)) && prior.comment === input.comment && JSON.stringify(prior.chosen) === JSON.stringify(chosen)
+    if (prior && JSON.stringify(prior.decidedBy ?? { kind: "operator" }) === JSON.stringify(actor) && prior.comment === input.comment && JSON.stringify(prior.chosen) === JSON.stringify(chosen)
       && JSON.stringify(prior.answers) === JSON.stringify(answers) && prior.skipped === skipped && prior.rejected === input.reject
       && prior.originalReply === input.originalReply && prior.recommendedWithReservation === input.recommendedWithReservation
-      && prior.nativeAssociationApproval === nativeAssociationApproval) return false;
-    if (prior && inProcess(request) && !round.nativeAssociation) throw new PrototypeError("prototype round is already decided", 409);
+      && prior.reportOperatorProof === reportOperatorProof && prior.nativeAssociationApproval === nativeAssociationApproval) return false;
+    if (prior && inProcess(request) && request.kind !== "oauth-member" && !round.nativeAssociation) {
+      const ownerReplacesLegatus = request.kind === "operator-in-process" && prior.decidedBy?.kind === "legatus"
+        && (!task || task.prototypeReviews?.at(-1)?.id === round.id);
+      if (!ownerReplacesLegatus) throw new PrototypeError("prototype round is already decided", 409);
+    }
     /* A record written before revisions existed may have been handed over
        without a mark, unless it never had anyone to go to. */
     const handedOver = prior && (prior.revision === undefined ? prior.delivery.state !== "no-orchestrator" : prior.delivery.dispatchedAt !== undefined);
-    const revision = prior ? (prior.revision ?? 1) + 1 : 1;
-    const recipient = world.orchestrator(task?.project ?? round.project);
+    const revision = (prior ? prior.revision ?? 1 : round.priorDelegatedReport?.revision ?? 0) + 1;
+    const recipient = world.orchestrator(project);
     const autonomous = inProcess(request) && request.kind === "autonomous-seat";
-    let completeText = prototypeDecisionText(task, round, { chosen, comment: input.comment, answers, skipped, rejected: input.reject, recommendedWithReservation: input.recommendedWithReservation }, handedOver ? { at: prior.at } : undefined, autonomous ? "seat" : "operator");
+    let completeText = prototypeDecisionText(task, round, { chosen, comment: input.comment, answers, skipped, rejected: input.reject, recommendedWithReservation: input.recommendedWithReservation }, handedOver ? { at: prior.at } : round.priorDelegatedReport, actor.kind === "legatus" ? "legatus" : autonomous ? "seat" : "operator");
+    if (actor.kind === "legatus" && task) completeText = `Legatus decision.\n${completeText}`;
+    if (actor.kind === "legatus" && actor.via === "deadline") completeText = `The operator's answer deadline passed; Legatus took the recommended answers.\n${completeText}`;
     if (autonomous) completeText = `Autonomous seat decision. The operator can amend this form to undo.\n${completeText}`;
     const text = ownerReply ? ownerDeliveryText(completeText, round) : completeText;
     if (questionnaire && Buffer.byteLength(text) > MAX_STRUCTURED_TEXT_BYTES) throw new PrototypeError("the answer is too long to send; shorten the comment");
+    if (prior?.issueReportApproval) round.priorDelegatedReport = { at: prior.at, revision: prior.revision ?? 1 };
     round.decision = { chosen, ...(ownerReply ? { originalReply: input.originalReply } : {}), ...(input.recommendedWithReservation ? { recommendedWithReservation: true as const } : {}),
       ...(input.reject ? { rejected: true as const } : {}), ...(answers ? { answers } : {}), ...(skipped ? { skipped } : {}), comment: input.comment, at: new Date().toISOString(),
-      decidedBy: decidedBy(request), ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
+      ...(reportOperatorProof ? { reportOperatorProof } : {}),
+      ...(issueReportApproval ? { issueReportApproval } : {}),
+      decidedBy: actor, ...(inProcess(request) && request.kind === "operator-in-process" && request.telegramUserId ? { telegramUserId: request.telegramUserId } : {}), ...(nativeAssociationApproval ? { nativeAssociationApproval } : {}), revision, delivery: {
         state: recipient ? "pending" : "no-orchestrator", conversationId: recipient, clientMessageId: messageKey(reviewId, revision), text } };
     return true;
-  });
+  }, !inProcess(request) || request.kind === "operator-in-process" || request.kind === "oauth-member");
 }
 
 /** A delivery attempt's word on a decision that changed meanwhile is about a
@@ -449,7 +548,7 @@ export async function attemptPrototypeDelivery(taskId: string | null, reviewId: 
             if (expired()) return retireExpired();
             // Dispatch authorization is checked again by the real ingress. The
             // retry path also checks the original member immediately before use.
-            result = await (recovered === null ? ports.delivery.send(decision) : ports.delivery.retry(decision))
+            result = await (recovered === null ? ports.delivery.send(decision, round) : ports.delivery.retry(decision, round))
               .catch((): PrototypeDeliveryResult => ({ state: "uncertain" }));
           }
         }

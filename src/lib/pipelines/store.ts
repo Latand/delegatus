@@ -1,6 +1,8 @@
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
+import { retireContinuationPublication } from "./headContinuation";
+import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
 import { hostTerminationCheckpointCurrent, hostTerminationKey } from "./hostTerminationProof";
 import { settleAttemptAccounting } from "./attemptAccounting";
 import { declaredClassSchema } from "./accounting";
@@ -8,7 +10,7 @@ import { settleClosedPipelineAttempts } from "./closeAttempts";
 import { assertPipelineNotRetiring, admitAttemptRetirement } from "./retirementClaim";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { agentRegistry } from "@/lib/agent/registry";
-import { defaultStageFailEdge } from "./failEdgeBudget";
+import { defaultStageFailEdge, failEdgeExhaustion, passedBudgetFix } from "./failEdgeBudget";
 import { projectStoreSignature } from "@/lib/projects/persistence";
 import { mergePublicationRecovery, publicationInterrupted, PUBLICATION_RETRY_DELAYS_MS, recordPublicationFailure, recoverablePublication } from "./publicationHistory";
 import { deepFreeze } from "@/lib/deepFreeze";
@@ -27,9 +29,9 @@ import { deliveryPullRequestRepository } from "@/lib/forge/workLinks";
 import { statePath } from "@/lib/configDir";
 import { canonicalProject, projectAliasSnapshot, projectAliasResolver } from "@/lib/projects/aliases";
 import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/projectKeyIndex";
-import { FileTransactionBusyError, refuseBusyBeforeAdmission } from "@/lib/state/fileTransaction";
+import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
-import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StateSnapshotChangedError, SqliteStateCollection, type StateBoundedTransaction, type StateCollectionSeed } from "@/lib/state/sqliteStateStore";
+import { initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -181,6 +183,15 @@ export async function selectControllerPipelines(kind: import("@/lib/state/pipeli
   return pipelineStore().pipelineControllerSelection(kind, throughOrder, controllerPipelineKeys());
 }
 
+export function selectForgePipelines(kind: import("@/lib/state/pipelineControllerSchedule").ForgeSelection) {
+  return withViewerOperation("forge.auto-merge", () => waitForStateLock("pipelines.controller-read", () =>
+    pipelineStore().forgeSelection(kind, lane => lane.delivery)));
+}
+
+export async function selectProvisioningSlice(throughOrder: number, now: number): Promise<Pipeline[]> {
+  return pipelineStore().pipelineControllerSelection("provisioning", throughOrder, controllerPipelineKeys(), { now, limit: 4 });
+}
+
 /** Indexed row + scheduling generation, including writers that bypass the
  * collection revision. This read never decodes history or waits on a lease. */
 export function controllerPipelineVersionNow(id: string): string {
@@ -197,13 +208,14 @@ export async function wakePipelineCpuStage(id: string, stage: string, attempt: n
     { waitMs: Math.max(0, expiresAt - Date.now()), subject: "pending-stage" });
 }
 
-export async function findControllerPipeline(id: string): Promise<Pipeline | null> {
-  return waitForStateLock("pipelines.controller-candidate", () => stateLockAttempt("pipelines.controller-candidate", () => pipelineStore().pipelineControllerCandidate(id)));
+export async function findControllerPipeline(id: string, waitMs?: number): Promise<Pipeline | null> {
+  return waitForStateLock("pipelines.controller-candidate", () => stateLockAttempt("pipelines.controller-candidate", () => pipelineStore().pipelineControllerCandidate(id)), { waitMs });
 }
 export async function controllerAttemptWindow(id: string, after: number, stage: string) {
   return withViewerOperation("pipelines.controller-read", () => waitForStateLock("pipelines.controller-attempts", () =>
     stateLockAttempt("pipelines.controller-attempts", () => performanceSpans.sync("controller.lane", () => ({
       window: pipelineStore().pipelineAttemptWindow(id, after, 16), current: pipelineStore().pipelineCurrentReferences(id, stage),
+      total: pipelineStore().pipelineAttemptCount(id),
     })))));
 }
 export async function controllerOtherTerminalHosts(id: string, selected: readonly number[]): Promise<boolean> {
@@ -226,8 +238,23 @@ export async function pipelineRecoveryWindow(after: { row_order: number; row_key
   return waitForStateLock("pipelines.provider-recovery-schedule", () => stateLockAttempt("pipelines.provider-recovery-schedule", () => pipelineStore().pipelineRecoveryWindow(after, limit)));
 }
 
-export async function selectPipelineControllerWork(now: number, excluded: readonly string[]) {
-  return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickWork(now, excluded)));
+export async function selectPipelineControllerWork(now: number, excluded: readonly string[], limit = 4, preferred: readonly string[] = []) {
+  return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickWork(now, excluded, limit, preferred)));
+}
+export async function selectPipelineControllerHandoffWaits(prefix: string, excluded: readonly string[], limit: number) {
+  return waitForStateLock("pipelines.controller-handoff", () => stateLockAttempt("pipelines.controller-handoff", () =>
+    pipelineStore().pipelineHandoffWaits(prefix, excluded, limit)), { waitMs: 0 });
+}
+export async function selectExcludedProvisioning(now: number, excluded: readonly string[]) {
+  return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () =>
+    pipelineStore().dueExcludedProvisioning(now, excluded)));
+}
+export async function acknowledgeExcludedProvisioning(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, retryAt: number) {
+  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgeExcludedProvisioning(work, retryAt);
+}
+export async function provisioningCacheOwnerKeys(identity: string): Promise<string[]> {
+  return waitForStateLock("pipelines.controller-candidate", () => stateLockAttempt("pipelines.controller-candidate", () =>
+    pipelineStore().provisioningCacheOwnerKeys(identity)));
 }
 export async function pipelineControlOwnership(key: string) {
   return waitForStateLock("pipelines.control-ownership", () => stateLockAttempt("pipelines.control-ownership", () =>
@@ -257,8 +284,8 @@ export async function deferPipelineControllerWork(work: import("@/lib/state/pipe
 export async function pipelineControllerReady(now: number, excluded: readonly string[]) {
   return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule", () => pipelineStore().pipelineTickReady(now, excluded)));
 }
-export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number) {
-  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt);
+export async function acknowledgePipelineControllerWork(work: import("@/lib/state/pipelineControllerSchedule").PipelineTickWork, cursor: number, dueAt: number, parked = false) {
+  return (await waitForStateLock("pipelines.controller-schedule", pipelineStore)).acknowledgePipelineTick(work, cursor, dueAt, parked);
 }
 
 export type PipelineStartupOwnership = { id: string; attempts: Array<{ conversationId: string | null; agentPath: string | null; sessionId: string | null; state: string; suspended?: true }>;
@@ -893,6 +920,33 @@ function archiveStore(): SqliteStateCollection<Pipeline> {
   return stores().archive;
 }
 
+/** A moving registry is read again this often before its reader gives up. */
+const OWNER_READ_ATTEMPTS = 3;
+/** One worktree slice rechecks current owners before every action. Keep only
+ * its projection: a later read decodes the rows written since, and starts over
+ * when the database file or the project aliases were replaced meanwhile. */
+export function worktreeOwnerReader<R>(project: (row: Pipeline) => R) {
+  let held: { projection: OwnerProjection<R>; owners: R[] } | undefined;
+  return () => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const projection = pipelineStore().projectOwners(project, held?.projection);
+        if (projection !== held?.projection) held = { projection, owners: projectedOwners(projection) };
+        return held!.owners;
+      } catch (error) {
+        if (!(error instanceof StateSnapshotChangedError) || attempt >= OWNER_READ_ATTEMPTS) throw error;
+        held = undefined;
+      }
+    }
+  };
+}
+
+/** The archived lanes' facts, reading only the rows written since `prior`. The
+ * facts must not depend on project aliases: a change there keeps `prior`. */
+export function projectArchivedOwners<R>(project: (row: Pipeline) => R, prior?: OwnerProjection<R>): Promise<OwnerProjection<R>> {
+  return archiveStore().projectOwnersPaged(project, prior);
+}
+
 /** SQLite revisions, database identity and project aliases validate the shared
     read cache. The exported reader decides whether to copy its records. */
 function cachedPipelines(): readonly Pipeline[] {
@@ -904,8 +958,11 @@ function cachedPipelines(): readonly Pipeline[] {
     Every call still returns independently mutable records via the same revive
     pass `loadPipelines` uses, so a projection overlay can never write into the
     cache. */
-export function loadPipelinesForProjection(): Pipeline[] {
-  return cachedPipelines().map((pipeline) => withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline)));
+export function loadPipelinesForProjection(onSource?: (source: Pipeline) => void): Pipeline[] {
+  return cachedPipelines().map((pipeline) => {
+    onSource?.(pipeline);
+    return withDeliveryPublicationDetail(cloneLoadedPipeline(pipeline));
+  });
 }
 
 /** Reuse the lane card's existing publication/detail slot. Never persist this
@@ -977,10 +1034,7 @@ export function pipelineLockWaitMs(): number {
  * earlier persist may have committed. Lease release never throws; failed
  * releases are retried in the background. */
 export async function withPipelineMutation<T>(
-  mutate: (pipelines: Pipeline[], persist: {
-    (): Promise<void>;
-    (records: readonly Pipeline[]): Promise<void>;
-  }) => Promise<T> | T,
+  mutate: (pipelines: Pipeline[], persist: (records?: readonly Pipeline[], withCommit?: StateCommitFence) => Promise<void>) => Promise<T> | T,
   observeHold?: (heldMs: number) => void,
 ): Promise<T> {
   return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(async (admitted) => (await waitForStateLock("pipelines.open", pipelineStore, { waitMs: pipelineLockWaitMs() })).mutate((pipelines, persist) => {
@@ -1109,21 +1163,32 @@ function releaseTerminalDelivery(pipeline: Pipeline): void {
   deliveryJournal(pipeline, "release", `pipeline ${pipeline.state}`);
 }
 
-/** A completed comparison can resume delivery at its passed terminal stage,
- * without repeating the work or inventing a review verdict. */
+/** Resume delivery at the passed attempt that completed a comparison. */
 export function completedComparisonPass(pipeline: Pipeline): string | null {
   if (pipeline.state !== "completed" || pipeline.delivery?.disposition !== "comparison"
     || pipeline.hiddenAt || !/^[0-9a-f]{40}$/i.test(pipeline.lastPassedCommit)) return null;
-  const terminal = pipeline.stages.filter(stage => {
+  const terminal = new Set<string>();
+  for (const stage of pipeline.stages) {
+    if (stage.next !== null) continue;
     const attempt = pipeline.runs.find(run => run.stageId === stage.id)?.attempts.at(-1);
-    return stage.next === null && attempt?.state === "passed" && attempt.verdict?.status === "pass"
-      && attempt.completedAt && !attempt.historical;
-  });
-  return terminal.length === 1 ? terminal[0]!.id : null;
+    if (!attempt?.completedAt || attempt.historical) continue;
+    if (attempt.state === "passed" && attempt.verdict?.status === "pass") terminal.add(stage.id);
+    if (!stage.onFail || failEdgeExhaustion(stage.onFail) !== "advance") continue;
+    const fix = passedBudgetFix(pipeline, stage, attempt);
+    if (fix?.completedAt && fix.verdict?.status === "pass") {
+      const run = pipeline.runs.find(run => run.attempts.at(-1) === fix);
+      if (run) terminal.add(run.stageId);
+    }
+  }
+  return terminal.size === 1 ? [...terminal][0]! : null;
 }
 
 export function pipelineDeliveryLookup(query: { requestKey: string } | { repository: string; branch: string; active?: boolean }): Pipeline | null {
   return pipelineStore().pipelineLookup(query);
+}
+
+export function hasLaterArchivedDeliveryOwner(target: PipelineDeliveryTarget, epoch: number, matches: (lane: Pipeline) => boolean): boolean {
+  return pipelineStore().hasLaterArchivedDeliveryOwner(target.repository, target.branch, epoch, matches);
 }
 
 export function unclaimedPipelinePublications(): Pipeline[] {
@@ -1151,6 +1216,46 @@ export async function withDeliveryMutationAsync<R>(operation: (tx: StateBoundedT
     admitted();
     return operation(tx);
   }, remaining()));
+}
+
+/** Update one record in place. Holding both leases keeps archival from moving
+ * the row between the lookup and the write. Active records take precedence. */
+export function withPipelineRecordMutation<R>(id: string, change: (pipeline: Pipeline | null, persist: () => void) => R): Promise<R> {
+  return withViewerOperation("pipelines.mutation", () => refuseBusyBeforeAdmission(admitted =>
+    waitForStateLock("pipelines.record-mutation", () => {
+      const { active, archive } = stores();
+      const archived: Pipeline[] = [];
+      return active.boundedPatch(2, tx => {
+        admitted();
+        const current = tx.get(id);
+        const pipeline = current ?? archive.get(id);
+        return change(pipeline, () => {
+          if (current) tx.put(current);
+          else if (pipeline) archived.push(pipeline);
+        });
+      }, undefined, { collection: archive, prepare: () => ({ records: archived }) });
+    }, { waitMs: pipelineLockWaitMs(), subject: id })));
+}
+
+/** Checkpoint callbacks are replayable. SQLite rolls the whole patch back on
+ * overflow, so re-admit once with a larger cap and recheck all row fences. */
+export async function withProvisioningCheckpoint<R>(operation: (tx: StateBoundedTransaction<Pipeline>) => R, waitMs: number): Promise<R> {
+  const deadline = performance.now() + Math.max(0, Math.min(500, waitMs));
+  try {
+    return await withDeliveryMutationAsync(operation, 4, deadline);
+  } catch (error) {
+    if (!(error instanceof StatePatchRowBudgetExceededError) || performance.now() >= deadline) throw error;
+    try {
+      return await withDeliveryMutationAsync(tx => {
+        // A zero-wait lease acquisition can still make its first attempt.
+        if (performance.now() >= deadline) throw error;
+        return operation(tx);
+      }, 8, deadline);
+    } catch (retryError) {
+      if (retryError instanceof StoreBusyBeforeAdmissionError && performance.now() >= deadline) throw error;
+      throw retryError;
+    }
+  }
 }
 
 /** A short state admission publishes the durable fence. The sweep owns its
@@ -1222,6 +1327,8 @@ export async function createPipelineWithDelivery(pipeline: Pipeline, target: Pip
       }))) {
       throw new Error("target already owned or has unfinished PR work; Delegatus could not claim the refresh delivery branch");
     }
+    const refusal = mergeStageRefusal(pipeline, target, comparison, () => tx.pipelineLookup({ ...target, active: true }));
+    if (refusal) throw new MergeStageRefusedError(refusal.error);
     assignPipelineDelivery(pipeline, target, comparison, tx.pipelineLookup);
     tx.put(pipeline);
     return pipeline;
@@ -1286,6 +1393,8 @@ export async function takeoverPipelineDelivery(id: string, expectedOwner: string
     pipeline.publicationRecovery = mergePublicationRecovery(old?.publicationRecovery, pipeline.publicationRecovery);
     if (old?.delivery && activeOld) {
       withdrawPipelineMerge(old, `Merge superseded by delivery owner ${pipeline.id}`, new Date().toISOString());
+      const retired = retireContinuationPublication(old, `delivery was taken over by ${pipeline.id} before the push started`);
+      if (retired) deliveryJournal(old, "recovery", retired, conversationId);
       old.delivery.active = false;
       old.delivery.publish = "disabled";
       old.delivery.releasedAt = new Date().toISOString();
@@ -1394,6 +1503,7 @@ export function archivedPipelinesRevision(): number {
 }
 
 function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
+  if (pipeline.provisioningJob) return false;
   const taskLinks = loadTasksByIds(new Set(pipeline.taskIds)).flatMap(task => task.workLinks ?? []);
   if (issueDeliveryHoldsArchive(pipeline, nowMs, taskLinks)) return false;
   // The receipt sweep reads the hot collection, even after closure or hiding.
@@ -1444,21 +1554,24 @@ export function checkpointPipelineRollbackMirrorsForDemotion(): { pipelines: num
   return { pipelines, pipelinesArchive };
 }
 
-export async function checkpointPipelineRollbackMirrorsForDemotionAsync(): Promise<{ pipelines: number; pipelinesArchive: number }> {
+export async function checkpointPipelineRollbackMirrorsForDemotionAsync(
+  beforeArchive?: () => void,
+): Promise<{ pipelines: number; pipelinesArchive: number }> {
   const { active, archive } = stores();
   const pipelines = await active.checkpointMirrorForDemotionAsync((pipelines, revision, schemaVersion) => {
     atomicWriteJson(pipelinesFile(), { schemaVersion, _sqliteRevision: revision, pipelines });
   });
+  beforeArchive?.();
   const pipelinesArchive = await archive.checkpointMirrorForDemotionAsync((pipelines, revision, schemaVersion) => {
     atomicWriteJson(pipelinesArchiveFile(), { schemaVersion, _sqliteRevision: revision, pipelines });
   });
   return { pipelines, pipelinesArchive };
 }
 
-/** Active collection source for the bounded MCP selection projection. */
-export function pipelineSelectionSource() {
-  const collection = pipelineStore();
-  return { filename: stateDatabaseFile(), read: (id: string) => collection.get(id) };
+/** By-id materialization for the bounded MCP selection projection. */
+export function pipelineSelectionSource(includeArchived = false) {
+  const { active, archive } = stores();
+  return { filename: stateDatabaseFile(), read: (id: string) => active.get(id) ?? (includeArchived ? archive.get(id) : null) };
 }
 
 /** Bind one in-flight operation to its store, avoiding state-path resolution
@@ -1470,6 +1583,11 @@ export function pipelineRecordReader(pipelineId: string) {
     version: active.pipelineRecordVersionReader(pipelineId, authority),
     read: () => active.get(pipelineId) ?? archive.get(pipelineId),
   };
+}
+
+export function findPipelineLaunchOwner(launchId: string): Pipeline | null {
+  const id = pipelineStore().pipelineLaunchOwner(launchId);
+  return id ? findPipelineRecord(id) : null;
 }
 
 /** Full-record read by id: the hot registry first, then the archive. */
@@ -1492,20 +1610,89 @@ export function loadPipelinesForTask(taskId: string): Pipeline[] {
   });
 }
 
+export function loadPipelinesForTasks(taskIds: readonly string[], laneIds?: readonly string[]): Pipeline[] {
+  const lanes = new Map<string, Pipeline>();
+  for (const row of readPipelineRowsForTasks(stateDatabaseFile(), taskIds, laneIds)) {
+    const lane = decodePipeline(row);
+    if (lane && !lanes.has(lane.id)) lanes.set(lane.id, lane);
+  }
+  return [...lanes.values()];
+}
+
+/** The facts filesystem retention reads from one active lane: its state, the
+ * directories it works in, whether its close or delivery is still settling,
+ * whether its checkout was established, and (with `texts`) its brief. A field
+ * the record does not have reads as `null`. */
+export type LaneRetentionFacts = {
+  id: string;
+  state: Pipeline["state"];
+  pausedState: Pipeline["pausedState"];
+  worktreeDir: string | null;
+  repoDir: string | null;
+  closeTeardown: Pipeline["closeTeardown"] | null;
+  closeReport: Pipeline["closeReport"] | null;
+  activationCloseRequested: boolean | null;
+  delivery: { active: boolean | null; operation: { state: string | null } | null } | null;
+  checkoutVerified: boolean | null;
+  lastPassedCommit: string | null;
+  provisioningJob: { step: import("./provisioningRecord").ProvisionStep | null } | null;
+  runs: { attempts: { historical: boolean | null; launchId: string | null; retiredLaunches: readonly unknown[] | null }[] }[];
+  task?: string | null;
+  spec?: string | null;
+  inputContext?: unknown;
+  stages?: { prompt: string | null }[];
+};
+
+const nullable = <T>(value: T | undefined): T | null => value === undefined ? null : value;
+
+/** Retention facts of a fully loaded lane, for installations whose lanes are
+ * not in SQLite yet; the SQLite reader answers the same shape. */
+export function laneRetentionFactsOf(lane: Pipeline, texts = false): LaneRetentionFacts {
+  return {
+    id: lane.id, state: lane.state, pausedState: nullable(lane.pausedState),
+    worktreeDir: nullable(lane.worktreeDir), repoDir: nullable(lane.repoDir),
+    closeTeardown: nullable(lane.closeTeardown), closeReport: nullable(lane.closeReport),
+    activationCloseRequested: nullable(lane.activationCloseRequested),
+    delivery: lane.delivery ? { active: nullable(lane.delivery.active), operation: { state: nullable(lane.delivery.operation?.state) } } : null,
+    checkoutVerified: nullable(lane.checkoutVerified), lastPassedCommit: nullable(lane.lastPassedCommit),
+    provisioningJob: lane.provisioningJob ? { step: nullable(lane.provisioningJob.step) } : null,
+    runs: lane.runs.map(run => ({ attempts: run.attempts.map(attempt => ({ historical: nullable(attempt.historical),
+      launchId: nullable(attempt.launchId), retiredLaunches: nullable(attempt.retiredLaunches) })) })),
+    ...(texts ? { task: nullable(lane.task), spec: nullable(lane.spec), inputContext: nullable(lane.inputContext),
+      stages: lane.stages.map(stage => ({ prompt: nullable(stage.prompt) })) } : {}),
+  };
+}
+
+/** Every active lane's retention facts, read in the helper that runs the
+ * cleanup sweeps. The full list load keeps every lane's whole record in the
+ * process: about 380 MiB for 437 lanes on a production install, which with a
+ * walk on top exceeded the helper's 768 MiB cap. These facts are cut out
+ * inside SQLite and keep no cache. A record the full loader would reject still
+ * answers its directories here, so retention protects at least what it did. */
+export function laneRetentionFacts(options: { texts?: boolean } = {}): LaneRetentionFacts[] {
+  const filename = stateDatabaseFile();
+  const rows = stateCollectionsInitialized(filename, pipelineStateCollectionSeeds())
+    ? readPipelineRetentionFacts(filename, options.texts === true) : null;
+  if (rows === null) return loadPipelinesForList().map(lane => laneRetentionFactsOf(lane, options.texts === true));
+  return rows as LaneRetentionFacts[];
+}
+
 /** Bounded feed for consumers that need task membership changes without loading
  * the full pipeline registry. The cursor follows the active collection log. */
-export function pipelineTaskBindingSource() {
+export function pipelineChangeSource() {
   const collection = pipelineStore();
   return {
     revision: () => collection.revision(),
     changesAfter: (revision: number, key: string, limit: number) => collection.changesAfter(revision, key, limit),
     parse: (valueJson: string) => {
       const pipeline = decodePipeline(JSON.parse(valueJson));
-      if (!pipeline) throw new PipelineStoreError("invalid pipeline row in task-binding feed");
+      if (!pipeline) throw new PipelineStoreError("invalid pipeline row in change feed");
       return pipeline;
     },
   };
 }
+
+export const pipelineTaskBindingSource = pipelineChangeSource;
 
 /** Validates durable task membership at the pipeline store seam. */
 export function pipelineTaskLinkError(
@@ -1514,6 +1701,8 @@ export function pipelineTaskLinkError(
   tasks: readonly BoardTask[],
   options: { allowMissing?: boolean } = {},
 ): string | null {
+  const resolveProject = projectAliasResolver();
+  const project = resolveProject(pipeline.project);
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
   for (const taskId of taskIds) {
     const task = tasksById.get(taskId);
@@ -1521,7 +1710,7 @@ export function pipelineTaskLinkError(
       if (options.allowMissing) continue;
       return `task not found: ${taskId}`;
     }
-    if (task.project !== pipeline.project) return `task project does not match pipeline project: ${taskId}`;
+    if (resolveProject(task.project) !== project) return `task project does not match pipeline project: ${taskId}`;
   }
   return null;
 }

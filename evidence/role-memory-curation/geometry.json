@@ -15,14 +15,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -30,43 +22,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 254.984375,
-            "right": 265.21875,
-            "top": 391,
-            "bottom": 403
+            "left": 903.921875,
+            "right": 914.15625,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 265.21875,
-            "right": 419.25,
-            "top": 391,
-            "bottom": 403
+            "left": 914.15625,
+            "right": 995.34375,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 914.15625,
+            "right": 995.34375,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 995.34375,
+            "right": 1005.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1005.578125,
+            "right": 1068.21875,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 995.34375,
+            "right": 1005.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1005.578125,
+            "right": 1068.21875,
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
-          "left": 200,
-          "right": 480.65625,
-          "top": 337,
-          "bottom": 405
+          "left": 567,
+          "right": 1068.21875,
+          "top": 224,
+          "bottom": 259
         },
-        "removeLeft": 488.65625
+        "removeLeft": 1239
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 282
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 741.796875,
+        "restoreLeft": 1219.546875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -86,14 +97,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -101,43 +104,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 254.984375,
-            "right": 265.21875,
-            "top": 391,
-            "bottom": 403
+            "left": 903.921875,
+            "right": 914.15625,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 265.21875,
-            "right": 419.25,
-            "top": 391,
-            "bottom": 403
+            "left": 914.15625,
+            "right": 995.34375,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 914.15625,
+            "right": 995.34375,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 995.34375,
+            "right": 1005.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1005.578125,
+            "right": 1068.21875,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 995.34375,
+            "right": 1005.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1005.578125,
+            "right": 1068.21875,
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
-          "left": 200,
-          "right": 480.65625,
-          "top": 337,
-          "bottom": 405
+          "left": 567,
+          "right": 1068.21875,
+          "top": 224,
+          "bottom": 259
         },
-        "removeLeft": 488.65625
+        "removeLeft": 1239
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 282
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 741.796875,
+        "restoreLeft": 1219.546875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -157,14 +179,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -172,49 +186,74 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 180.375,
-            "right": 190.609375,
-            "top": 391,
-            "bottom": 403
+            "left": 767.921875,
+            "right": 778.15625,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 190.609375,
-            "right": 278.828125,
-            "top": 391,
-            "bottom": 403
+            "left": 778.15625,
+            "right": 859.34375,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 64,
-            "right": 126.640625,
-            "top": 407,
-            "bottom": 419
+            "left": 778.15625,
+            "right": 859.34375,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 859.34375,
+            "right": 869.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 869.578125,
+            "right": 902.171875,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 431,
+            "right": 457.84375,
+            "top": 261,
+            "bottom": 273
+          },
+          {
+            "left": 859.34375,
+            "right": 869.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 869.578125,
+            "right": 902.171875,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 431,
+            "right": 457.84375,
+            "top": 261,
+            "bottom": 273
           }
         ],
         "body": {
-          "left": 64,
-          "right": 288.65625,
-          "top": 337,
-          "bottom": 421
+          "left": 431,
+          "right": 927,
+          "top": 224,
+          "bottom": 275
         },
-        "removeLeft": 296.65625
+        "removeLeft": 935
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 298
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 605.796875,
+        "restoreLeft": 915.546875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -234,13 +273,99 @@
           {
             "kind": "role",
             "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 767.921875,
+            "right": 778.15625,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "kind": "project",
-            "overflow": 0
+            "left": 778.15625,
+            "right": 859.34375,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "kind": "machine",
+            "left": 778.15625,
+            "right": 859.34375,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 859.34375,
+            "right": 869.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 869.578125,
+            "right": 902.171875,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 431,
+            "right": 457.84375,
+            "top": 261,
+            "bottom": 273
+          },
+          {
+            "left": 859.34375,
+            "right": 869.578125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 869.578125,
+            "right": 902.171875,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 431,
+            "right": 457.84375,
+            "top": 261,
+            "bottom": 273
+          }
+        ],
+        "body": {
+          "left": 431,
+          "right": 927,
+          "top": 224,
+          "bottom": 275
+        },
+        "removeLeft": 935
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 605.796875,
+        "restoreLeft": 915.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 440,
+      "scheme": "light",
+      "frame": "variant-1-440-en-light-history.png",
+      "archiveFrame": "variant-1-440-en-light-archive.png",
+      "undoneFrame": "variant-1-440-en-light-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
             "overflow": 0
           }
         ]
@@ -249,49 +374,144 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 180.375,
-            "right": 190.609375,
-            "top": 391,
-            "bottom": 403
+            "left": 366.921875,
+            "right": 373.953125,
+            "top": 282.5,
+            "bottom": 294.5
           },
           {
-            "left": 190.609375,
-            "right": 278.828125,
-            "top": 391,
-            "bottom": 403
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 64,
-            "right": 126.640625,
-            "top": 407,
-            "bottom": 419
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 64,
-          "right": 288.65625,
-          "top": 337,
-          "bottom": 421
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 296.65625
+        "removeLeft": 388
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 298
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 376.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 440,
+      "scheme": "dark",
+      "frame": "variant-1-440-en-dark-history.png",
+      "archiveFrame": "variant-1-440-en-dark-archive.png",
+      "undoneFrame": "variant-1-440-en-dark-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 366.921875,
+            "right": 373.953125,
+            "top": 282.5,
+            "bottom": 294.5
+          },
+          {
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 30,
+            "right": 111.1875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 111.1875,
+            "right": 121.421875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 121.421875,
+            "right": 184.0625,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+        "removeLeft": 388
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 376.546875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -311,14 +531,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -326,43 +538,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 93.984375,
-            "right": 104.21875,
-            "top": 373,
-            "bottom": 385
+            "left": 65.8125,
+            "right": 76.046875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 104.21875,
-            "right": 258.25,
-            "top": 373,
-            "bottom": 385
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 39,
-          "right": 321,
-          "top": 319,
-          "bottom": 387
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 329
+        "removeLeft": 338
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 326.546875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -382,13 +613,87 @@
           {
             "kind": "role",
             "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 65.8125,
+            "right": 76.046875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "kind": "project",
-            "overflow": 0
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "kind": "machine",
+            "left": 76.046875,
+            "right": 157.234375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 157.234375,
+            "right": 167.46875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 167.46875,
+            "right": 230.109375,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
+        },
+        "removeLeft": 338
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 326.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 320,
+      "scheme": "light",
+      "frame": "variant-1-320-en-light-history.png",
+      "archiveFrame": "variant-1-320-en-light-archive.png",
+      "undoneFrame": "variant-1-320-en-light-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
             "overflow": 0
           }
         ]
@@ -397,43 +702,144 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 93.984375,
-            "right": 104.21875,
-            "top": 373,
-            "bottom": 385
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 313,
+            "bottom": 325
           },
           {
-            "left": 104.21875,
-            "right": 258.25,
-            "top": 373,
-            "bottom": 385
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
           }
         ],
         "body": {
-          "left": 39,
-          "right": 321,
-          "top": 319,
-          "bottom": 387
+          "left": 30,
+          "right": 260,
+          "top": 259,
+          "bottom": 343
         },
-        "removeLeft": 329
+        "removeLeft": 268
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 256.546875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "en",
+      "width": 320,
+      "scheme": "dark",
+      "frame": "variant-1-320-en-dark-history.png",
+      "archiveFrame": "variant-1-320-en-dark-archive.png",
+      "undoneFrame": "variant-1-320-en-dark-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 156.609375,
+            "right": 237.796875,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          },
+          {
+            "left": 237.796875,
+            "right": 244.828125,
+            "top": 313,
+            "bottom": 325
+          },
+          {
+            "left": 30,
+            "right": 92.640625,
+            "top": 329,
+            "bottom": 341
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 260,
+          "top": 259,
+          "bottom": 343
         },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+        "removeLeft": 268
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 204.796875,
+        "restoreLeft": 256.546875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -453,14 +859,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -468,43 +866,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 316.375,
-            "right": 326.609375,
-            "top": 391,
-            "bottom": 403
+            "left": 909.84375,
+            "right": 920.078125,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 326.609375,
-            "right": 467.71875,
-            "top": 391,
-            "bottom": 403
+            "left": 920.078125,
+            "right": 1002.390625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 920.078125,
+            "right": 1002.390625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1002.390625,
+            "right": 1012.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1012.625,
+            "right": 1061.203125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1002.390625,
+            "right": 1012.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1012.625,
+            "right": 1061.203125,
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
-          "left": 200,
-          "right": 480.65625,
-          "top": 337,
-          "bottom": 405
+          "left": 567,
+          "right": 1061.203125,
+          "top": 224,
+          "bottom": 259
         },
-        "removeLeft": 488.65625
+        "removeLeft": 1239
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 282
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 738.53125,
+        "restoreLeft": 1195.875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -524,14 +941,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -539,43 +948,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 316.375,
-            "right": 326.609375,
-            "top": 391,
-            "bottom": 403
+            "left": 909.84375,
+            "right": 920.078125,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 326.609375,
-            "right": 467.71875,
-            "top": 391,
-            "bottom": 403
+            "left": 920.078125,
+            "right": 1002.390625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 920.078125,
+            "right": 1002.390625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1002.390625,
+            "right": 1012.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1012.625,
+            "right": 1061.203125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1002.390625,
+            "right": 1012.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 1012.625,
+            "right": 1061.203125,
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
-          "left": 200,
-          "right": 480.65625,
-          "top": 337,
-          "bottom": 405
+          "left": 567,
+          "right": 1061.203125,
+          "top": 224,
+          "bottom": 259
         },
-        "removeLeft": 488.65625
+        "removeLeft": 1239
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 282
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 738.53125,
+        "restoreLeft": 1195.875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -595,14 +1023,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -610,49 +1030,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 180.375,
-            "right": 190.609375,
-            "top": 391,
-            "bottom": 403
+            "left": 773.84375,
+            "right": 784.078125,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 190.609375,
-            "right": 288.421875,
-            "top": 391,
-            "bottom": 403
+            "left": 784.078125,
+            "right": 866.390625,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "left": 64,
-            "right": 104.109375,
-            "top": 407,
-            "bottom": 419
+            "left": 784.078125,
+            "right": 866.390625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 866.390625,
+            "right": 876.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 876.625,
+            "right": 925.203125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 866.390625,
+            "right": 876.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 876.625,
+            "right": 925.203125,
+            "top": 245,
+            "bottom": 257
           }
         ],
         "body": {
-          "left": 64,
-          "right": 288.65625,
-          "top": 337,
-          "bottom": 421
+          "left": 431,
+          "right": 925.203125,
+          "top": 224,
+          "bottom": 259
         },
-        "removeLeft": 296.65625
+        "removeLeft": 935
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 298
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 602.53125,
+        "restoreLeft": 891.875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -672,13 +1105,87 @@
           {
             "kind": "role",
             "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 773.84375,
+            "right": 784.078125,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "kind": "project",
-            "overflow": 0
+            "left": 784.078125,
+            "right": 866.390625,
+            "top": 245,
+            "bottom": 257
           },
           {
-            "kind": "machine",
+            "left": 784.078125,
+            "right": 866.390625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 866.390625,
+            "right": 876.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 876.625,
+            "right": 925.203125,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 866.390625,
+            "right": 876.625,
+            "top": 245,
+            "bottom": 257
+          },
+          {
+            "left": 876.625,
+            "right": 925.203125,
+            "top": 245,
+            "bottom": 257
+          }
+        ],
+        "body": {
+          "left": 431,
+          "right": 925.203125,
+          "top": 224,
+          "bottom": 259
+        },
+        "removeLeft": 935
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 602.53125,
+        "restoreLeft": 891.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 440,
+      "scheme": "light",
+      "frame": "variant-1-440-uk-light-history.png",
+      "archiveFrame": "variant-1-440-uk-light-archive.png",
+      "undoneFrame": "variant-1-440-uk-light-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
             "overflow": 0
           }
         ]
@@ -687,49 +1194,144 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 180.375,
-            "right": 190.609375,
-            "top": 391,
-            "bottom": 403
+            "left": 372.84375,
+            "right": 379.875,
+            "top": 282.5,
+            "bottom": 294.5
           },
           {
-            "left": 190.609375,
-            "right": 288.421875,
-            "top": 391,
-            "bottom": 403
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 64,
-            "right": 104.109375,
-            "top": 407,
-            "bottom": 419
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 64,
-          "right": 288.65625,
-          "top": 337,
-          "bottom": 421
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 296.65625
+        "removeLeft": 388
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 298
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 352.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 440,
+      "scheme": "dark",
+      "frame": "variant-1-440-uk-dark-history.png",
+      "archiveFrame": "variant-1-440-uk-dark-archive.png",
+      "undoneFrame": "variant-1-440-uk-dark-undone.png",
+      "geometry": {
+        "width": 440,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 372.84375,
+            "right": 379.875,
+            "top": 282.5,
+            "bottom": 294.5
+          },
+          {
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 30,
+            "right": 112.3125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 112.3125,
+            "right": 122.546875,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 122.546875,
+            "right": 171.125,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 380,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+        "removeLeft": 388
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 352.875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -749,14 +1351,6 @@
           {
             "kind": "role",
             "overflow": 0
-          },
-          {
-            "kind": "project",
-            "overflow": 0
-          },
-          {
-            "kind": "machine",
-            "overflow": 0
           }
         ]
       },
@@ -764,43 +1358,62 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 155.375,
-            "right": 165.609375,
-            "top": 373,
-            "bottom": 385
+            "left": 84.984375,
+            "right": 95.21875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "left": 165.609375,
-            "right": 306.71875,
-            "top": 373,
-            "bottom": 385
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
           }
         ],
         "body": {
-          "left": 39,
-          "right": 321,
-          "top": 319,
-          "bottom": 387
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
         },
-        "removeLeft": 329
+        "removeLeft": 338
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 302.875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,
@@ -820,13 +1433,87 @@
           {
             "kind": "role",
             "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 84.984375,
+            "right": 95.21875,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "kind": "project",
-            "overflow": 0
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
           },
           {
-            "kind": "machine",
+            "left": 95.21875,
+            "right": 177.53125,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 177.53125,
+            "right": 187.765625,
+            "top": 298.5,
+            "bottom": 310.5
+          },
+          {
+            "left": 187.765625,
+            "right": 236.34375,
+            "top": 298.5,
+            "bottom": 310.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 330,
+          "top": 244.5,
+          "bottom": 312.5
+        },
+        "removeLeft": 338
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 302.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 320,
+      "scheme": "light",
+      "frame": "variant-1-320-uk-light-history.png",
+      "archiveFrame": "variant-1-320-uk-light-archive.png",
+      "undoneFrame": "variant-1-320-uk-light-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
             "overflow": 0
           }
         ]
@@ -835,43 +1522,168 @@
         "overflow": 0,
         "textRects": [
           {
-            "left": 155.375,
-            "right": 165.609375,
-            "top": 373,
-            "bottom": 385
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 323.5,
+            "bottom": 335.5
           },
           {
-            "left": 165.609375,
-            "right": 306.71875,
-            "top": 373,
-            "bottom": 385
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
           }
         ],
         "body": {
-          "left": 39,
-          "right": 321,
-          "top": 319,
-          "bottom": 387
+          "left": 30,
+          "right": 260,
+          "top": 269.5,
+          "bottom": 353.5
         },
-        "removeLeft": 329
+        "removeLeft": 268
       },
-      "cards": [
-        {
-          "kind": "role",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 232.875
+      },
+      "cards": [],
+      "recurringTasks": 3,
+      "revertedVersion": true,
+      "returnedRule": true,
+      "undoSkippedLaterWrites": true
+    },
+    {
+      "lang": "uk",
+      "width": 320,
+      "scheme": "dark",
+      "frame": "variant-1-320-uk-dark-history.png",
+      "archiveFrame": "variant-1-320-uk-dark-archive.png",
+      "undoneFrame": "variant-1-320-uk-dark-undone.png",
+      "geometry": {
+        "width": 320,
+        "overflow": 0,
+        "sections": [
+          {
+            "kind": "role",
+            "overflow": 0
+          }
+        ]
+      },
+      "provenance": {
+        "overflow": 0,
+        "textRects": [
+          {
+            "left": 146.375,
+            "right": 156.609375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 156.609375,
+            "right": 238.921875,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          },
+          {
+            "left": 238.921875,
+            "right": 249.15625,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 249.15625,
+            "right": 254.4375,
+            "top": 323.5,
+            "bottom": 335.5
+          },
+          {
+            "left": 30,
+            "right": 70.109375,
+            "top": 339.5,
+            "bottom": 351.5
+          }
+        ],
+        "body": {
+          "left": 30,
+          "right": 260,
+          "top": 269.5,
+          "bottom": 353.5
         },
-        {
-          "kind": "project",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        },
-        {
-          "kind": "machine",
-          "cardScrolls": 0,
-          "bodyScrolls": 0
-        }
-      ],
+        "removeLeft": 268
+      },
+      "archiveGeometry": {
+        "overflow": 0,
+        "textRight": 201.53125,
+        "restoreLeft": 232.875
+      },
+      "cards": [],
       "recurringTasks": 3,
       "revertedVersion": true,
       "returnedRule": true,

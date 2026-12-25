@@ -8,6 +8,7 @@ import { discover, isolatedEnvironment, pinnedBunVersion, plan, viewerBuildEnvir
 import { type ProcessIdentity } from "../src/lib/processIdentity";
 import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
+import { pipelinePublicationHookEnv } from "../src/lib/pipelines/git";
 import { createGateTestFixtures } from "./gateTest.fixture";
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
@@ -124,6 +125,25 @@ test("state isolation replaces inherited roots and removes the live owner claim"
   expect(isolatedEnvironment(sandbox, { NODE_ENV: "test", LLV_GATE_LOCK_DIR: sandbox }).LLV_GATE_LOCK_DIR).toBe(sandbox);
   expect(env.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
 });
+test("independent publication workers keep the machine package caches through HOME isolation", () => {
+  const viewer = pipelinePublicationHookEnv({ NODE_ENV: "test", HOME: "/machine/home", XDG_CACHE_HOME: "/machine/cache", GOPATH: "/machine/go" });
+  const firstRoot = mkdtempSync(path.join(tmpdir(), "publication-worker-a-")), secondRoot = mkdtempSync(path.join(tmpdir(), "publication-worker-b-"));
+  roots.push(firstRoot, secondRoot);
+  const first = isolatedEnvironment(firstRoot, { ...viewer, HOME: "/machine/home", NODE_ENV: "test" } as NodeJS.ProcessEnv);
+  const second = isolatedEnvironment(secondRoot, { ...viewer, HOME: "/machine/home", NODE_ENV: "test" } as NodeJS.ProcessEnv);
+  expect(first.HOME).not.toBe(second.HOME);
+  expect([first.BUN_INSTALL_CACHE_DIR, first.UV_CACHE_DIR, first.GOMODCACHE]).toEqual([
+    second.BUN_INSTALL_CACHE_DIR, second.UV_CACHE_DIR, second.GOMODCACHE,
+  ]);
+  expect(first).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/machine/home/.bun/install/cache", UV_CACHE_DIR: "/machine/cache/uv",
+    GOMODCACHE: "/machine/go/pkg/mod" });
+});
+test("isolated publication checks preserve the container host-user lookup shim", () => {
+  const sandbox = mkdtempSync(path.join(tmpdir(), "gate-container-env-")); roots.push(sandbox);
+  const env = isolatedEnvironment(sandbox, { NODE_ENV: "test", LLV_DOCKER_NSENTER_SHIMS: "1" });
+  expect(env.LLV_DOCKER_NSENTER_SHIMS).toBe("1");
+  expect(env.HOME).toStartWith(sandbox + path.sep);
+});
 test("scope uses executed import closure and the workflow test lists", () => {
   const doc = discover(root, "HEAD", ["CONTRIBUTING.md"]);
   expect([doc.linux, doc.runtime, doc.native]).toEqual([false, false, false]);
@@ -144,11 +164,14 @@ test("scope uses executed import closure and the workflow test lists", () => {
   expect(() => pinnedBunVersion("npm install -g bun@1.4.0\nnpm install -g bun@1.3.3")).toThrow();
 }, 20_000);
 
-test("the hook prints the admitted runner refusal before preserving its exit", () => {
+test.each([false, true])("the hook prints admitted runner refusals and preserves exit status (capture=%s)", capture => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-admitted-output-")); roots.push(dir);
   const script = `import { runAdmittedChecks, endHook } from ${JSON.stringify(path.join(root, "scripts/local-gate.ts"))};
-try { await runAdmittedChecks(["bash", "-c", "exit 17"], ${JSON.stringify(root)}, process.env, null); }
+try { await runAdmittedChecks(["bash", "-c", "echo 'pre-push: touched tests: failed (17)' >&2; exit 17"],
+  ${JSON.stringify(root)}, process.env, null, undefined, ${JSON.stringify(capture ? path.join(dir, "admitted.log") : undefined)}); }
 catch (error) { endHook("pre-push", error); }`;
   const result = spawnSync(process.execPath, ["-e", script], { env: process.env, encoding: "utf8", timeout: 10_000 });
   expect(result.status).toBe(17);
+  expect(result.stderr).toContain("pre-push: touched tests: failed (17)");
   expect(result.stderr).toContain("admitted checks exited 17");
 });

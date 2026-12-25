@@ -1,3 +1,5 @@
+import type { Database } from "bun:sqlite";
+import { performanceSpans } from "@/lib/performanceSpans";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { stateLockAttempt } from "./lockWait";
 import { FileTransactionBusyError } from "./fileTransaction";
@@ -121,6 +123,33 @@ export class LegacyDocumentStore<D> {
     });
   }
 
+  /** fromRows and build must treat stored values as read-only. A collection commit or database
+   * replacement changes the ordered source. Each caller owns its returned projection. */
+  existingIndex<V>(build: (document: D) => Map<string, V>) {
+    const indices = new WeakMap<readonly DocumentRow[], Map<string, V>>();
+    const current = (filePath: string) => this.guard(() => {
+      const database = this.databasePath(filePath);
+      if (!this.readMarker(database)) return build(this.options.readLegacy(filePath));
+      const rows = this.open(database).loadReadonly();
+      let index = indices.get(rows);
+      if (!index) {
+        index = build(this.options.fromRows(rows));
+        indices.set(rows, index);
+      }
+      return index;
+    });
+    return {
+      snapshot(filePath: string) {
+        const index = current(filePath);
+        return performanceSpans.sync("state.copy", () => structuredClone(index), index.size);
+      },
+      get(filePath: string, key: string) {
+        const value = current(filePath).get(key);
+        return value === undefined ? undefined : structuredClone(value);
+      },
+    };
+  }
+
   /** Narrow reads and writes for stores whose unrelated rows may grow. */
   readRow(filePath: string, key: string): DocumentRow | null {
     return this.guard(() => {
@@ -195,8 +224,10 @@ export class LegacyDocumentStore<D> {
    * One serialized read-modify-write. The callback reads the committed
    * document under the collection lease and returns the next one, or
    * `undefined` to write nothing. Only the rows that changed are written.
+   * `alongside` writes other tables of the same database in the same
+   * transaction; a throw there leaves the document as it was too.
    */
-  mutate<R>(filePath: string, mutate: (document: D) => { next: D | undefined; result: R }): R {
+  mutate<R>(filePath: string, mutate: (document: D) => { next: D | undefined; result: R }, alongside?: (db: Database, result: R) => void): R {
     return this.guard(() => {
       const collection = this.collection(filePath, "write")!;
       writeHookForTests?.(this.options.collection);
@@ -207,7 +238,7 @@ export class LegacyDocumentStore<D> {
         result = outcome.result;
         if (outcome.next === undefined) return { records: [] };
         return this.patch(committed, this.options.toRows(outcome.next));
-      });
+      }, alongside ? { afterPersist: db => alongside(db, result) } : {});
       return result!;
     });
   }

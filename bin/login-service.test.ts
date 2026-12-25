@@ -5,7 +5,10 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { loginServiceHost, renderLoginService, runServiceCommand, serviceEnvironment, SERVICE_MARKER } from "./login-service.mjs";
 import { cliRuntimeHostConfig } from "./server-runtime.mjs";
+import { managerConfigHome } from "./service-manager.mjs";
 import { readStartIdentity } from "./self-update-supervisor.mjs";
+import { detectWsl, detectWslKind } from "./wsl-environment.mjs";
+import { keepaliveScript } from "./wsl-service.mjs";
 
 const roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true }); });
@@ -21,19 +24,29 @@ function fixture(platform: "linux" | "darwin" = "linux") {
   writeFileSync(path.join(root, "dist", "runtime-host.mjs"), "");
   const file = platform === "linux" ? path.join(managerConfig, "systemd/user/delegatus.service") : path.join(home, "Library/LaunchAgents/org.delegatus.server.plist");
   const calls: string[][] = [], output: string[] = [];
-  const manager = { load: "not-found", enabled: "disabled", active: "inactive", fragment: "", graphical: true, loaded: false, disabled: false, environment: `XDG_CONFIG_HOME=${managerConfig}\n`, fail: "" };
+  const manager = { load: "not-found", enabled: "disabled", active: "inactive", fragment: "", graphical: true, loaded: false, disabled: false, environment: `XDG_CONFIG_HOME=${managerConfig}\n`, fail: "", priority: new Map<string, { cpu: string; io: string; file: string }>() };
   const host: ReturnType<typeof loginServiceHost> = {
     ...loginServiceHost(), platform, uid: 501, home, accountHome: home, container: false,
+    wsl: host => detectWslKind({ ...host, exists: () => false, read: () => "" }),
     temp: path.join(base, "tmp"), bun: process.execPath,
     env: { PATH: path.dirname(process.execPath), XDG_CONFIG_HOME: path.join(home, "shell-config"), XDG_CACHE_HOME: path.join(home, "cache"), LLV_LANG: "en", NODE_ENV: "test" },
     live: () => false, portFree: async () => true,
-    run: async (_command, args) => {
+    run: async (command, args) => {
+      expect(command).toBe(platform === "linux" ? "systemctl" : "launchctl");
       calls.push(args);
       if (args.includes(manager.fail)) return { code: 1, stdout: "", stderr: "denied" };
       const cmd = platform === "linux" ? args[1] : args[0];
       let stdout = "";
       if (cmd === "show-environment") stdout = manager.environment;
-      if (cmd === "show") stdout = args.includes("--property=Version") ? "Version=252\n" : `LoadState=${manager.load}\nFragmentPath=${manager.fragment}\nUnitFileState=${manager.enabled}\nActiveState=${manager.active}\n`;
+      if (cmd === "show") {
+        if (args.includes("--property=Version")) stdout = "Version=252\n";
+        else {
+          const unitName = args[2]!;
+          const loaded = manager.priority.get(unitName);
+          stdout = `LoadState=${manager.load}\nFragmentPath=${manager.fragment}\nUnitFileState=${manager.enabled}\nActiveState=${manager.active}\nNeedDaemonReload=no\n`;
+          if (loaded) stdout += `DropInPaths=${loaded.file.replaceAll(" ", "\\x20")}\n${unitName === "delegatus.service" ? "Slice=delegatus.slice\n" : ""}CPUWeight=${loaded.cpu}\nIOWeight=${loaded.io}\n`;
+        }
+      }
       if (cmd === "print") return { code: args[1] === "gui/501" ? Number(!manager.graphical) : Number(!manager.loaded), stdout, stderr: "" };
       if (cmd === "list") stdout = manager.active === "active" ? '{ "PID" = 123; "LastExitStatus" = 0; }' : '{ "LastExitStatus" = 0; }';
       if (cmd === "print-disabled") stdout = `disabled services = {\n "org.delegatus.server" => ${manager.disabled}\n}\n`;
@@ -41,7 +54,18 @@ function fixture(platform: "linux" | "darwin" = "linux") {
       if (cmd === "start") manager.active = "active";
       if (cmd === "reset-failed") manager.active = "inactive";
       if (cmd === "disable") { manager.enabled = "disabled"; manager.active = "inactive"; }
-      if (cmd === "daemon-reload" && !existsSync(file)) { manager.load = "not-found"; manager.fragment = ""; }
+      if (cmd === "daemon-reload") {
+        manager.priority.clear();
+        const activeManagerConfig = managerConfigHome(manager.environment, path.join(home, ".config"));
+        for (const unitName of ["delegatus.service", "delegatus-agents.slice"] as const) {
+          const dropIn = path.join(activeManagerConfig, "systemd/user", `${unitName}.d/cpu.conf`);
+          if (!existsSync(dropIn)) continue;
+          const text = readFileSync(dropIn, "utf8");
+          manager.priority.set(unitName, { cpu: /CPUWeight=(\d+)/.exec(text)?.[1] ?? "", io: /IOWeight=(\d+)/.exec(text)?.[1] ?? "", file: dropIn });
+        }
+        if (existsSync(file)) { manager.load = "loaded"; manager.fragment = file; }
+        else { manager.load = "not-found"; manager.fragment = ""; }
+      }
       if (cmd === "bootstrap" || cmd === "kickstart") {
         if (manager.disabled) return { code: 5, stdout: "", stderr: "disabled" };
         manager.loaded = true; manager.active = "active";
@@ -76,7 +100,7 @@ test("service commands refuse a checkout before launcher startup", () => {
   expect(result.stdout + result.stderr).not.toContain("Unknown option");
 });
 
-test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("packaged CLI installs and removes through a persistent manager stub in separate processes", () => {
+for (const wsl of [false, true]) test.skipIf(process.platform !== "linux" || process.getuid?.() === 0 || (!wsl && detectWsl(process)))(`packaged CLI on ${wsl ? "WSL" : "Linux"} installs and removes through persistent manager stubs in separate processes`, () => {
   const f = fixture();
   mkdirSync(path.join(f.root, "bin"));
   for (const name of readdirSync("bin").filter(name => name.endsWith(".mjs"))) copyFileSync(path.join("bin", name), path.join(f.root, "bin", name));
@@ -87,29 +111,302 @@ test.skipIf(process.platform !== "linux" || process.getuid?.() === 0)("packaged 
   writeFileSync(path.join(commands, "systemctl"), `#!${process.execPath}
 const fs = require("node:fs");
 const file = ${JSON.stringify(state)}, calls = ${JSON.stringify(callFile)};
+const config = ${JSON.stringify(path.dirname(path.dirname(path.dirname(f.file))))};
 const args = process.argv.slice(2), command = args[1];
 fs.appendFileSync(calls, JSON.stringify(args) + "\\n");
 let value = { LoadState: "not-found", FragmentPath: "", ActiveState: "inactive", UnitFileState: "disabled" };
 if (fs.existsSync(file)) value = JSON.parse(fs.readFileSync(file, "utf8"));
-if (command === "show-environment") console.log("XDG_CONFIG_HOME=" + ${JSON.stringify(path.dirname(path.dirname(path.dirname(f.file))))});
-if (command === "show") console.log(args.includes("--property=Version") ? "Version=252" : Object.entries(value).map(([k,v]) => k + "=" + v).join("\\n"));
+if (command === "show-environment") console.log("XDG_CONFIG_HOME=" + config);
+if (command === "show") {
+  if (args.includes("--property=Version")) console.log("Version=252");
+  else {
+    const unit = args[2], loaded = value.priority?.[unit];
+    let output = Object.entries(value).filter(([key]) => key !== "priority").map(([k,v]) => k + "=" + v).join("\\n");
+    if (loaded) output += "\\nDropInPaths=" + loaded.file + (unit === "delegatus.service" ? "\\nSlice=delegatus.slice" : "") + "\\nCPUWeight=" + loaded.cpu + "\\nIOWeight=" + loaded.io;
+    console.log(output);
+  }
+}
 if (command === "enable") Object.assign(value, { LoadState: "loaded", FragmentPath: ${JSON.stringify(f.file)}, UnitFileState: "enabled" });
 if (command === "start") value.ActiveState = "active";
 if (command === "disable") Object.assign(value, { ActiveState: "inactive", UnitFileState: "disabled" });
-if (command === "daemon-reload" && !fs.existsSync(${JSON.stringify(f.file)})) value.LoadState = "not-found";
+if (command === "daemon-reload") {
+  value.priority = {};
+  for (const unit of ["delegatus.service", "delegatus-agents.slice"]) {
+    const dropin = config + "/systemd/user/" + unit + ".d/cpu.conf";
+    if (!fs.existsSync(dropin)) continue;
+    const text = fs.readFileSync(dropin, "utf8");
+    value.priority[unit] = { file: dropin, cpu: /^CPUWeight=(\\d+)/m.exec(text)?.[1], io: /^IOWeight=(\\d+)/m.exec(text)?.[1] };
+  }
+  if (!fs.existsSync(${JSON.stringify(f.file)})) value.LoadState = "not-found";
+}
 fs.writeFileSync(file, JSON.stringify(value));
 `, { mode: 0o755 });
+  const lifetime = path.join(f.base, "lifetime.json");
+  if (wsl) {
+    const stub = `#!${process.execPath}
+const fs = require("node:fs");
+const path = require("node:path");
+const file = ${JSON.stringify(lifetime)};
+const state = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : { linger: false, task: null, enabled: 0, registered: 0, repaired: 0, removed: 0 };
+const args = process.argv.slice(2);
+if (path.basename(process.argv[1]) === "loginctl") {
+  if (args[0] !== "--no-ask-password" || args[2] !== String(process.getuid())) process.exit(2);
+  if (args[1] === "show-user") console.log(state.linger ? "yes" : "no");
+  else if (args[1] === "enable-linger") { state.linger = true; state.enabled++; }
+  else process.exit(2);
+} else {
+  if (args[3] !== "-EncodedCommand") process.exit(2);
+  const script = Buffer.from(args[4], "base64").toString("utf16le");
+  if (!script.includes("$distro = 'Ubuntu'")) process.exit(2);
+  if (script.includes("Unregister-ScheduledTask")) {
+    if (state.task) { state.task = null; state.removed++; console.log("removed"); }
+    else console.log("absent");
+  } else if (script.includes("Register-ScheduledTask")) {
+    if (!state.task) {
+      state.task = { logonEnabled: true, state: "Running" };
+      state.registered++;
+    } else if (!state.task.logonEnabled && script.includes("$trigger.Enabled") && script.includes("Set-ScheduledTask @definition")) {
+      state.task.logonEnabled = true;
+      state.repaired++;
+    }
+    console.log("ready");
+  } else process.exit(2);
+}
+fs.writeFileSync(file, JSON.stringify(state));
+`;
+    for (const name of ["loginctl", "powershell.exe"]) writeFileSync(path.join(commands, name), stub, { mode: 0o755 });
+  }
   const runtime = path.join(f.base, "runtime"); mkdirSync(runtime, { mode: 0o700 });
   const env = { ...f.host.env, HOME: f.home, PATH: `${commands}:${f.host.env.PATH}:/usr/bin:/bin`, LLV_STATE_DIR: path.join(f.home, "state"), TMPDIR: path.join(f.base, "ephemeral"), XDG_RUNTIME_DIR: runtime, BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0" };
   mkdirSync(env.TMPDIR);
-  const command = (action: string) => spawnSync(process.execPath, [path.join(f.root, "bin/cli.mjs"), "service", action], { env, encoding: "utf8", timeout: 10000 });
-  expect(command("install")).toMatchObject({ status: 0, stderr: "" });
+  const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response() });
+  const port = String(listener.port);
+  void listener.stop(true);
+  const command = (action: string) => spawnSync(process.execPath, [
+    path.join(f.root, "bin/cli.mjs"), "service", action, ...(action === "install" ? ["--port", port] : []),
+  ], { env: { ...env, WSL_DISTRO_NAME: wsl ? "Ubuntu" : "" }, encoding: "utf8", timeout: 10000 });
+  const installed = command("install");
+  expect(installed).toMatchObject({ status: 0, stderr: "" });
+  expect(installed.stdout.match(/^Service file:/gm)).toHaveLength(1);
+  if (wsl) {
+    expect(installed.stdout).toContain("Windows keepalive task is running");
+    expect(JSON.parse(readFileSync(lifetime, "utf8")).task).toEqual({ logonEnabled: true, state: "Running" });
+  }
   const first = readFileSync(callFile, "utf8").trim().split("\n").length;
-  expect(command("install").status).toBe(0);
+  const reinstalled = command("install");
+  expect(reinstalled.status).toBe(0);
+  if (wsl) expect(reinstalled.stdout).toContain("Windows keepalive task is running");
   const later = readFileSync(callFile, "utf8").trim().split("\n").slice(first).map(line => JSON.parse(line)[1]);
-  expect(later).toEqual(["show", "show-environment", "show"]);
-  expect(command("remove").status).toBe(0); expect(existsSync(f.file)).toBe(false);
+  expect(later).toEqual(["show", "show-environment", "show", "show", "show", ...(wsl ? ["show"] : [])]);
+  if (wsl) {
+    const state = JSON.parse(readFileSync(lifetime, "utf8"));
+    expect(state).toMatchObject({ registered: 1, repaired: 0 });
+    state.task.logonEnabled = false;
+    writeFileSync(lifetime, JSON.stringify(state));
+    expect(command("install").status).toBe(0);
+    expect(JSON.parse(readFileSync(lifetime, "utf8"))).toMatchObject({
+      registered: 1, repaired: 1, task: { logonEnabled: true, state: "Running" },
+    });
+  }
+  expect(command(wsl ? "uninstall" : "remove").status).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(command("remove").stdout).toContain("Not installed");
+  if (wsl) {
+    expect(JSON.parse(readFileSync(lifetime, "utf8"))).toEqual({ linger: true, task: null, enabled: 1, registered: 1, repaired: 1, removed: 1 });
+  }
+});
+
+test("WSL install returns incomplete with both fixes and can retry after those prerequisites are met", async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu Dev";
+  const systemctl = f.host.run;
+  const attempts: string[] = [];
+  let linger = "no";
+  let interop = false;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    if (command === "loginctl") {
+      expect(args[0]).toBe("--no-ask-password");
+      if (args[1] === "enable-linger") return { code: 1, stdout: "", stderr: "denied" };
+      return { code: 0, stdout: linger, stderr: "" };
+    }
+    expect(command).toBe("powershell.exe");
+    attempts.push(Buffer.from(args.at(-1)!, "base64").toString("utf16le"));
+    if (!interop) throw Object.assign(new Error("interop unavailable"), { code: "ENOENT" });
+    return { code: 0, stdout: "ready", stderr: "" };
+  };
+  expect(await f.run()).toBe(1);
+  expect(f.output.join("\n")).toContain('sudo loginctl enable-linger "$(id -un)"');
+  expect(f.output.join("\n")).toContain("verification is incomplete");
+  expect(f.output).toContain(attempts[0]);
+  expect(f.output.join("\n")).not.toContain("Already installed.");
+  expect(existsSync(f.file)).toBe(true);
+
+  linger = "yes";
+  f.output.length = 0;
+  expect(await f.run()).toBe(1);
+  const manual = f.output.join("\n");
+  expect(manual).toContain("Running in Task Scheduler Library");
+  expect(manual).toContain("systemctl --user is-active delegatus.service");
+  expect(manual).toContain("CLI verification requires powershell.exe to work from WSL and WSL_DISTRO_NAME to be set");
+  expect(manual).not.toContain("rerun delegatus service install");
+  expect(manual).not.toContain("The task starts again at Windows sign-in");
+
+  interop = true;
+  expect(await f.run()).toBe(0);
+  expect(f.output.join("\n")).toContain("Windows keepalive task is running");
+  expect(f.mutations().filter(args => args[1] === "start")).toHaveLength(1);
+});
+
+for (const distro of ["", "Ubuntu"]) test(`WSL 1 install gives conversion guidance with distro environment ${distro ? "set" : "empty"}`, async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = distro;
+  f.host.wsl = host => detectWslKind({ ...host, exists: () => false, read: () => "Linux version 4.4.0-19041-Microsoft (build)" });
+  expect(await f.run()).toBe(1);
+  expect(f.calls).toEqual([]);
+  expect(existsSync(f.file)).toBe(false);
+  expect(f.output.join("\n")).toContain("wsl.exe --set-version <distro> 2");
+});
+
+for (const conflict of ["launcher", "busy port", "launcher during probe"]) test(`WSL install needs a handoff for a ${conflict}`, async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  let live = conflict === "launcher";
+  f.host.live = () => live;
+  f.host.portFree = async () => {
+    live = conflict === "launcher during probe";
+    return conflict !== "busy port";
+  };
+  const systemctl = f.host.run;
+  f.host.run = async (command, args, options) => command === "systemctl"
+    ? systemctl(command, args, options)
+    : { code: 0, stdout: command === "loginctl" ? "yes" : "ready", stderr: "" };
+
+  expect(await f.run()).toBe(1);
+  expect(f.mutations().map(args => args[1])).toEqual(["daemon-reload", "enable"]);
+  expect(f.manager.active).toBe("inactive");
+  expect(f.output.join("\n")).toContain(conflict === "busy port" ? "Free the port" : "delegatus stop --all");
+  expect(f.output.join("\n")).not.toContain("Windows keepalive task is running");
+
+  f.host.live = () => false;
+  f.host.portFree = async () => true;
+  expect(await f.run()).toBe(0);
+  expect(f.manager.active).toBe("active");
+});
+
+test("WSL install refuses success if the service exits while the Windows task is starting", async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  const systemctl = f.host.run;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    if (command === "loginctl") return { code: 0, stdout: "yes", stderr: "" };
+    expect(f.manager.active).toBe("active");
+    f.manager.active = "inactive";
+    return { code: 0, stdout: "ready", stderr: "" };
+  };
+  expect(await f.run()).toBe(1);
+  expect(f.output.join("\n")).toContain("journalctl --user -u delegatus.service");
+  expect(f.output.join("\n")).not.toContain("Windows keepalive task is running");
+});
+
+for (const fail of ["--property=Version", "disable"]) test(`WSL uninstall handles Windows cleanup when Linux fails at ${fail}`, async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  const systemctl = f.host.run;
+  const remove = keepaliveScript("remove", "Ubuntu", f.host.uid);
+  let task = false;
+  let removals = 0;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    if (command === "loginctl") return { code: 0, stdout: "yes", stderr: "" };
+    const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    if (script === remove) {
+      if (task) removals++;
+      const stdout = task ? "removed" : "absent";
+      task = false;
+      return { code: 0, stdout, stderr: "" };
+    }
+    task = true;
+    return { code: 0, stdout: "ready", stderr: "" };
+  };
+  expect(await f.run()).toBe(0);
+  f.output.length = 0;
+  f.manager.fail = fail;
+  expect(await f.run(["uninstall"])).toBe(1);
+  expect(existsSync(f.file)).toBe(true);
+  expect(f.output.join("\n")).toContain("Linux service cleanup is unfinished");
+  if (fail === "--property=Version") expect(f.output).toContain(remove);
+  else expect(f.output.join("\n")).toContain("Removed the Windows keepalive task.");
+  expect(task).toBe(fail === "--property=Version");
+
+  f.manager.fail = "";
+  expect(await f.run(["uninstall"])).toBe(0);
+  expect(existsSync(f.file)).toBe(false);
+  expect(task).toBe(false);
+  expect(removals).toBe(1);
+});
+
+test("WSL uninstall can retry a Windows cleanup after the Linux unit has been removed", async () => {
+  const f = fixture();
+  expect(await f.run()).toBe(0);
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  const systemctl = f.host.run;
+  let interop = false;
+  let task = true;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    expect(command).toBe("powershell.exe");
+    expect(Buffer.from(args.at(-1)!, "base64").toString("utf16le")).toContain("Unregister-ScheduledTask -InputObject $task");
+    if (!interop) return { code: 1, stdout: "", stderr: "interop unavailable" };
+    const stdout = task ? "removed" : "absent";
+    task = false;
+    return { code: 0, stdout, stderr: "" };
+  };
+  expect(await f.run(["uninstall"])).toBe(1);
+  expect(existsSync(f.file)).toBe(false);
+  expect(task).toBe(true);
+  expect(f.output.join("\n")).toContain("Could not remove the WSL keepalive automatically.");
+  interop = true;
+  expect(await f.run(["uninstall"])).toBe(0);
+  expect(task).toBe(false);
+  expect(await f.run(["uninstall"])).toBe(0);
+});
+
+test.skipIf(process.platform === "win32")("WSL uninstall can retry after a concurrent install settles", async () => {
+  const f = fixture();
+  f.host.env.WSL_DISTRO_NAME = "Ubuntu";
+  const systemctl = f.host.run;
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let task = false;
+  f.host.run = async (command, args, options) => {
+    if (command === "systemctl") return systemctl(command, args, options);
+    if (command === "loginctl") return { code: 0, stdout: "yes", stderr: "" };
+    expect(command).toBe("powershell.exe");
+    const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+    if (script.includes("Unregister-ScheduledTask")) {
+      task = false;
+      return { code: 0, stdout: "removed", stderr: "" };
+    }
+    entered.resolve();
+    await release.promise;
+    task = true;
+    return { code: 0, stdout: "ready", stderr: "" };
+  };
+  const installing = f.run();
+  try {
+    await Promise.race([entered.promise, installing.then(() => { throw new Error("Install ended before Windows interop"); })]);
+    expect(await f.run(["uninstall"])).toBe(1);
+    expect(f.output.join("\n")).toContain("Another Delegatus service command is changing WSL settings.");
+    expect(existsSync(f.file)).toBe(true);
+  } finally {
+    release.resolve();
+    expect(await installing).toBe(0);
+  }
+  expect(task).toBe(true);
+  expect(await f.run(["uninstall"])).toBe(0);
+  expect(task).toBe(false);
+  expect(existsSync(f.file)).toBe(false);
 });
 
 test("Linux install captures only settings, preserves state identity and is idempotent across invocations", async () => {
@@ -125,6 +422,8 @@ test("Linux install captures only settings, preserves state identity and is idem
   expect(bytes).not.toContain("STATE_OWNER");
   expect(bytes).toContain("StartLimitIntervalSec=600\nStartLimitBurst=5");
   expect(bytes).toContain("KillMode=process\nTimeoutStopSec=120\nOOMPolicy=continue");
+  expect(readFileSync(path.join(`${f.file}.d`, "cpu.conf"), "utf8")).toContain("IOWeight=1000");
+  expect(readFileSync(path.join(path.dirname(f.file), "delegatus-agents.slice.d", "cpu.conf"), "utf8")).toContain("IOWeight=20");
   expect(f.mutations().map(args => args[1])).toEqual(["daemon-reload", "enable", "start"]);
   const serviceEnv = unitEnvironment(bytes);
   const service = cliRuntimeHostConfig(f.root, { env: serviceEnv, home: f.home });
@@ -213,14 +512,38 @@ test("changing a running service rewrites and reloads without restarting it", as
   expect(f.output.join("\n")).toContain("next start");
 });
 
+test("Linux install refuses conflicting retained priority and confirms both loaded units on reinstall", async () => {
+  const conflict = fixture();
+  const dropIn = path.join(path.dirname(conflict.file), "delegatus.service.d/cpu.conf");
+  mkdirSync(path.dirname(dropIn), { recursive: true });
+  writeFileSync(dropIn, "[Service]\nSlice=delegatus.slice\nCPUAccounting=yes\nCPUWeight=300\nIOAccounting=yes\nIOWeight=300\n");
+  expect(await conflict.run()).toBe(1);
+  expect(conflict.output.join("\n")).toContain("retained CPU priority drop-in conflicts");
+  expect(conflict.output.join("\n")).toContain("rerun `delegatus service install`");
+  expect(conflict.mutations().map(args => args[1])).not.toContain("start");
+
+  const correct = fixture();
+  expect(await correct.run()).toBe(0);
+  const cpu = path.join(path.dirname(correct.file), "delegatus-agents.slice.d/cpu.conf");
+  expect(readFileSync(path.join(path.dirname(correct.file), "delegatus.service.d/cpu.conf"), "utf8")).toContain("CPUWeight=1000\n");
+  expect(readFileSync(cpu, "utf8")).toContain("IOWeight=20\n");
+  expect(correct.manager.priority.get("delegatus.service")).toMatchObject({ cpu: "1000", io: "1000" });
+  expect(correct.manager.priority.get("delegatus-agents.slice")).toMatchObject({ cpu: "20", io: "20" });
+  correct.calls.length = 0;
+  expect(await correct.run()).toBe(0);
+  expect(correct.manager.priority.get("delegatus.service")).toMatchObject({ cpu: "1000", io: "1000" });
+  expect(correct.manager.priority.get("delegatus-agents.slice")).toMatchObject({ cpu: "20", io: "20" });
+});
+
 test("manager configuration uses its quoted XDG path or account home, independently of the shell", async () => {
   for (const configured of [true, false]) {
     const f = fixture(); const run = f.host.run;
     const config = configured ? path.join(f.base, "manager's config") : path.join(f.home, ".config");
+    f.manager.environment = configured ? `XDG_CONFIG_HOME='${config.replaceAll("'", "'\\''")}'\n` : "";
     f.host.run = async (...args) => args[1].includes("show-environment")
       ? { code: 0, stdout: configured ? `XDG_CONFIG_HOME='${config.replaceAll("'", "'\\''")}'\n` : "", stderr: "" }
       : run(...args);
-    expect(await f.run()).toBe(0);
+    expect(await f.run(), `${f.output.join("\n")} ${JSON.stringify([...f.manager.priority])}`).toBe(0);
     expect(existsSync(path.join(config, "systemd/user/delegatus.service"))).toBe(true);
     expect(existsSync(path.join(f.host.env.XDG_CONFIG_HOME!, "systemd/user/delegatus.service"))).toBe(false);
   }
@@ -249,7 +572,7 @@ test("macOS writes a parseable user agent, bootstraps once and removes twice", a
 });
 
 test("Linux removal leaves drop-ins, and second removal changes nothing", async () => {
-  const f = fixture(); await f.run(); mkdirSync(`${f.file}.d`); writeFileSync(path.join(`${f.file}.d`, "limits.conf"), "custom");
+  const f = fixture(); await f.run(); writeFileSync(path.join(`${f.file}.d`, "limits.conf"), "custom");
   f.calls.length = 0;
   expect(await f.run(["remove"])).toBe(0); expect(existsSync(f.file)).toBe(false);
   expect(f.mutations().map(args => args[1])).toEqual(["disable", "daemon-reload", "reset-failed"]);

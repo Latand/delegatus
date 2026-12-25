@@ -2,14 +2,15 @@
 
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Cloud } from "lucide-react";
 
+import { useCloudRead } from "@/hooks/cloudReadStatus";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 import { SpeakButton } from "@/components/feed/SpeakButton";
 import { BranchPane } from "@/components/BranchPane";
 import { mobileRowState, rowStateWord } from "@/components/mobile/mobileBoardModel";
-import { isSettledLaunchPlaceholder } from "@/components/launchHistoryModel";
 import { latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
 import { EffortScale } from "@/components/EffortPills";
 import { EngineMark } from "@/components/EngineMark";
@@ -19,10 +20,10 @@ import { useProcessKill } from "@/components/TaskHeader";
 import { RoleFrameMark } from "@/components/RoleFrameMark";
 import { ConversationRoleScope, RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useAgentCapabilities } from "@/components/useAgentCapabilities";
-import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatTitleKey, type FrameRole } from "@/lib/roleFrames";
 import { cleanTitle, conversationModelLabel, fmtAge } from "@/components/utils";
 
-import { ConversationAccountChip } from "./AccountPicker";
+import { ConversationAccountChip, RecordedAccountChip } from "./AccountPicker";
 import { engineWord } from "./identityMarks";
 import { isLaunchedConversation } from "../launchedConversations";
 import { BranchGlyph, CloseGlyph, MoreGlyph } from "./kanbanGlyphs";
@@ -196,6 +197,9 @@ export interface ReaderView {
   /** The conversation holds the project's orchestrator seat: it reads as the
       orchestrator, the way the seat names it. */
   seat?: boolean;
+  /** The seat is hosted and idle between turns with no form open, read once on
+      the board from the seat state its head reads: the header says «waiting». */
+  seatWaiting?: boolean;
   /** The reader is the agent window's: the conversation's one composer is
       here, even while the seat shows the same conversation. */
   composerPrimary?: boolean;
@@ -234,7 +238,7 @@ export function readerFrameRole(view: Pick<ReaderView, "file" | "owner" | "seat"
 export function readerNames(t: TFunction, view: Pick<ReaderView, "file" | "owner" | "seat">): { name: string; card: string | null } {
   const { file, owner } = view;
   const place = owner?.stage ? stageAttemptPlace(owner.stage.pipeline, owner.stage.stage.id, file) : null;
-  const name = owner?.stage && place ? stageCardLabel(t, owner.stage.stage, place) : view.seat ? t("orchPanel.title") : cleanTitle(file.title ?? "", 90) || t("kanban.untitledConversation");
+  const name = owner?.stage && place ? stageCardLabel(t, owner.stage.stage, place) : view.seat ? t(seatTitleKey(file.project)) : cleanTitle(file.title ?? "", 90) || t("kanban.untitledConversation");
   const card = owner?.cardTitle && owner.cardTitle !== name ? owner.cardTitle : null;
   return { name, card };
 }
@@ -242,16 +246,22 @@ export function readerNames(t: TFunction, view: Pick<ReaderView, "file" | "owner
 /** The prototype's reader anatomy (`renderReader` + `renderConvHead`) over the
     real conversation: the header reads the same authorities `BranchPane`'s
     own header does, and everything under it is `BranchPane`. */
-const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = false, owner, seat = false, composerPrimary = false, composerPlaceholder, now, onClose, onLeave, onMenu, onSpawnRetry, onCloseConversation }: ReaderProps) {
+const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = false, owner, seat = false, seatWaiting = false, composerPrimary = false, composerPlaceholder, now, onClose, onLeave, onMenu, onSpawnRetry, onCloseConversation }: ReaderProps) {
   const { t } = useLocale();
   const { runtime } = useAgentCapabilities(file);
   /* PID and Stop host live in the actions menu, so the header keeps its title. */
   const kill = useProcessKill(file);
-  const row = mobileRowState(file, now);
-  const stateWord = rowStateWord(t, { ...row, settledLaunch: isSettledLaunchPlaceholder(file) });
+  /* A cloud attempt's last step is known to its read, not to the record; and
+     while that read is late nothing on it is drawn as happening now. */
+  const cloud = file.cloudAttempt ?? null;
+  const read = useCloudRead(cloud ? file.path : null);
+  const mtime = cloud && read?.lastStepAt ? read.lastStepAt / 1000 : file.mtime;
+  const row = mobileRowState(mtime === file.mtime ? file : { ...file, mtime }, now, { seatWaiting: seat && seatWaiting });
+  const stateWord = rowStateWord(t, row);
   const tone = DOT_TONE[row.dot] ?? "tone-neutral";
-  const working = row.key === "working";
-  const engine = file.engine === "claude" || file.engine === "codex" ? file.engine : null;
+  const working = row.key === "working" && !read?.stale;
+  const age = row.activity === "idle" ? t("cardStatus.idleMinutes", { n: Math.floor((row.seconds ?? 0) / 60) }) : fmtAge(mtime);
+  const engine = file.engine === "claude" || file.engine === "codex" || file.engine === "antigravity" ? file.engine : null;
   /* The header names the stage the way the stage list does, with the attempt
      once it ran twice, «Critique · 2», and keeps the role preset for the
      tooltip (#1865). */
@@ -294,7 +304,7 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
     <>
       {engine ? (
         <span className="ch-engine" data-engine={engine}>
-          <EngineMark engine={engine} size={12} />
+          <EngineMark engine={engine} size={12} working={working} />
           <span>{engineWord(engine)}</span>
         </span>
       ) : null}
@@ -305,7 +315,9 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
           {file.effort ? <span className="ch-effort">{file.effort}</span> : null}
         </span>
       ) : null}
-      {engine ? <ConversationAccountChip file={file} session={runtime?.session ?? null} readerKey={readerKey} name={role ?? title} /> : null}
+      {cloud
+        ? cloud.accountId && (engine === "claude" || engine === "codex") ? <RecordedAccountChip engine={engine} accountId={cloud.accountId} readerKey={readerKey} /> : null
+        : engine === "claude" || engine === "codex" ? <ConversationAccountChip file={file} session={runtime?.session ?? null} readerKey={readerKey} name={role ?? title} /> : null}
       {file.ctx ? <CtxChip ctx={file.ctx} /> : null}
       {/* Supersedence lineage (#383), as the pane's own header carries it: the retired predecessor's history is one
           click away, and the Viewer opens the `#c=` link in place. */}
@@ -319,9 +331,17 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
           {t("lineage.continues", { round: file.continues.round })}
         </a>
       ) : null}
+      {/* The one thing a cloud agent wears that a local one does not. */}
+      {cloud ? (
+        <span className="ch-engine" data-cloud-label="">
+          <Cloud size={12} aria-hidden="true" />
+          <span>{t("kanban.identity.inCloud")}</span>
+        </span>
+      ) : null}
     </>
   );
-  const menuButton = (
+  /* A cloud attempt's menu holds the provider's page; with no page there is no menu. */
+  const menuButton = cloud && !cloud.taskUrl ? null : (
     <button
       type="button"
       className="icon-btn sm"
@@ -342,17 +362,24 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
         tasks={[]}
         isRoot={false}
         onSpawnRetry={retryLaunch}
+        composerPlaceholder={composerPlaceholder}
         chrome={{
           header: (
             <div className="conv-head">
+              {/* The identity chips wrap among themselves; the controls are one
+                  group that keeps its place at the row's end, so «…» never
+                  drops to a line of its own. */}
               <div className="ch-meta pane-id">
-                <RoleFrameMark role={frameRole} />
-                <RoleAvatar role={frameRole} size={20} />
-                {identity}
-                <span className="spacer" />
-                <SpeakButton scope={file.path} header />
-                {dismissLaunch}
-                {menuButton}
+                <span className="ch-chips">
+                  <RoleFrameMark role={frameRole} />
+                  <RoleAvatar role={frameRole} size={20} />
+                  {identity}
+                </span>
+                <span className="ch-controls">
+                  <SpeakButton scope={file.path} header />
+                  {dismissLaunch}
+                  {menuButton}
+                </span>
               </div>
             </div>
           ),
@@ -405,7 +432,7 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
         <div className="ch-meta">
           <span className={`ch-state ${tone}`}>
             {stateWord}
-            <span className="num"> · {row.activity === "idle" ? t("cardStatus.idleMinutes", { n: Math.floor((row.seconds ?? 0) / 60) }) : fmtAge(file.mtime)}</span>
+            {age ? <span className="num"> · {age}</span> : null}
           </span>
           {identity}
           {file.worktree ? (

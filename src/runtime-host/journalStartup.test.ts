@@ -11,7 +11,14 @@ import { runtimeScope } from "@/lib/runtime/contracts";
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), "journal-startup-"));
 let next = 0;
 const fixture = path.join(directory, "large.sqlite");
-beforeAll(() => largeJournal(fixture), 120_000);
+const historySize = 300_000;
+// Fixture setup competes with the other publication lanes. Its allowance
+// covers the seed alone. Each journal startup check keeps its own deadline.
+beforeAll(() => {
+  const started = performance.now();
+  largeJournal(fixture, historySize);
+  console.log(JSON.stringify({ journalFixtureRows: historySize, seedMs: Math.round(performance.now() - started) }));
+}, 240_000);
 afterAll(() => fs.rmSync(directory, { recursive: true, force: true }));
 function copy(source = fixture): string { const f = path.join(directory, `copy-${next++}.sqlite`); fs.copyFileSync(source, f); return f; }
 function meta(f: string, key: string): string | null { const db = new Database(f, { readonly: true }); try { return db.query<{ value: string }, [string]>("SELECT value FROM journal_meta WHERE key=?").get(key)?.value ?? null; } finally { db.close(); } }
@@ -31,6 +38,11 @@ function measure(f: string, options = {}): ReturnType<typeof walCommits> {
 
 test.skipIf(process.platform !== "linux")("large-history cold boot does not resurrect receipts or write history", () => {
   const f = copy();
+  const seeded = new Database(f, { readonly: true });
+  try {
+    expect(seeded.query<{ count: number }, []>("SELECT count(*) AS count FROM events").get()?.count).toBe(historySize);
+    expect(seeded.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode).toBe("wal");
+  } finally { seeded.close(); }
   const before = receiptKeys(f).length;
   const measured = processWrites(() => { const journal = new RuntimeJournal(f); expect(journal.isWritable()).toBe(true); journal.close(); });
   console.log(JSON.stringify({ boot: "cold-300k", durationMs: measured.durationMs, wchar: measured.wchar, syscw: measured.syscw, receiptsBefore: before, receiptsAfter: receiptKeys(f).length }));
@@ -117,14 +129,21 @@ test("pre-receipt journal migrates newest engine keys and preserves durable dupl
   db.close();
   const before = receiptKeys(f);
   const writes = measure(f);
+  // The old writer leaves a usable index and the completed migration marker.
+  // Reopening can write zero pages. Keep the original upper bounds on WAL work.
+  expect(writes.commits).toBeLessThanOrEqual(1);
+  expect(writes.frames).toBeLessThanOrEqual(3);
+  expect(receiptKeys(f)).toEqual(before);
   const reopened = new RuntimeJournal(f); expect(reopened.isWritable()).toBe(true);
-  expect(reopened.append({ ...baseInput, producer: { kind: "viewer", eventKey: "native:op-1" } }).seq).toBe(native.seq);
-  expect(reopened.append({ ...baseInput, producer: { kind: "codex-app-server", eventKey: "engine-host:codex:session-1:1" } }).seq).toBe(engine.seq);
+  expect(reopened.append({ ...baseInput, producer: { kind: "viewer", eventKey: "native:op-1" } })).toEqual(native);
+  expect(reopened.append({ ...baseInput, producer: { kind: "codex-app-server", eventKey: "engine-host:codex:session-1:1" } })).toEqual(engine);
   reopened.close();
-  expect(writes.commits).toBe(1);
-  expect(writes.frames).toBe(3);
   // The duplicate engine append prunes the old release's superseded receipts.
-  expect(receiptKeys(f).length).toBeLessThanOrEqual(before.length); expect(meta(f, "producer_receipts_backfill_version")).toBe("1");
+  const remaining = before.filter(key => !key.startsWith("codex-app-server/engine-host:codex:session-1:")
+    || key === "codex-app-server/engine-host:codex:session-1:2401");
+  expect(remaining.length).toBeLessThan(before.length);
+  expect(receiptKeys(f)).toEqual(remaining);
+  expect(meta(f, "producer_receipts_backfill_version")).toBe("1");
 }, 120_000);
 
 test("cooperative open yields while verifying the full large-history hash chain", async () => {

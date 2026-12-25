@@ -22,7 +22,7 @@ beforeEach(() => { fs.rmSync(sandbox, { recursive: true, force: true }); fs.mkdi
 const { GET, PUT } = await import("@/app/api/roles/route");
 
 async function served(): Promise<{ choices: LaunchChoice[]; maintainer: { engine: "claude" | "codex"; model: string; effort: string } }> {
-  const body = await (await GET()).json() as { launchChoices: LaunchChoice[]; roles: { id: string; config: { engine: "claude" | "codex"; model: string; effort: string } }[] };
+  const body = await (await GET(new NextRequest("http://127.0.0.1/api/roles"))).json() as { launchChoices: LaunchChoice[]; roles: { id: string; config: { engine: "claude" | "codex"; model: string; effort: string } }[] };
   return { choices: body.launchChoices, maintainer: body.roles.find((role) => role.id === "maintainer")!.config };
 }
 
@@ -31,7 +31,7 @@ test("the maintainer picker offers what the shared catalogue lists from the serv
   for (const engine of ["claude", "codex"] as const) {
     expect(offeredModels(choices, engine, null).map((model) => model.id)).toEqual(listedModels(engine).map((model) => model.id));
   }
-  expect(offeredModels(choices, "codex", null).map((model) => model.id)).toEqual(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
+  expect(offeredModels(choices, "codex", null).map((model) => model.id)).toEqual(["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"]);
   expect(offeredModels(choices, "claude", null).filter((model) => model.label === "Haiku 5.5").map((model) => model.id)).toEqual(["claude-haiku-5-5"]);
 });
 

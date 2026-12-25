@@ -24,7 +24,7 @@ import {
 } from "@/lib/projects/identity";
 import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/succession";
 
-import type { Engine, Fmt, ProjectCatalogEntry } from "../types";
+import type { Engine, Fmt, ProjectCatalogEntry, RootKey } from "../types";
 import { replaceConversationCatalog, type ConversationCatalogEntry } from "./conversationCatalog";
 import {
   describeFile,
@@ -164,19 +164,21 @@ function persistenceDiagnostic(operation: string, target: string, error: unknown
   console.error(`[project catalog] ${operation} failed for ${target}: ${detail}; a later scan will retry`);
 }
 
-function engineForRoot(rootName: RawEntry["rootName"]): ProjectCatalogFile["engine"] {
+function engineForRoot(rootName: RootKey): ProjectCatalogFile["engine"] {
   if (rootName === "codex-sessions") return "codex";
   if (rootName === "claude-projects") return "claude";
   if (rootName === "openclaw-sessions") return "openclaw";
   if (rootName === "copilot-sessions") return "copilot";
+  if (rootName === "antigravity-sessions") return "antigravity";
   return "shell";
 }
 
-function fmtForRoot(rootName: RawEntry["rootName"]): ProjectCatalogFile["fmt"] {
+function fmtForRoot(rootName: RootKey): ProjectCatalogFile["fmt"] {
   if (rootName === "codex-sessions") return "codex";
   if (rootName === "claude-projects") return "claude";
   if (rootName === "openclaw-sessions") return "openclaw";
   if (rootName === "copilot-sessions") return "copilot";
+  if (rootName === "antigravity-sessions") return "antigravity";
   return "plain";
 }
 
@@ -187,10 +189,25 @@ function fallbackTitle(raw: RawEntry, kind: string): string {
   if (raw.rootName === "claude-projects") return "Claude session";
   if (raw.rootName === "openclaw-sessions") return "OpenClaw session";
   if (raw.rootName === "copilot-sessions") return "Copilot session";
+  if (raw.rootName === "antigravity-sessions") return "Antigravity session";
   return "Background task " + filename.split(".")[0];
 }
 
 function cachedFile(raw: RawEntry, state: ProjectCatalogState, stateKey: string): ProjectCatalogFile {
+  if (raw.rootName === "opencode-sessions") {
+    return {
+      ...raw.description,
+      path: raw.path,
+      rootName: raw.rootName,
+      size: raw.st.size,
+      mtimeMs: raw.st.mtimeMs,
+      stateKey,
+      summaryVersion: PROJECT_SUMMARY_VERSION,
+      session: true,
+      projectRoot: raw.description.projectRoot ?? null,
+      titleCached: true,
+    };
+  }
   const cached = state.files.get(raw.path);
   /* A record names its own state key only when it differs from the catalog's. */
   const cachedStateKey = cached?.stateKey ?? state.stateKey;
@@ -531,7 +548,7 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
       kind: file.kind,
       fmt: file.fmt,
     });
-    if (!file.session || (file.engine !== "codex" && file.engine !== "claude" && file.engine !== "openclaw" && file.engine !== "copilot")) return;
+    if (!file.session || file.engine === "shell") return;
     conversationCatalog.push({
       path: file.path,
       root: file.rootName,
@@ -641,8 +658,8 @@ export async function projectCatalogSnapshotFromRaw(raw: RawEntry[], options: {
         console.error("[project catalog] project identity succession deferred; a later scan will retry");
       }
     }
-    /* Network work, so detached from the scan and after its persistence; an
-       unanswered lookup decides nothing and the next scan asks again. */
+    /* Network work stays detached from the scan. Unanswered checks can retry
+       after the forge cooldown while the catalog keeps using local identity. */
     scheduleForgeRenames(forgeCandidates);
     if (boardHealed) {
       try {

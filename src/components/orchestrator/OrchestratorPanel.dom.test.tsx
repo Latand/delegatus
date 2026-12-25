@@ -1,5 +1,6 @@
-import { afterAll, afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, jest, mock, test } from "bun:test";
 import { Window as HappyWindow } from "happy-dom";
+import { act } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 
@@ -104,6 +105,9 @@ const feedDependencies = {
 };
 
 const { OrchestratorPanel, REPORT_LOG_CHAT_MIN_WIDTH, REPORT_LOG_MIN_WIDTH, REPORT_LOG_SPLIT_WIDTH, UNBOUND_STATUS_RETRY_MS } = await import("./OrchestratorPanel");
+const { requestLegatusNeeds, resetDecisionSurfacesForTests } = await import("@/components/decisions/decisionSurface");
+const { requestSeatTickPanel, resetPendingSeatTickPanel } = await import("./openSeatTick");
+const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("./useSeatFile");
 const { SEAT_CONFIRM_TTL_MS, requestOrchestratorDraft } = await import("./draftPrefill");
 const { SEAT_BIND_TIMEOUT_MS } = await import("./seatState");
 const { resetMessageProvenanceCacheForTests } = await import("../feed/messageProvenance");
@@ -122,6 +126,8 @@ interface SeatFile {
   viewerMcpRegistered?: boolean;
   deputies?: unknown[];
   lastFailure?: Record<string, unknown> | null;
+  recoveryAlarm?: Record<string, unknown> | null;
+  pendingBlocker?: Record<string, unknown> | null;
 }
 
 let seatStatus: SeatFile;
@@ -144,6 +150,7 @@ let incumbentReadDown: boolean;
 /** While set, the seat read waits for it: the durable read that has not landed
     yet after a Confirm (#2006). */
 let seatReadGate: Promise<void> | null;
+let transcriptRead: (signal: AbortSignal | null | undefined) => Promise<Response>;
 const realFetch = globalThis.fetch;
 
 function answer(queue: { status: number; body: Record<string, unknown> | null; throws?: boolean }[]): Response {
@@ -169,12 +176,13 @@ function installFetch(): void {
       incumbentReads += 1;
       if (incumbentReadDown) return { ok: false, status: 503, json: async () => ({}) } as Response;
       const target = new URL(url, "http://localhost").searchParams.get("project");
-      return { ok: true, status: 200, json: async () => (target === "atlas" ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
+      return { ok: true, status: 200, json: async () => (target === "atlas" || target === incumbentStatus?.project ? incumbentStatus : { project: target, designated: false, rotation: null, context: null }) } as Response;
     }
+    if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptRead(init?.signal);
     if (url.startsWith("/api/orchestrator/seat?")) {
       if (seatReadGate) await seatReadGate;
       const target = new URL(url, "http://localhost").searchParams.get("project");
-      return { ok: true, status: 200, json: async () => (target === "atlas" ? seatStatus : { seat: null, pending: null, exists: true }) } as Response;
+      return Response.json(target === "atlas" ? seatStatus : { seat: null, pending: null, exists: true });
     }
     if (url === "/api/accounts") return { ok: true, status: 200, json: async () => accounts } as Response;
     /* The seat's report log (#2146): an empty page. */
@@ -314,6 +322,7 @@ beforeEach(() => {
   incumbentReads = 0;
   incumbentReadDown = false;
   seatReadGate = null;
+  transcriptRead = async () => Response.json({ conversationId: "conversation_orch", file: null });
   runtimePlaneOn = false;
   runtimeSession = null;
   runtimeAnswer = null;
@@ -327,6 +336,7 @@ beforeEach(() => {
   installFetch();
 });
 afterEach(() => {
+  jest.useRealTimers();
   detachCatalog?.();
   detachCatalog = null;
   for (const root of roots) flushSync(() => root.unmount());
@@ -866,6 +876,118 @@ test("an active seat mounts the REAL conversation column — feed and composer, 
   expect(confirmButton(host)).toBeNull();
 });
 
+for (const locale of ["en", "uk"] as const) {
+  test(`the desktop seat's composer asks what Legatus should do, and a project's seat what to do in the project (${locale})`, async () => {
+    setLocale(locale);
+    try {
+      seatStatus = { seat: activeSeat(), pending: null, exists: true };
+      const legatus = mount([{ ...orchestratorFile, project: "legatus:install-1" }]);
+      await settle();
+      flushSync(() => undefined);
+      expect((legatus.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що має зробити Легат?" : "what should Legatus get done?");
+      const project = mount([orchestratorFile]);
+      await settle();
+      flushSync(() => undefined);
+      expect((project.querySelector("textarea") as HTMLTextAreaElement).placeholder).toBe(locale === "uk" ? "що зробити в Atlas?" : "what should get done in Atlas?");
+    } finally {
+      setLocale("en");
+    }
+  });
+}
+
+test("the desktop panel opens an old seat from the single-record read", async () => {
+  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+  const old = { ...orchestratorFile, project: "atlas-former" };
+  let reads = 0;
+  transcriptRead = async () => {
+    reads += 1;
+    return Response.json({ conversationId: old.conversationId, file: old });
+  };
+
+  const host = mount([]);
+  await settle();
+  flushSync(() => undefined);
+
+  expect(reads).toBe(1);
+  expect(host.querySelector('[data-orchestrator-conversation="conversation_orch"]')).not.toBeNull();
+  expect(host.textContent).not.toContain("Opening the conversation");
+});
+
+test("a board predecessor cannot suppress lookup of the incumbent path", async () => {
+  seatStatus = { seat: activeSeat(), pending: null, exists: false };
+  const current = { ...orchestratorFile, path: "/transcripts/orch.current.jsonl", name: "orch.current.jsonl" };
+  incumbentStatus = incumbent({ transcriptPath: current.path, liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
+  let reads = 0;
+  transcriptRead = async () => {
+    reads += 1;
+    return Response.json({ conversationId: current.conversationId, file: current });
+  };
+  const predecessor = { ...orchestratorFile, path: "/transcripts/orch.archived.jsonl", migratedTo: current.path } as FileEntry;
+  const host = mountReloadableCatalog([predecessor], []);
+  await settle();
+  flushSync(() => undefined);
+  expect(reads).toBeGreaterThan(0);
+  expect(host.querySelector('[data-orchestrator-conversation="conversation_orch"]')).not.toBeNull();
+  expect(host.textContent).not.toContain("Opening the conversation");
+  expect(host.textContent).not.toContain("Transcript not found");
+});
+
+test("the activation row on the board gives way to the newer transcript the incumbent names", async () => {
+  /* No migratedTo marker yet: the board knows the activation row alone. */
+  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+  const newer = { ...orchestratorFile, path: "/transcripts/orch.newer.jsonl", name: "orch.newer.jsonl" };
+  incumbentStatus = incumbent({ transcriptPath: newer.path, liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
+  let reads = 0;
+  transcriptRead = async () => {
+    reads += 1;
+    return Response.json({ conversationId: newer.conversationId, file: newer });
+  };
+  const said = (text: string) => JSON.stringify({ timestamp: "2026-01-01T00:00:00.000Z", type: "assistant",
+    message: { role: "assistant", content: [{ type: "text", text }] } });
+  tailLines.set(orchestratorFile.path, [said("Said on the activation transcript")]);
+  tailLines.set(newer.path, [said("Said on the newer transcript")]);
+  const host = mount([orchestratorFile]);
+  await settle();
+  flushSync(() => undefined);
+
+  expect(reads).toBeGreaterThan(0);
+  const column = host.querySelector('[data-orchestrator-conversation="conversation_orch"]')!;
+  expect(column.textContent).toContain("Said on the newer transcript");
+  expect(column.textContent).not.toContain("Said on the activation transcript");
+});
+
+test("a late lookup cannot replace the new seat after rotation", async () => {
+  const late = Promise.withResolvers<Response>();
+  let oldSignal: AbortSignal | null | undefined;
+  const successor = { ...orchestratorFile, conversationId: "conversation_successor", path: "/transcripts/successor.jsonl" };
+  transcriptRead = (signal) => {
+    if (oldSignal === undefined) {
+      oldSignal = signal;
+      return late.promise;
+    }
+    return Promise.resolve(Response.json({ conversationId: successor.conversationId, file: successor }));
+  };
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  roots.add(root);
+  const render = (seat: Record<string, unknown>) => flushSync(() => root.render(
+    <OrchestratorPanel project="atlas" projectName="Atlas" files={[]} onClose={() => undefined}
+      seatRead={{ status: { seat, pending: null, exists: true }, failed: false, refresh: async () => undefined } as never} />,
+  ));
+  render(activeSeat());
+  await settle();
+  render(activeSeat({ conversationId: successor.conversationId, path: successor.path, seatEpoch: 3 }));
+  await settle();
+  late.resolve(Response.json({ conversationId: orchestratorFile.conversationId, file: orchestratorFile }));
+  await settle();
+  flushSync(() => undefined);
+
+  expect(oldSignal?.aborted).toBe(true);
+  expect(host.querySelector('[data-orchestrator-conversation="conversation_successor"]')).not.toBeNull();
+  expect(host.querySelector('[data-orchestrator-conversation="conversation_orch"]')).toBeNull();
+});
+
 test("a re-hosted seat binds to its successor transcript through the status read, with no rotation (#1182)", async () => {
   /* The viewer came back and the conversation is being written to a NEW
      transcript the catalog carries under its own native id: neither the seat's
@@ -894,45 +1016,36 @@ test("a restart-time status read that fails is retried, and the dock binds itsel
      `transcriptPath` is the only thing that can bind the two (#1182). */
   incumbentStatus = incumbent({ transcriptPath: "/transcripts/orch.successor.jsonl", liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
   const successor = { ...orchestratorFile, path: "/transcripts/orch.successor.jsonl", name: "orch.successor.jsonl", conversationId: "conversation_orch_successor" } as FileEntry;
-  /* And the viewer has not finished coming back, so that read FAILS. */
+  /* The status route is still restarting and the transcript read has no row. */
   incumbentReadDown = true;
 
   const host = mount([successor]);
   await settle();
   flushSync(() => undefined);
 
-  /* Nothing is bound and nothing can be: with no answer there is no live-host
-     evidence, so the panel is not even offering the Re-bind that would let the
-     operator do this by hand. */
   expect(panelState(host)).toBe("live");
-  expect(host.textContent).toContain("Opening the conversation");
-  expect(bindReason(host)).toBeNull();
-  expect(host.querySelector("[data-orchestrator-rebind]")).toBeNull();
+  expect(bindReason(host)).toBe("catalog");
+  expect(host.textContent).toContain("Transcript not found");
+  expect(host.querySelector('[data-orchestrator-badge="missing"]')?.textContent).toContain("transcript missing");
   const failed = incumbentReads;
   expect(failed).toBeGreaterThan(0);
 
-  /* The endpoint recovers — and no one touches the panel. Waited for by the
-     binding itself, not by a sleep sized to the retry, and every look on the way
-     reads the panel's bound: had «opening…» expired before the retry bound the
-     dock, the panel would have named a reason first. */
+  /* The incumbent recovers during the automatic status retry. */
   incumbentReadDown = false;
   expect(UNBOUND_STATUS_RETRY_MS).toBeLessThan(SEAT_BIND_TIMEOUT_MS);
   const bound = () => host.querySelector('[data-orchestrator-conversation="conversation_orch_successor"]') !== null;
-  const reasons: string[] = [];
   const deadline = Date.now() + SEAT_BIND_TIMEOUT_MS + 5_000;
   while (!bound() && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 100));
     await settle();
     flushSync(() => undefined);
-    const reason = bindReason(host);
-    if (reason) reasons.push(reason);
   }
 
   /* The panel asked again on its own and bound to the successor inside the
      bound «opening…» is held to. */
-  expect(reasons).toEqual([]);
   expect(incumbentReads).toBeGreaterThan(failed);
   expect(bound()).toBe(true);
+  expect(bindReason(host)).toBeNull();
   expect(host.textContent).not.toContain("Opening the conversation");
   /* Resolution is all it was: no rotation, no second designation, no spawn. */
   expect(rotatePosts).toHaveLength(0);
@@ -940,26 +1053,54 @@ test("a restart-time status read that fails is retried, and the dock binds itsel
   expect(spawnPosts).toBe(0);
 }, SEAT_BIND_TIMEOUT_MS + 20_000);
 
-test("a bind that never lands stops spinning: the panel names the reason and Re-bind CLEARS it (#1182)", async () => {
-  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+test("a hung transcript read times out with its path and can be rebound", async () => {
+  seatStatus = { seat: activeSeat(), pending: null, exists: false };
   incumbentStatus = incumbent({ liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
+  let signal: AbortSignal | null | undefined;
+  transcriptRead = (requestSignal) => {
+    signal = requestSignal;
+    // Hold the actual response body open until the request deadline aborts it.
+    return Promise.resolve(new Response(new ReadableStream({
+      start(controller) {
+        requestSignal?.addEventListener("abort", () => controller.error(new DOMException("Aborted", "AbortError")), { once: true });
+      },
+    })));
+  };
 
   /* Nothing in the catalog answers for this seat, on any key — until it is
      re-read, which is the half this failure is actually missing. */
-  const host = mountReloadableCatalog([], [orchestratorFile]);
-  await settle();
-  flushSync(() => undefined);
+  jest.useFakeTimers();
+  const actGlobal = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
+  const previousActEnvironment = actGlobal.IS_REACT_ACT_ENVIRONMENT;
+  actGlobal.IS_REACT_ACT_ENVIRONMENT = true;
+  let host: HTMLElement;
+  try {
+    host = await act(async () => {
+      const mounted = mountReloadableCatalog([], [orchestratorFile]);
+      for (let turn = 0; turn < 24; turn += 1) await Promise.resolve();
+      return mounted;
+    });
+  } finally {
+    if (previousActEnvironment === undefined) delete actGlobal.IS_REACT_ACT_ENVIRONMENT;
+    else actGlobal.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
+  }
   expect(panelState(host)).toBe("live");
   expect(host.textContent).toContain("Opening the conversation");
   expect(host.querySelector("[data-orchestrator-rebind]")).toBeNull();
 
-  /* Past the bound, «opening» is no longer an honest answer. */
-  await new Promise((resolve) => setTimeout(resolve, SEAT_BIND_TIMEOUT_MS + 250));
-  await settle();
+  /* Advance the fixed deadline while the response body remains stalled. */
+  flushSync(() => jest.advanceTimersByTime(SEAT_TRANSCRIPT_TIMEOUT_MS));
+  for (let turn = 0; turn < 4; turn += 1) await Promise.resolve();
   flushSync(() => undefined);
+  jest.useRealTimers();
 
   expect(bindReason(host)).toBe("catalog");
-  expect(host.textContent).toContain("file catalog");
+  expect(signal?.aborted).toBe(true);
+  expect(host.textContent).toContain("Transcript not found");
+  expect(host.querySelector('[data-orchestrator-badge="missing"]')?.textContent).toContain("transcript missing");
+  expect(host.textContent).toContain("/transcripts/orch.jsonl");
+  expect(host.textContent).not.toContain("Opening the conversation");
+  expect(host.querySelector("[data-orchestrator-rotate]")).not.toBeNull();
   /* Both ways forward, and rotation is neither of them. */
   expect(host.textContent).toContain("Open it on the board");
   const before = incumbentReads;
@@ -1032,7 +1173,7 @@ test("the RUNTIME half of a bounded bind offers the same two ways forward, and R
   expect(spawnPosts).toBe(0);
 }, SEAT_BIND_TIMEOUT_MS + 20_000);
 
-test("a cached «alive» nobody is answering for any more never accuses the seat (#1182)", async () => {
+test("a cached incumbent retains its context when the transcript lookup misses (#1182)", async () => {
   seatStatus = { seat: activeSeat(), pending: null, exists: true };
   incumbentStatus = incumbent({ liveness: { lifecycle: "running", hostState: "alive", silentForMs: 0 } });
 
@@ -1049,7 +1190,6 @@ test("a cached «alive» nobody is answering for any more never accuses the seat
   incumbentReadDown = true;
   const host = remount([]);
   await settle();
-  await new Promise((resolve) => setTimeout(resolve, SEAT_BIND_TIMEOUT_MS + 250));
   await settle();
   flushSync(() => undefined);
 
@@ -1059,15 +1199,13 @@ test("a cached «alive» nobody is answering for any more never accuses the seat
      from the retained reading. */
   expect(incumbentRow(host)?.textContent).toContain("Opus 5.5");
   expect(host.querySelector("[data-orchestrator-context]")?.getAttribute("data-orchestrator-context")).toBe("24");
-  /* And it is not evidence: the panel keeps waiting instead of reporting a
-     fault the server was never asked to confirm. */
-  expect(bindReason(host)).toBeNull();
-  expect(host.textContent).toContain("Opening the conversation");
+  expect(bindReason(host)).toBe("catalog");
+  expect(host.textContent).toContain("Transcript not found");
   expect(host.textContent).toContain("Open it on the board");
 }, SEAT_BIND_TIMEOUT_MS + 20_000);
 
 test("a seat whose transcript is gone returns the panel to the draft", async () => {
-  seatStatus = { seat: activeSeat(), pending: null, exists: false };
+  seatStatus = { seat: null, pending: null, exists: false };
   const host = mount();
   await settle();
   flushSync(() => undefined);
@@ -1081,19 +1219,19 @@ test("a seat whose transcript is gone returns the panel to the draft", async () 
    (seat record present, conversation gone), never the panel state a failed
    attempt has moved to. */
 test("a create on a vacated seat carries replaceIncumbent on the first attempt", async () => {
-  seatStatus = { seat: activeSeat(), pending: null, exists: false };
+  seatStatus = { seat: null, pending: null, exists: false };
   const host = mount();
   await settle();
 
   flushSync(() => confirmButton(host).click());
   await settle();
   expect(seatPosts).toHaveLength(1);
-  expect(seatPosts[0]!.replaceIncumbent).toBe(true);
-  expect(seatPosts[0]!.expectedIncumbentSeatEpoch).toBe(2);
+  expect(seatPosts[0]!.replaceIncumbent).toBeUndefined();
+  expect(seatPosts[0]!.expectedIncumbentSeatEpoch).toBeUndefined();
 });
 
 test("a retry after a refused create on a vacated seat still carries replaceIncumbent (fresh key)", async () => {
-  seatStatus = { seat: activeSeat(), pending: null, exists: false };
+  seatStatus = { seat: null, pending: null, exists: false };
   seatResponses = [{ status: 400, body: { error: "orchestrator cwd could not be resolved", code: "cwd_unresolved" } }];
   const host = mount();
   await settle();
@@ -1107,12 +1245,12 @@ test("a retry after a refused create on a vacated seat still carries replaceIncu
   await settle();
   expect(seatPosts).toHaveLength(2);
   expect(seatPosts[1]!.clientRequestId).not.toBe(seatPosts[0]!.clientRequestId);
-  expect(seatPosts.map((post) => post.replaceIncumbent)).toEqual([true, true]);
-  expect(seatPosts.map((post) => post.expectedIncumbentSeatEpoch)).toEqual([2, 2]);
+  expect(seatPosts.map((post) => post.replaceIncumbent)).toEqual([undefined, undefined]);
+  expect(seatPosts.map((post) => post.expectedIncumbentSeatEpoch)).toEqual([undefined, undefined]);
 });
 
 test("a same-key replay after a lost reply on a vacated seat still carries replaceIncumbent", async () => {
-  seatStatus = { seat: activeSeat(), pending: null, exists: false };
+  seatStatus = { seat: null, pending: null, exists: false };
   seatResponses = [{ status: 0, body: null, throws: true }];
   const host = mount();
   await settle();
@@ -1126,8 +1264,8 @@ test("a same-key replay after a lost reply on a vacated seat still carries repla
   await settle();
   expect(seatPosts).toHaveLength(2);
   expect(seatPosts[1]!.clientRequestId).toBe(seatPosts[0]!.clientRequestId);
-  expect(seatPosts.map((post) => post.replaceIncumbent)).toEqual([true, true]);
-  expect(seatPosts.map((post) => post.expectedIncumbentSeatEpoch)).toEqual([2, 2]);
+  expect(seatPosts.map((post) => post.replaceIncumbent)).toEqual([undefined, undefined]);
+  expect(seatPosts.map((post) => post.expectedIncumbentSeatEpoch)).toEqual([undefined, undefined]);
 });
 
 test("a create with no seat record never carries replaceIncumbent, on the first attempt or the retry", async () => {
@@ -1203,7 +1341,7 @@ test("after a lost reply lands, the next NEW draft carries a fresh key instead o
   expect(live.querySelector("[data-orchestrator-intent-error]")).toBeNull();
 
   /* The operator closes that conversation; the seat is vacant again. */
-  seatStatus = { ...seatStatus, exists: false };
+  seatStatus = { ...seatStatus, seat: null, exists: false };
   const again = remount();
   await settle();
   flushSync(() => undefined);
@@ -1653,6 +1791,104 @@ test("a rotation the server refused surfaces in the panel with retry, and the re
   expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
 });
 
+test("a rotation refused by another request's pending intent names what holds the seat and what clears it, ids in the tooltip", async () => {
+  /* The operator pressed Replace about ten times behind a stuck automatic
+     replacement and saw nothing: the 409 was dropped as «the poll reports it». */
+  const holder = {
+    ...pendingSeat(null),
+    designatedAt: "2026-12-10T13:21:00.000Z",
+    intent: { clientRequestId: "seat-autorotate-held", mode: "spawn", launchId: "launch-held", error: null,
+      automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } },
+  };
+  const heldAt = new Date(Date.now() - 10_000).toISOString();
+  holder.designatedAt = heldAt;
+  const blockedBy = { clientRequestId: "seat-autorotate-held", seatEpoch: 2, launchId: "launch-held", designatedAt: heldAt,
+    automatic: true, state: "stranded", clearsAt: new Date(Date.parse(heldAt) + 2 * 60_000).toISOString(), closable: true };
+  seatStatus = { seat: activeSeat(), pending: holder, exists: true };
+  incumbentStatus = incumbent();
+  rotateResponses = [{ status: 409, body: { error: "an orchestrator seat transition is already in progress for this project (stranded)",
+    code: "seat_intent_in_progress", admission: "refused", seat: holder, blockedBy } }];
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  flushSync(() => rotateButton(host).click());
+  await settle();
+  flushSync(() => confirmButton(host).click());
+  await settle();
+
+  expect(rotatePosts).toHaveLength(1);
+  const notice = host.querySelector('[data-orchestrator-blocked="stranded"]');
+  expect(notice?.getAttribute("role")).toBe("alert");
+  // Status first, then the reason, then what clears it.
+  expect(notice!.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.blockedTitle"));
+  const reason = notice!.querySelector("[data-orchestrator-blocked-reason]")!;
+  expect(reason.textContent).toContain(translate("en", "orchPanel.blocked.stranded"));
+  expect(reason.textContent).toStartWith("An automatic replacement started at ");
+  const clears = notice!.querySelector("[data-orchestrator-blocked-clears]")!.textContent ?? "";
+  expect(clears).toStartWith("It is retired automatically at ");
+  expect(clears).toContain("Press again after that");
+  // The ids stay out of the text and in the tooltip.
+  expect(notice!.textContent).not.toContain("seat-autorotate-held");
+  expect(notice!.textContent).not.toContain("already in progress");
+  expect(reason.getAttribute("title")).toBe(translate("en", "orchPanel.blockedIds", { request: "seat-autorotate-held", launch: "launch-held" }));
+  // A change only ten seconds old is not offered for closing yet.
+  expect(notice!.querySelector("[data-orchestrator-close-stuck]")).toBeNull();
+  // The incumbent keeps the seat and its conversation stays on screen.
+  expect(panelState(host)).toBe("live");
+  expect(incumbentRow(host)).not.toBeNull();
+
+  /* Nothing was recorded for the refused key, so the next press is a new request. */
+  rotateResponses = [{ status: 202, body: { ok: true, conversationId: "conversation_successor", launchId: "launch-b", seat: activeSeat({ conversationId: "conversation_successor" }) } }];
+  flushSync(() => confirmButton(host).click());
+  await settle();
+  expect(rotatePosts).toHaveLength(2);
+  expect(rotatePosts[1]!.clientRequestId).not.toBe(rotatePosts[0]!.clientRequestId);
+});
+
+test("a stuck pending intent is named in the live panel and closes only after a confirm, with the reason", async () => {
+  /* The read the seat route really returns: it reconciles first, so a stranded
+     launch is still shown one minute in and is retired by the read at two. */
+  const heldAt = new Date(Date.now() - 60_000).toISOString();
+  const holder = { ...pendingSeat(null), seatEpoch: 3, designatedAt: heldAt,
+    intent: { clientRequestId: "seat-autorotate-stuck", mode: "spawn", launchId: "launch-stuck", error: null,
+      automaticReplacement: { conversationId: "conversation_orch", seatEpoch: 2 } } };
+  const pendingBlocker = { clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, launchId: "launch-stuck", designatedAt: heldAt,
+    automatic: true, state: "stranded", clearsAt: new Date(Date.parse(heldAt) + 2 * 60_000).toISOString(), closable: true };
+  seatStatus = { seat: activeSeat(), pending: holder, exists: true, pendingBlocker };
+  incumbentStatus = incumbent();
+  rotateResponses = [{ status: 200, body: { ok: true, closed: true, project: "atlas" } }];
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+
+  const notice = host.querySelector('[data-orchestrator-stuck-intent] [data-orchestrator-blocked-variant="stuck"]');
+  expect(notice?.querySelector("p")?.textContent).toBe(translate("en", "orchPanel.stuckTitle"));
+  expect(notice!.querySelector("[data-orchestrator-blocked-reason]")?.textContent).toContain(translate("en", "orchPanel.blocked.stranded"));
+  const open = notice!.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement;
+  expect(open.textContent).toBe(translate("en", "orchPanel.stuckClose"));
+  flushSync(() => open.click());
+  await settle();
+  // Opening the confirm sends nothing.
+  expect(rotatePosts).toEqual([]);
+  const reason = host.querySelector("[data-orchestrator-close-stuck-reason]") as HTMLTextAreaElement;
+  expect(reason.value).toBe(translate("en", "orchPanel.stuckReasonDefault"));
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck-cancel]") as HTMLButtonElement).click());
+  expect(host.querySelector("[data-orchestrator-close-stuck-confirm]")).toBeNull();
+  expect(rotatePosts).toEqual([]);
+
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck]") as HTMLButtonElement).click());
+  await settle();
+  seatStatus = { seat: activeSeat(), pending: null, exists: true };
+  flushSync(() => (host.querySelector("[data-orchestrator-close-stuck-submit]") as HTMLButtonElement).click());
+  await settle();
+  expect(rotatePosts).toEqual([{ project: "atlas", closeStuckIntent: {
+    clientRequestId: "seat-autorotate-stuck", seatEpoch: 3, reason: translate("en", "orchPanel.stuckReasonDefault"),
+  } }]);
+  // The re-read shows no pending intent, so the notice is gone and the seat stays.
+  expect(host.querySelector("[data-orchestrator-stuck-intent]")).toBeNull();
+  expect(panelState(host)).toBe("live");
+});
+
 test("a durable terminal error on a pending rotation is never hidden — it renders over the incumbent, with retry", async () => {
   seatStatus = {
     seat: activeSeat(),
@@ -1716,7 +1952,7 @@ test("closing the seat conversation returns the panel to the draft WITHOUT a rel
 
   /* The operator closes the card: the transcript is gone, so the seat reads
      `exists: false` on the very next poll — the panel is already mounted. */
-  seatStatus = { ...seatStatus, exists: false };
+  seatStatus = { ...seatStatus, seat: null, exists: false };
   await settle();
   await new Promise((resolve) => setTimeout(resolve, SEAT_POLL_MS + 5));
   await settle();
@@ -1734,7 +1970,7 @@ test("a rotate draft left open when the seat is closed gives way to the create d
   await settle();
   expect(host.querySelector('[data-orchestrator-draft="rotate"]')).not.toBeNull();
 
-  seatStatus = { ...seatStatus, exists: false };
+  seatStatus = { ...seatStatus, seat: null, exists: false };
   await settle();
   await new Promise((resolve) => setTimeout(resolve, SEAT_POLL_MS + 5));
   await settle();
@@ -1822,7 +2058,7 @@ test("a rotation still in the air keeps its draft when the seat's card is closed
 
   expect(host.querySelector('[data-orchestrator-draft="rotate"]')).not.toBeNull();
   expect(host.querySelector('[data-orchestrator-draft="create"]')).toBeNull();
-  expect(host.textContent).toContain("while this rotation was still in flight");
+  expect(host.textContent).toContain("The last rotation's outcome is unknown");
   expect(host.querySelector("[data-orchestrator-intent-error]")?.textContent).toContain("connection");
 
   rotateResponses = [{ status: 200, body: { ok: true, replayed: true, conversationId: "conversation_successor", seat: activeSeat({ conversationId: "conversation_successor" }) } }];
@@ -1838,7 +2074,7 @@ test("the draft a closed conversation returns to can actually create — it says
      as an accidental rotation, which would make «the panel returns to draft»
      (PRD #976 decision 4) a button that always fails. */
   const host = await mountLive();
-  seatStatus = { ...seatStatus, exists: false };
+  seatStatus = { seat: null, pending: null, exists: false };
   await settle();
   await new Promise((resolve) => setTimeout(resolve, SEAT_POLL_MS + 5));
   await settle();
@@ -1848,7 +2084,7 @@ test("the draft a closed conversation returns to can actually create — it says
   flushSync(() => confirmButton(host).click());
   await settle();
   expect(seatPosts).toHaveLength(1);
-  expect(seatPosts[0]!.replaceIncumbent).toBe(true);
+  expect(seatPosts[0]!.replaceIncumbent).toBeUndefined();
 
   /* A first-ever orchestrator claims nothing of the kind. */
   seatPosts = [];
@@ -1901,7 +2137,7 @@ test("the dock renders the delivered mandate as the seat's own card, not as the 
   expect(host.textContent).not.toContain("You are replacing orchestrator conversation");
   expect(card!.textContent).toContain("Rotation handoff");
   /* The operator's bubble is gone from the row entirely. */
-  expect(host.innerHTML).not.toContain("bg-user");
+  expect(host.innerHTML).not.toContain("data-user-bubble");
 });
 
 test("the same row without that evidence stays the message it was", async () => {
@@ -1915,7 +2151,7 @@ test("the same row without that evidence stays the message it was", async () => 
   const host = await mountLive();
 
   expect(host.querySelector("[data-mandate-card]")).toBeNull();
-  expect(host.innerHTML).toContain("bg-user");
+  expect(host.innerHTML).toContain("data-user-bubble");
 });
 
 test("coming back to a project paints its conversation in the first commit, transcript and all", async () => {
@@ -2010,7 +2246,7 @@ test("the badge is localized with the rest of the dock", async () => {
   flushSync(() => undefined);
 
   expect(stateBadge(host).getAttribute("data-orchestrator-badge")).toBe("needs-you");
-  expect(stateBadge(host).textContent).toBe("потребує тебе");
+  expect(stateBadge(host).textContent).toBe("потребує вас");
 });
 
 
@@ -2094,11 +2330,198 @@ test("the kanban seat's inline header draws the predecessor link as a glyph, wit
   expect(docked.getAttribute("aria-label")).toBeNull();
 });
 
+test("the dock names and draws Legatus's own seat as Legatus, and a project's seat as its orchestrator", async () => {
+  const dock = mountDock([]);
+  const read = () => {
+    const header = dock.host.querySelector('[data-seat-head="dock"]')!;
+    return {
+      role: dock.host.querySelector('[data-role-host="dock"]')!.getAttribute("data-role"),
+      mark: header.querySelector("[data-role-mark]")!.getAttribute("data-role-mark"),
+      /* The frame mark's emblem: Legatus's own columns, never the role-less agent's Bot. */
+      emblem: [...header.querySelector("[data-role-mark] svg")!.classList].find((name) => name !== "lucide" && name.startsWith("lucide-")),
+      avatar: header.querySelector("img[data-role-avatar]")!.getAttribute("data-role-avatar"),
+      title: header.querySelector(".font-semibold")!.textContent,
+      /* The line under the title: the project's name, which for Legatus is the title again. */
+      subtitle: header.querySelector(".font-semibold")!.parentElement!.querySelector(".text-caption")?.textContent ?? null,
+      /* The header keeps its fixed height whether it carries one line or two. */
+      height: header.classList.contains("h-11"),
+    };
+  };
+  dock.open("legatus:install-1");
+  await settle();
+  expect(read()).toEqual({ role: "legatus", mark: "legatus", emblem: "lucide-shield", avatar: "legatus", title: "Legatus", subtitle: null, height: true });
+  dock.open("atlas");
+  await settle();
+  expect(read()).toEqual({ role: "orchestrator", mark: "orchestrator", emblem: "lucide-waypoints", avatar: "orchestrator", title: "Orchestrator", subtitle: "atlas", height: true });
+});
+
+test("the Legatus seat wears its own title and mark, draws its lines under the header and its column, and «Needs you» pressed anywhere opens that column", async () => {
+  resetDecisionSurfacesForTests();
+  incumbentStatus = incumbent();
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const columns: string[] = [];
+  const legatus = {
+    belowHeader: <p data-test-legatus-lines="">state, gauge, disclosure</p>,
+    column: (tab: string) => { columns.push(tab); return <div data-test-legatus-column={tab} />; },
+    count: 4,
+    facts: <p data-test-legatus-facts="">Tick every 20 min Codex workers 14 / 30</p>,
+  };
+  /* A press before the seat is drawn: the column opens when it is. */
+  requestLegatusNeeds();
+  const host = dom.document.createElement("div") as unknown as HTMLElement;
+  dom.document.body.append(host as never);
+  const root = createRoot(host);
+  roots.add(root);
+  flushSync(() => root.render(
+    <OrchestratorPanel project="legatus:install-1" projectName="Legatus" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" seatRead={read} legatus={legatus as never} />,
+  ));
+  await settle();
+  flushSync(() => undefined);
+  const head = host.querySelector("[data-seat-head]")!;
+  expect(head.querySelector(".seat-title strong")!.textContent).toBe("Legatus");
+  expect(head.querySelector(".seat-title .proj")).toBeNull();
+  /* Its mark is Legatus's own costume and frame role, never the orchestrator's headset (slice 14a). */
+  expect(head.querySelector("[data-legatus-mark] img[data-role-avatar]")!.getAttribute("data-role-avatar")).toBe("legatus");
+  expect(head.querySelector("[data-role-mark]")!.getAttribute("data-role-mark")).toBe("legatus");
+  expect(head.querySelector('[data-role-avatar="orchestrator"]')).toBeNull();
+  expect(host.querySelector("[data-test-legatus-lines]")).not.toBeNull();
+  /* The header's second row is the facts alone: no control and no incident row of a project's seat in it. */
+  expect([...head.querySelector(".seat-meta")!.children].map((child) => child.hasAttribute("data-test-legatus-facts"))).toEqual([true]);
+  expect(head.querySelector("[data-orchestrator-incumbent], [data-seat-tick-switch], [data-orchestrator-rotate], [data-worker-limit-chip]")).toBeNull();
+  /* Four forms wait across projects, and the seat's word is still its own turn's: the column counts the forms. */
+  expect(head.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("needs-you");
+  /* The pending press opened the column on «Needs you», once. Too narrow to stand
+     beside the chat, it takes the chat's whole place, and the composer goes with the chat. */
+  expect(host.querySelector('[data-legatus-column-alone] [data-test-legatus-column="decisions"]')).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-conversation]")).toBeNull();
+  expect(host.querySelector("[data-decision-strip]")).toBeNull();
+
+  /* Closed again, the strip says the header's count; a new press reopens the column. */
+  await act(async () => { (host.querySelector("[data-report-log-toggle]") as HTMLButtonElement).click(); });
+  expect(host.querySelector("[data-test-legatus-column]")).toBeNull();
+  expect(host.querySelector("[data-orchestrator-conversation]")).not.toBeNull();
+  expect(host.querySelector("[data-decision-strip]")!.getAttribute("data-decision-strip")).toBe("4");
+  await act(async () => { requestLegatusNeeds(); await settle(); });
+  expect(host.querySelector('[data-test-legatus-column="decisions"]')).not.toBeNull();
+  resetDecisionSurfacesForTests();
+});
+
+/** A browser commits React's update between two listeners of one native event;
+    a dispatch from script does not. Every window listener bound while this is on
+    flushes after it runs. */
+function flushBetweenWindowListeners(): { restore: () => void } {
+  const target = dom as unknown as { addEventListener: (...args: unknown[]) => void; removeEventListener: (...args: unknown[]) => void };
+  const add = target.addEventListener;
+  const remove = target.removeEventListener;
+  const wrapped = new Map<unknown, unknown>();
+  target.addEventListener = function (this: unknown, type, listener, options) {
+    if (type !== "keydown" && type !== "pointerdown") return add.call(this, type, listener, options);
+    const flushing = wrapped.get(listener) ?? ((event: unknown) => { flushSync(() => (listener as (event: unknown) => void)(event)); });
+    wrapped.set(listener, flushing);
+    return add.call(this, type, flushing, options);
+  };
+  target.removeEventListener = function (this: unknown, type, listener, options) {
+    return remove.call(this, type, wrapped.get(listener) ?? listener, options);
+  };
+  return { restore: () => { target.addEventListener = add; target.removeEventListener = remove; } };
+}
+
+test("the Legatus seat's controls stand behind its settings button: opened by it and by a request for the tick panel, closed by Escape with the focus back", async () => {
+  resetDecisionSurfacesForTests();
+  resetPendingSeatTickPanel();
+  incumbentStatus = incumbent({ project: "legatus:install-1" });
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const legatus = { belowHeader: null, column: () => null, count: 0, facts: <p>facts</p> };
+  const host = dom.document.createElement("div") as unknown as HTMLElement;
+  dom.document.body.append(host as never);
+  const root = createRoot(host);
+  roots.add(root);
+  const listeners = flushBetweenWindowListeners();
+  /* New callbacks and arrays each time, as a poll hands the header. */
+  const render = () => root.render(
+    <OrchestratorPanel project="legatus:install-1" projectName="Legatus" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" seatRead={read} legatus={legatus as never} />,
+  );
+  flushSync(render);
+  await settle();
+  flushSync(() => undefined);
+  const settings = host.querySelector("[data-seat-settings]") as HTMLButtonElement;
+  expect(settings.getAttribute("aria-label")).toBe("Legatus controls: rotate, model, account and mandate");
+  const popover = () => dom.document.querySelector("[data-seat-settings-popover]") as unknown as HTMLElement | null;
+  expect(popover()).toBeNull();
+  settings.focus();
+  await act(async () => { settings.click(); await settle(); });
+  expect(settings.getAttribute("aria-expanded")).toBe("true");
+  /* Every control of a project seat's row, one labelled row each, the tick as a button with no slider. */
+  expect([...popover()!.querySelectorAll("dt")].map((label) => label.textContent)).toEqual(["Model", "Account", "Context", "Tick", "Reports", "Read aloud"]);
+  expect(popover()!.querySelector("[role=slider], [data-seat-tick-switch]")).toBeNull();
+  for (const control of ["[data-orchestrator-rotate]", "[data-seat-reports-chip]", "button[data-seat-tick-chip]", "[data-orchestrator-context]"]) expect(popover()!.querySelector(control)).not.toBeNull();
+  /* Dispatched outside `act`, so React commits between two listeners as it does in a browser. */
+  const dismiss = async (event: unknown, target: unknown = window) => {
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: false });
+    (target as EventTarget).dispatchEvent(event as Event);
+    Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+    await act(async () => { await settle(); });
+  };
+  const escape = () => dismiss(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  const pressOutside = () => dismiss(new dom.MouseEvent("pointerdown", { bubbles: true }), dom.document.body);
+  /* A panel opened from the settings, with the header re-rendered under it: each press closes one window. */
+  for (const [chipSelector, panelSelector] of [["button[data-seat-tick-chip]", "[data-seat-tick-popover]"], ["[data-seat-reports-chip]", "[data-seat-reports-popover]"]] as const) {
+    for (const press of [escape, pressOutside]) {
+      if (!popover()) await act(async () => { settings.focus(); settings.click(); await settle(); });
+      const chip = popover()!.querySelector(chipSelector) as HTMLButtonElement;
+      await act(async () => { chip.focus(); chip.click(); await settle(); });
+      expect(dom.document.querySelector(panelSelector)).not.toBeNull();
+      await act(async () => { render(); await settle(); });
+      await press();
+      expect(dom.document.querySelector(panelSelector)).toBeNull();
+      expect(popover()).not.toBeNull();
+      if (press === escape) expect(dom.document.activeElement as unknown).toBe(chip);
+      await press();
+      expect(popover()).toBeNull();
+    }
+  }
+  await act(async () => { settings.focus(); settings.click(); await settle(); });
+  await escape();
+  expect(popover()).toBeNull();
+  expect(dom.document.activeElement as unknown).toBe(settings);
+  listeners.restore();
+  /* The board's notice asks for the tick panel: the settings open and their tick answers. */
+  await act(async () => { requestSeatTickPanel("legatus:install-1"); await settle(); });
+  expect(popover()).not.toBeNull();
+  expect(dom.document.querySelector('[data-seat-tick-popover="legatus:install-1"]')).not.toBeNull();
+  resetPendingSeatTickPanel();
+});
+
+test("an open incident takes the Legatus seat's word and dot, on the open head and on the folded strip, and never a project seat's", async () => {
+  incumbentStatus = incumbent();
+  const read = { status: { seat: activeSeat(), pending: null, exists: true, viewerMcpRegistered: true }, failed: false, refresh: async () => undefined } as never;
+  const word = async (slots: { incident?: boolean } | null, collapsed = false) => {
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    dom.document.body.append(host as never);
+    const root = createRoot(host);
+    roots.add(root);
+    const legatus = slots ? { belowHeader: null, column: () => null, count: 0, facts: null, ...slots } : undefined;
+    flushSync(() => root.render(
+      <OrchestratorPanel project={slots ? "legatus:install-1" : "atlas"} projectName="Seat" files={[{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]} onClose={() => undefined} variant="seat" collapsed={collapsed} seatRead={read} {...(legatus ? { legatus: legatus as never } : {})} />,
+    ));
+    await settle();
+    flushSync(() => undefined);
+    const state = host.querySelector(".seat-title .state")!;
+    return { text: state.textContent, danger: state.classList.contains("failed") };
+  };
+  expect(await word({ incident: true })).toEqual({ text: "incident", danger: true });
+  expect(await word({ incident: true }, true)).toEqual({ text: "incident", danger: true });
+  const calm = await word({ incident: false });
+  expect(calm.text).not.toBe("incident");
+  expect(calm.danger).toBe(false);
+  expect(await word(null)).toEqual(calm);
+});
+
 test("a panel handed its host's seat read shows that seat and never polls the seat route itself (#1695 kanban seat)", async () => {
   let seatReads = 0;
   const stubbed = globalThis.fetch;
   globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    if (String(input).startsWith("/api/orchestrator/seat?")) seatReads += 1;
+    if (String(input).startsWith("/api/orchestrator/seat?project=")) seatReads += 1;
     return stubbed(input, init);
   }) as typeof fetch;
   incumbentStatus = incumbent();
@@ -2310,4 +2733,125 @@ test("a failure with no plain sentence is still shown as it was recorded", async
 
   expect(failureText(host)).toBe("the project's folder could not be found on disk");
   expect(failureHint(host)).toBe(translate("en", "orchPanel.errorHint"));
+});
+
+const recoveryAlarm = (overrides: Record<string, unknown> = {}) => ({
+  kind: "unfinished-session", role: "orchestrator", projectName: "Atlas", conversationId: "conversation_orch", seatEpoch: 2,
+  since: new Date(Date.now() - 37 * 60_000).toISOString(), lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 2, nextAttemptAt: null,
+  ...overrides,
+});
+
+/** The seat as the kanban board draws it: folded by default, the fold being its parent's. */
+function mountFoldedSeat(files: FileEntry[]): { host: HTMLElement; folds: () => boolean[] } {
+  const host = dom.document.createElement("div");
+  dom.document.body.append(host);
+  const root = createRoot(host as unknown as HTMLElement);
+  roots.add(root);
+  const history: boolean[] = [];
+  let collapsed = true;
+  const render = () => flushSync(() => root.render(
+    <OrchestratorPanel project="atlas" projectName="Atlas" projectCwd="/repos/atlas" files={files} variant="seat" collapsed={collapsed}
+      onClose={() => { collapsed = !collapsed; history.push(collapsed); setTimeout(render, 0); }} />,
+  ));
+  render();
+  return { host: host as unknown as HTMLElement, folds: () => [...history] };
+}
+
+test("a blocked recovery shows its words with a Replace button beside them that opens the rotate draft and sends nothing", async () => {
+  setLocale("uk");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() } as SeatFile;
+  incumbentStatus = incumbent();
+  const refreshed = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  const alarm = refreshed.querySelector('[data-seat-recovery-alarm="unfinished-session"]')!;
+  expect(alarm.getAttribute("role")).toBe("alert");
+  expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
+  expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+    "Попередній сеанс не завершився, тому новий не запущено.",
+    "У черзі 2 повідомлення, збережені без змін. Повторно вони не надсилаються.",
+  ]);
+  /* The seat's own word agrees with the alarm instead of calling a silent seat «working». */
+  expect(refreshed.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).toBe("unresponsive");
+  expect(refreshed.querySelector("[data-orchestrator-badge]")!.textContent).toBe("не відповідає");
+  const button = alarm.querySelector<HTMLButtonElement>('[data-seat-recovery-action="replace"]')!;
+  expect(button.textContent).toBe("Замінити оркестратора");
+  expect(alarm.querySelector('[data-seat-recovery-action="review"]')).toBeNull();
+  flushSync(() => button.click());
+  await settle();
+  expect(refreshed.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("Replace on a folded seat unfolds it, so the rotate draft it opens is drawn rather than folded away", async () => {
+  setLocale("uk");
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ kind: "replacement-failed" }) } as SeatFile;
+  incumbentStatus = incumbent();
+  const { host, folds } = mountFoldedSeat([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  /* Folded, the alarm and its button are the seat's one drawn body. */
+  expect(host.querySelector('[data-seat-head="strip"]')).not.toBeNull();
+  const button = host.querySelector<HTMLButtonElement>('[data-seat-recovery-action="replace"]')!;
+  flushSync(() => button.click());
+  await settle();
+  flushSync(() => undefined);
+  expect(folds()).toEqual([false]);
+  expect(host.querySelector('[data-seat-head="full"]')).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(host.querySelector("[data-orchestrator-confirm]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("a Replace pressed on a project board for Legatus's seat opens this seat's draft once, and only for the conversation it named", async () => {
+  const { requestSeatReplace, resetSeatReplaceRequestForTests } = await import("./seatReplaceRequest");
+  resetSeatReplaceRequestForTests();
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() } as SeatFile;
+  incumbentStatus = incumbent();
+  /* A request for a seat that has since been replaced opens nothing. */
+  requestSeatReplace("atlas", "conversation_predecessor");
+  const stale = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).toBeNull();
+  /* Another project's request is left standing for its own seat. */
+  requestSeatReplace("legatus:install", "conversation_legatus");
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).toBeNull();
+  requestSeatReplace("atlas", "conversation_orch");
+  await settle();
+  flushSync(() => undefined);
+  expect(stale.querySelector("[data-orchestrator-rotate-cancel]")).not.toBeNull();
+  expect(rotatePosts).toEqual([]);
+  resetSeatReplaceRequestForTests();
+});
+
+test("a seat that responds draws no panel over its conversation for messages without a delivery confirmation", async () => {
+  setLocale("uk");
+  incumbentStatus = incumbent();
+  for (const recovered of [true, false]) {
+    seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+      kind: "unconfirmed-messages", recovered, unconfirmed: 5, waiting: null, lastUnresponsiveAt: recovered ? new Date(Date.now() - 12 * 60_000).toISOString() : null,
+    }) } as SeatFile;
+    const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+    await settle();
+    flushSync(() => undefined);
+    expect(panelState(host)).toBe("live");
+    expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
+    expect(host.querySelector("[data-orchestrator-badge]")!.getAttribute("data-orchestrator-badge")).not.toBe("unresponsive");
+  }
+  expect(rotatePosts).toEqual([]);
+  expect(seatPosts).toEqual([]);
+});
+
+test("an alarm for another conversation, or none, draws nothing", async () => {
+  seatStatus = { seat: activeSeat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({ conversationId: "conversation_predecessor" }) } as SeatFile;
+  incumbentStatus = incumbent();
+  const host = mount([{ ...orchestratorFile, proc: "running", pid: 4_242 } as FileEntry]);
+  await settle();
+  flushSync(() => undefined);
+  expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
 });

@@ -4,49 +4,42 @@ Run from the repository root with Node 22 or newer and Bun:
 
 ```sh
 bun install --cwd landing/runtime-tests --frozen-lockfile
-node --test landing/runtime-tests/access.workerd.mjs
+node --test landing/runtime-tests/stats.workerd.mjs
+node --test landing/runtime-tests/media.workerd.mjs
 ```
 
-This separate package pins Miniflare and its workerd runtime without changing
-the Viewer's dependencies. The current Miniflare prerelease supports the
-Worker's configured compatibility date; the latest stable Miniflare runtime
-predates it. The harness reads that date from `landing/wrangler.jsonc`,
-transpiles `landing/worker.ts`, and runs its actual fetch handler in workerd.
-Only outbound HTTP is stubbed. Each test generates a synthetic RSA assertion,
-and all runtimes are disposed in `finally`. No real assertion is needed.
+The separate package pins Miniflare and workerd. It bundles the Wrangler
+entry with esbuild and reads the compatibility date and binding from
+`landing/wrangler.jsonc`. The Worker, its RPC methods and SQLite-backed
+Durable Object run in workerd. Miniflare’s local storage inspector changes
+session age and seeds swarm counts. The real Durable Object alarm sends the
+import requests through a local Analytics Engine stub.
 
-The successful path checks both stats URLs, completed-key caching, real
-signature verification, and all twenty-two SQL calls across the two responses.
-The other cases cover overlapping requests, invalid assertions, key selection,
-signature tampering, rejected methods, invalid key sets, HTTP failure, and
-redirects from both upstream services. The SQL redirect case checks that no
-destination receives the server credential.
+The tests use a virtual P-256 key to enroll and sign in, verify that the
+signed-in page renders all metrics, and exercise missing, forged, expired,
+revoked and replayed credentials. A fresh workerd instance reopens the
+fixture SQLite database and checks that sessions and replay guards persist.
+The history test verifies that HTTP redirects stay unfollowed and that only
+a fixed error class reaches the stats page. Each runtime disposes in
+`finally`. Fixtures contain invented counts and credentials.
 
-## Cause and reproduction evidence
+`media.workerd.mjs` serves the landing's films through the same bundled
+entry and workerd's own asset binding with the `run_worker_first` routes of
+`wrangler.jsonc`. That binding hands the Worker no Content-Length, so the
+handler takes each film's length from `landing/site/media/film.json`. The test
+checks exact bytes and Content-Range for a bounded, a suffix and an open
+range, with the unit in any letter case, 416 past the end, 304 for a matching If-None-Match with or without a
+range, the whole file for a weak If-Range, 412 for another If-Match, and a
+HEAD that ignores Range. By default it serves an invented film from a scratch
+folder under an invented manifest; `LANDING_DIST=<built landing/site/dist>`
+serves that build's Ukrainian film with the committed manifest.
 
-At base `4c289164e53477d74198d5a606556418af0e61d1`, two local workerd
-requests using the existing assertion and the configured Access vars passed
-configuration, token shape, header decode, claims decode, and claims checks.
-Both failed at `certs-fetch`, with a TypeError classified as redirect-related.
-The temporary probe reported only fixed step names and pass/fail, and did not
-write the assertion or its contents into an artifact.
-
-Changing only that fetch's redirect mode from `error` to `manual` in a
-temporary source copy made both requests pass key fetch, HTTP status, JSON,
-key set shape, key selection, key import, signature verification, and final
-expiry. Repeating the same probe against the fixed source passed twice.
-
-The committed synthetic regression, run before the source fix, failed its
-success assertion with `403 !== 200` and made no outbound certs request.
-Overall the base run failed nine of eleven cases; the fixed run passed all
-eleven. The successful stats response also exercises the SQL fetch, which
-used the same rejected redirect mode.
-
-Both fetches now use `manual`: redirects remain unfollowed and the existing
-`response.ok` check rejects their HTTP status. Every JWT, key, signature,
-timeout, and final expiry check stays in place. Public denial responses remain
-generic because the cause is reproducible without adding a diagnostic surface.
-
-Local runtime evidence establishes the cause and fix. Deployment and a live
-browser acceptance check require a separate operator-approved step:
-**deploy needs the operator's go**.
+The focused Bun test runs by path with `bun test landing/worker.test.ts`.
+To capture the sign-in, enrollment and import states at 1280, 800 and 390 px,
+run the Bun test with `STATS_RENDER_DIR` pointing at a scratch directory.
+Then run the workerd test with that directory as `STATS_FIXTURE_DIR`,
+`CHROME_BIN` set to Chromium, and `STATS_RENDER_DIR` pointing at the evidence
+directory. Chromium uses the Worker’s response headers and virtual passkey
+support for its enrollment, sign-in, restart and revocation checks.
+The deployment and private production check are documented in
+[the private stats rollout](../../docs/design/stats-private-login.md#5-rollout).

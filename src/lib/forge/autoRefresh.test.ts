@@ -9,12 +9,15 @@ import type { RefreshOptions } from "./autoRefresh";
 import type { BaseUpdatePush, BaseUpdateRequest } from "./baseUpdate";
 import { createHash } from "node:crypto";
 import type { MergeOnReviewSetting } from "@/lib/projects/settings";
+import { COMMIT_ACCOUNT_REFUSAL } from "@/lib/git/forgeCommitAccount";
+import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 
 /* The merge runner (#2187 §4.3-§4.4) against a fake `gh` and clock: invented
    repositories, heads and checks, no network. The stores resolve their state
    directory at import, so a sandbox is pinned before the first store read. */
 const sandbox = process.env.REFRESH_LIFECYCLE_STATE ?? fs.mkdtempSync(path.join(os.tmpdir(), "llv-auto-refresh-"));
 fs.mkdirSync(sandbox, { recursive: true });
+seedForgeCommitAccount(sandbox);
 const previousStateDir = process.env.LLV_STATE_DIR;
 process.env.LLV_STATE_DIR = sandbox;
 
@@ -24,6 +27,7 @@ const {
 const { ForgeAppWriteRefused } = await import("./appWrite");
 const { BaseUpdateError } = await import("./baseUpdate");
 const { checkFailedReason } = await import("./mergeReasons");
+const { isPipelineMerge } = await import("@/lib/pipelines/storedRecord");
 
 afterAll(() => {
   if (previousStateDir === undefined) delete process.env.LLV_STATE_DIR;
@@ -34,6 +38,7 @@ afterAll(() => {
 const REPO = "acme/widgets";
 const T0 = Date.parse("2026-09-25T10:00:00Z");
 const HEAD_A = "a".repeat(40);
+const HEAD_B = "b".repeat(40);
 const MAIN_1 = "1".repeat(40);
 const MAIN_2 = "2".repeat(40);
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -137,7 +142,9 @@ function harness(options: { setting?: Partial<MergeOnReviewSetting>; required?: 
     if (args[0] === "api" && /\/pulls\/\d+\/reviews/.test(args[1] ?? "")) return "";
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/rules/branches/`)) return "[]";
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/compare/`)) return mergeBase ?? baseTip;
-    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`)) return args.at(-1) === ".commit.sha" ? baseTip : JSON.stringify(options.required ?? ["ci"]);
+    if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/branches/`)) {
+      return args.at(-1) === ".commit.sha" ? baseTip : JSON.stringify((options.required ?? ["ci"]).map(context => ({ context, app_id: null })));
+    }
     if (args[0] === "repo" && args[1] === "view") return JSON.stringify({ squashMergeAllowed: true, mergeCommitAllowed: true, rebaseMergeAllowed: true });
     if (args[0] === "api" && args[1] === "-X" && args[2] === "PUT") throw new Error("GitHub update-branch is forbidden");
     if (args[0] === "api" && args[1]?.startsWith(`repos/${REPO}/commits/`)) {
@@ -645,7 +652,7 @@ test("one conflict starts one visible refresh on the same task and delivery, wit
 });
 
 
-test.each([false, true])("a spent budget's final passed fix may refresh only after a terminal re-check (terminal: %s)", async terminal => {
+test.each([false, true])("a spent budget's final passed fix can enter the merge queue and refresh (terminal: %s)", async terminal => {
   const value = finished();
   if (!terminal) {
     value.stages[1]!.next = "ship";
@@ -657,12 +664,9 @@ test.each([false, true])("a spent budget's final passed fix may refresh only aft
   value.runs[0]!.attempts[0]!.activatedBy = { edge: "fail", budgetSpent: true, stageId: "review", attempt: 1 };
   const h = harness({ lanes: [value], prs: [conflicting()] });
   await h.sweep();
-  expect(h.creates).toHaveLength(terminal ? 0 : 1);
-  if (terminal) {
-    expect(h.merge("finished")).toBeUndefined();
-    expect(h.calls).toEqual([]);
-    expect(h.writes).toEqual([]);
-  }
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")?.state).toBe("refreshing");
+  expect(h.writes).toHaveLength(0);
 });
 
 test("a second base movement waits for the running refresh, then starts one successor", async () => {
@@ -1160,7 +1164,7 @@ test("a formerly behind head gets a full checks deadline and still blocks when i
   expect(h.merge("queued-1")?.state).toBe("waiting-checks");
   h.advance(1);
   await h.sweep();
-  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.writes).toEqual([]);
 });
 
@@ -1175,7 +1179,7 @@ test("refresh waiting and the published head deadline survive a process restart"
       expect(h.merge("refresh-1")?.state).toBe("waiting-checks");
       h.advance(1);
       await h.sweep();
-      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+      expect(h.merge("refresh-1")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
       expect(h.writes).toEqual([]);
       return;
     }
@@ -1236,13 +1240,15 @@ function behindQueue(count: number, options: { strict?: boolean; refreshConcurre
   if (options.refreshConcurrency) Object.assign(h.ports, { refreshConcurrency: options.refreshConcurrency });
   const plans: BaseUpdateRequest[] = [];
   const pushes: Array<BaseUpdatePush & { mergesBefore: number }> = [];
-  const git = { conflict: false, pushFailure: null as string | null, landed: (pr: PullRequest) => { pr.checks = [green("ci")]; }, moveHead: null as string | null,
+  const git = { conflict: false, identityResolved: true, pushFailure: null as string | null,
+    landed: (pr: PullRequest) => { pr.checks = [green("ci")]; }, moveHead: null as string | null,
     planned: null as (() => void) | null };
   Object.assign(h.ports, { updateBase: {
     plan: async (request: BaseUpdateRequest) => {
       plans.push(structuredClone(request));
       git.planned?.();
       if (git.conflict) return { kind: "conflict" as const };
+      if (!git.identityResolved) return { kind: "refused" as const, reason: COMMIT_ACCOUNT_REFUSAL };
       return { kind: "commit" as const, commit: createHash("sha1").update(`${request.head}:${request.base}:${request.at}`).digest("hex") };
     },
     push: async (request: BaseUpdatePush) => {
@@ -1256,6 +1262,124 @@ function behindQueue(count: number, options: { strict?: boolean; refreshConcurre
   } });
   return { h, plans, pushes, git };
 }
+
+function designQueue(access: "read-write" | "read-only", localOutput = false) {
+  const head = localOutput ? HEAD_A : HEAD_B;
+  const queue = behindQueue(1, { pr: { head } });
+  const design = queue.h.pipeline("queued-0");
+  const work = design.stages[0]!;
+  const passed = design.runs[0]!.attempts[0]!;
+  const effectiveRole = { ...work.effectiveRole, roleId: "architect" as const, access };
+  const ids = ["design", "critique", "revise"];
+  design.stages = ids.map((id, i) => ({
+    ...work, id, next: ids[i + 1] ?? null, effectiveRole,
+    ...(access === "read-only" ? { outputs: ["docs/design.md"] } : {}),
+  }));
+  design.runs = ids.map(stageId => ({ stageId, attempts: [{ ...passed, effectiveRole }] }));
+  design.lastPassedCommit = HEAD_B;
+  design.publishedCommit = head;
+  if (!localOutput) {
+    design.publication = "remote-branch";
+    design.delivery!.publish = "enabled";
+  }
+  if (access === "read-only") {
+    Object.assign(design.runs[2]!.attempts[0]!, { outputBaseHead: HEAD_A, completedAt: design.closedAt });
+  }
+  return { ...queue, design };
+}
+
+test.each([
+  { access: "read-write", localOutput: false, head: HEAD_B },
+  { access: "read-only", localOutput: false, head: HEAD_B },
+  { access: "read-only", localOutput: true, head: HEAD_A },
+] as const)("design → critique → revise with $access stages and localOutput=$localOutput waits for checks on its base update", async ({ access, localOutput, head }) => {
+  const { h, plans, pushes, git, design } = designQueue(access, localOutput);
+  git.landed = pr => { pr.checks = []; };
+
+  await h.sweep();
+  expect(plans).toEqual([expect.objectContaining({ head, base: MAIN_1 })]);
+  expect(pushes).toHaveLength(1);
+  const updated = pushes[0]!.commit;
+  await h.run(MERGE_SETTLE_MS + 2 * MERGE_POLL_MS);
+  expect(h.merge(design.id)).toMatchObject({ state: "waiting-checks", head: updated });
+  expect(h.merges()).toEqual([]);
+
+  h.prs.get(11)!.checks = [green("ci")];
+  await h.run(3 * MERGE_POLL_MS, () => h.merges().length > 0);
+  expect(h.merge(design.id)).toMatchObject({ state: "merged", mergedHead: updated });
+  expect(h.merges().map(args => args.at(-1))).toEqual([updated]);
+});
+
+test("a genuine review of the earlier design head blocks the published revision", async () => {
+  const { h, design, plans } = designQueue("read-only");
+  const critique = design.stages[1]!;
+  critique.effectiveRole = { ...critique.effectiveRole, roleId: "reviewer" };
+  Object.assign(design.runs[1]!.attempts[0]!, { effectiveRole: critique.effectiveRole, reviewHeadSha: HEAD_A });
+
+  await h.sweep();
+  expect(h.merge(design.id)).toBeUndefined();
+  expect(h.logs.some(line => line.includes("review evidence does not bind the published commit"))).toBe(true);
+  expect(plans).toEqual([]);
+  expect(h.writes).toEqual([]);
+});
+
+test.each(["CLEAN", "BEHIND"])("a writable critique gate keeps a later %s ship commit out of the merge queue", async mergeStateStatus => {
+  const { h, plans, pushes } = behindQueue(1, { pr: { head: HEAD_B, mergeStateStatus } });
+  const lane = h.pipeline("queued-0");
+  const build = lane.stages[0]!;
+  const builder = { ...build.effectiveRole, roleId: "builder" as const };
+  const work = { ...build, effectiveRole: builder };
+  lane.stages = [
+    { ...work, next: "critique" },
+    { ...work, id: "critique", onFail: { to: "build", maxRounds: 1 }, next: "ship" },
+    { ...work, id: "ship", next: null },
+  ];
+  const passed = { ...lane.runs[0]!.attempts[0]!, effectiveRole: builder };
+  lane.runs = [
+    { stageId: "build", attempts: [passed] },
+    { stageId: "critique", attempts: [{ ...passed, reviewHeadSha: HEAD_A }] },
+    { stageId: "ship", attempts: [{ ...passed }] },
+  ];
+  lane.lastPassedCommit = HEAD_B;
+  lane.publishedCommit = HEAD_B;
+  lane.publication = "remote-branch";
+  lane.delivery!.publish = "enabled";
+
+  await h.run(MERGE_SETTLE_MS + 2 * MERGE_POLL_MS);
+  expect(h.merge(lane.id)).toBeUndefined();
+  expect(plans).toEqual([]);
+  expect(pushes).toEqual([]);
+  expect(h.writes).toEqual([]);
+});
+
+test("a conflict on a design PR passes its admitted head to a refresh that requires its own review", async () => {
+  const { h, git, design } = designQueue("read-write");
+  git.conflict = true;
+  await h.sweep();
+  expect(h.merge(design.id)).toMatchObject({ state: "refreshing", refresh: { head: HEAD_B, base: MAIN_1, pipelineId: "refresh-1" } });
+  const child = h.pipeline("refresh-1");
+  expect(child.stages[0]!.role?.params).toMatchObject({ prs: `11@${HEAD_B}` });
+  child.state = "completed";
+  child.delivery!.active = false;
+  child.runs[0]!.attempts[0]!.state = "passed";
+  child.runs[1]!.attempts[0]!.state = "skipped";
+  child.lastPassedCommit = "c".repeat(40);
+  Object.assign(h.prs.get(11)!, { head: child.lastPassedCommit, mergeStateStatus: "CLEAN" });
+
+  await h.run(MERGE_SETTLE_MS + MERGE_POLL_MS);
+  expect(h.merge(child.id)).toBeUndefined();
+  expect(h.merge(design.id)?.state).toBe("blocked");
+  expect(h.merges()).toEqual([]);
+});
+
+test("an unresolved GitHub account blocks a base update without reserving or pushing a commit", async () => {
+  const { h, git, plans, pushes } = behindQueue(1);
+  git.identityResolved = false;
+  await h.sweep();
+  expect(plans).toHaveLength(1);
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: COMMIT_ACCOUNT_REFUSAL, updates: [] });
+  expect([pushes.length, h.creates.length, h.merges().length]).toEqual([0, 0, 0]);
+});
 
 function unknownQueue(count = 1, options: { resume?: UpdateSnapshot; current?: boolean; slots?: number } = {}) {
   const queue = behindQueue(count, { strict: false, resume: options.resume, refreshConcurrency: options.slots,
@@ -1409,7 +1533,7 @@ test("unknown queue: unfinished required checks keep their own timeout", async (
   await h.sweep();
   h.advance(MERGE_WAIT_LIMIT_MS);
   await h.sweep();
-  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.checksTimeout });
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: `${MERGE_REASONS.checksTimeout}: waiting for ci` });
   expect(h.merges()).toEqual([]);
 });
 
@@ -1507,7 +1631,7 @@ for (const status of ["BEHIND", "UNSTABLE"]) for (const check of ["ci", "optiona
     console.log("outdated-red-probe", status, check, JSON.stringify(counts));
     expect(counts).toEqual({ plans: 1, pushes: 1, refreshes: 0, merges: 0 });
     const updated = pushes[0]!.commit;
-    expect(h.merge("queued-0")!.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: updated, base: MAIN_1 }]);
+    expect(h.merge("queued-0")!.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: updated, base: MAIN_1, attempt: 0 }]);
     h.advance(MERGE_POLL_MS);
     await h.sweep();
     expect(h.merge("queued-0")).toMatchObject({ state: "waiting-checks", head: updated,
@@ -1631,19 +1755,28 @@ test.each([
   expect([plans.length, pushes.length, h.creates.length, h.merges().length]).toEqual([0, 0, 1, 0]);
 });
 
-for (const landed of [false, true]) {
-  const name = `outdated red uncertain push recovers the same tuple after restart, landed=${landed}`;
+for (const outcome of ["unlanded", "landed", "unresolved account"] as const) {
+  const name = outcome === "unresolved account" ? "outdated red uncertain push blocks when account resolution is lost after restart"
+    : `outdated red uncertain push recovers the same tuple after restart, landed=${outcome === "landed"}`;
   test(name, async () => {
     const fixture = process.env.BASE_UPDATE_QUEUE_FIXTURE;
     if (fixture) {
       const saved = JSON.parse(fs.readFileSync(fixture, "utf8")) as UpdateSnapshot;
-      const { h, plans, pushes } = behindQueue(1, { resume: saved, mergeBase: "0".repeat(40) });
+      const { h, git, plans, pushes } = behindQueue(1, { resume: saved, mergeBase: "0".repeat(40) });
       const expected = h.merge("queued-0")!.updates[0]!.commit!;
       h.advance(MERGE_POLL_MS);
+      if (outcome === "unresolved account") {
+        git.identityResolved = false;
+        await h.run(10 * MERGE_POLL_MS, () => h.merge("queued-0")?.state === "blocked");
+        expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: COMMIT_ACCOUNT_REFUSAL, updates: [] });
+        expect(plans.map(plan => plan.at)).toEqual([iso(T0)]);
+        expect([pushes.length, h.creates.length, h.merges().length]).toEqual([0, 0, 0]);
+        return;
+      }
       await h.run(10 * MERGE_POLL_MS, () => h.merges().length === 1);
       expect(h.merge("queued-0")!.updates).toHaveLength(1);
-      expect(plans.map(plan => plan.at)).toEqual(landed ? [] : [iso(T0)]);
-      expect(pushes.map(push => push.commit)).toEqual(landed ? [] : [expected]);
+      expect(plans.map(plan => plan.at)).toEqual(outcome === "landed" ? [] : [iso(T0)]);
+      expect(pushes.map(push => push.commit)).toEqual(outcome === "landed" ? [] : [expected]);
       expect(h.merges().map(args => args.at(-1))).toEqual([expected]);
       expect(h.creates).toEqual([]);
       return;
@@ -1653,7 +1786,7 @@ for (const landed of [false, true]) {
     await h.sweep();
     expect(h.merge("queued-0")).toMatchObject({ state: "updating", readFailures: 1 });
     expect(pushes).toHaveLength(1);
-    if (landed) Object.assign(h.prs.get(11)!, { head: pushes[0]!.commit, checks: [green("ci")], mergeStateStatus: "CLEAN" });
+    if (outcome === "landed") Object.assign(h.prs.get(11)!, { head: pushes[0]!.commit, checks: [green("ci")], mergeStateStatus: "CLEAN" });
     await restartBehindQueue(name, h);
   });
 }
@@ -1959,8 +2092,8 @@ test("a recorded update whose push failed is pushed again as the same commit", a
   await h.sweep();
   const recorded = structuredClone(h.merge("queued-0")!);
   expect(recorded).toMatchObject({ state: "updating", readFailures: 1 });
-  expect(recorded.reason).toStartWith("Base update temporarily unavailable: fatal: unable to access the remote");
-  expect(recorded.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: pushes[0]!.commit, base: MAIN_1 }]);
+  expect(recorded.reason).toBe("Base update temporarily unavailable: details withheld for privacy");
+  expect(recorded.updates).toEqual([{ requestedAt: iso(T0), head: null, commit: pushes[0]!.commit, base: MAIN_1, attempt: 0 }]);
   expect(h.prs.get(11)!.head).toBe(HEAD_A);
   h.advance(MERGE_POLL_MS);
   await h.sweep();
@@ -2016,7 +2149,7 @@ test("base update failures stop at the durable bound after restart and release t
     h.advance(MERGE_POLL_MS);
     await h.run(10 * MERGE_POLL_MS, () => h.merges().length === 1);
     expect(h.merge("queued-0")).toMatchObject({ state: "blocked", readFailures: 3 });
-    expect(h.merge("queued-0")!.reason).toContain("connection refused");
+    expect(h.merge("queued-0")!.reason).toBe("Base update temporarily unavailable: details withheld for privacy");
     expect(pushes.filter(push => push.branch === "refs/heads/topic-0")).toHaveLength(2);
     expect(h.merges().map(args => args[2])).toEqual(["12"]);
     expect(h.creates).toEqual([]);
@@ -2117,6 +2250,236 @@ test("a red required check after the runner's update blocks that PR and the next
   expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-0", "refs/heads/topic-1"]);
   expect(h.merges().map(args => args[2])).toEqual(["12"]);
   expect(h.creates).toHaveLength(0);
+});
+
+/** One lane holds the base-update slot while unread peers fill the ordinary
+    turns: the runner records and pushes the update, then its next poll is due. */
+async function heldSlot(landed: (pr: PullRequest) => void, peers = 5) {
+  const queue = behindQueue(peers + 1);
+  queue.git.landed = landed;
+  await queue.h.sweep();
+  expect(queue.pushes.map(push => push.branch)).toEqual(["refs/heads/topic-0"]);
+  expect(queue.h.merge("queued-0")).toMatchObject({ state: "updating", updates: [{ head: null, commit: queue.pushes[0]!.commit }] });
+  queue.h.advance(MERGE_POLL_MS);
+  return queue;
+}
+const inProgress = (pr: PullRequest) => { pr.checks = [{ name: "ci", status: "IN_PROGRESS", conclusion: "" }]; };
+
+test("update slot: a landed update is recorded on its first due poll although unread peers wait", async () => {
+  const { h, pushes } = await heldSlot(inProgress);
+  const commit = pushes[0]!.commit;
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "waiting-checks", chain: [HEAD_A, commit], head: commit,
+    headSeenAt: iso(h.now()), reason: "waiting for ci", updates: [{ requestedAt: iso(T0), head: commit, commit, base: MAIN_1 }] });
+  // The same sweep still gives a peer its ordinary turn.
+  expect(h.merge("queued-1")).toMatchObject({ readAt: iso(h.now()), state: "checking", reason: "waiting for the update of PR #11 (pipeline queued-0)" });
+  expect(pushes).toHaveLength(1);
+});
+
+test.each(["unseen", "legacy", "seen"] as const)("update slot: a persisted older update without a head cannot hold the lane in updating (%s)", async kind => {
+  const { h, plans, pushes } = await heldSlot(inProgress, 0);
+  const commit = pushes[0]!.commit;
+  const merge = h.merge("queued-0")!;
+  merge.updates.unshift({ requestedAt: iso(T0 - MERGE_POLL_MS), head: null, ...(kind === "legacy" ? {} : { commit: "c".repeat(40), base: MAIN_2 }) });
+  // An earlier runner admitted the newer update and left the older one open.
+  if (kind === "seen") { merge.updates[1]!.head = commit; merge.chain = [HEAD_A, commit]; }
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "waiting-checks", chain: [HEAD_A, commit], head: commit, headSeenAt: iso(h.now()),
+    updates: [{ requestedAt: iso(T0), head: commit, commit, base: MAIN_1 }] });
+  expect([plans.length, pushes.length]).toEqual([1, 1]);
+});
+
+test("update slot: an older update the chain proves landed keeps its entry and records its head", async () => {
+  const { h, pushes } = await heldSlot(inProgress, 0);
+  const older = "c".repeat(40), commit = pushes[0]!.commit;
+  const merge = h.merge("queued-0")!;
+  merge.updates.unshift({ requestedAt: iso(T0 - MERGE_POLL_MS), head: null, commit: older, base: MAIN_2 });
+  merge.chain = [HEAD_A, older];
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "waiting-checks", chain: [HEAD_A, older, commit] });
+  expect(h.merge("queued-0")!.updates.map(update => update.head)).toEqual([older, commit]);
+});
+
+test("update slot: a read that fails after seeing the update still records its head and starts the clock", async () => {
+  const { h, pushes } = await heldSlot(inProgress, 0);
+  const run = h.ports.run, seen = h.now(), commit = pushes[0]!.commit;
+  h.ports.run = async args => {
+    if (args[1]?.includes("/reviews")) throw new Error("connection reset by peer");
+    return run(args);
+  };
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ readFailures: 1, head: commit, headSeenAt: iso(seen), chain: [HEAD_A, commit],
+    updates: [{ head: commit, commit }] });
+  h.ports.run = run;
+  h.advance(2 * MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ readFailures: 0, state: "waiting-checks", headSeenAt: iso(seen) });
+  expect(pushes).toHaveLength(1);
+});
+
+test("update slot: a red required check on the updated head blocks by name and the next lane updates in the same sweep", async () => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = pr.number === 11 ? [red("ci")] : [green("ci")]; });
+  h.setMergeBase(MAIN_1);
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: checkFailedReason("ci"), head: pushes[0]!.commit });
+  expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-0", "refs/heads/topic-1"]);
+  expect(h.merge("queued-1")!.state).toBe("updating");
+  expect(h.creates).toEqual([]);
+});
+
+test("update slot: checks that finish red later release the slot at the next poll", async () => {
+  const { h, pushes } = await heldSlot(inProgress);
+  await h.sweep();
+  expect(h.merge("queued-0")!.state).toBe("waiting-checks");
+  h.prs.get(11)!.checks = [red("ci")];
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: checkFailedReason("ci") });
+  expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-0", "refs/heads/topic-2"]);
+});
+
+test("update slot: main moving under a red updated head does not hand the slot back, and a retry may update again", async () => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = [red("ci")]; }, 1);
+  const updated = pushes[0]!.commit;
+  h.setBase(MAIN_2);
+  h.setMergeBase(MAIN_1);
+  h.prs.get(12)!.state = "CLOSED";
+  await h.run(3 * MERGE_POLL_MS);
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: checkFailedReason("ci"), head: updated });
+  expect(pushes).toHaveLength(1);
+  // What retry-merge writes.
+  Object.assign(h.merge("queued-0")!, { state: "queued", attempts: 1, reason: null, blockedAt: null, readFailures: 0,
+    nextReadAt: null, head: null, headSeenAt: null, lastChecks: null });
+  await h.sweep();
+  expect(h.merge("queued-0")!.state).toBe("updating");
+  expect(pushes.map(push => push.commit)).toEqual([updated, h.merge("queued-0")!.updates[1]!.commit!]);
+  expect(h.creates).toEqual([]);
+});
+
+test.each(["recorded", "legacy"] as const)("update slot: a retried red lane waits several polls for another holder, then updates once; its new red head is final (%s)", async kind => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = pr.number === 11 ? [red("ci")] : [{ name: "ci", status: "IN_PROGRESS", conclusion: "" }]; }, 1);
+  const lanePushes = () => pushes.filter(push => push.branch === "refs/heads/topic-0").length;
+  const blocked = { state: "blocked", reason: checkFailedReason("ci") };
+  h.setMergeBase(MAIN_1);
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ ...blocked, updates: [{ attempt: 0 }] });
+  h.setBase(MAIN_2);
+  Object.assign(h.prs.get(12)!, { mergeStateStatus: "BEHIND" });
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(h.merge("queued-1")!.updates.at(-1)!.base).toBe(MAIN_2);
+  // Main moved and nobody retried: the red head stays blocked.
+  expect(h.merge("queued-0")).toMatchObject(blocked);
+  if (kind === "legacy") delete h.merge("queued-0")!.updates[0]!.attempt;
+  // What retry-merge writes.
+  Object.assign(h.merge("queued-0")!, { state: "queued", attempts: 1, reason: null, blockedAt: null, readFailures: 0,
+    nextReadAt: null, head: null, headSeenAt: null, lastChecks: null });
+  for (let poll = 0; poll < 5; poll++) {
+    await h.sweep();
+    expect(h.merge("queued-0")).toMatchObject({ state: "checking", updates: [{ attempt: 0 }] });
+    expect(h.merge("queued-0")!.reason).toContain("waiting for the update of PR #12");
+    h.advance(MERGE_POLL_MS);
+  }
+  expect(lanePushes()).toBe(1);
+  h.prs.get(12)!.state = "CLOSED";
+  await h.run(4 * MERGE_POLL_MS, () => lanePushes() === 2);
+  expect(h.merge("queued-0")).toMatchObject({ state: "updating", updates: [{ attempt: 0 }, { base: MAIN_2, attempt: 1 }] });
+  // The retry bought one update: its red head is final although main moves again.
+  h.setMergeBase(MAIN_2);
+  h.setBase("e".repeat(40));
+  await h.run(5 * MERGE_POLL_MS);
+  expect(h.merge("queued-0")).toMatchObject(blocked);
+  expect(lanePushes()).toBe(2);
+  expect(h.creates).toEqual([]);
+  // The stored-record check accepts what the runner wrote, with or without the attempt.
+  const written = h.merge("queued-0")!;
+  const withAttempt = (attempt: unknown) => ({ ...written, updates: written.updates.map(update => ({ ...update, attempt })) });
+  expect(isPipelineMerge(written)).toBe(true);
+  expect([undefined, 0, 1].map(attempt => isPipelineMerge(withAttempt(attempt)))).toEqual([true, true, true]);
+  expect([null, -1, 0.5, "0"].map(attempt => isPipelineMerge(withAttempt(attempt)))).toEqual([false, false, false, false]);
+});
+
+test("update slot: a red head from an older runner's update is final without a retry", async () => {
+  const { h, pushes } = await heldSlot(inProgress, 0);
+  await h.sweep();
+  delete h.merge("queued-0")!.updates[0]!.attempt;
+  h.prs.get(11)!.checks = [red("ci")];
+  h.setMergeBase(MAIN_1);
+  h.setBase(MAIN_2);
+  await h.run(3 * MERGE_POLL_MS);
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: checkFailedReason("ci"), updates: [{ attempt: 0 }] });
+  expect(pushes).toHaveLength(1);
+});
+
+test.each(["CLOSED", "MERGED"] as const)("update slot: a PR %s outside releases it at the next poll", async state => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = [green("ci")]; });
+  h.prs.get(11)!.state = state;
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ updates: [{ head: pushes[0]!.commit }],
+    ...(state === "CLOSED" ? { state: "blocked", reason: MERGE_REASONS.closed } : { state: "merged", by: "outside", mergedHead: pushes[0]!.commit }) });
+  h.advance(MERGE_POLL_MS);
+  await h.sweep();
+  expect(pushes).toHaveLength(2);
+  expect(h.merges()).toEqual([]);
+});
+
+test.each(["updating", "closed before"] as const)("update slot: a closed PR whose updated head landed in a batch settles as merged (%s)", async recorded => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = [green("ci")]; }, 0);
+  const landing = "d".repeat(40), run = h.ports.run;
+  // An ordinary lane without a review: its receipt needs no local patch replay.
+  const lane = h.pipeline("queued-0");
+  lane.stages = [{ ...lane.stages[0]!, next: null }];
+  lane.runs = [lane.runs[0]!];
+  if (recorded === "closed before") Object.assign(h.merge("queued-0")!, { state: "blocked", reason: MERGE_REASONS.closed });
+  h.prs.get(11)!.state = "CLOSED";
+  h.ports.run = async args => {
+    if (args[1]?.includes("/issues/11/comments")) return JSON.stringify({ author: "acme", body: `Landed on main as ${landing} through #99` });
+    if (args[0] === "pr" && args[2] === "99") return JSON.stringify({ state: "MERGED", baseRefName: "main", mergeCommit: { oid: landing }, mergedAt: iso(T0) });
+    if (args[1]?.includes("/compare/")) return JSON.stringify({ status: "ahead", merge_base_commit: { sha: landing } });
+    return run(args);
+  };
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "merged", by: "outside", mergeCommit: landing,
+    mergedHead: pushes[0]!.commit, updates: [{ head: pushes[0]!.commit }] });
+});
+
+test("update slot: an update that has not landed is read at every due poll while every peer keeps its turn", async () => {
+  const peers = 5;
+  const { h, pushes } = behindQueue(peers + 1);
+  const updateBase = (h.ports as unknown as { updateBase: { push: (request: BaseUpdatePush) => Promise<void> } }).updateBase;
+  // Git accepted the push, and the PR does not show its commit yet.
+  updateBase.push = async request => { pushes.push({ ...request, mergesBefore: 0 }); };
+  await h.sweep();
+  for (let poll = 1; poll <= peers; poll++) {
+    h.advance(MERGE_POLL_MS);
+    await h.sweep();
+    expect(h.merge("queued-0")).toMatchObject({ state: "updating", readAt: iso(h.now()), updates: [{ head: null }] });
+    expect(h.merge(`queued-${poll}`)).toMatchObject({ state: "checking", readAt: iso(h.now()),
+      reason: "waiting for the update of PR #11 (pipeline queued-0)" });
+  }
+  // One mechanical update for the base: the replay pushes the recorded commit.
+  expect(new Set(pushes.map(push => push.commit)).size).toBe(1);
+  expect(h.merges()).toEqual([]);
+  // Another sweep inside the poll interval leaves the holder alone.
+  const before = h.calls.length;
+  await h.sweep();
+  expect(h.calls.slice(before).filter(args => args[0] === "pr" && args[1] === "view" && args[2] === "11")).toEqual([]);
+});
+
+test("update slot: a clean peer still merges while the slot holder waits for checks", async () => {
+  const { h } = await heldSlot(inProgress, 2);
+  Object.assign(h.prs.get(12)!, { mergeStateStatus: "CLEAN", checks: [green("ci")] });
+  await h.run(MERGE_SETTLE_MS + 6 * MERGE_POLL_MS, () => h.merges().length === 1);
+  expect(h.merges().map(args => args[2])).toEqual(["12"]);
+});
+
+test("update slot: a head nobody recorded blocks as changed and releases the slot", async () => {
+  const { h, pushes } = await heldSlot(pr => { pr.checks = [green("ci")]; });
+  h.prs.get(11)!.head = "d".repeat(40);
+  await h.sweep();
+  expect(h.merge("queued-0")).toMatchObject({ state: "blocked", reason: MERGE_REASONS.headChanged, chain: [HEAD_A], updates: [{ head: null }] });
+  expect(pushes.map(push => push.branch)).toEqual(["refs/heads/topic-0", "refs/heads/topic-1"]);
+  expect(h.merges()).toEqual([]);
 });
 
 test.each([
@@ -2961,7 +3324,7 @@ test.each([false, true])("an out-of-window refresh permits an expired failed rea
   expect(read).toBe(true);
   expect(h.merge("queued-1")).toMatchObject(retry
     ? { state: "queued", attempts: 1, headSeenAt: null, readFailures: 0 }
-    : { state: "queued", reason: "GitHub read failed: fixture forge unavailable", nextReadAt: iso(T0 + MERGE_POLL_MS), readFailures: 1 });
+    : { state: "queued", reason: "GitHub read failed: details withheld for privacy", nextReadAt: iso(T0 + MERGE_POLL_MS), readFailures: 1 });
   expect(h.creates).toHaveLength(1);
   expect(h.writes).toEqual([]);
   expect(h.merges()).toEqual([]);
@@ -3202,7 +3565,7 @@ test("closing the automatic resolution review of a published machine merge never
 });
 
 
-test("an exhausted resolution review cannot merge its unreviewed final fix", async () => {
+test("an exhausted resolution review cannot merge before its final fix passes", async () => {
   const h = harness({ lanes: [finished()], prs: [conflicting()] });
   await h.sweep();
   const child = h.pipeline("refresh-1");
@@ -3212,7 +3575,9 @@ test("an exhausted resolution review cannot merge its unreviewed final fix", asy
   const review = child.runs[1]!.attempts[0]!;
   review.state = "failed";
   review.budgetSpent = true;
-  child.runs[0]!.attempts[0]!.activatedBy = { edge: "fail", budgetSpent: true, stageId: "review", attempt: review.n };
+  const fix = child.runs.find(run => run.stageId === "fix")!;
+  fix.attempts.push({ ...child.runs[0]!.attempts[0]!, state: "failed",
+    activatedBy: { edge: "fail", budgetSpent: true, stageId: "review", attempt: review.n } });
   Object.assign(h.prs.get(11)!, { head: child.lastPassedCommit, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE" });
   await h.run(10 * MERGE_POLL_MS);
   expect(h.merge("refresh-1")).toBeUndefined();
@@ -3220,17 +3585,153 @@ test("an exhausted resolution review cannot merge its unreviewed final fix", asy
   expect(h.merges()).toHaveLength(0);
 });
 
-test("refresh stages defer tier and account selection to live launch capacity", async () => {
+/* Role rows as the registry would resolve them for a project: merger and
+   reviewer only, so a stage that fell back to another row would show it. */
+function roleRows(rows: Record<string, { engine: "claude" | "codex"; model: string; effort: string; serviceTier?: string }>) {
+  return (roleId: string) => rows[roleId] ? { ...rows[roleId]!, access: roleId === "reviewer" ? "read-only" as const : "read-write" as const,
+    promptScaffold: `${roleId} fixture guidance` } : roleId === "builder"
+    ? { engine: "codex" as const, model: "gpt-6.1-sol", effort: "xhigh", serviceTier: "ultrafast", access: "read-write" as const, promptScaffold: "builder fixture guidance" }
+    : null;
+}
+
+test.each([
+  ["claude", { merger: { engine: "claude", model: "opus", effort: "high" }, reviewer: { engine: "claude", model: "opus", effort: "medium" } }],
+  ["codex", { merger: { engine: "codex", model: "gpt-6.1-sol", effort: "medium", serviceTier: "priority" }, reviewer: { engine: "codex", model: "gpt-6.1-sol", effort: "low" } }],
+] as const)("refresh stages take the project's %s role runtime, as an ordinary stage with that role does", async (_engine, rows) => {
   const { refreshRequest } = await import("./autoRefresh");
+  const { normalizeStages } = await import("@/lib/pipelines/engine");
   const value = finished();
   value.merge = { prNumber: 11, refresh: { base: MAIN_1, head: HEAD_A } } as PipelineMerge;
   const request = refreshRequest(value);
   for (const stage of request.stages) {
-    expect(stage).toMatchObject({ preferredServiceTier: "ultrafast", engine: "codex", model: "gpt-6.1-sol", effort: "high" });
-    expect(stage.account).toBeUndefined();
-    expect(stage.serviceTier).toBeUndefined();
+    for (const field of ["engine", "model", "effort", "serviceTier", "preferredServiceTier", "account"] as const) expect(stage[field]).toBeUndefined();
   }
-  expect(request.stages.map(stage => stage.role?.roleId)).toEqual(["merger", "reviewer", "merger"]);
+  const lookup = roleRows(rows as Parameters<typeof roleRows>[0]);
+  const refresh = normalizeStages(request.stages, lookup, undefined, undefined, value.project);
+  expect(refresh.error).toBeUndefined();
+  const ordinary = normalizeStages([
+    { id: "merge", kind: "run", role: { roleId: "merger" }, prompt: "merge", next: "check", onFail: null },
+    { id: "check", kind: "run", role: { roleId: "reviewer" }, prompt: "review", next: null, onFail: null },
+  ], lookup, undefined, undefined, value.project);
+  expect(ordinary.error).toBeUndefined();
+  const runtime = (stage: Pipeline["stages"][number]) => {
+    const { engine, model, effort, serviceTier, preferredServiceTier } = stage.effectiveRole;
+    return { engine, model, effort, serviceTier, preferredServiceTier };
+  };
+  const [merger, reviewer] = ordinary.stages!.map(runtime);
+  expect(refresh.stages!.map(runtime)).toEqual([merger, reviewer, merger]);
+  expect(merger).toMatchObject({ engine: rows.merger.engine, model: rows.merger.model, effort: rows.merger.effort });
+  expect(reviewer).toMatchObject({ engine: rows.reviewer.engine, model: rows.reviewer.model, effort: rows.reviewer.effort });
+  expect(refresh.stages!.map(stage => stage.effectiveRole.roleId)).toEqual(["merger", "reviewer", "merger"]);
+  if (rows.merger.engine === "claude") {
+    for (const stage of refresh.stages!) {
+      expect(stage.effectiveRole.serviceTier).toBeUndefined();
+      expect(stage.effectiveRole.preferredServiceTier).toBeUndefined();
+    }
+  } else {
+    expect(merger!.serviceTier).toBe("priority");
+    expect(reviewer!.serviceTier).toBeUndefined();
+  }
+});
+
+const mergerScope = (prs: string | null, project: string | null = "repo-fixture") =>
+  ({ conversationId: "conversation_batch-merger", project, prs });
+
+test("no refresh lane starts for a PR a live batch merger of the project holds, and one starts once it ends", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  let scopes = [mergerScope(`9@${HEAD_B}, 11@${HEAD_A}`)];
+  Object.assign(h.ports, { mergerScopes: () => scopes });
+  await h.sweep();
+  expect(h.creates).toEqual([]);
+  expect(h.merge("finished")).toMatchObject({ state: "checking",
+    reason: `${MERGE_REASONS.conflict}; refresh held: live merger conversation_batch-merger holds PR #11 in its authorized scope` });
+  expect(h.merge("finished")!.refresh).toBeUndefined();
+  await h.run(3 * MERGE_POLL_MS);
+  expect(h.creates).toEqual([]);
+  scopes = [];
+  await h.run(2 * MERGE_POLL_MS, () => h.creates.length > 0);
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing", refresh: { pipelineId: "refresh-1" } });
+});
+
+test.each([
+  ["another PR", mergerScope(`12@${HEAD_A}`)],
+  ["another project", mergerScope(`11@${HEAD_A}`, "repo-other")],
+  ["an unscoped merger", mergerScope("")],
+])("a live merger holding %s leaves the refresh to start", async (_case, scope) => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  Object.assign(h.ports, { mergerScopes: () => [scope] });
+  await h.sweep();
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing", refresh: { pipelineId: "refresh-1" } });
+});
+
+test.each([
+  ["the registry read fails", () => { throw new Error("registry busy"); }, "refresh skipped: merger ownership of PR #11 could not be read: registry busy"],
+  ["the merger recorded no role parameters", () => [mergerScope(null)], "refresh skipped: live merger conversation_batch-merger recorded no authorized PR scope, so its ownership of PR #11 could not be read"],
+  ["the scope is not N@sha pairs", () => [mergerScope("11 and the rest")], "refresh skipped: live merger conversation_batch-merger has an unreadable authorized PR scope, so its ownership of PR #11 could not be read"],
+  ["the merger names the PR but no project", () => [mergerScope(`11@${HEAD_A}`, null)], "refresh skipped: live merger conversation_batch-merger names PR #11 but no project, so its ownership could not be read"],
+])("refresh is skipped with its reason recorded when %s", async (_case, scopes, reason) => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  Object.assign(h.ports, { mergerScopes: scopes });
+  await h.sweep();
+  expect(h.creates).toEqual([]);
+  expect(h.merge("finished")).toMatchObject({ state: "checking", reason: `${MERGE_REASONS.conflict}; ${reason}` });
+});
+
+test("a merger that takes the PR after the reservation keeps the reserved refresh from being created", async () => {
+  const h = harness({ lanes: [finished()], prs: [conflicting()] });
+  let reads = 0;
+  // The reservation reads no hold; the merger appears before creation.
+  Object.assign(h.ports, { mergerScopes: () => (reads++ === 0 ? [] : [mergerScope(`11@${HEAD_A}`)]) });
+  await h.sweep();
+  expect(reads).toBe(2);
+  expect(h.creates).toEqual([]);
+  expect(h.merge("finished")).toMatchObject({ state: "refreshing",
+    reason: "refresh held: live merger conversation_batch-merger holds PR #11 in its authorized scope", refresh: { pipelineId: null } });
+  Object.assign(h.ports, { mergerScopes: () => [] });
+  await h.run(2 * MERGE_POLL_MS, () => h.creates.length > 0);
+  expect(h.creates).toHaveLength(1);
+  expect(h.merge("finished")!.refresh!.pipelineId).toBe("refresh-1");
+});
+
+test("live merger scopes come from the registry's live hosts and the role parameters recorded at spawn", async () => {
+  const { liveMergerScopes } = await import("@/lib/runtime/checkoutMergerRecovery");
+  const conversation = (id: string, sessionId: string, role: string | null, profile: Record<string, unknown> | undefined, extra: Record<string, unknown> = {}) => ({
+    id, engine: "claude", agentRole: role, supersededBy: null, continuityPaths: [], projectOwnership: null,
+    generations: [{ id: sessionId, path: `/transcripts/${sessionId}.jsonl`, accountId: null, launchProfile: profile, historyHash: null, host: null, createdAt: iso(T0), archivedAt: null }],
+    ...extra,
+  });
+  const entry = (sessionId: string, status: string) => ({ key: { engine: "claude", sessionId }, artifactPath: `/transcripts/${sessionId}.jsonl`, cwd: "/fixture/repository", status });
+  const profile = (params?: Record<string, string>) => ({ cwd: "/fixture/repository", project: "repo-fixture", ...(params ? { agentMemoryRoleParams: params } : {}) });
+  const file = {
+    conversations: {
+      conversation_scoped: conversation("conversation_scoped", "s-scoped", "merger", profile({ prs: `11@${HEAD_A}` })),
+      conversation_unscoped: conversation("conversation_unscoped", "s-unscoped", "merger", profile({})),
+      conversation_legacy: conversation("conversation_legacy", "s-legacy", "merger", profile()),
+      conversation_ended: conversation("conversation_ended", "s-ended", "merger", profile({ prs: `11@${HEAD_A}` })),
+      conversation_builder: conversation("conversation_builder", "s-builder", "builder", profile({ prs: `11@${HEAD_A}` })),
+      conversation_stage: conversation("conversation_stage", "s-stage", "merger", profile({ prs: `11@${HEAD_A}` })),
+      conversation_replaced: conversation("conversation_replaced", "s-replaced", "merger", profile({ prs: `11@${HEAD_A}` }),
+        { supersededBy: { conversationId: "conversation_scoped" } }),
+    },
+    entries: {
+      "claude:s-scoped": entry("s-scoped", "idle"),
+      "claude:s-unscoped": entry("s-unscoped", "live"),
+      "claude:s-legacy": entry("s-legacy", "starting"),
+      "claude:s-ended": entry("s-ended", "dead"),
+      "claude:s-builder": entry("s-builder", "live"),
+      "claude:s-stage": entry("s-stage", "live"),
+      "claude:s-replaced": entry("s-replaced", "live"),
+    },
+    memberships: { conversation_stage: [{ kind: "pipeline", role: "merger", createdAt: iso(T0) }] },
+    conversationAliases: {}, lineageEdges: {}, receipts: {},
+  } as unknown as Parameters<typeof liveMergerScopes>[0];
+  expect(liveMergerScopes(file).sort((a, b) => a.conversationId.localeCompare(b.conversationId))).toEqual([
+    { conversationId: "conversation_legacy", project: "repo-fixture", prs: null },
+    { conversationId: "conversation_scoped", project: "repo-fixture", prs: `11@${HEAD_A}` },
+    { conversationId: "conversation_unscoped", project: "repo-fixture", prs: "" },
+  ]);
 });
 
 test("automatic refresh carries the publication title separately from its local task", async () => {

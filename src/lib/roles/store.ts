@@ -7,12 +7,23 @@ import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
 import { effortScale } from "@/lib/agent/efforts";
 import { validAgentMemoryMax } from "@/lib/runtime/agentMemoryConfig";
-import { normalizeClaudeLaunchModel } from "@/lib/agent/models";
+import { normalizeClaudeLaunchModel, validateLaunchModel } from "@/lib/agent/models";
 
+import {
+  appendRoleMappingAudit,
+  changedMappingRows,
+  RoleAuditError,
+  type RoleMappingAuditRow,
+  type RoleWriter,
+  rowsMovedOntoAntigravity,
+  UNATTRIBUTED_ROLE_WRITER,
+} from "./audit";
 import { ROLE_DEFAULTS } from "./defaults";
+import { ProjectRoleRowsError, projectRoleRows, writeProjectRoleRows, type ProjectRoleRow, type ProjectRoleRows } from "./projectRows";
 import { ROLE_VARIANT_DEFAULTS, shippedVariantConfig } from "./paramConfig";
 import { smallStore } from "@/lib/state/smallStore";
 import { mappingRowRefusal } from "./sizing";
+import { canonicalProject } from "@/lib/projects/aliases";
 import { ROLE_IDS, ROLE_VARIANT_IDS, SCHEMA_2_VARIANT_IDS, SCHEMA_3_VARIANT_IDS, type RegistryRoleDefinitions, type RoleConfig, type RoleDefinition, type RoleId, type RoleMappingReset, type RoleMappingRetirementRecord, type RoleOverride, type RoleOverridesFile, type RoleRegistryHealth, type RoleRegistrySnapshot, type RoleVariantId, type VariantRoleId } from "./types";
 
 /** The newest schema this build reads and writes. A file is written at the
@@ -46,7 +57,7 @@ function isPartialConfig(value: unknown): value is Partial<RoleConfig> {
   if (Object.keys(value).some((key) => key !== "engine" && key !== "model" && key !== "effort" && key !== "serviceTier" && key !== "agentMemoryMaxBytes")) return false;
   if (!validAgentMemoryMax((value as Partial<RoleConfig>).agentMemoryMaxBytes)) return false;
   const { engine, model, effort, serviceTier } = value as Partial<RoleConfig>;
-  if (engine !== undefined && engine !== "claude" && engine !== "codex") return false;
+  if (engine !== undefined && engine !== "claude" && engine !== "codex" && engine !== "antigravity") return false;
   if (model !== undefined && (typeof model !== "string" || model.length > 128)) return false;
   if (effort !== undefined && (typeof effort !== "string" || effort.length > 32)) return false;
   if (serviceTier !== undefined && (typeof serviceTier !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(serviceTier))) return false;
@@ -84,6 +95,7 @@ function isCompatibleConfig(id: string, config: RoleConfig): boolean {
   if (config.model.length > 128 || /[\u0000-\u001f\u007f]/.test(config.model)) return false;
   if (config.engine === "claude" && !normalizeClaudeLaunchModel(config.model)) return false;
   if (config.engine === "codex" && !config.model.startsWith("gpt-")) return false;
+  if (config.engine === "antigravity" && "error" in validateLaunchModel("antigravity", config.model)) return false;
   if (config.serviceTier && config.engine !== "codex") return false;
   const scale = effortScale(config.engine, config.model)!;
   if (!scale.includes(config.effort)) {
@@ -194,22 +206,29 @@ function schemaVersionFor(overrides: Partial<Record<RoleId, RoleOverride>>): 1 |
 }
 
 /** Write the overrides, keeping the retirement journal. `retirements`
-    undefined keeps whatever the file holds now. */
+    undefined keeps whatever the file holds now. Outside a registry transaction
+    the write opens one, so it is recorded in the audit log like every other
+    write; `writer` names who made it. */
 export function saveRoleOverrides(
   overrides: Partial<Record<RoleId, RoleOverride>>,
   retirements?: Record<string, RoleMappingRetirementRecord>,
+  writer: RoleWriter = UNATTRIBUTED_ROLE_WRITER,
 ): void {
   for (const [id, override] of Object.entries(overrides)) {
     if (!isRoleId(id) || !isOverride(override) || !isCompatibleOverride(id, override)) throw new RoleStoreError(`invalid role override: ${id}`);
+  }
+  if (!roleDraft) {
+    withRoleRegistryLock(() => saveRoleOverrides(overrides, retirements), writer);
+    return;
   }
   const next = (current: RoleOverridesFile): RoleOverridesFile => {
     const journal = retirements ?? current.retirements;
     return { schemaVersion: schemaVersionFor(overrides), overrides,
       ...(journal && Object.keys(journal).length ? { retirements: journal } : {}) };
   };
-  if (roleDraft && roleDraft.path !== overridesFile()) throw new RoleStoreError("role state directory changed during a transaction");
-  if (roleDraft) { roleDraft.file = next(roleDraft.file); roleDraft.changed = true; }
-  else rolePresetStore.mutate(overridesFile(), current => ({ next: next(current), result: undefined }));
+  if (roleDraft.path !== overridesFile()) throw new RoleStoreError("role state directory changed during a transaction");
+  roleDraft.file = next(roleDraft.file);
+  roleDraft.changed = true;
 }
 
 /** Clear the saved registry while retaining its SQLite import record. */
@@ -339,16 +358,52 @@ function patchedRows(patch: Partial<Record<RoleId, RoleMappingPatch>>): Set<stri
 
 /** Every writer of role-presets.json runs its read-modify-write under this
     SQLite transaction, so two Viewer or MCP processes never interleave a read
-    with the other's write. Not reentrant: do not nest it. */
-export function withRoleRegistryLock<T>(operation: () => T): T {
+    with the other's write. A transaction that changed the registry appends one
+    audit record (who, and each row's before and after) before it commits; when
+    the record cannot be stored the transaction is discarded and the write is
+    refused with a `RoleAuditError`. Not reentrant: do not nest it. */
+export function withRoleRegistryLock<T>(operation: () => T, writer: RoleWriter = UNATTRIBUTED_ROLE_WRITER): T {
   if (roleDraft) throw new Error("role registry transaction is not reentrant");
   return rolePresetStore.mutate(overridesFile(), file => {
     roleDraft = { path: overridesFile(), file, changed: false };
+    const beforeOverrides = structuredClone(file.overrides);
     try {
       const result = operation();
+      if (roleDraft.changed) recordRegistryWrite(beforeOverrides, roleDraft.file.overrides, writer);
       return { next: roleDraft.changed ? roleDraft.file : undefined, result };
     } finally { roleDraft = null; }
   });
+}
+
+function recordRegistryWrite(
+  before: Partial<Record<RoleId, RoleOverride>>,
+  after: Partial<Record<RoleId, RoleOverride>>,
+  writer: RoleWriter,
+): void {
+  storeRegistryAudit(before, after, writer);
+}
+
+function storeRegistryAudit(
+  before: Partial<Record<RoleId, RoleOverride>>,
+  after: Partial<Record<RoleId, RoleOverride>>,
+  writer: RoleWriter,
+): void {
+  try {
+    const beforeRoles = mergeRoleDefinitions(before);
+    const afterRoles = mergeRoleDefinitions(after);
+    const antigravityMoves = rowsMovedOntoAntigravity(beforeRoles, afterRoles).map((row) => row.row);
+    appendRoleMappingAudit({
+      at: new Date().toISOString(),
+      actor: writer.actor,
+      clientRequestId: writer.clientRequestId ?? null,
+      revisionBefore: registryRevision(before),
+      revisionAfter: registryRevision(after),
+      rows: changedMappingRows(beforeRoles, afterRoles),
+      ...(antigravityMoves.length ? { antigravityMoves } : {}),
+    });
+  } catch (cause) {
+    throw new RoleAuditError(`the role mapping was not changed: its audit record could not be stored (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
+  }
 }
 
 function patchAndSave(patch: Partial<Record<RoleId, RoleMappingPatch>>): RoleDefinition[] {
@@ -363,30 +418,213 @@ function patchAndSave(patch: Partial<Record<RoleId, RoleMappingPatch>>): RoleDef
 
 /** Read, patch, validate and write the mapping in one step; answers the merged
     catalog. A write to a row a retirement reset clears that reset's notice,
-    and the retirement stays applied. */
-export function saveRoleMapping(patch: Partial<Record<RoleId, RoleMappingPatch>>): RoleDefinition[] {
-  return withRoleRegistryLock(() => patchAndSave(patch));
+    and the retirement stays applied. This writer applies no consent rule for
+    Antigravity: the callers that serve a person or an agent go through
+    `changeRoleMapping`. */
+export function saveRoleMapping(patch: Partial<Record<RoleId, RoleMappingPatch>>, writer: RoleWriter = UNATTRIBUTED_ROLE_WRITER): RoleDefinition[] {
+  return withRoleRegistryLock(() => patchAndSave(patch), writer);
+}
+
+/** A `settings.roles` row of an install transfer bundle that holds a role's
+    saved mapping: the role and the override the import writes for it. */
+export type ImportedRoleRow = { id: RoleId; override: RoleOverride };
+
+/** The role row a transfer record names (`role:builder`), when its override is
+    one this install can hold. */
+export function importedRoleRow(key: string, value: unknown): { id: RoleId; override: RoleOverride } | null {
+  if (!key.startsWith("role:")) return null;
+  const id = key.slice("role:".length);
+  if (!isRoleId(id) || !isOverride(value)) return null;
+  try { return isCompatibleOverride(id, value) ? { id, override: value } : null; }
+  catch { return null; }
+}
+
+/** The mapping rows an imported override would move onto Antigravity on this
+    install now: an import never makes that move, the operator confirms it in
+    Settings. */
+export function importedRoleAntigravityMoves(id: RoleId, override: RoleOverride): string[] {
+  const held = loadRoleOverrides().overrides;
+  return rowsMovedOntoAntigravity(mergeRoleDefinitions(held), mergeRoleDefinitions({ ...held, [id]: override })).map((row) => row.row);
+}
+
+/** The audit record of a settings import's role rows, prepared against what
+    this install holds now. The rows themselves are written by the import's own
+    SQLite transaction (a failed import changes nothing); the caller appends the
+    record just before that transaction commits, and a record that cannot be
+    stored throws `RoleAuditError` so the commit is refused. A row that would
+    move a role onto Antigravity throws `RoleStoreError`: an import never makes
+    that move. Answers null when there is nothing to record. */
+export function prepareImportedRoleAudit(rows: readonly ImportedRoleRow[], writer: RoleWriter): (() => void) | null {
+  if (!rows.length) return null;
+  const before = loadRoleOverrides().overrides;
+  const after = { ...before };
+  for (const row of rows) after[row.id] = row.override;
+  const moved = rowsMovedOntoAntigravity(mergeRoleDefinitions(before), mergeRoleDefinitions(after));
+  if (moved.length) throw new RoleStoreError(`an import never moves a role onto Antigravity: ${moved.map((row) => row.row).join(", ")}`);
+  if (!changedMappingRows(mergeRoleDefinitions(before), mergeRoleDefinitions(after)).length) return null;
+  return () => storeRegistryAudit(before, after, writer);
 }
 
 export type RoleMappingChange =
+  /** A project write that cannot be stored as sent: what is wrong with it. */
+  | { state: "invalid"; error: string }
   | { state: "stale"; current: RoleRegistrySnapshot }
-  | { state: "written"; before: RoleRegistrySnapshot; after: RoleRegistrySnapshot; merged: RoleDefinition[] };
+  /** The patch moves rows onto Antigravity that nobody confirmed, one by one. Nothing was written. */
+  | { state: "antigravity_unconfirmed"; rows: RoleMappingAuditRow[]; current: RoleRegistrySnapshot }
+  | { state: "written"; before: RoleRegistrySnapshot; after: RoleRegistrySnapshot; merged: RoleDefinition[]; rows: RoleMappingAuditRow[] };
 
-/** The revision check and proposed mapping share the SQLite transaction.
-    `record` sees the proposed registry under that transaction; if it refuses,
-    the draft is discarded and no mapping change commits. */
+/** The revision check, the Antigravity consent check and the proposed mapping
+    share the SQLite transaction, and the write's audit record is appended in it
+    (see `withRoleRegistryLock`). A row moves onto Antigravity only when
+    `confirmedAntigravity` names it; the rows a patch would move without that
+    are answered whole and nothing is written. `record` sees the proposed
+    registry under that transaction; if it refuses, the draft is discarded and
+    no mapping change commits. */
 export function changeRoleMapping(
   patch: Partial<Record<RoleId, RoleMappingPatch>>,
-  options: { expectedRevision?: string; record: (before: RoleRegistrySnapshot, after: RoleRegistrySnapshot, merged: RoleDefinition[]) => void },
+  options: {
+    expectedRevision?: string;
+    writer?: RoleWriter;
+    confirmedAntigravity?: readonly string[];
+    record?: (before: RoleRegistrySnapshot, after: RoleRegistrySnapshot, merged: RoleDefinition[]) => void;
+  },
 ): RoleMappingChange {
   return withRoleRegistryLock(() => {
     const before = loadRoleRegistrySnapshot();
     if (options.expectedRevision !== undefined && !matchesShortId(before.revision, options.expectedRevision)) return { state: "stale", current: before };
+    const confirmed = new Set(options.confirmedAntigravity ?? []);
+    const unconfirmed = rowsMovedOntoAntigravity(before.roles, mergeRoleDefinitions(applyRoleMappingPatch(loadRoleOverrides().overrides, patch)))
+      .filter((row) => !confirmed.has(row.row));
+    if (unconfirmed.length) return { state: "antigravity_unconfirmed", rows: unconfirmed, current: before };
     const merged = patchAndSave(patch);
     const after = loadRoleRegistrySnapshot();
-    options.record(before, after, merged);
-    return { state: "written", before, after, merged };
-  });
+    options.record?.(before, after, merged);
+    return { state: "written", before, after, merged, rows: changedMappingRows(before.roles, merged) };
+  }, options.writer);
+}
+
+/**
+ * The same change for one project: `config` sets the project's row, `null`
+ * clears it so the machine's row holds again. `until` ends the rows this write
+ * sets; without it they have no end. A row is kept even while it equals the
+ * machine's, because the order it records outlives a later machine change.
+ * Clearing a row never needs the Antigravity confirmation: the machine's row
+ * already has its own.
+ */
+export function changeProjectRoleMapping(
+  project: string,
+  patch: Partial<Record<RoleId, RoleMappingPatch>>,
+  options: { until?: string | null; expectedRevision?: string; writer?: RoleWriter; confirmedAntigravity?: readonly string[]; now?: number },
+): RoleMappingChange {
+  const now = options.now ?? Date.now();
+  const writer = options.writer ?? UNATTRIBUTED_ROLE_WRITER;
+  const until = options.until ?? null;
+  if (until !== null && !(Date.parse(until) > now)) return { state: "invalid", error: "until must be a date and time in the future" };
+  const changes = patchChanges(patch);
+  for (const [id, change] of Object.entries(patch) as [RoleId, RoleMappingPatch][]) {
+    if (change.promptScaffold !== undefined) return { state: "invalid", error: `overrides.${id}.promptScaffold belongs to the whole machine; leave project out to reset it` };
+  }
+  for (const { row, config } of changes) {
+    if (config?.agentMemoryMaxBytes != null) return { state: "invalid", error: `${row}: a project's row carries engine, model and effort; its memory cap is a project setting` };
+    if (config && !isCompatibleConfig(row, config)) return { state: "invalid", error: `${row}: ${config.model} does not run on ${config.engine}` };
+  }
+  const machine = loadRoleRegistrySnapshot();
+  const runs = (row: string, config: RoleConfig) => { try { return isCompatibleConfig(row, config); } catch { return false; } };
+  return projectRowsAccess(() => writeProjectRoleRows<RoleMappingChange>(project, now, (held) => {
+    /* A held row this release cannot run never stops the write that clears or replaces it. */
+    const before = projectSnapshot(machine, project,
+      Object.fromEntries(Object.entries(held).filter(([row, own]) => runs(row, own) || !changes.some((change) => change.row === row))));
+    if (options.expectedRevision !== undefined && !matchesShortId(before.revision, options.expectedRevision)) return { rows: null, result: { state: "stale", current: before } };
+    const next = { ...held };
+    const touched: string[] = [];
+    for (const { row, config } of changes) {
+      const own = held[row];
+      if (config === null) {
+        if (!own) continue;
+        delete next[row];
+      } else {
+        if (own && sameConfig(own, config) && own.until === until) continue;
+        next[row] = { engine: config.engine, model: config.model, effort: config.effort, ...(config.serviceTier ? { serviceTier: config.serviceTier } : {}),
+          until, changedAt: new Date(now).toISOString(), changedBy: writer.actor };
+      }
+      touched.push(row);
+    }
+    const after = projectSnapshot(machine, project, next);
+    const confirmed = new Set(options.confirmedAntigravity ?? []);
+    const unconfirmed = rowsMovedOntoAntigravity(before.roles, after.roles).filter((entry) => next[entry.row] && !confirmed.has(entry.row));
+    if (unconfirmed.length) return { rows: null, result: { state: "antigravity_unconfirmed", rows: unconfirmed, current: before } };
+    const rows = touched.map((row): RoleMappingAuditRow => ({ row, before: roleMappingRow(before.roles, row), after: roleMappingRow(after.roles, row),
+      ...(next[row] ? { until: next[row]!.until } : { cleared: true }) }));
+    if (rows.length) {
+      try {
+        appendRoleMappingAudit({ at: new Date(now).toISOString(), actor: writer.actor, clientRequestId: writer.clientRequestId ?? null,
+          project: canonicalProject(project), revisionBefore: before.revision, revisionAfter: after.revision, rows });
+      } catch (cause) {
+        throw new RoleAuditError(`the project's role rows were not changed: the audit record could not be stored (${cause instanceof Error ? cause.message : String(cause)})`, { cause });
+      }
+    }
+    return { rows: rows.length ? next : null, result: { state: "written", before, after, merged: after.roles, rows } };
+  }));
+}
+
+/** Each row a patch writes, with what it becomes. */
+function patchChanges(patch: Partial<Record<RoleId, RoleMappingPatch>>): { row: string; config: RoleConfig | null }[] {
+  return (Object.entries(patch) as [RoleId, RoleMappingPatch][]).flatMap(([id, change]) => [
+    ...(change.config !== undefined ? [{ row: mappingRowKey(id), config: change.config }] : []),
+    ...(Object.entries(change.variants ?? {}) as [RoleVariantId, RoleConfig | null][]).map(([key, config]) => ({ row: mappingRowKey(id, key), config })),
+  ]);
+}
+
+/** The runtime a merged catalog gives one mapping row. */
+export function roleMappingRow(roles: readonly RoleDefinition[], row: string): RoleConfig | null {
+  const [id, variant] = row.split(":");
+  const role = roles.find((candidate) => candidate.id === id);
+  return (variant ? role?.variants?.[variant as RoleVariantId] : role?.config) ?? null;
+}
+
+/** The machine's catalog with a project's rows over it. A row takes the whole
+    runtime; the machine row's memory cap stays, since a project row has none.
+    A row this release does not know is left alone. */
+function withProjectRows(roles: RoleDefinition[], rows: ProjectRoleRows): RoleDefinition[] {
+  if (!Object.keys(rows).length) return roles;
+  const over = (key: string, machine: RoleConfig): RoleConfig => {
+    const row: ProjectRoleRow | undefined = Object.hasOwn(rows, key) ? rows[key] : undefined;
+    if (!row) return machine;
+    const config: RoleConfig = { engine: row.engine, model: row.model, effort: row.effort, ...(row.serviceTier ? { serviceTier: row.serviceTier } : {}),
+      ...(machine.agentMemoryMaxBytes !== undefined ? { agentMemoryMaxBytes: machine.agentMemoryMaxBytes } : {}) };
+    if (!isCompatibleConfig(key, config)) throw new RoleStoreError(`invalid project role row: ${key}`);
+    return config;
+  };
+  return roles.map((role) => ({
+    ...role,
+    config: over(role.id, role.config),
+    ...(role.variants ? { variants: Object.fromEntries(Object.entries(role.variants).map(([key, config]) => [key, over(`${role.id}:${key}`, config)])) } : {}),
+  }));
+}
+
+function projectSnapshot(machine: RoleRegistrySnapshot, project: string, rows: ProjectRoleRows): RoleRegistrySnapshot {
+  const notes = Object.fromEntries(Object.entries(rows).map(([row, { until }]) => [row, { until }]));
+  const content = Object.fromEntries(Object.entries(rows).map(([row, { engine, model, effort, serviceTier, until }]) => [row, { engine, model, effort, serviceTier: serviceTier ?? null, until }]));
+  return {
+    ...machine,
+    roles: withProjectRows(machine.roles, rows),
+    revision: Object.keys(rows).length
+      ? `roles-p${ROLE_REGISTRY_REVISION_VERSION}-${createHash("sha256").update(canonicalJson({ machine: machine.revision, content })).digest("hex").slice(0, 20)}`
+      : machine.revision,
+    project: canonicalProject(project),
+    projectRows: notes,
+  };
+}
+
+const readProjectRows = (project: string): ProjectRoleRows => projectRowsAccess(() => projectRoleRows(project));
+
+/** The project rows' own refusals, as this store's. */
+function projectRowsAccess<T>(access: () => T): T {
+  try { return access(); }
+  catch (error) {
+    if (error instanceof ProjectRoleRowsError) throw new RoleStoreError(error.message, { cause: error });
+    throw error;
+  }
 }
 
 export function mergeRoleDefinitions(overrides: Partial<Record<RoleId, RoleOverride>>): RoleDefinition[] {
@@ -404,8 +642,11 @@ export function mergeRoleDefinitions(overrides: Partial<Record<RoleId, RoleOverr
   });
 }
 
-export function loadRoleDefinitions(): RoleDefinition[] {
-  return mergeRoleDefinitions(loadRoleOverrides().overrides);
+/** The role table a launch reads. With a project, that project's own rows stand
+    over the machine's. */
+export function loadRoleDefinitions(project = ""): RoleDefinition[] {
+  const roles = mergeRoleDefinitions(loadRoleOverrides().overrides);
+  return project ? withProjectRows(roles, readProjectRows(project)) : roles;
 }
 
 function canonicalJson(value: unknown): string {
@@ -433,14 +674,15 @@ function registrySnapshot(overrides: Partial<Record<RoleId, RoleOverride>>, heal
   return { roles: mergeRoleDefinitions(overrides), revision: registryRevision(overrides), health, resets };
 }
 
-export function loadRoleRegistrySnapshot(): RoleRegistrySnapshot {
+export function loadRoleRegistrySnapshot(project = ""): RoleRegistrySnapshot {
   const file = loadRoleOverrides();
-  return registrySnapshot(file.overrides, { state: "healthy" }, roleMappingResets(file));
+  const machine = registrySnapshot(file.overrides, { state: "healthy" }, roleMappingResets(file));
+  return project ? projectSnapshot(machine, project, readProjectRows(project)) : machine;
 }
 
-export function loadRoleRegistrySnapshotOrDefaults(): RoleRegistrySnapshot {
+export function loadRoleRegistrySnapshotOrDefaults(project = ""): RoleRegistrySnapshot {
   try {
-    return loadRoleRegistrySnapshot();
+    return loadRoleRegistrySnapshot(project);
   } catch (error) {
     if (stateLockDeferral(error)) throw error;
     console.warn("[roles] override registry unreadable; falling back to built-in defaults", error);
@@ -452,11 +694,12 @@ export function loadRoleRegistrySnapshotOrDefaults(): RoleRegistrySnapshot {
     (hand edit, or schema skew between viewer versions sharing one config
     dir) — they degrade to the built-in role defaults instead of taking the
     importing module down with them. */
-export function loadRoleDefinitionsOrDefaults(): RegistryRoleDefinitions {
-  const snapshot = loadRoleRegistrySnapshotOrDefaults();
+export function loadRoleDefinitionsOrDefaults(project = ""): RegistryRoleDefinitions {
+  const snapshot = loadRoleRegistrySnapshotOrDefaults(project);
   const roles = snapshot.roles as RegistryRoleDefinitions;
   Object.defineProperty(roles, "registry", {
-    value: { revision: snapshot.revision, health: snapshot.health, resets: snapshot.resets ?? [] },
+    value: { revision: snapshot.revision, health: snapshot.health, resets: snapshot.resets ?? [],
+      ...(snapshot.projectRows ? { projectRows: snapshot.projectRows } : {}) },
     enumerable: false,
   });
   return roles;

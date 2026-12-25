@@ -190,6 +190,9 @@ export type SeatTickWakeReasonKind =
   | "unmerged-pr"
   /** A parked or non-progressing lane that persisted across two checks. */
   | "stalled"
+  /** A lane has stood stopped (parked, needing a decision, or paused) past the
+      stuck bound: raised again once, then daily, with its age and reason. */
+  | "stopped-lane"
   /** An active episode has free capacity to find work. */
   | "autonomy-idle"
   /** An ended episode owes its report. */
@@ -222,14 +225,23 @@ export type SeatTickWakeReasonKind =
       check, once per wait and seat; the operator sees it only once the seat
       escalates it. */
   | "worker-ask"
+  /** A Cleaner completion awaits a delivered wake receipt. */
+  | "disk-cleaner"
   /** Free space on a volume Delegatus writes to fell below the warning
       threshold: once per pressure episode, without waiting for the interval. */
-  | "disk-pressure";
+  | "disk-pressure"
+  | "legatus-question"
+  | "capacity-critical"
+  | "operator-launch"
+  | "legatus-message"
+  /** A project's seat wakes stopped behind a provider refusal, or resumed. */
+  | "seat-wakes";
 
 export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "lane-event",
   "unmerged-pr",
   "stalled",
+  "stopped-lane",
   "autonomy-idle",
   "autonomy-ended",
   "unstarted-task",
@@ -243,7 +255,13 @@ export const SEAT_TICK_WAKE_REASON_KINDS: readonly SeatTickWakeReasonKind[] = [
   "deploy-settled",
   "permission-request",
   "worker-ask",
+  "disk-cleaner",
   "disk-pressure",
+  "legatus-question",
+  "capacity-critical",
+  "operator-launch",
+  "legatus-message",
+  "seat-wakes",
 ];
 
 export interface SeatTickWakeReason {
@@ -254,7 +272,9 @@ export interface SeatTickWakeReason {
 
 /** One line of the wake's body. Bounded and structural — never transcript text. */
 export interface SeatTickItem {
-  reminderKind?: "task" | "pause" | "overdue" | "waiting";
+  /** An indivisible agenda bullet, including its Viewer-owned link when present. */
+  legatusMessage?: { fullTextPath: string | null };
+  reminderKind?: "task" | "pause" | "overdue" | "waiting" | "stopped";
   occurredAt?: string | null;
   /** Journal identity of a merge this visible line announces on delivery. */
   mergeEventSeq?: number;
@@ -283,14 +303,14 @@ export interface SeatTickItem {
       same child again an hour later under the other heading is the repeat this
       exists to stop. Only child items have any. */
   stateTokens?: readonly string[];
-  /** The lane and settled state this visible line announces on delivery. */
+  /** The lane settlement key this visible line announces on delivery. */
   laneAnnouncement?: string;
   /** Only on a stall line: the stalled lane or child and the record it was
       stalled at. A landing records it, and the next wake lists that stall
       after the unstarted tasks while the record has not moved. */
   stallToken?: string;
   /** `provisioning` is the outcome of the seat's own create call (#1799). */
-  kind: "pipeline" | "task" | "event" | "signal" | "pull-request" | "child" | "provisioning" | "deploy" | "permission" | "maintenance" | "ask";
+  kind: "agenda" | "pipeline" | "task" | "event" | "signal" | "pull-request" | "child" | "provisioning" | "deploy" | "permission" | "maintenance" | "ask";
   /** Only on an `ask` line: the exact wait it names, so a newer ask on the
       same conversation or a lane that parked again is offered afresh. */
   askKey?: string;
@@ -306,7 +326,7 @@ export interface SeatTickItem {
   manifestLine?: string;
   /** Only on a `deploy` line (#2063): the settled deployment as the ledger
       records it. `id` is its deployment id. */
-  maintenance?: { runId: string };
+  maintenance?: { runId: string; page: number; pages: number };
   deploy?: { deploymentId: string; phase: string; sha: string; error: string | null };
 }
 
@@ -357,12 +377,15 @@ export type SeatTickVerdict =
   | { kind: "quiet"; detail: string }
   | {
     kind: "wake";
+    urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
     catchUp?: SeatTickCatchUp;
     reasons: SeatTickWakeReason[];
     items: SeatTickItem[];
     /** Every lane the board routes to the seat, independent of detail credit. */
     seatOwnedLanes?: SeatTickSeatOwnedLane[];
     taskPage?: SeatTickTaskPage;
+    /** Stopped lanes due for their daily re-raise, with age and reason. */
+    lanePage?: SeatTickLanePage;
     formPage?: SeatTickFormPage;
     /** Current stall episodes let a landed wake retire stale episode history
         without evicting an unchanged conversation behind unrelated wakes. */
@@ -547,6 +570,10 @@ export interface SeatTickPipelineInput {
    * `other` includes predecessor seats; their pauses use the same reminder bound.
    */
   pausedBy?: "seat" | "operator" | "other";
+  /** Present while the lane stands parked, awaiting a decision or paused.
+      An operator's pause is included: it is reported to the seat, and only the
+      operator's resume starts it again. */
+  stopped?: SeatTickStoppedLane;
 }
 
 /**
@@ -558,6 +585,7 @@ export interface SeatTickPipelineInput {
  * host accepts it, and the gather joins the two.
  */
 export interface SeatTickDeployInput {
+  workNotice?: string;
   deploymentId: string;
   /** The terminal phase: succeeded, rolled-back or failed. */
   phase: string;
@@ -600,6 +628,8 @@ export interface SeatTickOwnLaneInput {
    * carrying the reason in {@link detail}.
    */
   settled: "completed" | "failed" | "needs_decision" | "needs_review" | "provisioned" | "provisioning-failed";
+  /** Identity of the attempt behind a decision park, independent of lane edits. */
+  decisionAttempt?: { stageId: string; attempt: number };
   /** Newest movement instant, or null. The backlog bound is measured from it,
       so a lane the seat settled and left alone for days stops being a reason
       it can never discharge — the same rule an unstarted card lives under. */
@@ -616,8 +646,15 @@ export interface SeatTickOwnLaneInput {
   taskWaits?: number;
 }
 
+export function laneAnnouncementKey(lane: Pick<SeatTickOwnLaneInput, "id" | "settled" | "decisionAttempt">): string {
+  const key = `${lane.id}:${lane.settled}`;
+  return lane.settled === "needs_decision" && lane.decisionAttempt
+    ? `${key}:${lane.decisionAttempt.stageId}:${lane.decisionAttempt.attempt}` : key;
+}
+
 export interface SeatTickAgendaInput {
   asks: readonly SeatTickWorkerAskInput[];
+  pauseWaitingTasks?: Readonly<Record<string, readonly string[]>>;
   forms: { rows: import("@/lib/attention/needsYouRead").NeedsYouRow[]; count: number; routedToSeat?: number };
 }
 export interface SeatTickFormPage {
@@ -629,6 +666,18 @@ export interface SeatTickTaskPage {
   lines: string[];
   rows: { item: SeatTickItem; line: string }[];
   due: number;
+}
+
+/** The same bounded page, for stopped lanes. */
+export type SeatTickLanePage = SeatTickTaskPage;
+
+/** A lane that stands stopped, as the gather read it. */
+export interface SeatTickStoppedLane {
+  state: "needs_decision" | "needs_review" | "paused";
+  /** When it stopped (`laneStoppedSinceMs`). */
+  since: string;
+  /** Why, in one bounded and redacted clause. */
+  reason: string;
 }
 
 export interface SeatTickTaskInput {
@@ -919,6 +968,7 @@ export interface SeatTickPolicy {
  * from anything else would credit the seat with a different message.
  */
 export interface SeatTickWakeCommit {
+  urgentLegatus?: { project: string; conversationId: string; senderEpoch?: number };
   responseBoundMs?: number;
   formPage?: SeatTickFormPage;
   /** Interval at preparation, used to preserve an outage across a delayed landing. */
@@ -929,6 +979,9 @@ export interface SeatTickWakeCommit {
   deployResumeThrough?: string;
   /** Versions of agenda items carried by this frozen delivery plan. */
   itemsShown?: string[];
+  /** Prototype Telegram failure signals this plan carries, with their item
+      versions, so the landing records exactly the ones the seat saw. */
+  telegramFailuresShown?: { id: string; version: string }[];
   /** Stall episodes still active when this wake was decided. */
   activeStallTokens?: string[];
   /** Complete redacted bullets used to verify visibility in the frozen text. */
@@ -943,7 +996,7 @@ export interface SeatTickWakeCommit {
   /** Terminal children this wake names (#1465). A landing records them as
       harvested; a wake that never lands leaves them owed. */
   children: string[];
-  /** The lane settlement states this wake announces (#2081). Recorded by a
+  /** The lane settlement keys this wake announces (#2081). Recorded by a
       landing and by nothing else, exactly as the harvested children are: an
       announcement the delivery layer never delivered told the seat nothing,
       and the lane stays announceable. */
@@ -963,6 +1016,8 @@ export interface SeatTickWakeCommit {
       wake shows the note again unless the seat actually received it. Absent
       on a plan written before this field existed, which records nothing. */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1024,6 +1079,8 @@ export interface SeatTickOutstandingWake {
       here: an attempt still unresolved one wake interval later is put on the
       board. It ends nothing — an unresolved attempt keeps its identity. */
   preparedAt?: string;
+  /** Complete host ledger prefix observed before this wake was admitted. */
+  responseStart?: import("./seatWakeResponse").WakeResponseStart;
   /** The attention timestamp was synthesized from first observation. */
   preparationTimeUnknown?: true;
   /** The reservation guard rechecks this token. Expired callers are revoked
@@ -1173,7 +1230,51 @@ export interface SeatTickReportsInput {
   latestCoversOwedAt: string | null;
 }
 
+/** Telegram failure signals a landed wake showed; bounded, newest last. */
+export const SEAT_TICK_TELEGRAM_FAILURES_SHOWN_LIMIT = 500;
+
+/** A prototype Telegram failure signal a landed wake carried, and its recipient. */
+export interface SeatTickTelegramFailureShown {
+  id: string;
+  conversationId: string | null;
+  seatEpoch: number | null;
+}
+
 /** Project tick state; SQLite accounting owns persistence and legacy migration. */
+export const SEAT_QUOTA_WAIT_REASONS = ["no-candidate", "turn", "pending", "admission", "custody", "evidence", "capacity"] as const;
+export type SeatQuotaWaitReason = typeof SEAT_QUOTA_WAIT_REASONS[number];
+
+/** The provider refused the seat's own account, so its wakes are held. */
+export interface SeatProviderRefusal {
+  cause: "limit" | "sign-in";
+  conversationId: string;
+  /** The refused request; stable across checks and restarts. */
+  episode: string;
+  engine: "claude" | "codex";
+  accountId: string;
+  refusedAt: number;
+  /** Unix seconds, when the provider or a reading named one. */
+  resetsAt: number | null;
+}
+
+/** What quota recovery saw of the seat in one check: the refusal that holds its
+ * wakes, or how its latest turn ended (`answeredAt` is null unless the account
+ * answered it). */
+export type SeatWakeEvidence =
+  | { kind: "refused"; refusal: SeatProviderRefusal }
+  | { kind: "turn"; conversationId: string; accountId: string; answeredAt: number | null };
+
+/**
+ * One stretch of checks in which a refusal held a seat's wakes, and who has
+ * been told about its current phase (`seatWakeStop.ts`).
+ */
+export interface SeatWakeStop extends SeatProviderRefusal {
+  phase: "stopped" | "resumed";
+  phaseAt: string;
+  operatorTold: boolean;
+  legatusTold: boolean;
+}
+
 export interface SeatTickProjectState {
   wakeResponse?: import("./seatWakeResponse").SeatWakeResponse;
   formPageAfter?: string;
@@ -1184,6 +1285,7 @@ export interface SeatTickProjectState {
   /** Last confirmed wake bounding the backlog held for that host loss. */
   unreachableBacklogSince?: string | null;
   hostRecovery?: import("./seatHostRecovery").SeatHostRecovery;
+  hostRecoveryAlarm?: import("./seatHostRecovery").SeatHostRecoveryAlarm;
   autoRotation?: import("./seatAutoRotation").SeatAutoRotationState;
   authIncident?: SeatAuthIncident;
   /** Recovered credential scopes still owe their original operator notice. */
@@ -1199,6 +1301,9 @@ export interface SeatTickProjectState {
   diskPressureShown?: string;
   /** Latest delivered versions, bounded to 2000 recent agenda items. */
   itemsShown?: string[];
+  /** Prototype Telegram failure signals a landed wake showed, and to which
+      seat. Kept across rotation, so a successor is not woken for them again. */
+  telegramFailuresShown?: SeatTickTelegramFailureShown[];
   /** Problem versions whose delivered credit awaits the asynchronous memory read. */
   memoryProblemCreditOwed?: { shown: string[]; recipient: { conversationId: string; seatEpoch: number } | null };
   accounting?: { filename: string; revision: number; gap: string | null };
@@ -1207,6 +1312,13 @@ export interface SeatTickProjectState {
   /** Last finished lane examined for local ancestry, persisted across checks. */
   localFinishedLaneCursor?: string | null;
   wakeDecidedSince?: string | null;
+  /** The standing quota card still needs a confirmed close. */
+  quotaAlarmPending?: boolean;
+  quotaAlarm?: { seatEpoch: number; reason: SeatQuotaWaitReason };
+  /** The provider refusal holding this project's wakes, and who knows. */
+  wakeStop?: SeatWakeStop;
+  /** The same for a failed sign-in; the operator has its own notice for it. */
+  authWakeStop?: SeatWakeStop;
   /** A check-error notice may still be open, including a refused close. */
   checkErrorAlarmPending?: boolean;
   /** Whether the current consecutive-error episode has been observed by the watchdog. */
@@ -1215,6 +1327,8 @@ export interface SeatTickProjectState {
   checkErrorAlarmVersion?: number;
   catchUpProgress?: Omit<SeatTickCatchUp, "pending"> | null;
   lastWakeAt: string | null;
+  /** Task-page cadence. Legacy rows use lastWakeAt until the next landing. */
+  lastTaskWakeAt?: string;
   lastWakeReasons: SeatTickWakeReasonKind[];
   /** Consecutive wakes carrying this reason that changed nothing. */
   wakesWithoutChange: Partial<Record<SeatTickWakeReasonKind, number>>;
@@ -1264,6 +1378,9 @@ export interface SeatTickProjectState {
       credit nothing; they are still asked after, still taken back where that
       is still possible, and still carried on the board. */
   retiredWakes: SeatTickRetiredWake[];
+  /** The retired attempt asked about last, by client message id. The next check
+      starts behind it, so a slow answer never holds up the others. */
+  retiredWakeCursor?: string;
   /**
    * The last attempt a check released as proven never executed (#1672), or
    * null. Its key is bound in the runtime journal to the operation the journal
@@ -1311,10 +1428,13 @@ export interface SeatTickProjectState {
    */
   childrenShown: string[];
   /**
-   * Lane and settlement-state pairs a delivered wake announced (#2081).
+   * Lane settlement keys a delivered wake announced (#2081). Decision keys
+   * include the stage and attempt. A newer decision landing replaces the
+   * earlier decision token for that lane.
    * Kept while the lane remains eligible, even when more than 64 settle.
    *
-   * Legacy bare lane ids mean provisioning only. A completed lane's automatic
+   * Legacy bare lane ids mean provisioning only. Unversioned decision keys
+   * do not identify a particular attempt. A completed lane's automatic
    * closedAt is not evidence that its creator heard it completed.
    */
   announcedLanes: string[];
@@ -1335,6 +1455,8 @@ export interface SeatTickProjectState {
    * successor's first wake shows the note it never received.
    */
   noteShown?: string | null;
+  /** The list of the operator's orders shown whole, by version and compaction (seatTickOrders.ts). */
+  ordersShown?: string;
   /** Episode whose end-report request reached this seat. */
   autonomySummaryFor?: string;
   /** Revision of the autonomy rules shown in this seat epoch. */
@@ -1410,9 +1532,11 @@ export interface SeatTickSeatOwnedLane {
 export interface SeatTickWorkerAskInput {
   /** The route key: changes whenever the wait does. */
   key: string;
-  /** The conversation id (or transcript path) that asked, or the lane id. */
+  /** The conversation id (or transcript path), lane id or task id. */
   id: string;
   label: string;
+  /** Waiting tasks carried by this task or lane line. */
+  waitingTaskIds?: readonly string[];
   /** Original wait time, used for oldest-first detail selection. */
   sinceMs?: number | null;
   /** The board's seat-owned lane, also carried when its detail was shown. */
@@ -1420,11 +1544,14 @@ export interface SeatTickWorkerAskInput {
 }
 
 export interface SeatTickCheckInput {
+  seatAgenda?: readonly import("./seatAgenda").SeatAgendaEntry[];
   /** Process-local fence attached by the owning seat sweep. */
   sweepIsCurrent?: () => boolean;
   releaseAlerts?: { kind: "release-settled" | "release-blocked"; id: string; label: string }[];
   project: string;
   workers?: { limit: number; source: string; machine: number; running: number };
+  /** RAM, swap and the tmpfs /tmp, with the last stray temp sweep: one line, every wake. */
+  machine?: string;
   now: number;
   seat: SeatTickSeatInput | null;
   /** Read only while {@link seat} is null: whether an orchestrator ever held
@@ -1438,6 +1565,7 @@ export interface SeatTickCheckInput {
       (docs/design/attention-auto-resolve.md), each with the line that says
       what was asked and how to answer it. Absent reads as none. */
   workerAsks?: readonly SeatTickWorkerAskInput[];
+  pauseWaitingTasks?: SeatTickAgendaInput["pauseWaitingTasks"];
   /** False when the source failed or was skipped. Omitted sources read as
       empty; an unreadable source cannot prove a catch-up agenda complete. */
   workerAsksObserved?: boolean;
@@ -1496,8 +1624,8 @@ export interface SeatTickCheckInput {
       owed the check ends `error` rather than quiet. The token names which
       condition stands (#1465); when several do, the most severe is carried. */
   childrenUnavailable: SeatTickChildrenGap | null;
-  /** Catch-up polling still has snapshot tickets to visit, independent of the
-      single highest-priority child source gap shown to the seat. */
+  /** Set while catching up when this check did not reach every owed child
+      outcome. The wake names it and still goes out. */
   childrenCatchUpPending?: boolean;
   /**
    * Digest of everything a wake could change, in two parts separated by a dot:
@@ -1532,8 +1660,10 @@ export interface SeatTickCheckInput {
     second check re-finds it instead of minting a twin. */
 export interface SeatTickCard {
   ref: string;
-  kind: "no-seat" | "retry-guard" | "tick-settings" | "source-unreadable" | "wake-unresolved" | "check-errors" | "mcp-unavailable" | "auth-failed" | "auto-rotation" | "host-recovery" | "disk-pressure";
+  kind: "no-seat" | "retry-guard" | "tick-settings" | "source-unreadable" | "wake-unresolved" | "check-errors" | "mcp-unavailable" | "auth-failed" | "auto-rotation" | "host-recovery" | "disk-pressure" | "memory-pressure";
   detail: string;
+  /** Update a disk warning with the cleaner's durable completion report. */
+  cleanupReport?: boolean;
   /**
    * Whether the condition still holds.
    *

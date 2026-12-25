@@ -56,6 +56,8 @@ interface Costume {
   glasses?: "clear" | "no-right-lens" | "sunglasses";
   /** Drawn in place of the cream belly, clipped to the body. */
   belly?: string;
+  /** The part of the costume drawn under the glasses, so the glasses stay whole over it. */
+  under?: string;
   front?: string;
 }
 
@@ -76,7 +78,7 @@ const NEUTRAL_COSTUME: Costume = {
     + `<path fill="${INK}" d="M25.2 44.2 31 47.2 25.2 50.4Z"/><path fill="${INK}" d="M38.8 44.2 33 47.2 38.8 50.4Z"/><rect x="29.6" y="45.2" width="4.8" height="4.2" rx="1.2" fill="${INK}"/>`,
 };
 
-const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator">, Costume> = {
+const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator" | "legatus">, Costume> = {
   neutral: NEUTRAL_COSTUME,
   /* A dispatcher's headset: a lighter indigo band holding the hair, cups that
      hold on the dark accent card, a boom ending in a capsule at the mouth corner. */
@@ -165,11 +167,32 @@ const APPROVED_COSTUMES: Record<Exclude<FrameRole, "curator">, Costume> = {
   },
 };
 
+/* Legatus, the operator's deputy over every seat (docs/design/legatus/build-plan.md,
+   slice 14a): a Roman galea seen from the front. A steel bowl that comes down
+   to the glasses, cheek guards that hang below them, and a red horsehair crest
+   that arches over the bowl from temple to temple and stands out past the head
+   on both sides. The arch is the silhouette: it holds at 14 px, where the
+   pleats are gone. The crest's red is a step brighter than the role's crimson,
+   so its edge holds on the dark card, and the steel keeps it apart from the
+   red body. The guards start under the glasses, never beside them, where they
+   ran into a grey band at 14 px. */
+const LEGATUS_BOWL = "M12 27V22.8C12.6 16 20 12.4 32 12.4S51.4 16 52 22.8V27Z";
+const LEGATUS_CHEEK = "M10.4 34H20.5C21 40 20.4 46 17.6 50.4C13 48 10 42.6 10.4 34Z";
+const LEGATUS_CREST = "M5.2 22C4.8 10 16.6 3.4 32 3.4S59.2 10 58.8 22H51.2C50 15.6 42 12.8 32 12.8S14 15.6 12.8 22Z";
+const LEGATUS_COSTUME: Costume = {
+  hair: "none",
+  under: `<path d="${LEGATUS_BOWL}" fill="#C3CDD9" ${OUT}/>`
+    + `<path d="${LEGATUS_CHEEK}" fill="#C3CDD9" ${OUT}/><path transform="matrix(-1 0 0 1 64 0)" d="${LEGATUS_CHEEK}" fill="#C3CDD9" ${OUT}/>`,
+  front: `<path d="${LEGATUS_CREST}" fill="#DC2626" ${OUT}/>`
+    + `<path d="M10.1 14.5 12.8 16.9M18.4 7.9 20 12.4M32 5V10.4M45.6 7.9 44 12.4M53.9 14.5 51.2 16.9" stroke="#991B1B" stroke-width="2" stroke-linecap="round"/>`,
+};
+
 /* The curator shares the cleaner's drawing; only the cap fabric changes to
    lime, between the approved amber and green caps (operator, 2026-10-12). */
 const CURATOR_CAP = "#84CC16";
 const COSTUMES: Record<FrameRole, Costume> = {
   ...APPROVED_COSTUMES,
+  legatus: LEGATUS_COSTUME,
   curator: {
     ...APPROVED_COSTUMES.cleaner,
     front: APPROVED_COSTUMES.cleaner.front?.replaceAll(/fill="#(?:F472B6|DB2777)"/g, `fill="${CURATOR_CAP}"`),
@@ -182,5 +205,5 @@ export function costumeSvg(role: string, scheme: "light" | "dark" = "light"): st
   const costume = Object.hasOwn(COSTUMES, role) ? COSTUMES[role as FrameRole] : NEUTRAL_COSTUME;
   const dark = scheme === "dark";
   const hair = costume.hair === "none" ? "" : costume.hair === "under-band" ? HAIR_UNDER_BAND : costume.hair === "trimmed" ? HAIR_TRIMMED : HAIR;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">${dark ? "" : KEYLINE}<g${dark ? "" : ' filter="url(#k)"'}>${BODY_CLIP}${BODY}${costume.belly ?? BELLY}${hair}${glasses(costume.glasses ?? "clear")}${costume.front ?? ""}</g></svg>`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">${dark ? "" : KEYLINE}<g${dark ? "" : ' filter="url(#k)"'}>${BODY_CLIP}${BODY}${costume.belly ?? BELLY}${hair}${costume.under ?? ""}${glasses(costume.glasses ?? "clear")}${costume.front ?? ""}</g></svg>`;
 }

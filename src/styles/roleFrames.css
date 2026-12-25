@@ -32,6 +32,7 @@
    --rf-X-fill a fill dark enough to carry white text in both schemes. */
 :root {
   --rf-orchestrator: #4f46e5; --rf-orchestrator-2: #8b5cf6; --rf-orchestrator-ink: #4338ca; --rf-orchestrator-fill: #4338ca;
+  --rf-legatus: #b91c1c;      --rf-legatus-2: #d97706;      --rf-legatus-ink: #991b1b;      --rf-legatus-fill: #991b1b;
   --rf-reviewer: #0284c7;     --rf-reviewer-2: #6366f1;     --rf-reviewer-ink: #0369a1;     --rf-reviewer-fill: #0369a1;
   --rf-architect: #0d9488;    --rf-architect-2: #0ea5e9;    --rf-architect-ink: #0f766e;    --rf-architect-fill: #0f766e;
   --rf-verifier: #16a34a;     --rf-verifier-2: #14b8a6;     --rf-verifier-ink: #15803d;     --rf-verifier-fill: #15803d;
@@ -46,6 +47,7 @@
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
     --rf-orchestrator: #818cf8; --rf-orchestrator-2: #a78bfa; --rf-orchestrator-ink: #a5b4fc;
+    --rf-legatus: #f87171;      --rf-legatus-2: #fbbf24;      --rf-legatus-ink: #fca5a5;
     --rf-reviewer: #38bdf8;     --rf-reviewer-2: #818cf8;     --rf-reviewer-ink: #7dd3fc;
     --rf-architect: #2dd4bf;    --rf-architect-2: #38bdf8;    --rf-architect-ink: #5eead4;
     --rf-verifier: #4ade80;     --rf-verifier-2: #2dd4bf;     --rf-verifier-ink: #86efac;
@@ -59,6 +61,7 @@
 }
 [data-theme="dark"] {
   --rf-orchestrator: #818cf8; --rf-orchestrator-2: #a78bfa; --rf-orchestrator-ink: #a5b4fc;
+  --rf-legatus: #f87171;      --rf-legatus-2: #fbbf24;      --rf-legatus-ink: #fca5a5;
   --rf-reviewer: #38bdf8;     --rf-reviewer-2: #818cf8;     --rf-reviewer-ink: #7dd3fc;
   --rf-architect: #2dd4bf;    --rf-architect-2: #38bdf8;    --rf-architect-ink: #5eead4;
   --rf-verifier: #4ade80;     --rf-verifier-2: #2dd4bf;     --rf-verifier-ink: #86efac;
@@ -71,6 +74,7 @@
 }
 
 [data-role="orchestrator"] { --role: var(--rf-orchestrator); --role-2: var(--rf-orchestrator-2); --role-ink: var(--rf-orchestrator-ink); --role-fill: var(--rf-orchestrator-fill); }
+[data-role="legatus"] { --role: var(--rf-legatus); --role-2: var(--rf-legatus-2); --role-ink: var(--rf-legatus-ink); --role-fill: var(--rf-legatus-fill); }
 [data-role="visual-critic"],
 [data-role="reviewer"] { --role: var(--rf-reviewer); --role-2: var(--rf-reviewer-2); --role-ink: var(--rf-reviewer-ink); --role-fill: var(--rf-reviewer-fill); }
 [data-role="architect"] { --role: var(--rf-architect); --role-2: var(--rf-architect-2); --role-ink: var(--rf-architect-ink); --role-fill: var(--rf-architect-fill); }

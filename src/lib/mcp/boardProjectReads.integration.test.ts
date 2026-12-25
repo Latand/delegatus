@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -6,12 +6,13 @@ import { recordNativeHook, nativeTranscriptCallProof } from "@/lib/attention/nat
 import { nativeCallerRefusal } from "@/lib/attention/nativeCaller";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { Database } from "bun:sqlite";
+import { taskListIndex, taskListIndexes, taskListSeekSql } from "@/lib/state/taskListIndexes";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { AgentRegistry, type RegistryConversation, type RegistryFile } from "@/lib/agent/registry";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { projectAliasStore } from "@/lib/projects/persistence";
-import { archiveSettledPipelines, buildPipeline, loadArchivedPipelines, savePipelines } from "@/lib/pipelines/store";
+import { archiveSettledPipelines, buildPipeline, loadArchivedPipelines, PIPELINES_SCHEMA_VERSION, savePipelines } from "@/lib/pipelines/store";
 import { loadTasks, saveTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
@@ -23,6 +24,9 @@ import { createViewerMcpServer, createMcpToolService, SqliteMcpReceiptStore, req
   type McpToolArgs, type McpToolService, type McpToolResult, type McpReceiptStore } from "./server";
 import { withWorkspaceMcpFence } from "./workspaceFence";
 import { McpPageCursorStore } from "./pageCursors";
+import { BoardSelection, boardSelection } from "./boardSelection";
+import { LIST_ANSWER_BYTES } from "./listAnswers";
+import { deferredTaskPage, indexedTaskPage } from "./taskListPage";
 
 const AT = "2026-11-06T12:00:00.000Z";
 const OWN = "repo-11111111111111111111111111111111", FOREIGN = "repo-22222222222222222222222222222222";
@@ -155,6 +159,318 @@ function refused(result: McpToolResult, code: string) {
   expect(result).not.toHaveProperty("tasks"); expect(result).not.toHaveProperty("pipelines"); expect(result).not.toHaveProperty("nextCursor");
   if (!result.ok && result.details) expect(result.details.retryable).toBe(false);
 }
+
+test("a large retained board returns an authorized page while projection rebuild is slow", async () => {
+  const h = await harness();
+  h.indexed();
+  saveTasks(Array.from({ length: 3500 }, (_, index): BoardTask => ({
+    id: `task_${String(index).padStart(4, "0")}`, project: index % 2 ? OWN : FOREIGN,
+    text: index % 2 ? "Own matching task" : "FOREIGN_PAYLOAD_CANARY",
+    status: index % 4 === 1 ? "blocked" : "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT,
+  })));
+  const rebuild = spyOn(BoardSelection.prototype, "sync").mockImplementation(() => {
+    Bun.sleepSync(300);
+    throw Error("slow projection did not complete");
+  });
+  try {
+    const result = await h.call("list_tasks", { openOnly: true, statuses: ["blocked"], query: "matching", limit: 5 });
+    expect(result).toMatchObject({ ok: true, count: 5, partial: true,
+      omissions: ["total", "remainingCount", "omittedCount"], hasMore: true, nextCursor: expect.any(String),
+      tasks: [3497, 3493, 3489, 3485, 3481].map(index => expect.objectContaining({ id: `task_${index}`, project: OWN })),
+    });
+    expect(h.wire()).not.toContain("FOREIGN_PAYLOAD_CANARY");
+    expect(rebuild).not.toHaveBeenCalled();
+  } finally { rebuild.mockRestore(); }
+});
+
+for (const filter of ["open", "status", "statuses", "fourStatuses", "query", "updatedSince"] as const) {
+  test(`list_tasks walks a board with 40 aliases using the ${filter} filter`, async () => {
+    const h = await harness();
+    h.indexed();
+    const aliases = Array.from({ length: 39 }, (_, index) => `prior-board-${index}`);
+    const keys = [OWN, "legacy-board", ...aliases];
+    const earlier = "2026-11-06T11:00:00.000Z";
+    const cutoff = "2026-11-06T11:30:00.000Z";
+    const statuses = ["inbox", "assigned", "blocked", "done"] as const;
+    const tasks = Array.from({ length: keys.length * 2 }, (_, index): BoardTask => ({
+      id: `task_${String(index).padStart(3, "0")}`, project: keys[index % keys.length]!,
+      text: index % 2 ? "Collect field notes" : "Check fixture",
+      status: statuses[index % statuses.length]!, placement: "unplaced", assignments: [],
+      createdAt: earlier, updatedAt: index < keys.length ? earlier : index < keys.length + 20 ? cutoff : AT,
+    }));
+    const noise = filter === "query" ? Array.from({ length: 250 }, (_, index): BoardTask => ({
+      ...tasks[0]!, id: `z_noise_${String(index).padStart(3, "0")}`, project: keys[index % 2 ? 2 : 0]!, updatedAt: AT,
+    })) : [];
+    const foreign: BoardTask = { ...tasks[1]!, id: "unrelated_task", project: FOREIGN, updatedAt: AT };
+    // Register aliases after writing so the index still contains the old keys.
+    saveTasks([...tasks, ...noise, foreign]);
+    expect(persistProjectAliases(aliases.map(source => ({ source, target: OWN, displayName: "Example Board" })))).toBe(true);
+
+    const filters = {
+      open: { args: { openOnly: true }, matches: (task: BoardTask) => task.status !== "done" },
+      status: { args: { status: "blocked" }, matches: (task: BoardTask) => task.status === "blocked" },
+      statuses: { args: { statuses: ["blocked", "assigned", "inbox"] }, matches: (task: BoardTask) => task.status !== "done" },
+      fourStatuses: { args: { statuses: ["blocked", "assigned", "inbox", "done"] }, matches: () => true },
+      query: { args: { query: "FIELD NOTES" }, matches: (task: BoardTask) => task.text === "Collect field notes" },
+      updatedSince: { args: { updatedSince: cutoff }, matches: (task: BoardTask) => task.updatedAt >= cutoff },
+    };
+    const expected = tasks.filter(filters[filter].matches)
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id))
+      .map(task => task.id);
+    const limit = 13;
+    const args = { project: OWN, limit, ...filters[filter].args };
+    expect(expected.length).toBeGreaterThan(limit);
+    const seen: string[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; page < Math.ceil(expected.length / limit) + 2; page++) {
+      const result = await h.call("list_tasks", { ...args, cursor });
+      if (!result.ok || !Array.isArray(result.tasks)) throw Error("expected a task page");
+      const rows = result.tasks as Pick<BoardTask, "id" | "project">[];
+      expect(result).toMatchObject({ count: rows.length, cursorReset: false });
+      expect(result.omissions ?? []).not.toContain("taskPage");
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every(row => row.project === OWN)).toBe(true);
+      seen.push(...rows.map(row => row.id));
+      const hasMore = seen.length < expected.length;
+      expect(result.hasMore).toBe(hasMore);
+      if (!hasMore) {
+        expect(result.nextCursor).toBeNull();
+        break;
+      }
+      if (typeof result.nextCursor !== "string") throw Error("expected a continuation cursor");
+      expect(cursors.has(result.nextCursor)).toBe(false);
+      cursor = result.nextCursor;
+      cursors.add(cursor);
+    }
+    expect(seen).toEqual(expected);
+  });
+}
+
+test("task page deadline returns a retryable refusal and the same cursor can be retried", async () => {
+  const h = await harness(); h.indexed();
+  saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({
+    id: `deadline_${String(index).padStart(2, "0")}`, project: OWN, text: "Deadline task", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT,
+  })));
+  let shortBudget = false;
+  h.replaceService(service => ({ ...service, callTool: (tool, args, context) => service.callTool(tool, args,
+    shortBudget ? { ...context, deadlineAt: Date.now() + 500 } : context) }));
+  const args = { project: OWN, status: "inbox", limit: 1 };
+  const first = await h.call("list_tasks", args);
+  if (!first.ok || typeof first.nextCursor !== "string") throw Error("expected a continuation cursor");
+  shortBudget = true;
+  for (const cursor of [undefined, first.nextCursor]) {
+    const result = await h.call("list_tasks", { ...args, cursor });
+    expect(result).toMatchObject({ ok: false, code: "task_page_budget_exhausted", retryable: true,
+      error: expect.stringContaining("time budget") });
+    expect(result).not.toHaveProperty("tasks");
+  }
+  shortBudget = false;
+  expect(await h.call("list_tasks", { ...args, cursor: first.nextCursor })).toMatchObject({ ok: true,
+    cursorReset: false, tasks: [{ id: "deadline_10" }] });
+});
+
+test("task page deadline before the first candidate refuses even after reading all partition heads", async () => {
+  const h = await harness(); h.indexed();
+  saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({
+    id: `deadline_${String(index).padStart(2, "0")}`, project: OWN, text: "Deadline task", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT,
+  })));
+  const source = h.domain.taskSelectionSource!()!;
+  const scope = { project: "", statuses: ["inbox"], ids: [], query: "", updatedSince: "" };
+  const first = await indexedTaskPage(source, scope, null, 1, task => task, { checkpoint() {}, deadline: 100, now: () => 0 });
+  const cursor = first.nextCursor;
+  expect(cursor).toEqual(expect.any(String));
+
+  const expireAfterScan = () => {
+    let tick = 0;
+    return () => ++tick >= 5 ? 100 : 0;
+  };
+  for (const after of [null, cursor]) {
+    await expect(indexedTaskPage(source, scope, after, 1, task => task,
+      { checkpoint() {}, deadline: 50, now: expireAfterScan() })).rejects.toMatchObject({
+      details: { code: "task_page_budget_exhausted", retryable: true },
+    });
+  }
+});
+
+test("task page keeps rows and safe cursor progress when the first alias refill hits the deadline", async () => {
+  const h = await harness(); h.indexed();
+  const ids = Array.from({ length: 9 }, (_, index) => `refill_0${index}`);
+  saveTasks(ids.map((id, index): BoardTask => ({ id, project: OWN,
+    text: index === 0 || index === 8 ? "target" : "noise", status: "blocked", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT })));
+  expect(persistProjectAliases(Array.from({ length: 39 }, (_, index) => ({ source: `refill-board-${index}`, target: OWN,
+    displayName: "Example Board" })))).toBe(true);
+  const source = h.domain.taskSelectionSource!()!;
+  for (const query of ["", "target"]) {
+    const scope = { project: OWN, statuses: ["blocked"], ids: [], query, updatedSince: "" };
+    const limit = query ? 1 : ids.length;
+    // The deadline follows 41 initial seeks and eight inspected candidates.
+    let tick = 0;
+    const first = await indexedTaskPage(source, scope, null, limit, task => task,
+      { checkpoint() {}, deadline: 1, now: () => ++tick >= 2 + 41 * 3 + 8 * 2 ? 1 : 0 });
+    const cursor = first.nextCursor;
+    if (typeof cursor !== "string") throw Error("expected a continuation cursor");
+    expect(first).toMatchObject({ partial: true, hasMore: true, retryHint: expect.stringContaining("time budget") });
+    expect(first.rows.map(row => row.id)).toEqual(query ? [ids[8]!] : ids.slice(1).reverse());
+    expect(JSON.parse(Buffer.from(cursor, "base64url").toString()).id).toBe(ids[1]!);
+    const second = await indexedTaskPage(source, scope, cursor, limit, task => task,
+      { checkpoint() {}, deadline: 1, now: () => 0 });
+    expect(second).toMatchObject({ rows: [{ id: ids[0] }], cursorReset: false, hasMore: false, nextCursor: null });
+  }
+});
+
+test("task page deadline during keyed IDs names the time budget separately from a missing index", async () => {
+  const h = await harness(); h.indexed();
+  saveTasks([{ id: "task_0", project: OWN, text: "Keyed", status: "inbox", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT }]);
+  const source = h.domain.taskSelectionSource!()!;
+  let tick = 0;
+  const result = await indexedTaskPage(source, { project: "", ids: ["task_0", "task_1"], query: "", updatedSince: "" }, null, 2,
+    task => task, { checkpoint() {}, deadline: 3, now: () => ++tick });
+  expect(result.retryHint).not.toBe(deferredTaskPage().retryHint);
+  expect(result).toMatchObject({ rows: [], hasMore: null, nextCursor: null, omissions: ["taskPage", "total", "remainingCount", "omittedCount"],
+    retryHint: expect.stringContaining("time budget") });
+});
+
+test("task page deadline during row building returns a resumable cursor without duplicates", async () => {
+  const h = await harness(); h.indexed();
+  saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({
+    id: `deadline_${String(index).padStart(2, "0")}`, project: OWN, text: "Deadline task", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT,
+  })));
+  const source = h.domain.taskSelectionSource!()!;
+  let time = 0;
+  const options = { checkpoint() {}, deadline: 1, now: () => time };
+  const first = await indexedTaskPage(source, { project: "", ids: [], query: "", updatedSince: "" }, null, 12, task => {
+    time = 1;
+    return task;
+  }, options);
+  const cursor = first.nextCursor;
+  expect(typeof cursor).toBe("string");
+  expect(JSON.parse(Buffer.from(cursor as string, "base64url").toString()).id).toBe(first.rows[0]!.id);
+  expect(first).toMatchObject({ count: 1, partial: true, omissions: expect.arrayContaining(["taskPage", "total", "remainingCount"]),
+    hasMore: true, nextCursor: expect.any(String), retryHint: expect.stringContaining("time budget") });
+  time = 0;
+  const second = await indexedTaskPage(source, { project: "", ids: [], query: "", updatedSince: "" }, cursor, 12, task => task,
+    { checkpoint() {}, deadline: 100, now: () => time });
+  const firstIds = first.rows.map(row => row.id);
+  expect(second.cursorReset).toBe(false);
+  expect(second.rows.map(row => row.id).filter(id => firstIds.includes(id))).toEqual([]);
+});
+
+test("task page deadline during count preserves its page cursor and names deferred counts", async () => {
+  const h = await harness(); h.indexed();
+  saveTasks(Array.from({ length: 12 }, (_, index): BoardTask => ({
+    id: `deadline_${String(index).padStart(2, "0")}`, project: OWN, text: "Deadline task", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT,
+  })));
+  const source = h.domain.taskSelectionSource!()!;
+  let time = 0, reads = 0;
+  const result = await indexedTaskPage(source, { project: "", ids: [], query: "", updatedSince: "" }, null, 2, task => {
+    if (++reads === 2) time = 1;
+    return task;
+  }, { checkpoint() {}, deadline: 1, now: () => time });
+  expect(result).toMatchObject({ count: 2, partial: true, omissions: ["total", "remainingCount", "omittedCount"],
+    hasMore: true, nextCursor: expect.any(String), retryHint: expect.stringContaining("time budget") });
+});
+
+test("task page preserves exact counts when one partition spills into a second batch", async () => {
+  const h = await harness(); h.indexed();
+  const ids = Array.from({ length: 44 }, (_, index) => `task_${String(index).padStart(2, "0")}`);
+  saveTasks(ids.map((id): BoardTask => ({ id, project: OWN, text: "Inbox task", status: "inbox", placement: "unplaced",
+    assignments: [], createdAt: AT, updatedAt: AT })));
+  const args = { project: OWN, openOnly: true, limit: 10 };
+  const first = await h.call("list_tasks", args);
+  if (!first.ok || typeof first.nextCursor !== "string") throw Error("expected a continuation cursor");
+  expect(first).toMatchObject({ total: 44, count: 10, remainingCount: 34, omittedCount: 34,
+    tasks: ids.slice(34).reverse().map(id => ({ id })) });
+  const second = await h.call("list_tasks", { ...args, cursor: first.nextCursor });
+  expect(second).toMatchObject({ ok: true, total: 44, count: 10, remainingCount: 24, omittedCount: 34,
+    tasks: ids.slice(24, 34).reverse().map(id => ({ id })) });
+});
+
+for (const laterMatch of [false, true]) {
+  test(`a 40-alias text query reaches the end of a scan-capped tail ${laterMatch ? "with a later match" : "of confirmed misses"}`, async () => {
+    const h = await harness(); h.indexed();
+    const aliases = Array.from({ length: 39 }, (_, index) => `filter-board-${index}`);
+    saveTasks(Array.from({ length: 257 }, (_, index): BoardTask => ({
+      id: `tail_${String(index).padStart(3, "0")}`, project: index < aliases.length ? aliases[index]! : OWN,
+      text: index === 256 || index === 0 && laterMatch ? "target" : "noise", status: "blocked", placement: "unplaced",
+      assignments: [], createdAt: AT, updatedAt: AT,
+    })));
+    expect(persistProjectAliases(aliases.map(source => ({ source, target: OWN, displayName: "Example Board" })))).toBe(true);
+
+    const args = { project: OWN, query: "target", status: "blocked", limit: 1 };
+    const first = await h.call("list_tasks", args);
+    if (!first.ok || typeof first.nextCursor !== "string") throw Error("expected a continuation cursor");
+    expect(first).toMatchObject({ count: 1, tasks: [{ id: "tail_256" }], hasMore: true });
+    const second = await h.call("list_tasks", { ...args, cursor: first.nextCursor });
+    expect(second).toMatchObject({ ok: true, cursorReset: false, remainingCount: 0, hasMore: false, nextCursor: null,
+      tasks: laterMatch ? [{ id: "tail_000" }] : [], omissions: ["total", "omittedCount"] });
+    if (!laterMatch) expect(second).not.toHaveProperty("partial");
+    expect(second).not.toHaveProperty("total");
+  });
+}
+
+test("sparse filters advance across tied timestamps and skip terminal and foreign history", async () => {
+  const h = await harness();
+  h.indexed();
+  const tasks = Array.from({ length: 2300 }, (_, index): BoardTask => ({
+    id: `task_${String(index).padStart(4, "0")}`, project: index % 2 ? OWN : FOREIGN,
+    text: index < 6 || index % 2 === 0 || index > 1100 ? "ГОЛКА" : "noise",
+    status: index > 1100 ? "done" : "blocked", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT,
+  }));
+  saveTasks(tasks);
+  const db = new Database(h.domain.taskSelectionSource!()!.filename, { readonly: true });
+  try {
+    for (const scoped of [false, true]) for (const phase of ["head", "tied", "older"] as const) {
+      const values = phase === "tied" ? [AT, "task_0777"] : phase === "older" ? [AT, ""] : [""];
+      const plan = db.query<{ detail: string }, Array<string | number>>("EXPLAIN QUERY PLAN " + taskListSeekSql(scoped, phase))
+        .all(...(scoped ? [OWN, "blocked"] : ["blocked"]), ...values, 257).map(row => row.detail);
+      expect(plan).toEqual([expect.stringMatching(/^SEARCH state_rows USING (?:COVERING )?INDEX state_rows_task_list/)]);
+    }
+  } finally { db.close(); }
+  const args = { openOnly: true, query: "голка", limit: 2 };
+  const first = await h.call("list_tasks", args);
+  if (!first.ok) throw Error(first.error);
+  const firstCursor = first.nextCursor;
+  expect(typeof firstCursor).toBe("string");
+  expect(first).toMatchObject({ ok: true, tasks: [], hasMore: true, cursorReset: false });
+  const second = await h.call("list_tasks", { ...args, cursor: firstCursor });
+  if (!second.ok) throw Error(second.error);
+  const secondCursor = second.nextCursor;
+  expect(typeof secondCursor).toBe("string");
+  expect(secondCursor).not.toBe(firstCursor);
+  expect(second).toMatchObject({ ok: true, tasks: [], hasMore: true, cursorReset: false });
+  const third = await h.call("list_tasks", { ...args, cursor: secondCursor });
+  if (!third.ok) throw Error(third.error);
+  const thirdCursor = third.nextCursor;
+  expect(third).toMatchObject({ ok: true, tasks: [{ id: "task_0005" }, { id: "task_0003" }], hasMore: true, remainingCount: 1,
+    cursorReset: false, partial: true, omissions: ["total", "omittedCount"] });
+  const fourth = await h.call("list_tasks", { ...args, cursor: thirdCursor });
+  expect(fourth).toMatchObject({ ok: true, tasks: [{ id: "task_0001" }], hasMore: false, nextCursor: null, remainingCount: 0 });
+  expect(fourth).not.toHaveProperty("total");
+});
+
+test("a missing board index defers the page and leaves explicit ID reads available", async () => {
+  const h = await harness();
+  h.indexed();
+  const source = h.domain.taskSelectionSource!()!;
+  const db = new Database(source.filename);
+  try {
+    db.exec(`DROP INDEX ${taskListIndex.project}`);
+    expect(await h.call("list_tasks", { limit: 1 })).toMatchObject({ ok: true, tasks: [], hasMore: null,
+      omissions: ["taskPage", "total", "remainingCount", "omittedCount"], retryHint: "Retry the same filters without a cursor after the task index is available." });
+    expect(await h.call("list_tasks", { ids: ["task_0", "task_1"] })).toMatchObject({ ok: true, total: 1,
+      tasks: [{ id: "task_0", project: OWN }], nextCursor: null, remainingCount: 0 });
+  } finally {
+    for (const sql of taskListIndexes) db.exec(sql);
+    db.close();
+  }
+});
 
 for (const tool of TOOLS) {
   test(`${tool}: SDK key/name/folder/alias and direct reads select identical own rows`, async () => {
@@ -413,17 +729,20 @@ test("a fresh production SDK reader resolves and reads an archive-only project b
     const client = new Client({ name: "archive-board-reader", version: "1" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-    const read = async project => {
+    const read = async (project, filters = {}) => {
       const result = await client.callTool({ name: "list_pipelines", arguments: {
-        project, ids: [laneId], includeClosed: true, limit: 1, full: true,
+        project, limit: 1, full: true, ...filters,
       } });
       return result.structuredContent ?? result.content;
     };
     const outcomes = {
-      own: await read(own),
+      own: await read(own, { includeClosed: true }),
+      byId: await read(own, { ids: [laneId] }),
+      byIdWithoutClosed: await read(own, { ids: [laneId], includeClosed: false }),
+      active: await read(own),
     };
     manager = true; authorizedProject = own;
-    outcomes.foreign = await read(foreign);
+    outcomes.foreign = await read(foreign, { includeClosed: true });
     manager = false; authorizedProject = null;
     outcomes.unknown = await read("Unknown Archive Board");
     outcomes.ambiguous = await read("Shared Archive Board");
@@ -437,10 +756,362 @@ test("a fresh production SDK reader resolves and reads an archive-only project b
     stdout: "pipe", stderr: "pipe" });
   if (run.exitCode !== 0) throw new Error(new TextDecoder().decode(run.stderr));
   const outcomes = JSON.parse(new TextDecoder().decode(run.stdout)) as Record<string, unknown>;
-  expect(outcomes.own).toMatchObject({ ok: true, total: 1, pipelines: [{ id: lane.id }] });
+  expect(outcomes.byId).toMatchObject({ ok: true, total: 1, pipelines: [{ id: lane.id }] });
+  expect(outcomes.byIdWithoutClosed).toMatchObject({ ok: true, total: 0, pipelines: [] });
+  expect(outcomes.active).toMatchObject({ ok: true, total: 0, count: 0, hasMore: false, nextCursor: null, pipelines: [] });
+  expect(outcomes.own).toMatchObject({ ok: true, total: 1, count: 1, remainingCount: 0, hasMore: false, nextCursor: null,
+    cursorReset: false, pipelines: [{ id: lane.id, project: OWN, state: "closed" }] });
   expect(outcomes.foreign).toMatchObject({ ok: false, code: "cross_project_refused", retryable: false });
   expect(outcomes.unknown).toMatchObject({ ok: false, code: "unknown_project", retryable: false });
   expect(outcomes.ambiguous).toMatchObject({ ok: false, code: "ambiguous_project", retryable: false });
+});
+
+test("workspace checks resolve archived pipeline IDs and retain project isolation", async () => {
+  const h = await harness(true);
+  h.indexed();
+  const lanes = [OWN, FOREIGN].map((project, index) => {
+    const lane = buildPipeline({ id: `workspace-archive-${index}`, project, task: "Retained lane",
+      repoDir: h.folder, stages: [], state: "draft", srcPath: null, srcConversationId: null, now: AT });
+    return { ...lane, state: "closed" as const, closedAt: AT };
+  });
+  const [own, foreign] = lanes;
+  savePipelines(lanes);
+  expect(await archiveSettledPipelines(Date.parse(AT) + 4 * 24 * 60 * 60_000)).toBe(2);
+  expect(await h.service().callTool("get_pipeline", { pipelineId: own!.id })).toMatchObject({ ok: true, pipelineId: own!.id, state: "closed" });
+  expect(await h.service().callTool("pipeline_action", { pipelineId: own!.id, action: "close", clientRequestId: "workspace-own-close" }))
+    .toMatchObject({ ok: false, code: "PIPELINE_ARCHIVED", retryable: false });
+  expect(await h.service().callTool("pipeline_action", { pipelineId: own!.id, action: "dismiss", clientRequestId: "workspace-own-dismiss" }))
+    .toMatchObject({ ok: true, dismissal: { alreadyClear: true } });
+  expect(await h.service().callTool("pipeline_action", { pipelineId: foreign!.id, action: "close", clientRequestId: "workspace-foreign-close" }))
+    .toMatchObject({ ok: false, code: "workspace_forbidden", retryable: false });
+});
+
+test("list_pipelines pages through active and archived lanes with one order and byte budget", async () => {
+  const h = await harness(); h.indexed();
+  const lane = (id: string, now: string, project = OWN, task = `Lane ${id}`) => buildPipeline({ id, project, task, repoDir: h.folder,
+    stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-write", promptScaffold: null } }],
+    state: "draft", srcPath: null, srcConversationId: null, now, spec: "é".repeat(6500) });
+  const newer = lane("z-newer", "2026-11-05T12:00:00.000Z");
+  const older = lane("older", "2026-11-02T12:00:00.000Z");
+  const archived = lane("a-archived", newer.createdAt, "archived-board", "Archived lane PR #2800");
+  const foreign = lane("foreign-archive", AT, FOREIGN, "Foreign archive PR #2800");
+  for (const record of [archived, foreign]) {
+    record.state = "completed";
+    record.closedAt = AT;
+    record.cursor = null;
+  }
+  savePipelines([older, foreign, archived, newer]);
+  const archiveAt = Date.parse(AT) + 4 * 24 * 60 * 60 * 1000;
+  expect(await archiveSettledPipelines(archiveAt)).toBe(2);
+  expect(loadArchivedPipelines().map(row => row.id).sort()).toEqual([archived.id, foreign.id].sort());
+  expect(persistProjectAliases([{ source: archived.project, target: OWN, displayName: "Example Board" }])).toBe(true);
+
+  const filters = { project: archived.project, includeClosed: true };
+  const first = await h.call("list_pipelines", { ...filters, full: false, limit: 2 });
+  expect(first).toMatchObject({ ok: true, total: 3, count: 2, remainingCount: 1, hasMore: true,
+    cursorReset: false, pipelines: [{ id: newer.id }, { id: archived.id, state: "completed" }] });
+  if (!first.ok) throw new Error(first.error);
+  expect(typeof first.nextCursor).toBe("string");
+  expect(await h.call("list_pipelines", { ...filters, full: false, limit: 2, cursor: first.nextCursor })).toMatchObject({
+    ok: true, total: 3, count: 1, remainingCount: 0, hasMore: false, nextCursor: null, cursorReset: false, pipelines: [{ id: older.id }],
+  });
+  expect(await h.call("list_pipelines", { project: OWN, full: false, limit: 2, cursor: first.nextCursor })).toMatchObject({
+    ok: true, total: 2, count: 2, hasMore: false, nextCursor: null, cursorReset: true,
+    pipelines: [{ id: newer.id }, { id: older.id }],
+  });
+  expect(await h.call("list_pipelines", { ...filters, full: false, query: "PR 2800" })).toMatchObject({
+    ok: true, total: 1, count: 1, hasMore: false, nextCursor: null, pipelines: [{ id: archived.id }],
+  });
+
+  let cursor: unknown;
+  for (const [index, record] of [newer, archived, older].entries()) {
+    const page = await h.call("list_pipelines", { ...filters, limit: 3, cursor });
+    const remainingCount = 2 - index;
+    expect(page).toMatchObject({ ok: true, total: 3, count: 1, remainingCount, hasMore: remainingCount > 0,
+      cursorReset: false, pipelines: [{ id: record.id, spec: record.spec }] });
+    if (!page.ok) throw new Error(page.error);
+    if (remainingCount) expect(typeof page.nextCursor).toBe("string");
+    else expect(page.nextCursor).toBeNull();
+    expect(Buffer.byteLength(JSON.stringify(page.pipelines))).toBeLessThanOrEqual(LIST_ANSWER_BYTES);
+    cursor = page.nextCursor;
+  }
+
+  newer.state = "closed";
+  newer.closedAt = AT;
+  newer.cursor = null;
+  savePipelines([older, newer]);
+  expect(await archiveSettledPipelines(archiveAt)).toBe(1);
+  expect(await h.call("list_pipelines", { ...filters, full: false, limit: 3 })).toMatchObject({
+    ok: true, total: 3, count: 3, hasMore: false, nextCursor: null,
+    pipelines: [{ id: newer.id, state: "closed" }, { id: archived.id }, { id: older.id }],
+  });
+  expect(await h.call("list_pipelines", { project: OWN, full: false })).toMatchObject({
+    ok: true, total: 1, count: 1, hasMore: false, nextCursor: null, pipelines: [{ id: older.id }],
+  });
+});
+
+function activeBoardLane(repoDir: string, input: {
+  id: string; project: string; offset: number; task?: string; taskIds?: string[];
+}) {
+  const { offset, task = `Lane ${input.id}`, ...fields } = input;
+  const record = buildPipeline({ ...fields, task, repoDir,
+    stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+      effectiveRole: { roleId: null, engine: "codex", model: null, effort: null, access: "read-write", promptScaffold: null } }],
+    srcPath: null, srcConversationId: null, now: new Date(Date.parse(AT) + offset * 1000).toISOString() });
+  record.state = "running";
+  return record;
+}
+
+test.each([
+  { view: "another project's open lanes", args: { project: FOREIGN, state: "open" }, ids: ["lane-paused", "lane-running"] },
+  { view: "another project's explicit states", args: { project: FOREIGN, state: ["running", "paused"] }, ids: ["lane-paused", "lane-running"] },
+  { view: "another project without a state filter", args: { project: FOREIGN }, ids: ["lane-completed", "lane-paused", "lane-running"] },
+  { view: "an unscoped read", args: { state: "open" }, ids: ["lane-paused", "lane-running", "lane-own"] },
+])("list_pipelines hot projection covers $view after a scoped read", async ({ args, ids }) => {
+  const h = await harness(); h.indexed();
+  const lane = (id: string, project: string, state: "running" | "paused" | "completed", offset: number) => {
+    const record = activeBoardLane(h.folder, { id, project, offset });
+    record.state = state;
+    if (state === "completed") {
+      record.closedAt = record.createdAt;
+      record.cursor = null;
+    }
+    return record;
+  };
+  savePipelines([
+    lane("lane-own", OWN, "running", 0),
+    lane("lane-completed", FOREIGN, "completed", 3),
+    lane("lane-paused", "foreign-old", "paused", 2),
+    lane("lane-running", FOREIGN, "running", 1),
+  ]);
+  h.mode("agent"); h.seat(null);
+  const source = h.domain.pipelineSelectionSource!()!;
+  const index = boardSelection(source.filename, "pipelines");
+  const ownArgs = { project: OWN, state: "open", full: false };
+  const own = await h.call("list_pipelines", ownArgs);
+  expect(own).toMatchObject({ ok: true, count: 1, total: 1, pipelines: [{ id: "lane-own" }] });
+
+  const { rebuilds, metadataRows } = index.work;
+  expect(rebuilds).toBe(1);
+  expect(await h.call("list_pipelines", ownArgs)).toEqual(own);
+  expect(index.work).toMatchObject({ rebuilds, metadataRows });
+
+  const expected = {
+    ok: true, total: ids.length, count: ids.length, hasMore: false, nextCursor: null,
+    pipelines: ids.map(id => ({ id })),
+  };
+  expect(await h.call("list_pipelines", { ...args, full: false })).toMatchObject(expected);
+  if (args.project) {
+    expect(await h.call("list_pipelines", { ...args, project: "foreign-old", full: false })).toMatchObject(expected);
+  }
+  expect(index.work).toMatchObject({ rebuilds, metadataRows });
+});
+
+test.each(["bootstrap", "journal replay"] as const)(
+  "list_pipelines keeps project lanes readable when another retained row has malformed taskIds during %s",
+  async phase => {
+    const h = await harness();
+    const own = activeBoardLane(h.folder, { id: "healthy-own", project: OWN, offset: 0 });
+    const foreign = activeBoardLane(h.folder, { id: "foreign-retained", project: FOREIGN, offset: 1, taskIds: ["task_1"] });
+    const healthy = activeBoardLane(h.folder, { id: "foreign-healthy", project: FOREIGN, offset: 2, taskIds: ["task_1"] });
+    const malformed = { ...foreign, taskIds: {} };
+    if (phase === "bootstrap") {
+      fs.writeFileSync(path.join(root, "state", "pipelines.json"), JSON.stringify({
+        schemaVersion: PIPELINES_SCHEMA_VERSION, pipelines: [own, malformed, healthy],
+      }));
+    } else {
+      savePipelines([own, foreign, healthy]);
+    }
+
+    h.mode("agent"); h.seat(null);
+    h.domain.pipelineSelectionSource = productionDomainDependencies.pipelineSelectionSource;
+    const source = h.domain.pipelineSelectionSource!()!;
+    const index = boardSelection(source.filename, "pipelines");
+    const filters = { state: "open", full: false };
+    if (phase === "journal replay") {
+      expect(await h.call("list_pipelines", filters)).toMatchObject({ ok: true, total: 3, count: 3 });
+      expect(index.links("task_1")).toEqual([healthy.id, foreign.id]);
+      const writer = new Database(source.filename);
+      try {
+        // Model a retained upsert, including the row and journal revisions.
+        writer.transaction(() => {
+          const revision = writer.query<{ revision: number }, []>(
+            "SELECT revision FROM state_collections WHERE collection='pipelines'",
+          ).get()!.revision + 1;
+          writer.query("UPDATE state_rows SET value_json=?,row_revision=? WHERE collection='pipelines' AND row_key=?")
+            .run(JSON.stringify(malformed), revision, malformed.id);
+          writer.query("UPDATE state_collections SET revision=? WHERE collection='pipelines'").run(revision);
+          writer.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES ('pipelines',?,?, 'upsert')")
+            .run(revision, malformed.id);
+        })();
+      } finally { writer.close(); }
+    }
+
+    expect(await h.call("list_pipelines", { ...filters, project: OWN }))
+      .toMatchObject({ ok: true, total: 1, count: 1, hasMore: false, pipelines: [{ id: own.id }] });
+    expect(index.work).toMatchObject({ rebuilds: 1, metadataRows: phase === "bootstrap" ? 3 : 4 });
+    expect(await h.call("list_pipelines", { ...filters, project: FOREIGN }))
+      .toMatchObject({ ok: true, total: 1, count: 1, hasMore: false, pipelines: [{ id: healthy.id }] });
+    expect(index.links("task_1")).toEqual([healthy.id]);
+  },
+);
+
+/** Model a retained upsert of one active pipeline row, with its row and
+ * journal revisions, the way an older writer left it on disk. */
+function writeRetainedActiveRow(filename: string, record: object & { id: string }) {
+  const writer = new Database(filename);
+  try {
+    writer.transaction(() => {
+      const revision = writer.query<{ revision: number }, []>(
+        "SELECT revision FROM state_collections WHERE collection='pipelines'",
+      ).get()!.revision + 1;
+      const order = writer.query<{ next: number }, []>(
+        "SELECT COALESCE(MAX(row_order),-1)+1 AS next FROM state_rows WHERE collection='pipelines'",
+      ).get()!.next;
+      writer.query(`INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active)
+        VALUES ('pipelines',?,?,?,?,0) ON CONFLICT(collection,row_key) DO UPDATE SET value_json=excluded.value_json,row_revision=excluded.row_revision`)
+        .run(record.id, JSON.stringify(record), order, revision);
+      writer.query("UPDATE state_collections SET revision=? WHERE collection='pipelines'").run(revision);
+      writer.query("INSERT INTO state_changes(collection,revision,row_key,operation) VALUES ('pipelines',?,?,'upsert')")
+        .run(revision, record.id);
+    })();
+  } finally { writer.close(); }
+}
+
+test.each(["bootstrap", "journal replay"] as const)(
+  "includeClosed lists keep an archived lane whose same-id active row has duplicate taskIds during %s",
+  async phase => {
+    const h = await harness();
+    h.mode("agent"); h.seat(null);
+    const healthy = activeBoardLane(h.folder, { id: "shadow-healthy", project: OWN, offset: 0 });
+    const shadowed = activeBoardLane(h.folder, { id: "shadow-archived", project: OWN, offset: 1, taskIds: ["task_0"] });
+    const orphan = activeBoardLane(h.folder, { id: "shadow-orphan", project: OWN, offset: 2, taskIds: ["task_0"] });
+    shadowed.state = "completed"; shadowed.closedAt = AT; shadowed.cursor = null;
+    savePipelines([healthy, shadowed]);
+    expect(await archiveSettledPipelines(Date.parse(AT) + 4 * 24 * 60 * 60 * 1000)).toBe(1);
+    // An identical retained active row the record reader rejects, beside one
+    // with no archived fallback at all.
+    const rejected = { ...shadowed, taskIds: ["task_0", "task_0"] };
+    const rejectedOrphan = { ...orphan, taskIds: ["task_0", "task_0"] };
+    h.domain.pipelineSelectionSource = productionDomainDependencies.pipelineSelectionSource;
+    const source = h.domain.pipelineSelectionSource!(true)!;
+    const index = boardSelection(source.filename, "pipelines", true);
+    const listed = { project: OWN, includeClosed: true, full: false };
+    if (phase === "bootstrap") {
+      writeRetainedActiveRow(source.filename, rejected);
+      writeRetainedActiveRow(source.filename, rejectedOrphan);
+    } else {
+      expect(await h.call("list_pipelines", listed)).toMatchObject({ ok: true, total: 2,
+        pipelines: [{ id: shadowed.id, state: "completed" }, { id: healthy.id }] });
+      writeRetainedActiveRow(source.filename, rejected);
+      writeRetainedActiveRow(source.filename, rejectedOrphan);
+    }
+    // The by-id reader falls back to the archive for the rejected active row.
+    expect(source.read(shadowed.id)).toMatchObject({ id: shadowed.id, state: "completed" });
+    expect(source.read(orphan.id)).toBeNull();
+
+    const expected = { ok: true, total: 2, count: 2, remainingCount: 0, hasMore: false, nextCursor: null,
+      pipelines: [{ id: shadowed.id, state: "completed" }, { id: healthy.id, state: "running" }] };
+    expect(await h.call("list_pipelines", listed)).toMatchObject(expected);
+    // Replay resolves the changed ids without rebuilding the index.
+    expect(index.work.rebuilds).toBe(1);
+    expect(await h.call("list_pipelines", { project: OWN, ids: [shadowed.id, orphan.id], full: false }))
+      .toMatchObject({ ok: true, total: 1, count: 1, pipelines: [{ id: shadowed.id, state: "completed" }] });
+    expect(await h.call("list_pipelines", { project: OWN, full: false }))
+      .toMatchObject({ ok: true, total: 1, count: 1, pipelines: [{ id: healthy.id }] });
+    // An unscoped read rebuilds the archive index and admits the same rows.
+    expect(await h.call("list_pipelines", { includeClosed: true, full: false })).toMatchObject(expected);
+    expect(index.work.rebuilds).toBe(2);
+
+    // A repaired active row takes precedence again through the journal.
+    expect(await h.call("list_pipelines", listed)).toMatchObject(expected);
+    const rebuilds = index.work.rebuilds;
+    const repaired = { ...shadowed, state: "running" as const, closedAt: null };
+    writeRetainedActiveRow(source.filename, repaired);
+    expect(await h.call("list_pipelines", listed)).toMatchObject({ ok: true, total: 2, count: 2,
+      pipelines: [{ id: shadowed.id, state: "running" }, { id: healthy.id }] });
+    expect(index.work.rebuilds).toBe(rebuilds);
+  },
+);
+
+test("warmed same-project pipeline reads report filtered and unfiltered latency on a multi-project board", async () => {
+  const h = await harness(); h.indexed();
+  const projectLaneCount = 20, foreignLaneCount = 1200, matchingProjectLanes = 10;
+  savePipelines(Array.from({ length: projectLaneCount + foreignLaneCount }, (_, offset) => activeBoardLane(h.folder, {
+    id: `latency-lane-${String(offset).padStart(4, "0")}`, project: offset < projectLaneCount ? OWN : FOREIGN, offset,
+    task: offset >= matchingProjectLanes && offset < projectLaneCount ? `Other title lane ${offset}` : `Common title phrase lane ${offset}`,
+  })));
+  h.mode("agent"); h.seat(null);
+  const index = boardSelection(h.domain.pipelineSelectionSource!()!.filename, "pipelines");
+  const limit = 5, warmups = 8, repetitions = 32;
+  const args = { project: OWN, state: "open", full: false, limit };
+  const shapes = [
+    { args, total: projectLaneCount, ms: [] as number[] },
+    { args: { ...args, query: "Common title phrase" }, total: matchingProjectLanes, ms: [] as number[] },
+  ];
+  const read = async (shape: typeof shapes[number]) => {
+    const start = process.hrtime.bigint();
+    const answer = await h.call("list_pipelines", shape.args);
+    const ms = Number(process.hrtime.bigint() - start) / 1e6;
+    expect(answer).toMatchObject({ ok: true, total: shape.total, count: limit });
+    return ms;
+  };
+  for (let pair = 0; pair < warmups; pair++) {
+    for (const shape of shapes) await read(shape);
+  }
+  const warm = { ...index.work };
+  for (let pair = 0; pair < repetitions; pair++) {
+    for (const shape of pair % 2 === 0 ? shapes : [...shapes].reverse()) shape.ms.push(await read(shape));
+  }
+  const stats = (samples: number[]) => {
+    const sorted = [...samples].sort((a, b) => a - b);
+    const median = (sorted[repetitions / 2 - 1]! + sorted[repetitions / 2]!) / 2;
+    return { median: Number(median.toFixed(3)), p90: Number(sorted[Math.ceil(repetitions * 0.9) - 1]!.toFixed(3)) };
+  };
+  console.info("warm pipeline list latency ms", JSON.stringify({
+    projectLaneCount, foreignLaneCount, matchingProjectLanes, limit, warmups, repetitions,
+    unfiltered: stats(shapes[0]!.ms), filtered: stats(shapes[1]!.ms),
+  }));
+  expect(warm.rebuilds).toBe(1);
+  expect(index.work).toEqual({ ...warm, recordReads: warm.recordReads + repetitions * shapes.length * limit });
+}, 30_000);
+
+test("includeClosed project index bootstrap reads only that project's archive metadata", async () => {
+  const h = await harness(); h.indexed();
+  const lanes = Array.from({ length: 40 }, (_, index) => {
+    const project = index === 0 ? OWN : FOREIGN;
+    const row = buildPipeline({ id: `bounded-archive-${String(index).padStart(2, "0")}`, project,
+      task: `Archived ${index}`, repoDir: h.folder, stages: [], state: "draft", srcPath: null, srcConversationId: null,
+      now: new Date(Date.parse(AT) + index * 1000).toISOString() });
+    row.state = "closed";
+    row.closedAt = AT; row.cursor = null;
+    return row;
+  });
+  savePipelines(lanes);
+  expect(await archiveSettledPipelines(Date.parse(AT) + 4 * 24 * 60 * 60 * 1000)).toBe(40);
+  const source = h.domain.pipelineSelectionSource!(true)!;
+  const index = boardSelection(source.filename, "pipelines", true);
+  const before = index.work.metadataRows;
+  const result = await h.call("list_pipelines", { project: OWN, includeClosed: true, limit: 1, full: false });
+  expect(result).toMatchObject({ ok: true, total: 1, pipelines: [{ id: "bounded-archive-00" }] });
+  expect(index.work.metadataRows - before).toBeLessThanOrEqual(3);
+});
+
+test("PR reference projection is reused across page lookups and invalidated by a collection write", async () => {
+  const h = await harness();
+  const first = buildPipeline({ id: "pr-cache-first", project: OWN, task: "PR #2800", repoDir: h.folder,
+    stages: [], state: "draft", srcPath: null, srcConversationId: null, now: AT });
+  savePipelines([first]);
+  const source = productionDomainDependencies.pipelineSelectionSource!(true)!;
+  const index = boardSelection(source.filename, "pipelines", true);
+  const warm = index.referenceRecords(source, OWN);
+  expect(index.referenceRecords(source, OWN)).toBe(warm);
+
+  const second = buildPipeline({ id: "pr-cache-second", project: OWN, task: "PR #2801", repoDir: h.folder,
+    stages: [], state: "draft", srcPath: null, srcConversationId: null, now: AT });
+  savePipelines([first, second]);
+  expect(index.referenceRecords(source, OWN).map(row => (row as { id: string }).id).sort()).toEqual([first.id, second.id]);
 });
 
 for (const workspace of [false, true]) for (const spelling of ["outer-alias", "legacy_board", "repo-33333333", "Historic Board"]) {

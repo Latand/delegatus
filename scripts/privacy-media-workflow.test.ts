@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isolatedEnvironment } from "./local-gate";
@@ -32,7 +32,7 @@ const step = (job: Job, name: string) => job.steps.find((entry) => entry.name ==
 // Execute the publication suffix with GitHub's step timeout, continue-on-error
 // and original-outcome warning semantics. The CLI double supplies independent
 // baseline, scanner and candidate verdicts without repository or network calls.
-function runPublication(extra: Record<string, string> = {}, budget = "130s") {
+function runPublication(extra: Record<string, string> = {}, budget = "240s") {
   const root = mkdtempSync(join(tmpdir(), "privacy-repair-workflow-"));
   try {
     const log = join(root, "calls");
@@ -66,10 +66,10 @@ esac
       if (entry.id === "privacy-scope") continue;
       if (entry === warning && baselineCode === 0) continue;
       // Only the wall-clock duration changes in timeout controls.
-      const command = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", entry.run!.replace("130s", budget)];
+      const command = ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", entry.run!.replace("240s", budget)];
       // A local timeout supplies the runner's step deadline. The candidate's
       // shell still enforces its own timeout exactly as the workflow declares.
-      if (entry === baseline) command.unshift("timeout", "--kill-after=5s", budget === "130s" ? `${entry["timeout-minutes"]}m` : budget);
+      if (entry === baseline) command.unshift("timeout", "--kill-after=5s", budget === "240s" ? `${entry["timeout-minutes"]}m` : budget);
       const result = Bun.spawnSync(command, {
         cwd: join(root, entry["working-directory"]!),
         env: { ...process.env, PATH: `${root}:${process.env.PATH}`, GITHUB_EVENT_NAME: "pull_request", CALL_LOG: log, BASELINE_EXIT: "1", SCAN_EXIT: "0", CANDIDATE_EXIT: "0", STALL_DIRECTORY: "", ...extra },
@@ -148,15 +148,15 @@ test("candidate privacy tests run last with a failing time budget", () => {
   const candidate = step(job, "Verify candidate privacy gate behavior within budget");
   expect(job.steps.at(-1)).toBe(candidate);
   expect(candidate["working-directory"]).toBe("candidate");
-  expect(candidate["timeout-minutes"]).toBe(3);
-  expect(candidate.run).toContain("timeout --kill-after=5s 130s bun test scripts/privacy-*.test.ts");
+  expect(candidate["timeout-minutes"]).toBe(5);
+  expect(candidate.run).toContain("timeout --kill-after=5s 240s bun test scripts/privacy-*.test.ts");
   const root = mkdtempSync(join(tmpdir(), "privacy-candidate-budget-"));
   try {
     // Drive the actual shell with a short budget and a stalled test process.
     mkdirSync(join(root, "trusted/node_modules"), { recursive: true });
     mkdirSync(join(root, "candidate"));
     writeFileSync(join(root, "bun"), "#!/bin/sh\nexec sleep 30\n", { mode: 0o755 });
-    const result = Bun.spawnSync(["bash", "-e", "-c", candidate.run!.replace("130s", "0.1s")], {
+    const result = Bun.spawnSync(["bash", "-e", "-c", candidate.run!.replace("240s", "0.1s")], {
       cwd: join(root, "candidate"),
       env: { ...process.env, PATH: `${root}:${process.env.PATH}` },
       stdout: "pipe", stderr: "pipe",
@@ -180,6 +180,63 @@ test("nightly runs the complete default-branch suite and propagates its exit sta
   expect(step(jobs[1]!, "Audit public tracker surfaces").if).toBe("github.event_name != 'push'");
   expect(step(jobs[0]!, "Check out candidate as inspection input").with?.ref)
     .toBe("${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}");
+});
+
+const integrityFailure = "error: Integrity check failed for tarball: fixture";
+test.each([
+  { name: "success on the first attempt", firstError: "", retryError: "", attempts: 1, code: 0 },
+  { name: "recovery from an integrity failure", firstError: integrityFailure, retryError: "", attempts: 2, code: 0 },
+  { name: "persistent integrity failure", firstError: integrityFailure, retryError: integrityFailure, attempts: 2, code: 23 },
+  { name: "an unrelated install failure", firstError: "error: install script failed", retryError: "", attempts: 1, code: 17 },
+  { name: "a frozen lockfile mismatch", firstError: integrityFailure + "\nerror: lockfile had changes, but lockfile is frozen", retryError: "", attempts: 1, code: 17 },
+])("tracker dependency install handles $name", ({ firstError, retryError, attempts, code }) => {
+  const root = mkdtempSync(join(tmpdir(), "privacy-tracker-install-"));
+  try {
+    const install = step(jobs[1]!, "Install trusted dependencies");
+    const env = isolatedEnvironment(join(root, "env"), process.env);
+    const originalCache = join(root, "original-cache");
+    mkdirSync(originalCache);
+    writeFileSync(join(originalCache, "marker"), "original data");
+    const calls = join(root, "calls");
+    writeFileSync(join(root, "bun"), `#!/bin/bash -eu
+[[ "$#" == 2 && "$1" == install && "$2" == --frozen-lockfile ]]
+if [[ -f "$CALLS" ]]; then
+  [[ ! -e "$BUN_INSTALL_CACHE_DIR" ]]
+  mkdir "$BUN_INSTALL_CACHE_DIR"
+  diagnostic="$RETRY_ERROR"
+  failure_status=23
+else
+  diagnostic="$FIRST_ERROR"
+  failure_status=17
+fi
+printf '%s\\n' "$BUN_INSTALL_CACHE_DIR" >> "$CALLS"
+if [[ -n "$diagnostic" ]]; then
+  printf '%s\\n' "$diagnostic" >&2
+  exit "$failure_status"
+fi
+`, { mode: 0o755 });
+    const result = Bun.spawnSync(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", install.run!], {
+      cwd: root,
+      env: {
+        ...env, PATH: `${root}:${env.PATH}`, BUN_INSTALL_CACHE_DIR: originalCache,
+        CALLS: calls, FIRST_ERROR: firstError, RETRY_ERROR: retryError,
+      },
+      stdout: "pipe", stderr: "pipe",
+    });
+    const stderr = result.stderr.toString();
+    expect(result.exitCode, stderr).toBe(code);
+    const caches = readFileSync(calls, "utf8").trimEnd().split("\n");
+    expect(caches).toHaveLength(attempts);
+    expect(caches[0]).toBe(originalCache);
+    expect(readFileSync(join(originalCache, "marker"), "utf8")).toBe("original data");
+    if (firstError) expect(stderr).toContain(firstError);
+    if (attempts === 2) {
+      expect(caches[1]).toStartWith(env.TMPDIR + "/");
+      expect(existsSync(caches[1]!)).toBe(false);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("PR self-tests use the trusted import closure and workflow changes while inspection always runs", () => {
@@ -368,33 +425,42 @@ esac
   } finally { rmSync(root, { recursive: true, force: true }); }
 }
 
-test("Dependabot follow-up admits only a successful same-repository privacy run and its current bot PR", () => {
+const followupRefusals: Array<[string, (event: FollowupFixture["event"], pr: FollowupFixture["pr"]) => void]> = [
+  ["wrong trigger", event => { event.workflow_run.event = "workflow_dispatch"; }],
+  ["failed privacy run", event => { event.workflow_run.conclusion = "failure"; }],
+  ["different workflow", event => { event.workflow_run.path = ".github/workflows/other.yml"; }],
+  ["forked source repository", event => { event.workflow_run.head_repository.full_name = "fixture/fork"; }],
+  ["no associated PR", event => { event.workflow_run.pull_requests = []; }],
+  ["multiple associated PRs", event => { event.workflow_run.pull_requests.push({ number: 8 }); }],
+  ["closed PR", (_event, pr) => { pr.state = "closed"; }],
+  ["maintainer-authored PR", (_event, pr) => { pr.user.login = "fixture"; }],
+  ["fork PR", (_event, pr) => { pr.head.repo.full_name = "fixture/fork"; }],
+  ["wrong bot branch", (_event, pr) => { pr.head.ref = "other"; }],
+  ["stale PR head", (_event, pr) => { pr.head.sha = "b".repeat(40); }],
+  ["wrong base branch", (_event, pr) => { pr.base.ref = "other"; }],
+];
+
+test("Dependabot follow-up admits a successful same-repository privacy run and its current bot PR", () => {
   expect(dependabot.concurrency.group).toBe("dependabot-lockfile-${{ github.event.workflow_run.head_sha }}");
   expect(dependabot.concurrency["cancel-in-progress"]).toBe(false);
   expect(dependabotProbe().output).toContain("ready=true");
   // A maintainer can reopen a bot-authored PR; the fresh PR author is authority.
   expect(dependabotProbe(e => { e.workflow_run.actor.login = "fixture"; }).output).toContain("ready=true");
-  const refusals = [
-    (e: FollowupFixture["event"]) => { e.workflow_run.event = "workflow_dispatch"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.conclusion = "failure"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.path = ".github/workflows/other.yml"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.head_repository.full_name = "fixture/fork"; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.pull_requests = []; },
-    (e: FollowupFixture["event"]) => { e.workflow_run.pull_requests.push({ number: 8 }); },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.state = "closed"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.user.login = "fixture"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.head.repo.full_name = "fixture/fork"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.head.ref = "other"; },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.head.sha = "b".repeat(40); },
-    (_e: FollowupFixture["event"], p: FollowupFixture["pr"]) => { p.base.ref = "other"; },
-  ];
-  for (const mutate of refusals) {
-    const result = dependabotProbe(mutate);
-    expect(result.code).toBe(0); expect(result.output).toBe(""); expect(result.calls).toBe("");
-  }
-  for (const mutate of [(_e: FollowupFixture["event"], _p: FollowupFixture["pr"], b: FollowupFixture["branch"]) => { b.protected = true; }, (_e: FollowupFixture["event"], _p: FollowupFixture["pr"], b: FollowupFixture["branch"]) => { b.commit.sha = "b".repeat(40); }]) {
-    expect(dependabotProbe(mutate).code).toBe(1);
-  }
+});
+
+test.each(followupRefusals)("Dependabot follow-up refuses %s before invoking Git", (_name, mutate) => {
+  const result = dependabotProbe(mutate);
+  expect(result.code).toBe(0); expect(result.output).toBe(""); expect(result.calls).toBe("");
+});
+
+test.each([
+  ["a protected branch", (_event: FollowupFixture["event"], _pr: FollowupFixture["pr"], branch: FollowupFixture["branch"]) => { branch.protected = true; }],
+  ["a branch that moved", (_event: FollowupFixture["event"], _pr: FollowupFixture["pr"], branch: FollowupFixture["branch"]) => { branch.commit.sha = "b".repeat(40); }],
+] as const)("Dependabot follow-up reports %s as an API refusal", (_name, mutate) => {
+  expect(dependabotProbe(mutate).code).toBe(1);
+});
+
+test("Dependabot follow-up reports an unavailable API", () => {
   expect(dependabotProbe(undefined, false, true).code).not.toBe(0);
 });
 

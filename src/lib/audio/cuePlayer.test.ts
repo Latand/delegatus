@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, test } from "bun:test";
 
-import { createCuePlayer, distantIntervalMs, TYPING_VOICES, type CueContext, type CuePrefs, type CueTransport, type EventStartRequest, type TypingStartRequest } from "./cuePlayer";
+import { createCuePlayer, distantIntervalMs, TYPING_VOICES, type CallTonesRequest, type CueContext, type CuePrefs, type CueTransport, type EventStartRequest, type TypingStartRequest } from "./cuePlayer";
 import type { CueCaption } from "./captions";
 import type { AudioCue, CueRequest } from "./cues";
 import { createFakeTimers } from "./fakeTimers.fixture";
@@ -10,6 +10,7 @@ function recorder(options: { refuse?: boolean } = {}) {
   const typing: TypingStartRequest[] = [];
   const events: EventStartRequest[] = [];
   const cut: string[] = [];
+  const tones: CallTonesRequest[] = [];
   const transport: CueTransport = {
     startTyping(request) {
       if (options.refuse) return null;
@@ -21,8 +22,13 @@ function recorder(options: { refuse?: boolean } = {}) {
       events.push(request);
       return { cut: () => void cut.push(request.sound) };
     },
+    startTones(request) {
+      if (options.refuse) return false;
+      tones.push(request);
+      return true;
+    },
   };
-  return { transport, typing, events, cut, finish: (index: number) => typing[index]!.onEnded() };
+  return { transport, typing, events, cut, tones, finish: (index: number) => typing[index]!.onEnded() };
 }
 
 let prefs: CuePrefs;
@@ -222,6 +228,50 @@ describe("event sounds (S3–S9) and the context", () => {
     expect(sink.events).toEqual([{ sound: "your-move", volume: 0.5, pan: 0, batch: 1 }]);
   });
 
+  test("during a call, unflagged step and launched requests stay silent and every other class plays at -6 dB", () => {
+    context.voiceCall = true;
+    const { cues, sink, timers } = player();
+    /* The desk's own requests, such as the new-agent card's launch sound. */
+    expect(cues.play({ cue: "step", eventId: "desk-step", pipeline: "p1" })).toBe("disabled");
+    expect(cues.play({ cue: "launched", eventId: "desk-launch" })).toBe("disabled");
+    for (const cue of ["your-move", "fault", "reply", "released", "landed"] as const) cues.play({ cue, eventId: `call-${cue}` });
+    timers.advance(120_000);
+    /* A sound a higher one cut plays once more in full, so compare the classes that sounded. */
+    expect([...new Set(sink.events.map((event) => event.sound))].sort()).toEqual(["fault", "landed", "released", "reply", "your-move"]);
+    expect(new Set(sink.events.map((event) => event.volume))).toEqual(new Set([0.5]));
+  });
+
+  test("a voice that is audible holds an event sound, and it plays 300 ms after the voice falls silent", () => {
+    const { cues, sink, timers } = player();
+    cues.setSpeaking(true);
+    expect(cues.play({ cue: "released", eventId: "d1" })).toBe("scheduled");
+    timers.advance(5_000);
+    expect(sink.events).toEqual([]);
+    cues.setSpeaking(false);
+    timers.advance(299);
+    expect(sink.events).toEqual([]);
+    timers.advance(1);
+    expect(sink.events.map((event) => event.sound)).toEqual(["released"]);
+  });
+
+  test("the call's own sounds play at once, over a voice, with the envelope they were given and no call attenuation", () => {
+    context.voiceCall = true;
+    const { cues, sink } = player();
+    cues.setSpeaking(true);
+    const request: CallTonesRequest = { frequencies: [660, 990], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 };
+    expect(cues.playTones(request)).toBe("played");
+    expect(sink.tones).toEqual([request]);
+    /* The master switch governs them, nothing else does. */
+    prefs.cuesEnabled = false;
+    expect(cues.playTones(request)).toBe("disabled");
+    expect(sink.tones).toHaveLength(1);
+  });
+
+  test("call sounds report a device that will not play, without throwing", () => {
+    const { cues } = player(recorder({ refuse: true }));
+    expect(cues.playTones({ frequencies: [660], peak: 0.05, toneSeconds: 0.07, gapSeconds: 0.02, attackSeconds: 0.008 })).toBe("blocked");
+  });
+
   test("a call that connects while a sound waits in its window keeps S3 out", () => {
     const { cues, sink, timers } = player();
     cues.play({ cue: "step", eventId: "s" });
@@ -371,6 +421,56 @@ describe("onPlayed: the caption hook (docs/design/sound-captions.md §2)", () =>
     timers.advance(3000);
     timers.advance(60_000);
     expect(played.map((entry) => entry.sound)).toEqual(["landed", "your-move"]);
+  });
+
+  /* An agent's request is a message with a sound, so losing the sound must not
+     lose the message. */
+  describe("a caption that is the message itself", () => {
+    const ask = (): CueCaption => ({ ...caption("ask"), evenSilent: true });
+    const shown = [{ sound: "your-move", batch: 1, captions: ["ask"] }];
+
+    test("shows with sounds off, once per event", () => {
+      const { cues, timers, played, sink } = captioned();
+      prefs.cuesEnabled = false;
+      cues.play({ cue: "your-move", eventId: "m1", caption: ask() });
+      cues.play({ cue: "your-move", eventId: "m1", caption: ask() });
+      timers.advance(5000);
+      expect(played).toEqual(shown);
+      expect(sink.events).toEqual([]);
+    });
+
+    test("shows at volume 0", () => {
+      const { cues, timers, played } = captioned();
+      prefs.cueVolume = 0;
+      cues.play({ cue: "your-move", eventId: "m1", caption: ask() });
+      timers.advance(5000);
+      expect(played).toEqual(shown);
+    });
+
+    test("shows under an autoplay lock", () => {
+      const { cues, timers, played } = captioned(recorder({ refuse: true }));
+      cues.play({ cue: "your-move", eventId: "m1", caption: ask() });
+      timers.advance(5000);
+      expect(played).toEqual(shown);
+    });
+
+    test("shows when sounds go off while it waits its turn", () => {
+      const { cues, timers, played } = captioned();
+      cues.play({ cue: "reply", eventId: "r1", caption: { ...caption("ask"), evenSilent: true } });
+      cues.play({ cue: "reply", eventId: "r2", caption: caption("ordinary") });
+      prefs.cuesEnabled = false;
+      timers.advance(5000);
+      expect(played).toEqual([{ sound: "reply", batch: 1, captions: ["ask"] }]);
+    });
+
+    test("stays the owning tab's alone", () => {
+      const { cues, timers, played } = captioned();
+      prefs.cuesEnabled = false;
+      context.owner = false;
+      cues.play({ cue: "your-move", eventId: "m1", caption: ask() });
+      timers.advance(5000);
+      expect(played).toEqual([]);
+    });
   });
 
   test("a typing sound is not an event sound and never captions", () => {

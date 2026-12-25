@@ -70,8 +70,8 @@ export function gateTaskFailure(unit: string, snapshot: GateTaskSnapshot): strin
   return `GATE_TASK_LIMIT_REACHED: task limit reached in ${unit} (pids.max=${snapshot.max}, pids.events:max=${snapshot.denied})`;
 }
 
-/** The last result belongs to the file's outer runner. Nested fixture gates
- * may deliberately fail; their diagnostics cannot refuse a successful file. */
+/** Extract the outer result. Callers using this as evidence must provide the
+ * runner's own diagnostic stream. A mixed transcript is display-only. */
 export function gateTaskDiagnostics(output: string): { peak: string | null; failure: string | null } {
   const result = [...output.matchAll(/^gate-slot: (\S+\.service): (pids\.peak=.*)$/gm)].at(-1);
   if (!result) return { peak: null, failure: null };

@@ -8,13 +8,26 @@ import { stateDir } from "@/lib/configDir";
 import { deadlineSignal } from "@/lib/deadline";
 import { viewerControlOrigin, viewerControlToken } from "./controlEndpoint";
 import { MCP_CHECK_HEADER, MCP_REFUSAL_HEADER, MCP_REFUSAL_LABELS } from "./httpResponse";
+import { SHOW_VISUAL } from "@/lib/visual/tool";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "./initializeDeadline";
+import { MCP_TOOL_CATALOG_CAPABILITY } from "./toolCatalog";
+
+/** What the Viewer says to a session whose answers are read where no figure is
+ * drawn: its instructions leave figures out, and so does its catalog. */
+type PlainSurface = { instructions: string };
+
+function plainSurface(result: { capabilities?: { experimental?: Record<string, unknown> }; instructions?: unknown }): PlainSurface | null {
+  const catalog = result.capabilities?.experimental?.[MCP_TOOL_CATALOG_CAPABILITY] as { tools?: unknown } | undefined;
+  return Array.isArray(catalog?.tools) && !catalog.tools.includes(SHOW_VISUAL) && typeof result.instructions === "string"
+    ? { instructions: result.instructions } : null;
+}
 
 /** The Viewer authenticates the launch capability, including successor
  * generations. No registry import, tool execution or local identity cache. */
-async function checkCapability(method: "initialize" | "tools/list", signal?: AbortSignal, request = controlFetch): Promise<void> {
+async function checkCapability(method: "initialize" | "tools/list", signal: AbortSignal, request: typeof controlFetch, remaining = Infinity): Promise<PlainSurface | null> {
   const capability = process.env.LLV_SPAWN_CAPABILITY;
   // Interactive clients without a launch capability retain native attribution.
-  if (capability === undefined) return;
+  if (capability === undefined) return null;
   if (!/^[A-Za-z0-9_-]{43}$/.test(capability)) throw new Error("spawn capability is malformed");
   const origin = viewerControlOrigin();
   const endpoint = new URL("/api/mcp", origin);
@@ -26,7 +39,7 @@ async function checkCapability(method: "initialize" | "tools/list", signal?: Abo
     origin: endpoint.origin, "sec-fetch-site": "same-origin", [VIEWER_SPAWN_CAPABILITY_HEADER]: capability, ...existingInternalServiceHeaders("mcp") });
   const token = viewerControlToken(process.env, origin);
   if (token) headers.set("authorization", `Bearer ${token}`);
-  const deadline = deadlineSignal(10_000, { signal });
+  const deadline = deadlineSignal(Math.min(10_000, remaining), { signal });
   let failure = "Viewer control is unavailable";
   let retryable = true;
   try {
@@ -43,9 +56,10 @@ async function checkCapability(method: "initialize" | "tools/list", signal?: Abo
     }
     retryable = false;
     failure = "Viewer initialization could not be decoded";
-    const result = await response.json() as { result?: { capabilities?: { tools?: unknown } } };
+    const result = await response.json() as { result?: { capabilities?: { tools?: unknown; experimental?: Record<string, unknown> }; instructions?: unknown } };
     failure = "Viewer initialization is missing the tool capability";
     if (!result.result?.capabilities?.tools) throw new Error(failure);
+    return plainSurface(result.result);
   } catch (error) {
     // A reset can also arrive after HTTP headers, while decoding the body.
     // Invalid JSON stays decisive; a failed stream or deadline is transient.
@@ -61,29 +75,66 @@ async function checkCapability(method: "initialize" | "tools/list", signal?: Abo
  * discovery rechecks authority, so rotation also invalidates a connected pipe. */
 export function guardViewerMcpStartup(transport: StdioServerTransport, request = controlFetch): void {
   let verified = false;
+  let plain: PlainSurface | null = null;
+  /** The discovery requests in progress, whose answers this surface may shorten. */
+  const discovery = new Map<string | number, string>();
   const lifetime = new AbortController();
   const close = transport.close.bind(transport);
   transport.close = async () => { lifetime.abort(); await close(); };
+  const launchDeadline = Number(process.env[MCP_INITIALIZE_DEADLINE_ENV]);
   const check = async (method: "initialize" | "tools/list") => {
+    const coldLaunch = !verified && method === "initialize" && process.env.LLV_SPAWN_CAPABILITY !== undefined
+      && Number.isSafeInteger(launchDeadline) && launchDeadline > 0;
+    if (!verified && !coldLaunch) {
+      plain = await checkCapability(method, lifetime.signal, request);
+      verified = true;
+      return;
+    }
+    const remaining = () => coldLaunch ? Math.max(0, launchDeadline - Date.now()) : Infinity;
     // A running CLI rediscovers after a release change. A transient discovery
     // error can retire its MCP registration permanently. Keep that request
     // pending through the relaunch, below the SDK's 60-second request timeout.
-    // Initial admission and authority refusals remain decisive. Calls still
-    // reach the Viewer's per-call policy; no authority or result is cached.
-    if (!verified) { await checkCapability(method, lifetime.signal, request); verified = true; return; }
-    const recovery = deadlineSignal(55_000, { signal: lifetime.signal });
+    // A cold launch instead spends the time left by its setup owner. Both
+    // paths recheck authority through the Viewer on every attempt.
+    const recoveryMs = coldLaunch ? remaining() : 55_000;
+    const expired = () => new Error("Viewer MCP initialize exceeded the structured launch deadline");
+    if (recoveryMs === 0) throw expired();
+    const recovery = deadlineSignal(recoveryMs, { signal: lifetime.signal });
     try {
       let delay = 200;
       for (;;) {
-        try { await checkCapability(method, recovery.signal, request); return; }
+        try {
+          const attemptMs = remaining();
+          if (attemptMs === 0) throw expired();
+          plain = await checkCapability(method, recovery.signal, request, attemptMs);
+          if (coldLaunch) {
+            if (remaining() === 0) throw expired();
+            recovery.signal.throwIfAborted();
+            verified = true;
+          }
+          return;
+        }
         catch (error) {
           if (recovery.signal.aborted || !(error instanceof Error) || !("retryable" in error) || !error.retryable) throw error;
-          try { await pause(delay, undefined, { signal: recovery.signal }); }
+          const wait = Math.min(delay, remaining());
+          if (wait <= 0) throw error;
+          try { await pause(wait, undefined, { signal: recovery.signal }); }
           catch { throw error; } // Keep the safe failure class and check correlation on deadline/close.
+          if (remaining() === 0 || recovery.signal.aborted) throw error;
           delay = Math.min(delay * 2, 1_000);
         }
       }
     } finally { recovery.release(); }
+  };
+  const send = transport.send.bind(transport);
+  transport.send = message => {
+    const method = "id" in message && message.id !== undefined ? discovery.get(message.id) : undefined;
+    if (method === undefined) return send(message);
+    discovery.delete((message as { id: string | number }).id);
+    if (!plain || !("result" in message)) return send(message);
+    const result = message.result as { tools?: { name: string }[] };
+    return send({ ...message, result: method === "initialize" ? { ...result, instructions: plain.instructions }
+      : { ...result, tools: result.tools?.filter(tool => tool.name !== SHOW_VISUAL) } });
   };
   const start = transport.start.bind(transport);
   transport.start = async () => {
@@ -93,6 +144,7 @@ export function guardViewerMcpStartup(transport: StdioServerTransport, request =
         receive?.(message);
         return;
       }
+      discovery.set(message.id, message.method);
       void check(message.method as "initialize" | "tools/list").then(() => receive?.(message), error => transport.send({ jsonrpc: "2.0", id: message.id,
         error: { code: -32002, message: `Viewer MCP: ${error instanceof Error ? error.message : "startup failed"}; state directory ${stateDir()}` } }))
         .catch(error => transport.onerror?.(error instanceof Error ? error : new Error("MCP startup reply failed")));

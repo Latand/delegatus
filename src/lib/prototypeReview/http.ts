@@ -1,27 +1,36 @@
+import { nativeFormMediaUrl } from "./mediaGrant";
+import { acceptNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
+import { legatusFormReceiptScope, legatusFormTarget } from "./legatusRead";
 import { prototypePublishSchema } from "./input";
 import { resolveIssueReportDigest, readIssueReportPreview } from "@/lib/issueReports/store";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
 import { operatorLocale } from "@/lib/operator/settings";
 import { NextRequest, NextResponse } from "next/server";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
+import { keysOwnerRequest } from "@/lib/keys/access";
+import { operatorSecretRequests, operatorSecretRequestsAcross } from "@/lib/secretRequests/operatorRead";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { refuseAnonymous, teamActor } from "@/lib/team";
 import { parsePrototypeInput, PrototypeError } from "./input";
 import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
-import { operatorDecisions, readPrototypeReviews, readSeatRounds } from "./read";
+import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds, readFormRound } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import { loadTasksForList } from "@/lib/tasks/store";
-import { decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
+import { browserDecisionActor, decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
 import { prototypeWorld, taskForPrototype, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER, type PrototypeCaller, type PrototypeWorld } from "./world";
 import { deliverPrototypeDecision } from "./deliveryWorker";
+import { operatorFormDeadline, type FormDeadlineOperatorAction } from "./formDeadlines";
 import { runsElsewhere } from "@/lib/links/linked";
 import type { DecidePrototypeInput } from "./types";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { postPrototypeReviewToTelegram } from "./telegramPost";
-import { isTelegramDestinationConfigurationReason } from "./telegramPostSignals";
+import { isTelegramDestinationConfigurationReason, safeTelegramPost } from "./telegramPostFailure";
 import { ownerReviewDestination } from "@/lib/externalRelay/telegramPublication";
+
+/** The operator's answer-timer actions on the decisions route (build plan, slice 5). */
+const FORM_DEADLINE_OPERATOR_ACTIONS: readonly FormDeadlineOperatorAction[] = ["extend", "cancel", "restore"];
 
 class PrototypeSeatAuthorityError extends PrototypeError {
   constructor() { super("taskless forms require the current authorized seat", 403); }
@@ -80,12 +89,12 @@ export async function resendTelegramPOST(request: NextRequest, world: PrototypeW
     if (previous?.state === "failed" && isTelegramDestinationConfigurationReason(previous.reason)) {
       const destination = ownerReviewDestination();
       if (destination.reason && destination.reason === previous.reason && destination.detail === previous.destinationDetail) {
-        return NextResponse.json({ reviewId: round.id, telegramPost: previous }, { headers: { "cache-control": "private, no-store" } });
+        return NextResponse.json({ reviewId: round.id, telegramPost: safeTelegramPost(previous) }, { headers: { "cache-control": "private, no-store" } });
       }
     }
     const key = `${round.id}:resend:${body.clientRequestId.trim()}`;
     const telegramPost = await postPrototypeReviewToTelegram(round, key);
-    return NextResponse.json({ reviewId: round.id, telegramPost }, { headers: { "cache-control": "private, no-store" } });
+    return NextResponse.json({ reviewId: round.id, telegramPost: safeTelegramPost(telegramPost) }, { headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/prototype-reviews/telegram"); }
 }
 /** The project whose designated orchestrator is calling, or null. Only that
@@ -155,6 +164,16 @@ export async function reviewReadPOST(request: NextRequest,world: PrototypeWorld 
   const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
   try {
     const body = await request.json();
+    if (body?.reviewId !== undefined) {
+      const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
+      if (!acceptNativeRelayHandoff(request, body, "form-read")) throw new PrototypeError("form caller is unavailable", 403);
+      const native = nativeRelayConversation(request);
+      const caller = native ?? world.caller(request).conversationId;
+      const target = legatusFormTarget(caller, body.reviewId, body.taskId);
+      const expected = request.headers.get(PROTOTYPE_RECEIPT_SCOPE_HEADER);
+      if (expected !== null && (!caller || expected !== encodeURIComponent(legatusFormReceiptScope(caller, target)))) throw new PrototypeReceiptScopeError();
+      return NextResponse.json(readFormRound(target.round, native ? (id, kind) => nativeFormMediaUrl(native, target, id, kind) : undefined), { headers: { "cache-control": "private, no-store" } });
+    }
     const target = readTarget(request,body?.taskId,world);
     if (target.taskId === null) {
       await refreshSeatDeliveries(target.seat!,delivery);
@@ -169,14 +188,14 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
   try {
     let raw = await request.json();
     if (raw?.issueReport !== undefined) {
-      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId");
+      if (!prototypePublishSchema.safeParse(raw).success || raw.taskId !== undefined || raw.title !== undefined || raw.questions !== undefined || raw.variants !== undefined || raw.dir !== undefined) throw new PrototypeError("issueReport is used alone with clientRequestId and issueReportRecommend");
       const target = await withPrototypeState(() => publicationTarget(request, undefined, world));
       if (target.taskId !== null || !target.seat) throw new PrototypeError("only the designated seat asks for issue-report approval", 403);
       const result = await resolveIssueReportDigest(raw.issueReport);
       if (result.kind === "ambiguous") return NextResponse.json({ error: "issueReport is ambiguous; pass more characters", code: "short_id_ambiguous", field: "issueReport", candidates: result.candidates }, { status: 409 });
       const preview = result.kind === "match" ? readIssueReportPreview(result.value) : null;
       if (!preview) throw new PrototypeError("issue-report preview not found", 404);
-      raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en") };
+      raw = { clientRequestId: raw.clientRequestId, ...issueReportApprovalForm(preview, operatorLocale() ?? "en", raw.issueReportRecommend) };
     }
     const input = parsePrototypeInput(raw);
     const { caller, stage, taskId, seat } = await withPrototypeState(() => publicationTarget(request,input.taskId,world));
@@ -188,8 +207,13 @@ export async function publishPOST(request: NextRequest,world: PrototypeWorld = p
       critic = gate.pass;
     }
     const round = await publishPrototype(input,taskId,stage?.source ?? { conversationId: caller.conversationId },seat,critic);
-    await postPrototypeReviewToTelegram(round);
+    const post = await postPrototypeReviewToTelegram(round);
+    // A replay can return a stored post. Keep delivery metadata and diagnostics out of the seat's receipt.
+    const telegramPost = taskId === null && post && ["pending", "sent", "failed", "uncertain"].includes(post.state)
+      ? { state: post.state, reason: typeof post.reason === "string" ? safeTelegramPost(post)?.reason : undefined }
+      : undefined;
     return NextResponse.json({ reviewId: round.id, taskId, project: round.project, title: round.title, variants: round.variants.length,
+      telegramPost,
       ...(round.critic ? { critic: { stageId: round.critic.stageId, attempt: round.critic.attempt, outcome: round.critic.outcome } } : {}),
       ...(round.questions ? { questions: round.questions.length } : {}),
       frames: round.variants.reduce((n,v) => n + v.frames.length,0), videos: round.variants.reduce((n,v) => n + v.videos.length,0) });
@@ -231,6 +255,7 @@ export async function decisionsGET(request: NextRequest,project: string,world: P
   const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
   try {
     if (!project) throw new PrototypeError("project is required");
+    const owner = keysOwnerRequest(request);
     const caller = world.caller(request);
     if (caller.conversationId && (!caller.project || canonicalProject(caller.project) !== canonicalProject(project))) throw new PrototypeError("prototype access is limited to the caller's project",403);
     /* One round's record is what the feed polls while its message travels:
@@ -244,8 +269,29 @@ export async function decisionsGET(request: NextRequest,project: string,world: P
         if (task && !runsElsewhere(task)) await refreshPrototypeDelivery(task.id,review,delivery);
       }
     }
-    return NextResponse.json(operatorDecisions(project, undefined, review),{ headers: { "cache-control": "private, no-store" } });
+    const secretRequests = owner ? await operatorSecretRequests(project) : undefined;
+    const decisions = operatorDecisions(project, undefined, review);
+    return NextResponse.json({ ...decisions, ...(secretRequests && keysOwnerRequest(request) ? { secretRequests } : {}) },
+      { headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "GET /api/projects/decisions"); }
+}
+/** Every project's open decisions in one list (`?scope=all`), the Legatus
+    column's read (docs/design/legatus/build-plan.md, slice 4). `allows` is the
+    caller's workspace reach, computed by the route from the same scope the
+    project read is gated by; an agent is refused, since its read is limited to
+    its own project. */
+export async function decisionsAcrossGET(request: NextRequest, allows: (project: string) => boolean, world: PrototypeWorld = prototypeWorld): Promise<NextResponse> {
+  const rejected = rejectCrossOrigin(request); if (rejected) return rejected;
+  const anonymous = refuseAnonymous(teamActor(request)); if (anonymous) return anonymous;
+  try {
+    const caller = world.caller(request);
+    if (caller.conversationId) throw new PrototypeError("prototype access is limited to the caller's project",403);
+    const owner = keysOwnerRequest(request);
+    const secretRequests = owner ? await operatorSecretRequestsAcross(allows) : undefined;
+    const decisions = operatorDecisionsAcross(allows);
+    return NextResponse.json({ ...decisions, ...(secretRequests && keysOwnerRequest(request) ? { secretRequests } : {}) },
+      { headers: { "cache-control": "private, no-store" } });
+  } catch (error) { return prototypeFailure(error, "GET /api/projects/decisions?scope=all"); }
 }
 /** One answer from the column: a seat's question or a task's waiting round,
     found by its id within the project, decided through the same decision path
@@ -259,8 +305,11 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
   try {
     const caller = world.caller(request);
     if (caller.conversationId) throw new PrototypeError("only the operator may decide prototypes",403);
-    const raw = await request.json() as (DecidePrototypeInput | { reviewId: string; retry: true }) & { project?: unknown };
+    const raw = await request.json() as (DecidePrototypeInput | { reviewId: string; retry: true } | { reviewId: string; deadline: unknown }) & { project?: unknown };
     if (!raw || typeof raw !== "object" || typeof raw.project !== "string" || !raw.project || typeof raw.reviewId !== "string" || ("retry" in raw && raw.retry !== true)) throw new PrototypeError("invalid decision");
+    if ("deadline" in raw && (!FORM_DEADLINE_OPERATOR_ACTIONS.includes(raw.deadline as FormDeadlineOperatorAction) || Object.keys(raw).some(field => !["project", "reviewId", "deadline"].includes(field)))) {
+      throw new PrototypeError("deadline: extend, cancel or restore, with project and reviewId only");
+    }
     const { project, ...body } = raw;
     const key = canonicalProject(project);
     const seat = findSeatRound(body.reviewId);
@@ -272,8 +321,11 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
       if (!task) throw new PrototypeError("review not found",404);
       taskId = taskForPrototype(task.id,caller,true).id;
     }
-    if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now });
-    else if (decidePrototype(request,taskId,body,world)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
+    if ("deadline" in body) {
+      await operatorFormDeadline({ reviewId: body.reviewId, action: body.deadline as FormDeadlineOperatorAction,
+        authorize: formProject => browserDecisionActor(request, formProject, key) });
+    } else if ("retry" in body) await retryPrototypeDecision(request,taskId,body.reviewId,{ delivery, world, now: Date.now }, key);
+    else if (decidePrototype(request,taskId,body,world,key)) deliverPrototypeDecision(taskId,body.reviewId,{ delivery, world, now: Date.now });
     return NextResponse.json(operatorDecisions(key),{ headers: { "cache-control": "private, no-store" } });
   } catch (error) { return prototypeFailure(error, "POST /api/projects/decisions"); }
 }
@@ -281,8 +333,8 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
 /** An explicit resend waits for its delivery verdict instead of acknowledging a
  * counter reset. Unknown execution never grants permission to send again. */
 async function retryPrototypeDecision(request: NextRequest, taskId: string | null, reviewId: string,
-  ports: PrototypeDeliveryPorts): Promise<void> {
-  if (decidePrototype(request, taskId, { reviewId, retry: true }, ports.world)) {
+  ports: PrototypeDeliveryPorts, expectedProject?: string): Promise<void> {
+  if (decidePrototype(request, taskId, { reviewId, retry: true }, ports.world, expectedProject)) {
     await deliverPrototypeDecision(taskId, reviewId, ports);
     const decision = await withPrototypeState(() => findPrototypeRound(taskId, reviewId)?.decision);
     if (decision?.delivery.state === "uncertain") throw new PrototypeError(

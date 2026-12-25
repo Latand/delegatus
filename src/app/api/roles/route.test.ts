@@ -1,4 +1,5 @@
 import { hasRoleOverrides, loadRoleOverrides } from "@/lib/roles/store";
+import type { RoleMappingAuditEntry } from "@/lib/roles/audit";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -19,6 +20,7 @@ const { GET, PUT } = await import("./route");
 
 type Catalog = { schemaVersion: number; roles: { id: string; promptScaffold: string; promptPreview: string; config: { engine: string; model: string; effort: string }; variants?: Record<string, { engine: string; model: string; effort: string }>; shipped: { config: unknown; promptScaffold?: string; variants?: unknown } }[] };
 const file = path.join(sandbox, "role-presets.json");
+const getRoles = () => GET(new NextRequest("http://127.0.0.1/api/roles"));
 const put = (body: unknown) => PUT(new NextRequest("http://127.0.0.1/api/roles", {
   method: "PUT",
   headers: { host: "127.0.0.1", "content-type": "application/json" },
@@ -31,15 +33,16 @@ test("maintainer picker catalogue choices write the shared row and resolve for l
   const { ENGINE_MODELS } = await import("@/lib/agent/models");
   const { effortScale } = await import("@/lib/agent/efforts");
   const { resolveSpawnRole } = await import("@/lib/roles/registry");
-  const catalog = await (await GET()).json() as Catalog & { launchChoices: { engine: "claude" | "codex"; models: { id: string; efforts: string[] }[] }[] };
-  expect(catalog.launchChoices.map(c => c.engine)).toEqual(["claude", "codex"]);
+  const catalog = await (await getRoles()).json() as Catalog & { launchChoices: { engine: "claude" | "codex" | "antigravity"; models: { id: string; efforts: string[] }[] }[] };
+  expect(catalog.launchChoices.map(c => c.engine)).toEqual(["claude", "codex", "antigravity"]);
   for (const choice of catalog.launchChoices) {
     expect(choice.models.map(m => m.id)).toEqual(ENGINE_MODELS[choice.engine].map(m => m.id));
     for (const model of choice.models) {
       expect(model.efforts).toEqual([...effortScale(choice.engine, model.id)!]);
       for (const effort of model.efforts) {
         const config = { engine: choice.engine, model: model.id, effort };
-        const response = await put({ overrides: { maintainer: { config } } });
+        /* A move onto Antigravity needs the row named; the other engines need nothing. */
+        const response = await put({ overrides: { maintainer: { config } }, ...(choice.engine === "antigravity" ? { confirmAntigravity: ["maintainer"] } : {}) });
         expect(response.status).toBe(200);
         expect((await response.json() as Catalog).roles.find(r => r.id === "maintainer")?.config).toEqual(config);
         expect(resolveSpawnRole({ role: "maintainer" })).toMatchObject({ ok: true, value: { config } });
@@ -60,10 +63,10 @@ test("maintainer picker catalogue choices write the shared row and resolve for l
 });
 
 test("roles route returns all merged role definitions with scaffold previews and shipped runtimes", async () => {
-  const body = await (await GET()).json() as Catalog;
+  const body = await (await getRoles()).json() as Catalog;
   expect(body.schemaVersion).toBe(6);
   expect(body.roles.map((role) => role.id)).toEqual([
-    "orchestrator", "reviewer", "verifier", "builder", "architect",
+    "orchestrator", "legatus", "reviewer", "verifier", "builder", "architect",
     "cleaner", "prod-auditor", "deployer", "merger", "maintainer", "curator", "issue-reporter", "visual-critic",
   ]);
   expect(body.roles.find((role) => role.id === "maintainer")?.config).toEqual({ engine: "codex", model: "gpt-6.1-sol", effort: "medium" });
@@ -90,7 +93,7 @@ test("roles route returns all merged role definitions with scaffold previews and
 test("GET answers the rows a retirement reset, and a write to the row clears it", async () => {
   const from = { engine: "claude" as const, model: "opus", effort: "xhigh" };
   fs.writeFileSync(file, JSON.stringify({ schemaVersion: 1, overrides: {}, retirements: { "2026-09-builder-frontend-opus-xhigh": { at: "2026-09-27T08:00:00.000Z", reset: { row: "builder:frontend", from } } } }));
-  const before = await (await GET()).json() as { resets: unknown[] };
+  const before = await (await getRoles()).json() as { resets: unknown[] };
   expect(before.resets).toEqual([{ id: "2026-09-builder-frontend-opus-xhigh", row: "builder:frontend", from, at: "2026-09-27T08:00:00.000Z" }]);
   const restored = await put({ overrides: { builder: { variants: { frontend: from } } } });
   expect(restored.status).toBe(200);
@@ -128,7 +131,7 @@ test("PUT admits Sonnet 5.5 on the verifier and the size=trivial reviewer", asyn
 
 test("GET marks a malformed registry degraded while showing the shipped catalog", async () => {
   fs.writeFileSync(file, JSON.stringify({ schemaVersion: 99 }));
-  const body = await (await GET()).json() as Catalog & { revision: string; health: { state: string; reason?: string } };
+  const body = await (await getRoles()).json() as Catalog & { revision: string; health: { state: string; reason?: string } };
   expect(body.health).toEqual({ state: "degraded", reason: "preset unavailable" });
   expect(body.revision).toMatch(/^roles-1-/);
   expect(body.roles.find((role) => role.id === "builder")?.variants?.frontend).toEqual({ engine: "claude", model: "claude-sonnet-5-5", effort: "high" });
@@ -161,7 +164,7 @@ test("PUT maps a role and a builder variant, keeps a scaffold override, and answ
 });
 
 test("PUT refuses a stale catalog revision before it writes a newer mapping", async () => {
-  const initial = await (await GET()).json() as Catalog & { revision: string };
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
   const first = await put({
     expectedRevision: initial.revision,
     overrides: { builder: { variants: { frontend: { engine: "claude", model: "sonnet", effort: "high" } } } },
@@ -200,7 +203,7 @@ test("PUT restores a role's shipped prompt text and refuses to set one", async (
     deployer: { promptScaffold: "An install's own deployer text." },
     architect: { promptScaffold: "mine {{mode}}", config: { engine: "claude", model: "fable", effort: "high" } },
   } }));
-  const before = await (await GET()).json() as Catalog;
+  const before = await (await getRoles()).json() as Catalog;
   const deployer = before.roles.find((role) => role.id === "deployer")!;
   expect(deployer.promptScaffold).toBe("An install's own deployer text.");
   expect(deployer.shipped.promptScaffold).not.toBe(deployer.promptScaffold);
@@ -238,4 +241,104 @@ test("role memory caps round trip through the mapping route and invalid writes p
   }
   expect((await update(null)).status).toBe(200);
   expect(loadRoleOverrides().overrides.builder?.config?.agentMemoryMaxBytes).toBeNull();
+});
+
+const auditFile = () => path.join(sandbox, "role-presets-audit.jsonl");
+const auditLines = () => fs.existsSync(auditFile())
+  ? fs.readFileSync(auditFile(), "utf8").trim().split("\n").map((line) => JSON.parse(line) as RoleMappingAuditEntry)
+  : [];
+const AGY = { engine: "antigravity", model: "gemini-4-neon", effort: "high" };
+
+test("PUT appends one audit record for the operator's write with each row's before and after", async () => {
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
+  const shipped = initial.roles.find((role) => role.id === "builder")!.config;
+  const sonnet = { engine: "claude", model: "claude-sonnet-5-5", effort: "high" };
+  const response = await put({ expectedRevision: initial.revision, overrides: { builder: { config: sonnet } } });
+  expect(response.status).toBe(200);
+  const written = await response.json() as { revision: string };
+  expect(auditLines()).toEqual([{
+    at: expect.any(String),
+    actor: { kind: "operator", conversationId: null, role: null, surface: "settings" },
+    clientRequestId: null,
+    revisionBefore: initial.revision,
+    revisionAfter: written.revision,
+    rows: [{ row: "builder", before: shipped, after: sonnet }],
+  }]);
+  /* A refused write leaves no record. */
+  expect((await put({ expectedRevision: initial.revision, overrides: { builder: { config: null } } })).status).toBe(409);
+  expect((await put({ overrides: { reviewer: { config: { engine: "claude", model: "opus", effort: "ultra" } } } })).status).toBe(400);
+  expect(auditLines()).toHaveLength(1);
+});
+
+test("PUT refuses a write whose audit record cannot be stored and leaves the mapping as it was", async () => {
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
+  fs.mkdirSync(auditFile());
+  const refused = await put({ overrides: { builder: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } } });
+  expect(refused.status).toBe(503);
+  expect(await refused.json()).toMatchObject({ code: "role_presets_audit_unavailable" });
+  expect(hasRoleOverrides()).toBe(false);
+  expect((await (await getRoles()).json() as { revision: string }).revision).toBe(initial.revision);
+  fs.rmSync(auditFile(), { recursive: true });
+  expect((await put({ overrides: { builder: { config: { engine: "claude", model: "claude-sonnet-5-5", effort: "high" } } } })).status).toBe(200);
+  expect(auditLines()).toHaveLength(1);
+});
+
+test("PUT refuses a move onto Antigravity that is not confirmed row by row, and stores nothing", async () => {
+  const initial = await (await getRoles()).json() as Catalog & { revision: string };
+  const patch = { overrides: { builder: { config: AGY, variants: { frontend: AGY } } } };
+  const unconfirmed = await put(patch);
+  expect(unconfirmed.status).toBe(428);
+  const body = await unconfirmed.json() as { code: string; rows: string[]; error: string };
+  expect(body).toMatchObject({ code: "antigravity_unconfirmed", rows: ["builder", "builder:frontend"] });
+  expect(body.error).toContain("Antigravity (Gemini)");
+  /* Naming one row, an unrelated row or a non-list confirms nothing. */
+  expect((await put({ ...patch, confirmAntigravity: ["builder"] })).status).toBe(428);
+  expect((await put({ ...patch, confirmAntigravity: ["reviewer"] })).status).toBe(428);
+  expect((await put({ ...patch, confirmAntigravity: "builder" })).status).toBe(400);
+  expect((await put({ ...patch, confirmAntigravity: [7] })).status).toBe(400);
+  expect(hasRoleOverrides()).toBe(false);
+  expect((await (await getRoles()).json() as { revision: string }).revision).toBe(initial.revision);
+  expect(auditLines()).toEqual([]);
+
+  const confirmed = await put({ ...patch, confirmAntigravity: ["builder", "builder:frontend"] });
+  expect(confirmed.status).toBe(200);
+  expect((await confirmed.json() as Catalog).roles.find((role) => role.id === "builder")!.config).toEqual(AGY);
+  expect(auditLines()).toMatchObject([{ antigravityMoves: ["builder", "builder:frontend"] }]);
+});
+
+test("PUT keeps a row that is already on Antigravity changeable and lets it go without a confirmation; Claude and Codex moves need none", async () => {
+  expect((await put({ overrides: { maintainer: { config: AGY } }, confirmAntigravity: ["maintainer"] })).status).toBe(200);
+  expect((await put({ overrides: { maintainer: { config: { ...AGY, effort: "medium" } } } })).status).toBe(200);
+  expect((await put({ overrides: { maintainer: { config: { engine: "claude", model: "opus", effort: "high" } } } })).status).toBe(200);
+  expect((await put({ overrides: { maintainer: { config: { engine: "codex", model: "gpt-6.1-sol", effort: "high" } }, reviewer: { config: { engine: "claude", model: "opus", effort: "high" } } } })).status).toBe(200);
+  expect(auditLines().map((line) => line.antigravityMoves)).toEqual([["maintainer"], undefined, undefined, undefined]);
+});
+
+test("a project's rows are read and written apart from the machine's, with an end date, and cleared", async () => {
+  const get = async (project?: string) => (await GET(new NextRequest(`http://127.0.0.1/api/roles${project ? `?project=${project}` : ""}`))).json() as Promise<Catalog & { project?: string; projectRows?: Record<string, { until: string | null }>; revision: string }>;
+  const config = { engine: "claude", model: "opus", effort: "high" };
+  const builder = (catalog: Catalog) => catalog.roles.find((role) => role.id === "builder")!;
+  const machine = builder(await get()).config;
+  const until = new Date(Date.now() + 86_400_000).toISOString();
+  const written = await put({ project: "atlas", until, overrides: { builder: { config } } });
+  expect(written.status).toBe(200);
+  const answer = await written.json() as Awaited<ReturnType<typeof get>>;
+  expect(answer).toMatchObject({ project: "atlas", projectRows: { builder: { until } } });
+  /* What the row is over is the machine's value, so a screen can say how the project differs. */
+  expect(builder(answer)).toMatchObject({ config, shipped: { config: machine } });
+  expect(builder(await get("atlas")).config).toEqual(config);
+  expect(builder(await get()).config).toEqual(machine);
+  expect(await get()).not.toHaveProperty("projectRows");
+  expect(hasRoleOverrides()).toBe(false);
+  expect(auditLines()).toMatchObject([{ project: "atlas", actor: { kind: "operator" }, rows: [{ row: "builder" }] }]);
+
+  const cleared = await put({ project: "atlas", overrides: { builder: { config: null } } });
+  expect(await cleared.json()).toMatchObject({ projectRows: {} });
+  expect(builder(await get("atlas")).config).toEqual(machine);
+
+  for (const refused of [{ project: "" }, { project: 7 }, { project: "atlas", until: "soon" }, { project: "atlas", until: "2020-01-01T00:00:00.000Z" }, { until }]) {
+    expect((await put({ ...refused, overrides: { builder: { config } } })).status).toBe(400);
+  }
+  expect((await put({ project: "atlas", overrides: { builder: { config: AGY } } })).status).toBe(428);
+  expect(builder(await get("atlas")).config).toEqual(machine);
 });

@@ -42,7 +42,7 @@ export interface HandoffRowInput {
   operationId: string;
   /** Conversation identity, preserved across the handoff. */
   conversationId: string;
-  engine: "claude" | "codex" | "copilot";
+  engine: "claude" | "codex" | "copilot" | "antigravity";
   /** Engine session identity (native generation id). */
   engineSessionId: string;
   kind: HandoffKind;
@@ -439,7 +439,7 @@ export class HandoffQueue {
 export interface HandoffCandidateSnapshot {
   conversations: Record<string, {
     id: string;
-    engine: "claude" | "codex" | "copilot";
+    engine: "claude" | "codex" | "copilot" | "antigravity";
     supersededBy: unknown | null;
     turn: { state: HandoffTurnState };
     generations: Array<{
@@ -463,7 +463,7 @@ export interface HandoffCandidateSnapshot {
 
 const HANDOFF_DELIVERY_STATES = new Set(["held", "assigned", "delivery-uncertain"]);
 
-function sessionEntryKey(engine: "claude" | "codex" | "copilot", sessionId: string): string {
+function sessionEntryKey(engine: "claude" | "codex" | "copilot" | "antigravity", sessionId: string): string {
   return `${engine}:${sessionId}`;
 }
 
@@ -508,8 +508,10 @@ export function collectHandoffCandidates(snapshot: HandoffCandidateSnapshot): Ha
   };
 
   const deliveriesByConversation = new Map<string, HandoffDelivery[]>();
-  const orderedHeld = Object.entries(snapshot.heldDeliveries)
-    .filter(([, held]) => HANDOFF_DELIVERY_STATES.has(held.state))
+  const orderedHeld = Object.keys(snapshot.heldDeliveries).flatMap(id => {
+    const held = snapshot.heldDeliveries[id]!;
+    return HANDOFF_DELIVERY_STATES.has(held.state) ? [[id, held] as const] : [];
+  })
     .sort(([leftId, left], [rightId, right]) =>
       left.createdAt === right.createdAt ? leftId.localeCompare(rightId) : left.createdAt.localeCompare(right.createdAt));
   for (const [deliveryId, held] of orderedHeld) {

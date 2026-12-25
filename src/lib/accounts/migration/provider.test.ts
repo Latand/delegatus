@@ -251,7 +251,8 @@ test.each(["allowed", "revoked", "ownership-error", "cleanup-error"] as const)("
   } finally { registry.close(); fs.rmSync(base, { recursive: true, force: true }); }
 });
 
-test.each(["operator", "profile", "legacy-role"] as const)("Codex published migration skills policy: %s", async (kind) => {
+for (const sandbox of ["full", "restricted"] as const)
+test.each(["operator", "profile", "legacy-role"] as const)(`Codex published migration keeps ${sandbox} access and skills policy: %s`, async (kind) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "migration-skills-"));
   roots.push(base);
   const target = accountRoot("codex", base, "target");
@@ -269,6 +270,9 @@ test.each(["operator", "profile", "legacy-role"] as const)("Codex published migr
     cwd: base, accountId: target.accountId, status: "dead", host: null, claimEpoch: 0, claimOwner: null, pendingAction: null });
   let omitted: boolean | undefined;
   const adopt = spyOn(CodexAppServerHost, "adopt").mockImplementation(async (_id, options) => {
+    expect(options).toMatchObject({ approvalPolicy: "on-request", serviceTier: "default",
+      ...(sandbox === "full" ? { sandbox: "danger-full-access" } : { permissionProfile: "llv-stage", sandbox: "workspace-write" }) });
+    if (sandbox === "full") expect(options.permissionProfile).toBeUndefined();
     omitted = options.omitSkillsInstructions === true;
     throw new Error("captured skills policy");
   });
@@ -281,7 +285,7 @@ test.each(["operator", "profile", "legacy-role"] as const)("Codex published migr
     host: { kind: "codex-app-server", identity: nativeId, epoch: 1, verifiedAt: "2026-11-11T00:00:00.000Z" } } as ProviderReceipt;
   try {
     await expect(provider.publishHost(receipt, { engine: "codex", conversationId: begun.receipt.conversationId,
-      targetAccountId: target.accountId, launchProfile: emptyLaunchProfile({ cwd: base, omitSkillsInstructions: kind === "profile" }) }))
+      targetAccountId: target.accountId, launchProfile: emptyLaunchProfile({ cwd: base, sandbox, permissionMode: "on-request", serviceTier: "default", omitSkillsInstructions: kind === "profile" }) }))
       .rejects.toThrow("captured skills policy");
     expect(omitted).toBe(kind !== "operator");
   } finally { adopt.mockRestore(); registry.close(); }
@@ -952,7 +956,7 @@ test("a second provider instance that republishes a successor discards its pendi
   }
 });
 
-test.each(["codex", "claude"] as const)("a %s migration successor runs in the CPU cell of its conversation's class, and work it cannot contain is refused before it starts", async (engine) => {
+test.each(["codex", "claude"] as const)("a %s migration successor confirms its memory delivery and runs in the conversation's CPU cell", async (engine) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), `llv-provider-${engine}-successor-cpu-`));
   roots.push(base);
   const source = accountRoot(engine, base, "source");
@@ -964,10 +968,12 @@ test.each(["codex", "claude"] as const)("a %s migration successor runs in the CP
     fs.writeFileSync(path.join(target.home, "memories", "memory_summary.md"), "The migration successor is launched with native memories disabled.");
   }
   const { recordLessonRequest, leaveLessons } = await import("@/lib/memory/roleStore");
+  const { deliveredRuleToConversation, memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
   const lessonSource = { project: `successor-rules-${engine}`, pipelineId: `successor-rules-${engine}`, stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_successor_rules" };
   const rule = "Check the current owner before replaying a persisted acknowledgement.";
+  const hash = crypto.createHash("sha256").update(rule).digest("hex");
   recordLessonRequest({ ...lessonSource, at: "2026-10-11T00:00:00.000Z" });
-  leaveLessons({ request: lessonSource, source: lessonSource, lessons: [{ scope: "role", rule, why: "An acknowledgement was replayed with a different owner." }], none: null });
+  const id = leaveLessons({ request: lessonSource, source: lessonSource, lessons: [{ scope: "role", rule, why: "An acknowledgement was replayed with a different owner." }], none: null }).left[0]!.id;
   const fakeHost = {
     setWriterFence() {},
     health: async () => ({ status: "idle", sessionKey: "successor", endpoint: "stdio:successor", pid: process.pid, processStartIdentity: null,
@@ -1023,7 +1029,10 @@ test.each(["codex", "claude"] as const)("a %s migration successor runs in the CP
     __llvStructuredDeliveryController?: { registerActiveHost: ((item: unknown) => Promise<() => Promise<void>>) | null };
   }).__llvStructuredDeliveryController!;
   const originalRegister = controller.registerActiveHost;
-  controller.registerActiveHost = async () => async () => {};
+  controller.registerActiveHost = async () => {
+    expect(deliveredRuleToConversation(publishedConversations.at(-1)!, id, hash)).toBe(true);
+    return async () => {};
+  };
   const warn = spyOn(console, "warn").mockImplementation(() => {});
   try {
     setCpuPortsForTests({ probe: () => ({ kind: "available", systemdVersion: 255 }), cpus: 24, agentSlice: "test-agents.slice", workSlice: "test-agents-work.slice", runner: () => "" });
@@ -1033,11 +1042,11 @@ test.each(["codex", "claude"] as const)("a %s migration successor runs in the CP
       { workload: "work", slice: "test-agents-work.slice", weight: 100, quotaPercent: 300 },
       { workload: "operator", slice: "test-agents.slice", weight: 1000, quotaPercent: null },
     ]);
-    if (engine === "codex") {
-      const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
-      for (const conversationId of publishedConversations.slice(0, 2)) {
-        expect(memoryDeliveries().find(row => row.delivery.conversationId === conversationId)?.delivery.engineMemory).toEqual([]);
-      }
+    for (const conversationId of publishedConversations) {
+      const delivery = memoryDeliveries().find(row => row.delivery.conversationId === conversationId)?.delivery;
+      expect(delivery?.rules).toEqual(expect.arrayContaining([expect.objectContaining({ id, hash })]));
+      expect(deliveredRuleToConversation(conversationId, id, hash)).toBe(true);
+      if (engine === "codex") expect(delivery?.engineMemory).toEqual([]);
     }
     const reason = "the kernel applied no CPU controls to a scope in test-agents.slice; the cpu controller is off on one of its ancestors";
     setCpuPortsForTests({ probe: (): CpuContainment => ({ kind: "missing", reason }), runner: () => "" });
@@ -1512,7 +1521,8 @@ test.each([0, 2, -2])("Codex cross-account successor stages paginated history wi
   expect(continuityPaths).toEqual(receipt.continuityPaths);
 });
 
-test.each([false, true])("Codex successor provider accepts authenticated ChatGPT account responses and standard 0755 roots (delegated=%s)", async (delegated) => {
+for (const [sandbox, expected] of [["full", "danger-full-access"], ["restricted", "workspace-write"], [null, "read-only"]] as const)
+test.each([false, true])(`Codex successor validates ${expected} access on authenticated roots (delegated=%s)`, async (delegated) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provider-codex-"));
   roots.push(base);
   const source = accountRoot("codex", base, "source");
@@ -1549,7 +1559,7 @@ test.each([false, true])("Codex successor provider accepts authenticated ChatGPT
     now: () => "2026-07-10T12:00:00.000Z",
     journalRoot: path.join(base, "provider-journal"),
   });
-  const profile = migrationSuccessorLaunchProfile(emptyLaunchProfile({ omitSkillsInstructions: delegated, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", permissionMode: "never", readOnly: true, title: "Codex", goal: { objective: "Ship", status: "active", tokensUsed: null, timeUsedSeconds: null } }));
+  const profile = migrationSuccessorLaunchProfile(emptyLaunchProfile({ omitSkillsInstructions: delegated, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", sandbox, readOnly: sandbox === null, title: "Codex", goal: { objective: "Ship", status: "active", tokensUsed: null, timeUsedSeconds: null } }));
   const recorded: string[] = [];
   const input = {
     engine: "codex",
@@ -1576,7 +1586,7 @@ test.each([false, true])("Codex successor provider accepts authenticated ChatGPT
   expect(calls).toContain("target:goal");
   expect(threadName as string | null).toBe("migration successor · Ship");
   expect(forkOptions).toEqual(delegated ? { omitSkillsInstructions: true } : {});
-  expect(resumeOptions).toEqual({ ...(delegated ? { omitSkillsInstructions: true } : {}), assertCurrent: expect.any(Function), path: receipt.path, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", approvalPolicy: "never", sandbox: "read-only" });
+  expect(resumeOptions).toEqual({ ...(delegated ? { omitSkillsInstructions: true } : {}), assertCurrent: expect.any(Function), path: receipt.path, cwd: "/repo", model: "gpt-5.6-terra", effort: "high", fast: true, serviceTier: "ultrafast", approvalPolicy: "never", sandbox: expected });
   expect(goalOptions).toEqual({ objective: "Ship", status: "active" });
   await provider.verify(receipt, { engine: "codex", targetAccountId: "target", launchProfile: profile });
   expect(calls.filter((call) => call === "target:read").length).toBeGreaterThanOrEqual(2);

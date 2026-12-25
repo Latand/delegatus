@@ -15,13 +15,11 @@ import type { PresencePayloadV1 } from "@/lib/view/types";
 
 import { AttentionValidationError, readAttentionFile } from "./store";
 import {
-  ATTENTION_ARRIVAL_TIMEOUT_MS,
   answerAttentionRequest,
   attentionForDevice,
   attentionNotices,
   attentionRecordsForSurface,
   autoFollowEligible,
-  awaitAttentionArrival,
   noticeCapableViewOpen,
   raiseAttentionRequest,
   resolveDirectedAttentionDevice,
@@ -494,73 +492,6 @@ test("a directed handoff must name its device", () => {
   expect(() => raise({ directedAt: "" })).toThrow(AttentionValidationError);
 });
 
-test("the arrival wait resolves once the view lands, with the return point already captured", async () => {
-  raise({ directedAt: DEVICE });
-  const landing = setTimeout(() => {
-    answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" });
-  }, 20);
-  try {
-    const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 1_000 });
-
-    expect(outcome.kind).toBe("arrived");
-    if (outcome.kind === "arrived") {
-      expect(outcome.request.state).toBe("following");
-      expect(outcome.request.returnPoints).toEqual([whereIWas]);
-    }
-  } finally {
-    clearTimeout(landing);
-  }
-});
-
-test("an arrival the operator already returned from still counts as the arrival it was", async () => {
-  raise({ directedAt: DEVICE });
-  answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" });
-  answerAttentionRequest("attention_1", { kind: "return", deviceId: DEVICE, via: "control" });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 50 });
-
-  expect(outcome.kind).toBe("arrived");
-  if (outcome.kind === "arrived") expect(outcome.request.state).toBe("returned");
-});
-
-test("a handoff nobody completes is closed as lost within its bound — nothing is left to navigate later", async () => {
-  raise({ directedAt: DEVICE });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 40 });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "HANDOFF_TIMEOUT" });
-  const stored = readAttentionFile().requests[0]!;
-  expect(stored.state).toBe("expired");
-  expect(stored.expiredCause).toBe("lost");
-  /* Closed means closed: a later arrive is refused, so no poll can turn the
-     failure the caller was told into a surprise navigation. */
-  expect(answerAttentionRequest("attention_1", { kind: "arrive", deviceId: DEVICE, returnPoint: whereIWas, resolution: "exact" }).ok).toBe(false);
-});
-
-test("a view that found nowhere to land is an explicit lost target", async () => {
-  raise({ directedAt: DEVICE });
-  answerAttentionRequest("attention_1", { kind: "abandon", deviceId: DEVICE });
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 200 });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "TARGET_LOST" });
-});
-
-test("an aborted wait closes the request rather than leaving it in flight", async () => {
-  raise({ directedAt: DEVICE });
-  const controller = new AbortController();
-  controller.abort();
-
-  const outcome = await awaitAttentionArrival("attention_1", { pollMs: 5, timeoutMs: 5_000, signal: controller.signal });
-
-  expect(outcome).toMatchObject({ kind: "failed", code: "HANDOFF_ABORTED" });
-  expect(readAttentionFile().requests[0]!.state).toBe("expired");
-});
-
-test("the default wait stays far inside the MCP transport's own deadline", () => {
-  expect(ATTENTION_ARRIVAL_TIMEOUT_MS).toBeLessThan(30_000);
-});
-
 /* ── The phone's notices (docs/design/needs-attention.md §6) ─────────────── */
 
 test("only a phone open: a notice-capable view, and no view a handoff could move", () => {
@@ -716,4 +647,24 @@ test("attention surface reads frozen records in store order, caps tasks, and nev
   expect(() => attentionRecordsForSurface({ now: T0, records: {
     pipelines: () => pipelines, tasks: () => { throw new Error("task store unavailable"); },
   } })).toThrow("task store unavailable");
+});
+
+test("a lane that stopped while it was being prepared goes to both surfaces routed to its project's seat, without controller evidence", async () => {
+  const now = new Date();
+  const row = (id: string, project: string) => ({ id, project, task: id, taskIds: [], state: "needs_decision", stateDetail: "state patch row budget exceeded", createdAt: now.toISOString(), closedAt: null,
+    stages: [{ id: "build", kind: "run" }], runs: [], cursor: { stageId: "build", state: "pending" }, srcConversationId: "conversation_seat",
+    provisioningJob: { token: "controller-evidence" } }) as unknown as Pipeline;
+  const rows = deepFreeze([row("lane-seat", "demo"), row("lane-seatless", "other")]);
+  fs.writeFileSync(path.join(sandbox, "orchestrator-seats.json"), JSON.stringify({ schemaVersion: 1, nextSeatEpoch: 2, seats: { demo: { project: "demo", seatEpoch: 1, conversationId: "conversation_seat",
+    path: null, mandate: "Keep the project moving.", state: "active", designatedAt: now.toISOString(), activatedAt: now.toISOString(), intent: { clientRequestId: "seat-demo", mode: "existing", launchId: null, error: null } } }, pending: {}, history: [], revocations: [] }));
+  const pipelineStore = await import("@/lib/pipelines/store");
+  const listed = spyOn(pipelineStore, "loadPipelinesForList").mockReturnValue(rows);
+  try {
+    for (const records of [attentionForDevice(DEVICE, { now }).records, attentionRecordsForSurface({ now }).records]) {
+      const pushed = Object.fromEntries(records!.pipelines.map((pipeline) => [pipeline.id, pipeline]));
+      expect(pushed["lane-seat"]!.attentionRoute).toMatchObject({ owner: "seat", seat: "conversation_seat" });
+      expect(pushed["lane-seatless"]!.attentionRoute).toBeUndefined();
+      expect(JSON.stringify(records)).not.toContain("controller-evidence");
+    }
+  } finally { listed.mockRestore(); }
 });

@@ -8,6 +8,26 @@ import { STATE_OWNER_ENV, underOperatorRoot } from "@/lib/stateOwnership";
 
 import { agentConfigSandboxRoot, withAgentConfigSandbox } from "./agentConfigSandbox";
 
+test("isolating configuration pins shared defaults and preserves explicit package caches", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "package-cache-sandbox-"));
+  try {
+    const env = { NODE_ENV: "test" as const, HOME: path.join(root, "child-home"), XDG_CACHE_HOME: path.join(root, "child-cache") };
+    const xdg = path.join(root, "machine-cache"), local = path.join(root, "machine-local");
+    const source = { NODE_ENV: env.NODE_ENV, HOME: root, TMPDIR: root, XDG_CACHE_HOME: xdg, LOCALAPPDATA: local };
+    const caches = { BUN_INSTALL_CACHE_DIR: path.join(root, "bun"), UV_CACHE_DIR: path.join(root, "uv"), PIP_CACHE_DIR: path.join(root, "pip") };
+    expect(withAgentConfigSandbox({ ...env }, { ...source, ...caches })).toMatchObject(caches);
+    const unpinned = withAgentConfigSandbox({ ...env }, source);
+    expect(unpinned).toMatchObject({
+      BUN_INSTALL_CACHE_DIR: path.join(xdg, ".bun", "install", "cache"),
+      UV_CACHE_DIR: process.platform === "win32" ? path.join(local, "uv", "cache") : path.join(xdg, "uv"),
+      PIP_CACHE_DIR: process.platform === "win32" ? path.join(local, "pip", "Cache") : path.join(xdg, "pip"),
+      GOMODCACHE: path.join(root, "go", "pkg", "mod"),
+    });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 /* The spawn boundary's half of #1905. The hosts' own suites assert the child
    command carries this; these cases pin what "isolated" means. */
 
@@ -22,6 +42,9 @@ test("a spawned agent's environment carries its own config and state root", () =
     XDG_CONFIG_HOME: path.join(home, ".config"),
     LLV_STATE_DIR: path.join(home, ".config", "agent-log-viewer", "state"),
     TMPDIR: "/scratch/tmp",
+    BUN_INSTALL_CACHE_DIR: "/shared/bun",
+    UV_CACHE_DIR: "/shared/uv",
+    GOMODCACHE: "/shared/go-mod",
     [STATE_OWNER_ENV]: "viewer",
     [QUIET_DIAGNOSTICS_ENV]: "1",
     [pluginKey]: "private-fixture",
@@ -38,6 +61,7 @@ test("a spawned agent's environment carries its own config and state root", () =
   expect(env[pluginKey]).toBeUndefined();
   /* `gh` read its configuration out of XDG_CONFIG_HOME, so it is pinned. */
   expect(env.GH_CONFIG_DIR).toBe(path.join(home, ".config", "gh"));
+  expect(env).toMatchObject({ BUN_INSTALL_CACHE_DIR: "/shared/bun", UV_CACHE_DIR: "/shared/uv", GOMODCACHE: "/shared/go-mod" });
   fs.rmSync(home, { recursive: true, force: true });
 });
 

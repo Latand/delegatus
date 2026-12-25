@@ -103,6 +103,9 @@ code="${response##*$'\n'}"
 json="${response%$'\n'*}"
 if [ "$code" != "202" ] && [ "$code" != "409" ]; then
   echo "deployment request failed (HTTP $code): $json" >&2
+  if [[ ( "$code" == "401" || "$code" == "403" ) && -n "${LLV_SPAWN_CAPABILITY:-}" ]]; then
+    echo "Inside a Delegatus launch, a granted deployer requests deployment with deploy_exact_sha. See AGENTS.md." >&2
+  fi
   exit 1
 fi
 if ! deployment_id="$(bun -e '

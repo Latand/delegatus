@@ -149,6 +149,12 @@ export const MEMBER_REQUIRED_CODE = "member_required";
 
 /* ---- the seam ------------------------------------------------------------- */
 
+/** The first thing that keeps a browser from confirming an owner-only Telegram
+    action, in the order it is checked. `"unverified"` is a refusal that names no
+    step: no live member session, or a store that could not be read. */
+export const OWNER_TELEGRAM_GAPS = ["team", "owner", "pairing", "telegram_link", "telegram_account", "telegram_session"] as const;
+export type OwnerTelegramGap = (typeof OWNER_TELEGRAM_GAPS)[number];
+
 type RequestHeaders = { headers: Headers; cookies: { get(name: string): { value: string } | undefined } };
 
 export interface SubjectAuthorshipView {
@@ -333,12 +339,20 @@ export type WorkspacesView =
   | { mode: "solo" }
   | {
     mode: "team";
+    /** Whose answer this is. The browser compares a saved board with this
+        member and the lists below, taken from this one answer, and refuses an
+        answer that names nobody. */
+    reader?: { id: string; role: MemberRole };
     /** Only the owner creates, renames and deletes workspaces. */
     canManage: boolean;
     /** Workspaces this person may invite into and manage membership in. */
     managedWorkspaceIds?: string[];
     /** Sorted by name in the installation's locale. */
     workspaces: Workspace[];
+    /** A mark of every project this person reads, known unassigned ones a
+        manager reaches included. The browser keeps a saved board only while
+        this and the lists above are what they were when it was saved. */
+    reach?: string;
     /** Only with `?catalog=1`: every project the installation knows. */
     catalog?: { ready: boolean; projects: WorkspaceCatalogProject[] };
   };

@@ -2,12 +2,14 @@ import { accountIdFromPath } from "@/lib/accounts/badge";
 import { activeCardMigration } from "@/lib/accounts/migration";
 import { fileAgentActivity } from "@/lib/lifecycle/agentActivity";
 import type { TFunction } from "@/lib/i18n";
+import { cloudConversationPath, isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
 
-import { attentionId, heldStuckDelivery, stalledAttention } from "../attention";
+import { heldStuckDelivery } from "../attention";
+import { mobileRowState } from "./mobileBoardModel";
 import { latestAttempt, stageChipState, type StageChipState } from "../pipelines/pipelineModel";
-import { clockDuration, turnIsRunning, turnLeftOpen } from "../turnDuration";
+import { clockDuration } from "../turnDuration";
 import { fmtAge } from "../utils";
 import { workingSince } from "../workingSince";
 
@@ -20,7 +22,7 @@ import { workingSince } from "../workingSince";
  * lands — the board's rows. The order is the design's, and it is the order the
  * operator reads it in:
  *
- *   offline > killed > stalled > limit > held > waiting > working > returned > done
+ *   offline > killed > waiting > stalled > limit > held > working > returned > done
  *
  * `offline` is screen-level (the runtime lost the host), so it is passed in
  * rather than read off the entry: every conversation on an offline phone shows
@@ -32,15 +34,17 @@ import { workingSince } from "../workingSince";
  * `killed` is the process state read together with the turn the host left
  * behind (#1487): a host that died mid-turn is killed; a host stopped after
  * its turn settled — the ordinary end of every finished stage — reads as the
- * finished conversation it is, in the neutral tone.
+ * finished conversation it is. Both take the neutral tone: an agent that has
+ * stopped is an outcome, never a fault, and a message brings it back by itself
+ * (operator, 2026-12-01). The word «stopped» tells the two apart.
  */
 export type ChatStateKey =
   | "offline"
   | "killed"
+  | "waiting"
   | "stalled"
   | "limit"
   | "held"
-  | "waiting"
   | "working"
   | "returned"
   | "done";
@@ -49,10 +53,10 @@ export type ChatStateKey =
 export const CHAT_STATE_PRECEDENCE: readonly ChatStateKey[] = [
   "offline",
   "killed",
+  "waiting",
   "stalled",
   "limit",
   "held",
-  "waiting",
   "working",
   "returned",
   "done",
@@ -65,7 +69,7 @@ export type ChatTone = "danger" | "warning" | "success" | "accent" | "neutral";
 
 const TONES: Record<ChatStateKey, ChatTone> = {
   offline: "neutral",
-  killed: "danger",
+  killed: "neutral",
   stalled: "danger",
   limit: "warning",
   held: "warning",
@@ -99,6 +103,8 @@ export interface ChatStateOptions {
   nowMs?: number;
   /** A decision form of this project is open and the seat's own turn is over: what would read «done» reads «waiting». Working, limit and the rest keep their words. */
   decisionWaiting?: boolean;
+  /** The seat is hosted and idle between turns with no form open: its finished turn reads «waiting», quietly. */
+  seatWaiting?: boolean;
 }
 
 /** How many deliveries the account-switch fence is holding for this card. */
@@ -128,24 +134,14 @@ export function heldMessages(file: FileEntry, nowMs: number = Date.now()): numbe
   return file.stuckDelivery && heldStuckDelivery(file, nowMs / 1000) !== null ? 1 : null;
 }
 
-/** The one state of a conversation. */
-export function chatState(file: FileEntry, { offline = false, nowMs = Date.now(), decisionWaiting = false }: ChatStateOptions = {}): ChatStateKey {
+/**
+ * The one state of a conversation: the board row's own (`mobileRowState`), so
+ * the phone's bar, the switcher and the menu name a conversation the way the
+ * desktop's header, tile and rail do. Only «offline» is the screen's.
+ */
+export function chatState(file: FileEntry, { offline = false, nowMs = Date.now(), decisionWaiting = false, seatWaiting = false }: ChatStateOptions = {}): ChatStateKey {
   if (offline) return "offline";
-  if (file.proc === "killed" && turnLeftOpen(file)) return "killed";
-  /* Stalled keeps the queue's own TTL judgement: a permission prompt from two
-     days ago is dead context, not a conversation holding the line. It no
-     longer raises needs-you, so the header reads the rule itself. */
-  if (stalledAttention(file, nowMs / 1000)) return "stalled";
-  if (file.rateLimit) return "limit";
-  if (heldMessages(file, nowMs) !== null) return "held";
-  if (file.pendingQuestion || file.waitingInput || file.bridgeAsk) return "waiting";
-  /* A dead host runs nothing, whatever freshness the transcript still carries. */
-  if (file.proc !== "killed" && turnIsRunning(file)) return "working";
-  /* A conversation that finished its turn and is waiting on the operator is
-     the queue's business; the attention id is what says so. */
-  if (attentionId(file, nowMs / 1000) !== null) return "waiting";
-  if (file.parent !== null && file.activity === "recent" && file.proc !== "running") return decisionWaiting ? "waiting" : "returned";
-  return decisionWaiting ? "waiting" : "done";
+  return mobileRowState(file, nowMs / 1000, { decisionWaiting, seatWaiting }).key;
 }
 
 export interface ChatStateBits {
@@ -183,17 +179,22 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
   const key = chatState(file, { ...options, nowMs });
   const tone = TONES[key];
   const age = fmtAge(file.mtime);
+  /* With no age to tell, the phrase ends at its word: no separator before nothing. */
+  const aged = (message: "mobile2.chat.stateKilledAge" | "mobile2.chat.stateStalled" | "mobile2.chat.stateWaiting" | "mobile2.chat.stateQuestion" | "mobile2.chat.stateReturned" | "mobile2.chat.stateDone") => {
+    const phrase = t(message, { age });
+    return age ? phrase : phrase.replace(/\s*·\s*$/u, "");
+  };
   switch (key) {
     case "offline":
       return { key, tone, phrase: t("mobile2.chat.stateOffline"), badge: null };
     case "killed":
-      return { key, tone, phrase: t("mobile2.chat.stateKilledAge", { age }), badge: null };
+      return { key, tone, phrase: aged("mobile2.chat.stateKilledAge"), badge: null };
     case "stalled": {
       if (file.agentActivity) {
         const minutes = Math.floor((fileAgentActivity(file, nowMs).idleForMs ?? 0) / 60_000);
         return { key, tone, phrase: `${t("cardStatus.idle")} ${t("cardStatus.idleMinutes", { n: minutes })}`, badge: t("mobile2.chat.badgeStalled") };
       }
-      return { key, tone, phrase: t("mobile2.chat.stateStalled", { age }), badge: t("mobile2.chat.badgeStalled") };
+      return { key, tone, phrase: aged("mobile2.chat.stateStalled"), badge: t("mobile2.chat.badgeStalled") };
     }
     case "limit": {
       const reset = limitReset(file);
@@ -209,10 +210,15 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
       return { key, tone, phrase: t("mobile2.chat.stateHeldQueued", { count: heldMessages(file, nowMs) ?? 1 }), badge: null };
     case "waiting": {
       const question = Boolean(file.pendingQuestion || file.waitingInput || file.bridgeAsk);
+      /* An idle seat with no form open asks nothing: its word is «waiting»,
+         with no «needs you» chip beside it. */
+      if (mobileRowState(file, nowMs / 1000, { decisionWaiting: options.decisionWaiting, seatWaiting: options.seatWaiting }).badge === null) {
+        return { key, tone: "neutral", phrase: aged("mobile2.chat.stateWaiting"), badge: null };
+      }
       return {
         key,
         tone,
-        phrase: question ? t("mobile2.chat.stateQuestion", { age }) : t("mobile2.chat.stateWaiting", { age }),
+        phrase: aged(question ? "mobile2.chat.stateQuestion" : "mobile2.chat.stateWaiting"),
         badge: question ? t("mobile2.chat.badgeQuestion") : t("mobile2.chat.badgeWaiting"),
       };
     }
@@ -224,9 +230,9 @@ export function chatStateBits(t: TFunction, file: FileEntry, options: ChatStateO
       return { key, tone, phrase: elapsed === null ? t("mobile2.chat.stateWorking") : t("mobile2.chat.stateWorkingFor", { elapsed }), badge: null };
     }
     case "returned":
-      return { key, tone, phrase: t("mobile2.chat.stateReturned", { age }), badge: null };
+      return { key, tone, phrase: aged("mobile2.chat.stateReturned"), badge: null };
     default:
-      return { key, tone, phrase: t("mobile2.chat.stateDone", { age }), badge: null };
+      return { key, tone, phrase: aged("mobile2.chat.stateDone"), badge: null };
   }
 }
 
@@ -252,6 +258,8 @@ export function stagePosition(pipelines: readonly Pipeline[], path: string | nul
   for (const pipeline of pipelines) {
     if (pipeline.state === "closed") continue;
     const index = pipeline.stages.findIndex((stage) => {
+      /* A cloud conversation names its own attempt, an earlier one too. */
+      if (isCloudConversationPath(path)) return (pipeline.runs.find((run) => run.stageId === stage.id)?.attempts ?? []).some((entry) => cloudConversationPath(pipeline.id, stage.id, entry.n) === path);
       const attempt = latestAttempt(pipeline, stage.id);
       if (!attempt) return false;
       if (path && attempt.agentPath === path) return true;

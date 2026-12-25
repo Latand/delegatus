@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, mock, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,6 +7,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { flushSync } from "react-dom";
 
 import { viewBus, type ViewSlice } from "@/hooks/viewPresenceBus";
+import * as audioApp from "@/lib/audio/app";
+import type { CueRequest } from "@/lib/audio/cues";
 import { closeAgentRegistryForTests } from "@/lib/agent/registry";
 import { answerAttentionRequest, attentionForDevice, attentionRecordsForSurface, raiseAttentionRequest } from "@/lib/attention/service";
 import { mutateAttention, readAttentionFile } from "@/lib/attention/store";
@@ -21,7 +23,6 @@ import { buildPipeline, savePipelines } from "@/lib/pipelines/store";
 import { resetFilesClientCacheForTests, useFiles } from "@/hooks/useFiles";
 
 import { AttentionHost, resetHandoffTransactionsForTest } from "./AttentionHost";
-import { ARRIVAL_PULSE_ATTRIBUTE, cancelArrivalPulse } from "./arrivalPulse";
 import { createFocusHandoffBus, type BoardFocusController } from "./focusHandoffBus";
 import { claimHandoff, readHandoffClaim } from "./handoffClaim";
 import { setLeftShellInset } from "../shellLayout";
@@ -36,6 +37,12 @@ import type { FocusObservation } from "./navigate";
  * acceptance that moved nothing. A test that mocked the record would have passed
  * against the broken build.
  */
+
+/* The notification an agent's request rings, seen as the cue it asks for. */
+const rung: CueRequest[] = [];
+const realAudio = { ...audioApp };
+mock.module("@/lib/audio/app", () => ({ ...realAudio, playCue: (request: CueRequest) => { rung.push(request); return "played"; } }));
+afterAll(() => { mock.module("@/lib/audio/app", () => realAudio); });
 
 const dom = new Window({ url: "http://localhost/" });
 const G = globalThis as Record<string, unknown>;
@@ -77,6 +84,7 @@ beforeEach(() => {
   roots = [];
   visibility = "visible";
   unreachable = new Set<string>();
+  rung.length = 0;
   /* The return-project memory lives here and is keyed by request id, which the
      tests reuse; a leak between them would hide the case where it is empty. */
   dom.localStorage.clear();
@@ -94,7 +102,6 @@ beforeEach(() => {
   viewBus.reportSlice(WHERE_I_WAS);
 });
 afterEach(async () => {
-  cancelArrivalPulse();
   for (const root of roots) flushSync(() => root.unmount());
   roots = [];
   setLeftShellInset(0);
@@ -185,7 +192,7 @@ function memoryStorage(): Pick<Storage, "getItem" | "setItem" | "removeItem"> {
 }
 let tabClaims = memoryStorage();
 
-function board(rects: Record<string, FocusRect>, project = "demo", pulseSelectors?: Record<string, string>) {
+function board(rects: Record<string, FocusRect>, project = "demo") {
   const bus = createFocusHandoffBus();
   const log: BoardLog = { moved: [], restored: [] };
   const opened: string[] = [];
@@ -205,9 +212,6 @@ function board(rects: Record<string, FocusRect>, project = "demo", pulseSelector
       boardRevision: 9,
       rectFor: (key) => rects[key] ?? null,
       named: [{ key: ANCHOR, label: "Reviewer — login fix", rect: LIVE_RECT }],
-      /* What this board says it DREW the anchor as — the arrival pulse's
-         target. A board that answers none marks nothing. */
-      ...(pulseSelectors ? { pulseSelectorFor: (key: string) => pulseSelectors[key] ?? null } : {}),
     },
     moveTo: ({ rect }) => {
       log.moved.push(rect);
@@ -236,11 +240,12 @@ function board(rects: Record<string, FocusRect>, project = "demo", pulseSelector
 
 function raise(rect: FocusRect = RAISED_RECT) {
   return raiseAttentionRequest({
-    origin: "root-agent",
+    origin: "operator",
     target: { kind: "conversation", path: ANCHOR },
     frameAtCreation: { project: "demo", rect, boardRevision: 4 },
     intent: "show",
     reason: "The reviewer finished with request-changes.",
+    offeredTo: [DEVICE],
   }, { now, id: "attention_1" }).request;
 }
 
@@ -281,11 +286,12 @@ async function poll() {
 /** Raise a second, genuinely distinct focus event. */
 function raiseSecond(rect: FocusRect = RAISED_RECT) {
   return raiseAttentionRequest({
-    origin: "root-agent",
+    origin: "operator",
     target: { kind: "conversation", path: ANCHOR },
     frameAtCreation: { project: "demo", rect, boardRevision: 4 },
     intent: "show",
     reason: "The reviewer answered again.",
+    offeredTo: [DEVICE],
   }, { now, id: "attention_2" }).request;
 }
 
@@ -303,7 +309,7 @@ function mountMobile(bus: ReturnType<typeof board>["bus"], fetchFn: typeof fetch
 
 test("an explicit focus event moves the desktop view immediately, with no prompt and no menu", async () => {
   raise();
-  expect(record().state).toBe("pending");
+  expect(record().state).toBe("accepted");
   const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
 
   mount(bus);
@@ -313,9 +319,8 @@ test("an explicit focus event moves the desktop view immediately, with no prompt
      to agree to. */
   expect(log.moved).toEqual([LIVE_RECT]);
   expect(record().state).toBe("following");
-  /* And the record says what it was: the desktop followed on its own. Calling
-     this the operator's own act would tell the agent they chose to come. */
-  expect(record().acceptedVia).toBe("auto-follow");
+  /* And the record says whose act it was. */
+  expect(record().acceptedVia).toBe("operator");
 });
 
 test("the whole confirmation panel is gone: no accept, preview, decline, message or pop-out control renders", async () => {
@@ -370,14 +375,15 @@ test("a replayed, idempotent retry of the same focus event does not move the vie
   await settle();
   expect(log.moved).toHaveLength(1);
 
-  /* The agent retries with the same clientRequestId, so the same request id
-     comes back down the poll. Same event, already applied. */
+  /* A retry with the same clientRequestId brings the same request id back down
+     the poll. Same event, already applied. */
   raiseAttentionRequest({
-    origin: "root-agent",
+    origin: "operator",
     target: { kind: "conversation", path: ANCHOR },
     frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
     intent: "show",
     reason: "The reviewer finished with request-changes.",
+    offeredTo: [DEVICE],
   }, { now, id: "attention_1" });
   await poll();
   await poll();
@@ -514,13 +520,13 @@ test("mobile never moves its board, renders nothing, and leaves the request for 
   expect(dom.document.body.textContent).toBe("");
   expect(one("[data-testid='focus-return-chip']")).toBeNull();
   /* Still waiting for a surface that can actually go there. */
-  expect(record().state).toBe("pending");
-  expect(record().offeredTo).toEqual([]);
+  expect(record().state).toBe("accepted");
+  expect(record().returnPoints).toEqual([]);
 });
 
 test("a hidden desktop surface moves nothing and reports nothing, and the request expires unseen", async () => {
   visibility = "hidden";
-  raise();
+  raiseNotice();
   const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
 
   mount(bus);
@@ -666,7 +672,7 @@ test("a conversation the board is not showing is asked for, followed once, and r
     the unread frame every tool-raised request carries. */
 function raiseDirected(rect: FocusRect = RAISED_RECT, id = "attention_1") {
   return raiseAttentionRequest({
-    origin: "root-agent",
+    origin: "operator",
     target: { kind: "conversation", path: ANCHOR },
     frameAtCreation: { project: "demo", rect, boardRevision: 4 },
     intent: "show",
@@ -702,11 +708,10 @@ test("a directed request moves the real board without one offer or accept POST",
   /* The camera physically moved to the target's live rect... */
   expect(log.moved).toEqual([LIVE_RECT]);
   /* ...and the ONLY thing this device ever said to the record is the arrival:
-     no offer, no accept, no confirmation of any kind. The MCP call blocked on
-     exactly this transition, so this is the moment its success becomes true. */
+     no offer, no accept, no confirmation of any kind. */
   expect(posted).toEqual(["arrive"]);
   expect(record().state).toBe("following");
-  expect(record().acceptedVia).toBe("auto-follow");
+  expect(record().acceptedVia).toBe("operator");
   /* The pre-move viewport is on the record, captured before anything moved. */
   expect(record().returnPoints).toHaveLength(1);
   expect(record().returnPoints[0]).toMatchObject({
@@ -805,7 +810,7 @@ test("an arrival the network swallowed is retried with the pre-move viewport, an
 
 function raiseDirectedAtSession(sessionId: string, id = "attention_1") {
   return raiseAttentionRequest({
-    origin: "root-agent",
+    origin: "operator",
     target: { kind: "conversation", path: ANCHOR },
     frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
     intent: "show",
@@ -1173,7 +1178,7 @@ test("arrival text is escaped and a closed following record clears it", async ()
   arrivalClock();
   const reason = '<img src=x onerror="alert(1)"> & reviewer ready';
   raiseAttentionRequest({
-    origin: "root-agent", target: { kind: "conversation", path: ANCHOR },
+    origin: "operator", target: { kind: "conversation", path: ANCHOR },
     frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
     intent: "show", reason, directedAt: DEVICE,
   }, { now, id: "attention_1" });
@@ -1204,76 +1209,6 @@ test("a desktop landing awaiting confirmation cannot announce after a mobile rou
   expect(record().state).toBe("following");
   expect(strip() === null).toBe(true);
   expect(clock.callbacks).toHaveLength(0);
-});
-
-/* ── Where the view was taken (#1836 item 4) ──────────────────────────────── */
-
-/** The card the board draws for the request's anchor, in the page. */
-function landedCard(): HTMLElement {
-  const card = dom.document.createElement("div");
-  card.className = "card";
-  card.setAttribute("data-id", "task:landed");
-  dom.document.body.appendChild(card);
-  return card as unknown as HTMLElement;
-}
-
-const CARD_SELECTOR = '.card[data-id="task:landed"]';
-
-test("an arrival marks the card it landed on, and the mark takes itself off", async () => {
-  const clock = arrivalClock(30);
-  const card = landedCard();
-  const { bus } = board({ [ANCHOR]: LIVE_RECT }, "demo", { [ANCHOR]: CARD_SELECTOR });
-  raise();
-  mount(bus, { pulseMs: 30 });
-  await settle();
-
-  /* The handoff landed, so the operator is looking somewhere new — and the
-     card says which one it is. */
-  expect(record().state).toBe("following");
-  /* `lift` rather than `on`: this card is in normal flow, so the mark may give
-     it the paint order without moving it. */
-  expect(card.getAttribute(ARRIVAL_PULSE_ATTRIBUTE)).toBe("lift");
-
-  await clock.advance(29);
-  expect(card.getAttribute(ARRIVAL_PULSE_ATTRIBUTE)).toBe("lift");
-  await clock.advance(1);
-
-  /* Temporarily, the operator said: nothing was clicked and it is gone. */
-  expect(card.getAttribute(ARRIVAL_PULSE_ATTRIBUTE)).toBeNull();
-});
-
-test("a move the operator made themselves marks nothing", async () => {
-  const card = landedCard();
-  const { bus } = board({ [ANCHOR]: LIVE_RECT }, "demo", { [ANCHOR]: CARD_SELECTOR });
-  raiseAttentionRequest({
-    origin: "operator",
-    target: { kind: "conversation", path: ANCHOR },
-    frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
-    intent: "show",
-    reason: "Take me to the reviewer.",
-    offeredTo: [DEVICE],
-  }, { now, id: "attention_1" });
-  mount(bus, { pulseMs: 30 });
-  await settle();
-
-  expect(record().state).toBe("following");
-  expect(card.getAttribute(ARRIVAL_PULSE_ATTRIBUTE)).toBeNull();
-});
-
-test("Return takes the mark off with it", async () => {
-  const card = landedCard();
-  const { bus } = board({ [ANCHOR]: LIVE_RECT }, "demo", { [ANCHOR]: CARD_SELECTOR });
-  raise();
-  mount(bus, { pulseMs: 100_000 });
-  await settle();
-  /* `lift` rather than `on`: this card is in normal flow, so the mark may give
-     it the paint order without moving it. */
-  expect(card.getAttribute(ARRIVAL_PULSE_ATTRIBUTE)).toBe("lift");
-
-  click(one("[data-testid='attention-return']")!);
-  await settle();
-
-  expect(card.getAttribute(ARRIVAL_PULSE_ATTRIBUTE)).toBeNull();
 });
 
 test("a lane the read pushed and the server then dropped leaves the board and says why", async () => {
@@ -1360,12 +1295,190 @@ test("the phone board draws a lane the server just admitted, and still answers n
   expect(calls.some((call) => call.posted)).toBe(false);
   expect(calls.some((call) => call.url.includes("deviceId="))).toBe(false);
   expect(log.moved).toEqual([]);
-  expect(record().state).toBe("pending");
-  expect(record().offeredTo).toEqual([]);
+  expect(record().state).toBe("accepted");
+  expect(record().returnPoints).toEqual([]);
 
   /* A lane the phone drew and the server then dropped goes away there too. */
   savePipelines([]);
   await poll();
   expect(seen.at(-1)).toEqual([]);
   resetFilesClientCacheForTests();
+});
+
+/* ── An agent's request moves nothing, whatever the view has open ─────────── */
+
+const inProject = (project: string | null) => viewBus.reportContext({ project, board: { renderedRevision: null, durableRevision: null, sync: "unavailable" } });
+
+/** An agent's request, as the tool raises it: a notice no view is directed at. */
+function raiseNotice(id = "attention_1") {
+  return raiseAttentionRequest({
+    origin: "root-agent",
+    target: { kind: "conversation", path: ANCHOR },
+    frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
+    intent: "show",
+    reason: "The reviewer finished with request-changes.",
+    offeredTo: [],
+    delivery: "notice",
+  }, { now, id }).request;
+}
+
+/** An agent's request an earlier release directed at this device. */
+function raiseDirectedByAgent() {
+  return raiseAttentionRequest({
+    origin: "root-agent",
+    target: { kind: "conversation", path: ANCHOR },
+    frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
+    intent: "show",
+    reason: "The reviewer finished with request-changes.",
+    directedAt: DEVICE,
+  }, { now, id: "attention_1" }).request;
+}
+
+/** The project the target is in, another one, and a screen with none (the overview, Legatus). */
+const OPEN: (string | null)[] = ["demo", "other-project", null];
+
+/** What the operator is in the middle of: a draft with the caret inside it. */
+function typing() {
+  const draft = dom.document.createElement("textarea");
+  dom.document.body.appendChild(draft);
+  draft.value = "half a sentence being dictated";
+  draft.focus();
+  draft.setSelectionRange(5, 5);
+  return draft;
+}
+
+const ringsFor = (id: string) => rung.filter((request) => request.eventId === `attention:${id}`);
+
+test.each(OPEN)("an agent's request directed at a view with %p open moves nothing: draft, caret and view stay, and the notification names the card", async (project) => {
+  inProject(project);
+  raiseDirectedByAgent();
+  const draft = typing();
+  const { bus, log, opened, placed } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus);
+  await settle();
+
+  expect(log.moved).toEqual([]);
+  expect(opened).toEqual([]);
+  expect(placed).toEqual([]);
+  expect(draft.value).toBe("half a sentence being dictated");
+  expect(dom.document.activeElement).toBe(draft);
+  expect(draft.selectionStart).toBe(5);
+  expect(viewBus.getSlice().focusedPath).toBe("/tmp/what-i-was-reading.jsonl");
+  expect(one("[data-testid='focus-return-chip']")).toBeNull();
+
+  /* The record is a notice again: no device directed. */
+  expect(record()).toMatchObject({ state: "pending", delivery: "notice", offeredTo: [], returnPoints: [] });
+  expect(record().acknowledgedBy).toBeUndefined();
+  expect(readHandoffClaim(tabClaims, "attention_1")).toBeNull();
+
+  /* The existing notification, once, and a click on it goes to the card. */
+  const rings = ringsFor("attention_1");
+  expect(rings.length).toBeGreaterThan(0);
+  expect(new Set(rings.map((request) => request.cue))).toEqual(new Set(["your-move"]));
+  expect(rings[0]!.caption).toMatchObject({ what: "attention", target: { kind: "conversation", path: ANCHOR } });
+
+  /* However many heartbeats follow, nothing ever moves it. */
+  for (let i = 0; i < 5; i += 1) await poll();
+  expect(log.moved).toEqual([]);
+  expect(record().state).toBe("pending");
+});
+
+test.each(OPEN)("a notice found by a view with %p open is rung and never offered, accepted, moved or scrolled", async (project) => {
+  inProject(project);
+  raiseNotice();
+  const draft = typing();
+  const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus);
+  await settle();
+  for (let i = 0; i < 4; i += 1) await poll();
+
+  expect(log.moved).toEqual([]);
+  expect(record()).toMatchObject({ state: "pending", offeredTo: [] });
+  expect(draft.value).toBe("half a sentence being dictated");
+  expect(dom.document.activeElement).toBe(draft);
+  const rings = ringsFor("attention_1");
+  expect(rings.length).toBeGreaterThan(0);
+  expect(rings.every((request) => (request.caption as { target: { kind: string } }).target.kind === "conversation")).toBe(true);
+});
+
+test("an agent's request an earlier release had offered here is not accepted", async () => {
+  raiseNotice();
+  answerAttentionRequest("attention_1", { kind: "offer", deviceId: DEVICE }, { now });
+  inProject("demo");
+  const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus);
+  await settle();
+
+  expect(log.moved).toEqual([]);
+  expect(record().state).toBe("offered");
+  expect(ringsFor("attention_1").length).toBeGreaterThan(0);
+});
+
+test("the operator's own command moves them wherever they are", async () => {
+  inProject("other-project");
+  raiseAttentionRequest({
+    origin: "operator",
+    target: { kind: "conversation", path: ANCHOR },
+    frameAtCreation: { project: "demo", rect: RAISED_RECT, boardRevision: 4 },
+    intent: "show",
+    reason: "Show me the reviewer.",
+    offeredTo: [DEVICE],
+  }, { now, id: "attention_1" });
+  const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus);
+  await settle();
+
+  expect(log.moved).toEqual([LIVE_RECT]);
+  expect(record().state).toBe("following");
+});
+
+/** The transport, with a hook that runs when an event of one kind is POSTed. */
+function transportOn(kind: string, before: (attempt: number) => "fail" | void) {
+  const inner = transport();
+  let attempt = 0;
+  return (async (url: string, init?: { body?: string }) => {
+    if (init?.body && (JSON.parse(init.body) as { kind: string }).kind === kind) {
+      attempt += 1;
+      if (before(attempt) === "fail") throw new TypeError("network down");
+    }
+    return inner(url as never, init as never);
+  }) as unknown as typeof fetch;
+}
+
+test("a stand-down the network swallowed is retried on the next poll, and the call is not left to expire as lost", async () => {
+  inProject("other-project");
+  raiseDirectedByAgent();
+  const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus, { fetchFn: transportOn("stand-down", (attempt) => (attempt === 1 ? "fail" : undefined)) });
+  await settle();
+
+  /* The first stand-down never reached the record. */
+  expect(record()).toMatchObject({ state: "accepted", acknowledgedBy: DEVICE });
+
+  await poll();
+  expect(log.moved).toEqual([]);
+  expect(record()).toMatchObject({ state: "pending", delivery: "notice", offeredTo: [], returnPoints: [] });
+  expect(record().acknowledgedBy).toBeUndefined();
+});
+
+test("a stand-down the server refused is not retried", async () => {
+  inProject("other-project");
+  raiseDirectedByAgent();
+  let attempts = 0;
+  const inner = transport();
+  const refusing = (async (url: string, init?: { body?: string }) => {
+    if (init?.body && (JSON.parse(init.body) as { kind: string }).kind === "stand-down") {
+      attempts += 1;
+      return { ok: false, status: 409, json: async () => ({ error: "ILLEGAL_TRANSITION", state: "accepted" }) };
+    }
+    return inner(url as never, init as never);
+  }) as unknown as typeof fetch;
+  const { bus, log } = board({ [ANCHOR]: LIVE_RECT });
+  mount(bus, { fetchFn: refusing });
+  await settle();
+  await poll();
+  await poll();
+
+  expect(attempts).toBe(1);
+  expect(log.moved).toEqual([]);
 });

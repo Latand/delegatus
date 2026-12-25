@@ -28,6 +28,10 @@ export interface NativeTurn {
   modelReady?: boolean;
   ancestry?: string[];
 }
+
+export function hostMemoryTurn(localRef: string | null): Pick<NativeTurn, "state" | "localRef"> {
+  return { state: localRef === null ? "closed" : "open", localRef };
+}
 export interface NativePromptAnchor {
   device: string | null;
   inode: string | null;
@@ -53,7 +57,7 @@ export interface TranscriptVersion {
 }
 export interface AgentFacts {
   subject: string;
-  engine: "codex" | "claude" | "copilot";
+  engine: "codex" | "claude" | "copilot" | "antigravity";
   revision: string;
   process: Fact<{ status: "alive" | "dead"; identity: ProcessIdentity }>;
   owner: Fact<"held" | "other" | "absent">;
@@ -63,6 +67,15 @@ export interface AgentFacts {
   obligations: Fact<string[]>;
   activity: Fact<{ tools: number; flags: string[]; providerRetry: boolean }>;
 }
+export function agentTurnNativeCursor(turn: AgentFacts["turn"]): number | undefined {
+  return memoryEvidenceCursor(turn.evidence);
+}
+export function memoryEvidenceCursor(evidence: Evidence): number | undefined {
+  const match = evidence.source === "host-memory" && /^seq:(\d+)$/.exec(evidence.ref);
+  const cursor = match ? Number(match[1]) : undefined;
+  return Number.isSafeInteger(cursor) ? cursor : undefined;
+}
+
 export interface AgentVerdict {
   state: AgentState | null;
   quality: "verified" | "unverified";
@@ -126,6 +139,18 @@ export interface AgentProjection {
   verdict: AgentVerdict;
   revision: number;
   pendingPublication: boolean;
+  /** Highest native sequence observed for this physical subject across reconciliations. */
+  observedEventCursor?: number;
+  /** A prior held observation lost its native position before the upgrade. */
+  handoffCoverageUnknown?: true;
+  /** Superseded memory observations still owed a later native end. Null means overflow. */
+  handoffTurns?: { id: string; cursor: number }[] | null;
+  /** The journal accepted this revision's open turn and its position. */
+  turnPublished?: true;
+  /** Native boundaries seen open while memory reported idle, awaiting their terminals. */
+  nativeConflicts?: string[] | null;
+  /** Known names retained while the current obligation fact is unreadable. */
+  retainedBackground?: string[] | null;
   /** Cleared with the publication acknowledgement. Older pending rows owe a refresh. */
   pendingFilesRevision?: boolean;
   publishable?: boolean;
@@ -134,6 +159,17 @@ export interface AgentProjection {
   rssBytes: number | null;
   rssCapturedAt?: number;
   terminalAt?: number;
+}
+export function validHandoffObservation(row: AgentProjection): boolean {
+  const names = (value: unknown) => value == null || (Array.isArray(value)
+    && value.every(name => typeof name === "string" && name.length > 0 && name.length <= 256));
+  return (row.observedEventCursor === undefined || (Number.isSafeInteger(row.observedEventCursor) && row.observedEventCursor >= 0))
+    && (row.handoffCoverageUnknown === undefined || row.handoffCoverageUnknown === true)
+    && (row.turnPublished === undefined || row.turnPublished === true)
+    && names(row.retainedBackground) && names(row.nativeConflicts)
+    && (row.handoffTurns == null || (Array.isArray(row.handoffTurns) && row.handoffTurns.every(turn => turn
+      && typeof turn.id === "string" && turn.id.length > 0 && turn.id.length <= 256
+      && Number.isSafeInteger(turn.cursor) && turn.cursor >= 0)));
 }
 export interface AgentStateJournal {
   version: 1;
@@ -164,7 +200,7 @@ export interface AgentStateMetrics {
   unownedRssMeasured: number;
   unownedRssUnknown: number;
   stuckTurns: number;
-  stuckByEngine: { codex: number; claude: number; copilot: number };
+  stuckByEngine: { codex: number; claude: number; copilot: number; antigravity: number };
   stuckByReason: { silent: number; checking: number; providerWait: number };
   subjectsObserved: number;
   subjectsUnverified: number;
@@ -179,9 +215,41 @@ export interface AgentStateMetrics {
 }
 export function emptyAgentStateMetrics(): AgentStateMetrics {
   return { version: 1, revision: 0, at: 0, registryTranscriptDivergencesTotal: 0, registryTranscriptDivergencesCurrent: 0,
-    unownedHosts: 0, unownedRssBytes: null, unownedRssMeasured: 0, unownedRssUnknown: 0, stuckTurns: 0, stuckByEngine: { codex: 0, claude: 0, copilot: 0 }, stuckByReason: { silent: 0, checking: 0, providerWait: 0 },
+    unownedHosts: 0, unownedRssBytes: null, unownedRssMeasured: 0, unownedRssUnknown: 0, stuckTurns: 0, stuckByEngine: { codex: 0, claude: 0, copilot: 0, antigravity: 0 }, stuckByReason: { silent: 0, checking: 0, providerWait: 0 },
     subjectsObserved: 0, subjectsUnverified: 0, subjectsDeferred: 0, pendingProjectionPublications: 0,
     lastCompleteReconciliationAt: null, afterKey: null, journalRows: 0, terminalSubjects: 0, physicalAliasesUnverified: 0 };
+}
+
+export type StoredAgentStateMetrics = Omit<AgentStateMetrics, "stuckByEngine"> & {
+  stuckByEngine: { codex: number; claude: number; copilot: number };
+};
+
+export type AgentStateMetricsRow = Omit<AgentStateMetrics, "stuckByEngine"> & {
+  stuckByEngine: Partial<AgentStateMetrics["stuckByEngine"]>;
+};
+
+const legacyAgentStateMetricKeys = new Set([
+  "version", "revision", "at", "registryTranscriptDivergencesTotal", "registryTranscriptDivergencesCurrent",
+  "unownedHosts", "unownedRssBytes", "unownedRssMeasured", "unownedRssUnknown", "stuckTurns", "stuckByEngine",
+  "stuckByReason", "subjectsObserved", "subjectsUnverified", "subjectsDeferred", "physicalAliasesUnverified",
+  "pendingProjectionPublications", "journalRows", "terminalSubjects", "lastCompleteReconciliationAt", "afterKey",
+  "physicalSubjects",
+]);
+
+/** Keep persisted metrics readable by releases before Antigravity was added. */
+export function agentStateMetricsForStorage(metrics: AgentStateMetricsRow): StoredAgentStateMetrics {
+  const stored: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(metrics)) {
+    if (!legacyAgentStateMetricKeys.has(key)) continue;
+    stored[key] = key === "stuckByEngine"
+      ? {
+        codex: metrics.stuckByEngine.codex ?? 0,
+        claude: metrics.stuckByEngine.claude ?? 0,
+        copilot: metrics.stuckByEngine.copilot ?? 0,
+      }
+      : value;
+  }
+  return stored as StoredAgentStateMetrics;
 }
 
 export interface AgentStateDisplay {
@@ -214,7 +282,7 @@ export function validAgentFacts(value: unknown): value is AgentFacts {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const row = value as Record<string, unknown>;
   if (typeof row.subject !== "string" || !/^[a-f0-9]{48}$/.test(row.subject)
-    || !["codex", "claude", "copilot"].includes(row.engine as string) || typeof row.revision !== "string" || row.revision.length > 128) return false;
+    || !["codex", "claude", "copilot", "antigravity"].includes(row.engine as string) || typeof row.revision !== "string" || row.revision.length > 128) return false;
   for (const key of ["process", "owner", "turn", "attention", "transcript", "obligations", "activity"]) {
     const field = row[key] as { determined?: unknown; evidence?: Evidence; value?: unknown; why?: unknown } | undefined;
     if (!field || typeof field.determined !== "boolean" || !field.evidence || !validAgentEvidence(field.evidence)) return false;
