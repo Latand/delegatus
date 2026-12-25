@@ -2,6 +2,8 @@ import { expect, test, afterAll, afterEach, beforeAll } from "bun:test";
 import { writeFileSync, mkdirSync, readFileSync, chmodSync } from "node:fs";
 import { join } from "node:path";
 import { withAgentConfigSandbox } from "../src/lib/runtime/agentConfigSandbox";
+import { instanceCpuPrioritySource } from "../src/lib/runtime/cpuAdmissionScope";
+import { cpuPriorityEnv } from "../src/lib/runtime/cpuPriority";
 import { applyClaudeSpawnPolicy } from "../src/lib/agent/spawnPolicy";
 import { agentCodexPublicationPolicy } from "../src/lib/git/agentPublicationIdentity";
 import { git, MergeBatch, commandRunner, type CommandRunner } from "./merge-batch";
@@ -157,7 +159,8 @@ test.each([
     git(f.repo, ["worktree", "add", "-b", "merger", repo]);
   }
   const source: NodeJS.ProcessEnv = { ...process.env, HOME: f.root, TMPDIR: f.root, NODE_ENV: "test" };
-  const env = withAgentConfigSandbox({ ...source }, source);
+  // A stage keeps the installation's hold registry when its own state is sandboxed.
+  const env = withAgentConfigSandbox({ ...source, ...cpuPriorityEnv(instanceCpuPrioritySource([])) }, source);
   if (engine === "claude") {
     const home = join(f.root, "claude");
     mkdirSync(home);
