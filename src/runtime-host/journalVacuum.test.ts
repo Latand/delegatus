@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { smokeJournalVacuum } from "../../scripts/npm-package-smoke.mjs";
 import { RuntimeJournal } from "./journal";
 import {
   inspectRuntimeJournalFreelist,
@@ -113,7 +114,8 @@ test("the packaged runtime host vacuums its journal from the bundle", async () =
       HOME: process.env.HOME,
       USERPROFILE: process.env.USERPROFILE,
       XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
-      TMPDIR: process.env.TMPDIR,
+      TMPDIR: directory,
+      LLV_VIEWER_PORT: "0",
       LLV_VIEWER_CONTROL_URL: "http://127.0.0.1:1",
     };
     const child = Bun.spawn([process.execPath, "run", "--preload", preload, bundle], {
@@ -169,6 +171,14 @@ test("the packaged runtime host vacuums its journal from the bundle", async () =
     if (!worker.success) throw new Error(worker.stderr.toString());
     expect(worker.stdout.toString().trim().split(/\r?\n/)).toEqual(["ws loaded: false", "ws loaded: false"]);
     expect(fs.readdirSync(workerState)).toEqual([]);
+
+    const smoke = () => smokeJournalVacuum(process.execPath, directory, isolatedEnv);
+    const { before: packedBytes, after: compactedBytes } = await smoke();
+    expect(compactedBytes).toBeLessThan(packedBytes);
+    fs.writeFileSync(bundle, "process.exit(0);");
+    await expect(smoke()).rejects.toThrow("packaged journal vacuum did not reclaim space");
+    fs.unlinkSync(bundle);
+    await expect(smoke()).rejects.toThrow();
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

@@ -1,7 +1,7 @@
 import { serveProvisioningFixture } from "./verify-provisioning-release.mjs";
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import http from "node:http";
 import net from "node:net";
 import os from "node:os";
@@ -522,6 +522,36 @@ export async function auditPackagedEntryImports(packageRoot, entries) {
   return visited.size;
 }
 
+// An intact host bundle can still lack the maintenance dispatch. Exercise the
+// installed entry with a disposable freelist before launching any services.
+export async function smokeJournalVacuum(bun, packageRoot, env) {
+  const { Database } = await import("bun:sqlite");
+  const work = await mkdtemp(path.join(env.TMPDIR, "vacuum-"));
+  try {
+    const journal = path.join(work, "events.sqlite");
+    const db = new Database(journal);
+    try {
+      db.exec(`
+        CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE discarded (payload BLOB);
+        INSERT INTO discarded VALUES (zeroblob(1024 * 1024));
+        DROP TABLE discarded;
+      `);
+    } finally {
+      db.close();
+    }
+    const before = (await stat(journal)).size;
+    await command(bun, ["run", path.join(packageRoot, "dist/runtime-host.mjs"), "--journal-vacuum", journal], {
+      cwd: work, env: { ...env, LLV_STATE_DIR: work, LLV_VIEWER_PORT: "0" }, timeout: 5_000,
+    });
+    const after = (await stat(journal)).size;
+    if (after >= before) throw new Error("packaged journal vacuum did not reclaim space");
+    return { before, after };
+  } finally {
+    await rm(work, { recursive: true, force: true });
+  }
+}
+
 // Exercise the stdio launcher selected by the real spawned-agent resolver.
 // Keep stdin open until tools/list answers: EOF starts the launcher's drain.
 export async function smokeMcp(command, args, options, timeoutMs = startupTimeoutMs) {
@@ -661,6 +691,8 @@ async function main() {
     console.log(`npm package smoke: ${moduleCount} packaged entry modules have resolvable imports.`);
     const assetCount = await auditStandaloneAssets(root, extractedPackage);
     console.log(`npm package smoke: ${assetCount} standalone runtime assets match their inputs.`);
+    const vacuum = await smokeJournalVacuum(bunRuntime, extractedPackage, runtimeEnvironment);
+    console.log(`npm package smoke: journal vacuum reduced ${vacuum.before} bytes to ${vacuum.after}.`);
     const entry = JSON.parse(await command(bunRuntime, ["-e", `
       const { viewerMcpServerEntry } = await import(process.argv[1]);
       console.log(JSON.stringify(viewerMcpServerEntry(process.argv[2], process.env)));
