@@ -1,7 +1,7 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
-import { readOperatorSettings } from "@/lib/operator/settings";
+import { commitEmailProtection, readOperatorSettings, type COMMIT_EMAIL_SETTING_REFUSAL } from "@/lib/operator/settings";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import { COMMIT_ACCOUNT_REFUSAL, ownerNoreplyAddress, resolveForgeCommitAccount } from "./forgeCommitAccount";
@@ -29,7 +29,7 @@ export type RepositoryCommitIdentity = {
   policy: "repository" | "machine" | typeof GIT_CONFIG_IDENTITY;
   env: Partial<NodeJS.ProcessEnv>;
   coauthor?: string;
-  refusal?: typeof COMMIT_ACCOUNT_REFUSAL;
+  refusal?: typeof COMMIT_ACCOUNT_REFUSAL | typeof COMMIT_EMAIL_SETTING_REFUSAL;
 };
 
 const machineIdentity = (): RepositoryCommitIdentity => ({ policy: "machine", env: controllerCommitIdentityEnv() });
@@ -84,10 +84,12 @@ export async function repositoryCommitIdentity(cwd: string, exec: ExecPort = rea
   // Standalone tools such as the batch merger retain the repository's own
   // machine policy when it is declared.
   if (purpose === "launch" && !source?.LLV_STAGE_GIT_RECEIPT && await repositoryHasPrivacyPolicy(directory)) return machineIdentity();
-  const { commitAttribution, protectCommitEmail } = readOperatorSettings();
+  const protection = commitEmailProtection();
+  if (protection.refusal) return { policy: "repository", env: controllerCommitIdentityEnv(), refusal: protection.refusal };
+  const { commitAttribution } = readOperatorSettings();
   const attribution = commitAttribution?.value !== false ? { coauthor: DELEGATUS_COAUTHOR } : {};
   const gitConfig: RepositoryCommitIdentity = { policy: GIT_CONFIG_IDENTITY, env: controllerCommitIdentityEnv(), ...attribution };
-  const chosen = protectCommitEmail?.value === true;
+  const chosen = protection.enabled;
   // A repository whose own checked-in policy refuses personal mailboxes keeps
   // the owner's noreply address, so its gate can pass. A missing GitHub
   // sign-in blocks commits only where the operator asked for protection.

@@ -33,7 +33,7 @@ const { createRoot } = await import("react-dom/client");
 const { NextRequest } = await import("next/server");
 const { setLocale, translate } = await import("@/lib/i18n");
 const forgeCommitAccount = await import("@/lib/git/forgeCommitAccount");
-const { commitEmailProtectionEnabled, readOperatorSettings, updateOperatorSettings } = await import("@/lib/operator/settings");
+const { commitEmailProtection, readOperatorSettings, updateOperatorSettings } = await import("@/lib/operator/settings");
 const { fixtureForgeAccount, seedForgeCommitAccount } = await import("@/test-helpers/forgeCommitAccount");
 const { GET, PUT } = await import("@/app/api/operator/settings/route");
 const { CommitEmailOption } = await import("./CommitEmailOption");
@@ -106,7 +106,7 @@ for (const locale of ["en", "uk"] as const) {
     expect(readOperatorSettings().protectCommitEmail).toBeNull();
 
     await click(box(host));
-    expect(commitEmailProtectionEnabled()).toBe(true);
+    expect(commitEmailProtection().enabled).toBe(true);
     expect(box(host)?.getAttribute("aria-checked")).toBe("true");
     expect(account(host)?.dataset.onboardingCommitAccount).toBe("resolved");
     expect(account(host)?.textContent).toBe(translate(locale, "settings.privacy.commitAccountResolved", { login: fixtureForgeAccount.login }));
@@ -115,7 +115,7 @@ for (const locale of ["en", "uk"] as const) {
 
     await click(box(host));
     expect(readOperatorSettings().protectCommitEmail?.value).toBe(false);
-    expect(commitEmailProtectionEnabled()).toBe(false);
+    expect(commitEmailProtection().enabled).toBe(false);
     expect(box(host)?.getAttribute("aria-checked")).toBe("false");
     expect(account(host)).toBeNull();
   });
@@ -125,7 +125,7 @@ test("ticked with no GitHub account signed in, the row says how to sign in", asy
   routeToServer();
   const host = await mount();
   await click(box(host));
-  expect(commitEmailProtectionEnabled()).toBe(true);
+  expect(commitEmailProtection().enabled).toBe(true);
   expect(account(host)?.dataset.onboardingCommitAccount).toBe("unresolved");
   expect(account(host)?.textContent).toContain("gh auth login --hostname github.com");
 });
@@ -135,7 +135,7 @@ test("an existing install that never chose reads unticked, and a stored opt-in r
   routeToServer();
   let host = await mount();
   expect(box(host)?.getAttribute("aria-checked")).toBe("false");
-  expect(commitEmailProtectionEnabled()).toBe(false);
+  expect(commitEmailProtection().enabled).toBe(false);
   await click(box(host));
   await act(async () => mounted!.root.unmount());
   host.remove();
@@ -154,7 +154,7 @@ test("a write the server does not keep says so and shows what is stored", async 
   expect(host.querySelector("[role=alert]")?.textContent).toBe(translate("en", "onboarding.project.commitEmailError"));
   expect(box(host)?.getAttribute("aria-checked")).toBe("false");
   expect(box(host)?.disabled).toBe(false);
-  expect(commitEmailProtectionEnabled()).toBe(false);
+  expect(commitEmailProtection().enabled).toBe(false);
 });
 
 test("a team member, whose settings read is refused, gets no row and writes nothing", async () => {

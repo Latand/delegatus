@@ -187,8 +187,20 @@ export function withLegatusDecisionSettingAsync<T>(commit: () => Promise<T>, sig
   }, { label: "capacity-governor", signal });
 }
 
-export function commitEmailProtectionEnabled(): boolean {
-  return readOperatorSettings().protectCommitEmail?.value === true;
+export const COMMIT_EMAIL_SETTING_REFUSAL = "The setting that keeps a private email out of commits could not be read, so nothing was committed or published. Repair operator-settings.json in the Delegatus state directory, or remove it and set the option again in the setup guide, then retry.";
+
+/** Decides commits and publication, so it never guesses: an absent setting is
+ * the default (off), and one that cannot be read answers with a refusal. The
+ * display cache reads both as absent. */
+export function commitEmailProtection(): { enabled: boolean; refusal?: undefined } | { enabled?: undefined; refusal: typeof COMMIT_EMAIL_SETTING_REFUSAL } {
+  try {
+    const { protectCommitEmail } = readCurrentSettingsFile();
+    if (protectCommitEmail === undefined) return { enabled: false };
+    const setting = switchOf(protectCommitEmail);
+    return setting ? { enabled: setting.value } : { refusal: COMMIT_EMAIL_SETTING_REFUSAL };
+  } catch {
+    return { refusal: COMMIT_EMAIL_SETTING_REFUSAL };
+  }
 }
 
 /** The operator's interface language, or null until a client has reported it. */
@@ -281,6 +293,7 @@ function updateLocked(update: OperatorSettingsUpdate, now: string): OperatorSett
   catch { return null; }
   const current = settingsOf(parsed);
   if (parsed.diskCleaner !== undefined && !current.diskCleaner && update.diskCleaner === undefined) return null;
+  if (parsed.protectCommitEmail !== undefined && !current.protectCommitEmail && update.protectCommitEmail === undefined) return null;
   const next: OperatorSettings = { ...current };
   let changed = false;
   if (update.locale) {

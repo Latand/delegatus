@@ -264,6 +264,18 @@ test.each(["safe", "personal identity", "missing account", "protection disabled"
   }
 });
 
+test("finishPr runs nothing while the commit email setting cannot be read", async () => {
+  const file = path.join(process.env.LLV_STATE_DIR!, "operator-settings.json");
+  const settings = fs.readFileSync(file);
+  const { exec, calls } = fakeExec(() => ok());
+  try {
+    fs.writeFileSync(file, settings.subarray(0, settings.length / 2));
+    const result = await finishPr(makeWorkflow("/repo", { baseBranch: "main" }), "body", exec);
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("operator-settings.json") });
+    expect(calls).toEqual([]);
+  } finally { fs.writeFileSync(file, settings); }
+});
+
 test("runFinish refuses a dirty worktree before any push, gh or merge runs", async () => {
   const wf = makeWorkflow("/repo", { baseBranch: "main" });
   const { exec, calls } = fakeExec((call) => {

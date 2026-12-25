@@ -1,7 +1,7 @@
 import { proactiveResultReview } from "@/lib/tasks/proactiveLane";
 import { assertProactivePipelineExecution, proactivePipelineExecutionError, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
 import { DELEGATUS_COAUTHOR } from "@/lib/git/repositoryCommitIdentity";
-import { commitEmailProtectionEnabled, readOperatorSettings } from "@/lib/operator/settings";
+import { commitEmailProtection, readOperatorSettings } from "@/lib/operator/settings";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress, ownerNoreplyAddress, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
 import { indexMergeSuccessors, mergeWithdrawalReason, mergeWithdrawalNeeded, withdrawPipelineMerge } from "@/lib/pipelines/mergeSuccessor";
@@ -1915,7 +1915,13 @@ async function stepLane(read: Pipeline, ports: AutoMergePorts, mayMerge = true, 
       return;
     }
   }
-  const protectCommitEmail = commitEmailProtectionEnabled();
+  const protection = commitEmailProtection();
+  if (protection.refusal) {
+    const reason = protection.refusal;
+    await commit(ports, read, live => { bookkeeping(live); block(live, reason, now); });
+    return;
+  }
+  const protectCommitEmail = protection.enabled;
   const commitAccount = protectCommitEmail ? await resolveForgeCommitAccount({ forceRefresh: true }) : null;
   if (protectCommitEmail && (!commitAccount || method === "rebase")) {
     const reason = !commitAccount ? COMMIT_ACCOUNT_REFUSAL

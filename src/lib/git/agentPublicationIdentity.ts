@@ -4,6 +4,7 @@ import { agentForgeWriteEnv } from "./agentForgeCredentials";
 import { agentLessonPublicationEnv } from "@/lib/memory/roleStore";
 import { DELEGATUS_COAUTHOR, GIT_CONFIG_IDENTITY, REPOSITORY_IDENTITY, validRepositoryAuthorName, type RepositoryCommitIdentity } from "./repositoryCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, isOwnerNoreplyAddress } from "./forgeCommitAccount";
+import { COMMIT_EMAIL_SETTING_REFUSAL } from "@/lib/operator/settings";
 import { GATE_CHECK_LAUNCH_ROOT_ENV, GATE_CHECK_ROOT_ENV, GATE_CHECK_ROOT_IDENTITY_ENV } from "../runtime/gateCheckRecord";
 import type { GateCheckRoot } from "../runtime/gateCheckTool";
 import { installedGateAdmissionEnv } from "../runtime/agentSignalSandbox";
@@ -25,7 +26,7 @@ export function agentPublicationIdentityEnv(source: AgentEnvironment): Record<st
       catch { throw new Error("Invalid repository Git identity (values withheld)"); }
       const name = repository?.env?.GIT_AUTHOR_NAME, email = repository?.env?.GIT_AUTHOR_EMAIL;
       const defaults = controllerCommitIdentityEnv();
-      const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL;
+      const refused = repository?.refusal === COMMIT_ACCOUNT_REFUSAL || repository?.refusal === COMMIT_EMAIL_SETTING_REFUSAL;
       if (repository?.policy !== "repository"
         || (repository.coauthor !== undefined && repository.coauthor !== DELEGATUS_COAUTHOR)
         || (repository.refusal !== undefined && !refused)

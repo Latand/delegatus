@@ -7,7 +7,7 @@ import path from "node:path";
 import { pidAlive } from "@/lib/scanner/process";
 import { CpuContainmentUnavailable, wrapWorkCommand, type CpuPorts } from "@/lib/runtime/cpuPlacement";
 import { repositoryCommitIdentity, verifyRepositoryCommitRange } from "@/lib/git/repositoryCommitIdentity";
-import { commitEmailProtectionEnabled } from "@/lib/operator/settings";
+import { commitEmailProtection } from "@/lib/operator/settings";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
 import { cpuBudgetTimer, cpuWaitBudget } from "@/lib/runtime/cpuAdmissionBudget";
 
@@ -240,7 +240,9 @@ export async function finishPr(wf: Workflow, body: string, exec: ExecPort): Prom
      App or are refused; anywhere else this adds nothing. */
   const forge = engineForgeWriteEnv();
   let pushEnv = forge;
-  if (commitEmailProtectionEnabled()) {
+  const protection = commitEmailProtection();
+  if (protection.refusal) return { ok: false, error: protection.refusal };
+  if (protection.enabled) {
     const identity = await repositoryCommitIdentity(wf.worktreeDir, exec, undefined, "lane");
     if (identity.refusal) return { ok: false, error: identity.refusal };
     if (identity.policy === "repository") {

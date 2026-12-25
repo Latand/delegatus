@@ -2441,6 +2441,17 @@ test.each(["author", "committer", "name", "quoted mailbox", "forge single parent
     } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
   });
 
+test("publication stops before pushing when the commit email setting is unreadable", async () => {
+  const box = await publishSandbox();
+  try {
+    const sha = await box.commit("change.txt", "a stage change\n");
+    fs.writeFileSync(path.join(publicationState, "operator-settings.json"), "{");
+    const result = await publishPipelineBranch(box.subject, realExec, { acceptedSha: sha });
+    expect(result).toMatchObject({ ok: false, error: expect.stringContaining("operator-settings.json") });
+    expect(await box.originHead()).toBe("");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+});
+
 test("publication excludes the remote base and lane tips and admits a forge committer on a merge", async () => {
   const box = await publishSandbox();
   try {

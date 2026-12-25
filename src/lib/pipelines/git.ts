@@ -17,7 +17,7 @@ import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
-import { commitEmailProtectionEnabled } from "@/lib/operator/settings";
+import { commitEmailProtection } from "@/lib/operator/settings";
 import { repositoryCommitIdentity, repositoryHasPrivacyPolicy } from "@/lib/git/repositoryCommitIdentity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
@@ -2753,7 +2753,9 @@ async function readRemoteDefaultTip(pipeline: Pipeline, exec: ExecPort, remote: 
 
 async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
   baseSha: string, baseRemote: string | undefined, exec: ExecPort, defaultTip = ""): Promise<string | null> {
-  if (!commitEmailProtectionEnabled()) return null;
+  const protection = commitEmailProtection();
+  if (protection.refusal) return protection.refusal;
+  if (!protection.enabled) return null;
   const cwd = pipeline.worktreeDir;
   if (!await resolveForgeCommitAccount({ forceRefresh: true })) return COMMIT_ACCOUNT_REFUSAL;
   const unreadable = "publication refused because new commit identities could not be verified (values withheld)";

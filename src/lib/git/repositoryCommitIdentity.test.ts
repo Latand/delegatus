@@ -14,7 +14,6 @@ import { withAgentConfigSandbox } from "@/lib/runtime/agentConfigSandbox";
 import { prepareAgentPublicationSpec, shellQuote, withSpawnCapability } from "@/lib/agent/cli";
 import { prepareHeadlessPublication } from "@/lib/agent/headless";
 import { applyClaudeSpawnPolicy } from "@/lib/agent/spawnPolicy";
-import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { commitMessageFindings } from "../../../scripts/privacy-publication-gate";
 
 async function fixture(repositoryName = "renamed-project", protectCommitEmail = true) {
@@ -69,6 +68,26 @@ test.each(["fresh install", "existing settings", "explicit opt-out"] as const)("
   } finally { lookup.mockRestore(); f.close(); }
 });
 
+test("an unreadable protection setting refuses the agent's commit and names the repair", async () => {
+  const f = await fixture();
+  try {
+    await f.run(["config", "user.name", "Repository Fixture"]);
+    await f.run(["config", "user.email", email]);
+    await f.run(["commit", "--allow-empty", "-qm", "base"]);
+    const base = await f.run(["rev-parse", "HEAD"]);
+    fs.writeFileSync(path.join(process.env.LLV_STATE_DIR!, "operator-settings.json"), "{");
+    const env = withAgentConfigSandbox({ ...f.source }, await repositoryPublicationSource(f.repo, f.source));
+    const refused = await realExec("git", ["commit", "--allow-empty", "-qm", "leaks the address"], f.repo, { ...process.env, ...env });
+    expect(refused.code).not.toBe(0);
+    expect(refused.stderr).toContain("operator-settings.json");
+    expect(await f.run(["rev-parse", "HEAD"])).toBe(base);
+    fs.rmSync(path.join(process.env.LLV_STATE_DIR!, "operator-settings.json"));
+    const open = withAgentConfigSandbox({ ...f.source }, await repositoryPublicationSource(f.repo, f.source));
+    await f.run(["commit", "--allow-empty", "-qm", "configured author"], open);
+    expect(await f.run(["log", "-1", "--format=%ae"])).toBe(email);
+  } finally { f.close(); }
+});
+
 const attributionAddress = ["noreply", "openai.com"].join("@");
 const attribution = `Co-Authored-By: Build Agent <${attributionAddress}>`;
 const signoff = `Signed-Off-By: Build Agent <${attributionAddress}>`;
@@ -96,7 +115,7 @@ test.each([
   } finally { f.close(); }
 });
 
-test.each(["configured", "privacy"] as const)("generated merger instruction honors the %s publication policy and bound commit identity", async policy => {
+test.each(["configured", "privacy"] as const)("a merger commit uses the %s publication policy and bound commit identity", async policy => {
   const f = await fixture();
   try {
     await f.run(["config", "user.name", "Repository Fixture"]);
@@ -118,11 +137,6 @@ test.each(["configured", "privacy"] as const)("generated merger instruction hono
     await f.run(["config", "user.email", ["later", "example.invalid"].join("@")]);
     const env = { ...f.source, ...agentPublicationIdentityEnv(source) };
     expect(env).toMatchObject(expected);
-    const role = resolveSpawnRole({ role: "merger", roleParams: { prs: `12@${"a".repeat(40)}` } });
-    if (!role.ok) throw new Error(role.error);
-    const instruction = roleSpawnPrompt(role.value, "Merge the reviewed change.");
-    expect(instruction).toContain("Merge only listed PRs at their reviewed heads, using the publication identity selected at launch by the repository policy and its required attribution trailers. Do not change Git identity or forge credentials.");
-    expect(instruction).not.toContain("with the launched machine noreply identity and machine noreply trailers only");
     const machineAttribution = "Co-Authored-By: Build Agent <" + ["no-reply", "build.example.invalid"].join("@") + ">";
     await f.run(["commit", "--allow-empty", "-qm", policy === "configured" ? "reviewed change" : `reviewed change\n\n${machineAttribution}`], env);
     expect(await f.run(["log", "-1", "--format=%an%n%ae%n%cn%n%ce"])).toBe([

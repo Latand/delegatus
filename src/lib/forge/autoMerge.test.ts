@@ -1359,6 +1359,18 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
     }
   });
 
+  test("an unreadable commit email setting blocks the merge with the repair", async () => {
+    const file = path.join(sandbox, "operator-settings.json");
+    const settings = fs.readFileSync(file);
+    fs.writeFileSync(file, settings.subarray(0, settings.length / 2));
+    try {
+      const h = harness({ lanes: [lane("L1")], prs: [openPr(11)] });
+      await h.run(MERGE_SETTLE_MS * 3);
+      expect(h.merges()).toEqual([]);
+      expect(h.merge("L1")).toMatchObject({ state: "blocked", reason: expect.stringContaining("operator-settings.json") });
+    } finally { fs.writeFileSync(file, settings); }
+  });
+
   test("an empty rollup with CLEAN does not merge, and blocks after 3 min with no checks reported", async () => {
     const h = harness({ lanes: [lane("L1")], prs: [openPr(11, { checks: [] })] });
     await h.run(MERGE_SETTLE_MS - MERGE_POLL_MS);
