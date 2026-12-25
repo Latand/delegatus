@@ -11,7 +11,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStageReportEntry } from "@/lib/pipelines/types";
 import { projectDisplayName } from "@/lib/displayNames";
 import type { PanelRule, PanelVersion } from "@/lib/memory/rolePanel";
-import { ROLE_MEMORY_BOUND, type ScopeKind, type StageLessonView } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUNDS, type ScopeKind, type StageLessonView } from "@/lib/memory/roleTypes";
 import { useModalLayer } from "@/components/modalLayer";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { SCROLL_FADE } from "@/components/scrollFade";
@@ -302,7 +302,7 @@ export function RuleSection({ kind, title, subtitle, below, scope, focusRule, de
   useEffect(() => { asksLeft.current = onLeft; });
   useEffect(() => { if (history) asksLeft.current?.(1); }, [history]);
   const chars = scope?.chars ?? 0;
-  const bound = scope?.bound ?? ROLE_MEMORY_BOUND;
+  const bound = scope?.bound ?? ROLE_MEMORY_BOUNDS.project;
   const count = scope?.activeCount ?? 0;
   const undo = removed && scope && removed.scope === scope.scope ? removed : null;
   const rows: ReactNode[] = active.items.map((rule) => <RuleRow key={rule.id} rule={rule} kind={kind} focused={rule.id === focusRule} scopeRole={scope!.roleId} sync={kind === "swarm" ? undefined : sync} earlier={earlier} onDelete={onDelete} onRevert={onRevert} />);

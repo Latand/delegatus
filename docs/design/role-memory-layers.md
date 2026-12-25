@@ -6,6 +6,63 @@ See [current behavior and replay](role-memory-selector-observations.md) and
 the [evaluation table](../../evals/role-selection/README.md). The shadow pilot,
 rollbacks and future slices below describe the historical design.
 
+Implementation update, 2026-12-22: slices 3 and 5 are built, and slice 4's
+missing parts with them. Where this section and the design below differ, this
+section is what runs.
+
+- **Store targets** (§4.2) come from one table by scope kind,
+  `ROLE_MEMORY_BOUNDS` in `src/lib/memory/roleTypes.ts`, read through
+  `scopeBound`: 20 000 code points for a role on one project, 30 000 for a
+  role on every project, 15 000 for a project and for the machine.
+- **Layers** (§3): optional `layer` (`principle`, `practice`, `specific`) and
+  `parent` on a rule row. No row is rewritten at deploy and the store keeps
+  schema version 1. A rule without a layer is selected like a practice until a
+  curator pass names one with the `layer` edit of `curate_rules`; the
+  inventory reports how many rules of a scope still have none. Only the curator
+  writes either field. A principle holds at most 200 code points and lives in
+  `role:*:<role>` or `machine`; a parent must be an active principle that every
+  reader of the rule also reads. An agent's rewrite of a principle drops its
+  layer until the next pass; a revert to the earlier text restores it.
+- **Always delivered** (§4.3): the operator's own rules up to 3 000 code points
+  and, separately, the principles up to 3 000, together at most 20 000 bytes.
+  The design counted both against one 3 000; two limits keep a store with many
+  operator-kept rules from pushing the principles out. One that does not fit is
+  selected like any other rule.
+- **One maximum**: every path of `roleLaunch.ts` keeps the block within 24 000
+  bytes, including a start whose selection could not run and the guidance a
+  Legatus start appends. The 120 000-byte guard is gone.
+- **What was left out is said**: a block that holds fewer rules than its reader
+  has names the number and how to read them with `search_memory`. A frozen
+  block keeps its number across resumes.
+- **Cut order** (§5.1): curated rules leave first, then operator-kept ones,
+  then lessons no pass has read, oldest first.
+- A rule is rendered indented under its principle when both are delivered,
+  whichever scope holds the principle.
+
+Measured on 2026-12-22 with `scripts/profile-role-selection.ts --layered`, on
+one synthetic store at its targets (360 rules, 13 of them principles), read by
+the release before this change and by this one: 120 starts each, five briefs,
+no provider key.
+
+| | Before | After |
+| --- | ---: | ---: |
+| Every rule of the store, one-byte text, bytes | 80 568 | 81 088 |
+| One start, one-byte text, median / largest bytes | 9 700 / 9 728 | 12 399 / 12 507 |
+| One start, two-byte text, median / largest bytes | 15 813 / 16 000 | 19 770 / 19 999 |
+| One start, four-byte text, largest bytes | 23 999 | 23 779 |
+| A start whose selection could not run, one-byte text, bytes | 80 568 | 23 905 |
+| Rules in a start, of 360 (one-byte text) | 40 | 53 |
+| Principles in a start, of 13 | 0 to 2 | 13 |
+| Starts that say how many rules were left out | 0 of 120 | 120 of 120 |
+| Selection, one-byte text, median of each run, ms | 2.2 and 2.3 | 2.1 and 2.9 |
+| Selection, two-byte text, median of each run, ms | 9.2 and 10.0 | 7.4 and 7.8 |
+
+The release before this change reads that store, and a rewrite it makes keeps
+the layer and the parent; rule ids and texts are the same through both.
+
+Word matching is still the local selector. The second paid pilot of §5.5 has
+not run, so nothing here changes which provider a connected key selects.
+
 Status: design with decisions recorded on 2026-10-22. The research was written against
 `main` at `f5fd6a2c0`; file and line references are to that commit. Revised
 twice the same day after critiques: when the second revision was finished

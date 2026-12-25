@@ -114,9 +114,12 @@ test("off preserves the exact four-scope block; on inserts the fifth scope after
   const block = await learnedRulesForLaunchProfile(profile, start());
   expect(block).toBe(on.block);
   expect(memoryDeliveries()[0].delivery.rules).toContainEqual({ id: entry().id, hash: digest(TEXT) });
-  const clipped = learnedRulesSnapshot(PROJECT, "builder", Buffer.byteLength(on.block) - 1);
-  expect(Buffer.byteLength(clipped.block)).toBeLessThan(Buffer.byteLength(on.block));
-  expect(clipped.entries.length).toBeLessThan(on.entries.length);
+  // Long enough that dropping one rule also pays for the notice that says so.
+  packRules.push(entry(`Read the fixture's record ${"before the next step ".repeat(25)}`));
+  const full = learnedRulesSnapshot(PROJECT, "builder");
+  const clipped = learnedRulesSnapshot(PROJECT, "builder", Buffer.byteLength(full.block) - 1);
+  expect(Buffer.byteLength(clipped.block)).toBeLessThan(Buffer.byteLength(full.block));
+  expect(clipped.entries.length).toBeLessThan(full.entries.length);
 });
 
 test("an empty opted-in pack still has a separate scope; opting out removes it from the window cache", () => {
