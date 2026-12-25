@@ -52,13 +52,17 @@ const creatorBindings = () => viewerMcpBindings(undefined, undefined, {
   callerAttribution: () => ({ kind: "agent", conversationId: creator.id, role: "builder" }),
 });
 
-const CURRENT_HEAD = execFileSync("git", ["rev-parse", "HEAD"], { cwd: process.cwd(), encoding: "utf8" }).trim();
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
 
-test("create_pipeline states local-only delivery and documents remote adoption", async () => {
+function localRepository() {
   const repo = fs.mkdtempSync(path.join(sandbox, "local-repo-"));
   const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=noreply@example.invalid", ...args], { cwd: repo, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "main"); git("commit", "-q", "--allow-empty", "-m", "base");
+  return { repo, git };
+}
+
+test("create_pipeline states local-only delivery and documents remote adoption", async () => {
+  const { repo, git } = localRepository();
   const bindings = creatorBindings();
   const args = { task: "Local lane", src: creatorPath, repoDir: repo, baseRef: git("rev-parse", "HEAD"), autoStart: false,
     stages: [{ id: "build", kind: "run", engine: "codex", prompt: "Build", next: null }] };
@@ -158,13 +162,14 @@ test("stage_report acknowledgement is compact, while one stage read retains ever
 
 test("create_pipeline answers an acknowledgement, and get_pipeline still reads the whole record (#1845)", async () => {
   const bindings = creatorBindings();
+  const { repo, git } = localRepository();
   const created = await bindings.create_pipeline({
     clientRequestId: "compact-create",
     task: "Compact create answer\nwith a body the acknowledgement must not echo",
     spec: CORPUS_BODY_MARKERS.spec.repeat(300),
     src: creatorPath,
-    repoDir: process.cwd(),
-    baseRef: CURRENT_HEAD,
+    repoDir: repo,
+    baseRef: git("rev-parse", "HEAD"),
     autoStart: false,
     stages: [
       { id: "build", kind: "run", engine: "codex", model: "gpt-6-astra", effort: "medium", prompt: CORPUS_BODY_MARKERS.stagePrompt.repeat(400), next: "verify" },
@@ -754,6 +759,27 @@ test("agent_activity compact rows drop paths, host detail and the reports (#1845
   expect(compact).not.toHaveProperty("selection");
   expect(JSON.stringify(compact)).not.toContain("transcriptPath");
   for (const conversation of compact.conversations) expect(bytes(conversation)).toBeLessThan(250);
+});
+
+test("account_limits reports a reading as not fresh once a window's reset passed or its own reading aged", async () => {
+  const { accountLimitRows } = await import("./compactAnswers");
+  const now = Date.parse("2026-12-02T07:11:00.000Z");
+  const nowSec = now / 1000;
+  const read = (weekly: { usedPercent: number; resetsAt: number | null; observedAt?: number }) => accountLimitRows({
+    engine: "codex",
+    accounts: { claude: [], codex: [{ accountId: "codex-a" }], copilot: [] },
+    active: { claude: null, codex: "codex-a", copilot: null },
+    observations: { claude: {}, copilot: {}, codex: { "codex-a": {
+      engine: "codex", accountId: "codex-a", authenticated: true, bootId: "boot",
+      authCheckedAt: new Date(now - 60_000).toISOString(), observedAt: new Date(now - 60_000).toISOString(),
+      provenance: { source: "live", reason: null, staleSince: null },
+      limits: { session: null, weekly, plan: null, capturedAt: nowSec - 60 },
+    } } },
+    now,
+  })[0]!;
+  expect(read({ usedPercent: 100, resetsAt: nowSec + 60 })).toMatchObject({ fresh: true, weekly: { usedPercent: 100 } });
+  expect(read({ usedPercent: 100, resetsAt: nowSec })).toMatchObject({ fresh: false, weekly: { usedPercent: 100 } });
+  expect(read({ usedPercent: 100, resetsAt: null, observedAt: nowSec - 301 })).toMatchObject({ fresh: false });
 });
 
 test("account_limits answers each account's windows and tiers, narrowed by engine and account (#1845)", async () => {
