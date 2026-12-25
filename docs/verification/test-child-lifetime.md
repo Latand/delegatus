@@ -310,7 +310,7 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 924 files: 651 with asynchronous primitives and
+The recorded census contains 925 files: 652 with asynchronous primitives and
 273 with only synchronous primitives. These dispositions describe the verified
 Linux path.
 
@@ -463,6 +463,7 @@ repeated for this inventory correction.
 | `src/lib/runtime/codexHistoryReader.test.ts` | 402, 502, 505 | owned |
 | `src/lib/runtime/codexSteerDelivery.integration.test.ts` | 62 | owned |
 | `src/lib/runtime/fixtures/nativeCodexRuntime.ts` | 167 | contained helper |
+| `src/lib/runtime/fixtures/nativeCodexToolHost.ts` | 72 | owned. The fixture returns the child handle to the Codex host and awaits host release after each turn. |
 | `src/lib/runtime/fixtures/ownedHostProcess.ts` | 11 | contained helper; identity before spawn event, named deadline, bounded handle cleanup and parent binding |
 | `src/lib/runtime/fixtures/releaseHandoverIncumbent.ts` | 50 | contained helper |
 | `src/lib/runtime/fixtures/seatSuccessorHost.ts` | 30 | contained helper |
@@ -567,7 +568,7 @@ repeated for this inventory correction.
 | `scripts/local-gate.hooks.test.ts` | 233, 260, 365, 387 | owned |
 | `scripts/mac-app/manifest.test.ts` | 364, 437 | owned |
 | `scripts/memory-weekly-metrics.test.ts` | 58 | owned |
-| `scripts/dg-run-step.test.ts` | 25, 44 | owned |
+| `scripts/dg-run-step.test.ts` | 27, 53, 99, 102 | owned. The transport records its PID and start ticks before readiness. The fixture checks that identity before signalling it. |
 | `scripts/merge-batch.recording.test.ts` | 109 | owned |
 | `scripts/owned-runner.cleanup.test.ts` | 10, 59 | owned |
 | `scripts/owned-runner.environment.test.ts` | 47 | owned |

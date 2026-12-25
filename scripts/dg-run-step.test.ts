@@ -3,6 +3,8 @@ import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus } from "../src/lib/processIdentity";
+import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { removeAbandonedCopies, unreadBySourceCheck } from "./dg-run-step";
 
 const roots: string[] = [];
@@ -36,7 +38,7 @@ for arg do
   previous=$arg
 done
 if [ "${mode}" != normal ]; then
-  setsid bash -c 'trap "" INT TERM HUP; exec 8>"$1.slot"; flock 8; echo $$ > "$1.tmp"; mv "$1.tmp" "$1"; exec sleep 60' transport "${launched}" &
+  setsid bash -c 'trap "" INT TERM HUP; exec 8>"$1.slot"; flock 8; read -ra stat < /proc/$$/stat; echo "$$:\${stat[21]}" > "$1.tmp"; mv "$1.tmp" "$1"; exec sleep 60' transport "${launched}" &
   if [ "${mode}" = pipe ]; then exit 125; fi
   trap "" INT TERM
   wait
@@ -88,21 +90,20 @@ for (const mode of ["detached", "pipe"] as const) {
   test.if(process.platform === "linux")(`bounded cleanup drains the ${mode} transport even if it retains the client pipes`, async () => {
     const f = step(mode);
     await f.ready();
-    const pid = Number(readFileSync(f.launched, "utf8"));
-    const running = () => {
-      try { return !/\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, "utf8")); }
-      catch { return false; }
-    };
+    // The transport records its own Linux start ticks before publishing readiness.
+    const startIdentity = readFileSync(f.launched, "utf8").trim();
+    const transport = captureProcessIdentity(Number(startIdentity.split(":")[0]), undefined, startIdentity);
     try {
-      expect(running()).toBeTrue();
+      expect(processIdentityStatus(transport)).toBe("alive");
+      expect(processIdentityMayRun(transport)).toBeTrue();
       expect(spawnSync("flock", ["-n", f.launched + ".slot", "true"]).status).toBe(1);
       if (mode === "detached") f.child.kill("SIGTERM");
       expect(await f.ended).toBe(mode === "detached" ? 143 : 75);
       expect(spawnSync("flock", ["-n", f.launched + ".slot", "true"]).status).toBe(0);
-      expect(running()).toBeFalse();
+      expect(processIdentityMayRun(transport)).toBeFalse();
       expect(f.copies()).toEqual([]);
     } finally {
-      if (running()) process.kill(pid, "SIGKILL");
+      await stopFixtureIdentity(transport);
     }
   }, 30_000);
 }
