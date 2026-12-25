@@ -1,4 +1,3 @@
-import { SPAWN_ADMISSION_MS } from "./controlRequest";
 import { relayImages, relayImageGuard, relayImageNote, withRelayImages, MAX_RELAY_IMAGE_CONTENT_BYTES, RELAY_IMAGE_LIMIT_NOTE } from "@/lib/externalRelay/ownerToolContent";
 import { declaredClassSchema, repeatReasonSchema } from "@/lib/pipelines/accounting";
 import { LEGATUS_ROUTE, LINKED_SEAT_RECEIPT_SCOPE } from "@/lib/links/seatMessageContract";
@@ -2111,10 +2110,10 @@ export interface SqliteMcpReceiptStoreOptions {
 }
 
 const openSeatSpawns = `receipt_key GLOB 'spawn_agent:*' AND stage IN ('claimed','dispatching')
-  AND result_json IS NULL AND CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.caller.seatEpoch') END IS NOT NULL`;
+  AND result_json IS NULL AND binding_json IS NOT NULL`;
 const spawnProject = "CASE WHEN json_valid(binding_json) THEN json_extract(binding_json,'$.caller.project') END";
 const receiptIndexes = declaredIndexes([
-  `CREATE INDEX IF NOT EXISTS mcp_open_seat_spawns ON mcp_receipts(${spawnProject},sequence) WHERE ${openSeatSpawns}`,
+  `CREATE INDEX IF NOT EXISTS mcp_open_project_spawns ON mcp_receipts(${spawnProject},sequence) WHERE ${openSeatSpawns}`,
   `CREATE INDEX IF NOT EXISTS mcp_receipts_retention_sequence
         ON mcp_receipts(retention, sequence)`,
 ]);
@@ -3002,10 +3001,11 @@ export interface McpRecoverableTool {
   bindForRecovery?(args: McpToolArgs): McpRequestBindingInput | Promise<McpRequestBindingInput>;
   /** Synchronous native session fence before claim, dispatch or disclosure. */
   currentCaller?(): McpRequestCaller;
+  canonicalSpawnProject?(project: string): string;
   mayRecoverSpawn?(recorded: McpRequestBinding, caller: McpRequestCaller): boolean;
   /** Read downstream evidence, optionally fencing an unadmitted attempt.
       Must never dispatch, enqueue, retry, withdraw or spawn. */
-  recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean; inheritedSpawn?: boolean }): Promise<McpRecoveryEvidence>;
+  recover(binding: McpRequestBinding, options: { legacy: boolean; context?: McpToolCallContext; args?: McpToolArgs; fenceAdmission?: boolean; inheritedSpawn?: boolean; spawnClaim?: "held" | "abandoned" }): Promise<McpRecoveryEvidence>;
 }
 
 /**
@@ -3533,8 +3533,13 @@ export function createMcpToolService(
         }
         const invocationProof = binding.caller.nativeProof;
         let inherited: McpRequestBinding | undefined;
+        const sameOwner = (recorded: McpRequestCaller, current: McpRequestCaller) =>
+          sameCaller(recorded, current) || !!(tool.canonicalSpawnProject && recorded.project
+            && recorded.kind === current.kind && recorded.conversationId === current.conversationId
+            && tool.canonicalSpawnProject(recorded.project) === current.project);
         const authorizedSuccessor = (previous: McpRequestBinding, caller: McpRequestCaller) =>
-          previous.caller.kind === caller.kind && previous.caller.project !== null && previous.caller.project === caller.project
+          previous.caller.kind === caller.kind && previous.caller.project !== null && (previous.caller.project === caller.project
+            || tool.canonicalSpawnProject?.(previous.caller.project) === caller.project)
           && !!previous.caller.conversationId && (tool.mayRecoverSpawn?.(previous, caller)
             ?? caller.predecessors?.includes(previous.caller.conversationId) === true);
         const sessionRefusal = (): McpToolResult | null => {
@@ -3573,12 +3578,13 @@ export function createMcpToolService(
         };
         /* Downstream evidence that has failed to be read is unknown too, with
            the cause on the answer, and never a thrown error. */
-        const readEvidence = (bound: McpRequestBinding, legacy: boolean, fenceAdmission = true): Promise<McpRecoveryEvidence> =>
+        const readEvidence = (bound: McpRequestBinding, legacy: boolean, fenceAdmission = true, spawnClaim?: "held" | "abandoned"): Promise<McpRecoveryEvidence> =>
           tool.recover(bound, {
             legacy,
             context: typedTool === "spawn_agent" ? { ...context, assertCaller: assertSession } : context,
             args: digestArgs,
             ...(inherited ? { inheritedSpawn: true } : {}),
+            ...(spawnClaim ? { spawnClaim } : {}),
             ...(fenceAdmission ? {} : { fenceAdmission: false }),
           }).catch((cause: unknown): McpRecoveryEvidence => ({
             outcome: "unknown",
@@ -3590,7 +3596,7 @@ export function createMcpToolService(
         const readableStoredResult = async (): Promise<McpToolResult | null> => {
           const current = await store.lookup(key);
           if (!current?.result || current.digest !== digest || !current.binding
-            || !sameCaller(current.binding.caller, binding.caller)) return null;
+            || !sameOwner(current.binding.caller, binding.caller)) return null;
           return current.recoveryResult ?? current.result;
         };
         /* Terminal downstream evidence becomes the row's answer, written
@@ -3688,7 +3694,7 @@ export function createMcpToolService(
             outcome = evidence.outcome === "unknown" ? "failure" : "replay";
             return recoveryAnswer(typedTool, requestId, evidence, true);
           }
-          if (!sameCaller(recorded.caller, binding.caller)) {
+          if (!sameOwner(recorded.caller, binding.caller)) {
             if (!recoveryOnly || typedTool === "send_message_to_orchestrator" || record.digest !== digest
               || !authorizedSuccessor(recorded, binding.caller)) return notPermitted();
             if (typedTool !== "spawn_agent") {
@@ -3707,7 +3713,7 @@ export function createMcpToolService(
           }
           // A conflicting persisted key is readable evidence of a mismatch.
           // Refuse it before replaying a result or closing anyone's admission.
-          if (recorded.spawnRegistry && recorded.downstreamKey !== binding.downstreamKey) {
+          if (typedTool === "spawn_agent" && recorded.downstreamKey !== binding.downstreamKey) {
             outcome = "failure";
             return recoveryAnswer(typedTool, requestId, {
               outcome: "unknown", evidence: "mcp-receipt", reason: "the stored launch key contradicts this request",
@@ -3737,18 +3743,18 @@ export function createMcpToolService(
             return answerFromEvidence(await readEvidence(recorded, false), true, record.result, recorded);
           }
           if (record.stage === "claimed") {
-            /* Claimed and never marked dispatching. While its owner lives the
-               dispatch may be a moment away; once the owner is gone the row
-               can be closed for good, and only THEN does absence prove zero
-               effect. Closing it is the permanent pre-dispatch fence: the
-               owner's own markDispatching fails against it. */
             const alive = processOwnerAlive({ ...recorded.owner, token: "" });
-            const expired = typedTool === "spawn_agent" && Date.now() >= Date.parse(recorded.claimedAt) + SPAWN_ADMISSION_MS;
-            if (!alive || expired) {
+            if (typedTool === "spawn_agent") {
+              // An independent restore can roll dispatching back to claimed.
+              // Only the registry writer can exclude a delayed reservation.
+              const evidence = await readEvidence(recorded, false, true, alive ? "held" : "abandoned");
+              return answerFromEvidence(evidence, true, record.result, recorded);
+            }
+            if (!alive) {
               const closed = recoveryAnswer(typedTool, requestId, {
                 outcome: "not-executed",
                 evidence: "mcp-receipt",
-                reason: expired ? "the launch deadline elapsed before dispatch" : "the MCP process that claimed this request ended before it dispatched anything; the attempt is permanently closed",
+                reason: "the MCP process that claimed this request ended before it dispatched anything; the attempt is permanently closed",
                 ids: {},
               }, false);
               let fenced: boolean;
@@ -3878,7 +3884,15 @@ export function createMcpToolService(
         const beforeDispatch = sessionRefusal();
         if (beforeDispatch) {
           try {
-            if (typedTool === "spawn_agent" || binding.target.identity?.startsWith("machine:")) await store.fenceUndispatched(key, digest, beforeDispatch, binding);
+            if (typedTool === "spawn_agent") {
+              // Only this fresh claimant knows it never sent the request.
+              // Session failure belongs to this invocation, not the launch.
+              const closed = recoveryAnswer(typedTool, requestId, {
+                outcome: "not-executed", evidence: "mcp-receipt", ids: {},
+                reason: "the caller changed before dispatch and the claim was closed",
+              }, false);
+              await store.fenceUndispatched(key, digest, closed, binding);
+            } else if (binding.target.identity?.startsWith("machine:")) await store.fenceUndispatched(key, digest, beforeDispatch, binding);
             else await store.fenceUndispatched(key, digest, beforeDispatch);
           } catch { /* No dispatch; the live session is still refused. */ }
           return beforeDispatch;

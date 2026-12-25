@@ -8600,6 +8600,10 @@ export class AgentRegistry {
     return this.sqliteMode === "sqlite" ? this.sqliteStore!.spawnAdmissionIdentity() : null;
   }
 
+  spawnAdmissionDecision(attempt: string) {
+    return this.sqliteMode === "sqlite" ? this.sqliteStore!.spawnAdmissionDecision(attempt) : null;
+  }
+
   closeSpawnAdmission(attempt: string, dispatch: string, identity: string, waitDeadlineAt: number, assertCurrent: () => void) {
     return this.deliveryWriteOrBusy({ label: "spawn.admission.expiry", waitDeadlineAt }, () => {
       assertCurrent();

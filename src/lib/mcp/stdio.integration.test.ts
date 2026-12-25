@@ -12,7 +12,9 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 import { projectForCwd } from "@/lib/scanner/describe";
-import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/succession";
+import { SPAWN_ADMISSION_MS, controlRequestId } from "./controlRequest";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, reconcileOrchestratorSeatSuccession } from "@/lib/orchestrator/seats";
 import { procBackend } from "@/lib/proc";
 import { Database } from "bun:sqlite";
 import React from "react";
@@ -1311,8 +1313,8 @@ function fixtureState<T>(fixture: CausalFixture, operation: () => T): T {
   try { return operation(); } finally { process.env.LLV_STATE_DIR = previous; }
 }
 
-function designateFixtureSeat(fixture: CausalFixture, conversationId: string, key: string, now: string) {
-  const project = projectForCwd(fixture.sandbox)!;
+function designateFixtureSeat(fixture: CausalFixture, conversationId: string, key: string, now: string, cwd = fixture.sandbox) {
+  const project = projectForCwd(cwd)!;
   return fixtureState(fixture, () => {
     beginOrchestratorSeatIntent({ project, mandate: "Inspect fixture launch recovery", clientRequestId: key, mode: "existing", conversationId, now });
     return completeOrchestratorSeatIntent({ project, clientRequestId: key, conversationId,
@@ -1320,24 +1322,188 @@ function designateFixtureSeat(fixture: CausalFixture, conversationId: string, ke
   });
 }
 
-function seedFixtureSuccessor(fixture: CausalFixture, number: number) {
-  const receipt = fixture.registry.beginSpawn("codex", fixture.sandbox, { cwd: fixture.sandbox, title: "Recovery successor" });
-  const transcript = path.join(fixture.sandbox, `successor-${number}.jsonl`);
+function seedFixtureSuccessor(fixture: CausalFixture, number: number, cwd = fixture.sandbox) {
+  const receipt = fixture.registry.beginSpawn("codex", cwd, { cwd, title: "Recovery successor" });
+  const transcript = path.join(cwd, `successor-${number}.jsonl`);
   fs.writeFileSync(transcript, "{}\n");
   fixture.registry.completeSpawn(receipt.launchId, { key: { engine: "codex", sessionId: `fixture-successor-${number}` },
-    artifactPath: transcript, cwd: fixture.sandbox, accountId: null, status: "idle", host: null,
+    artifactPath: transcript, cwd, accountId: null, status: "idle", host: null,
     claimEpoch: 0, claimOwner: null, pendingAction: null });
   return { conversationId: receipt.conversationId, capability: fixture.registry.rotateSpawnCapabilityForReceipt(receipt.launchId) };
 }
 
-function expireFixtureDispatch(fixture: CausalFixture, key: string) {
-  const db = new Database(path.join(fixture.state, "mcp-receipts.sqlite"));
+function resumeFixtureClaim(fixture: CausalFixture) {
+  fs.writeFileSync(path.join(fixture.sandbox, "markers", "dispatch"), "1");
+}
+
+function snapshotClaim(fixture: CausalFixture, key: string) {
+  const filename = path.join(fixture.state, "mcp-receipts.sqlite");
+  const db = new Database(filename);
+  const receiptKey = `spawn_agent:${key}`;
   try {
-    expect(db.query(`UPDATE mcp_receipts SET binding_json=json_set(binding_json,'$.claimedAt','2025-01-01T00:00:00.000Z'),
-    claimed_at=1735689600000 WHERE receipt_key=? AND stage='dispatching'`)
-    .run(`spawn_agent:${key}`).changes).toBe(1);
+    const row = db.query<{ binding_json: string }, [string]>(
+      "SELECT binding_json FROM mcp_receipts WHERE receipt_key=? AND stage='claimed'").get(receiptKey)!;
+    const binding = JSON.parse(row.binding_json);
+    db.query("VACUUM INTO ?").run(path.join(fixture.sandbox, "claimed.sqlite"));
+    return {
+      binding,
+      restore() {
+        const current = new Database(filename);
+        try {
+          current.query("ATTACH DATABASE ? AS backup").run(path.join(fixture.sandbox, "claimed.sqlite"));
+          expect(current.query("REPLACE INTO mcp_receipts SELECT * FROM backup.mcp_receipts WHERE receipt_key=?")
+            .run(receiptKey).changes).toBe(1);
+        } finally { current.close(); }
+      },
+    };
   } finally { db.close(); }
 }
+
+const closedLaunch = { code: "not_executed", details: { nextAction: "new-request-permitted" } };
+
+for (const interrupt of ["crash", "rotation", "legacy"] as const) {
+  test(`a persisted seat claim interrupted by ${interrupt} closes across MCP restart without dispatch`, async () => {
+    const fixture = await causalFixture("claim-stop-", true);
+    let host = await fixture.startHost();
+    designateFixtureSeat(fixture, fixture.caller.conversationId, "initial-seat", "2024-01-01T00:00:00Z");
+    let owner = await fixture.mcp();
+    let successor: McpSession | undefined;
+    const args = spawnArguments(fixture, "interrupted-launch");
+    fixture.control({ holdClaim: true });
+    const pending = call(owner, "spawn_agent", args);
+    try {
+      await fixture.marker("claimed");
+      const current = seedFixtureSuccessor(fixture, 1);
+      if (interrupt !== "rotation") await host.kill();
+      designateFixtureSeat(fixture, current.conversationId, "replacement", "2099-01-01T00:00:00Z");
+      if (interrupt === "rotation") {
+        resumeFixtureClaim(fixture);
+        expect(await pending).toMatchObject({ code: "caller_unidentified" });
+        await host.kill();
+      } else expect(await pending).toMatchObject({ code: "outcome_unknown" });
+      await owner.close();
+      if (interrupt === "legacy") {
+        // Main persisted the same control identity without these two fields.
+        const db = new Database(path.join(fixture.state, "mcp-receipts.sqlite"));
+        try {
+          db.exec(`UPDATE mcp_receipts SET binding_json=json_remove(binding_json,'$.caller.seatEpoch','$.spawnRegistry')
+            WHERE receipt_key='spawn_agent:interrupted-launch';
+            INSERT INTO mcp_receipts(receipt_key,digest,retention,storage_bytes,claimed_at,binding_json,stage)
+            SELECT 'spawn_agent:outside-tenure',digest,retention,storage_bytes,claimed_at,
+              json_set(binding_json,'$.claimedAt','2020-01-01T00:00:00Z','$.clientRequestId','outside-tenure'),stage
+            FROM mcp_receipts WHERE receipt_key='spawn_agent:interrupted-launch'`);
+        } finally { db.close(); }
+      }
+      fixture.control({ mode: "respond" });
+      host = await fixture.startHost();
+      successor = await fixture.mcp({ capability: current.capability });
+      const read = { ...args, recoveryOnly: true };
+      const page = await call(successor, "list_unknown_launch_claims", { limit: 1 });
+      expect(page.items).toMatchObject(interrupt === "rotation" ? [] : [{ clientRequestId: args.clientRequestId }]);
+      if (interrupt === "legacy") {
+        expect(await call(successor, "list_unknown_launch_claims", { limit: 1, cursor: page.nextCursor })).toMatchObject({ items: [] });
+        expect(await call(successor, "spawn_agent", { ...read, clientRequestId: "outside-tenure" })).toMatchObject({ code: "recovery_not_permitted" });
+      }
+      expect(await call(successor, "spawn_agent", read)).toMatchObject(closedLaunch);
+      owner = await fixture.mcp();
+      expect(await call(owner, "spawn_agent", args)).toMatchObject(closedLaunch);
+      expect(fixture.responses()).toEqual([]);
+      expect(fixture.effects()).toEqual([]);
+    } finally {
+      resumeFixtureClaim(fixture);
+      await pending.catch(() => {});
+      await owner.close();
+      await successor?.close();
+      await host.stop();
+    }
+  }, 50_000);
+}
+
+test("a restored claim follows project succession and rotation to the one reserved writer", async () => {
+  const fixture = await causalFixture("claim-restore-", true);
+  let host = await fixture.startHost();
+  const project = projectForCwd(fixture.sandbox)!;
+  designateFixtureSeat(fixture, fixture.caller.conversationId, "initial-seat", "2024-01-01T00:00:00Z");
+  let owner = await fixture.mcp();
+  let successor: McpSession | undefined;
+  const args = spawnArguments(fixture, "restored-reservation");
+  fixture.control({ holdClaim: true, settleWriter: true });
+  const pending = call(owner, "spawn_agent", args);
+  try {
+    await fixture.marker("claimed");
+    const saved = snapshotClaim(fixture, args.clientRequestId);
+    resumeFixtureClaim(fixture);
+    const launched = await pending;
+    expect(launched.ok).toBe(true);
+    const ids = { launchId: launched.launchId, conversationId: launched.conversationId };
+    expect(fixture.registry.spawnReceiptForClientAttempt(saved.binding.downstreamKey)).toMatchObject({
+      ...ids, mcpDispatchId: controlRequestId(saved.binding, "/api/spawn"),
+    });
+    await owner.close();
+    await host.kill();
+    saved.restore();
+    expect(Bun.spawnSync(["git", "init", "--quiet", fixture.sandbox]).exitCode).toBe(0);
+    fixtureState(fixture, () => {
+      expect(recordProjectSuccessions([projectSuccessionFor(project, fixture.sandbox)], ({ source, target }) =>
+        reconcileOrchestratorSeatSuccession(source, target, "2025-01-01T00:00:00Z"))).toHaveLength(1);
+    });
+    fixture.control({ mode: "respond" });
+    host = await fixture.startHost();
+    owner = await fixture.mcp();
+    expect(await call(owner, "list_unknown_launch_claims", {})).toMatchObject({ items: [{ clientRequestId: args.clientRequestId }] });
+    const current = seedFixtureSuccessor(fixture, 1);
+    designateFixtureSeat(fixture, current.conversationId, "successor-seat", "2099-01-01T00:00:00Z");
+    successor = await fixture.mcp({ capability: current.capability });
+    const otherCwd = sandboxDir("other-project-");
+    const other = seedFixtureSuccessor(fixture, 2, otherCwd);
+    designateFixtureSeat(fixture, other.conversationId, "other-seat", "2024-01-01T00:00:00Z", otherCwd);
+    const foreign = await fixture.mcp({ capability: other.capability });
+    try {
+      expect(await call(foreign, "list_unknown_launch_claims", {})).toMatchObject({ ok: true, items: [] });
+      for (const recoveryOnly of [false, true]) {
+        const denied = await call(foreign, "spawn_agent", { ...args, recoveryOnly });
+        expect(denied).toMatchObject({ code: "recovery_not_permitted" });
+        expect(JSON.stringify(denied)).not.toContain(String(launched.launchId));
+      }
+    } finally { await foreign.close(); }
+    expect(await call(successor, "list_unknown_launch_claims", {})).toMatchObject({ items: [{ clientRequestId: args.clientRequestId }] });
+    expect(await call(successor, "spawn_agent", { ...args, recoveryOnly: true })).toMatchObject({ ok: true, ...ids });
+    expect(await call(owner, "spawn_agent", args)).toMatchObject({ ok: true, ...ids });
+    expect(fixture.effects()).toMatchObject([{ kind: "writer", ...ids }]);
+    expect(fixture.responses()).toHaveLength(1);
+  } finally {
+    resumeFixtureClaim(fixture);
+    await pending.catch(() => {});
+    await owner.close();
+    await successor?.close();
+    await host.stop();
+  }
+}, 60_000);
+
+test("a starting launch keeps its positive admission through receipt removal and MCP restart", async () => {
+  const fixture = await causalFixture("retained-spawn-");
+  let host = await fixture.startHost();
+  let owner = await fixture.mcp();
+  const args = spawnArguments(fixture, "retained-reservation");
+  try {
+    const accepted = await call(owner, "spawn_agent", args);
+    expect(accepted).toMatchObject({ ok: true, state: "starting" });
+    const ids = { launchId: accepted.launchId, conversationId: accepted.conversationId };
+    await owner.close();
+    await host.kill();
+    removeDownstreamEvidence(fixture, "spawn_agent", ids);
+    host = await fixture.startHost();
+    owner = await fixture.mcp();
+    for (const recoveryOnly of [false, true]) {
+      expect(await call(owner, "spawn_agent", { ...args, recoveryOnly })).toMatchObject({ ok: true, outcome: "accepted", ...ids });
+    }
+    expect(fixture.responses()).toHaveLength(1);
+    expect(fixture.effects()).toMatchObject([{ kind: "writer", ...ids }]);
+  } finally {
+    await owner.close();
+    await host.stop();
+  }
+}, 40_000);
 
 test("only the current seat can page and fence its predecessor's lost dispatch before the late request arrives", async () => {
   const fixture = await causalFixture("late-spawn-", true);
@@ -1348,11 +1514,15 @@ test("only the current seat can page and fence its predecessor's lost dispatch b
   let successor: McpSession | undefined;
   let original: Promise<unknown> | undefined;
   try {
-    fixture.control({ mode: "hold-before" });
+    fixture.control({ mode: "hold-before", holdClaim: true });
     const args = spawnArguments(fixture, "delayed-reservation");
     original = call(owner, "spawn_agent", args);
+    await fixture.marker("claimed");
+    const saved = snapshotClaim(fixture, args.clientRequestId);
+    resumeFixtureClaim(fixture);
     await Promise.race([fixture.marker("reached"), original.then(() => { throw new Error("dispatch did not reach admission"); })]);
-    expireFixtureDispatch(fixture, "delayed-reservation");
+    saved.restore();
+    fixture.control({ recoveryClockOffset: SPAWN_ADMISSION_MS });
     const current = seedFixtureSuccessor(fixture, 1);
     designateFixtureSeat(fixture, current.conversationId, "successor-seat", "2025-02-01T00:00:00Z");
     successor = await fixture.mcp({ capability: current.capability });
@@ -1367,15 +1537,21 @@ test("only the current seat can page and fence its predecessor's lost dispatch b
     expect(JSON.stringify(page)).not.toContain("Inspect the fixture checkout");
     expect(await call(successor, "list_unknown_launch_claims", { limit: 1, cursor: page.nextCursor })).toMatchObject({ items: [] });
     expect(await call(successor, "spawn_agent", { ...read, prompt: "changed" })).toMatchObject({ code: "recovery_not_permitted" });
-    expect(await call(successor, "spawn_agent", read)).toMatchObject({ code: "not_executed" });
+    expect(await call(successor, "spawn_agent", read)).toMatchObject(closedLaunch);
+    expect(fixture.registry.spawnAdmissionDecision(saved.binding.downstreamKey)).toEqual({
+      dispatch: controlRequestId(saved.binding, "/api/spawn"), launch: null, conversation: null,
+    });
     fixture.control({ mode: "respond" });
     fixture.release();
+    await fixture.marker("answered");
     await original;
+    expect(fixture.responses()).toMatchObject([{ pathname: "/api/spawn", status: 409 }]);
     expect(fixture.effects()).toEqual([]);
     expect(fixture.registry.spawnReceiptForClientAttempt(downstream("spawn_agent", args.clientRequestId))).toBeNull();
     expect(await call(successor, "list_unknown_launch_claims", {})).toMatchObject({ items: [] });
     expect(await call(successor, "spawn_agent", read)).toMatchObject({ code: "not_executed" });
   } finally {
+    resumeFixtureClaim(fixture);
     fixture.release();
     await original?.catch(() => {});
     await owner.close();
@@ -1397,8 +1573,7 @@ test("spawn_agent closes an expired dispatch after the receiver and MCP restart"
     await host.kill();
     expect(await lost).toMatchObject({ code: "outcome_unknown" });
     await mcp.close();
-    expireFixtureDispatch(fixture, "lost-before-reservation");
-    fixture.control({ mode: "respond" });
+    fixture.control({ mode: "respond", recoveryClockOffset: SPAWN_ADMISSION_MS });
     host = await fixture.startHost();
     mcp = await fixture.mcp();
     for (const recoveryOnly of [true, false]) {

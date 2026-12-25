@@ -202,7 +202,7 @@ import { forgeCacheView } from "@/lib/forge/cache";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { languageMismatchWarning } from "@/lib/i18n/proseLanguage";
 import { legatusDecisionsEnabled, operatorLocale, operatorTimeZone, withLegatusDecisionSetting } from "@/lib/operator/settings";
-import { canonicalProject, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
+import { canonicalProject, projectAliasKeys, projectAliasSnapshot, recordedProjectRemote, recordedProjectRemotes } from "@/lib/projects/aliases";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import {
@@ -1211,6 +1211,7 @@ export interface ViewerMcpDomainDependencies {
       The caller cannot supply this lineage. */
   recoveryPredecessors?(project: string, conversationId: string): readonly string[];
   spawnAdmissionRegistry?(): AgentRegistry;
+  spawnAdmissionNow?(): number;
   /** #1582: read one request-bound spawn admission fence. */
   readSpawnAdmissionFence?(clientAttemptId: string): SpawnAdmissionFence | null;
   /** #2518: files an approved bug report. Absent means production, which
@@ -2015,6 +2016,9 @@ async function spawnAgent(args: McpToolArgs, control: ViewerControlDependencies,
         { code: "binding_mismatch", status: 400 },
       );
     }
+  }
+  if (context?.binding?.spawnRegistry && context.binding.spawnRegistry !== (dependencies?.spawnAdmissionRegistry ?? agentRegistry)().spawnAdmissionIdentity()) {
+    throw new McpUnadmittedRefusal("The launch registry changed before dispatch.", { retryable: true });
   }
   const launcher = mcpSpawnLauncher(dependencies);
   const result = await dispatchControl(control)("/api/spawn", spawnDispatchBody(args, clientAttemptId, launcher, deployerLauncher), {
@@ -9389,12 +9393,22 @@ function spawnCaller(dependencies: ViewerMcpDomainDependencies): McpRequestCalle
     ? { ...caller, seatEpoch: seat.seatEpoch } : caller;
 }
 
+function spawnRotation(projects: readonly string[]) {
+  const record = rotationRecordOrUnknown();
+  if (!record || projects.length === 1) return record;
+  const keys = new Set(projects);
+  return { ...record, revocations: record.revocations.map(row =>
+    keys.has(row.project) ? { ...row, project: projects[0]! } : row) };
+}
+
 /** A conversation can make calls before taking a seat or after leaving it.
  * Older bindings need a dated tenure. New ones carry the actual seat epoch. */
-function mayRecoverSpawn(binding: McpRequestBinding, caller: McpRequestCaller, record = rotationRecordOrUnknown()): boolean {
+function mayRecoverSpawn(binding: McpRequestBinding, caller: McpRequestCaller,
+  projects = caller.project ? projectAliasKeys(caller.project) : [], record = spawnRotation(projects)): boolean {
   const previous = binding.caller;
-  if (!caller.seatEpoch || !caller.project || !caller.conversationId || previous.project !== caller.project
-    || !previous.conversationId || previous.kind !== caller.kind || binding.target.project !== caller.project) return false;
+  if (!caller.seatEpoch || !caller.project || !caller.conversationId || caller.project !== projects[0]
+    || !previous.project || !projects.includes(previous.project) || !previous.conversationId || previous.kind !== caller.kind
+    || !binding.target.project || !projects.includes(binding.target.project)) return false;
   if (!record || rotationSuccessorOf(previous.conversationId, record)?.conversationId !== caller.conversationId) return false;
   const at = Date.parse(binding.claimedAt);
   return record.revocations.some(row => row.project === caller.project && row.conversationId === previous.conversationId
@@ -9408,33 +9422,41 @@ function listUnknownLaunchClaims(args: McpToolArgs, dependencies: ViewerMcpDomai
   const refused = () => new McpToolRefusal("launch claims require the current project seat", { code: "recovery_not_permitted" });
   if (!caller.seatEpoch || !caller.project || !caller.conversationId || args.project !== undefined && args.project !== caller.project) throw refused();
   const limit = Math.max(1, Math.min(25, Math.floor(Number(args.limit) || 10)));
-  const scope = crypto.createHash("sha256").update(JSON.stringify(["list_unknown_launch_claims", caller, limit])).digest("hex");
+  const projects = projectAliasKeys(caller.project);
+  const scope = crypto.createHash("sha256").update(JSON.stringify(["list_unknown_launch_claims", caller, limit, projects])).digest("hex");
   const assert = () => { if (JSON.stringify(current()) !== JSON.stringify(caller)) throw refused(); };
   retainResponseAuthority(context ?? {}, assert);
   const cursors = mcpPageCursorStore();
-  const after = args.cursor === undefined ? "0" : cursors.resolve(args.cursor, scope);
-  if (after === null) throw new McpToolRefusal("launch claim cursor expired or changed", { code: "cursor_reset" });
+  const position = args.cursor === undefined ? "[0,0]" : cursors.resolve(args.cursor, scope);
+  if (position === null) throw new McpToolRefusal("launch claim cursor expired or changed", { code: "cursor_reset" });
+  let [index, after] = JSON.parse(position) as [number, number];
   const store = new SqliteMcpReceiptStore(statePath("mcp-receipts.sqlite"), { preparedOnly: true, busyTimeoutMs: 0 });
   try {
-    const record = rotationRecordOrUnknown();
-    const rows = store.openSeatSpawns(caller.project, Number(after), limit);
+    const record = spawnRotation(projects);
     const items = [];
-    let last = Number(after), bytes = 0;
-    for (const { binding, stage, sequence } of rows) {
-      if (binding.target.project === caller.project && (binding.caller.conversationId === caller.conversationId
-        && binding.caller.seatEpoch === caller.seatEpoch || mayRecoverSpawn(binding, caller, record))) {
-        const item = { clientRequestId: binding.clientRequestId, stage, claimedAt: binding.claimedAt,
-          settleAfter: new Date(Date.parse(binding.claimedAt) + SPAWN_ADMISSION_MS).toISOString() };
-        const size = Buffer.byteLength(JSON.stringify(item));
-        if (items.length && bytes + size > 12_000) break;
-        bytes += size;
-        items.push(item);
+    // One indexed range per alias. Bound both seeks and candidates even
+    // when the page contains only private calls from before seat activation.
+    let remaining = limit, bytes = 0;
+    pages: for (let seeks = 0; index < projects.length && remaining && seeks < 25; seeks++) {
+      const rows = store.openSeatSpawns(projects[index]!, after, remaining);
+      for (const { binding, stage, sequence } of rows) {
+        const own = binding.caller.conversationId === caller.conversationId && binding.caller.kind === caller.kind
+          && binding.caller.seatEpoch === caller.seatEpoch && binding.target.project && projects.includes(binding.target.project);
+        if (own || mayRecoverSpawn(binding, caller, projects, record)) {
+          const item = { clientRequestId: binding.clientRequestId, stage, claimedAt: binding.claimedAt,
+            settleAfter: new Date(Date.parse(binding.claimedAt) + SPAWN_ADMISSION_MS).toISOString() };
+          const size = Buffer.byteLength(JSON.stringify(item));
+          if (items.length && bytes + size > 12_000) break pages;
+          bytes += size;
+          items.push(item);
+        }
+        after = sequence;
+        remaining--;
       }
-      last = sequence;
+      if (remaining) { index++; after = 0; }
     }
     assert();
-    const more = rows.length === limit || last < (rows.at(-1)?.sequence ?? 0);
-    return { items, nextCursor: more ? cursors.issue(scope, String(last)) : null };
+    return { items, nextCursor: index < projects.length ? cursors.issue(scope, JSON.stringify([index, after])) : null };
   } finally { store.close(); }
 }
 
@@ -9826,10 +9848,13 @@ async function bindSpawn(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
   refuseCrossProjectFromSeat("spawn_agent", () => project, args, dependencies);
   const taskError = spawnTaskProjectError(args.taskId, cwd, dependencies.loadTasks);
   if (taskError) throw new McpToolRefusal(taskError, { code: "invalid_request", status: 400 });
-  const spawnRegistry = dependencies.spawnAdmissionRegistry?.().spawnAdmissionIdentity();
+  const spawnRegistry = (dependencies.spawnAdmissionRegistry ?? agentRegistry)().spawnAdmissionIdentity();
+  if (!spawnRegistry) throw new McpUnadmittedRefusal("Launch recovery requires a prepared SQLite registry. No launch was requested.", {
+    code: "spawn_admission_unavailable", retryable: true,
+  });
   return {
     caller,
-    ...(spawnRegistry ? { spawnRegistry } : {}),
+    spawnRegistry,
     target: { project, identity: cwd },
     downstreamKey: `mcp_spawn_${crypto.createHash("sha256").update(requestId(args)).digest("hex")}`,
   };
@@ -10041,30 +10066,46 @@ async function recoverSpawn(
     return { outcome: "unknown", evidence: "spawn-receipt", reason: `the launch record could not be read: ${error instanceof Error ? error.message : String(error)}`, ids: {} };
   }
   let receipts = registryRowsMatching(snapshot, "receipts", "clientAttemptId", key);
-  // Absence is never proof. Let the registry writer decide between
-  // a reservation and permanent closure of this exact dispatch.
-  if (!receipts.length && !legacy && fenceAdmission && binding.spawnRegistry && dependencies.spawnAdmissionRegistry
-    && Date.now() >= Date.parse(binding.claimedAt) + SPAWN_ADMISSION_MS) {
-    const deadline = Math.min(context?.deadlineAt ?? Infinity, Date.now() + 4_000);
-    const closed = await dependencies.spawnAdmissionRegistry().closeSpawnAdmission(
-      key, controlRequestId(binding, "/api/spawn"), binding.spawnRegistry, deadline, () => {
+  // A restored MCP snapshot may say claimed even after reservation. A
+  // pre-upgrade claim can be fenced against the current registry under its
+  // original key. New claims additionally require the original registry file.
+  if (!receipts.length && !legacy && (binding.spawnRegistry || options.spawnClaim)) {
+    const registry = (dependencies.spawnAdmissionRegistry ?? agentRegistry)();
+    const dispatch = controlRequestId(binding, "/api/spawn");
+    const identity = binding.spawnRegistry ?? registry.spawnAdmissionIdentity();
+    if (!identity) return unknown("launch admission fencing is unavailable");
+    const now = dependencies.spawnAdmissionNow?.() ?? Date.now();
+    let decision;
+    if (fenceAdmission && (options.spawnClaim === "abandoned" || now >= Date.parse(binding.claimedAt) + SPAWN_ADMISSION_MS)) {
+      const deadline = Math.min(context?.deadlineAt ?? Infinity, Date.now() + 4_000);
+      const closed = await registry.closeSpawnAdmission(key, dispatch, identity, deadline, () => {
         context?.signal?.throwIfAborted();
         context?.assertCaller?.();
       });
-    if (closed.receipt) receipts = [closed.receipt];
-    else if (closed.decision.launch && closed.decision.conversation) {
-      return { outcome: "accepted", evidence: "spawn-receipt", reason: "retained launch reservation",
-        ids: { launchId: closed.decision.launch, conversationId: closed.decision.conversation } };
-    } else if (closed.decision.launch === null && closed.decision.conversation === null) {
-      return { outcome: "not-executed", evidence: "spawn-admission-fence",
-        reason: "the launch deadline elapsed before reservation", ids: {} };
-    } else return unknown("invalid launch admission decision");
+      if (closed.receipt) receipts = [closed.receipt];
+      else if (closed.decision.launch === null && closed.decision.conversation === null) {
+        return { outcome: "not-executed", evidence: "spawn-admission-fence",
+          reason: "launch admission closed before reservation", ids: {} };
+      } else decision = closed.decision;
+    }
+    // A prior acceptance forbids negative settlement. Its positive decision
+    // remains readable even after the full launch receipt has been removed.
+    if (!receipts.length) {
+      decision ??= registry.spawnAdmissionDecision(key);
+      if (decision && decision.dispatch !== dispatch) return {
+        ...unknown("the retained admission belongs to another request"), ownership: "unknown",
+      };
+      if (decision?.launch && decision.conversation) return {
+        outcome: "accepted", evidence: "spawn-receipt", reason: "retained launch reservation",
+        ids: { launchId: decision.launch, conversationId: decision.conversation },
+      };
+    }
   }
   if (receipts.length === 0) {
     if (legacy || !args) return unknown();
     // A successor cannot reconstruct the predecessor's launcher attribution.
     // Only the original dispatch may probe role validation before expiry.
-    if (inheritedSpawn || !fenceAdmission) return unknown();
+    if (options.spawnClaim || inheritedSpawn || !fenceAdmission) return unknown();
     let body: Record<string, unknown>;
     let unstampedDigest: string | undefined;
     let launcherRefused = false;
@@ -10271,6 +10312,7 @@ export function viewerMcpRecoverableTools(
     spawn_agent: {
       bind: (args) => bindSpawn(args, domainDependencies),
       currentCaller: () => runWithMcpCallerResolution(() => spawnCaller(domainDependencies)),
+      canonicalSpawnProject: canonicalProject,
       mayRecoverSpawn,
       bindForRecovery: (args) => launchRecoveryBinding(args, domainDependencies, "cwd"),
       authorizeClaim: (args, binding) => {

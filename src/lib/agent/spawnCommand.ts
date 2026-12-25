@@ -1037,7 +1037,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       try { return await registry.beginSpawnRequestAsync(request, () => {
         // Both normal and pinned-account preflight reservations enter here.
         // Rechecks after reservation must still admit membership and replay.
-        if (mcpDispatchId && clientAttemptId?.startsWith("mcp_spawn_") && Date.now() >= requestTime(mcpDispatchId)! + SPAWN_ADMISSION_MS
+        if (mcpDispatchId && clientAttemptId?.startsWith("mcp_spawn_")
+          && (Date.now() >= requestTime(mcpDispatchId)! + SPAWN_ADMISSION_MS || registry.spawnAdmissionDecision(clientAttemptId))
           && !registry.spawnReceiptForClientAttempt(clientAttemptId)) {
           throw new SpawnAdmissionFenceConflictError();
         }

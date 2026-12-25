@@ -3041,32 +3041,6 @@ describe("original-key recovery (#1490)", () => {
     expect(store.lookup("spawn_agent:recover-1")).toMatchObject({ stage: "dispatching" });
   });
 
-  test("a spawn claim interrupted before dispatch can be closed by its owner or current successor", async () => {
-    const probe = recoveryHarness(OWNER);
-    await probe.service.callTool("spawn_agent", SPAWN);
-    const key = "spawn_agent:recover-1";
-    const { digest, binding } = (await probe.store.lookup(key))!;
-    const successor = { ...OTHER, predecessors: ["conversation_owner"] };
-    for (const [caller, abandoned] of [
-      [OWNER, { ...binding!, owner: { pid: 2 ** 22 - 1, startIdentity: null } }],
-      [successor, { ...binding!, owner: { pid: 2 ** 22 - 1, startIdentity: null } }],
-      [successor, { ...binding!, claimedAt: "2025-01-01T00:00:00Z" }],
-    ] as const) {
-      const store = new MemoryMcpReceiptStore();
-      expect(store.claim(key, digest, "durable", abandoned)).toEqual({ kind: "fresh" });
-      const args = { ...SPAWN, recoveryOnly: true };
-      for (const foreign of [OTHER, { ...successor, project: "proj-b" }]) {
-        expect(await recoveryHarness(foreign, store).service.callTool("spawn_agent", args))
-          .toMatchObject({ code: "recovery_not_permitted" });
-      }
-      const read = recoveryHarness(caller, store);
-      expect(await read.service.callTool("spawn_agent", args)).toMatchObject({ code: "not_executed" });
-      expect(store.lookup(key)).toMatchObject({ stage: "not-executed" });
-      expect(store.markDispatching(key, digest, abandoned)).toBe(false);
-      expect(read.bindingCalls).toHaveLength(0);
-    }
-  });
-
   test("a claim whose owner died before dispatch is closed as not-executed; a live owner's claim stays unknown", async () => {
     const store = new MemoryMcpReceiptStore();
     const harness = recoveryHarness(OWNER, store);

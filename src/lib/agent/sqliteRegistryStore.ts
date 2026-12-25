@@ -3837,8 +3837,14 @@ export class SqliteAgentRegistryStore {
   }
 
   spawnAdmissionIdentity(): string | null {
-    return this.db.query("SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='registry_spawn_admission'").get()
+    return this.db.query(`SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='registry_spawn_admission'
+      AND tbl_name='registry_rows' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_spawn_admissions')`).get()
       ? databaseFileIdentity(this.filename) : null;
+  }
+
+  spawnAdmissionDecision(attempt: string) {
+    return this.db.query<{ dispatch: string | null; launch: string | null; conversation: string | null }, [string]>(
+      "SELECT dispatch,launch,conversation FROM registry_spawn_admissions WHERE attempt=?").get(attempt);
   }
 
   /** Called under the same registry writer as a fresh receipt. A positive
@@ -3849,8 +3855,7 @@ export class SqliteAgentRegistryStore {
       throw new Error("spawn admission continuity unavailable");
     this.db.query(`INSERT INTO registry_spawn_admissions(attempt,dispatch) VALUES (?,?)
       ON CONFLICT(attempt) DO NOTHING`).run(attempt, dispatch);
-    const decision = this.db.query<{ dispatch: string | null; launch: string | null; conversation: string | null }, [string]>(
-      "SELECT dispatch,launch,conversation FROM registry_spawn_admissions WHERE attempt=?").get(attempt);
+    const decision = this.spawnAdmissionDecision(attempt);
     if (!decision || decision.dispatch !== dispatch) throw new Error("spawn admission identity changed");
     this.db.exec("COMMIT");
     this.writerHeld = false;
