@@ -1,4 +1,3 @@
-import { SQLiteError } from "bun:sqlite";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -162,16 +161,23 @@ function main(): void {
     backupSha256: result.receipt.backup.sha256 }));
 }
 
+const maintenanceCodes = new Set(["ENOENT", "EACCES", "EPERM", "EBUSY", "EAGAIN", "ENOSPC", "EROFS", "EIO",
+  "SQLITE_BUSY", "SQLITE_LOCKED", "SQLITE_READONLY", "SQLITE_CANTOPEN", "SQLITE_CORRUPT", "SQLITE_IOERR", "SQLITE_FULL"]);
+
+export function maintenanceFailure(error: unknown): string {
+  if (error instanceof ResumeSetupRefused) return error.message;
+  if (error instanceof Error) {
+    const code = "code" in error ? error.code : undefined;
+    if (typeof code === "string" && maintenanceCodes.has(code)) return code;
+    if (error.message === "agent registry writer busy") return "agent registry writer busy";
+  }
+  return "checkout resume maintenance refused";
+}
+
 if (import.meta.main) {
   try { main(); }
   catch (error) {
-    // Emit only our fixed reasons and recognized codes. Dependency errors can
-    // include paths or values even when they are plain Errors.
-    if (error instanceof ResumeSetupRefused) console.error(error.message);
-    else if (error instanceof SQLiteError && error.code === "SQLITE_BUSY") console.error("SQLITE_BUSY");
-    // Preserve the maintenance writer's fixed contention reason.
-    else if (error instanceof Error && error.message === "agent registry writer busy") console.error("agent registry writer busy");
-    else console.error("checkout resume maintenance refused");
+    console.error(maintenanceFailure(error));
     process.exitCode = 1;
   }
 }

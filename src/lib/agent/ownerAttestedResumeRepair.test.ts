@@ -557,3 +557,29 @@ with open(sys.argv[1], "a") as lock:
     expect(f.registry.launchSetupBlocker()).toBe(LIVE);
   } finally { f.registry.close(); }
 });
+
+test.skipIf(process.platform !== "linux")("maintenance emits fixed system categories without private details", () => {
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "maintenance-"));
+  try {
+    const env = { ...process.env, LLV_STATE_DIR: state };
+    const missing = Bun.spawnSync([process.execPath, cli, "inspect-copy", "private-input"], { env });
+    expect(missing.exitCode).toBe(1);
+    expect(missing.stderr.toString()).toBe("ENOENT\n");
+    for (const code of ["ENOENT", "EACCES", "EBUSY", "SQLITE_BUSY", "private-value"]) {
+      const expected = code === "private-value" ? "checkout resume maintenance refused" : code;
+      const child = Bun.spawnSync([process.execPath, "-e", `
+        import { maintenanceFailure } from ${JSON.stringify(cli)};
+        console.log(maintenanceFailure(Object.assign(new Error("private-path"), { code: process.argv.at(-1) })));
+      `, code], { env });
+      expect(child.stdout.toString().trim()).toBe(expected);
+      const wrapper = Bun.spawnSync(["python3", "-c", `
+import errno, runpy, sqlite3, sys
+code = sys.argv[2]
+error = sqlite3.OperationalError("private-path") if code.startswith("SQLITE_") else OSError(getattr(errno, code, -1), "private-path")
+if code.startswith("SQLITE_"): error.sqlite_errorname = code
+print(runpy.run_path(sys.argv[1])["maintenance_failure"](error))
+`, cli.replace(/\.ts$/, ".py"), code], { env });
+      expect(wrapper.stdout.toString().trim()).toBe(code === "private-value" ? "None" : code);
+    }
+  } finally { fs.rmSync(state, { recursive: true, force: true }); }
+});
