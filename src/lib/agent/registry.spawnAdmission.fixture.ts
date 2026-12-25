@@ -33,13 +33,15 @@ const admission = spyOn(registry, "accountMutationWrite").mockImplementation(asy
   if (label === "spawn membership record" && mode !== "membership-cutoff") {
     writer = Bun.spawn([process.execPath, "-e", `
       const { Database } = await import("bun:sqlite");
+      const { observeRegistryWriter } = await import("./src/lib/agent/registryWriter.ts");
       const db = new Database(process.argv[1]);
+      if (process.argv[2] === "cutoff") observeRegistryWriter(db, process.argv[1], "fixture.membership");
       db.exec("BEGIN IMMEDIATE");
       process.stdout.write("held\\n");
       for await (const _ of Bun.stdin.stream()) break;
       db.exec("ROLLBACK");
       db.close();
-    `, filename.replace(/\.json$/, ".sqlite")], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+    `, filename.replace(/\.json$/, ".sqlite"), mode], { stdin: "pipe", stdout: "pipe", stderr: "pipe" });
     const reader = (writer.stdout as ReadableStream<Uint8Array>).getReader();
     try {
       const held = await reader.read();

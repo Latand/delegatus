@@ -9710,7 +9710,13 @@ export class AgentRegistry {
     // Membership can need a separate state writer, so two seconds is not enough
     // to admit and then record it under load.
     const deadline = Math.min(options.deadline ?? Infinity, performance.now() + (this.writerDeadlineMs ?? 30_000));
-    const busy = (label: string) => new RegistryWriterBusyError(label, this.writerHolderDetail());
+    // A holder can leave during backoff. Sample once per contended write,
+    // before waiting, and discard that evidence when the write succeeds.
+    let contention: string | undefined;
+    const onContention = () => { contention ??= this.writerHolderDetail(); };
+    const busy = (label: string) => new RegistryWriterBusyError(label, this.sqliteStore
+      ? contention ? `${contention} (observed during admission)` : "deadline expired before SQLite contention"
+      : this.writerHolderDetail());
     const remaining = () => Math.max(0, deadline - performance.now());
     const check = (label: string) => {
       if (performance.now() >= deadline) throw busy(label);
@@ -9718,8 +9724,9 @@ export class AgentRegistry {
     };
     check(`${caller} admission`);
     const written = await this.accountMutationWrite(`${caller} admission`, () => this.reserveSpawnRequest(input),
-      () => check(`${caller} admission`), { waitMs: remaining() });
+      () => check(`${caller} admission`), { waitMs: remaining(), onContention });
     if (!written.acquired) throw busy(`${caller} admission`);
+    contention = undefined;
     const result = written.value;
     // Only this invocation's fresh reservation is its own admission in flight.
     const inFlight = result.kind === "created" ? result.receipt.launchId : null;
@@ -9744,8 +9751,9 @@ export class AgentRegistry {
           await new Promise<void>(resolve => setImmediate(resolve));
           const recorded = await this.accountMutationWrite(`${caller} membership record`, () => {
             this.recordSpawnMembership(result.receipt, admission.taskIds);
-          }, () => check(`${caller} membership record`), { waitMs: remaining() });
+          }, () => check(`${caller} membership record`), { waitMs: remaining(), onContention });
           if (!recorded.acquired) throw busy(`${caller} membership record`);
+          contention = undefined;
         }
       }
       check(`${caller} admission`);
@@ -9782,6 +9790,7 @@ export class AgentRegistry {
     operationId?: string | null;
     correlate?: (value: T) => BlockingWaitCorrelation | null;
     waitMs?: number;
+    onContention?: () => void;
     /** Mixed account/state writers share state.sqlite with this registry.
      * Probe first, then release SQLite before their callback; account custody
      * remains held and every registry mutation still makes a zero-wait probe.
@@ -9819,6 +9828,7 @@ export class AgentRegistry {
                 return probe.acquired ? withWaitCorrelation(correlation, invoke) : probe;
               }
               const probe = this.deliveryWriteNow(correlation, invoke, { recordRefusal: false });
+              if (!probe.acquired) options.onContention?.();
               return probe.acquired ? probe.value : probe;
             }, {
               holder: label, caller: label,
