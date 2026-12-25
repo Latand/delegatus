@@ -1,4 +1,4 @@
-import { Database } from "bun:sqlite";
+import type { Database } from "bun:sqlite";
 import type { Pipeline } from "@/lib/pipelines/types";
 import fs from "node:fs";
 import path from "node:path";
@@ -75,7 +75,8 @@ function includeBrief(scope: LiveMergerScope, text?: string | null) {
 function selectedMembers(directory: string, launchId: string, pipelineId: string | null): number[] {
   const filename = path.join(directory, "attempt-temp.sqlite");
   if (!fs.existsSync(filename)) return [];
-  const db = new Database(filename, { readonly: true, strict: true });
+  const sqlite = process.getBuiltinModule!("bun:sqlite") as typeof import("bun:sqlite");
+  const db: Database = new sqlite.Database(filename, { readonly: true, strict: true });
   const members: number[] = [];
   try {
     db.exec("PRAGMA busy_timeout=0");
