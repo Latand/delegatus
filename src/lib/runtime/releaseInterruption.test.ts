@@ -5,7 +5,7 @@ import { Database } from "bun:sqlite";
 import { injectStateWriteFaultForTests } from "@/lib/state/sqliteStateStore";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setSystemTime, spyOn, test } from "bun:test";
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
@@ -3739,4 +3739,66 @@ test.each([
   const second = await bootChild();
   expect(second.writes).toEqual([]);
   expect(second.cuts).toEqual(first.cuts);
+});
+
+const stoppedShell = {
+  type: "user", origin: { kind: "task-notification" }, promptSource: "system", rowSource: "harness",
+  queueTranscriptOnly: true, message: { role: "user", content:
+    "<task-notification><task-id>gatetask1</task-id><status>stopped</status></task-notification>" },
+};
+
+test("a transcript-only shell notice preserves idle and active turn states on resume", async () => {
+  const { turnStateFromRecords } = await import("@/lib/agentState/nativeTurnState");
+  const prior = waitingOnBackgroundTranscript();
+  for (const authoritative of [false, true]) {
+    const read = (...records: Record<string, unknown>[]) => turnStateFromRecords(records, "claude", authoritative).state;
+    expect(read(...prior, stoppedShell)).toBe("terminal");
+    expect(read(...prior.slice(0, -1), stoppedShell)).toBe("busy");
+    expect(read(...prior, { ...stoppedShell, origin: { kind: "human" } })).toBe("busy");
+    expect(read(...prior, { ...stoppedShell, queueTranscriptOnly: false })).toBe("busy");
+  }
+});
+
+test.each(["idle", "active", "stopped", "paused stage", "recent failure"])("standalone background recovery with an unverified send (%s)", async mode => {
+  await withJournal(async journal => {
+    const cut = incumbentConversation("claude", cutSessionId(190), deadEngine(2_000_001_390), waitingOnBackgroundTranscript());
+    markHosted(cut, "idle");
+    const registry = new AgentRegistry(cut.registryFile);
+    const id = "unverified-send";
+    try {
+      setSystemTime(Date.now() - (mode === "recent failure" ? 1_000 : 120_000));
+      const row = registry.holdDelivery(cut.conversationId, "prior message", id, "text", [], null,
+        { operationId: id, kind: "send", policy: "queue", turnId: null });
+      registry.beginDeliveryAttempt(row.id, row.generationId!);
+      registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+    } finally { setSystemTime(); registry.close(); }
+    const ledger = createFakeDeliveryLedger();
+    const client = journalClient(journal);
+    const effects = client.effectBatch.bind(client);
+    if (mode === "stopped") client.effectBatch = async (kinds, ...args) => kinds?.includes("runtime.interrupt-boundary")
+      ? [{ id: "stop-effect", eventSeq: 1, kind: "runtime.interrupt-boundary", payload: { conversationId: cut.conversationId, operationId: "stop",
+        admittedAt: new Date().toISOString(), origin: "operator", originAuthenticated: true } }]
+      : effects(kinds, ...args);
+    const boot = await successorBoot(cut.registryFile, journal, ledger, { client,
+      ...(mode === "active" ? { survivingEngine: { process: captureProcessIdentity(process.pid), activeTurnRef: "real-work" } } : {}),
+      duringAdoption: async updated => {
+        appendTranscript(cut, [{ ...stoppedShell, timestamp: new Date().toISOString() }]);
+        if (mode === "paused stage") {
+          updated.rememberMembership(cut.conversationId, {
+            kind: "pipeline", containerId: "paused", role: "builder", slot: "build:1",
+            stageId: "build", stageOrder: 0, round: 1, parentConversationId: null,
+          });
+        }
+      },
+    });
+    expect(boot.error).toBeNull();
+    await settle(() => ledger.writes.length > 0, 300);
+    expect(ledger.writes).toHaveLength(mode === "idle" ? 1 : 0);
+    if (mode === "idle") {
+      expect(continuationsIn(ledger)[0]).toContain("background task gatetask1");
+      expect((await successorBoot(cut.registryFile, journal, ledger)).error).toBeNull();
+      await kickStructuredDeliveryQueue(true);
+      expect(ledger.writes).toHaveLength(1);
+    }
+  });
 });

@@ -376,6 +376,7 @@ interface StructuredStartupSignals {
   admittedMessages: ReadonlyMap<string, readonly {
     idempotencyKey: string;
     deliveredAt: number | null;
+    failedAt?: number;
     pending: boolean;
   }[]>;
   evidenceIsCurrent?: () => Promise<boolean>;
@@ -1302,8 +1303,15 @@ function interruptionObligationDischarge(
   return newerDelivered ? "a newer message already resumed the conversation" : null;
 }
 
-/** Pending and ambiguous sends hold the cut regardless of admission time;
-    only positively timed post-cut delivery discharges it. */
+function standaloneBackgroundCut(obligation: InterruptionObligation): boolean {
+  return obligation.engine === "claude" && !obligation.stage && !obligation.seat
+    && obligation.reason !== "account-guard" && obligation.boundary !== ORPHAN_STOP_BOUNDARY
+    && !!obligation.checkpoint.backgroundTasks?.length;
+}
+
+/** Pending sends hold the cut. For a standalone background task a failure
+    already terminal before the last assistant reply cannot resume that work.
+    Its delivery stays unverified and is never retried here. */
 function newerInterruptionMessages(
   registry: AgentRegistry,
   obligation: InterruptionObligation,
@@ -1313,6 +1321,10 @@ function newerInterruptionMessages(
   const conversationId = registry.canonicalConversationId(obligation.conversationId);
   const recordedAt = Date.parse(obligation.recordedAt);
   const conversationIds = conversationIdsResolvingTo(snapshot, conversationId);
+  const answeredAt = standaloneBackgroundCut(obligation) && obligation.checkpoint.lastEventKind === "assistant-message"
+    ? obligation.checkpoint.lastEventAt ?? 0 : 0;
+  const blockingFailure = (receipt: ReturnType<typeof sendReceiptFor>) =>
+    receipt?.resend !== "safe" && !(receipt?.state === "failed" && Date.parse(receipt.settledAt ?? "") < answeredAt);
   const held = registryRowsMatching(snapshot, "heldDeliveries", "conversationId", conversationIds).filter(delivery =>
     (delivery.command.kind === "send" || delivery.command.kind === "steer")
       && delivery.clientMessageId !== obligation.id);
@@ -1323,14 +1335,14 @@ function newerInterruptionMessages(
   return [
     ...journal.map(message => ({
       delivered: message.deliveredAt !== null && message.deliveredAt > recordedAt,
-      pending: message.pending,
+      pending: message.pending && !(message.failedAt !== undefined && message.failedAt < answeredAt),
     })),
     ...held.map(delivery => {
       const deliveredAt = delivery.deliveredAt ? Date.parse(delivery.deliveredAt) : NaN;
       return {
         delivered: delivery.state === "delivered" && Number.isFinite(deliveredAt) && deliveredAt > recordedAt,
         pending: delivery.state !== "delivered"
-          && !(delivery.state === "failed" && sendReceiptFor(snapshot, delivery.command.operationId)?.resend === "safe"),
+          && (delivery.state !== "failed" || blockingFailure(sendReceiptFor(snapshot, delivery.command.operationId))),
       };
     }),
     ...owners.map(owner => {
@@ -1338,7 +1350,7 @@ function newerInterruptionMessages(
       const settledAt = owner.settledAt ? Date.parse(owner.settledAt) : NaN;
       return {
         delivered: owner.terminalState === "delivered" && Number.isFinite(settledAt) && settledAt > recordedAt,
-        pending: receipt?.state !== "delivered" && receipt?.resend !== "safe",
+        pending: receipt?.state !== "delivered" && blockingFailure(receipt),
       };
     }),
   ];
@@ -1495,6 +1507,23 @@ export async function deliverInterruptionContinuations(
     const conversation = snapshot.conversations[registry.canonicalConversationId(obligation.conversationId)];
     const generation = conversation?.generations.at(-1);
     if (!conversation || !generation) return;
+    // The resumed CLI can append a transcript-only task notice without
+    // opening a model turn. Fence the continuation on the live writer and
+    // revision through dispatch, including a stop during adoption.
+    const idleContinuationAllowed = standaloneBackgroundCut(obligation) ? async () => {
+      const since = obligation.checkpoint.lastEventAt;
+      if (await hasRuntimeSwitchKill(client, conversation.id,
+        since ? new Date(since).toISOString() : obligation.recordedAt, [], true, true)) return false;
+      assertActive();
+      const latest = registry.livenessConversationSnapshot(conversation.id);
+      const entry = latest.entries[obligation.hostKey];
+      const current = latest.conversations[conversation.id];
+      return !!entry?.structuredHost && entry.pendingAction === null && entry.status === "idle"
+        && !entry.structuredHost.activeTurnRef && !entry.structuredHost.pendingAttention.length
+        && current?.generations.at(-1)?.path === obligation.path && !current.supersededBy
+        && !interruptionStageOf(latest.memberships, conversation.id)
+        && !newerInterruptionMessages(registry, obligation, latest, new Map()).some(message => message.pending || message.delivered);
+    } : undefined;
     const result = await enqueueStructuredMessage({
       path: generation.path,
       conversationId: conversation.id,
@@ -1513,6 +1542,7 @@ export async function deliverInterruptionContinuations(
       registry: () => registry,
       interruptionContinuation: true,
       authorizeDispatch: checkoutAuthority,
+      idleContinuationAllowed,
     });
     if (result?.ok) {
       await update({
@@ -2099,7 +2129,7 @@ async function admittedRuntimeMessages(
   registry: AgentRegistry,
   runtime: StartupRuntimeRead,
 ): Promise<StructuredStartupSignals["admittedMessages"]> {
-  const admittedMessages = new Map<string, { idempotencyKey: string; deliveredAt: number | null; pending: boolean }[]>();
+  const admittedMessages = new Map<string, { idempotencyKey: string; deliveredAt: number | null; failedAt?: number; pending: boolean }[]>();
   let snapshot: RegistryFile | undefined;
   for (const receipt of [...runtime.recentOperations, ...runtime.sessions.flatMap((session) => session.recentReceipts ?? [])]) {
     if (receipt.kind !== "send" && receipt.kind !== "steer") continue;
@@ -2119,6 +2149,7 @@ async function admittedRuntimeMessages(
     messages.push({
       idempotencyKey: receipt.idempotencyKey,
       deliveredAt: Number.isFinite(arrival) ? arrival : null,
+      ...(receipt.status === "failed" ? { failedAt: Date.parse(receipt.at) } : {}),
       pending: !delivered && !safeFailure,
     });
     admittedMessages.set(conversationId, messages);

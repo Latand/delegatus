@@ -1,3 +1,4 @@
+import { isClaudeTranscriptOnlyTaskNotice } from "@/lib/claudeProtocolUser";
 import { copilotTurnState } from "@/lib/scanner/copilotNative";
 import { openclawMessage, openclawProviderAssistant } from "@/lib/scanner/openclawNative";
 import { recordValue, recordsValue, stringValue } from "@/lib/scanner/json";
@@ -313,7 +314,7 @@ export function turnStateFromRecords(records: RecordLike[], engine: TranscriptEn
     for (const record of records) {
       if (record.type === "result") {
         state = { state: "terminal", source: "lifecycle", terminalAt: timestamp(record) };
-      } else if (record.type === "user") {
+      } else if (record.type === "user" && !isClaudeTranscriptOnlyTaskNotice(record)) {
         state = { state: "busy", source: "lifecycle", terminalAt: null };
       } else if (record.type === "assistant") {
         /* The stop reason on a provider-authored record is the only terminal
@@ -349,7 +350,7 @@ export function turnStateFromRecords(records: RecordLike[], engine: TranscriptEn
         ? { state: "terminal", source: "lifecycle", terminalAt: release.terminalAt }
         : { state: "busy", source: "assistant", terminalAt: null };
     }
-    if (record.type === "user") return { state: "busy", source: "lifecycle", terminalAt: null };
+    if (record.type === "user" && !isClaudeTranscriptOnlyTaskNotice(record)) return { state: "busy", source: "lifecycle", terminalAt: null };
   }
   return { state: "unknown", source: "empty", terminalAt: null };
 }

@@ -1,6 +1,6 @@
 import fs from "node:fs/promises";
 import crypto from "node:crypto";
-import { isClaudePrompt } from "@/lib/claudeProtocolUser";
+import { isClaudePrompt, isClaudeTranscriptOnlyTaskNotice } from "@/lib/claudeProtocolUser";
 import { turnStateFromRecords } from "./nativeTurnState";
 import { fact, unknown, type Evidence, type Fact, type NativeTurn, type TranscriptVersion, type NativePromptAnchor } from "./model";
 
@@ -17,7 +17,7 @@ const time = (v: unknown): number | null => typeof v === "string" && Number.isFi
 const PAGE = 128 * 1024;
 const PASS_BYTES = 4 * 1024 * 1024;
 const MAX_EVENTS = 2048;
-const BOUNDARY_VERSION = 1;
+const BOUNDARY_VERSION = 2;
 export interface BoundaryEvent {
   kind: "start" | "terminal" | "tool" | "output" | "continue" | "ancestry";
   type: string;
@@ -72,6 +72,10 @@ export function nativeBoundaryEvent(record: RecordLike, engine: Engine, localRef
       return id && parentId ? { kind: object(record.attachment).type === "queued_command" ? "continue" : "ancestry", type, id, at, parentId } : null;
     }
     if (record.type === "user") {
+      if (isClaudeTranscriptOnlyTaskNotice(record)) {
+        const parentId = identity(record.parentUuid);
+        return id && parentId ? { kind: "ancestry", type, id, at, parentId } : null;
+      }
       if (record.interruptedByShutdown === true || "interruptedMessageId" in record
         || /^\s*\[Request interrupted by user(?: for tool use)?\]\s*$/.test(text)) {
         return { kind: "continue", type, id, at, release: true, synthetic: true };
@@ -227,7 +231,7 @@ export class AgentTranscriptCache {
   seed(input: { engine: Engine; path: string; revision: string; anchor?: NativePromptAnchor | null; localRef?: string | null }, acquisition: TranscriptAcquisition): void {
     if (!acquisition.turn.determined || !acquisition.transcript.determined
       || acquisition.turn.evidence.source !== "native-transcript"
-      || input.engine === "claude" && acquisition.transcript.value.boundaryVersion !== BOUNDARY_VERSION) return;
+      || (input.engine === "claude" || input.engine === "claude-ledger") && acquisition.transcript.value.boundaryVersion !== BOUNDARY_VERSION) return;
     // Older persisted tail verdicts could declare closure without recovering
     // the opening. Reacquire those instead of trusting them after restart.
     if (acquisition.turn.value.state === "closed" && !acquisition.turn.value.opening) return;

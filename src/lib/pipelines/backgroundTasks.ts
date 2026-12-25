@@ -132,10 +132,10 @@ export function backgroundTaskName(task: Pick<RunningBackgroundTask, "id" | "kin
     work a restart ended, by the names {@link verifiedBackgroundWork} gives. The
     fold reads the same sentence back as that work's end. */
 export function killedBackgroundWorkNotice(names: readonly string[], descriptions: readonly string[] = []): string {
-  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]},`
-    + " so no completion notice will arrive. A background command was left running in place when nothing else held"
-    + " its old scope: read its output file or log, check whether its process still runs, and re-run it only if it"
-    + " ended without a result. A monitor or a scheduled wakeup ended with the process."
+  return `Your turn had ended while ${KILLED_WORK_OPENING}${names.join(", ")}${KILLED_WORK_CLOSINGS[0]}.`
+    + " A command the engine marked stopped on restart has ended and its completion notice will not arrive."
+    + " Other commands may still be running. Check each process and its output file or log before rerunning"
+    + " a command that ended without a result. Monitors and scheduled wakeups ended with the process."
     + (descriptions.length > 0 ? ` What they were: ${descriptions.join("; ")}.` : "");
 }
 
