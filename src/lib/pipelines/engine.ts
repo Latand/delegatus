@@ -49,7 +49,7 @@ import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawal
 import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermination, type HostTerminationInput, type HostTerminationProbe } from "./hostTermination";
 import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTerminationProof";
 import { settleAttemptAccounting } from "./attemptAccounting";
-import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome } from "./runtimeSwitch";
+import { attemptEvidenceFloor, attemptAccountPin, currentRuntimeSeat, openRuntimeSwitch, pendingRuntimeSwitchRetry, recoverableRuntimeSwitch, parkRuntimeSwitch, requestRuntimeSwitchRetry, switchOperationKey, driveRuntimeSwitch, runtimeTargetsEqual, hasRuntimeSwitchKill, cancelPendingRuntimeSwitch, RuntimeSwitchSuperseded, runtimeSwitchControlAcknowledgement, runtimeSwitchReconfigureOutcome, RUNTIME_SWITCH_BUDGET_MS } from "./runtimeSwitch";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { resolveSendReceipt, SEND_LOST_REASON, sendReceiptFor, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { FENCED_MESSAGE_RETRY_DELAYS_MS, fencedFirstMessageRetrySafe } from "./fencedFirstMessage";
@@ -87,7 +87,7 @@ import { validateMigrationTargetRoot } from "@/lib/accounts/migration/targetRoot
 import { sanitizeProviderError } from "@/lib/accounts/migration/safeHistoryCopy";
 import type { AccountContext, ProjectSpawnResolution } from "@/lib/accounts/contracts";
 import { accountQuotaVerdict, selectHeadlessAccount } from "@/lib/accounts/headlessSelection";
-import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
+import { AccountProjectBindingsUnreadableError, accountsHiddenFromMember, allowedAccountIdsForProject, fallbackAccountIdsForProject, memberAccountChoice, MemberAccountRefusedError, projectAccountRefusalDetail } from "@/lib/accounts/projectBindings";
 import { selectionInactiveIds } from "@/lib/accounts/projectSelection";
 import {
   ENGINE_NOT_CONNECTED,
@@ -661,6 +661,8 @@ export interface PipelinePorts {
   /** Accounts `project` allows for `engine`, or null when the project has no
       binding for it — which means every account, as it always did (#1279). */
   allowedAccountIds?(project: string, engine: FlowEngine): string[] | null;
+  /** The accounts among them the project keeps as fallbacks. */
+  fallbackAccountIds?(project: string, engine: FlowEngine): string[];
   /** Whether `engine`'s command resolves and it has a signed-in account
       `project` may use (#1876). Absent means no check, which is what a port
       set built for a test gets. */
@@ -709,6 +711,23 @@ function stageAccountPool(
     if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
     return { refusal: { error: error.message, status: 409 } };
   }
+}
+
+/** Whether `accountId` is a fallback of the project. The note is disclosure
+    only, so an unreadable record leaves the launch to its own admission. */
+function isFallbackAccount(ports: PipelinePorts, project: string, engine: FlowEngine, accountId: string | null | undefined): boolean {
+  if (!accountId) return false;
+  try { return ports.fallbackAccountIds?.(project, engine).includes(accountId) ?? false; }
+  catch (error) {
+    if (!(error instanceof AccountProjectBindingsUnreadableError)) throw error;
+    return false;
+  }
+}
+
+/** Names a fallback account on the attempt that launched on it. */
+function noteFallbackAccount(pipeline: Pipeline, attempt: PipelineStageAttempt, ports: PipelinePorts): void {
+  if (isFallbackAccount(ports, pipeline.project, attempt.effectiveRole.engine, attempt.accountId)) attempt.fallbackAccountId = attempt.accountId!;
+  else delete attempt.fallbackAccountId;
 }
 
 /** A stage whose engine has nobody signed in, answered the same way at every
@@ -2353,6 +2372,7 @@ export function defaultPipelinePorts(
     preflightRepo: preparePipelineRepository,
     roleLookup: pipelineRoleLookup,
     allowedAccountIds: (project, engine) => engine === "antigravity" ? null : allowedAccountIdsForProject(project, engine),
+    fallbackAccountIds: (project, engine) => engine === "antigravity" ? [] : fallbackAccountIdsForProject(project, engine),
     engineReadiness: (engine, project) => engineReadiness(engine, project),
     resolveProjectSpawn: (engine, request) => accountManager.resolveProjectSpawn(engine, request),
     accountExhausted: (engine, accountId, model) => engine === "antigravity"
@@ -10839,6 +10859,7 @@ async function spawnCorrelatedRunStage(
           attempt.launchId = reservation.launchId;
           attempt.conversationId = reservation.conversationId;
           attempt.accountId = reservation.accountId ?? attempt.accountId ?? null;
+          noteFallbackAccount(pipeline, attempt, ports);
           /* The reservation committed this stage's membership (#1586); a
              fallback task it minted is the pipeline's task from here on,
              recorded before the agent is actuated. */
@@ -11006,6 +11027,7 @@ async function spawnCorrelatedRunStage(
     attempt.agentPath = spawned.transcript;
     attempt.paneId = spawned.paneId;
     attempt.accountId = spawned.accountId ?? attempt.accountId ?? null;
+    noteFallbackAccount(pipeline, attempt, ports);
     if (spawned.serviceTier !== undefined && attempt.effectiveRole.serviceTierSource === "role-default") {
       if (spawned.serviceTier === null) {
         attempt.effectiveRole.preferredServiceTier = attempt.effectiveRole.serviceTier;
@@ -11255,7 +11277,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
     const originalAttempt = originalStage && currentAttempt(snapshot, originalStage.id);
     const recoveryRecord = recoverableRuntimeSwitch;
     const original = originalAttempt && recoveryRecord(originalAttempt);
-    if (!original || !originalStage || original.retry?.completedAt) continue;
+    if (!original || !originalStage || original.retry?.completedAt || original.retry?.blockedAt) continue;
     const lock = path.join(pipelineArtifactsDir(snapshot.id), `runtime-switch-${crypto.createHash("sha256").update(original.id).digest("hex")}.lock`);
     fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
     const descriptor = await acquirePublicationFileLock(lock);
@@ -11267,7 +11289,8 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
       const stage = pipeline && currentStage(pipeline);
       const attempt = stage && pipeline && currentAttempt(pipeline, stage.id);
       const record = attempt && recoveryRecord(attempt);
-      if (!pipeline || (parked ? pipeline.state !== "needs_decision" : pipeline.state !== "running") || !stage || !attempt || record?.id !== original.id) continue;
+      if (!pipeline || (parked ? pipeline.state !== "needs_decision" : pipeline.state !== "running") || !stage || !attempt || record?.id !== original.id
+        || record.retry?.completedAt || record.retry?.blockedAt) continue;
       expectedAttempt = JSON.stringify(attempt);
       fence = activationFence(pipeline);
       const checkpoint = async () => {
@@ -11318,6 +11341,12 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
         }
       }
       if (record.retry) {
+        const retry = record.retry;
+        // Cleanup has the switch's own budget, counted from the persisted retry
+        // request so a restart does not renew it. A proof still missing after
+        // it settles the retry as blocked instead of polling forever;
+        // retry-stage opens a fresh window.
+        const cleanupExpired = () => unixMs(ports.now()) - unixMs(retry.requestedAt) >= RUNTIME_SWITCH_BUDGET_MS;
         try {
           // Cleanup does not require the old account to remain authorized.
           // It must still respect a later operator control and the current attempt.
@@ -11356,38 +11385,45 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
           if (lateProducer) throw new Error(lateProducer);
           const writer = ports.stageHostTreeStillRunning?.(targets.flatMap(target => target.conversationId ? [target.conversationId] : []));
           if (writer) throw new Error(writer);
-          const checkTarget = () => {
-            const pool = ports.allowedAccountIds?.(pipeline.project, record.to.engine);
-            if (pool && (!record.to.accountId || !pool.includes(record.to.accountId))) throw new Error("selected target account is no longer allowed");
-            if ((ports.engineReadiness?.(record.to.engine, pipeline.project) ?? "connected") !== "connected") throw new Error("selected target engine is unavailable");
-          };
-          checkTarget();
           // Allocation and cleanup completion commit together. A crash before
           // this write repeats the same stop keys; after it activation owns n+1.
+          // The fresh attempt binds the stage as it is configured now: the
+          // apply-now edit already wrote the selected runtime and any account
+          // pin into it, and a later edit or binding change must win over the
+          // switch's old target. An automatically chosen account is chosen
+          // again at launch, so it never becomes a pin, and the launch's own
+          // admission reports an unavailable engine or account.
           await withPipelineMutation(async (pipelines, persist) => {
             const live = pipelines.find(item => item.id === pipeline.id);
             const current = live && currentAttempt(live, stage.id);
-            if (!live || !current || activationFence(live) !== fence || JSON.stringify(current) !== expectedAttempt) throw new RuntimeSwitchSuperseded();
-            checkTarget();
-            const retry = current.runtimeSwitches!.find(item => item.id === record.id)!.retry!;
-            retry.completedAt = ports.now(); delete retry.pendingReason;
-            resetStageForRetry(live, stage);
-            const next = (await newAttempt(live, stage, ports.now(), "operator-revision"))!;
+            const configured = live && currentStage(live);
+            if (!live || !current || activationFence(live) !== fence || JSON.stringify(current) !== expectedAttempt
+              || configured?.id !== stage.id) throw new RuntimeSwitchSuperseded();
+            const settled = current.runtimeSwitches!.find(item => item.id === record.id)!.retry!;
+            settled.completedAt = ports.now(); delete settled.pendingReason;
+            resetStageForRetry(live, configured);
+            const next = (await newAttempt(live, configured, ports.now(), "operator-revision"))!;
             next.input = renderKeptReportInput(current.input, current);
             next.activatedBy = current.activatedBy ? { ...current.activatedBy } : null;
             next.restartContext = { previousAttempt: current.n, transcriptPath: record.from.agentPath };
-            const selected = { ...stage, account: record.to.accountId!, effectiveRole: { ...stage.effectiveRole,
-              engine: record.to.engine, model: record.to.model, effort: record.to.effort, serviceTier: record.to.serviceTier ?? undefined } };
-            delete selected.effectiveRole.preferredServiceTier; delete selected.effectiveRole.serviceTierSource;
-            bindAttemptDefinition(selected, next, ports);
+            bindAttemptDefinition(configured, next, ports);
+            live.stateDetail = null;
             persist([live]); changed = true;
           });
           ports.scheduleTick?.(0);
         } catch (error) {
           if (error instanceof RuntimeSwitchSuperseded) throw error;
-          record.retry.pendingReason = hardenedRedact(String(error)).slice(0, 2000);
-          pipeline.stateDetail = `runtime switch retry accepted; cleanup pending: ${record.retry.pendingReason}`;
-          await checkpoint(); ports.scheduleTick?.(1000);
+          retry.pendingReason = hardenedRedact(error instanceof Error ? error.message : String(error)).slice(0, 2000);
+          if (retry.operatorStoppedAt || cleanupExpired()) {
+            retry.blockedAt = ports.now();
+            pipeline.stateDetail = retry.operatorStoppedAt
+              ? `runtime switch retry stopped: ${retry.pendingReason}`
+              : `runtime switch retry blocked: the old runtime was not proven stopped within ${RUNTIME_SWITCH_BUDGET_MS / 60_000} minutes (${retry.pendingReason}); retry-stage to try again`;
+            await checkpoint();
+          } else {
+            pipeline.stateDetail = `runtime switch retry accepted; cleanup pending: ${retry.pendingReason}`;
+            await checkpoint(); ports.scheduleTick?.(1000);
+          }
         }
         continue;
       }
@@ -13409,6 +13445,7 @@ async function tickRunStage(
       attempt.agentPath = receipt.transcript;
       attempt.paneId = receipt.paneId;
       attempt.accountId = receipt.accountId ?? attempt.accountId ?? null;
+      noteFallbackAccount(pipeline, attempt, ports);
       if (await adoptClaudeLimitTurn(pipeline, stage, attempt, ports, persist)) return;
       /* A launch the spawn layer ended `failed` for a transient reason gets
          the same bounded wait the live activation gets (#1678). The budget
@@ -21198,11 +21235,15 @@ async function applyPipelinePatch(
       const switchRetry = attempt && recoverableRuntimeSwitch(attempt);
       if (stage && attempt && switchRetry && ["running", "needs_decision"].includes(pipeline.state)) {
         if (attempt.report) return { error: "stage already reported", status: 409 };
-        const replayed = !!switchRetry.retry;
-        if (switchRetry.retry?.operatorStoppedAt) {
-          switchRetry.retry.requestedAt = ports.now();
-          delete switchRetry.retry.operatorStoppedAt;
-          delete switchRetry.retry.pendingReason;
+        // A blocked or operator-stopped retry gets a fresh cleanup window and
+        // a fresh operator-stop floor; an open one replays unchanged.
+        const reopened = !!switchRetry.retry && (!!switchRetry.retry.operatorStoppedAt || !!switchRetry.retry.blockedAt);
+        const replayed = !!switchRetry.retry && !reopened;
+        if (reopened) {
+          switchRetry.retry!.requestedAt = ports.now();
+          delete switchRetry.retry!.operatorStoppedAt;
+          delete switchRetry.retry!.blockedAt;
+          delete switchRetry.retry!.pendingReason;
         }
         requestRuntimeSwitchRetry(pipeline, attempt, switchRetry, switchRetry.outcome ?? "runtime switch retry requested", ports.now());
         persist(); requestPipelineTick();
@@ -22006,8 +22047,13 @@ async function applyPipelinePatch(
         const parkedSource = pipeline.state === "needs_decision" && live?.state === "needs_decision" && !live.report
           && (pendingRuntimeSwitchRetry(live) || live.providerWait?.condition.kind === "usage_limit" || !!live.conversationId && (ports.runtimeSwitchSourceUnavailable?.(live.conversationId)
             || await ports.conversationTurnInterrupted?.(live.conversationId) === "dead"));
-        if ((!parkedSource && (pipeline.state !== "running" || live?.state !== "running")) || target.kind !== "run" || !live || live.paneId || live.historical || !live.conversationId || !live.agentPath || !live.sessionId) return { error: "apply now requires a running structured run stage", status: 409, code: live?.state === "spawning" ? "ATTEMPT_STARTING" : "RUNTIME_SWITCH_UNAVAILABLE" };
-        if (live.report) return { error: "stage already reported", status: 409, code: "STAGE_ALREADY_REPORTED" };
+        // A pending switch retry takes the choice as a stage edit, including
+        // while the lane is paused; nothing running is cut.
+        const retryPending = !!live && live.state === "needs_decision" && !!pendingRuntimeSwitchRetry(live)
+          && (pipeline.state === "needs_decision" || pipeline.state === "paused" && pipeline.pausedState === "needs_decision");
+        if (retryPending && target.kind === "run") { /* admitted below as a stage edit */ }
+        else if ((!parkedSource && (pipeline.state !== "running" || live?.state !== "running")) || target.kind !== "run" || !live || live.paneId || live.historical || !live.conversationId || !live.agentPath || !live.sessionId) return { error: "apply now requires a running structured run stage", status: 409, code: live?.state === "spawning" ? "ATTEMPT_STARTING" : "RUNTIME_SWITCH_UNAVAILABLE" };
+        if (live?.report) return { error: "stage already reported", status: 409, code: "STAGE_ALREADY_REPORTED" };
       }
       const reach = stageEditReach(pipeline, target.id);
       const changesRoleOrRuntime = req.runtime !== undefined || req.role !== undefined || req.engine !== undefined || req.model !== undefined || req.effort !== undefined || req.serviceTier !== undefined;
@@ -22162,7 +22208,16 @@ async function applyPipelinePatch(
         if (tierRefusal) return tierRefusal;
       }
       let runtimeSwitch: PipelineRuntimeSwitch | null = null;
-      if (req.applyNow && live?.conversationId) {
+      /* A switch retry already withdrew the running attempt and starts a
+         fresh one from the stage as configured, so a new choice is a stage
+         edit that the retry's attempt binds; refusing it left the stage on the
+         old target with no way to change it. */
+      const retryTakesEdit = !!req.applyNow && !!live && !transientTurboTier && !!pendingRuntimeSwitchRetry(live);
+      if (retryTakesEdit && JSON.stringify(target) === JSON.stringify(storedTarget)) {
+        // The same choice again: replay the retry that already carries it.
+        return { pipeline, runtimeSwitch: pendingRuntimeSwitchRetry(live!)!, replayed: true };
+      }
+      if (req.applyNow && live?.conversationId && !retryTakesEdit) {
         if (live.suspension) return { error: "the attempt is suspended for recovery; retry-stage before changing its running runtime", status: 409 };
         const engine = target.effectiveRole.engine;
         const readiness = ports.engineReadiness?.(engine, pipeline.project) ?? "connected";
@@ -22212,7 +22267,8 @@ async function applyPipelinePatch(
         };
         if (!allowed(accountId) || unavailableIds.includes(accountId!) || (offers && !offers.offering.includes(accountId!))) return { error: "no allowed target account is available", status: 409 };
         const to = { engine, model, effort,
-          serviceTier, accountId, accountPinned: !!target.account };
+          serviceTier, accountId, accountPinned: !!target.account,
+          ...(isFallbackAccount(ports, pipeline.project, engine, accountId) ? { accountFallback: true as const } : {}) };
         const open = pendingRuntimeSwitchRetry(live) ?? openRuntimeSwitch(live);
         if (open && typeof req.turbo === "string" && open.turbo !== req.turbo) return { error: "another runtime switch is in progress", status: 409, code: "RUNTIME_SWITCH_IN_PROGRESS" };
         if (open) return runtimeTargetsEqual(open.to, to) && open.to.accountPinned === to.accountPinned ? { pipeline, runtimeSwitch: open, replayed: true }
@@ -22287,9 +22343,14 @@ async function applyPipelinePatch(
           ? `changed the running runtime tier of stage ${target.id}; the stage definition stays unchanged (Turbo ${req.turbo!.slice(0, 80)})`
           : `changed ${changed.join(", ")} of stage ${target.id}${droppedTierNote(droppedCodexTier)}${reach.effect === "pending-next-attempt" ? `; applies from attempt ${reach.appliesFromAttempt}` : ""}${typeof req.turbo === "string" && req.turbo ? ` (Turbo ${req.turbo.slice(0, 80)})` : ""}`,
       });
+      if (retryTakesEdit) {
+        graphEdit.summary += pendingRuntimeSwitchRetry(live!)!.retry!.blockedAt
+          ? "; the runtime switch retry is blocked, retry-stage starts it on this runtime"
+          : "; the pending runtime switch retry starts on this runtime";
+      }
       if (runtimeSwitch && live) {
         graphEdit.runtimeSwitch = { attempt: live.n, id: runtimeSwitch.id };
-        graphEdit.summary += `; attempt ${live.n} continues on the runtime now`;
+        graphEdit.summary += `; attempt ${live.n} continues on the runtime now${runtimeSwitch.to.accountFallback ? ", on a fallback account of this project" : ""}`;
         await persist(); requestPipelineTick();
         return { pipeline, graphEdit, runtimeSwitch };
       }
