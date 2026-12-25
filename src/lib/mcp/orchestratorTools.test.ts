@@ -1,7 +1,29 @@
 import crypto from "node:crypto";
+import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { statePath } from "@/lib/configDir";
+import { createManualProject } from "@/lib/projects/curation";
+import { advanceProjectStart } from "@/lib/projects/start";
+import { assertProjectStartLaunch } from "@/lib/projects/startAuthority";
+import { projectStartKey } from "@/lib/projects/startContract";
+import { preparePipelineRepository } from "@/lib/pipelines/initializeRepository";
+import { loadPipelines } from "@/lib/pipelines/store";
+import { createPipelineFromRequest, defaultPipelinePorts } from "@/lib/pipelines/engine";
+import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
+import { saveRoleOverrides } from "@/lib/roles/store";
+import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
+import { defaultStartHost } from "@/lib/runtime/structuredSpawn";
+import { projectForCwd } from "@/lib/scanner/describe";
+import { canonicalProject } from "@/lib/projects/aliases";
+import { loadTasks, loadTasksByIds, mutateTasks, TASKS_FILE } from "@/lib/tasks/store";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
+import { createWorkspace, placeProject } from "@/lib/team/workspaces";
+import type { RuntimeHostClient } from "@/lib/runtime/client";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
@@ -18,16 +40,18 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { requireOperatorAuthority, rotationActor, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
-import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
+import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, setSeatCommandDependenciesForTests, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { setBridgeReports } from "@/lib/projects/settings";
 import { readDeputies } from "@/lib/orchestrator/deputies";
 import { CODEX_TOKEN_COUNT } from "@/lib/orchestrator/codexUsage.fixture";
 import { setDeputyRootResolverForTests } from "@/lib/orchestrator/deputyAsker";
 
-import { viewerMcpBindings, viewerMcpRecoverableTools, productionViewerControlDependencies, type ViewerControlDependencies, type ViewerMcpDomainDependencies } from "./bindings";
+import { viewerMcpBindings, viewerMcpRecoverableTools, productionDomainDependencies, productionViewerControlDependencies, type ViewerControlDependencies, type ViewerMcpDomainDependencies } from "./bindings";
 
-import { createMcpToolService, McpDispatchUncertainError, MemoryMcpReceiptStore } from "./server";
+import { createMcpToolService, createViewerMcpServer, McpDispatchUncertainError, MemoryMcpReceiptStore, receiptKey, SqliteMcpReceiptStore } from "./server";
+import { projectStartFixtureSeat } from "./projectStart.fixture";
+import { withWorkspaceMcpFence } from "./workspaceFence";
 
 /*
  * The two-axis orchestration surface: get / create / send / rotate. All four
@@ -57,10 +81,550 @@ afterEach(() => {
 
 const AT = "2026-07-29T00:00:00.000Z";
 const SEATED_ID = "conversation_66666666-6666-4666-8666-666666666666";
+type StagedRegistryEntry = Parameters<AgentRegistry["stageStructuredSpawn"]>[1];
 
 function seatActive(project: string, conversationId: string, transcriptPath: string | null, promptVersion: number | null = null): void {
   beginOrchestratorSeatIntent({ project, mandate: "own the board", clientRequestId: "seed_0000001", mode: "spawn", promptVersion, now: AT });
   completeOrchestratorSeatIntent({ project, clientRequestId: "seed_0000001", conversationId, path: transcriptPath, now: AT });
+}
+
+for (const mode of ["new", "before-task", "after-task", "deleted-task", "after-delivery", "existing", "directory-existing", "work-before-delivery-settlement", "unborn-existing", "changed-caller", "ambiguous-folder", "hostile", "parent-became-repository", "recipient-replaced", "recipient-replaced-after-claim", "recipient-replaced-before-response", "workspace-member", "codex-pre-exec", "claude-pre-exec", "seat-intent-restart", "queued-undelivered", "ordinary-worker"] as const) {
+  test(`project start keeps original-key custody through the real Viewer's ${mode} path`, async () => {
+    const oldHome = process.env.HOME;
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "project-start-home-"));
+    process.env.HOME = home;
+    const parent = path.join(process.env.HOME, "Projects");
+    fs.mkdirSync(parent, { recursive: true });
+    const sourceRoot = path.join(parent, "source");
+    fs.mkdirSync(sourceRoot);
+    let receipts: SqliteMcpReceiptStore | undefined;
+    try {
+      const team = mode === "workspace-member" ? teamStore() : null;
+      const principal = { memberId: "m_member", workspaceId: `w_${"c".repeat(32)}` };
+      const owner = { id: "m_owner", name: "Fixture owner", role: "owner" as const, status: "active" as const,
+        color: "teal" as const, telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null };
+      if (team) {
+        team.insertMember(owner);
+        team.insertMember({ ...owner, id: principal.memberId, name: "Fixture member", role: "member" });
+        createWorkspace(team, owner, { id: principal.workspaceId, name: "Fixture workspace", projects: [projectForCwd(sourceRoot)!] });
+        team.putWorkspaceMember(principal.workspaceId, principal.memberId, "member", owner.id, AT);
+      }
+      const source = projectStartFixtureSeat(testRegistry, sandbox, sourceRoot, 51, process.pid, team ? principal : undefined);
+      let callerConversationId = source.conversationId;
+      if (mode === "ordinary-worker") {
+        const sessionId = crypto.randomUUID();
+        const artifactPath = path.join(sandbox, `${sessionId}.jsonl`);
+        fs.writeFileSync(artifactPath, JSON.stringify({ type: "user", sessionId, cwd: sourceRoot,
+          message: { role: "user", content: "Ordinary worker fixture" } }) + "\n");
+        const launchProfile = emptyLaunchProfile({ cwd: sourceRoot, project: source.project, title: "Fixture worker" });
+        const begun = testRegistry.beginSpawnRequest({ cwd: sourceRoot, engine: "claude", role: "builder", transport: "structured", launchProfile });
+        if (begun.kind !== "created") throw new Error("ordinary worker fixture launch reservation refused");
+        const entry: StagedRegistryEntry = { ...source.entry, key: { engine: "claude", sessionId }, artifactPath,
+          launchProfile, status: "live", claimOwner: "fixture-worker", claimEpoch: 1 };
+        expect(testRegistry.stageStructuredSpawn(begun.receipt.launchId, entry).kind).toBe("settled");
+        expect(testRegistry.finalizeStructuredSpawn(begun.receipt.launchId).kind).toBe("settled");
+        callerConversationId = begun.receipt.conversationId;
+      }
+      const targetParent = mode === "parent-became-repository" ? path.join(parent, "target-parent") : parent;
+      if (mode === "parent-became-repository") fs.mkdirSync(targetParent);
+      const targetRoot = path.join(targetParent, "sample");
+      const preExecEngine = mode === "codex-pre-exec" ? "codex" : mode === "claude-pre-exec" ? "claude" : null;
+      if (preExecEngine) saveRoleOverrides({ orchestrator: { config: preExecEngine === "codex"
+        ? { engine: "codex", model: "gpt-6.1-sol", effort: "medium" }
+        : { engine: "claude", model: "opus", effort: "high" } } });
+      let launchCount = 0;
+      let preparedExec = 0;
+      let execCalls = 0;
+      let seatSpawnCalls = 0;
+      let mandate = "";
+      setSeatCommandDependenciesForTests({
+        ...productionSeatCommandDependencies,
+        engineReadiness: () => "connected",
+        spawn: async (body, _autonomous, admission) => {
+          admission?.assertProjectStart?.();
+          seatSpawnCalls += 1;
+          mandate = String(body.prompt ?? "");
+          const cwd = String(body.cwd);
+          const engine = preExecEngine ?? (body.engine === "codex" || body.engine === "antigravity" ? body.engine : "claude");
+          const launchProfile = emptyLaunchProfile({ cwd, project: String(body.project), title: "Fixture orchestrator" });
+          const begun = testRegistry.beginSpawnRequest({
+            cwd, engine, role: "orchestrator", clientAttemptId: String(body.clientAttemptId), transport: "structured",
+            launchProfile,
+          });
+          if (begun.kind !== "created") throw new Error("fixture launch reservation refused");
+          launchCount += 1;
+          if (preExecEngine) {
+            const retireWriter = () => {
+              preparedExec += 1;
+              testRegistry.upsert({ ...source.entry, claimOwner: "replacement-at-native-preparation" });
+            };
+            const spawnProcess = () => {
+              execCalls += 1;
+              throw new Error("fixture engine was executed");
+            };
+            await expect(defaultStartHost({
+              engine: preExecEngine, receipt: begun.receipt, registry: testRegistry, client: {} as RuntimeHostClient,
+              "prompt": "", spec: { cwd, engine: preExecEngine, command: preExecEngine, windowName: "project start", launchProfile },
+              account: { engine: preExecEngine, accountId: "fixture-account", kind: "legacy", home, transcriptRoot: home, env: { NODE_ENV: "test" } },
+            }, "fixture-capability", {
+              codex: { readProtocolVersion: () => { retireWriter(); return "0.162.1"; }, spawnProcess },
+              claude: { readAuthStatus: async () => { retireWriter(); return { loggedIn: true, authMethod: "claude.ai", subscriptionType: "max" }; }, spawnProcess },
+            })).rejects.toThrow("authority_changed");
+          }
+          return { status: 202, body: { ok: true, launchId: begun.receipt.launchId, conversationId: begun.receipt.conversationId } };
+        },
+      });
+      let existing: ReturnType<typeof projectStartFixtureSeat> | undefined;
+      let gitHead: string | undefined;
+      let dirtyIndex: Buffer | undefined;
+      if (team || mode === "after-delivery" || mode === "existing" || mode === "work-before-delivery-settlement" || mode === "recipient-replaced" || mode === "recipient-replaced-after-claim" || mode === "recipient-replaced-before-response" || mode === "queued-undelivered") {
+        fs.mkdirSync(targetRoot);
+        fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Existing fixture\n");
+        const prepared = await preparePipelineRepository(targetRoot);
+        if (!prepared.ok || !prepared.repositoryInitialization) throw new Error("fixture repository refused");
+        gitHead = prepared.repositoryInitialization.commit;
+        expect(createManualProject("Existing sample", targetRoot).ok).toBe(true);
+        existing = projectStartFixtureSeat(testRegistry, sandbox, targetRoot, 52);
+        if (team) placeProject(team, owner, existing.project, principal.workspaceId);
+        if (mode === "existing") {
+          fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Staged fixture\n");
+          execFileSync("git", ["-C", targetRoot, "add", "readme.txt"]);
+          dirtyIndex = fs.readFileSync(path.join(targetRoot, ".git", "index"));
+        }
+        fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Uncommitted fixture\n");
+      }
+      if (mode === "directory-existing") {
+        fs.mkdirSync(targetRoot);
+        fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Existing directory fixture\n");
+        expect(createManualProject("Existing sample", targetRoot).ok).toBe(true);
+        existing = projectStartFixtureSeat(testRegistry, sandbox, targetRoot, 52);
+        fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Uncommitted fixture\n");
+      }
+      if (mode === "unborn-existing") {
+        fs.mkdirSync(targetRoot);
+        fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Unborn fixture\n");
+        execFileSync("git", ["-C", targetRoot, "init", "--initial-branch=main"], { stdio: "ignore" });
+        expect(createManualProject("Unborn sample", targetRoot).ok).toBe(true);
+        existing = projectStartFixtureSeat(testRegistry, sandbox, targetRoot, 52);
+      }
+      if (mode === "hostile") fs.symlinkSync(sourceRoot, targetRoot, "dir");
+      const args = {
+        clientRequestId: "fixture-project-start-key",
+        operatorRequest: "Start the project and its first task.",
+        target: existing ? { kind: "existing_project", project: existing.project }
+          : { kind: "new_project", name: "Sample", folder: mode === "parent-became-repository"
+            ? { mode: "create", root: targetRoot } : { mode: "by_name" } },
+        task: { text: "Prepare the first implementation plan", dueAt: "2030-01-15T12:00:00Z" },
+      };
+      const file = statePath("mcp-receipts.sqlite");
+      receipts = new SqliteMcpReceiptStore(file);
+      if (mode === "recipient-replaced-after-claim" && existing) {
+        const recipient = existing.entry;
+        const claim = receipts.claim.bind(receipts);
+        receipts.claim = (...parameters) => {
+          const committed = claim(...parameters);
+          if (committed.kind === "fresh") testRegistry.upsert({ ...recipient, claimOwner: "replacement-at-admission" });
+          return committed;
+        };
+      }
+      const domain: ViewerMcpDomainDependencies = {
+        ...productionDomainDependencies, attentionAuthority: () => ({
+          kind: "worker", conversationId: callerConversationId, role: mode === "ordinary-worker" ? "builder" : "orchestrator", evidence: "native-session",
+        }),
+      };
+      const bindings = viewerMcpBindings(undefined, undefined, domain);
+      const openService = (store: SqliteMcpReceiptStore) => {
+        const service = createMcpToolService(bindings, store);
+        return team ? withWorkspaceMcpFence(service, domain) : service;
+      };
+      let service = openService(receipts);
+      const accepted = await service.callTool("start_project", args);
+      if (team) {
+        expect(accepted).toMatchObject({ ok: false, code: "workspace_forbidden" });
+        expect(await createMcpToolService(bindings, receipts).callTool("start_project", args))
+          .toMatchObject({ ok: false, code: "workspace_forbidden" });
+        expect(receipts.lookup(receiptKey("start_project", args.clientRequestId, source.conversationId))).toBeNull();
+        expect(launchCount).toBe(0);
+        return;
+      }
+      if (mode === "unborn-existing") {
+        expect(accepted).toMatchObject({ ok: false, code: "repository_unusable" });
+        expect(launchCount).toBe(0);
+        expect(fs.existsSync(path.join(targetRoot, ".git", "HEAD"))).toBe(true);
+        expect(fs.readFileSync(path.join(targetRoot, "readme.txt"), "utf8")).toBe("Unborn fixture\n");
+        return;
+      }
+      if (mode === "ordinary-worker") {
+        expect(accepted).toMatchObject({ ok: false, code: "caller_forbidden" });
+        expect(fs.existsSync(targetRoot)).toBe(false);
+        expect(launchCount).toBe(0);
+        return;
+      }
+      if (mode === "recipient-replaced-after-claim") {
+        expect(accepted).toMatchObject({ ok: false, code: "target_changed" });
+        expect(accepted).not.toHaveProperty("seat");
+        expect(await service.callTool("start_project", { ...args, recoveryOnly: true })).toMatchObject({ ok: false, code: "target_changed" });
+        expect(launchCount).toBe(0);
+        return;
+      }
+      if (mode === "hostile") {
+        expect(accepted).toMatchObject({ ok: false, code: "OUTSIDE_ROOTS" });
+        expect(fs.lstatSync(targetRoot).isSymbolicLink()).toBe(true);
+        expect(launchCount).toBe(0);
+        return;
+      }
+      if (!accepted.ok) throw new Error(`fixture project start refused: ${accepted.code}`);
+      expect(accepted).toMatchObject({ ok: true, accepted: true, state: "accepted", phase: "admission", folder: "sample" });
+      expect(JSON.stringify(accepted)).not.toContain(targetRoot);
+      expect(await service.callTool("start_project", { ...args, operatorRequest: "Changed request" })).toMatchObject({ ok: false, code: "idempotency_conflict" });
+      const key = receiptKey("start_project", args.clientRequestId, source.conversationId);
+      const recorded = receipts.lookup(key);
+      if (!recorded?.binding?.projectStart) throw new Error("missing project start claim");
+      if (mode === "recipient-replaced-before-response") {
+        if (!existing) throw new Error("fixture recipient was unavailable");
+        const recipient = existing.entry;
+        let replace = false;
+        let acceptedLookups = 0;
+        const server = createViewerMcpServer({
+          callTool: async (tool, input, context) => {
+            const result = await service.callTool(tool, input, context);
+            if (result.ok && result.replayed) {
+              acceptedLookups += 1;
+              if (replace) testRegistry.upsert({ ...recipient, claimOwner: "replacement-before-response" });
+            }
+            return result;
+          },
+        }, ["start_project"]);
+        const client = new Client({ name: "viewer-test", version: "1.0.0" });
+        const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+        try {
+          await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+          const request = { name: "start_project", arguments: { ...args, recoveryOnly: true } };
+          const current = await client.callTool(request);
+          expect(current.structuredContent).toMatchObject({ ok: true, operationId: accepted.operationId, replayed: true });
+          replace = true;
+          const refused = await client.callTool(request);
+          expect(refused.structuredContent).toMatchObject({ ok: false, code: "target_changed" });
+          expect(refused.structuredContent).not.toHaveProperty("operationId");
+          expect(refused.structuredContent).not.toHaveProperty("seat");
+          expect(acceptedLookups).toBe(2);
+          expect(receipts.lookup(key)).toEqual(recorded);
+          expect(launchCount).toBe(0);
+        } finally {
+          await client.close();
+          await server.close();
+        }
+        return;
+      }
+      if (mode === "ambiguous-folder") {
+        const previous = recorded.binding;
+        const checkpoint = previous.projectStart!;
+        expect(receipts.updateProjectStart(key, recorded.digest, previous, { ...previous, projectStart: {
+          ...checkpoint, phase: "folder", effects: { ...checkpoint.effects, folder: "dispatching" },
+        } }, () => {})).toBe(true);
+        fs.mkdirSync(targetRoot);
+      }
+      if (mode === "changed-caller") {
+        testRegistry.upsert({ ...source.entry, claimOwner: "replacement-writer" });
+      }
+      if (mode === "parent-became-repository") {
+        expect(await preparePipelineRepository(targetParent)).toMatchObject({ ok: true });
+      }
+      receipts.close();
+      receipts = new SqliteMcpReceiptStore(file);
+      const activeReceipts = receipts;
+      if (!activeReceipts) throw new Error("fixture receipt store was not reopened");
+      service = openService(receipts);
+      const sent: string[] = [];
+      let beforeWrite = 0;
+      let recipient: { conversationId: string; project: string; entry: StagedRegistryEntry } | undefined = existing;
+      let admittedBeforeSettlement: string | undefined;
+      const admitFirstWork = async () => {
+        if (!recipient || admittedBeforeSettlement) return admittedBeforeSettlement;
+        const taskId = String(activeReceipts.lookup(key)?.binding?.projectStart?.taskId);
+        const restoreTick = registerPipelineTick(async () => {});
+        try {
+          const admitted = await createPipelineFromRequest({
+            task: "First task work", taskIds: [taskId], repoDir: targetRoot, src: recipient.entry.artifactPath,
+            publication: "internal",
+            stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Run the first task", next: null }],
+          }, { ...defaultPipelinePorts(), engineReadiness: () => "connected" }, {
+            creatorLineage: { srcPath: recipient.entry.artifactPath, srcConversationId: recipient.conversationId },
+            creationRequest: { key: "create_pipeline:fixture-first-work-before-settlement", digest: "f".repeat(64) },
+            briefer: { kind: "agent", conversationId: recipient.conversationId },
+          });
+          if (!admitted.pipeline) throw new Error(`pipeline admission refused first work: ${String(admitted.error)}`);
+          admittedBeforeSettlement = admitted.pipeline.id;
+          return admittedBeforeSettlement;
+        } finally { restoreTick(); }
+      };
+      const runtimeClient: Pick<RuntimeHostClient, "readSession" | "command"> = {
+        readSession: async () => ({
+          conversationId: recipient!.conversationId, sessionKey: recipient!.entry.key, hostKind: recipient!.entry.structuredHost!.kind,
+          host: "hosted", turn: "idle", provenance: "structured", revision: 1, attentionIds: [],
+          recentReceipts: [], accountId: recipient!.entry.accountId, parentConversationId: null,
+          flowId: null, workflowId: null, cwd: targetRoot, artifactPath: recipient!.entry.artifactPath,
+          capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+        }),
+        command: async (command, authorizeBeforeWrite) => {
+          const { operationId } = command;
+          if (!operationId) throw new Error("project start fixture expected a keyed runtime command");
+          beforeWrite += 1;
+          if (mode === "recipient-replaced") testRegistry.upsert({ ...existing!.entry, claimOwner: "recipient-replacement" });
+          authorizeBeforeWrite?.();
+          if (mode === "work-before-delivery-settlement" && operationId === projectStartKey("message", String(accepted.operationId)))
+            await admitFirstWork();
+          sent.push(operationId);
+          const status = mode === "queued-undelivered" ? "queued" : "delivered";
+          return { operationId, replayed: false, receipt: {
+            operationId, idempotencyKey: command.idempotencyKey,
+            conversationId: command.conversationId, kind: command.kind, status,
+            at: AT, revision: 1,
+          } };
+        },
+      };
+      const runtime = () => runtimeClient as RuntimeHostClient;
+      if (mode === "ambiguous-folder") {
+        const child = Bun.spawn([process.execPath, "--eval", `
+          import { AgentRegistry, setAgentRegistryForTests } from "./src/lib/agent/registry";
+          import { SqliteMcpReceiptStore } from "./src/lib/mcp/server";
+          import { advanceProjectStart } from "./src/lib/projects/start";
+          const registry = new AgentRegistry(process.env.FIXTURE_REGISTRY!);
+          setAgentRegistryForTests(registry);
+          const receipts = new SqliteMcpReceiptStore(process.env.FIXTURE_RECEIPTS!);
+          try { await advanceProjectStart(receipts, process.env.FIXTURE_KEY!); }
+          finally { receipts.close(); registry.close(); }
+        `], {
+          env: { ...process.env, FIXTURE_REGISTRY: path.join(sandbox, "registry.json"), FIXTURE_RECEIPTS: file, FIXTURE_KEY: key },
+          stdin: "ignore", stdout: "ignore", stderr: "pipe",
+        });
+        const stderr = await new Response(child.stderr).text();
+        expect(await child.exited, stderr).toBe(0);
+      } else if (mode === "seat-intent-restart") {
+        // TASKS_FILE is fixed at import, before beforeEach selects the case
+        // directory. Give the restarted process the same two isolated roots.
+        testRegistry.close();
+        const child = Bun.spawn([process.execPath, "--eval", `
+          import { AgentRegistry, setAgentRegistryForTests } from "./src/lib/agent/registry";
+          import { SqliteMcpReceiptStore } from "./src/lib/mcp/server";
+          import { productionSeatCommandDependencies, setSeatCommandDependenciesForTests } from "./src/lib/orchestrator/seatCommand";
+          import { advanceProjectStart } from "./src/lib/projects/start";
+          process.env.LLV_STATE_DIR = process.env.FIXTURE_STATE!;
+          const registry = new AgentRegistry(process.env.FIXTURE_REGISTRY!);
+          setAgentRegistryForTests(registry);
+          setSeatCommandDependenciesForTests({ ...productionSeatCommandDependencies, engineReadiness: () => "connected", spawn: async () => { process.exit(77); } });
+          const receipts = new SqliteMcpReceiptStore(process.env.FIXTURE_RECEIPTS!);
+          await advanceProjectStart(receipts, process.env.FIXTURE_KEY!);
+        `], { env: { ...process.env, LLV_STATE_DIR: path.dirname(TASKS_FILE), FIXTURE_STATE: sandbox,
+          FIXTURE_REGISTRY: path.join(sandbox, "registry.json"), FIXTURE_RECEIPTS: file, FIXTURE_KEY: key },
+          stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+        const stderr = await new Response(child.stderr).text();
+        expect(await child.exited, stderr).toBe(77);
+        testRegistry = new AgentRegistry(path.join(sandbox, "registry.json"));
+        setAgentRegistryForTests(testRegistry);
+      } else if (mode === "before-task" || mode === "after-task" || mode === "deleted-task" || mode === "after-delivery") {
+        // Lose the controller at a durable boundary. Reopen the store and
+        // advance from its last successful compare-and-set.
+        const update = receipts.updateProjectStart.bind(receipts);
+        let stopped = false;
+        receipts.updateProjectStart = (...args) => {
+          const next = args[3].projectStart!;
+          const before = mode === "before-task" && next.effects.task === "dispatching";
+          const after = mode === "after-delivery" ? next.messageOperationId !== null : next.taskId !== null;
+          if (!after && !before) return update(...args);
+          stopped = true;
+          if (before) update(...args);
+          return false;
+        };
+        await advanceProjectStart(receipts, key, existing ? runtime : undefined);
+        expect(stopped).toBe(true);
+        const reserved = recorded.binding.projectStart.reservedTaskId;
+        expect(loadTasks().filter(row => row.id === reserved)).toHaveLength(mode === "before-task" ? 0 : 1);
+        receipts.close();
+        receipts = new SqliteMcpReceiptStore(file);
+        service = openService(receipts);
+        if (mode === "deleted-task") {
+          mutateTasks(tasks => ({ tasks: tasks.filter(row => row.id !== reserved), result: undefined }));
+          await advanceProjectStart(receipts, key);
+          expect(loadTasksByIds(new Set([reserved]))).toEqual([]);
+          expect(launchCount).toBe(0);
+          expect(await service.callTool("start_project", args)).toMatchObject({
+            state: "unknown", phase: "task", nextAction: "manual-check",
+          });
+          return;
+        }
+        await advanceProjectStart(receipts, key, existing ? runtime : undefined);
+        expect(loadTasks().filter(row => row.id === reserved)).toHaveLength(1);
+      } else {
+        await advanceProjectStart(receipts, key, existing ? runtime : undefined);
+      }
+      if (mode === "seat-intent-restart") {
+        expect(receipts.lookup(key)?.binding?.projectStart).toMatchObject({
+          effects: { seat: "dispatching" }, phase: "seat", disposition: "in-progress",
+        });
+        expect(receipts.lookup(key)?.binding?.projectStart?.nextAt).toBeGreaterThan(0);
+        expect(testRegistry.spawnReceiptForClientAttempt(projectStartKey("seat", String(accepted.operationId)))).toBeNull();
+        await advanceProjectStart(receipts, key);
+        expect(seatSpawnCalls).toBe(1);
+      }
+      if (!existing) expect(fs.readdirSync(path.dirname(targetRoot)).some(name => name.startsWith(`.delegatus-initialization-${String(accepted.operationId)}-`))).toBe(false);
+      if (mode === "changed-caller") {
+        expect(fs.existsSync(targetRoot)).toBe(false);
+        expect(receipts.lookup(key)?.binding?.projectStart?.cause?.code).toBe("authority_changed");
+        expect(await service.callTool("start_project", { ...args, recoveryOnly: true })).toMatchObject({ ok: false, code: "authority_changed" });
+        return;
+      }
+      if (preExecEngine) {
+        expect(launchCount).toBe(1);
+        expect(preparedExec).toBe(1);
+        expect(execCalls).toBe(0);
+        expect(receipts.lookup(key)?.binding?.projectStart?.effects.seat).toBe("unknown");
+        expect(await service.callTool("start_project", { ...args, recoveryOnly: true })).toMatchObject({ ok: false, code: "authority_changed" });
+        return;
+      }
+      const replay = await service.callTool("start_project", { ...args, recoveryOnly: true });
+      if (mode === "recipient-replaced") {
+        expect(beforeWrite).toBe(1);
+        expect(sent).toEqual([]);
+        expect(replay).toMatchObject({ ok: false, code: "target_changed" });
+        return;
+      }
+      if (!replay.ok) throw new Error(`fixture project start replay refused: ${replay.code}`);
+      expect(replay).toMatchObject({ ok: true, replayed: true, operationId: accepted.operationId });
+      if (mode === "parent-became-repository") {
+        expect(replay).toMatchObject({ state: "partial", cause: { code: "PARENT_IN_REPOSITORY" }, effects: { folder: "refused", task: "not-started" } });
+        expect(fs.existsSync(targetRoot)).toBe(false);
+        expect(launchCount).toBe(0);
+        const correctedRoot = path.join(parent, "corrected-target");
+        const correctedArgs = {
+          ...args, clientRequestId: "fixture-project-start-corrected-target",
+          target: { kind: "new_project" as const, name: "Sample", folder: { mode: "create" as const, root: correctedRoot } },
+        };
+        const corrected = await service.callTool("start_project", {
+          ...correctedArgs,
+        });
+        expect(corrected).toMatchObject({ ok: true, accepted: true });
+        const correctedKey = receiptKey("start_project", correctedArgs.clientRequestId, source.conversationId);
+        await advanceProjectStart(receipts, correctedKey);
+        expect(fs.existsSync(correctedRoot)).toBe(true);
+        expect(receipts.lookup(correctedKey)?.binding?.projectStart).toMatchObject({ effects: { folder: "observed" } });
+        return;
+      }
+      if (mode === "ambiguous-folder") {
+        expect(replay).toMatchObject({ state: "unknown", effects: { folder: "unknown" } });
+        expect(fs.readdirSync(targetRoot)).toEqual([]);
+        expect(launchCount).toBe(0);
+        return;
+      }
+      if (mode === "work-before-delivery-settlement") {
+        expect(replay).toMatchObject({ state: "started", arrival: "confirmed", work: { state: "admitted", pipelineIds: [admittedBeforeSettlement] } });
+        expect(sent).toEqual([projectStartKey("message", String(accepted.operationId))]);
+        expect(launchCount).toBe(0);
+        expect(testRegistry.spawnReceiptForClientAttempt(projectStartKey("seat", String(accepted.operationId)))).toBeNull();
+        return;
+      }
+      expect(replay).toMatchObject({
+        state: "in-progress", effects: { folder: existing ? "reused" : "observed",
+          repository: existing && mode !== "directory-existing" ? "reused" : "observed", task: "observed" },
+        project: projectForCwd(targetRoot), arrival: existing && mode !== "queued-undelivered" ? "confirmed" : "pending",
+      });
+      expect(loadTasksByIds(new Set([String(replay.taskId)]))).toMatchObject([{ project: replay.project, status: "inbox" }]);
+      if (mode === "queued-undelivered") {
+        expect(replay).toMatchObject({ arrival: "pending", phase: "delivery", effects: { delivery: "dispatching" } });
+        expect(loadPipelines()).toEqual([]);
+        expect(launchCount).toBe(0);
+        return;
+      }
+      const launch = testRegistry.spawnReceiptForClientAttempt(projectStartKey("seat", String(accepted.operationId)));
+      if (existing) {
+        expect(replay.seat).toMatchObject({ conversationId: existing.conversationId, reused: true });
+        expect(beforeWrite).toBe(1);
+        expect(sent).toEqual([projectStartKey("message", String(accepted.operationId))]);
+        expect(launchCount).toBe(0);
+        expect(launch).toBeNull();
+        expect(replay.project).toBe(projectForCwd(targetRoot));
+        if (mode === "directory-existing") {
+          const replayProject = replay.project;
+          if (typeof replayProject !== "string") throw new Error("fixture replay omitted its project identity");
+          const replayEffects = replay.effects;
+          if (!replayEffects || typeof replayEffects !== "object" || !("repository" in replayEffects))
+            throw new Error("fixture replay omitted repository effect evidence");
+          const repositoryEffect = replayEffects.repository;
+          if (typeof repositoryEffect !== "string") throw new Error("fixture replay repository effect was not a string");
+          expect(replayProject).not.toBe(existing.project);
+          expect(canonicalProject(existing.project)).toBe(replayProject);
+          expect(repositoryEffect).toBe("observed");
+          expect(fs.readFileSync(path.join(targetRoot, "readme.txt"), "utf8")).toBe("Uncommitted fixture\n");
+        }
+        expect(fs.readFileSync(path.join(targetRoot, "readme.txt"), "utf8")).toBe("Uncommitted fixture\n");
+        if (dirtyIndex) expect(fs.readFileSync(path.join(targetRoot, ".git", "index")).equals(dirtyIndex)).toBe(true);
+        if (gitHead) expect(fs.readFileSync(path.join(targetRoot, ".git", "refs", "heads", "main"), "utf8").trim()).toBe(gitHead);
+      } else {
+        if (!launch || !mandate) throw new Error("seat command did not reserve the fixture launch and mandate");
+        expect(launchCount).toBe(1);
+        expect(replay.launchId).toBe(launch.launchId);
+        expect(fs.existsSync(path.join(targetRoot, ".git"))).toBe(true);
+        expect(sent).toEqual([]);
+        const sessionId = crypto.randomUUID();
+        const artifactPath = path.join(sandbox, `${sessionId}.jsonl`);
+        fs.writeFileSync(artifactPath, JSON.stringify(launch.engine === "codex"
+          ? { type: "session_meta", payload: { id: sessionId, cwd: targetRoot } }
+          : { type: "user", sessionId, cwd: targetRoot, message: { role: "user", content: mandate } }) + "\n");
+        const entry: StagedRegistryEntry = { ...source.entry, key: { engine: launch.engine, sessionId }, artifactPath,
+          cwd: targetRoot, launchProfile: launch.launchProfile, accountId: launch.accountId,
+          structuredHost: { ...source.entry.structuredHost, kind: launch.engine === "codex" ? "codex-app-server" : "claude-broker" } };
+        recipient = { conversationId: launch.conversationId, project: String(replay.project), entry };
+        expect(testRegistry.stageStructuredSpawn(launch.launchId, entry).kind).toBe("settled");
+        expect(testRegistry.ensureConversation(launch.engine, artifactPath, launch.accountId).id).toBe(launch.conversationId);
+        const mandateOperationId = `spawn_message_${launch.launchId}`;
+        const first = await enqueueStructuredMessage({ path: artifactPath, conversationId: launch.conversationId, text: mandate,
+          clientMessageId: `spawn_${launch.launchId}`, operationId: mandateOperationId, launchId: launch.launchId }, {
+          client: runtime, registry: () => testRegistry, enabled: () => true,
+          authorizeBeforeWrite: () => assertProjectStartLaunch(launch, testRegistry),
+        });
+        expect(first).toMatchObject({ ok: true, outcome: "delivered" });
+        expect(testRegistry.finalizeStructuredSpawn(launch.launchId).kind).toBe("settled");
+        await advanceProjectStart(receipts, key, runtime);
+        expect(await service.callTool("start_project", args)).toMatchObject({ state: "in-progress", phase: "work", arrival: "confirmed",
+          seat: { conversationId: launch.conversationId, reused: false } });
+        expect(sent).toEqual([mandateOperationId, projectStartKey("message", String(accepted.operationId))]);
+      }
+      if (!recipient) throw new Error("fixture destination was unavailable");
+      if (mode === "seat-intent-restart") {
+        const recovered = await service.callTool("start_project", args);
+        expect(recovered).toMatchObject({ state: "in-progress", phase: "work", arrival: "confirmed", taskId: replay.taskId, launchId: replay.launchId });
+        expect(launchCount).toBe(1);
+        return;
+      }
+      const restoreTick = registerPipelineTick(async () => {});
+      let admittedPipelineId: string;
+      try {
+        const admitted = await createPipelineFromRequest({
+          task: "First task work", taskIds: [String(replay.taskId)],
+          repoDir: targetRoot, src: recipient.entry.artifactPath, publication: "internal",
+          stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Run the first task", next: null }],
+        }, { ...defaultPipelinePorts(), engineReadiness: () => "connected" }, {
+          creatorLineage: { srcPath: recipient.entry.artifactPath, srcConversationId: recipient.conversationId },
+          creationRequest: { key: "create_pipeline:fixture-receiver-work", digest: "e".repeat(64) },
+          briefer: { kind: "agent", conversationId: recipient.conversationId },
+        });
+        if (!admitted.pipeline) throw new Error(`pipeline admission refused first work: ${String(admitted.error)}`);
+        admittedPipelineId = admitted.pipeline.id;
+      } finally { restoreTick(); }
+      await advanceProjectStart(receipts, key);
+      const final = await service.callTool("start_project", args);
+      if (!final.ok) throw new Error(`fixture project start lookup refused: ${final.code}`);
+      expect(final.taskId).toBe(replay.taskId);
+      expect(final).toMatchObject({ state: "started", work: { state: "admitted", pipelineIds: [admittedPipelineId] } });
+      expect(launchCount).toBe(existing ? 0 : 1);
+    } finally {
+      setSeatCommandDependenciesForTests(null);
+      receipts?.close();
+      if (mode === "workspace-member") resetTeamStoreForTests();
+      if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
 }
 
 function controlStub(responses: Record<string, Record<string, unknown>> = {}) {

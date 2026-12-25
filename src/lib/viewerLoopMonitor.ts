@@ -15,6 +15,7 @@ export type ViewerOperation = "pipelines.from-conversation.preview" | "pipelines
   | "loop-profiler.collect" | "loop-profiler.trim" | "loop-profiler.settings" | "diagnostics.heap" | "telegram.dm-task-recovery" | "telegram.group-intake"
   | "cloud.environment-preparation" | "accounts.claude-decisions"
   | "voice-tools.catalog" | "accounting.timing-flush"
+  | "projects.start"
   | "transcript.index" | "catalog.search" | "memory.discovery" | "memory.refresh" | "scanner.worker"
   | "memory.privacy.compile" | "memory.privacy.match" | "memory.privacy.worker"
   | "memory.source-read" | "memory.source-write" | "memory.select" | "memory.history-drain"
