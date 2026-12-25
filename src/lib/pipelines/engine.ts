@@ -141,7 +141,8 @@ import {
   type StructuredHostTerminationDependencies,
 } from "@/lib/runtime/structuredHostControl";
 import { redactBounded } from "@/lib/monitor/redact";
-import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
+import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch, type ProcessIdentity } from "@/lib/processIdentity";
+import { recordedAgentScope } from "@/lib/runtime/agentScope";
 import { parseReview, type ReviewFinding } from "@/lib/review";
 import { spawnStructuredConversation, stagedLaunchRecovery, recoverStagedStructuredLaunch, releaseFailedStagedLaunchContinuation, STAGED_RECOVERY_MAX_CHECKS, STAGED_RECOVERY_BUDGET_MS, type StagedLaunchRecovery } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -451,6 +452,7 @@ export interface PipelinePorts {
   /** Terminates the host that owns a stage attempt's agent. `not-running` means
       no host was resident, so a close can tell an idle lane from one it stopped. */
   stopStageAgent(target: PipelineStageHostRef, options?: { onlyIfIdle?: true; operationId?: string; automatic?: true; recordedIdentity?: true; eligible?: () => boolean;
+    endExitedScope?: true;
     requireIdleEvidence?: true;
     expectedSessionId?: string;
     providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
@@ -1221,6 +1223,8 @@ function idleStopHadNoEffect(receipt: RuntimeOperationResult | null | undefined,
 export type StageStopProbes = {
   operationId?: string;
   automatic?: true;
+  /** A runtime switch abandons the old agent even though its stop is automatic. */
+  endExitedScope?: true;
   onlyIfIdle?: import("@/lib/runtime/contracts").RuntimeIdleKillFence;
   /** A possibly working attempt (working state or no turn-end stamp) cannot
       authorize the orphan fallback. */
@@ -1292,6 +1296,7 @@ type StageHostProbe = {
       and a process a stop captured from its tree may still run. Only their
       recorded identities can stop them. */
   orphaned(): boolean;
+  exitedScope(): string | null;
   /** Whether the engine is gone and every captured process that may still
       run is one of these. */
   onlyRecordedSurvivorsRun(recorded: readonly ProcessIdentity[]): boolean;
@@ -1320,10 +1325,21 @@ function engineProcessMayRun(entry: Pick<AgentRegistryEntry, "structuredHost">):
   return engine !== null && processIdentityMayRun(engine);
 }
 
-/** What still runs for a registry row with no stream to reach it, named for
-    the lane, or null when nothing does (#2790): an engine process under a
-    terminal row, or a process a stop captured from its tree. Either is a
-    writer in the worktree a new attempt would share. */
+/** A detached child can keep the engine's scope loaded without ever appearing
+    in a tree capture. systemd removes the transient file on collection, so
+    the synchronous launch fence can check this one unit without a command. */
+function exitedEngineScope(entry: AgentRegistryEntry | undefined): string | null {
+  const host = entry?.structuredHost;
+  if (process.platform !== "linux" || !process.getuid || (!host?.scope && !host?.memory?.unit)) return null;
+  const root = host.process ?? host.exitProcess;
+  if (!root || processIdentityMayRun(root)) return null;
+  let scope;
+  try { scope = recordedAgentScope(host); } catch { return null; }
+  if (!scope?.bootEpoch || scope.bootEpoch !== systemBootEpoch()) return null;
+  return fs.existsSync(`/run/user/${process.getuid()}/systemd/transient/${scope.unit}`) ? scope.unit : null;
+}
+
+/** What can still write in the worktree a new attempt would share (#2790). */
 export function recordedHostTreeStillRunning(entry: AgentRegistryEntry | undefined | null): string | null {
   if (!entry) return null;
   const captured = (entry.structuredTerminationSurvivors ?? []).filter(identity => processIdentityMayRun(identity));
@@ -1334,6 +1350,8 @@ export function recordedHostTreeStillRunning(entry: AgentRegistryEntry | undefin
   if (engine && (entry.status === "dead" || entry.status === "unhosted") && processIdentityMayRun(engine)) {
     return `its engine process ${engine.pid} is still running with no stream`;
   }
+  const scope = exitedEngineScope(entry);
+  if (scope) return `its exited engine left processes running in ${scope}`;
   return null;
 }
 
@@ -1450,6 +1468,7 @@ async function stageHostProbe(target: PipelineStageHostRef): Promise<StageHostPr
       if (engineProcessMayRun(entry)) return entry.status === "dead" || entry.status === "unhosted";
       return capturedTreeMayRun(entry);
     },
+    exitedScope: () => exitedEngineScope(registry.readOnlySnapshot().entries[sessionKey]),
     onlyRecordedSurvivorsRun: (recorded) => {
       const entry = registry.readOnlySnapshot().entries[sessionKey];
       if (!entry || entry.host || engineProcessMayRun(entry)) return false;
@@ -1577,8 +1596,12 @@ export async function stopPipelineStageAgent(
     if (refusal) return { outcome: "deferred", detail: refusal };
     if (!probe) return { outcome: "not-running" };
     if (!strictLaunch && !probe.resident()) {
-      return probes.automatic || probes.onlyIfIdle || probes.providerRecovery ? { outcome: "not-running" }
-        : await stopReleasedStageScopes(probe, probes);
+      if (probes.onlyIfIdle || probes.providerRecovery || (probes.automatic && !probes.endExitedScope)) return { outcome: "not-running" };
+      if (probe.exitedScope()) {
+        return await stopStageHostByRecordedIdentity(target, probe,
+          probes.automatic ? { ...probes.termination, keepReleasedScopes: true } : probes.termination ?? {}, probes.observationGuard);
+      }
+      return probes.automatic ? { outcome: "not-running" } : await stopReleasedStageScopes(probe, probes);
     }
     if (ownerKey) {
       if (ownerKey !== terminalIdleStopKey(target) || target.agentPath && target.agentPath !== probe.transcriptPath)
@@ -1830,7 +1853,12 @@ export async function stopSettledPipelineStageWriter(
 ): Promise<PipelineStageStopResult> {
   try {
     const probe = await stageHostProbe(target);
-    if (!probe || !probe.resident()) return { outcome: "not-running" };
+    if (!probe) return { outcome: "not-running" };
+    if (!probe.resident()) {
+      return probe.exitedScope()
+        ? await stopStageHostByRecordedIdentity(target, probe, { ...probes.termination, keepReleasedScopes: true })
+        : { outcome: "not-running" };
+    }
     const registry = agentRegistry();
     const { blockingHostActivityFlags } = await import("@/lib/runtime/hostActivityFlags");
     const busy = () => settledStageHostBusy(registry.readOnlySnapshot().entries[sessionKeyId(probe.key)], blockingHostActivityFlags);
@@ -2753,6 +2781,7 @@ export function defaultPipelinePorts(
         requireIdleEvidence: options.requireIdleEvidence, expectedSessionId: options.expectedSessionId,
         admissionGuard: options.admissionGuard })
       : stopPipelineStageAgent(target, { operationId: options?.operationId, automatic: options?.automatic,
+        endExitedScope: options?.endExitedScope,
         ...(options?.recordedSurvivors ? { recordedSurvivors: options.recordedSurvivors } : {}) }),
     stopInterruptedStageAgent: async (target, options) => {
       const probe = await stageHostProbe(target);
@@ -10961,7 +10990,7 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
             await checkRetry();
             const stopped = await ports.stopStageAgent({ stageId: stage.id, attempt: attempt.n, conversationId: target.conversationId,
               launchId: target.launchId, agentPath: target.agentPath, paneId: null },
-            { operationId: switchOperationKey(record, `retry-stop-${index}`), automatic: true,
+            { operationId: switchOperationKey(record, `retry-stop-${index}`), automatic: true, endExitedScope: true,
               recordedSurvivors: attempt.unresolvedTermination?.survivors });
             await checkRetry();
             if (stopped.outcome !== "stopped" && stopped.outcome !== "not-running") {

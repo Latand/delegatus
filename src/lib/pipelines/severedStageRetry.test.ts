@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 
 /* Isolated state only: this suite seats registry rows, drives a runtime kill
    and ticks pipelines against them. The only pid it can ever signal is a child
@@ -36,6 +36,7 @@ const { conversationTurnLiveness, LIVENESS_CPU_PROGRESS_WINDOW_MS } = await impo
 const { ClaudeStreamBrokerHost } = await import("@/lib/runtime/claudeStreamBrokerHost");
 const { bindClaudeHostPersistence, claudeHostColumns } = await import("@/lib/runtime/registry");
 const { orphanWriterTree } = await import("@/lib/runtime/fixtures/orphanWriterTree");
+const { stopFixtureIdentity } = await import("@/lib/testing/fixtureProcess");
 const { startUnreapedChild } = await import("@/lib/testing/unreapedChild");
 const { createPipelineFromRequest, defaultPipelinePorts, patchPipeline, reportStageCompletion, retirePipelineStageAgent, stopPipelineStageAgent, stopSettledPipelineStageWriter, tickPipelines } = await import("./engine");
 const { loadPipelines, savePipelines } = await import("./store");
@@ -806,6 +807,112 @@ test("a captured writer that outlives every ladder holds the stage: no replaceme
     await stage.stop();
   }
 }, 30_000);
+
+async function detachedStageWriter() {
+  const tree = await orphanWriterTree();
+  try {
+    const stage = severedStage({ hostProcess: { ...tree.engine, startIdentity: tree.engine.startIdentity! } });
+    const target = { stageId: "build", attempt: 1, launchId: stage.launchId, conversationId: stage.conversationId,
+      agentPath: stage.transcript, paneId: null };
+    const row = () => stage.registry.readOnlySnapshot().entries[`claude:${stage.key.sessionId}`]!;
+    const blocking = () => defaultPipelinePorts().stageHostTreeStillRunning!([stage.conversationId]);
+    const exit = async () => {
+      await stopFixtureIdentity(tree.engine);
+      await settles(() => processIdentityStatus(tree.engine) === "dead", "the engine's exit");
+      stage.registry.upsert({ ...row(), status: "dead", structuredHost: { ...row().structuredHost!, exitProcess: tree.engine } });
+      expect(await tree.stillWriting()).toBe(true);
+    };
+    return { stage, tree, target, row, blocking, exit };
+  } catch (error) {
+    await tree.stop();
+    throw error;
+  }
+}
+
+test.each(["captured", "reused pid"] as const)(
+  "after the stage engine exits, a detached writer is stopped only by its recorded identity (%s)", async scenario => {
+    const { stage, tree, target, blocking, exit } = await detachedStageWriter();
+    try {
+      const reused = scenario === "reused pid";
+      const recorded = reused ? { ...tree.tool, startIdentity: `${tree.tool.startIdentity}-previous` } : tree.tool;
+      expect(stage.registry.recordStructuredTerminationSurvivors(stage.key, tree.engine, [recorded])).toBe(true);
+      await exit();
+      if (reused) expect(blocking()).toBeNull();
+      else expect(blocking()).toContain(String(tree.tool.pid));
+      const signals: number[] = [];
+      const stopped = await stopSettledPipelineStageWriter(target, { client: null, termination: {
+        signal(pid, signal) {
+          signals.push(pid);
+          if (pid === tree.tool.pid && tree.toolAlive()) process.kill(pid, signal);
+        },
+      } });
+      expect(signals).toEqual(reused ? [] : [tree.tool.pid]);
+      expect(tree.toolAlive()).toBe(reused);
+      expect(stopped.outcome).toBe(reused ? "not-running" : "stopped");
+      expect(blocking()).toBeNull();
+    } finally { await tree.stop(); }
+  }, 20_000,
+);
+
+test.skipIf(process.platform !== "linux").each(["next stage", "explicit stop", "runtime switch", "reused root", "old boot", "new owner"] as const)(
+  "after the stage engine exits, only its scope still holds the detached writer (%s)", async scenario => {
+    const { stage, tree, target, row, blocking, exit } = await detachedStageWriter();
+    const exists = fs.existsSync;
+    const files = spyOn(fs, "existsSync");
+    try {
+      await exit();
+      const scope = { unit: "delegatus-agent-claude-0123456789ab.scope",
+        bootEpoch: scenario === "old boot" ? "previous-boot" : tree.engine.bootEpoch! };
+      const root = scenario === "reused root" ? { ...tree.tool, startIdentity: `${tree.tool.startIdentity}-previous` } : tree.engine;
+      stage.registry.upsert({ ...row(), structuredHost: { ...row().structuredHost!, process: root, exitProcess: root, scope } });
+      // Model systemd's transient file and collection for this unit alone.
+      // Both the engine and its detached writer are real.
+      const unitFile = `/run/user/${process.getuid?.()}/systemd/transient/${scope.unit}`;
+      files.mockImplementation(file => file === unitFile ? tree.toolAlive() : exists(file));
+      const units: string[] = [];
+      const signals: number[] = [];
+      const probes: import("./engine").StageStopProbes = { client: null, termination: {
+        signal: pid => { signals.push(pid); },
+        stopScope: async (unit, options) => {
+          await options.authorizeAsync?.();
+          if (scenario === "new owner") {
+            stage.registry.upsert({ ...row(), claimEpoch: 2, claimOwner: "structured-host:replacement",
+              structuredHost: { ...row().structuredHost!, writerClaimEpoch: 2 } });
+          }
+          options.authorize();
+          expect(unit).toEqual(scope);
+          units.push(unit.unit);
+          await stopFixtureIdentity(tree.tool);
+        },
+      } };
+      expect(await stopPipelineStageAgent(target, { ...probes, automatic: true })).toEqual({ outcome: "not-running" });
+      expect(tree.toolAlive()).toBe(true);
+      expect(units).toEqual([]);
+      if (scenario === "old boot") expect(blocking()).toBeNull();
+      else expect(blocking()).toContain(scope.unit);
+      const stopped = scenario === "explicit stop" ? await stopPipelineStageAgent(target, probes)
+        : scenario === "runtime switch" ? await stopPipelineStageAgent(target, { ...probes, automatic: true, endExitedScope: true })
+        : await stopSettledPipelineStageWriter(target, probes);
+      const spared = scenario === "reused root" || scenario === "old boot" || scenario === "new owner";
+      expect(signals).toEqual([]);
+      expect(units).toEqual(spared ? [] : [scope.unit]);
+      expect(tree.toolAlive()).toBe(spared);
+      if (scenario === "new owner") {
+        expect(stopped).toMatchObject({ outcome: "failed", error: expect.stringContaining("structured scope target changed") });
+        expect(row()).toMatchObject({ claimEpoch: 2, structuredHost: { scope } });
+      } else if (scenario === "reused root") {
+        expect(stopped).toMatchObject({ outcome: "failed", error: expect.stringContaining("host has changed") });
+        expect(blocking()).toContain(scope.unit);
+      } else {
+        expect(stopped.outcome).toBe(spared ? "not-running" : "stopped");
+        expect(blocking()).toBeNull();
+      }
+    } finally {
+      files.mockRestore();
+      await tree.stop();
+    }
+  }, 20_000,
+);
 
 /* #2790: the launch itself is the last fence. A replacement reserved by a
    path that read the old host as gone (here a stop that answers
