@@ -20594,7 +20594,10 @@ describe("#2166 the interface walk", () => {
               expect(await page.locator("[data-onboarding-dialog], [data-walk-popover], [data-walk-entry]").count()).toBe(0);
               if (phoneCreate) {
                 await page.locator('[data-orchestrator-sheet-mode="create"] [data-orchestrator-confirm]').click();
+                // Advance the fixed fixture clock past transcript adoption.
+                await page.clock.setFixedTime(new Date("2026-12-03T08:48:03Z"));
                 await page.locator("[data-orchestrator-sheet-mode]").waitFor({ state: "detached" });
+                await page.locator('[data-mobile2-seat-tap="conversation"]').waitFor();
                 for (const [index, anchor] of ["seat", "board", "needs"].entries()) {
                   await page.locator(`[data-walk-popover="${index + 1}"]`).waitFor();
                   await page.locator(`[data-walk-spotlight="${anchor}"]`).waitFor();

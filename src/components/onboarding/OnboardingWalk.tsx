@@ -189,9 +189,10 @@ export function OnboardingWalk({ project, projectCwd, mobile, projects, onSelect
        what the guide's "Open it" asks for; the phone's board is its screen. */
     if (!mobile) requestOrchestratorDraft({ project: target, launch: null });
     else if (requested && topScreen(nav.getState()).kind !== "board") onSelectProject(target);
+    else if (request?.creating && nav.getState().sheet === "rotate") nav.closeSheet();
     setRequest(null);
     setStop(1);
-  }, [mobile, nav, onSelectProject, requested]);
+  }, [mobile, nav, onSelectProject, request, requested]);
 
   useEffect(() => {
     if (!live || project === null || stop !== null) return;
