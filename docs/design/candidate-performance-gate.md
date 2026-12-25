@@ -874,7 +874,9 @@ on their production timers. One cold curator read and one HTTP rules-window
 view run during this window. The curator read uses a dedicated source process
 over the same state; the rules view uses the production HTTP route and reads
 what the window can open: the levels, every level's rules and the next-pass
-time (`docs/design/role-memory-panel-reads.md`). The report
+time (`docs/design/role-memory-panel-reads.md`). The log states when the first
+level's rules had arrived, when all levels had, and how long the next-pass time
+took, each on its own line. The report
 keeps their durations and main-loop gaps separately: a long cooperative read can finish without a blocking gap.
 The rules probe includes the first timer tick after the response, capped by
 the serving window, so a fully synchronous request cannot appear to have zero

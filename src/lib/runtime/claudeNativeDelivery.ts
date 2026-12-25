@@ -8,7 +8,7 @@ export { CLAUDE_NATIVE_INPUT_LIMIT, claudeNativeUuid, nativeUuids } from "./tran
 /** CLI releases that passed every installed-CLI case. A release absent here
  * takes messages after the turn. scripts/verify-claude-native-delivery.ts
  * checks a new release before it is added. */
-export const CLAUDE_NATIVE_DELIVERY_VERSIONS: readonly string[] = ["2.1.325", "2.1.334", "2.1.354"];
+export const CLAUDE_NATIVE_DELIVERY_VERSIONS: readonly string[] = ["2.1.325", "2.1.334", "2.1.354", "2.1.358"];
 
 export function supportsClaudeNativeDelivery(version: string | null | undefined): boolean {
   return typeof version === "string" && CLAUDE_NATIVE_DELIVERY_VERSIONS.includes(version);

@@ -10,7 +10,7 @@ import type { ReviewCardItem } from "@/lib/review";
 import { OutboxBubblesView } from "@/components/conversation/OutboxBubbles";
 import type { OutboxEntry } from "@/components/conversation/outbox";
 import { StreamingMd } from "./markdown";
-import { FeedItem } from "./FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import type { Item } from "./parse";
 import { ReviewCard } from "./cards/ReviewCard";
 
@@ -94,12 +94,12 @@ function item(partial: Record<string, unknown>): Item {
 const translator = (locale: "en"): TFunction => (key, params) => translate(locale, key, params);
 
 test("a transcript prose message links every reference", async () => {
-  await render(<FeedItem item={item({ kind: "prose", ts: 0, text: SAMPLE, engine: "claude" })} />);
+  await render(<TimelineItem item={item({ kind: "prose", ts: 0, text: SAMPLE, engine: "claude" })} />);
   expect(renderedLinks()).toEqual(HREFS);
 });
 
 test("a user bubble links every reference", async () => {
-  await render(<FeedItem item={item({ kind: "user", ts: 0, text: SAMPLE })} />);
+  await render(<TimelineItem item={item({ kind: "user", ts: 0, text: SAMPLE })} />);
   expect(renderedLinks()).toEqual(HREFS);
 });
 
@@ -107,7 +107,7 @@ test("a user bubble links every reference", async () => {
    this case uses a short body — the card's own markdown render. */
 test("a teammate message card links every reference", async () => {
   const short = "Shipped: **[#2722](https://example.com/acme/widgets/pull/2722)** — merged";
-  await render(<FeedItem item={item({ kind: "tmsg", ts: 0, dir: "in", peer: "worker", summary: `**[#2723](${HREFS[1]})** landed`, text: short })} />);
+  await render(<TimelineItem item={item({ kind: "tmsg", ts: 0, peer: "worker", summary: `**[#2723](${HREFS[1]})** landed`, text: short })} />);
   expect(renderedLinks()).toEqual([HREFS[1], HREFS[0]]);
 });
 

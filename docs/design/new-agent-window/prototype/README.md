@@ -1,5 +1,10 @@
 # «Новий агент» in the sidebar: a window with one question field
 
+**Superseded.** The window was drawn again and built with the sidebar's rewrite:
+`docs/design/navigation-rewrite/README.md`. The running prototype drew the
+sidebar that rewrite replaced and was removed with it; what follows is the note
+as it was written.
+
 Screens for the operator's choice. No product code changes. The press on «Новий
 агент» opens the window that shows several agents at once; it holds one
 question field, the agent starts in it, and the conversation goes on there.
@@ -140,36 +145,3 @@ files are invented.
 7. Variant 3 only: which folder, and a name a person would recognise for the
    row it makes in the sidebar.
 8. English strings in step; the prototype is drawn in Ukrainian only.
-
-## Files
-
-- `prototype.fixture.tsx`: the whole prototype, worked by hand: press, type,
-  send, close. `?variant=1|2|3&theme=light|dark`, `&launch=hold` keeps the agent
-  starting, `&launch=refused` refuses the launch.
-- `prototype.css`: the product's `globals.css` plus this directory as a
-  Tailwind source, and the rules the draft needs in the window.
-
-## Rendering
-
-The fixture builds with the evidence fixture builder the browser drivers use:
-
-```
-bun src/components/kanban/buildEvidenceFixture.ts \
-  docs/design/new-agent-window/prototype/prototype.fixture.tsx <out>
-```
-
-Compile `prototype.css` with `@tailwindcss/postcss` into `<out>/style.css`, add
-an `index.html` that links it, holds `<div id="root">` at `height:100dvh` in a
-flex column and loads `prototype.fixture.js` as a module, and serve `<out>` and
-`public/brand` over local HTTP. Every other `/api/` read is answered inside the
-page, so no Viewer runs; `/api/task-icons` is the icon set's own drawing.
-
-Frames: headless Chromium, 1440×900 and 390×844 (touch, scale 2), light and
-dark, time zone Europe/Kyiv, reduced motion, one browser at a time through
-`scripts/gate-slot.sh` with isolated state. Each state is reached with the real
-controls. Names: `variant-<n>-<desktop|phone>-<light|dark>-<state>.png` in
-`$LLV_EVIDENCE_DIR/new-agent-window/`, with `readings.json` beside them (focus,
-the folder each launch sent, text outside the viewport or cut by a clipping
-ancestor, targets under 24 px and 44 px, the titles, close buttons and status
-text in the window, the form's controls and whether each is on) and one strip per variant, size and
-theme. `checks-820/` holds the same walk at 820 px, light.

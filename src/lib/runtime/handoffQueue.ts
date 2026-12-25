@@ -508,8 +508,10 @@ export function collectHandoffCandidates(snapshot: HandoffCandidateSnapshot): Ha
   };
 
   const deliveriesByConversation = new Map<string, HandoffDelivery[]>();
-  const orderedHeld = Object.entries(snapshot.heldDeliveries)
-    .filter(([, held]) => HANDOFF_DELIVERY_STATES.has(held.state))
+  const orderedHeld = Object.keys(snapshot.heldDeliveries).flatMap(id => {
+    const held = snapshot.heldDeliveries[id]!;
+    return HANDOFF_DELIVERY_STATES.has(held.state) ? [[id, held] as const] : [];
+  })
     .sort(([leftId, left], [rightId, right]) =>
       left.createdAt === right.createdAt ? leftId.localeCompare(rightId) : left.createdAt.localeCompare(right.createdAt));
   for (const [deliveryId, held] of orderedHeld) {

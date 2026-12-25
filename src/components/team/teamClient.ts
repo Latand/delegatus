@@ -1,9 +1,13 @@
 "use client";
 
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useLayoutEffect, useSyncExternalStore } from "react";
 
 import { WORKSPACE_ROUTES } from "@/lib/team/workspaceRoutes";
-import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView } from "@/lib/team/contract";
+import { EARLY_READER_MAX_AGE_MS, EARLY_READER_PATIENCE_MS, EARLY_READER_URL, takeEarlyReader, type EarlyReader } from "@/lib/client/earlyReader";
+import { askReader } from "@/lib/client/readerEvidence";
+import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView, type WorkspacesView } from "@/lib/team/contract";
+
+import { openWorkspaces, readConfirmedWorkspaces, readWorkspacesAsked } from "./workspacesClient";
 
 /*
  * The browser's view of the team (sign-in-and-team §4.4): fetched once per
@@ -18,10 +22,12 @@ import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView
 type TeamClientState = {
   view: TeamView | null;
   signInRequired: boolean;
-  /** The board stands and the server has yet to say who reads it: what only
-      the owner may read waits, everything else is drawn (`holdOwnerReads`). */
+  /** When the answer above was asked for (`readerEvidence.ts`). */
+  asked: number;
   holding: boolean;
 };
+
+let state: TeamClientState = { view: null, signInRequired: false, asked: 0, holding: false };
 
 /** Who last read the board in this browser: a workspace member, or a reader of
     the whole installation (its owner, or anyone on a solo install). */
@@ -32,14 +38,13 @@ const ANSWER_MS = 15_000;
 const ASK_AGAIN_MS = 2_000;
 const ASK_AGAIN_MAX_MS = 30_000;
 
-let state: TeamClientState = { view: null, signInRequired: false, holding: false };
-/** Nothing more will be asked about this page's reader. */
-let settled = false;
 let loading: Promise<void> | null = null;
 let fetchWrapped = false;
 const listeners = new Set<() => void>();
 
 function emit(next: TeamClientState): void {
+  if (next.signInRequired) rememberRole(null);
+  else if (next.view) rememberRole(workspaceMember(next.view) ? MEMBER : WHOLE);
   state = next;
   for (const listener of listeners) listener();
 }
@@ -64,29 +69,39 @@ function rememberRole(role: string | null): void {
   } catch { /* private mode: the next load asks before it reads */ }
 }
 
-/** Resolves to whether the server said who reads this page, or that it has no
-    such question to answer. */
-export async function refreshTeamView(signal?: AbortSignal): Promise<boolean> {
-  if (typeof fetch !== "function") return true;
+/** Whether a 200 is an answer: solo, or a team that names its caller. */
+function usableTeamView(value: unknown): value is TeamView {
+  const view = value as Partial<TeamView> | null;
+  if (!view || typeof view !== "object") return false;
+  return view.mode === "solo"
+    || (view.mode === "team" && typeof view.me?.id === "string" && typeof view.me.role === "string" && Array.isArray(view.members));
+}
+
+/** Whether the two answers name one reader. */
+export function sameReader(view: TeamView, workspaces: WorkspacesView): boolean {
+  if (view.mode === "solo" || workspaces.mode === "solo") return view.mode === workspaces.mode;
+  return view.me?.id === workspaces.reader?.id && view.me?.role === workspaces.reader?.role;
+}
+
+export async function refreshTeamView(): Promise<void> {
+  if (typeof fetch !== "function") return;
+  const asked = askReader();
   try {
-    const response = await fetch("/api/team", { cache: "no-store", ...(signal ? { signal } : {}) });
+    const response = await fetch(EARLY_READER_URL, { cache: "no-store", signal: AbortSignal.timeout(ANSWER_MS) });
+    /* An answer that a later question already answered changes nothing. */
     if (response.status === 401) {
-      // The next to sign in here may be somebody else.
-      rememberRole(null);
-      emit({ ...state, signInRequired: true });
-      return true;
+      if (asked > state.asked) emit({ ...state, signInRequired: true, asked });
+      return;
     }
-    if (response.status === 404) {
-      emit({ ...state, holding: false });
-      return true;
+    if (response.status === 404 && asked > state.asked) {
+      emit({ ...state, holding: false, asked });
+      return;
     }
-    if (!response.ok) return false;
-    const view = (await response.json()) as TeamView;
-    rememberRole(workspaceMember(view) ? MEMBER : WHOLE);
-    emit({ view, signInRequired: false, holding: false });
-    return true;
+    if (!response.ok) return;
+    const view: unknown = await response.json();
+    if (asked > state.asked && usableTeamView(view)) emit({ view, signInRequired: false, asked, holding: false });
   } catch {
-    return false;
+    // The opening read retries while owner reads are held.
   }
 }
 
@@ -94,11 +109,11 @@ export async function refreshTeamView(signal?: AbortSignal): Promise<boolean> {
     the next load asks again; one that waits for the answer asks until it has it. */
 async function learnReader(): Promise<void> {
   for (let wait = ASK_AGAIN_MS; ; wait = Math.min(wait * 2, ASK_AGAIN_MAX_MS)) {
-    if (await refreshTeamView(AbortSignal.timeout(ANSWER_MS)) || !state.holding) break;
+    await refreshTeamView();
+    if (!state.holding || state.signInRequired) break;
     await new Promise(resolve => setTimeout(resolve, wait));
     if (!state.holding) break;
   }
-  settled = true;
 }
 
 /** Called as the board is first drawn. A browser last read by the owner, or on
@@ -106,13 +121,13 @@ async function learnReader(): Promise<void> {
     and keeps back only what a member may not read, until the server says who
     this is. A role that changed since is corrected by the same answer. */
 export function holdOwnerReads(): void {
-  if (typeof window === "undefined" || settled || state.holding || state.view || state.signInRequired) return;
+  if (typeof window === "undefined" || state.asked || state.holding || state.view || state.signInRequired) return;
   if (rememberedRole() !== WHOLE) state = { ...state, holding: true };
 }
 
 /** Whether the owner's own streams and polls stay closed on this page. */
 export function ownerReadsWithheld(): boolean {
-  return state.holding || workspaceMember(state.view);
+  return state.signInRequired || state.holding || workspaceMember(state.view);
 }
 
 export function workspaceMember(view: TeamView | null): boolean {
@@ -129,32 +144,46 @@ export function lastReadByMember(): boolean {
   return state.view ? workspaceMember(state.view) : rememberedRole() === MEMBER;
 }
 
-/** Only installation reads have the same denial for every query. Never
- * remember a refusal for a project, conversation, write or another origin. */
-function watchInstallationReads(original: typeof fetch, origin: string) {
-  const refused = new Set<string>();
-  let authority: TeamView | null = null;
-  return async (...args: Parameters<typeof fetch>): Promise<Response> => {
-    const view = state.view;
-    if (authority !== view) {
-      refused.clear();
-      authority = view;
-    }
-    const [input, init] = args;
-    const request = input instanceof Request ? input : null;
-    const method = init?.method ?? request?.method ?? "GET";
-    if (method !== "GET" || (view && !workspaceMember(view))) return original(...args);
-    const url = new URL(request?.url ?? String(input), origin);
-    if (url.origin !== origin || WORKSPACE_ROUTES[url.pathname as keyof typeof WORKSPACE_ROUTES] !== "owner") return original(...args);
-    if (refused.has(url.pathname)) return Response.json({ code: "workspace_forbidden" }, { status: 403 });
-    const response = await original(...args);
-    if (response.status === 403) {
-      const body = await response.clone().json().catch(() => null);
-      if (body?.code === "workspace_forbidden" && authority === view && state.view === view) refused.add(url.pathname);
-    }
-    return response;
-  };
+/** How long the document's answer waits for its confirmation alone. */
+const OPENING_CONFIRMATION_MS = 500;
+
+function documentTeamView(text: string | null): TeamView | null {
+  try {
+    const view: unknown = text === null ? null : JSON.parse(text);
+    return usableTeamView(view) ? view : null;
+  } catch {
+    return null;
+  }
 }
+
+/** The document's answer about the team, once the workspaces the application
+    asked for itself name the same reader; otherwise the application's own
+    question. That one also leaves when either of the two keeps the page
+    waiting, and the first usable answer wins. */
+async function openingTeamView(held: EarlyReader, confirmed: Promise<void>): Promise<void> {
+  let own: Promise<void> | undefined;
+  const ask = () => (own ??= learnReader().then(() => { if (state.view) held.stop.abort(); }));
+  let timer = setTimeout(ask, Math.max(0, held.at + EARLY_READER_PATIENCE_MS - Date.now()));
+  const view = documentTeamView(await held.answer);
+  clearTimeout(timer);
+  if (!view) return ask();
+  timer = setTimeout(ask, OPENING_CONFIRMATION_MS);
+  await confirmed;
+  clearTimeout(timer);
+  const workspaces = readConfirmedWorkspaces();
+  const asked = readWorkspacesAsked();
+  if (!workspaces || !sameReader(view, workspaces) || Date.now() - held.at > EARLY_READER_MAX_AGE_MS) return ask();
+  if (asked > state.asked) emit({ view, signInRequired: false, asked, holding: false });
+}
+
+/** On a page whose head asked for the team and fetched a saved board, ask who is
+    reading now. Runs as the module loads, before React has drawn anything;
+    tests open further pages. */
+export function openReader(): void {
+  const early = takeEarlyReader();
+  loading = early ? openingTeamView(early, openWorkspaces()) : null;
+}
+openReader();
 
 function ensureLoaded(): void {
   if (typeof window === "undefined") return;
@@ -162,10 +191,21 @@ function ensureLoaded(): void {
   if (fetchWrapped || typeof window.fetch !== "function") return;
   fetchWrapped = true;
   const original = window.fetch.bind(window);
-  const read = watchInstallationReads(original, window.location.origin);
+  const origin = window.location.origin;
 
   const watched = async (...args: Parameters<typeof fetch>): Promise<Response> => {
-    const response = await read(...args);
+    // A settings read can mount alongside the board. Only installation GETs
+    // wait for the reader. Project reads and writes go to their own gates.
+    const [input, init] = args;
+    const request = input instanceof Request ? input : null;
+    if (ownerReadsWithheld() && (init?.method ?? request?.method ?? "GET") === "GET") {
+      const url = new URL(request?.url ?? String(input), origin);
+      if (url.origin === origin && WORKSPACE_ROUTES[url.pathname as keyof typeof WORKSPACE_ROUTES] === "owner") {
+        if (state.holding && !state.signInRequired) await loading;
+        if (ownerReadsWithheld()) return Response.json({ code: "workspace_forbidden" }, { status: 403 });
+      }
+    }
+    const response = await original(...args);
     if (response.status === 401) {
       void response.clone().json().then((body: { code?: unknown }) => {
         if (body?.code === MEMBER_REQUIRED_CODE && !state.signInRequired) emit({ ...state, signInRequired: true });
@@ -178,7 +218,7 @@ function ensureLoaded(): void {
 
 /** Asks who reads this page, once, whatever is drawn meanwhile. */
 export function useTeamLoaded(): void {
-  useEffect(ensureLoaded, []);
+  useLayoutEffect(ensureLoaded, []);
 }
 
 /** The team view; `load` asks the server once per page. Only the shell's
@@ -208,13 +248,12 @@ export function useMeAsSender(): MessageSender | null {
 /** Tests only. */
 export function setTeamViewForTests(view: TeamView | null, signInRequired = false): void {
   loading = Promise.resolve();
-  settled = true;
-  emit({ view, signInRequired, holding: false });
+  emit({ view, signInRequired, asked: askReader(), holding: false });
 }
 
 /** Tests only: the page has asked nothing yet. */
 export function resetTeamClientForTests(): void {
   loading = null;
-  settled = false;
-  emit({ view: null, signInRequired: false, holding: false });
+  fetchWrapped = false;
+  emit({ view: null, signInRequired: false, asked: 0, holding: false });
 }

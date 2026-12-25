@@ -126,13 +126,29 @@ export function needsYouEvidence(entry: MobileAttentionEntry, ports: NeedsYouEvi
     const rounds = task?.prototypeReviews ?? task?.prototypeReviewReplica?.rounds ?? [];
     const index = rounds.findIndex(r => r.id === entry.notice.reviewId);
     const round = rounds[index];
-    const later = rounds.slice(index + 1).find(r => r.decision);
-    if (index >= 0 && later?.decision) add("later-round-decided", true, "A later round was decided", "tasks", later.decision.at);
+    if (round && !entry.notice.undelivered) {
+      const later = rounds.slice(index + 1).find(r => r.decision);
+      if (later?.decision) add("later-round-decided", true, "A later round was decided", "tasks", later.decision.at);
+    }
     const source = round?.source ?? entry.notice.source;
     const lane = source?.pipelineId ? ports.pipelines.find(p => p.id === source.pipelineId) : undefined;
-    const sourceIndex = lane?.stages.findIndex(s => s.id === source?.stageId) ?? -1;
     if (!task && source?.conversationId && ports.seatConversationId && canonical(source.conversationId) !== canonical(ports.seatConversationId)) add("earlier-seat", false, "An earlier seat asked this question", "seat-rounds");
-    if (lane && (["completed", "closed"].includes(lane.state) || sourceIndex >= 0 && lane.runs.some(r => lane.stages.findIndex(s => s.id === r.stageId) > sourceIndex && r.attempts.some(a => after(a.startedAt, since))))) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    // Completion and merge leave the question open. A saved answer's delivery
+    // remains owed independently of what the publishing lane does next.
+    if (lane && !entry.notice.undelivered) {
+      const publishedAt = Date.parse(entry.notice.createdAt);
+      const sourceAttempt = source?.attempt;
+      const laterWork = lane.runs.some(run => run.attempts.some(attempt => {
+        if (attempt.historical || !attempt.startedAt) return false;
+        const startedAt = Date.parse(attempt.startedAt);
+        if (run.stageId === source?.stageId && sourceAttempt !== undefined) {
+          return attempt.n > sourceAttempt && startedAt >= publishedAt;
+        }
+        return startedAt > publishedAt || (startedAt === publishedAt && sourceAttempt !== undefined
+          && attempt.activatedBy?.stageId === source?.stageId && attempt.activatedBy?.attempt === sourceAttempt);
+      }));
+      if (lane.state === "closed" || laterWork) add("lane-moved-past", true, "The publishing lane moved past this round", "pipelines", iso(laneMovedAt(lane) / 1000));
+    }
     if (task?.prototypeReviewReplica) add("elsewhere", false, "This review belongs to another installation", "tasks");
     if (entry.notice.undelivered) add("undelivered", false, "The round is decided and its message keeps failing to reach the seat; Delegatus retries it", "tasks",
       task?.prototypeReviews?.find(r => r.id === entry.notice.reviewId)?.decision?.delivery.failingSince ?? null);

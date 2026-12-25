@@ -1,5 +1,11 @@
 # Team workspaces: what a workspace is, and how far isolation can go
 
+**Where the sidebar differs now.** The header chip with its menu and the
+sections of the All view (D1 to D3 of the desktop table) gave way to the filter
+at the head of the project list: `docs/design/navigation-rewrite/README.md`.
+The rule for what a workspace shows, the Team page and the phone are as
+described here.
+
 Status: research, 2026-10-20, read-only design stage. Nothing here is built;
 the operator chooses first. Every code claim was checked against `main` at
 `144c87e12` (the worktree's starting commit). The companion deliverables are a
@@ -627,7 +633,7 @@ no-store` from `teamJson`. None of them is added to the gate's sign-in list
 
 | Route | Who | Body / query | Answer |
 |---|---|---|---|
-| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `canManage` is true for the owner |
+| `GET /api/team/workspaces` (`workspaces/route.ts`) | solo: anyone; team: `requireMember` | `?catalog=1` adds `catalog` | `WorkspacesView`; `reader` is the caller, whom the browser compares a saved board with, and `canManage` is true for the owner |
 | `POST /api/team/workspaces` | `requireOwner` | `{ id, name, color?, projects?: string[] }` | `201 { workspace }`. A replay with the same `id` and the same name answers `200` with the stored row, so a lost answer retried with its key does not create a second workspace (rule 15). The same `id` with another name is `409 id_taken` |
 | `PATCH /api/team/workspaces/[id]` (`workspaces/[id]/route.ts`) | `requireOwner` | `{ name?, color? }` | `{ workspace }` |
 | `DELETE /api/team/workspaces/[id]` | `requireOwner` | none | `{ ok: true, deleted: boolean }`; `409 workspace_not_empty`; deleting an id that is already gone answers `deleted: false` |

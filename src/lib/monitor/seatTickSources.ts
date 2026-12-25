@@ -3,6 +3,9 @@ import { acknowledgeSeatAgenda, pendingSeatAgenda, reconcileLegatusFormAgenda, r
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { captureSeatWakeResponseStart, observeSeatWakeResponse, type SeatWakeResponse, type WakeResponseEvidence, type WakeResponseStart } from "./seatWakeResponse";
 import { seatTickInstructionLines, seatTickInstructionReview } from "./seatTickInstructions";
+import type { SeatOrderPorts } from "./seatTickOrders";
+import { readOrdersInForce } from "@/lib/decisions/orderReads";
+import { compactionMark } from "@/lib/orchestrator/compactionScan";
 import { issueDeliverySeatSignals } from "@/lib/forge/issueDelivery";
 import { sendFailureSignals } from "@/lib/runtime/sendFailureNotice";
 import { createInterface } from "node:readline";
@@ -39,6 +42,7 @@ import { maintenanceRunIsLive, type MaintenanceRun } from "@/lib/boardMaintenanc
 import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 import { liveFreshObservation } from "@/lib/accounts/accountProjection";
 import { pauseReminderDue } from "@/lib/pipelines/pauseReminder";
 import { finishedLaneWorkDismissed, laneStoppedSinceMs } from "@/lib/pipelines/laneMovement";
@@ -90,7 +94,7 @@ import type { ExecPort } from "@/lib/workflows/provision";
 import { projectTaskPipelineIds } from "@/lib/pipelines/taskBinding";
 import { PIPELINE_MERGE_LIVE_STATES, type Pipeline, type PipelineStageAttempt } from "@/lib/pipelines/types";
 import { forgeCacheView } from "@/lib/forge/cache";
-import { canonicalRepository, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
+import { canonicalRepository, indexMergeHolds, lanePullRequest, pipelineWorkLinks } from "@/lib/forge/resolve";
 import type { ForgeCacheView } from "@/lib/forge/workLinks";
 import { runtimeHostClient, type RuntimeHostClient } from "@/lib/runtime/client";
 import type { RuntimeReceiptStatus, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
@@ -553,7 +557,7 @@ function overdueTaskInputs(sources: SeatTickSources, project: string, now: numbe
   });
 }
 
-export interface SeatTickSources {
+export interface SeatTickSources extends SeatOrderPorts {
   wakeResponse?: (row: SeatWakeResponse, project?: string) => Promise<WakeResponseEvidence>;
   wakeResponseStart?: (conversationId: string) => Promise<WakeResponseStart | undefined>;
   prepareRead?: () => Promise<void>;
@@ -868,6 +872,11 @@ export function defaultSeatTickSources(): SeatTickSources {
       const { runSeatSourceInWorker } = await import("@/lib/scanner/filesResponseWorker");
       await runSeatSourceInWorker({ type: "seat-rule-reports", project, at });
     })),
+    operatorOrders: project => readOrdersInForce(project),
+    seatCompaction: (conversationId) => {
+      const generation = agentRegistry().conversation(conversationId as never)?.generations.at(-1);
+      return generation ? compactionMark(generation.path) : null;
+    },
     seatContextUsage: (conversationId) => readSeatContextUsage(agentRegistry().conversation(conversationId as never)),
     seatTurnOutcome: async (conversationId) => {
       const conversation = agentRegistry().conversation(conversationId as never);
@@ -1422,7 +1431,7 @@ function pauseInputs(pipelines: readonly Pipeline[], seat: SeatTickSeatInput | n
         }
         const observation = observations.get(condition.engine)?.find(row => row.engine === condition.engine && row.accountId === condition.accountId);
         const window = observation?.limits?.[condition.window];
-        pauseConditionMet = liveFreshObservation(observation, now) && !!window
+        pauseConditionMet = !!observation && liveFreshObservation(observation, now) && !!window && !quotaWindowExpired(window, now, Date.parse(observation.observedAt))
           && Number.isFinite(window.usedPercent) && window.usedPercent >= 0 && window.usedPercent < condition.belowPercent;
       }
       return [pipeline.id, { pausedBy: by, pausedAt: pipeline.pausedAt ?? pipeline.createdAt,
@@ -2405,11 +2414,13 @@ async function unmergedPullRequests(context: {
     return failed("lanes-unreadable");
   }
   canonicalProject = seatProjectResolver();
-  const projectLanes = [...context.sources.pipelines(), ...archived]
-    .filter((pipeline) => canonicalProject(pipeline.project) === context.project && !pipeline.hiddenAt);
+  const allLanes = [...context.sources.pipelines(), ...archived]
+    .filter((pipeline) => canonicalProject(pipeline.project) === context.project);
+  const heldBy = indexMergeHolds(allLanes);
+  const projectLanes = allLanes.filter(pipeline => !pipeline.hiddenAt);
   const finished = projectLanes.filter(isFinished);
   if (finished.length === 0) return unasked;
-  const localScan = await localFinishedLaneSignals(context.project, projectLanes, localScanCursor);
+  const localScan = await localFinishedLaneSignals(context.project, projectLanes.filter(lane => !heldBy(lane)), localScanCursor);
   const localPending = localScan.signals;
   localScanCursor = localScan.cursor;
   const cwd = repoDirForProject(context.project, context.sources, archived);
@@ -2473,7 +2484,7 @@ async function unmergedPullRequests(context: {
       return Number.isFinite(bornAt) && openedAt >= bornAt;
     });
     const lane = lanes.find(named) ?? owner;
-    if (!lane || !isFinished(lane)) continue;
+    if (!lane || !isFinished(lane) || heldBy(lane)) continue;
     /* #2187 §4.6: a pull request the merge runner is working on is the
        runner's, not the seat's; one it stopped on comes back with its reason. */
     if (lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")) continue;
@@ -3506,9 +3517,10 @@ export async function refreshSeatTickEvidence(input: SeatTickCheckInput, sources
     const canonicalProject = seatProjectResolver();
     const cache = forgeCacheView();
     const currentLanes = [...sources.archivedPipelines(), ...sources.pipelines()]
-      .filter(lane => ids.has(lane.id) && canonicalProject(lane.project) === fresh.project);
-    return new Map(currentLanes.map(lane => {
-      const delivery = lane.hiddenAt ? "none"
+      .filter(lane => (ids.has(lane.id) || lane.mergeHeldBy) && canonicalProject(lane.project) === fresh.project);
+    const heldBy = indexMergeHolds(currentLanes);
+    return new Map(currentLanes.filter(lane => ids.has(lane.id)).map(lane => {
+      const delivery = heldBy(lane) ? "owned" : lane.hiddenAt ? "none"
         : lane.merge && (PIPELINE_MERGE_LIVE_STATES.has(lane.merge.state) || lane.merge.state === "refreshing")
           ? "owned" : localLaneDelivery(lane, cache);
       return [lane.id, { delivery, local: delivery === "pending" && showsLocalFinishedWork(lane) }] as const;

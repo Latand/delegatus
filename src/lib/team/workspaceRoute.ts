@@ -327,7 +327,7 @@ async function targetProjects(route: string, request: Request, ctx?: Context, na
   const params = await ctx?.params;
   if (params?.id && route.startsWith("/api/tasks/")) projects.push(await taskProject(params.id));
   if (params?.id && route.startsWith("/api/pipelines/")) projects.push(await (
-    route === "/api/pipelines/[id]" && ["GET", "HEAD"].includes(request.method)
+    ["/api/pipelines/[id]", "/api/pipelines/[id]/transcript"].includes(route) && ["GET", "HEAD"].includes(request.method)
       ? pipelineReadProject(params.id) : pipelineProject(params.id)));
   if (params?.conversationId) named.push(params.conversationId);
   if (params?.conversationId) projects.push(await workspaceConversationProject(params.conversationId));
@@ -405,7 +405,7 @@ export function workspaceRoute<F extends (...args: never[]) => unknown>(route: s
         || ["/api/projects/cloud-environments", "/api/projects/claude-cloud-tasks"].includes(route) && request.method === "POST";
       const legatusProject = route === "/api/orchestrator/seat" && request.method === "POST"
         ? localLegatusProject() : null;
-      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session"].includes(route);
+      const rawTranscript = ["/api/log", "/api/logs", "/api/logs/stream", "/api/session", "/api/pipelines/[id]/transcript"].includes(route);
       const permitted = (project: string | null) => read ? scope!.access(project) !== "none" && (!rawTranscript || memberTranscriptProject(project))
         : (scope!.canAct(project) || route === "/api/orchestrator/seat" && request.method === "POST"
           && !!legatusProject && project === legatusProject && scope!.workspaces.length > 0 && scope!.projectFilter.allowed.length > 0)

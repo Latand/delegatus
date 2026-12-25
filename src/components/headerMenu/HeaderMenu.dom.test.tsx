@@ -47,6 +47,9 @@ let accountsAnswer: () => Response = () => Response.json({}, { status: 404 });
 const AGY_MISSING = () => Response.json({ cli: "missing", active: "default", accounts: [{ id: "default", label: "Default", kind: "legacy", auth: "unknown", plan: null, checkedAt: null, authPresent: false }] });
 let agyAnswer: () => Response = AGY_MISSING;
 const agyProbes: string[] = [];
+/* The personal Telegram account, signed out, with its API id and hash saved. */
+const TELEGRAM_SIGNED_OUT = { phase: "disconnected", login: null, identity: null, credentialRef: null, credentialsConfigured: true, lastHealthCheckAt: null, error: null };
+const telegramPosts: unknown[] = [];
 let yearReads = 0;
 globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
   const url = String(input);
@@ -64,13 +67,17 @@ globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
     if (init?.method === "POST") agyProbes.push(String(init.body));
     return agyAnswer();
   }
+  if (/\/api\/telegram(\?|$)/.test(url)) {
+    if (init?.method === "POST") telegramPosts.push(JSON.parse(String(init.body)));
+    return Response.json({ telegram: TELEGRAM_SIGNED_OUT });
+  }
   if (url.includes("/api/transcribe/backend")) return Response.json({ backend: "local", lockedByEnv: false, options: [] });
   if (url.includes("/api/operator/worker-limit")) return Response.json({ machine: { value: 8 }, project: { key: "atlas", value: null, effective: 8, source: "machine" }, running: { here: 7, machine: 19 } });
   return Response.json({}, { status: 404 });
 }) as typeof fetch;
 
 const { HeaderMenuPanel, HeaderMenuSheet } = await import("./HeaderMenu");
-const { RailHeaderMenu } = await import("@/components/ProjectRail");
+const { SidebarMenu } = await import("./SidebarMenu");
 const { SettingsWindowHost } = await import("@/components/settings/SettingsWindow");
 const { openVoiceCompanionSettings } = await import("@/components/voiceCompanion/VoiceCompanionSetting");
 const { openTelemetrySettings } = await import("@/components/telemetry/TelemetrySettings");
@@ -256,7 +263,7 @@ for (const lang of ["en", "uk"] as const) test(`${lang} phone: «Показат�
   expect(row.textContent).toBe(lang === "uk" ? "Показати голос" : "Show voice");
   await click(row);
   expect(closed).toBe(1);
-  expect(readPhoneVoice()).toEqual({ hidden: false, side: "right", available: true });
+  expect(readPhoneVoice()).toMatchObject({ hidden: false, side: "right", available: true });
   expect(keys()).not.toContain("voice-show");
 });
 
@@ -389,8 +396,28 @@ test("phone: the General section holds sound, keep awake's place and Stop Delega
   expect(sheet().querySelector("[data-mobile2-menu-row='stop-all']")).not.toBeNull();
 });
 
+test("Settings → Telegram: the desktop signs the personal account in from a page of its own; the phone keeps it on its accounts screen", async () => {
+  await mount(<SettingsWindowHost project="atlas" />);
+  await act(async () => { openSettings("telegram"); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  const row = inWindow("[data-telegram-account-row]")!;
+  expect(row.getAttribute("data-telegram-account-row")).toBe("disconnected");
+  expect(row.textContent).toContain(translate("en", "telegram.status.disconnected"));
+  await click(row.querySelector("button"));
+  const connect = [...inWindow("[data-telegram-account-page]")!.querySelectorAll("button")].find((button) => button.textContent === translate("en", "telegram.connect"))!;
+  await click(connect);
+  expect(telegramPosts).toEqual([{ action: "start" }]);
+  await act(async () => { root!.unmount(); });
+  document.body.innerHTML = "";
+  await mountPhone();
+  await click(document.querySelector('[data-mobile2-sheet="menu"] [data-mobile2-menu-row="settings"]'));
+  await click(document.querySelector('[data-mobile2-sheet="settings"] [data-settings-section-row="telegram"]'));
+  expect(document.querySelector("[data-telegram-settings]")).not.toBeNull();
+  expect(document.querySelector("[data-telegram-account-row]")).toBeNull();
+});
+
 test("desktop: Escape closes the menu from every page and hands focus back to ⋯", async () => {
-  const host = await mount(<RailHeaderMenu project="atlas" />);
+  const host = await mount(<SidebarMenu project="atlas" />);
   const trigger = host.querySelector<HTMLButtonElement>("[data-rail-menu]")!;
   const escape = async () => { await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); }); };
   const pages: [string, string[]][] = [

@@ -21,6 +21,7 @@ import { useLocale, type TFunction } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 
 import { outcomeText, relayErrorText } from "./ExternalRelaySection";
+import { SidebarRestore } from "@/components/navigation/SidebarRestore";
 
 /*
  * The relay's per-chat conversations (relay-slice3.md §4) and the single
@@ -378,7 +379,8 @@ export function RelayChatsView({ relayId, payload, mobileShell = null }: { relay
   const list = (
     <div data-relay-chats-scroll="" className="min-h-0 flex-1 overflow-y-auto px-3 py-4 sm:px-4 sm:py-5">
       <div className="mx-auto w-full max-w-[760px]">
-        <div className="flex items-baseline gap-2">
+        <div className="flex items-center gap-2">
+          <SidebarRestore />
           <h2 className="min-w-0 truncate text-[13.5px] font-semibold text-muted">{isMobile ? t("relayChats.heading") : `${name} · ${t("relayChats.heading")}`}</h2>
           {payload ? <span data-relay-chats-count="" className="text-[11px] font-bold tabular-nums text-muted">{total}</span> : null}
         </div>

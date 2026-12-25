@@ -1,5 +1,6 @@
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
-import type { RegistryFile } from "@/lib/agent/registry";
+import { orchestratorSeatSlotFor } from "@/lib/orchestrator/seats";
+import type { AgentRegistry, RegistryFile } from "@/lib/agent/registry";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { isOpaqueProjectKey, projectDisplayName } from "@/lib/displayNames";
@@ -75,4 +76,17 @@ export function delegatusOriginForRecipient(snapshot: RegistryFile, conversation
   const conversation = snapshot.conversations[conversationId as ViewerConversationId];
   const profile = conversation?.generations.at(-1)?.launchProfile;
   return delegatusMessageOrigin(role, conversationProjectKey(conversation?.projectOwnership, profile), profile?.cwd);
+}
+
+/** Resolve both addresses before granting priority. Sender roles and project
+ * names in a message are presentation data, never a seat designation. */
+export function urgentSeatRecipient(registry: AgentRegistry, sender: string | null | undefined,
+  conversationId: string, transcriptPath = ""): ViewerConversationId | null {
+  if (!sender || (!conversationId && !transcriptPath)) return null;
+  const byId = conversationId ? registry.conversation(conversationId as ViewerConversationId) : null;
+  const byPath = transcriptPath ? registry.conversationForPath(transcriptPath) : null;
+  const target = byId ?? byPath;
+  if (!target || target.id === sender || (conversationId && !byId) || (transcriptPath && byPath?.id !== target.id)) return null;
+  const project = conversationProjectKey(target.projectOwnership, target.generations.at(-1)?.launchProfile);
+  return project && orchestratorSeatSlotFor(project).active?.conversationId === sender ? target.id : null;
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-import { COMPACT_SUFFIX, NEAR_MARKS_PX, chooseSpendPlacement, clearOf, coversNothingForbidden, cutBy, distanceFrom, overlapArea, rankSpendPlacement, scrollOffsets, settleSpendPlacement, spendCandidates, spendRanker, type Box, type SpendCandidate } from "./spendPopoverPlacement";
+import { COMPACT_SUFFIX, NEAR_MARKS_PX, chooseSpendPlacement, clearOf, coversNothingForbidden, cutBy, distanceFrom, overlapArea, rankSpendPlacement, scrollOffsets, settleSpendPlacement, spendCandidates, spendGaps, spendRanker, type Box, type SpendCandidate } from "./spendPopoverPlacement";
 
 const viewport = { width: 1440, height: 900 };
 /* A bubble that wraps taller the narrower it is: 60 000 px² of text, at most 320 wide. */
@@ -491,4 +491,39 @@ test("scroll offsets run from the smallest, the way that moves the card up first
   expect(scrollOffsets(48, 16, 32)).toEqual([16, -16, 32, -32, 48]);
   expect(scrollOffsets()[0]).toBe(32);
   expect(Math.max(...scrollOffsets())).toBeGreaterThanOrEqual(400);
+});
+
+/* The lowest card at 1440×900 as the board draws it in Ukrainian: 416 px between the last tab and the column's actions
+   button, 113 px between the seat and the card's own buttons; a provider's row wraps once the bubble is narrower than 402. */
+const corridor = (actionsLeft = 995) => {
+  const cardBox = box(569, 837, 1013, 1117);
+  const seat = box(317, 57, 1357, 732);
+  const where = { viewport, card: cardBox, anchor: box(882, 884, 1000, 900), bounds: box(248, 48, 1425, 900), avoid: [seat], compactable: true };
+  const size = (w: number, compact = false) => (compact ? { width: Math.min(w, 467), height: w >= 467 ? 94 : w >= 402 ? 110 : 126 } : { width: w, height: 154 });
+  const controls = [box(264, 744, 334, 772), box(336, 744, 418, 772), box(420, 744, 507, 772), box(509, 744, 579, 772),
+    box(578, 845, 602, 873), box(918, 846, 946, 874), box(948, 846, 976, 874), box(978, 846, 1006, 874)];
+  const headerControls = [box(467, 797, 495, 825), box(503, 797, 531, 825), box(actionsLeft, 797, actionsLeft + 28, 825), box(1251, 797, 1279, 825)];
+  const text = { own: [], ownTitle: [box(606, 850, 814, 868)], ownState: [box(595, 884, 675, 900)], controls, headerControls, anchor: where.anchor, keepOut: [seat] };
+  const frame = { card: cardBox, area: clearOf(box(248, 48, 1425, 892), where.anchor, [seat]) };
+  return { where, size, text, frame, obstacles: [...text.ownTitle, ...text.ownState, ...controls, ...headerControls] };
+};
+
+test("a gap a few pixels narrower than an offered width takes the compact bubble at the gap's own width", () => {
+  const { where, size, text, frame, obstacles } = corridor();
+  const found = spendCandidates(where, size);
+  expect(coversNothingForbidden(rankSpendPlacement(found, text, frame)!.score)).toBe(false);
+  const gaps = spendGaps(found, obstacles, frame);
+  expect(gaps).toContainEqual({ left: 10, width: 416 });
+  const { candidate, score } = rankSpendPlacement(spendCandidates({ ...where, gaps }, size), text, frame)!;
+  expect(coversNothingForbidden(score)).toBe(true);
+  expect(inside(candidate)).toEqual({ left: 579, top: 732, right: 995, bottom: 842 });
+  expect(candidate.maxWidth).toBe(416);
+  /* The place is held from the card, so a moved card finds the same place by its name. */
+  const moved = { ...where, card: box(569, 817, 1013, 1097), anchor: box(882, 864, 1000, 880), avoid: [box(317, 37, 1357, 712)], gaps };
+  expect(spendCandidates(moved, size).find((c) => c.kind === candidate.kind)).toMatchObject({ left: 579, top: 712, width: 416 });
+});
+
+test("a gap too narrow for the compact rows offers no place", () => {
+  const { where, size, obstacles, frame } = corridor(930);
+  expect(spendGaps(spendCandidates(where, size), obstacles, frame)).toEqual([]);
 });

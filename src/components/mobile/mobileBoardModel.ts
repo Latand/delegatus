@@ -202,6 +202,8 @@ export function mobileRowState(
   /* An idle hosted seat is waiting for its next task. It asks nothing of the
      operator, so it keeps the neutral dot, no badge, and the recent section. */
   if (seatWaiting) return bits({ key: "waiting", section: "recent", dot: "neutral", seconds: Math.max(0, now - file.mtime) });
+  /* A cloud task whose turn may still be running: not stopped, not done, and nothing asked here. */
+  if (file.cloudAttempt?.unresolved) return bits({ key: "waiting", section: "recent", dot: "neutral", seconds: Math.max(0, now - file.mtime) });
   if (file.activity === "recent") return bits({ key: "returned", dot: "accent", seconds: Math.max(0, now - file.mtime) });
   return bits({ key: "done", dot: "neutral", seconds: Math.max(0, now - file.mtime) });
 }

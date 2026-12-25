@@ -7,6 +7,10 @@ export type RulePrivacyHint = StaticFindingClass | "email_address";
    project or machine starts with them. Everything here lives in Delegatus's
    own state and nowhere else. */
 
+/** Longest a rules-window read waits for turns of a busy event loop. The
+ * window itself gives up after 60 seconds, so a refusal still reaches it. */
+export const ROLE_READ_WAIT_MS = 45_000;
+
 /** Scope target in code points; unseen lessons can overflow until curation. */
 export const ROLE_MEMORY_BOUND = 15_000;
 export const CURATION_NEW_LESSONS = 10;

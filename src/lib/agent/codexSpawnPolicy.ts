@@ -112,14 +112,40 @@ export function codexDeniedFeatures(features: readonly CodexFeature[]): string[]
     .map((feature) => feature.name)])];
 }
 
-export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal = false): string[] {
+/** The reviewer this launch names to Codex, or null when it names none.
+ * With no reviewer configured, Codex 0.180.0 gives `on-request` approvals under
+ * `workspace-write` to its own automatic reviewer. A launch that allows
+ * sub-agents and may ask for approval names the reviewer of the account's own
+ * config.toml, and a person when that file names none or cannot be read. The
+ * value is always explicit: a trusted project's `.codex/config.toml` would
+ * otherwise replace the account's choice. A launch that denies sub-agents
+ * always names a person. `approvalPolicy` is the policy the launch passes to
+ * Codex; without one Codex decides from configuration and may ask. */
+export function codexApprovalReviewer(codexHome: string | undefined, allowSubagents = false, approvalPolicy?: string | null): string | null {
+  if (!allowSubagents) return "user";
+  if (approvalPolicy === "never") return null;
+  try {
+    const file = path.join(codexHome ?? path.join(os.homedir(), ".codex"), "config.toml");
+    const configured = (Bun.TOML.parse(fs.readFileSync(file, "utf8")) as { approvals_reviewer?: unknown }).approvals_reviewer;
+    return typeof configured === "string" ? configured : "user";
+  } catch { return "user"; }
+}
+
+export function codexReviewerArgs(reviewer: string | null): string[] {
+  return reviewer === null ? [] : ["-c", `approvals_reviewer=${JSON.stringify(reviewer)}`];
+}
+
+/** `terminal` carries the account home of an interactive launch and the
+ * approval policy on its command line, if any. */
+export function codexSubagentArgs(binary: string, allowSubagents = false, env: NodeJS.ProcessEnv = process.env, terminal?: { codexHome: string; approvalPolicy?: string | null }): string[] {
   const features = !allowSubagents || terminal ? readCodexFeatures(binary, env) : [];
   const isolation = terminal && features.some((feature) => feature.name === "daemon_auto_start") ? ["--no-daemon"] : [];
-  if (allowSubagents) return [...isolation, "-c", "agents.enabled=true"];
+  if (allowSubagents) return [...isolation, "-c", "agents.enabled=true",
+    ...(terminal ? codexReviewerArgs(codexApprovalReviewer(terminal.codexHome, true, terminal.approvalPolicy)) : [])];
   // Older supported interpreters reject --disable for a feature they do not
   // know. Their reported inventory still determines every emitted CLI flag.
   const reported = new Set(features.map((feature) => feature.name));
-  return [...isolation, "-c", "agents.enabled=false", "-c", 'approvals_reviewer="user"',
+  return [...isolation, "-c", "agents.enabled=false", ...codexReviewerArgs("user"),
     ...codexDeniedAliases(features).flatMap((alias) => ["-c", `features.${alias}=false`]),
     ...codexDeniedFeatures(features).filter((name) => reported.has(name))
     .flatMap((feature) => ["--disable", feature])];

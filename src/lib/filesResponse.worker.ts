@@ -12,8 +12,12 @@ import { stateDir, statePath } from "@/lib/configDir";
 import { projectAliasSnapshot, withProjectAliasSnapshot } from "@/lib/projects/aliases";
 import { DELTA_BASE_LIMITS, DeltaBases, HeldBoard, deltaBaseOfBody, encodeFilesBody, parseDeltaBase, type DeltaBase } from "@/lib/filesDeltaBase";
 import { BoardEncoder } from "@/lib/boardEncoding";
+import { gzipBody } from "@/lib/http/gzipBody";
+import { dropHandover, isHandoverFile, writeHandover, writeHandoverSync } from "@/lib/scanner/filesResponseHandover";
 import type { FilesResponseWorkerRequest, SeatSourceWorkerRequest } from "@/lib/scanner/filesResponseWorker";
 import type { StateWriteHealth } from "@/lib/state/diskFull";
+import type { FilesResponse } from "@/lib/types";
+import { newLivenessWitness } from "@/lib/runtime/livenessWitness";
 import { cacheSizes } from "@/lib/cacheTelemetry";
 
 /** One request frame. A whole snapshot can ride inline, so the bound is large. */
@@ -111,7 +115,19 @@ class DeltaBaseMissingError extends Error {}
    body. It serves a restarted Viewer, so writing it at most this often per scope
    is enough; the first in this worker always writes. */
 const FILES_RESPONSE_PERSIST_INTERVAL_MS = 5 * 60_000;
-const persisted = new Map<string, { at: number; etag: string }>();
+const persisted = new Map<string, { at: number; etag: string; board: string }>();
+
+/** What a restarted Viewer would show of this body. Free disk bytes and the
+    registry's own counters move the ETag of a board nobody changed; a build after
+    the restart replaces them, so they alone never cost a new copy. */
+function bootstrapBoard(body: string, health: FilesResponse["systemHealth"] | undefined): string {
+  const field = health ? `"systemHealth":${JSON.stringify(health)}` : "";
+  const at = field ? body.indexOf(field) : -1;
+  const hash = crypto.createHash("sha1");
+  if (at < 0) return hash.update(body).digest("hex");
+  return hash.update(body.slice(0, at)).update(JSON.stringify([health?.storage?.incidents ?? null]))
+    .update(body.slice(at + field.length)).digest("hex");
+}
 
 function persistIntervalMs(): number {
   const configured = process.env.LLV_FILES_RESPONSE_PERSIST_INTERVAL_MS;
@@ -124,7 +140,7 @@ function persistDue(copy: string, etag: string, now: number): boolean {
 }
 
 function certifiedBody(resultDirectory: string, certified: { bodyFile: string }): string {
-  if (path.dirname(path.resolve(certified.bodyFile)) !== path.resolve(resultDirectory)) {
+  if (!isHandoverFile(resultDirectory, certified.bodyFile)) {
     throw new Error("files response worker received an invalid delta base path");
   }
   return fs.readFileSync(certified.bodyFile, "utf8");
@@ -168,56 +184,71 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   /* The body and its write health come from the data as it is serialised;
      parsing the serialised body back for them was a second full pass. */
   let plain: ({ body: string; etag: string; stateWrites: unknown } & Partial<ReturnType<typeof encodeFilesBody>>) | undefined;
+  const liveness = newLivenessWitness();
+  let health: FilesResponse["systemHealth"] | undefined;
   const response = await buildFilesResponse(new Request(request.url, {
     headers: new Headers(request.headers),
   }), {
     listFilesWithProjectCatalog: async () => snapshot,
     secretRequestNotices: request.secretRequestNotices,
-    encode: request.boardEpoch && request.deltaScope ? (data: import("@/lib/types").FilesResponse) => {
+    liveness,
+    encode: request.boardEpoch && request.deltaScope ? (data: FilesResponse) => {
+      health = data.systemHealth;
       encoded = boardEncoder.encode(request.deltaScope!, request.boardEpoch!, data as unknown as Record<string, unknown>, Date.now(),
         certified?.bodyFile !== undefined ? { etag: certified.etag, readBody: () => certifiedBody(resultDirectory, { bodyFile: certified.bodyFile! }) }
           : certified ? { etag: certified.etag, readBody: () => { throw new DeltaBaseMissingError("files response worker no longer holds the named delta base"); } } : undefined);
       return encoded;
-    } : (data: import("@/lib/types").FilesResponse) => {
+    } : (data: FilesResponse) => {
+      health = data.systemHealth;
       const stateWrites = data.systemHealth?.storage?.writes;
       if (request.deltaScope) return plain = { ...encodeFilesBody(data as unknown as Record<string, unknown>, v1Base), stateWrites };
       const body = JSON.stringify(data);
       return plain = { body, etag: `"${crypto.createHash("sha1").update(body).digest("hex")}"`, stateWrites };
     },
   });
-  fs.mkdirSync(resultDirectory, { recursive: true, mode: 0o700 });
-  const bodyFile = path.join(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`);
   const body = encoded?.body ?? plain?.body ?? await response.text();
   const etag = response.headers.get("etag") ?? "";
-  fs.writeFileSync(bodyFile, body, { encoding: "utf8", mode: 0o600 });
+  const url = new URL(request.url);
+  const summary = url.searchParams.get("view") === "summary";
+  /* Every reader of this body gets these bytes, so the Viewer compresses no
+     board. They are made on the zlib pool while the files below are written.
+     A body the parent already holds keeps the bytes made for it. */
+  const compressing = summary && certified?.etag !== etag ? gzipBody(body) : undefined;
+  compressing?.catch(() => undefined); // awaited below, after work that may throw first
+  const bodyFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, body);
   let delta: Record<string, string> = {};
   const changes = encoded?.delta ?? plain?.delta;
   if (changes) {
-    const deltaFile = path.join(resultDirectory, `${process.pid}-${crypto.randomUUID()}.delta.json`);
-    fs.writeFileSync(deltaFile, changes.body, { encoding: "utf8", mode: 0o600 });
+    const deltaFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.delta.json`, changes.body);
     delta = { deltaFile, deltaBase: changes.base };
   }
-  const url = new URL(request.url);
   const stateWrites = ((encoded ? encoded.stateWrites : plain ? plain.stateWrites : JSON.parse(body).systemHealth?.storage?.writes) as StateWriteHealth | undefined)
     ?? { state: "ok", since: null, freeBytes: null };
   const bootstrapCopy = `bootstrap:${request.deltaScope ?? ""}`;
-  if (url.searchParams.get("view") === "summary" && !url.searchParams.get("path")?.trim()
+  if (summary && !url.searchParams.get("path")?.trim()
     && !new Headers(request.headers).has(VIEWER_SPAWN_CAPABILITY_HEADER)
     && !request.secretRequestNotices?.length
     && stateWrites.state === "ok"
     && persistDue(bootstrapCopy, etag, Date.now())) {
     try {
-      await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined);
-      persisted.set(bootstrapCopy, { at: Date.now(), etag });
+      const board = bootstrapBoard(body, health);
+      if (persisted.get(bootstrapCopy)?.board !== board) {
+        await writeSummaryBootstrap(stateDir(), body, etag, encoded ? { scope: request.deltaScope!, epoch: request.boardEpoch! } : undefined, compressing);
+      }
+      persisted.set(bootstrapCopy, { at: Date.now(), etag, board });
     } catch { console.warn("[board bootstrap] cache write failed; live response remains available"); }
   }
   if (plain?.base && request.deltaScope) {
     keepDeltaBase(resultDirectory, request.deltaScope, plain.base);
     if (request.holdBoard) heldBoard.hold(request.deltaScope, plain.base, plain.pieces!, fs.statSync(bodyFile).size);
   }
+  // The Viewer compresses a body that arrives without its gzip, so losing these bytes loses no answer.
+  const gzipFile = await compressing?.then(bytes => writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, bytes)).catch(() => undefined);
   return {
     bodyFile,
+    ...(gzipFile ? { gzipFile } : {}),
     stateWritesJson: JSON.stringify(stateWrites),
+    livenessJson: JSON.stringify(liveness),
     contentType: response.headers.get("content-type") ?? "application/json",
     etag,
     timing: response.headers.get("server-timing") ?? "",
@@ -259,7 +290,7 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
     value = (await agentLivenessSnapshot({ ...request.query, ...(request.query.project ? { liveOnly: true } : {}) },
       productionLivenessSources({ completedFileScan: completed }))).conversations;
   } else if (request.type === "seat-agenda") {
-    if (request.bodyFile !== undefined && path.dirname(path.resolve(request.bodyFile)) !== path.resolve(statePath("files-response-results"))) throw new Error("seat agenda body path is outside the worker result directory");
+    if (request.bodyFile !== undefined && !isHandoverFile(statePath("files-response-results"), request.bodyFile)) throw new Error("seat agenda body path is outside the worker result directory");
     const { seatAgendaAsks } = await import("@/lib/attention/seatAgenda");
     const board = request.bodyFile === undefined ? heldBoard.get(request.boardScope!) : JSON.parse(await fs.promises.readFile(request.bodyFile, "utf8"));
     if (!board) throw new DeltaBaseMissingError("files response worker holds no board of the named scope");
@@ -311,10 +342,8 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
     const { recordSeatRuleReports } = await import("@/lib/monitor/seatTickReports");
     await recordSeatRuleReports(request.project, request.at, request.deadlineAt);
   }
-  const directory = statePath("files-response-results");
-  await fs.promises.mkdir(directory, { recursive: true, mode: 0o700 });
-  const bodyFile = path.join(directory, `${process.pid}-${crypto.randomUUID()}.json`);
-  await fs.promises.writeFile(bodyFile, JSON.stringify(value), { mode: 0o600 });
+  /* A write that records and answers nothing has no JSON; the file is empty then. */
+  const bodyFile = await writeHandover(statePath("files-response-results"), `${process.pid}-${crypto.randomUUID()}.json`, JSON.stringify(value) ?? "");
   return { bodyFile, contentType: "application/json", etag: "", timing: "" };
 }
 
@@ -334,6 +363,7 @@ function keepDeltaBase(resultDirectory: string, scope: string, base: DeltaBase):
   const text = deltaBases.remember(scope, base);
   const file = deltaBaseFile(resultDirectory, scope);
   try {
+    fs.mkdirSync(resultDirectory, { recursive: true, mode: 0o700 });
     if (text === null) { fs.rmSync(file, { force: true }); return; }
     const temporary = `${file}.${process.pid}.tmp`;
     fs.writeFileSync(temporary, text, { encoding: "utf8", mode: 0o600 });
@@ -394,6 +424,7 @@ async function handle(frame: string): Promise<void> {
 let queue: Promise<void> = Promise.resolve();
 let buffer = "";
 let ended = false;
+const viewer = process.ppid;
 
 process.stdin.setEncoding("utf8");
 process.stdin.on("data", (chunk: string) => {
@@ -415,5 +446,11 @@ process.stdin.on("end", () => {
   /* The parent retired this worker. Finish what it already asked for, then go
      — an answer written after the pipe closed would be lost anyway. */
   ended = true;
-  void queue.then(() => { if (ended) process.exit(0); });
+  void queue.then(() => {
+    if (!ended) return;
+    /* A Viewer that died reads nothing more, and memory is not cleared like a
+       disk is swept. One that only retired this worker still reads its answer. */
+    if (process.ppid !== viewer) for (const pid of [process.pid, viewer]) dropHandover(statePath("files-response-results"), pid);
+    process.exit(0);
+  });
 });

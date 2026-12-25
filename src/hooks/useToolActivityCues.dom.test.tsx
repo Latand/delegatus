@@ -46,7 +46,7 @@ test("calls appended while the feed was paused are absorbed; the next one ticks"
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
   const root = createRoot(dom.document.createElement("div") as unknown as HTMLElement);
   let lines = [userLine];
-  const paint = (paused: boolean) => flushSync(() => root.render(<Probe items={session.feed(lines, 0, true).items} windowEnd={lines.length} paused={paused} />));
+  const paint = (paused: boolean) => flushSync(() => root.render(<Probe items={session.feed(lines, 0).items} windowEnd={lines.length} paused={paused} />));
 
   paint(false);
   lines = [...lines, toolUse("a"), toolResult("a")];
@@ -69,7 +69,7 @@ test("a resume whose first render still holds the paused window waits for the ne
   const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
   const root = createRoot(dom.document.createElement("div") as unknown as HTMLElement);
   let lines = [userLine];
-  let items = session.feed(lines, 0, true).items;
+  let items = session.feed(lines, 0).items;
   const paint = (paused: boolean) => flushSync(() => root.render(<Probe items={items} windowEnd={lines.length} paused={paused} />));
 
   paint(false);
@@ -77,11 +77,11 @@ test("a resume whose first render still holds the paused window waits for the ne
   /* Resumed, same window: nothing parsed yet. */
   paint(false);
   lines = [...lines, toolUse("b"), toolResult("b")];
-  items = session.feed(lines, 0, true).items;
+  items = session.feed(lines, 0).items;
   paint(false);
   expect(played).toEqual([]);
   lines = [...lines, toolUse("c"), toolResult("c")];
-  items = session.feed(lines, 0, true).items;
+  items = session.feed(lines, 0).items;
   paint(false);
   expect(played.map((r) => r.eventId)).toEqual(["tool:conv-1:c"]);
   flushSync(() => root.unmount());

@@ -1,12 +1,13 @@
 import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
-import { operatorDecisionSchema, operatorDecisionSchemaNames } from "@/lib/decisions/schema";
+import { operatorDecisionColumnsCurrent, operatorDecisionSchema, operatorDecisionSchemaNames, upgradeOperatorDecisionTables } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
 import { assertOperationLease, awaitLeasedOperation } from "@/lib/operationLease";
 import { assertStateStartupMutation, mayRunStateStartupMutation } from "@/lib/stateOwnership";
+import { roleViewIndexes } from "@/lib/memory/roleViewQueries";
 import { backfillRolePanel, rolePanelSchema } from "@/lib/memory/rolePanelSchema";
 import { legatusTimerSchema } from "@/lib/prototypeReview/legatusTimerSchema";
 import { IncompatibleSchemaError, schemaCompileFailure } from "./schemaCompatibility";
@@ -1002,6 +1003,20 @@ function openRawDatabase(filename: string): Database {
           && db.query("SELECT 1 FROM state_collections WHERE collection IN ('pipelines','pipelines_archive') AND schema_version = 6 LIMIT 1").get()) {
           throw new Error("pipeline format six receipt index is missing; repair required");
         }
+        // Each expression index has its own atomic publication. If startup
+        // stops between builds, the next inventory resumes at the missing one.
+        const installRoleViews = () => {
+          for (const [name, definition] of Object.entries(roleViewIndexes)) {
+            if (names.has(name) || !mayRunStateStartupMutation(path.dirname(filename))) continue;
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(path.dirname(filename), name);
+            db.exec("BEGIN IMMEDIATE");
+            db.exec(`CREATE INDEX IF NOT EXISTS ${name} ON state_rows${definition}`);
+            assertSqliteInitializationAuthority(filename);
+            assertStateStartupMutation(path.dirname(filename), name);
+            db.exec("COMMIT");
+          }
+        };
         if ([...stateSchemaNames,
           "pipeline_controller_work", "pipeline_controller_work_order", "pipeline_controller_work_insert",
           "pipeline_controller_work_update", "pipeline_controller_work_delete", "pipeline_tick_delete", "pipeline_tick_priority_cursor"].every(name => names.has(name))
@@ -1010,7 +1025,8 @@ function openRawDatabase(filename: string): Database {
           && (pipelineHandoffWaitIndex.ready(names) || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_wait_update") || !mayRunStateStartupMutation(path.dirname(filename)))
           && (names.has("pipeline_provision_slot_update") || !mayRunStateStartupMutation(path.dirname(filename)))
-          && (operatorDecisionSchemaNames.every(name => names.has(name)) || !mayRunStateStartupMutation(path.dirname(filename)))
+          && ((operatorDecisionSchemaNames.every(name => names.has(name)) && operatorDecisionColumnsCurrent(db))
+            || !mayRunStateStartupMutation(path.dirname(filename)))
           && pipelineControllerReferencesReady(db, names)
           && pipelineControllerReferenceIndexesCurrent(db)
           && (pipelineControllerReferencesCurrent(db) || !mayRunStateStartupMutation(path.dirname(filename)))
@@ -1020,7 +1036,7 @@ function openRawDatabase(filename: string): Database {
           && taskDueIndexCurrent(db)
           && db.query<{ journal_mode: string }, []>("PRAGMA journal_mode").get()?.journal_mode === "wal"
           && db.query<{ name: string }, []>("PRAGMA table_info(state_collections)").all().some(row => row.name === "change_floor")
-          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return;
+          && db.query<{ name: string }, []>("PRAGMA table_info(state_imports)").all().some(row => row.name === "reconciled_sha256")) return installRoleViews();
         // The readiness check above is read-only. Any path below can mutate
         // the shared database, so an older or partial schema may only be
         // repaired by the release that currently owns SQLite writes.
@@ -1038,6 +1054,7 @@ function openRawDatabase(filename: string): Database {
         // Replace the pre-episode form projection. Its old trigger would also
         // insert the stable form id when a completed task is reopened.
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
+        upgradeOperatorDecisionTables(db);
         for (const sql of stateSchema) db.exec(sql);
         backfillRolePanel(db, names);
         installTaskTimes(db);
@@ -1064,6 +1081,7 @@ function openRawDatabase(filename: string): Database {
         assertStateStartupMutation(path.dirname(filename), "state database schema publication");
         db.exec("COMMIT");
         secureDatabaseFiles(filename);
+        installRoleViews();
       } catch (error) {
         rollbackQuietly(db);
         throw classifyStateError(error, "state schema");
@@ -2112,6 +2130,23 @@ export function readStateCollectionRevisions(
   }
 }
 
+/** The revision of every collection but the `ignored` ones, as one signature.
+    A reader names what it never reads, so a collection added later counts.
+    Revision 0 is left out: the first read of an absent collection imports it
+    there, and both sides of that import show the same rows. */
+export function stateRevisionsOutside(filename: string, ignored: readonly string[]): string {
+  if (!fs.existsSync(filename)) return "";
+  try {
+    return sharedStateReadonlyDatabase(filename).query<{ collection: string; revision: number }, SQLQueryBindings[]>(`
+      SELECT collection, revision FROM state_collections
+      WHERE revision>0 AND collection NOT IN (${ignored.map(() => "?").join(", ")}) ORDER BY collection
+    `).all(...ignored).map(row => `${row.collection}:${row.revision}`).join();
+  } catch (error) {
+    if (/no such table/i.test(error instanceof Error ? error.message : String(error))) return "";
+    throw error;
+  }
+}
+
 /** Rows of one collection as one read snapshot answered them. */
 export interface StateCollectionSelection {
   revision: number;
@@ -2849,19 +2884,25 @@ export class SqliteStateCollection<T> {
         if (value) records.push(value);
         return value;
       };
-      let order = Number.MIN_SAFE_INTEGER, key = "";
-      for (;;) {
-        const headers = forgeSelectionPage(db, kind, order, key);
-        await forEachCooperatively(headers, row => {
-          const value = read(row);
-          const delivery = kind === "admission" && value ? deliveryOf(value) : undefined;
-          if (delivery) for (const owner of forgeSuccessors(db, delivery)) owners.set(owner.row_key, owner);
-          order = row.row_order;
-          key = row.row_key;
-        }, { batchSize: 4, timeBudgetMs: 8 });
-        if (headers.length < 16) break;
-        await yieldToRuntime();
-      }
+      const collect = async (selection: ForgeSelection) => {
+        let order = Number.MIN_SAFE_INTEGER, key = "";
+        for (;;) {
+          const headers = forgeSelectionPage(db, selection, order, key);
+          await forEachCooperatively(headers, row => {
+            const value = read(row);
+            const delivery = selection === "admission" && value ? deliveryOf(value) : undefined;
+            if (delivery) for (const owner of forgeSuccessors(db, delivery)) owners.set(owner.row_key, owner);
+            order = row.row_order;
+            key = row.row_key;
+          }, { batchSize: 4, timeBudgetMs: 8 });
+          if (headers.length < 16) break;
+          await yieldToRuntime();
+        }
+      };
+      await collect(kind);
+      // A predecessor may have neither an active claim nor a queue entry.
+      // Read its hold in this same snapshot, without scanning retired lanes.
+      if (kind === "admission" || kind === "queue") await collect("holds");
       // Append only otherwise ineligible owners. Leave admission order intact.
       await forEachCooperatively([...owners.values()], row => { read(row); }, { batchSize: 4, timeBudgetMs: 8 });
       db.exec("COMMIT");

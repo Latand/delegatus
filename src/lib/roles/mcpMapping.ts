@@ -74,6 +74,7 @@ export function roleMappingViolations(patch: Partial<Record<RoleId, RoleMappingP
     resets; the default answer stays inside the MCP answer budget without them. */
 export function roleRegistryAnswer(snapshot: RoleRegistrySnapshot, options: { detail?: boolean } = {}): Record<string, unknown> {
   return {
+    ...(snapshot.project ? { project: snapshot.project, projectRows: snapshot.projectRows ?? {} } : {}),
     revision: snapshot.revision,
     health: snapshot.health,
     roles: snapshot.roles.map((role) => {
@@ -90,6 +91,8 @@ export function roleRegistryAnswer(snapshot: RoleRegistrySnapshot, options: { de
     resets: snapshot.resets ?? [],
   };
 }
+
+export { roleMappingRow } from "./store";
 
 /* The audit log lives with the store, which appends to it for every writer
    (./audit.ts); the MCP surface names the same pieces from here. */

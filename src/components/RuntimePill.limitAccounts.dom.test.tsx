@@ -151,7 +151,7 @@ test("the chip names the wall instead of a reasoning tier the next message canno
   const { host, root } = await openSheet();
   const chip = host.querySelector("[data-runtime-pill]")!;
   expect(chip.textContent).toContain("acct-one at limit");
-  expect(chip.querySelector("span")!.className).toContain("warning");
+  expect(chip.getAttribute("data-tone")).toBe("limit");
   await act(async () => root.unmount());
 });
 
@@ -229,7 +229,7 @@ test("with no limit the account group is still there, naming the account the con
   expect(listed[1]!.textContent).toContain("next message");
   expect(listed[1]!.disabled).toBe(true);
   /* And the chip is the ordinary model · reasoning face, unchanged. */
-  expect(host.querySelector("[data-runtime-pill]")!.textContent).toContain("· high");
+  expect(host.querySelector("[data-runtime-pill]")!.getAttribute("title")).toContain("· High");
   await act(async () => root.unmount());
 });
 

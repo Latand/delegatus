@@ -362,14 +362,15 @@ func text(_ key: String) -> String { NSLocalizedString(key, comment: "") }
         guard monitorHealth else { return }
         monitor = Task {
             var failures = 0
+            var observation = ""
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 15_000_000_000)
                 guard !Task.isCancelled else { return }
                 let own = launcher.flatMap { $0.isRunning ? Int($0.processIdentifier) : nil }
-                let result = await Server.probe(home: home, environment: environment, install: install, address: address, launcher: own)
+                let (result, observed) = await Server.inspect(home: home, environment: environment, install: install, address: address, launcher: own)
                 guard !Task.isCancelled else { return }
                 if case .ready(let key) = result {
-                    failures = 0
+                    failures = 0; observation = ""
                     if state != "ready" {
                         state = "ready"; evidence.log("STATE recovered")
                         window.contentView = web.view
@@ -382,7 +383,14 @@ func text(_ key: String) -> String { NSLocalizedString(key, comment: "") }
                 failures += 1
                 if failures >= 2, case .accessUnavailable(let version) = result {
                     if state != "access-unavailable" { accessUnavailable(version) }
-                } else if failures >= 2, state != "stopped" { show("stopped", actions: [("start", #selector(retry)), ("logs", #selector(logs))]) }
+                    continue
+                }
+                guard state != "stopped" else { continue }
+                let listener = await Server.listener(environment: environment, install: install, port: address.port!, launcher: own)
+                guard !Task.isCancelled else { return }
+                let next = "MONITOR \(result.label) \(observed); LISTENER \(listener.verified ? "verified" : "refused") \(listener.description): \(listener.reason)"
+                if next != observation { observation = next; evidence.log(next) }
+                if failures >= Server.stoppedAfter(result, listener: listener) { show("stopped", actions: [("start", #selector(retry)), ("logs", #selector(logs))]) }
             }
         }
     }

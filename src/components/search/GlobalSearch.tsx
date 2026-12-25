@@ -17,6 +17,9 @@ interface Props {
   /** Phone layout: the dialog takes the whole viewport and every control is a
       44px target. */
   mobile: boolean;
+  /** What the Overview's field already asked: the palette opens on it, over
+      everyone's messages, as that field reads them. */
+  asked?: string;
   onClose: () => void;
   /** Hands the chosen transcript to the shell, which owns navigation. The
       palette deliberately does NOT assign the hash itself: the tab can already
@@ -80,15 +83,15 @@ function Snippet({ snippet }: { snippet: string }) {
  * selected row straight to the app's existing deep-link resolver — no second
  * navigation mechanism, and the conversation lands ready to continue.
  */
-export function GlobalSearch({ mobile, onClose, onOpen }: Props) {
+export function GlobalSearch({ mobile, asked = "", onClose, onOpen }: Props) {
   const { t } = useLocale();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const listRef = useRef<HTMLDivElement | null>(null);
-  const [query, setQuery] = useState("");
+  const [query, setQuery] = useState(asked);
   /* "My messages" is the primary mode and it resets on every open: a widened
      scope that silently persisted would answer the next question wrongly. */
-  const [mine, setMine] = useState(true);
+  const [mine, setMine] = useState(!asked);
   const speaker = mine ? ("user" as const) : undefined;
   const search = useTranscriptSearch({ query, speaker });
 

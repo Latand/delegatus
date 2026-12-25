@@ -32,6 +32,27 @@ describe("quota migration policy", () => {
     expect(effectiveRemaining({ ...bare, provenance: { source: "cache" as const, reason: null, staleSince: null } }, now)).toBeNull();
   });
 
+  test("a window whose reset passed or whose own reading aged is unknown headroom, never a move target", () => {
+    const nowSec = Math.floor(now / 1000);
+    const withWeekly = (engine: MigrationEngine, weekly: { usedPercent: number; resetsAt: number | null; observedAt?: number }) => {
+      const base = observation("b", 10, 10);
+      return { ...base, engine, limits: { ...base.limits, weekly } };
+    };
+    for (const engine of ["codex", "claude"] as const) {
+      expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: nowSec + 3_600 }), now)).toMatchObject({ percent: 90 });
+      expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: nowSec }), now)).toBeNull();
+      // The provider's fresh word that the limit is reached outranks the passed reset.
+      expect(effectiveRemaining({ ...withWeekly(engine, { usedPercent: 10, resetsAt: nowSec }), limitReached: true }, now)).toMatchObject({ percent: 0 });
+      expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: null, observedAt: nowSec - 299 }), now)).not.toBeNull();
+      expect(effectiveRemaining(withWeekly(engine, { usedPercent: 10, resetsAt: null, observedAt: nowSec - 301 }), now)).toBeNull();
+    }
+    // A reading taken after the reset it still names is current.
+    expect(effectiveRemaining(withWeekly("codex", { usedPercent: 10, resetsAt: nowSec - 1 }), now)).toMatchObject({ percent: 90 });
+    const source = observation("a", 80, 80);
+    expect(chooseAutoBalance("codex", "a", [source, withWeekly("codex", { usedPercent: 10, resetsAt: nowSec + 3_600 })], policy(), now)?.targetId).toBe("b");
+    expect(chooseAutoBalance("codex", "a", [source, withWeekly("codex", { usedPercent: 10, resetsAt: nowSec })], policy(), now)).toBeNull();
+  });
+
   test("requires fresh live ownership and obeys strict threshold and hysteresis", () => {
     expect(chooseAutoBalance("codex", "a", [observation("a", 75, 75), observation("b", 74.999, 74.999)], policy(), now)).toBeNull();
     expect(chooseAutoBalance("codex", "a", [observation("a", 80, 80), observation("b", 10, 10, "cache")], policy(), now)).toBeNull();

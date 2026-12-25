@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
-import { Check, ChevronDown, ChevronLeft, ChevronRight, Loader2, X, Zap } from "@/components/icons";
+import { Check, ChevronLeft, ChevronRight, Loader2, X } from "@/components/icons";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useOverlayEscape } from "@/hooks/useOverlayEscape";
 import { Z } from "@/components/layers";
@@ -25,7 +25,10 @@ import type { FileEntry, RateLimitState } from "@/lib/types";
 
 import { accountWeeklyLeft, WeeklyColumn, weeklyLeftAria, weeklyLeftHint, type WeeklyLeft } from "./accountWeekly";
 import type { StripSurface } from "./agentCapabilities";
+import type { SendMenuAction } from "./ComposerBar";
 import { speedRefusalText, ULTRA_TIER, ultraRowOf, useCodexTierOffer, type UltraRow } from "./codexTierOffer";
+import { EffortScale } from "./EffortPills";
+import { EngineMark } from "./EngineMark";
 import { browserPipelinePorts } from "./kanban/pipelinePorts";
 import type { RuntimeSession } from "./runtime/runtimeModel";
 import { stagePipelineId, stageRunOf, stageSwitchRequest, switchFailureText, switchOpen, switchRefusalText, type StageRun } from "./stageRuntimeSwitch";
@@ -109,18 +112,6 @@ export function reasoningTierLabel(t: TFunction, tier: string): string {
   return key ? t(key) : tier;
 }
 
-/**
- * The tier as the surface says it. One vocabulary per surface (mobile v2 §7
- * Q5): the phone uses the operator's own words, which ARE the tier ids —
- * `low · medium · high · xhigh · max` — the same tokens the conversation bar's
- * meta line already renders from `file.effort`. A chip reading «Extra High»
- * beside a bar reading «xhigh» is the third vocabulary the 2026-08 audit's
- * finding 9 named. Desktop keeps the friendly labels it has always had.
- */
-export function tierWord(t: TFunction, tier: string, phone: boolean): string {
-  return phone ? tier : reasoningTierLabel(t, tier);
-}
-
 /** A speed row's choice: Standard, Fast (the priority tier) or Ultra (ultrafast). */
 export type SpeedTier = "default" | "priority" | typeof ULTRA_TIER;
 
@@ -159,6 +150,7 @@ export function RuntimePill({
   surface,
   runtimeSettings,
   runtimeSession,
+  delivery = null,
 }: {
   file: FileEntry;
   /** The strip surface for this conversation; the pill renders on exactly the
@@ -168,6 +160,9 @@ export function RuntimePill({
       changes use durable turn-boundary reconfiguration. */
   runtimeSettings?: RuntimeSettingsCapability | null;
   runtimeSession?: RuntimeSession | null;
+  /** How the next message is delivered: rows of the phone's sheet. The desktop
+      has them in the row of tools and under «⋯». */
+  delivery?: readonly SendMenuAction[] | null;
 }) {
   const { t } = useLocale();
   const isMobile = useIsMobile();
@@ -878,7 +873,7 @@ export function RuntimePill({
   /* No model known: the chip says so with the group's own name, never a model nobody ran. */
   const faceModelShort = face.model ? modelShortLabel(engine, face.model) : unlistedName || t("composer.modelGroup");
   const faceModelLong = face.model ? modelLabel(engine, face.model) : unlistedName || t("composer.modelGroup");
-  const faceTier = tierWord(t, face.effort, isMobile);
+  const faceTier = reasoningTierLabel(t, face.effort);
   /* A tier is named once the conversation reports one or a choice set one; a
      plain fast flag stays «Fast». */
   const serviceTier = engine === "codex" && (face.serviceTier || faceSpeed === ULTRA_TIER) && faceSpeed !== "default" ? faceSpeed : null;
@@ -911,9 +906,11 @@ export function RuntimePill({
           : accountChoice && moving
             ? `${faceLabel} · ${t(stageRoute ? "mobile2.composer.accountRunsOnMoving" : "mobile2.composer.accountRunsOnNext", { account: nameOf(runsOnAccount), next: nameOf(nextAccount) })}`
             : faceLabel}
-        text={isMobile ? chipText : `${faceModelShort} · ${faceTier}${tierSuffix}`}
+        engine={engine}
+        text={limitedAccount ? chipText : `${faceModelShort}${tierSuffix}`}
+        effort={limitedAccount ? null : face.effort}
         nextAccount={accountChoice && moving ? nameOf(nextAccount) : null}
-        title={shownError ?? undefined}
+        title={shownError ?? chipText}
         tone={failed ? "error" : limitedAccount ? "limit" : null}
         onToggle={() => (open ? closePopover() : openPopover())}
         onOpen={openPopover}
@@ -982,6 +979,7 @@ export function RuntimePill({
           limit={file.rateLimit ?? null}
           tierName={namedTier}
           speedPending={applyState === "saving" ? speedPending : null}
+          delivery={delivery}
           onSelectEffort={selectEffort}
           onSelectModel={selectModel}
           onSelectSpeed={selectSpeed}
@@ -1007,16 +1005,21 @@ export function RuntimePill({
  * runtime, a draft reads its own launch parameters (`DraftRuntimePill`).
  */
 export function RuntimePillFace({
-  pillRef, phone, open, applying = false, disabled = false, label, text, nextAccount = null, tone = null, title, onToggle, onOpen,
+  pillRef, phone, open, applying = false, disabled = false, label, engine, text, effort = null, nextAccount = null, tone = null, title, onToggle, onOpen,
 }: {
   pillRef: React.Ref<HTMLButtonElement>;
   phone: boolean;
   open: boolean;
   applying?: boolean;
   disabled?: boolean;
-  /** The accessible name. */
+  /** The accessible name: the model and its reasoning in words. */
   label: string;
+  engine: "claude" | "codex" | "copilot" | "antigravity";
+  /** The model, and what is unusual about how it runs. */
   text: string;
+  /** Its reasoning, drawn as bars; null where the face has something more
+      pressing to say. */
+  effort?: string | null;
   /** The account a pick moves to, named after an arrow on the desktop face. */
   nextAccount?: string | null;
   tone?: "error" | "limit" | null;
@@ -1035,8 +1038,9 @@ export function RuntimePillFace({
       aria-label={label}
       title={title}
       data-runtime-pill
-      /* The composer box's chip is what opens the «Next message» sheet
-          (mobile v2 §4.4) — the one model/reasoning surface on the phone. */
+      data-tone={tone ?? undefined}
+      /* On the phone it opens the «Next message» sheet (mobile v2 §4.4), the
+         one model and reasoning surface there. */
       data-mobile2-open={phone ? "model" : undefined}
       onClick={onToggle}
       onKeyDown={(event) => {
@@ -1045,48 +1049,15 @@ export function RuntimePillFace({
           onOpen();
         }
       }}
-      className={
-        phone
-          /* 28 px visual inside a 44 px target (§2 rule 7, §5). */
-          ? "flex h-11 min-w-0 shrink items-center rounded-control px-0.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60"
-          : `inline-flex h-7 min-w-0 shrink items-center gap-1 rounded-control px-1.5 text-label font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 motion-reduce:transition-none disabled:opacity-60 ${
-              tone === "error" ? "text-danger" : "text-secondary hover:bg-sunken hover:text-primary"
-            } ${open ? "bg-sunken text-primary" : ""}`
-      }
+      className="fld-word fld-model"
     >
-      {phone ? (
-        <span
-          className={`inline-flex h-7 min-w-0 items-center gap-1 rounded-full px-2.5 text-label font-semibold ${
-            /* A tool like attach and dictate, not the view's primary
-               action: the accent fill belongs to Send. */
-            tone === "error" ? "bg-danger-soft text-danger" : tone === "limit" ? "bg-warning-soft text-warning" : "bg-card text-secondary"
-          }`}
-        >
-          <span className="min-w-0 truncate">{text}</span>
-          {applying ? (
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
-          ) : (
-            <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
-          )}
-        </span>
-      ) : (
-        <>
-          <Zap className="h-3.5 w-3.5 shrink-0 text-accent" aria-hidden />
-          <span className="max-w-[52vw] truncate md:max-w-[16rem]">{text}</span>
-          {/* A pick waiting for the next message marks the pill it was made on, so the answer to «did it
-              take» stays where the tap was once the popover closes (#1846 critique). */}
-          {nextAccount ? (
-            <span className="max-w-[10rem] truncate text-accent" data-runtime-pill-next-account>
-              → {nextAccount}
-            </span>
-          ) : null}
-          {applying ? (
-            <Loader2 className="h-3 w-3 shrink-0 animate-spin motion-reduce:animate-none" aria-hidden />
-          ) : (
-            <ChevronDown className="h-3 w-3 shrink-0" aria-hidden />
-          )}
-        </>
-      )}
+      <EngineMark engine={engine} size={16} />
+      <span className="fld-cut">{text}</span>
+      {effort ? <EffortScale effort={effort} color={engineTintOf(engine).color} /> : null}
+      {/* A pick waiting for the next message marks the control it was made on,
+          so the answer to «did it take» stays where the tap was (#1846). */}
+      {nextAccount && !phone ? <span className="fld-cut fld-next" data-runtime-pill-next-account>→ {nextAccount}</span> : null}
+      {applying ? <Loader2 className="animate-spin motion-reduce:animate-none" aria-hidden /> : null}
     </button>
   );
 }
@@ -1629,8 +1600,11 @@ function MenuRow({
 export function RuntimeSheet({
   t, accessibleLabel, engine, modelOptions, account, nameOf, accountChoice, error, accountStart = null, menuLabel = null, ownAccounts = null, owner, face, modelName = null, efforts, speedShown, speedDetail,
   effortLocked, modelLocked, speedLocked, lockReason, hold = null, limit = null, heading = null, tierName = null, speedPending = null,
-  onSelectEffort, onSelectModel, onSelectSpeed, ultra = null, speedError = null, onClose,
+  onSelectEffort, onSelectModel, onSelectSpeed, ultra = null, speedError = null, delivery = null, onClose,
 }: PanelProps & {
+  /** How the next message is delivered: its switches stand first, the other
+      ways to send it last. */
+  delivery?: readonly SendMenuAction[] | null;
   limit?: RateLimitState | null;
   /** A non-standard tier the conversation runs at, named in the summary as the desktop face names it. */
   tierName?: string | null;
@@ -1709,8 +1683,8 @@ export function RuntimeSheet({
                 {heading?.summary ?? (immediate
                   ? t("mobile2.composer.stageNow")
                   : (face.model || modelName)
-                    ? t("mobile2.composer.nextMessage", { model: face.model ? modelShortLabel(engine, face.model) : modelName!, effort: `${tierWord(t, face.effort, true)}${tierName ? ` · ${tierName}` : ""}` })
-                    : t("mobile2.composer.nextMessageNoModel", { effort: `${tierWord(t, face.effort, true)}${tierName ? ` · ${tierName}` : ""}` }))}
+                    ? t("mobile2.composer.nextMessage", { model: face.model ? modelShortLabel(engine, face.model) : modelName!, effort: `${reasoningTierLabel(t, face.effort)}${tierName ? ` · ${tierName}` : ""}` })
+                    : t("mobile2.composer.nextMessageNoModel", { effort: `${reasoningTierLabel(t, face.effort)}${tierName ? ` · ${tierName}` : ""}` }))}
               </p>
             </div>
             {/* A phone has no Escape and the backdrop is a guess, so the way out
@@ -1726,6 +1700,8 @@ export function RuntimeSheet({
             </button>
           </div>
         </div>
+
+        {delivery?.filter((action) => action.checked !== undefined).map((action) => <DeliveryRow key={action.id} action={action} onClose={onClose} />)}
 
         {engine !== "copilot" && engine !== "antigravity" ? (
           <AccountSection t={t} engine={engine} account={account} nameOf={nameOf} limit={limit} choice={accountChoice ?? null} start={accountStart} error={error ?? null} listed={ownAccounts} />
@@ -1758,7 +1734,7 @@ export function RuntimeSheet({
           {efforts.map((tier) => (
             <SheetRow
               key={tier}
-              label={tierWord(t, tier, true)}
+              label={reasoningTierLabel(t, tier)}
               checked={face.effort === tier}
               disabled={effortLocked}
               reason={effortLocked ? lockReason : undefined}
@@ -1794,9 +1770,45 @@ export function RuntimeSheet({
             {speedError ? <p ref={speedErrorRef} className="break-words scroll-mb-5 px-2 pt-1 text-label leading-snug text-danger" data-runtime-speed-error>{speedError}</p> : null}
           </SheetSection>
         ) : null}
+
+        {delivery?.some((action) => action.checked === undefined) ? (
+          <div data-runtime-sheet-delivery>
+            <div className="mb-1 px-1 text-label font-semibold text-secondary">{t("composer.sendMenuTitle")}</div>
+            {delivery.filter((action) => action.checked === undefined).map((action) => <DeliveryRow key={action.id} action={action} onClose={onClose} />)}
+          </div>
+        ) : null}
       </div>
     </div>,
     owner.body,
+  );
+}
+
+/** One way to deliver the next message: a switch, or an action that sends it. */
+function DeliveryRow({ action, onClose }: { action: SendMenuAction; onClose: () => void }) {
+  const setting = action.checked !== undefined;
+  return (
+    <button
+      type="button"
+      role={setting ? "switch" : undefined}
+      aria-checked={action.checked}
+      disabled={action.disabled}
+      data-delivery={action.id}
+      onClick={() => {
+        action.onSelect();
+        if (!setting) onClose();
+      }}
+      className="mb-1 flex min-h-11 w-full items-center gap-3 rounded-control px-2 py-1 text-left hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
+    >
+      <span className="min-w-0 flex-1">
+        <span className="block text-body text-primary">{action.label}</span>
+        {action.description ? <span className="block text-label leading-snug text-secondary">{action.description}</span> : null}
+      </span>
+      {setting ? (
+        <span aria-hidden className={`relative inline-flex h-6 w-10 shrink-0 rounded-full transition-colors ${action.checked ? "bg-accent" : "bg-muted"}`}>
+          <span className={`absolute top-[3px] h-[18px] w-[18px] rounded-full bg-card transition-[left] ${action.checked ? "left-[19px]" : "left-[3px]"}`} />
+        </span>
+      ) : null}
+    </button>
   );
 }
 

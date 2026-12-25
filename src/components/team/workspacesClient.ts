@@ -11,6 +11,8 @@ import {
   type Workspace,
   type WorkspacesView,
 } from "@/lib/team/contract";
+import { askReader, readerOvertaken } from "@/lib/client/readerEvidence";
+import { filesAuthorityStamp, workspacesAuthority } from "@/lib/filesAuthority";
 
 import { teamRequest } from "./ui";
 import { ALL_WORKSPACES, createdLocally, deletedLocally, placedLocally, updatedLocally, type CurrentWorkspace, type TeamWorkspaces } from "./workspaceFilter";
@@ -30,9 +32,11 @@ type Store = {
   confirmed: WorkspacesView | null;
   /** What is drawn: the confirmed answer with the writes still in flight. */
   shown: WorkspacesView | null;
+  /** When the confirmed answer was asked for (`readerEvidence.ts`). */
+  asked: number;
 };
 
-let store: Store = { confirmed: null, shown: null };
+let store: Store = { confirmed: null, shown: null, asked: 0 };
 const listeners = new Set<() => void>();
 let subscribers = 0;
 let catalogSubscribers = 0;
@@ -43,6 +47,7 @@ let visibilityWatched = false;
 
 /** Confirmed membership only; selection and optimistic placement are views. */
 export const readConfirmedWorkspaces = () => store.confirmed;
+export const readWorkspacesAsked = () => store.asked;
 export const subscribeConfirmedWorkspaces = (listener: () => void) => subscribe(listener);
 
 function emit(next: Store): void {
@@ -55,7 +60,25 @@ function subscribe(listener: () => void): () => void {
   return () => listeners.delete(listener);
 }
 
-/** Reads the server's answer once, or once more after the read in flight. */
+/** Whether a 200 is an answer: solo, or a team's lists for a member it names. */
+function usableWorkspaces(value: unknown): value is WorkspacesView {
+  const view = value as Partial<WorkspacesView & { mode: "team" }> | null;
+  if (!view || typeof view !== "object") return false;
+  if ((view.mode as string) === "solo") return true;
+  return view.mode === "team" && typeof view.canManage === "boolean"
+    && typeof view.reader?.id === "string" && view.reader.id !== "" && typeof view.reader.role === "string"
+    && Array.isArray(view.workspaces) && view.workspaces.every((row) => typeof row?.id === "string" && Array.isArray(row.projects));
+}
+
+/** Whether a later catalog was served to somebody else than `view` names. */
+export function workspacesOvertaken(view: WorkspacesView, asked: number): boolean {
+  const authority = workspacesAuthority(view);
+  return authority !== null && readerOvertaken(filesAuthorityStamp(authority.owner, authority.signature), asked);
+}
+
+/** Reads the server's answer once, or once more after the read in flight. An
+    answer that is none leaves the last one standing; one that a catalog
+    overtook while it was on its way is asked for again. */
 export function refreshWorkspaces(): Promise<void> {
   if (inFlight) {
     again = true;
@@ -64,15 +87,24 @@ export function refreshWorkspaces(): Promise<void> {
   inFlight = (async () => {
     do {
       again = false;
-      const answer = await teamRequest<WorkspacesView>(`/api/team/workspaces${catalogSubscribers > 0 ? "?catalog=1" : ""}`);
-      if (!answer.ok) continue;
+      const asked = askReader();
+      const answer = await teamRequest<unknown>(`/api/team/workspaces${catalogSubscribers > 0 ? "?catalog=1" : ""}`);
+      if (!answer.ok || !usableWorkspaces(answer.body)) continue;
+      if (workspacesOvertaken(answer.body, asked)) {
+        again = true;
+        continue;
+      }
       /* A write still in flight keeps its optimistic picture; the answer after
          it lands replaces both. */
-      emit({ confirmed: answer.body, shown: pendingWrites > 0 ? store.shown : answer.body });
+      emit({ confirmed: answer.body, shown: pendingWrites > 0 ? store.shown : answer.body, asked });
     } while (again);
   })().finally(() => { inFlight = null; });
   return inFlight;
 }
+
+/** The page's first question, sent before anything is drawn (`teamClient.ts`). */
+let opening: Promise<void> | null = null;
+export const openWorkspaces = (): Promise<void> => (opening = refreshWorkspaces());
 
 function watchVisibility(): void {
   if (visibilityWatched || typeof document === "undefined") return;
@@ -91,7 +123,13 @@ export function useWorkspaces({ enabled = true, catalog = false }: { enabled?: b
     subscribers += 1;
     if (catalog) catalogSubscribers += 1;
     watchVisibility();
-    if (!store.confirmed || (catalog && store.confirmed.mode === "team" && !store.confirmed.catalog)) void refreshWorkspaces();
+    if (!store.confirmed || (catalog && store.confirmed.mode === "team" && !store.confirmed.catalog)) {
+      /* While the opening read is under way a second one would tell the same;
+         if it brings no answer, this one is still owed. */
+      if (opening && inFlight === opening && !catalog) {
+        void opening.then(() => { if (!store.confirmed) void refreshWorkspaces(); });
+      } else void refreshWorkspaces();
+    }
     return () => {
       subscribers -= 1;
       if (catalog) catalogSubscribers -= 1;
@@ -175,16 +213,16 @@ export const WORKSPACE_STORAGE_KEY = "llv:workspace:v1";
 const currentListeners = new Set<() => void>();
 let unsavedCurrent: string | null = null;
 
-function readCurrent(): string {
+function readCurrent(): string | null {
   try {
-    return unsavedCurrent ?? window.localStorage.getItem(WORKSPACE_STORAGE_KEY) ?? ALL_WORKSPACES;
+    return unsavedCurrent ?? window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
   } catch {
-    return unsavedCurrent ?? ALL_WORKSPACES; /* private mode: the choice holds for this page */
+    return unsavedCurrent; /* private mode: the choice holds for this page */
   }
 }
 
 /** The stored choice, `"all"` or an id; `effectiveWorkspace` says how it applies. */
-export function useStoredWorkspace(): [CurrentWorkspace, (next: CurrentWorkspace) => void] {
+export function useStoredWorkspace(initial = ALL_WORKSPACES): [CurrentWorkspace, (next: CurrentWorkspace) => void] {
   const value = useSyncExternalStore(
     (notify) => {
       currentListeners.add(notify);
@@ -202,11 +240,12 @@ export function useStoredWorkspace(): [CurrentWorkspace, (next: CurrentWorkspace
     }
     for (const notify of currentListeners) notify();
   }, []);
-  return [value, set];
+  return [value ?? initial, set];
 }
 
 /** Tests and fixtures only. */
 export function setWorkspacesForTests(view: WorkspacesView | null): void {
   pendingWrites = 0;
-  emit({ confirmed: view, shown: view });
+  inFlight = opening = null;
+  emit({ confirmed: view, shown: view, asked: askReader() });
 }

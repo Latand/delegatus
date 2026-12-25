@@ -143,8 +143,12 @@ export type PipelineStageInput = {
 };
 
 export type PipelineStage = PipelineStageInput & {
-  /** Immutable registry resolution captured when the pipeline is created. */
+  /** The resolved runtime, prompt text and access. What nobody named follows
+      the role table until the stage starts (`tableRuntime.ts`). */
   effectiveRole: EffectivePipelineRole;
+  /** Fields stated above that came from a default all the same: a cloud stage
+      must carry its model, and may have inherited the project's cloud runtime. */
+  tableDefaults?: ("runtime" | "model")[];
 };
 
 export type StageVerdictStatus = "pass" | "fail" | "needs_decision";
@@ -342,6 +346,8 @@ export type PipelineStageReport = {
   /** Shared with the pipeline's attributed journal entry for this call. */
   seq: number;
   at: string;
+  /** Native turn that owned this report when its transcript exposed one. */
+  turnStartedAt?: number | null;
   /** The calling conversation, resolved by the server from the call itself. */
   actor: PauseResumeActor;
   verdict: StageVerdict;
@@ -388,6 +394,9 @@ export type PipelineDecisionAnswer = {
   answer: string;
   actor: import("@/lib/pauseResumeActor").PauseResumeActor;
   at: string;
+  /** The parked attempt's own conversation was asked first; `nextAttempt`
+      starts only when it cannot take the answer. */
+  sameConversation?: true;
 };
 
 export type PipelineRuntimeSeat = {
@@ -411,7 +420,9 @@ export type PipelineRuntimeSwitch = {
   /** The Turbo episode that asked for this switch, when it did. */
   turbo?: string;
   from: PipelineRuntimeSeat & { conversationId: string; launchId: string | null; sessionId: string | null; agentPath: string | null };
-  to: PipelineRuntimeSeat & { accountPinned: boolean };
+  to: PipelineRuntimeSeat & { accountPinned: boolean;
+    /** The account is one the project keeps as a fallback. */
+    accountFallback?: true };
   phase: "requested" | "cutting" | "switching" | "continuing" | "committed" | "rolled-back" | "failed" | "superseded";
   cutAt?: string; continuedAt?: string; settledAt?: string; outcome?: string;
   /** handoff only: written before the switch asks the runtime to stop its
@@ -420,7 +431,11 @@ export type PipelineRuntimeSwitch = {
   rollback?: boolean;
   reconfigureNoop?: boolean;
   /** Withdraws this attempt's execution authority before any teardown. */
-  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string };
+  retry?: { requestedAt: string; reason: string; completedAt?: string; pendingReason?: string; operatorStoppedAt?: string;
+    /** Cleanup could not be proven within its budget, or an operator stop
+        withdrew it. The old attempt stays fenced and nothing polls it; only an
+        explicit retry-stage opens a fresh cleanup window. */
+    blockedAt?: string };
   continuationKey?: string;
   continuationDispatch?: { key: string; at: string };
   launch?: { clientAttemptId: string; launchId: string | null; conversationId: string | null };
@@ -429,10 +444,16 @@ export type PipelineRuntimeSwitch = {
 
 /** A confirmed usage exhaustion of one account. It stands while later reads
     only age that reading, and ends at its reset (unix seconds) or when a
-    reading newer than `observedAt` shows capacity (issue #3158). */
-export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null };
+    reading newer than `observedAt` shows capacity (issue #3158). A Codex hold
+    also ends by age, unless the account's last known balance is paid and its
+    spending is not approved; `paidBalance` keeps that for readings that carry
+    no balance. */
+export type PipelineAccountHold = { accountId: string; resetsAt: number | null; observedAt: string | null; paidBalance?: true };
 
 export type PipelineStageAttempt = {
+  /** A fresh start that has not launched: it reads the role table until it does.
+      A recovery of work that already ran never carries it. */
+  readsRoleTable?: true;
   /** An explicit operator waiver admitted while this stage was a visual critic. */
   operatorCriticSkip?: true;
   accounting?: import("./accounting").AttemptAccounting;
@@ -447,12 +468,21 @@ export type PipelineStageAttempt = {
   memoryCap?: import("@/lib/runtime/agentMemoryConfig").AgentMemoryCap;
   n: number;
   cloud?: import("./cloudStage").CloudStageAttempt;
+  /** What the controller last applied to the tasks for this submission, so later
+      passes read none. A start itself is recorded on the task (`cloudStarts`);
+      losing this only repeats a write that changes nothing. */
+  cloudTaskSync?: { state: "started" | "returned"; taskIds: string[] };
   executionRuntime?: "local" | "cloud" | "cloud-then-local";
   /** Stop custody for pause or account evacuation. A replacement keeps this checkout. */
   suspension?: { reason: "pause" | "account"; detail: string; requestedAt: string; stoppedAt?: string; stopRevision?: number; operatorStoppedAt?: string;
+    /** The host was up when the pause asked for its stop, so its exit is the
+        pause's own and resume continues the stage. */
+    hostResident?: true;
     /** Explicit retry binds the current stage after stop and delivery settlement. */
     retryRequestedAt?: string;
     hold?: PipelineAccountHold };
+  /** Controller decision recorded when resume confirms this attempt's host exit. */
+  pausedHostExit?: string;
   /** Holds an account suspension of this attempt confirmed, kept when the
       attempt, never launched, launches again on another account. */
   accountHolds?: PipelineAccountHold[];
@@ -502,6 +532,9 @@ export type PipelineStageAttempt = {
   paneId: string | null;
   /** Account that owns this launch. Optional for records written before #1371. */
   accountId?: string | null;
+  /** Set to `accountId` when the launch landed on an account the project keeps
+      as a fallback; stale once `accountId` differs. */
+  fallbackAccountId?: string;
   /** Usage-limit history for this attempt. Claude checks each account's fresh
       capacity before excluding it again; `limitedAt` dates that observation and
       `turnId` keeps one delivery key per terminal limit turn. `engine` names
@@ -556,6 +589,16 @@ export type PipelineStageAttempt = {
   /** Publication accepted only clean main integrations after this passed SHA.
       The review's exact-head fields continue to name what was reviewed. */
   publicationIntegration?: { passedSha: string; acceptedSha: string; mainSha: string };
+  /** A failed or unfinished attempt's clean committed head that an authorized
+      requester asked to publish so a cloud retry can start from it. It is
+      continuation custody only: the stage did not pass, `lastPassedCommit`
+      stays at `parentSha`, and nothing here counts as reviewed. */
+  headContinuation?: { sha: string; parentSha: string; at: string; by: "operator" | "agent"; conversationId?: string;
+    /** Why the stage was parked, restored to `stateDetail` once the publication settles. */
+    parkedReason?: string;
+    /** The head of this attempt the remote lane branch already held when this
+        one was requested. It stays a start for a retry if this one never lands. */
+    published?: Omit<NonNullable<PipelineStageAttempt["headContinuation"]>, "published"> };
   /** Automatic retries of a publication the stage cannot have caused to fail:
       a refusal of an unchanged head, or a push interrupted before it landed.
       Each failed operation is counted once; `exhausted` waits for an explicit
@@ -665,7 +708,18 @@ export type PipelineStageAttempt = {
     requestedAt: string;
     deadline: string;
     acceptedAt?: string;
+    /** Background work whose host is gone, by the names its transcript's fold
+        reads back, for the message that says no notification is coming. */
+    lostTasks?: string;
+    /** The decision this continuation carries to a parked attempt's own
+        conversation. Cleared once the conversation has it. */
+    decisionAnswerId?: string;
   };
+  /** Continuations this attempt was given because its host went away while it
+      waited on background work, since a task last ran to its end or somebody
+      answered the parked stage. A host that dies again after every resume
+      spends it, whatever new work the agent starts in between. */
+  lostWorkContinuations?: { count: number; at: string };
   /** One durable automatic replacement attempt per interrupted attempt and boot. */
   restartRecovery?: {
     bootId: string;
@@ -715,8 +769,12 @@ export type PipelineStageAttempt = {
   backgroundWait?: BackgroundWait;
   /** A controller commit interruption keeps the passed attempt retrying itself. */
   stageCommitWait?: { retryAt: string; detail: string; failures: number };
+  /** Retrying a failed controller reset may only settle this reported commit. */
+  artifactUnstageRetry?: { head: string; reportSeq: number };
   /** Mechanical retries retain this attempt, its accepted head and receipts. */
   settlementAdmissionRetry?: { retryAt: string; failures: number };
+  /** A refused call stays counted until its original receipt is reconciled. */
+  snapshotLaunchRetry?: { failures: number; requestKey: string; requestIndex: number; receiptPending?: true };
   spawnInterruptionRetry?: { retryAt: string; failures: number };
   /** The one verdict the controller asked this attempt for (#1756). Written
       when a completed turn carried no verdict the reader could accept:
@@ -788,6 +846,9 @@ export type PipelineStageAttempt = {
     /** Dead-producer custody pins the branch and staged tree before committing.
         An unchanged intent can retry; a moved head needs the controller receipt. */
     commitCustody?: { branch: string; tree: string; paths: string[] };
+    /** The producer's clean commit found after the repair window, kept by its
+        own ref. It is published once the producer releases the checkout. */
+    retainedHead?: string;
     committedSha?: string;
     republishQueued?: true;
     /** An environmental refusal grants a retry of the accepted tree only. */
@@ -864,6 +925,13 @@ export type PipelineStageAttempt = {
       until its turn completes and settlement reads it. Absent on an attempt
       that never called, which settles from its fenced JSON verdict. */
   report?: PipelineStageReport | null;
+  /** The newest completion refused because the agent's background work was
+      still running. It becomes the report when that work ends with its host
+      and nothing followed it; otherwise the resumed agent, or the attempt that
+      replaces this one, is shown it. An accepted report clears it. `worktree`
+      identifies the head and the uncommitted files it was filed over, null
+      when they could not be read. */
+  refusedReport?: Pick<PipelineStageReport, "at" | "turnStartedAt" | "actor" | "verdict" | "summary" | "result" | "taskSummary"> & { worktree?: string | null };
   /** Exclusions revalidated at final settlement, including fenced fallback
       verdicts that have no explicit stage report. */
   excludedRecordedChecks?: import("@/lib/recordedChecks/reportGate").RecordedCheckExclusion[];
@@ -1072,6 +1140,11 @@ export type PipelineTerminalReap = {
   settledAt: string | null;
 };
 
+export type PublicationOrigin =
+  | { source: "automatic-recovery"; decisionId: null }
+  | { source: "owner-action"; actor: import("@/lib/pauseResumeActor").PauseResumeActor; memberId?: string;
+      decisionId: string; retry?: { after: string; challenge: string } };
+
 export type PipelineDeliveryTarget = {
   repository: string;
   remote: string;
@@ -1100,7 +1173,7 @@ export type PipelinePublicationRecovery = {
   app403Since?: string;
   /** Newest 64 refusal and supersession records. totalAttempts also counts
       failed attempts omitted from this bounded history. */
-  history: Array<{ operationId: string; epoch: number; at: string;
+  history: Array<{ operationId: string; origin?: PublicationOrigin; epoch: number; at: string;
     cause: "cpu-admission" | "infrastructure-deadline" | "interrupted" | "check-failure" | "app-git-403" | "environment" | "remote-refusal" | "superseded";
     detail: string; retryAt: string | null }>;
 };
@@ -1130,6 +1203,10 @@ export type PipelinePublicationFailure = {
   /** The scanner reported only a configuration fault, and this head changes
       none of its script inputs. Computed on complete output before redaction. */
   privacyConfigurationFault?: true;
+  /** Role memory stayed busy under another state writer through the
+      publisher's bounded wait, so the privacy gate's learned-rule values were
+      never read and nothing was sent. Retried like any other unfinished push. */
+  roleMemoryBusy?: true;
   /** Git refused HTTP access after its App credential helper verified a fresh mint. */
   retryableApp403?: boolean;
   /** Observation clock captured with the refusal, before recovery can restart. */
@@ -1159,12 +1236,13 @@ export type PipelineDelivery = {
   pullRequestRefusal?: { epoch: number; sha: string; number: number | null; head: string | null; reason: string };
   /** Body refresh deferred while Git proved publication. A review pass can
       replace only an existing marked result for an older head. */
-  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass"; nextAttemptAt?: string };
+  pendingPullRequestRefresh?: { epoch: number; sha: string; number: number; summary: string; kind?: "review-pass" | "fix-review"; nextAttemptAt?: string };
   /** A Git-verified pass handed off to review while the forge could not list
       its first PR. The controller retries discovery/creation from this pass. */
   pendingFirstPullRequest?: { epoch: number; sha: string; stageId: string; attempt: number };
   operation?: {
     id: string;
+    origin?: PublicationOrigin;
     /** Pending reservation consumed by this execution. Keeps logical recovery
         identity through native admission without reusing an execution id. */
     reservationId?: string;
@@ -1312,7 +1390,9 @@ export type Pipeline = {
   delivery?: PipelineDelivery;
   remoteAction?: PipelineRemoteAction;
   /** Legacy lanes observe their repository identity before claiming delivery. */
-  publicationAdmission?: { id: string; sha: string; fence: string; state: "pending" | "settled"; error?: string };
+  publicationAdmission?: { id: string; origin?: PublicationOrigin; sha: string; fence: string; state: "pending" | "settled"; error?: string };
+  /** Opt-in. After a failure only a fresh owner decision can reserve a retry. */
+  publicationRetryGate?: { after?: string };
   /** Per-head publication recovery survives a takeover and a new stage attempt. */
   publicationRecovery?: Record<string, PipelinePublicationRecovery>;
   creationRequest?: { key: string; digest: string };
@@ -1442,6 +1522,10 @@ export type Pipeline = {
       was queued to merge under its project's "merge when the review passes"
       setting, or once its PR was seen merged by anyone. */
   merge?: PipelineMerge;
+  /** Present while automatic readiness and merge are held, even before a PR exists. */
+  mergeHeldBy?: "creator" | "project seat" | "operator";
+  /** A completed lane gets its normal archive window again on release. */
+  mergeReleasedAt?: string;
   /** The linked tasks this pipeline finishes (#2187 §5.1), a subset of
       `taskIds`. When the lane is finished (§5.2) each moves to Done, once no
       other started pipeline on it is still open. Absent reads as none. */
@@ -1454,6 +1538,15 @@ export type Pipeline = {
   taskFinishWaits?: PipelineTaskFinishWait[];
   /** The conflict and base movement this successor was created to refresh. */
   refreshOf?: PipelineRefreshOf;
+  /** Board summary only: the stored lane's revision, the value
+      `GET /api/pipelines/:id` answers as `revision`. Never stored. */
+  boardRevision?: string;
+  /** Board summary only, on a lane that names no task: the tasks its own
+      conversations link to it that the summary did not carry, by the task's
+      project. The lane's menu reads them by id. Never stored. */
+  boardLinkedTaskIds?: Record<string, string[]>;
+  /** Board summary only: long texts and attempt bodies were left out. */
+  omitted?: { texts: true };
 };
 
 export type PipelineTaskFinish = {
@@ -1534,8 +1627,10 @@ export type PipelineMerge = {
   /** One entry per base update: an older runner's `update-branch`, or the
       runner's own merge of the base tip `base` into the chain tip, the exact
       `commit` it recorded before pushing. `head` stays null until the update's
-      commit is seen on the PR and admitted to the chain. */
-  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string }>;
+      commit is seen on the PR and admitted to the chain. `attempt` is the value
+      of `attempts` that issued it: a red check on its head is final only within
+      that attempt. Records from an older runner lack it until their next read. */
+  updates: Array<{ requestedAt: string; head: string | null; commit?: string; base?: string; attempt?: number }>;
   /** Every check name seen on any head of this PR, a union. */
   seenChecks: string[];
   /** Optional red checks on the last observed open head; retained after landing. */
@@ -1564,6 +1659,14 @@ export type PipelineMerge = {
   updatedAt: string;
 };
 
+/** Project a hold alongside the current stage detail without changing controller state. */
+export function withMergeHoldDetail(pipeline: Pipeline): Pipeline {
+  if (!pipeline.mergeHeldBy) return pipeline;
+  const hold = `Merge held by ${pipeline.mergeHeldBy}`;
+  if (pipeline.stateDetail?.startsWith(hold)) return pipeline;
+  return { ...pipeline, stateDetail: [hold, pipeline.stateDetail].filter(Boolean).join(" · ") };
+}
+
 export type CreatePipelineRequest = {
   taskClass?: import("./accounting").DeclaredClass;
   /** `prRepository`: see {@link PipelineDeliveryTarget}; it must be the checkout's origin. */
@@ -1571,6 +1674,7 @@ export type CreatePipelineRequest = {
   task: string;
   /** Public PR title, independent of the board title. Defaults to derived English prose. */
   prTitle?: string;
+  mergeHold?: boolean;
   taskIds?: string[];
   /** #2187 §5.1: `true` marks every linked task as one this pipeline
       finishes, a list marks those ids; an id outside `taskIds` is dropped
@@ -1589,6 +1693,7 @@ export type CreatePipelineRequest = {
   src?: string;
   autoStart?: boolean;
   /** Omitted follows the delivery remote; internal never pushes; remote-branch requires a remote. */
+  requirePublicationRetryGrant?: boolean;
   publication?: PipelinePublication;
 };
 
@@ -1627,6 +1732,7 @@ export const PIPELINE_ACTIONS = [
   "attach-link",
   "detach-link",
   "retry-merge",
+  "set-merge-hold",
 ] as const;
 
 export type PipelineAction = (typeof PIPELINE_ACTIONS)[number];
@@ -1649,6 +1755,7 @@ export type PatchPipelineRequest = {
   implementerStageId?: string;
   expectedOwner?: string;
   expectedEpoch?: number;
+  publicationRetryChallenge?: string;
   acceptedSha?: string;
   /** set-delivery-remote: configured Git remote name, default origin; fills an empty target only. */
   remote?: string;
@@ -1656,6 +1763,7 @@ export type PatchPipelineRequest = {
   /** pause only: a date or a cached account usage window below a percentage. */
   resumeCondition?: import("./pauseMetadata").PipelineResumeCondition;
   action: PipelineAction;
+  mergeHold?: boolean;
   applyNow?: boolean;
   /** override-stage applyNow of a tier-only change: `none` lets the running turn finish (Turbo's revert). */
   applyNowCut?: "boundary" | "none";

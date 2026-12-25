@@ -408,6 +408,15 @@ describe("workspace authority", () => {
     } finally { files.mockRestore(); source.mockRestore(); }
   });
 
+  test("spawn suggestions name the home folder's project, where an agent with no project picked starts, to the owner alone", async () => {
+    const files = spyOn(scanner, "listFiles").mockResolvedValue([]);
+    try {
+      const home = { project: projectForCwd(os.homedir())!, displayName: `home-${path.basename(fs.realpathSync(os.homedir()))}` };
+      expect((await (await spawnSuggestions(request("/api/spawn?project=", owner))).json()).home).toEqual(home);
+      for (const actor of [member, manager, outsider]) expect((await (await spawnSuggestions(request("/api/spawn?project=", actor))).json()).home).toBeNull();
+    } finally { files.mockRestore(); }
+  });
+
   test("scope=all with an own project redacts foreign seat identities for non-owners", async () => {
     const foreignPath = path.join(root, "foreign-seat.jsonl");
     beginOrchestratorSeatIntent({ project: "repo-beta", mandate: "fixture", clientRequestId: "seat-beta", mode: "existing", conversationId: "conversation_beta_seat", now: new Date(now).toISOString() });
@@ -1247,6 +1256,75 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     } finally { warn.mockRestore(); }
   });
 
+  test("a catalog names the scope it was served under exactly as that member's browser does", async () => {
+    const { FILES_AUTHORITY_HEADER, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const { browserCreationAuthority } = await import("@/hooks/useFiles");
+    const { setTeamViewForTests } = await import("@/components/team/teamClient");
+    const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+    const { GET: teamGET } = await import("@/app/api/team/route");
+    release?.();
+    await held;
+    placeProject(store, owner, "repo-alpha-two", W1);
+    try {
+      const stamps = new Set<string>();
+      for (const actor of [owner, manager, member]) {
+        const served = await filesGET(request("/api/files?view=summary", actor));
+        expect(served.status).toBe(200);
+        await served.arrayBuffer();
+        setTeamViewForTests(await (await teamGET(request("/api/team", actor))).json());
+        setWorkspacesForTests(await (await workspacesGET(request("/api/team/workspaces", actor))).json());
+        const authority = browserCreationAuthority()!;
+        expect(authority.owner).toBe(actor.id);
+        const stamp = filesAuthorityStamp(authority.owner, authority.signature);
+        expect(served.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);
+        stamps.add(stamp);
+        const again = request("/api/files?view=summary", actor);
+        again.headers.set("if-none-match", served.headers.get("etag")!);
+        const unchanged = await filesGET(again);
+        expect([200, 304]).toContain(unchanged.status);
+        await unchanged.arrayBuffer();
+        expect(unchanged.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);
+        // A placement change moves the stamp with the reach it names.
+        if (actor === member) {
+          placeProject(store, owner, "repo-alpha-two", W2);
+          const moved = await filesGET(request("/api/files?view=summary", actor));
+          await moved.arrayBuffer();
+          expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
+        }
+        /* A manager also reads a known project no workspace holds. Placing it
+           into a workspace they are not in changes none of their lists and
+           takes the project away, so both sides' stamps have to move. */
+        if (actor === manager) {
+          const scope = () => workspaceScope(store, manager.id);
+          const lists = () => JSON.stringify([scope().workspaces, scope().manager]);
+          const before = lists();
+          expect(scope().access("repo-new")).toBe("manager");
+          placeProject(store, owner, "repo-new", W2);
+          try {
+            expect(scope().access("repo-new")).toBe("none");
+            expect(lists()).toBe(before);
+            const moved = await filesGET(request("/api/files?view=summary", actor));
+            await moved.arrayBuffer();
+            expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
+            // The views this browser confirmed earlier no longer match the server.
+            expect(filesAuthorityStamp(authority.owner, authority.signature)).not.toBe(moved.headers.get(FILES_AUTHORITY_HEADER));
+            setWorkspacesForTests(await (await workspacesGET(request("/api/team/workspaces", actor))).json());
+            const next = browserCreationAuthority()!;
+            expect(next.signature).not.toBe(authority.signature);
+            expect(filesAuthorityStamp(next.owner, next.signature)).toBe(moved.headers.get(FILES_AUTHORITY_HEADER)!);
+          } finally {
+            placeProject(store, owner, "repo-new", null);
+          }
+          expect(scope().access("repo-new")).toBe("manager");
+        }
+      }
+      expect(stamps.size).toBe(3);
+    } finally {
+      setTeamViewForTests(null);
+      setWorkspacesForTests(null);
+    }
+  }, 60_000);
+
   test("a foreign conversation is refused before the queue is touched", async () => {
     const before = queue.diagnostics();
     const response = await filesGET(pinned(foreignId, member));
@@ -1273,4 +1351,115 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     expect(response.status).toBe(401);
     expect(queue.diagnostics()).toEqual(before);
   });
+});
+
+/* The board summary's lazy reads (docs/design/board-cold-load-summary.md):
+   a member pages older finished tasks and reads full records only inside
+   their own projects. */
+test("a member pages older finished tasks of their projects only, and an id read never crosses", async () => {
+  const finished = (name: string, day: number) => ({
+    id: `done-${name}-${day}`, project: `repo-${name}`, text: `${name} ${day}`, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: `2026-11-0${day}T00:00:00.000Z`, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: `2026-11-0${day}T00:00:00.000Z`,
+  });
+  saveTasks(["alpha", "beta"].flatMap(name => [1, 2, 3].map(day => finished(name, day))));
+  const read = async (query: string) => (await tasksGET(request(`/api/tasks${query}`, member))).json() as Promise<{ tasks: Array<{ id: string }>; nextCursor?: string | null }>;
+  const first = await read("?doneBefore=2026-11-28T00:00:00.000Z&limit=2");
+  expect(first.tasks.map(task => task.id)).toEqual(["done-alpha-3", "done-alpha-2"]);
+  const second = await read(`?doneBefore=2026-11-28T00:00:00.000Z&limit=2&cursor=${first.nextCursor}`);
+  expect(second.tasks.map(task => task.id)).toEqual(["done-alpha-1"]);
+  expect(second.nextCursor).toBeNull();
+  // A foreign project's id answers nothing, as if it were not stored.
+  expect((await read("?id=done-beta-1&id=done-alpha-1")).tasks.map(task => task.id)).toEqual(["done-alpha-1"]);
+  // The owner pages every project.
+  const all = await (await tasksGET(request("/api/tasks?doneBefore=2026-11-28T00:00:00.000Z", owner))).json() as { tasks: Array<{ id: string }> };
+  expect(all.tasks.map(task => task.id)).toEqual(["done-beta-3", "done-alpha-3", "done-beta-2", "done-alpha-2", "done-beta-1", "done-alpha-1"]);
+});
+
+test("a task's links never name a lane of a project the reader cannot see, keyed or paged", async () => {
+  /* The task moved between projects and the other project's lane still names it. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const link = (number: number) => ({ repository: "owner/repo", number, kind: "issue" as const, addedAt: at, addedBy: "operator" as const });
+  const lane = (name: string, number: number, taskIds: string[]) => ({ ...buildPipeline({
+    id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds,
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  }), workLinks: [link(number)] });
+  saveTasks(["bound", "foreign-only"].map(id => ({
+    id, project: "repo-alpha", text: id, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: at, createdAt: at, updatedAt: at,
+  })));
+  savePipelines([lane("alpha", 11, ["bound"]), lane("beta", 22, ["bound", "foreign-only"])]);
+  type Answer = { tasks: Array<{ id: string; pipelineIds: string[] }>; workLinks?: Record<string, { links: Array<{ number: number }> }> };
+  for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z"]) {
+    const read = async (actor: Member) => {
+      const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
+      expect(body.tasks.map(task => task.id).sort()).toEqual(["bound", "foreign-only"]);
+      return Object.fromEntries(Object.entries(body.workLinks ?? {}).map(([id, entry]) => [id, entry.links.map(row => row.number).sort()]));
+    };
+    expect(await read(member)).toEqual({ bound: [11] });
+    expect(await read(manager)).toEqual({ bound: [11] });
+    expect(await read(owner)).toEqual({ bound: [11, 22], "foreign-only": [22] });
+  }
+});
+
+test("a task names only the lanes its reader can see: keyed, paged and listed", async () => {
+  /* The lane of the other project still names both tasks after their move. Its
+     id says that such a lane exists and which tasks it worked on. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const lane = (name: string, taskIds: string[]) => buildPipeline({
+    id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds,
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  });
+  saveTasks(["bound", "foreign-only"].map(id => ({
+    id, project: "repo-alpha", text: id, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: at, createdAt: at, updatedAt: at,
+  })));
+  savePipelines([lane("alpha", ["bound"]), lane("beta", ["bound", "foreign-only"])]);
+  type Answer = { tasks: Array<{ id: string; pipelineIds: string[] }> };
+  for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z", "?project=repo-alpha", ""]) {
+    const read = async (actor: Member) => {
+      const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
+      return Object.fromEntries(body.tasks.map(task => [task.id, task.pipelineIds]));
+    };
+    for (const actor of [member, manager]) expect(await read(actor)).toEqual({ bound: ["lane-alpha"], "foreign-only": [] });
+    expect(await read(owner)).toEqual({ bound: ["lane-alpha", "lane-beta"], "foreign-only": ["lane-beta"] });
+  }
+});
+
+test("a link edit answers and reads only the lanes its editor can see", async () => {
+  /* The task moved to this project and the other project's lane still names it:
+     that lane's issue is its project's, whoever edits the task's own links. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const lane = { ...buildPipeline({
+    id: "lane-beta", project: "repo-beta", task: "beta", repoDir: root, taskIds: ["moved"],
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  }), workLinks: [{ repository: "owner/repo", number: 22, kind: "issue" as const, addedAt: at, addedBy: "operator" as const }] };
+  type Answer = { ok?: true; error?: string; code?: string; workLinks?: { links: Array<{ repository: string; number: number }> } };
+  const edit = async (actor: Member, body: Record<string, unknown>) => {
+    const response = await taskPATCH(request("/api/tasks/moved", actor, "PATCH", body), { params: Promise.resolve({ id: "moved" }) });
+    const answer = await response.json() as Answer;
+    return { status: response.status, code: answer.code ?? null, text: JSON.stringify(answer),
+      links: answer.workLinks?.links.map(row => `${row.repository}#${row.number}`).sort() ?? null };
+  };
+  const own = "https://github.com/acme/widgets/issues/33";
+  const foreign = "https://github.com/owner/repo/issues/22";
+  for (const actor of [member, manager, owner]) {
+    saveTasks([{ id: "moved", project: "repo-alpha", text: "moved", status: "inbox", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }]);
+    savePipelines([lane]);
+    const sees = actor === owner ? ["owner/repo#22"] : [];
+    const attached = await edit(actor, { attachLinks: own });
+    expect(attached.status).toBe(200);
+    expect(attached.links).toEqual(["acme/widgets#33", ...sees]);
+    /* Detaching what the other project's lane found: its owner is told why
+       nothing changed, and nobody else learns that the link exists. */
+    const automatic = await edit(actor, { detachLinks: foreign });
+    if (actor === owner) expect(automatic).toMatchObject({ status: 409, code: "WORK_LINK_AUTO" });
+    else {
+      expect(automatic).toMatchObject({ status: 200, links: ["acme/widgets#33"] });
+      expect(automatic.text).not.toContain("owner/repo");
+    }
+    const detached = await edit(actor, { detachLinks: own });
+    expect(detached.status).toBe(200);
+    expect(detached.links).toEqual(sees);
+    expect(loadTasksForList().find(task => task.id === "moved")?.workLinks).toBeUndefined();
+  }
 });

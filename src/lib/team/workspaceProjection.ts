@@ -69,7 +69,13 @@ function* memberFiles(scope: Scope, source: FilesResponse): Generator<void, File
     }
   }
   const tasks = yield* stepped(records.tasks(source.tasks), records.task);
-  const pipelines = yield* stepped(records.lanes(source.pipelines), records.lane);
+  const pipelines = yield* stepped(records.lanes(source.pipelines), row => {
+    const projected = records.lane(row);
+    if (!projected.boardLinkedTaskIds) return projected;
+    const { boardLinkedTaskIds, ...lane } = projected;
+    const linked = keyed(boardLinkedTaskIds);
+    return Object.keys(linked).length ? { ...lane, boardLinkedTaskIds: linked } : lane;
+  });
   const taskIds = new Set(tasks.map(row => row.id));
   return {
     files,
@@ -91,6 +97,9 @@ function* memberFiles(scope: Scope, source: FilesResponse): Generator<void, File
     seatDecisions: source.seatDecisions?.filter(row => allowed(row.project)).map(row => records.answer(row.project, row)),
     systemHealth: {},
     ...(source.readProjection ? { readProjection: source.readProjection } : {}),
+    /* The per-project counts of omitted tasks name activity, so a member gets
+       only their projects' counts. */
+    ...(source.boardWindow ? { boardWindow: { ...source.boardWindow, omitted: keyed(source.boardWindow.omitted) } } : {}),
   };
 }
 
