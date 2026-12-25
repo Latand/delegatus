@@ -99,13 +99,16 @@ const ports: PipelinePorts = {
   stopSettledStageWriter: (target, operationId) => {
     stops.push(target.conversationId!);
     keys.push(operationId);
+    const signalLands = target.conversationId === config.signalsLandFor;
+    let elapsed = 0;
     return stopSettledPipelineStageWriter(target, {
       operationId, client: null,
       termination: {
         signal: (pid, signal) => {
           sent.push([pid, signal]);
-          if (target.conversationId === config.signalsLandFor) process.kill(pid, signal);
+          if (signalLands) process.kill(pid, signal);
         },
+        ...(!signalLands ? { now: () => elapsed, sleep: async (ms: number) => { elapsed += ms; } } : {}),
         graceMs: 20, deadlineMs: 80,
       },
     });

@@ -20,7 +20,7 @@ import {
 } from "@/lib/accounts/engineConnection";
 import { validExplicitProject } from "@/lib/accounts/migration/contracts";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
-import { agentRegistry, identityMaterializationFence } from "@/lib/agent/registry";
+import { agentRegistry, identityMaterializationFence, type SpawnReceipt } from "@/lib/agent/registry";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { defaultModelFor, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import { internalServiceHeaders, rotationActor, type ViewerActor } from "@/lib/agent/operatorAuthority";
@@ -46,6 +46,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { launchHoldRefusal } from "@/lib/selfUpdate/launchHold";
 import { captureSeatAuthCredentialBaselineAsync } from "@/lib/accounts/seatAuthCredentials";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
+import { assertSeatTickWork, seatTickWorkRemainingMs } from "@/lib/monitor/seatTickWork";
 import { readTurboSettings } from "@/lib/monitor/seatTickSettings";
 import { turboActive } from "@/lib/monitor/turbo";
 import { saveSeatText } from "./seatText";
@@ -88,6 +89,8 @@ import {
   orchestratorRevocations,
   orchestratorSeatFor,
   orchestratorSeatProjectForKey,
+  orchestratorSeatSlotFor,
+  currentSeatLaunch,
   repairOrchestratorSeatRuntimeIdentity,
   prepareOrchestratorSeatAuthCredentialBaseline,
   seatWorkspaceFromMessage,
@@ -105,18 +108,11 @@ import {
  * deferred). The order is:
  *
  *  1. persist the PENDING intent (grants nothing, delivers nothing);
- *  2. run the one side effect that carries the mandate — a spawn whose first
- *     prompt IS the mandate (the durable launch receipt delivers it exactly
- *     once, replayed by `clientAttemptId`), or a message delivery to the
- *     selected EXISTING conversation (deduplicated by `clientMessageId`);
- *  3. ACTIVATE the seat in one write that also revokes a differing
- *     predecessor.
- *
- * A crash at any point leaves either nothing (intent pending, nothing
- * delivered) or a completed pair; the retry replays the same
- * `clientRequestId` through every layer and completes exactly once. A
- * designation with no delivered mandate, or a delivered mandate with no
- * designation, cannot survive a retry.
+ *  2. reserve a launch carrying the seat epoch, or deliver to a selected
+ *     existing conversation under its durable message key;
+ *  3. commit the designation and revoke a differing predecessor. The launch
+ *     owner verifies this commit before dispatching its first message, even
+ *     if it recovers the launch after the requesting process has exited.
  *
  * An intent that recorded an error is the exception, and deliberately so
  * (issue #1067): it is TERMINAL, so the next begin clears it into durable
@@ -172,6 +168,7 @@ export interface SeatLaunchAdmission {
   automaticReplacement?: OrchestratorSeat["intent"]["automaticReplacement"];
   assertAccount?(accountId: string): void;
   assertReservation?(): void;
+  seatMandate?: SpawnReceipt["seatMandate"];
   /** Slow evidence collection runs before the spawn lease; only the returned
       commit runs inside its revalidated account admission guard. */
   prepareAccount?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
@@ -366,6 +363,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     seatRecovery: admission?.seatRecovery,
     assertAccountAdmission: admission?.assertAccount,
     assertLaunchReservation: admission?.assertReservation,
+    seatMandate: admission?.seatMandate,
     prepareAccountAdmission: admission?.prepareAccount });
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
@@ -638,6 +636,7 @@ async function activate(
     launchId?: string | null;
     engine?: string | null;
     model?: string | null;
+    stagedMandate?: SpawnReceipt["seatMandate"];
   },
   dependencies: SeatCommandDependencies,
   admission?: SeatLaunchAdmission,
@@ -651,6 +650,17 @@ async function activate(
   const observed = orchestratorSeatFor(input.project);
   const observedPending = observed.pending?.intent.clientRequestId === input.clientRequestId ? observed.pending : null;
   const observedFence = observedPending?.intent.automaticReplacement;
+  const launch = observedPending && input.launchId ? agentRegistry().spawnReceipt(input.launchId) : null;
+  const mandate = launch?.seatMandate;
+  if (mandate && observedPending && launch) {
+    if (mandate.seatEpoch !== observedPending.seatEpoch || mandate.project !== input.project
+      || launch.clientAttemptId !== input.clientRequestId || launch.conversationId !== input.conversationId) return null;
+    // A reserved conversation cannot prove an automatic successor started in
+    // time. Its host finishes activation immediately before the first send.
+    if (observedFence && !input.stagedMandate && launch.state !== "completed") {
+      return { hold: { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending" } } };
+    }
+  }
   const capacityTarget = observedPending ? await prepareSeatReplacementCapacityCheck(observedPending, input) : null;
   const quotaRecoveryIntent = !!observedFence?.quotaAccountId
     || /^quota-(reserve|rotation)-/.test(observedPending?.intent.clientRequestId ?? "");
@@ -679,6 +689,19 @@ async function activate(
       refused = { status: 409, body: { code: "incumbent_changed", error } };
       return { kind: "missing" } as const;
     }
+    if (mandate && launch) {
+      const current = agentRegistry().spawnReceipt(launch.launchId);
+      if (!current || current.state === "failed" || current.state === "conflicted" || current.clientAttemptId !== input.clientRequestId
+        || current.conversationId !== input.conversationId || current.seatMandate?.seatEpoch !== mandate.seatEpoch
+        || current.seatMandate.project !== input.project || current.seatMandate.deadlineAt !== mandate.deadlineAt
+        || (input.stagedMandate && (!current.key || current.state !== "path-pending"))) return { kind: "missing" } as const;
+    }
+    if (mandate && mandate.deadlineAt !== null && !(Date.parse(dependencies.now()) < mandate.deadlineAt)) {
+      const error = "seat project deadline exceeded";
+      failOrchestratorSeatIntent(input.project, input.clientRequestId, error, dependencies.now(), input.launchId ?? undefined);
+      refused = { status: 409, body: { code: "rotation_failed", error } };
+      return { kind: "missing" } as const;
+    }
     if (capacityTarget) {
       const { eligible, launchId, terminal, affirmative } = capacityTarget(Date.parse(dependencies.now()));
       /* A launch that already ran is ended only on affirmative evidence. A stale
@@ -700,7 +723,7 @@ async function activate(
         refused = { status: 409, body: { code: "quota_rotation_held", error } };
         return { kind: "missing" } as const;
       }
-      if (!input.path && fence?.provisional !== true) {
+      if (!input.path && !input.stagedMandate && fence?.provisional !== true) {
         refused = { status: 202, body: { ok: true, accepted: true, code: "rotation_launch_pending",
           error: "The automatic replacement launch was accepted and is still settling." } };
         return { kind: "missing" } as const;
@@ -744,6 +767,35 @@ async function activate(
     }
   }
   return { seat };
+}
+
+/** Called by the staged host, including recovery without the original request.
+ * The launch already has a writer. Keep the existing provisional rollback
+ * until its first message materializes the transcript. */
+export async function prepareSeatMandate(receipt: SpawnReceipt): Promise<() => void> {
+  const marker = receipt.seatMandate;
+  const clientRequestId = receipt.clientAttemptId;
+  if (!marker || !clientRequestId) throw new Error("seat launch identity is missing");
+  const { project, seatEpoch, deadlineAt } = marker;
+  const dependencies = activeSeatCommandDependencies();
+  const assertCurrent = () => {
+    if (deadlineAt !== null && !(Date.parse(dependencies.now()) < deadlineAt)) throw new Error("seat project deadline exceeded");
+    if (!currentSeatLaunch(receipt)) {
+      throw new Error("seat designation changed before mandate delivery");
+    }
+  };
+  const { pending } = orchestratorSeatSlotFor(project);
+  if (pending?.seatEpoch === seatEpoch && pending.intent.clientRequestId === clientRequestId) {
+    const current = agentRegistry().spawnReceipt(receipt.launchId);
+    if (!current?.key || current.state !== "path-pending" || current.seatMandate?.seatEpoch !== seatEpoch
+      || current.conversationId !== receipt.conversationId) throw new Error("seat launch changed before designation");
+    const result = await activate({ project, clientRequestId, conversationId: receipt.conversationId,
+      launchId: receipt.launchId, path: null, engine: receipt.engine, model: receipt.launchProfile.model,
+      stagedMandate: marker }, dependencies);
+    if (result?.hold) throw new Error(text(result.hold.body.error) || "seat designation refused");
+  }
+  assertCurrent();
+  return assertCurrent;
 }
 
 async function reconcileAuthorityProjections(
@@ -1655,8 +1707,12 @@ async function runOrchestratorSeatRequest(
     title: legatus ? "Legatus" : derivedSpawnTitle("orchestrator", spawnMandate, project),
     clientAttemptId: clientRequestId,
   };
-  const spawnAdmission: SeatLaunchAdmission = { ...admission,
+  const remaining = begun.seat.intent.automaticReplacement ? seatTickWorkRemainingMs() : undefined;
+  const seatMandate = { project, seatEpoch: begun.seat.seatEpoch,
+    deadlineAt: remaining === undefined ? null : Date.parse(dependencies.now()) + Math.floor(remaining) };
+  const spawnAdmission: SeatLaunchAdmission = { ...admission, seatMandate,
     assertReservation: () => {
+      if (seatMandate.deadlineAt !== null) assertSeatTickWork();
       const current = orchestratorSeatFor(project);
       const owns = [current.pending, current.active].some(seat => seat?.seatEpoch === begun.seat.seatEpoch
         && seat.intent.clientRequestId === clientRequestId && seat.intent.error === null);
@@ -1693,6 +1749,11 @@ async function runOrchestratorSeatRequest(
   const spawnedConversationId = text(spawned.body.conversationId);
   const admitted = spawned.status >= 200 && spawned.status < 300 && spawned.body.ok !== false;
   const launchId = text(spawned.body.launchId);
+  if (seatMandate.deadlineAt !== null && Date.parse(dependencies.now()) >= seatMandate.deadlineAt) {
+    const error = "seat project deadline exceeded";
+    const failed = failOrchestratorSeatIntent(project, clientRequestId, error, dependencies.now(), launchId || undefined);
+    if (failed) return { status: 409, body: { code: "rotation_failed", error } };
+  }
   const acceptedPending = admitted
     && spawned.status === 202
     && Boolean(spawnedConversationId)

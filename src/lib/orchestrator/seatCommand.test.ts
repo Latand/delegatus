@@ -3991,3 +3991,32 @@ test("a rotation key that already names another project's seat change is refused
     expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
   } finally { setAgentRegistryForTests(null); registry.close(); }
 });
+
+test("a rotation that returns on the project deadline keeps the incumbent through reconciliation", async () => {
+  const { SeatTickWork } = await import("@/lib/monitor/seatTickWork");
+  const { old, automaticReplacement } = strandedSeatFixture();
+  const project = "proj-a", clientRequestId = "deadline-rotation";
+  let elapsed = 0;
+  const work = new SeatTickWork(project, 5000, () => elapsed);
+  let launchId: string | null = null;
+  const { deps, recorded } = dependencies({
+    automaticReplacementHold: () => null,
+    now: () => new Date(Date.parse(AT) + elapsed).toISOString(),
+    spawn: async (_body, _autonomous, admission) => {
+      admission?.assertReservation?.();
+      launchId = "late-launch";
+      elapsed = 5000;
+      return { status: 200, body: { ok: true, conversationId: NEW_ID, path: sandbox, launchId } };
+    },
+    launchSettlement: () => launchId ? { kind: "settled", conversationId: NEW_ID, launchId, path: sandbox } : { kind: "unreserved" },
+  });
+  try {
+    const result = await work.run(() => executeOrchestratorRotation({ project, clientRequestId, cwd: sandbox,
+      expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps, null, { autonomous: true, automaticReplacement }));
+    expect(result.body.error).toContain("deadline");
+    await reconcileOrchestratorSeatLaunch(project, deps);
+    expect(orchestratorSeatFor(project)).toMatchObject({ active: { conversationId: old.id }, pending: null });
+    expect(orchestratorSeatFor(project).history.at(-1)?.seat.intent).toMatchObject({ clientRequestId, launchId });
+    expect(recorded.identityStamps).toHaveLength(0);
+  } finally { work.close(); }
+});

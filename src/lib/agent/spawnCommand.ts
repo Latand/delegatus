@@ -250,6 +250,8 @@ export interface SpawnCommandDependencies {
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
+  /** In-process seat command only. Never copied from request JSON. */
+  seatMandate?: SpawnReceipt["seatMandate"];
   prepareAccountAdmission?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
 }
 
@@ -991,6 +993,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       clientAttemptId,
       ...(mcpDispatchId ? { mcpDispatchId } : {}),
       scheduledCleanerRunId: scheduledCleanerRunProvenance(clientAttemptId, body),
+      seatMandate: dependencies.seatMandate,
       requestDigest,
       ...(taskIds?.length ? { taskIds } : {}),
       /* Durable launch DISPLAY payload (issue #614/#615): the RAW operator

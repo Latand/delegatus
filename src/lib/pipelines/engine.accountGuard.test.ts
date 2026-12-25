@@ -701,3 +701,24 @@ test("a stage moved to Claude before it starts launches on Claude with no Codex 
     for (const key of ["serviceTier", "serviceTierSource", "preferredServiceTier"] as const) expect(role[key as keyof typeof role]).toBeUndefined();
   }
 });
+
+test("the usage guard names the queued stop's process and verifies exit before switching accounts", async () => {
+  const f = await fixture();
+  f.observations[0]!.limits!.weekly!.usedPercent = 100;
+  const launches = f.h.spawnInputs.length;
+  let alive = true;
+  const owner = f.attempt.conversationId!;
+  f.h.ports.stageHostTreeStillRunning = ids => alive && ids.includes(owner) ? `${owner}: engine process 4242` : null;
+  f.h.ports.stopStageAgent = async (_target, options) => alive
+    ? { outcome: "unconfirmed", operationId: options!.operationId!, detail: "kill queued" } : { outcome: "not-running" };
+  await tickPipelines([], f.h.ports);
+  expect(f.current().stateDetail).toContain(`${owner}: engine process 4242`);
+  expect(f.current().stateDetail).toContain("kill queued");
+  expect(f.h.spawnInputs).toHaveLength(launches);
+  expect(f.current().runs[0]!.attempts).toHaveLength(1);
+  alive = false;
+  await tickPipelines([], f.h.ports);
+  await tickPipelines([], f.h.ports);
+  expect(f.h.spawnInputs).toHaveLength(launches + 1);
+  expect(f.h.spawnInputs.at(-1)?.requestedAccountId).toBe("account-b");
+});

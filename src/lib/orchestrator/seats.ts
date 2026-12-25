@@ -10,6 +10,7 @@ import { captureSeatAuthCredentialBaseline, seatAuthCredentialStamp, seatAuthCre
 
 import { withAccountMutationLock } from "@/lib/accounts/accountMutation";
 import { canonicalProject, projectAliasResolver } from "@/lib/projects/aliases";
+import type { SpawnReceipt } from "@/lib/agent/registry";
 import type { IdentityWavePathRekey } from "@/lib/agent/identityWaveMigration";
 import type { RotationRecord } from "./authority";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -349,6 +350,15 @@ export function orchestratorSeatSlotFor(project: string): {
     active: active ? cloneOrchestratorSeat(active) : null,
     pending: pending ? cloneOrchestratorSeat(pending) : null,
   };
+}
+
+/** Queue replay must still target the exact designation that admitted the mandate. */
+export function currentSeatLaunch(receipt: SpawnReceipt): boolean {
+  const marker = receipt.seatMandate;
+  if (!marker || !receipt.clientAttemptId) return false;
+  const { active } = orchestratorSeatSlotFor(marker.project);
+  return active?.seatEpoch === marker.seatEpoch && active.intent.clientRequestId === receipt.clientAttemptId
+    && active.conversationId === receipt.conversationId && active.intent.launchId === receipt.launchId;
 }
 
 /**

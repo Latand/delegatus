@@ -3458,7 +3458,10 @@ export async function recoverStagedStructuredLaunch(
       let curatorAuthorize: () => void;
       try {
         const curator = await curatorReceiptAdmission(receipt, registry, options.curationSources);
+        const seat = receipt.seatMandate
+          ? await (await import("@/lib/orchestrator/seatCommand")).prepareSeatMandate(receipt) : undefined;
         curatorAuthorize = () => {
+          seat?.();
           assertProactiveTaskExecution([...(receipt.failureReporting?.taskIds ?? []),
             ...proactiveConversationTaskIds([receipt.conversationId, receipt.parentConversationId], registry)], undefined, () => proactiveConversationContext(receipt.conversationId, registry, { id: receipt.accountId, engine: receipt.engine as "claude" | "codex", model: receipt.launchProfile.model }));
           curator();
@@ -4087,6 +4090,7 @@ export async function spawnStructuredConversation(
       ? RESUME_PUBLICATION_BOUND_MS : STAGED_RECOVERY_BUDGET_MS);
     const launchDeadlineExpired = () => now() >= publicationDeadline;
     await writeStagedRecovery(input.registry, operationId, recovery);
+    let seat: (() => void) | undefined;
     const deliverCurrentFirst = async (
       eligible: () => boolean = () => true,
       deliver: typeof deliverFirst = deliverFirst,
@@ -4102,7 +4106,11 @@ export async function spawnStructuredConversation(
         });
       }
       const revision = deliveryInput.roleMemoryRevision;
+      if (!seat && input.receipt.seatMandate) {
+        seat = await (await import("@/lib/orchestrator/seatCommand")).prepareSeatMandate(input.receipt);
+      }
       const authorizeAdmission = () => {
+        seat?.();
         if (deadlineExpired()) throw stagedLaunchDeadlineError();
         if (!ownsLaunch() || !eligible()) throw stagedLaunchAuthorityLostError();
         if (revision && roleMemoryRevisionToken() !== revision) throw new RoleMemoryChanged();
@@ -4112,6 +4120,7 @@ export async function spawnStructuredConversation(
         authorizeAdmission();
       };
       const authorizeDispatch = authorizeAdmissionAsync;
+      if (seat) authorizeAdmission();
       return await deliver({ ...deliveryInput, authorize: authorizeDispatch,
         firstMessageAdmissionGuard: authorizeAdmission,
         firstMessageAdmissionGuardAsync: authorizeAdmissionAsync,
@@ -4139,6 +4148,13 @@ export async function spawnStructuredConversation(
     binding.unregister = await withinDurableSetup(publishAuthorized());
     forgetUnpublishedHost();
     if (!ownsLaunch()) throw new Error("staged launch was released before publication completed");
+    // A restart while designation is being committed can still resume this
+    // unpublished message. Record uncertainty only once dispatch is possible.
+    if (input.receipt.seatMandate) {
+      const { prepareSeatMandate } = await import("@/lib/orchestrator/seatCommand");
+      seat = await withinDurableSetup(prepareSeatMandate(input.receipt));
+      if (!ownsLaunch()) throw stagedLaunchAuthorityLostError();
+    }
     await writeStagedRecovery(input.registry, operationId, { ...recovery, phase: "uncertain", reason: "first-message acknowledgement pending" });
     let initialMessage: void | "held";
     let uncertainFirstMessage = false;

@@ -3,7 +3,7 @@ import { checkpointControlFacts, hostControlFactsFromHealth } from "@/lib/agentS
 import { controlProjectionForEntry } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
-import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { currentSeatLaunch, readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
 import { cancelSendFailureNotice, initializeSendFailureNotices, recordSendFailureNotice, sendFailureWarningSuppressed, sweepSendFailureNotices } from "./sendFailureNotice";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "./agentScope";
 import { withHostStopOrigin } from "./hostExit";
@@ -1502,6 +1502,8 @@ export async function bindStructuredDeliveryQueue(
             ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
         if (!operationId.startsWith("spawn_message_")) return;
         const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+        if (receipt?.seatMandate && (receipt.conversationId !== conversationId || !currentSeatLaunch(receipt)))
+          throw new StructuredSendRefusedError("seat designation changed before mandate delivery");
         if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
           throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
       },
