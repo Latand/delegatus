@@ -81,7 +81,10 @@ searchable with `search_memory` and in the transcripts.
 ## Shared memory
 
 Claude and Codex keep separate memories. `search_memory` lets an agent on
-either engine query what both have learned.
+either engine query what both have learned, and find a learned rule from a
+question or a few words. Each hit says which words matched and whether the match
+is exact, strong or weak. When an agent starts with only part of its rules, its
+rules block says how many were left out and on which subjects.
 
 ### Turn it on
 
