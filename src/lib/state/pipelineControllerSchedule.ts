@@ -21,6 +21,7 @@ const forgePredicates = {
     OR (json_extract(value_json,'$.delivery.target.pr') IS NOT NULL
       AND json_extract(value_json,'$.delivery.active')=1 AND json_extract(value_json,'$.delivery.publish')='enabled'))`,
   queue: `(${queue})`,
+  holds: "json_extract(value_json,'$.mergeHeldBy') IS NOT NULL",
   finishes: "(json_array_length(value_json,'$.finishesTaskIds')>0 OR json_array_length(value_json,'$.taskFinishWaits')>0)",
   recovery: "json_extract(value_json,'$.merge.state')='merged' AND json_extract(value_json,'$.merge.postMergeWatch') IS NOT NULL",
 };
