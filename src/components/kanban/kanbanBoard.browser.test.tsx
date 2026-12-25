@@ -20522,8 +20522,9 @@ describe("#2166 the interface walk", () => {
         const viewport = { width, height: phone ? 844 : 900 };
         for (const spec of states) {
           const label = `tour-entry-${spec.name}-${width}-${lang}-${theme}`;
-          const view = spec.kind === "project" ? "&railview=overview" : "#p=atlas";
           const phoneCreate = phone && spec.name === "seat";
+          const savedList = phoneCreate && lang === "uk";
+          const view = spec.kind === "project" ? "&railview=overview" : savedList ? "&face=list#p=atlas" : "#p=atlas";
           const scenario = phoneCreate ? "seat-create-cls" : "orchestrator-first";
           const url = `${server.base}?scenario=${scenario}&install=existing&tour=${spec.name}${view}`;
           const { page, context, pageErrors } = await openFixture(browser, url, viewport, theme, lang, "reduce", phone, 1, new Date("2026-12-03T08:48:00Z"));
@@ -20605,10 +20606,10 @@ describe("#2166 the interface walk", () => {
                   expect(await page.locator('[data-mobile2-screen="chat"]').count()).toBe(0);
                   await page.locator("[data-walk-primary]").click();
                 }
-                await page.locator('[data-mobile2-screen="chat"]').waitFor();
+                await page.locator('[data-mobile2-screen="chat"] [data-testid="mobile-focused-pane"]').waitFor();
                 expect(await page.locator("[data-walk-popover]").count()).toBe(0);
                 await page.goBack();
-                await page.locator("[data-mobile2-seat-card]").waitFor();
+                await page.locator(savedList ? "[data-conversation-list-scroll]" : "[data-mobile2-board-dock]").waitFor();
                 expect(await page.locator("[data-orchestrator-sheet-mode]").count()).toBe(0);
               }
             }
