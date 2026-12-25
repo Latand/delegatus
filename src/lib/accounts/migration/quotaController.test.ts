@@ -1095,9 +1095,10 @@ test("a hung probe times out without delaying or blanking the other accounts", a
       { id: "managed", label: "Managed", kind: "managed", home: "/homes/managed", sessionsDir: "/homes/managed/sessions", authPresent: true, loginPane: null, createdAt: 1 },
     ];
     const controller = new QuotaController(registry, {
-      list: () => accounts,
+      list: () => [...accounts, { ...accounts[0]!, id: "account-c" }],
       active: () => "default",
       async probe(engine, account, now) {
+        if (account.id === "account-c") throw new Error("read failed");
         if (account.id === "default") return await new Promise<never>(() => { /* wedged provider */ });
         return {
           engine,
@@ -1110,7 +1111,14 @@ test("a hung probe times out without delaying or blanking the other accounts", a
         };
       },
     }, "boot-hung-probe-test", () => Date.parse("2026-07-10T12:00:00.000Z"), 50);
-    await controller.tick("codex");
+    expect(controller.unsettledForMs()).toBe(0);
+    expect(await controller.tick("codex")).toBe("done");
+    // The engine's read settled; only the wedged account's probe is still held.
+    const held = controller.unsettledForMs();
+    expect(held).toBeGreaterThanOrEqual(45);
+    expect(await controller.tick("codex")).toBe("done");
+    expect(controller.unsettledForMs()).toBeGreaterThan(held);
+    expect(registry.quotaObservations("codex").find(row => row.accountId === "account-c")?.provenance.reason).toBe("quota-probe-failed");
     expect(registry.snapshot().quotaObservations.codex.default?.provenance).toMatchObject({ source: "unavailable", reason: "quota-probe-timeout" });
     expect(registry.snapshot().quotaObservations.codex.managed?.limits?.session?.usedPercent).toBe(40);
   } finally {
@@ -1501,4 +1509,42 @@ test("a Codex tick batches only authenticated live observations into forward his
     expect(readHistory()).toEqual(history);
     registry.close();
   } finally {fs.rmSync(root,{recursive:true,force:true});}
+});
+
+test("a hung Codex probe admits only owned session windows after the weekly reset", async () => {
+  const { attributeQuotaFixture } = await import("@/lib/limitsQuota.fixture");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "quota-reset-"));
+  try {
+    const registry = new AgentRegistry(path.join(root, "registry.json"));
+    const sessionsDir = path.join(root, "sessions");
+    const day = path.join(sessionsDir, "2026", "12", "19");
+    fs.mkdirSync(day, { recursive: true });
+    const file = path.join(day, "rollout.jsonl");
+    const account: CodexAccount = { id: "fixture", label: "Fixture", kind: "managed", home: root,
+      sessionsDir, authPresent: true, loginPane: null, createdAt: 0 };
+    const reset = Date.parse("2026-12-19T22:00:00Z");
+    const before = reset - 86_400_000;
+    const after = reset + 60_000;
+    const probe: QuotaProbePort = {
+      list: () => [account], active: () => account.id,
+      async probe(engine, candidate, now) {
+        if (now !== before) return new Promise<never>(() => {});
+        return { engine, accountId: candidate.id, authenticated: true, authCheckedAt: now, observedAt: now,
+          limits: { session: null, weekly: { usedPercent: 100, resetsAt: reset / 1000 }, plan: "pro", capturedAt: now / 1000 },
+          provenance: { source: "live", reason: null, staleSince: null } };
+      },
+    };
+    await new QuotaController(registry, probe, "prior", () => before).tick("codex");
+    fs.writeFileSync(file, JSON.stringify({ timestamp: new Date(after).toISOString(), type: "event_msg",
+      payload: { type: "token_count", rate_limits: { limit_id: "codex",
+        primary: { used_percent: 1, window_minutes: 10080, resets_at: reset / 1000 + 604800 } } } }) + "\n");
+    const pass = () => new QuotaController(registry, probe, "successor", () => after + 1000, 10).tick("codex");
+    const read = () => registry.quotaObservations("codex")[0];
+    await pass();
+    expect(read()?.limits?.weekly?.usedPercent).toBe(100);
+    attributeQuotaFixture(file, account.id);
+    await pass();
+    expect(read()).toMatchObject({ observedAt: new Date(after).toISOString(), authCheckedAt: new Date(before).toISOString(),
+      provenance: { source: "transcript" }, limits: { weekly: { usedPercent: 1 } } });
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
