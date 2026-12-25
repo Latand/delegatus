@@ -1,12 +1,15 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { buildFeed, type Item } from "@/components/feed/parse";
 import type { AccountContext } from "@/lib/accounts/contracts";
 import type { FileEntry } from "@/lib/types";
-import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
-import type { CloudRuntime, CloudStageClient, CloudTranscriptEntry, CloudTranscriptInput, CloudTranscriptPage } from "./cloudStage";
-import { CloudTranscriptRefusal, createCloudTranscriptReader, sealedPositions, transcriptCleaner, transcriptSteps, type TranscriptPositions } from "./cloudTranscript";
+import { HostedCloudError, HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedSessionGone, HostedSignedOut, retryAfterMs, withoutSecrets } from "./cloudHostedErrors";
+import type { CloudRuntime, CloudSignIn, CloudStageClient, CloudTranscriptEntry, CloudTranscriptInput, CloudTranscriptPage } from "./cloudStage";
+import { CloudTranscriptRefusal, createCloudTranscriptReader, sealedPositions, transcriptCleaner, transcriptSteps, type AccountStanding, type TranscriptPositions } from "./cloudTranscript";
+import { cloudConversationFile, createCloudTranscriptStore } from "./cloudTranscriptStore";
 import type { CloudTranscriptStep } from "./cloudTranscriptContract";
 import type { Pipeline } from "./types";
 
@@ -352,8 +355,8 @@ function reader(read: (input: CloudTranscriptInput) => Promise<CloudTranscriptPa
   const pipeline = options.pipeline === undefined ? lane() : options.pipeline;
   const call = createCloudTranscriptReader({
     pipeline: () => pipeline, account: options.account ?? (() => account()), now: () => clock,
-    // The cases below name positions by their own words; sealing has cases of its own.
-    positions: options.positions ?? { seal: value => value, open: value => value },
+    // The cases below name positions by the provider's own words; sealing has cases of its own.
+    positions: options.positions ?? { seal: value => (JSON.parse(value) as string[])[1]!, open: value => JSON.stringify([null, value]) },
     client: () => ({ readTranscript: (input: CloudTranscriptInput) => { calls.push(input); return read(input); } }) as unknown as CloudStageClient,
   });
   return { calls, pipeline, advance: (ms: number) => { clock += ms; },
@@ -396,11 +399,14 @@ test("a 429 rests the whole account for its Retry-After, or a minute, without an
   expect(pipeline).toEqual(before);
 });
 
+/** Waits for what a read does after its own file access, however long that takes on a busy machine. */
+const until = async (met: () => boolean) => { for (const end = Date.now() + 4_000; !met() && Date.now() < end;) await new Promise(resolve => setTimeout(resolve, 1)); };
+
 test("overlapping 429s cannot shorten the account wait, and a wait of hours is kept whole", async () => {
   const refuse: ((wait: number) => void)[] = [];
   const f = reader(() => new Promise((_resolve, reject) => refuse.push(wait => reject(new HostedRateLimit("Claude Cloud read answered 429", "unavailable", wait)))));
   const both = [refusal(f.read()), refusal(f.read({ before: "older" }))];
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await until(() => refuse.length === 2);
   refuse[0]!(7_200_000); expect(await both[0]!).toMatchObject({ code: "rate_limited", retryAfterMs: 7_200_000 });
   refuse[1]!(10_000); expect(await both[1]!).toMatchObject({ code: "rate_limited", retryAfterMs: 7_200_000 });
   f.advance(3_600_000);
@@ -408,7 +414,7 @@ test("overlapping 429s cannot shorten the account wait, and a wait of hours is k
   expect(f.calls).toHaveLength(2);
   f.advance(3_600_000);
   void f.read().catch(() => undefined);
-  await new Promise(resolve => setTimeout(resolve, 0));
+  await until(() => f.calls.length === 3);
   expect(f.calls).toHaveLength(3);
 });
 
@@ -431,7 +437,7 @@ test("a terminal opener cannot join a pending live snapshot", async () => {
 
 /* ── Continuations ── */
 
-test("a provider's continuation leaves sealed, comes back whole, and serves its own task and process only", async () => {
+test("a provider's continuation leaves sealed, comes back whole, and serves its own task and installation only", async () => {
   const provider = JSON.stringify({ account: loginSecrets[1], token: loginSecrets[0], after: 7 });
   const asked = (over: Record<string, unknown> = {}, positions = sealedPositions()) => reader(async input => ({ entries: [said("1", "x")], before: input.before === null ? provider : input.before, scrub: value => value }), { pipeline: lane("claude-cloud", over), positions });
   const f = asked(), first = await f.read();
@@ -507,13 +513,214 @@ test("a read stops at the provider once every window that asked is gone, and fre
   const first = new AbortController(), second = new AbortController(), queued = new AbortController();
   const settle = () => new Promise(resolve => setTimeout(resolve, 0));
   const reads = [f.read({ signal: first.signal }), f.read({ signal: second.signal }), f.read({ before: "a", signal: second.signal }), f.read({ before: "b", signal: queued.signal })].map(refusal);
-  await settle();
+  await until(() => f.calls.length === 2);
   first.abort(); await settle();
   expect(f.calls[0]!.signal.aborted).toBe(false);
   queued.abort(); second.abort();
   await Promise.all(reads);
   expect(f.calls.map(call => call.signal.aborted)).toEqual([true, true]);
   void f.read().catch(() => undefined); void f.read({ before: "c" }).catch(() => undefined);
-  await settle();
+  await until(() => f.calls.length === 4);
   expect(f.calls).toHaveLength(4);
+});
+
+/* ── What this machine keeps ── */
+
+const WHO = "a".repeat(64), SOMEBODY_ELSE = "b".repeat(64);
+/** A session of numbered steps, a folder that outlives its readers, and everything a case may take away. */
+function kept(runtime: CloudRuntime = "claude-cloud") {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cloud-kept-")), folder = path.join(root, "cloud-conversations");
+  const f = { last: 0, silent: false, down: null as Error | null, expired: null as { positions: string; error: Error } | null, newest: null as Error | null, who: WHO as string | undefined, present: { state: "somebody", who: WHO } as CloudSignIn, standing: { kind: "present", account: account() } as AccountStanding, usable: true,
+    pipeline: lane(runtime, { claudeSubmission: { nonce: "n" } }), calls: [] as CloudTranscriptInput[], open: null as string | null, clock: 1_000_000 };
+  const row = (n: number) => runtime === "claude-cloud" ? said(String(n), `step ${n}`) : entry(String(n), { type: "commandExecution", id: String(n), command: `step ${n}`, status: f.open === String(n) ? "inProgress" : "completed" });
+  const viewer = (over: { signedIn?: null } = {}) => {
+    const call = createCloudTranscriptReader({ pipeline: () => f.pipeline, account: () => f.usable ? account() : null, standing: () => f.standing, now: () => f.clock, positions: sealedPositions(Buffer.alloc(32, 7)), store: createCloudTranscriptStore({ directory: () => folder, owns: () => true, now: () => f.clock }),
+      client: () => ({ ...(over.signedIn === null ? {} : { signedIn: async () => f.present }), readTranscript: async (input: CloudTranscriptInput) => {
+        f.calls.push(input);
+        if (f.silent) await new Promise((_resolve, reject) => { input.signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true }); });
+        if (f.down) throw f.down;
+        if (input.before !== null && input.before === f.expired?.positions) throw f.expired.error;
+        if (input.before === null && f.newest) throw f.newest;
+        const end = input.before === null ? f.last : Number(input.before.slice(1)), begin = Math.max(1, end - input.limit + 1);
+        return { entries: Array.from({ length: end - begin + 1 }, (_, index) => row(end - index)), before: begin > 1 ? `c${begin - 1}` : null, scrub: (value: string) => value, ...(f.who ? { who: f.who } : {}) };
+      } }) as unknown as CloudStageClient });
+    return (over: Partial<Parameters<typeof call>[0]> = {}) => call({ pipelineId: "lane-1", stageId: "build", attempt: 1, before: null, limit: 20, signal: new AbortController().signal, ...over });
+  };
+  return Object.assign(f, { viewer, folder, close: () => fs.rmSync(root, { recursive: true, force: true }) });
+}
+const ids = (reply: { steps: CloudTranscriptStep[] }) => reply.steps.map(step => Number(step.id));
+const span = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, index) => from + index);
+
+test("an opened conversation is answered from this machine at once, and further back without the provider while nothing is missing", async () => {
+  const f = kept(); f.last = 50;
+  try {
+    const first = f.viewer();
+    expect((await first({ first: true })).stored).toBeUndefined();
+    await first({ before: (await first({ first: true })).before });
+    const asked = f.calls.length, next = f.viewer(), opened = await next({ first: true });
+    expect({ ids: ids(opened), live: opened.live, stored: opened.stored }).toEqual({ ids: span(31, 50), live: true, stored: { at: 1_000_000 } });
+    expect(ids(await next({ before: opened.before }))).toEqual(span(11, 30));
+    expect(f.calls).toHaveLength(asked);
+    // The refresh of a running stage always asks.
+    expect((await next()).stored).toBeUndefined();
+    expect(f.calls).toHaveLength(asked + 1);
+  } finally { f.close(); }
+});
+
+test("a gap is read when the provider answers, and stepped over with a word when it does not", async () => {
+  const f = kept(); f.last = 10;
+  try {
+    const read = f.viewer();
+    await read(); f.last = 100; await read();
+    const opened = await f.viewer()({ first: true });
+    expect(ids(opened)).toEqual(span(81, 100));
+    for (const down of [new HostedCloudError("x", "unavailable"), new HostedSignedOut("Claude Cloud"), new HostedRateLimit("x", "unavailable", 1)]) {
+      f.down = down; f.clock += 60_000;
+      const over = await f.viewer()({ before: opened.before });
+      expect({ ids: ids(over), gap: over.gap, before: over.before }).toEqual({ ids: span(1, 10), gap: true, before: null });
+    }
+    f.down = null; f.clock += 60_000;
+    const healed = await f.viewer()({ before: opened.before });
+    expect({ ids: ids(healed), gap: healed.gap }).toEqual({ ids: span(61, 80), gap: undefined });
+    // At the oldest step there is nothing beyond to step to, so the refusal is said.
+    f.last = 200;
+    const other = kept(); other.last = 90;
+    try { const alone = await other.viewer()(); other.down = new HostedCloudError("x", "unavailable"); expect((await refusal(other.viewer()({ before: alone.before }))).code).toBe("unavailable"); } finally { other.close(); }
+  } finally { f.close(); }
+});
+
+test("a command kept as running is asked for again on the way back, and stands as it is when nobody answers", async () => {
+  const f = kept("codex-cloud"); f.last = 40; f.open = "15";
+  try {
+    const read = f.viewer(), opened = await read({ first: true });
+    await read({ before: opened.before });
+    f.open = null;
+    const again = await f.viewer()({ before: opened.before });
+    expect(again.steps.some(step => step.open)).toBe(false);
+    f.open = "15"; f.down = new HostedCloudError("x", "unavailable");
+    expect(ids(await f.viewer()({ before: opened.before }))).toEqual(span(1, 20));
+  } finally { f.close(); }
+});
+
+test.each([
+  ["the same person", { state: "somebody", who: WHO }, "shown"],
+  ["nobody signed in", { state: "nobody" }, "shown"],
+  ["somebody else", { state: "somebody", who: SOMEBODY_ELSE }, "login_changed"],
+  ["a sign-in that names no user", { state: "somebody", who: null }, "login_changed"],
+  ["a sign-in that cannot be read", { state: "unknown" }, "unavailable"],
+] as const)("kept steps and %s", async (_name, present, outcome) => {
+  const f = kept(); f.last = 50;
+  try {
+    const opened = await f.viewer()();
+    f.present = present; f.down = new HostedCloudError("x", "unavailable");
+    const asked = f.calls.length;
+    for (const over of [{ first: true }, { before: opened.before }]) {
+      const said = await f.viewer()(over).then(reply => reply.stored || reply.gap ? "shown" : "live", (error: CloudTranscriptRefusal) => error.code);
+      // The first page is all that is kept, so further back only the provider could answer.
+      expect(said).toBe("first" in over || outcome === "login_changed" ? outcome : "unavailable");
+    }
+    if (outcome === "login_changed") expect(f.calls).toHaveLength(asked);
+  } finally { f.close(); }
+});
+
+test("kept steps of an account the project may not use are refused, and those of a removed account are shown", async () => {
+  const f = kept(); f.last = 5;
+  try {
+    await f.viewer()();
+    f.usable = false;
+    f.standing = { kind: "forbidden" };
+    expect((await refusal(f.viewer()({ first: true }))).code).toBe("account_unavailable");
+    f.standing = { kind: "removed" };
+    expect(ids(await f.viewer({ signedIn: null })({ first: true }))).toEqual(span(1, 5));
+    expect((await refusal(f.viewer()())).code).toBe("account_unavailable");
+    expect(f.calls).toHaveLength(1);
+  } finally { f.close(); }
+});
+
+test("a session that is gone, a signed-out account and a silent provider are three different refusals", async () => {
+  const ended = lane("claude-cloud", { phase: "completed", claudeSubmission: { nonce: "n" } }, { state: "passed", completedAt: AT }), code = async (error: Error, pipeline?: Pipeline) => (await refusal(reader(async () => { throw error; }, { pipeline }).read())).code;
+  expect(await code(new HostedSessionGone("x", "invalid"), ended)).toBe("session_gone");
+  // While the engine still watches it, one such answer proves nothing.
+  expect(await code(new HostedSessionGone("x", "invalid"))).toBe("unavailable");
+  expect(await code(new HostedSignedOut("Claude Cloud"))).toBe("account_unavailable");
+  expect(await code(new HostedCloudError("Claude Cloud login was refused", "account-limit"))).toBe("account_unavailable");
+  expect(await code(new HostedCloudError("x", "cloud-limit"))).toBe("unavailable");
+});
+
+test("once the provider names another sender, nothing kept under the first sign-in is left and it is not let in again", async () => {
+  const f = kept(); f.last = 5;
+  try {
+    await f.viewer()();
+    f.down = new HostedLoginChanged("Claude Cloud", SOMEBODY_ELSE);
+    expect((await refusal(f.viewer()())).code).toBe("login_changed");
+    const files = fs.readdirSync(f.folder).map(name => fs.readFileSync(path.join(f.folder, name), "utf8"));
+    expect([files.length, files.join("").includes("step 1")]).toEqual([1, false]);
+    f.down = null;
+    await f.viewer()({ first: true }).catch(() => undefined);
+    expect(f.calls.at(-1)!.provenBy).toBe(SOMEBODY_ELSE);
+  } finally { f.close(); }
+});
+
+test("a finished Codex stage opens on its kept steps when the provider never answers, and somebody else is still refused", async () => {
+  const f = kept("codex-cloud"); f.last = 50;
+  f.pipeline = lane("codex-cloud", { phase: "completed" }, { state: "passed", completedAt: AT });
+  try {
+    const live = await f.viewer()(), asked = f.calls.length;
+    await f.viewer()({ before: live.before });
+    f.silent = true;
+    const opened = await f.viewer()({ first: true });
+    expect({ ids: ids(opened), stored: opened.stored, live: opened.live, asked: f.calls.length - asked, stopped: f.calls.at(-1)!.signal.aborted }).toEqual({ ids: span(31, 50), stored: { at: 1_000_000 }, live: false, asked: 2, stopped: true });
+    expect(ids(await f.viewer()({ before: opened.before }))).toEqual(span(11, 30));
+    f.present = { state: "somebody", who: SOMEBODY_ELSE };
+    expect((await refusal(f.viewer()({ first: true }))).code).toBe("login_changed");
+  } finally { f.close(); }
+}, 30_000);
+
+test("a file holds only what the window shows: no secret, no login and no continuation of the provider's", async () => {
+  const f = kept(); f.last = 1;
+  try {
+    const secrets = [planted.provider, planted.forge, planted.basic, ...loginSecrets], cursor = JSON.stringify({ after: loginSecrets[0] });
+    const read = createCloudTranscriptReader({ pipeline: () => f.pipeline, account: () => account(), now: () => 1, positions: sealedPositions(Buffer.alloc(32, 7)), store: createCloudTranscriptStore({ directory: () => f.folder, owns: () => true }),
+      client: () => ({ readTranscript: async () => ({ entries: [said("1", `The value is ${[planted.provider, planted.forge, ...loginSecrets].join(" and ")}, ${[FIELD.password, planted.provider].join("=")}, Authorization: Basic ${planted.basic}`)], before: cursor, who: WHO, scrub: (value: string) => withoutSecrets(value, loginSecrets) }) }) as unknown as CloudStageClient });
+    const reply = await read({ pipelineId: "lane-1", stageId: "build", attempt: 1, before: null, limit: 20, signal: new AbortController().signal });
+    const name = fs.readdirSync(f.folder)[0]!, bytes = fs.readFileSync(path.join(f.folder, name), "utf8");
+    expect(JSON.parse(bytes.split("\n")[1]!).step).toEqual(reply.steps[0]!);
+    for (const secret of [...secrets, "lane-1", "account-a", "home-a"]) for (const form of [secret, Buffer.from(secret).toString("base64").slice(0, -4)]) expect(`${name}\n${bytes}`).not.toContain(form);
+    expect(name).toBe(cloudConversationFile({ pipeline: "lane-1", stage: "build", attempt: 1, task: "cse_fixture0001", thread: "cse_fixture0001", turn: "turn" }));
+  } finally { f.close(); }
+});
+
+test.each([
+  ["refused", new HostedCloudError("x", "invalid"), "passed"],
+  ["said to be gone", new HostedSessionGone("x", "invalid"), "passed"],
+  ["refused in a running stage", new HostedCloudError("x", "invalid"), "running"],
+] as const)("a kept position the provider no longer takes is walked around from the newest step: %s", async (_name, error, state) => {
+  const f = kept(); f.last = 300;
+  if (state === "passed") f.pipeline = lane("claude-cloud", { phase: "completed", claudeSubmission: { nonce: "n" } }, { state, completedAt: AT });
+  try {
+    await f.viewer()({ limit: 100 });
+    f.expired = { positions: "c200", error };
+    const read = f.viewer(), opened = await read({ first: true, limit: 100 }), seen = ids(opened);
+    f.calls.length = 0;
+    for (let before = opened.before; before !== null;) { const page = await read({ before, limit: 100 }); expect(page.gap).toBeUndefined(); seen.unshift(...ids(page)); before = page.before; }
+    expect(seen).toEqual(span(1, 300));
+    // The refused position once, and one page of the newest steps that reaches past it.
+    expect(f.calls.map(({ before, limit }) => [before, limit])).toEqual([["c200", 100], [null, 500]]);
+    // It is healed for every later opening, without the provider.
+    f.down = new HostedCloudError("x", "unavailable");
+    expect(ids(await f.viewer()({ before: opened.before, limit: 100 }))).toEqual(span(101, 200));
+  } finally { f.close(); }
+});
+
+test("an outage is not taken for a refused position, and somebody else is not let in by the walk", async () => {
+  const f = kept(); f.last = 300;
+  try {
+    const opened = await f.viewer()({ limit: 100 });
+    f.down = new HostedCloudError("x", "unavailable"); f.calls.length = 0;
+    expect((await refusal(f.viewer()({ before: opened.before, limit: 100 }))).code).toBe("unavailable");
+    expect(f.calls).toHaveLength(1);
+    f.down = null; f.expired = { positions: "c200", error: new HostedCloudError("x", "invalid") };
+    f.newest = new HostedLoginChanged("Claude Cloud");
+    expect((await refusal(f.viewer()({ before: opened.before, limit: 100 }))).code).toBe("login_changed");
+  } finally { f.close(); }
 });

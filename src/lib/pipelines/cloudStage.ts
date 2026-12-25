@@ -68,6 +68,13 @@ export function cloudTurnRunning(pipeline: { closedAt?: string | null }, attempt
   return cloud?.phase === "polling" && !pipeline.closedAt && !attempt.historical && !attempt.completedAt
     && !cloud.save?.completed && (cloud.observed?.state ?? "pending") === "pending";
 }
+/** What the record knows of how the remote turn ended. The stage's own state is
+ * no answer: the engine also fails an attempt after its turn completed (a moved
+ * head, a refused diff), and stops watching a task that may still be running. */
+export function cloudTurnEnd(cloud: CloudStageAttempt): "completed" | "failed" | "unknown" {
+  if (cloud.observed?.state === "completed" || cloud.phase === "completed" || cloud.result || cloud.patch || cloud.save?.completed) return "completed";
+  return cloud.failureConfirmed || cloud.observed?.state === "failed" ? "failed" : "unknown";
+}
 /** Shared result projection, including durable records written before fallback was refused. */
 export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: PipelineStageAttempt | null | undefined) {
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"
@@ -208,6 +215,8 @@ export type CloudTranscriptInput = CloudTaskAccess & {
   environmentPrincipal?: string;
   /** Claude's own journal: the submitting user, and the tokens its framing left in the session's text. */
   claudeSubmission?: Pick<ClaudeSubmission, "nonce" | "login">;
+  /** Digest of the sign-in this installation already read the attempt under: proof enough when nothing else names the submitter. */
+  provenBy?: string;
   before: string | null;
   limit: number;
 };
@@ -216,9 +225,14 @@ export type CloudTranscriptPage = {
   /** Newest first, as the provider lists them. */
   entries: CloudTranscriptEntry[];
   before: string | null;
+  /** Digest of the sign-in this page was read under, shown to be the submitter's. Without it nothing is kept. */
+  who?: string;
   /** Removes this login's token, organization and account ids; the values stay in the transport. */
   scrub: (text: string) => string;
 };
+
+/** Who an account is signed in as, as far as this machine knows. `who` compares with a page's; null when the sign-in names no user. */
+export type CloudSignIn = { state: "nobody" | "unknown" } | { state: "somebody"; who: string | null };
 
 /** A transport owns authenticated, abortable I/O and removes credentials from
  * every returned value/error. Hosted permissions are danger-full-access and
@@ -243,6 +257,8 @@ export interface CloudStageClient {
   /** One page of the session's steps, for a person who has its window open.
    * It never resumes, steers or runs anything in the session. */
   readTranscript?(input: CloudTranscriptInput): Promise<CloudTranscriptPage>;
+  /** Asks no provider: kept steps are shown by it while the provider is out of reach. */
+  signedIn?(input: { account: AccountContext; signal: AbortSignal }): Promise<CloudSignIn>;
 }
 
 export function validCloudThreadReference(value: unknown): value is CloudThreadReference {

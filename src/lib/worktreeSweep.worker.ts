@@ -4,6 +4,7 @@ import { runAttemptTempSweep } from "./runtime/attemptTempProduction";
 import { runApprovedAttemptTempSweep } from "./runtime/attemptTempApproved";
 import { runTemporaryDataSweep } from "./runtime/temporaryDataProduction";
 import { runStructuredHostEventRetention } from "./runtime/structuredHostEventRetention";
+import { runCloudTranscriptRetention } from "./pipelines/cloudTranscriptStore";
 import { pruneDockerCache } from "./dockerCacheRetention";
 import { pruneToolCaches } from "./toolCacheRetention";
 import { retainStorage, type StorageRetentionReport } from "./maintenance/storageRetention";
@@ -152,6 +153,9 @@ async function runSweep(request: Exclude<SweepRequest, { kind: "disk-pressure" |
     try { runStructuredHostEventRetention(statePath("structured-host-events"), mode,
       Math.min(request.deadline - 25000, Date.now() + 3000), directories => scanProcesses("/proc", directories)); }
     catch (error) { console.error("[event journal retention] skipped", error instanceof Error ? error.message : String(error)); }
+    // The kept steps of cloud conversations have no other owner that deletes them.
+    try { runCloudTranscriptRetention(statePath("cloud-conversations"), mode, Math.min(request.deadline - 25000, Date.now() + 3000)); }
+    catch (error) { console.error("[cloud conversations] retention skipped", error instanceof Error ? error.message : String(error)); }
     const report = await runTemporaryDataSweep({ scan: directories => scanProcesses("/proc", directories) }, process.env, request.deadline - 1000);
     // Entries put back for an unreadable process show in this pass's
     // deferrals, which keep the next pass within its interval.

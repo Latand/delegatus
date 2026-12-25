@@ -891,7 +891,7 @@ export function LogFeed({ file, showSvc, lineFilter, onStatus, paused, follow, s
      Supplied lines have no such second visit: their session goes with the
      mount, and the pool keeps its places for transcripts of this machine. */
   const pooled = !suppliedTail;
-  const sessionKey = file && tailPath ? [tailPath, file.engine, file.fmt, showSvc ? "1" : "0", lf, locale].join("\u0000") : null;
+  const sessionKey = file && tailPath ? [tailPath, file.engine, file.fmt, showSvc ? "1" : "0", lf, locale, ...(tail.wording ? [tail.wording] : [])].join("\u0000") : null;
   const session: FeedSession | null = useMemo(
     () => (file && sessionKey
       ? (pooled ? takeFeedSession(sessionKey) : null) ?? createFeedSession({ engine: file.engine, fmt: file.fmt, showSvc, lineFilter: lf })

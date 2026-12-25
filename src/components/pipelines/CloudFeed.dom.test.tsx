@@ -131,7 +131,7 @@ test("a running stage draws the provider's steps as a read-only conversation and
   expect([...new Set(all("[data-feed-kind='answer'] a").map((node) => node.getAttribute("href")))]).toEqual(["https://example.com/docs"]);
   // No log, authorship, runtime session or file of this machine is looked up.
   expect(requests.filter((url) => !["/api/runtime/snapshot?view=summary", "/api/tts/backend", "/api/orchestrator/seat?scope=all"].includes(url)))
-    .toEqual(["/api/pipelines/lane-1/transcript?stageId=build&attempt=1&limit=100"]);
+    .toEqual(["/api/pipelines/lane-1/transcript?stageId=build&attempt=1&limit=100&first=1"]);
 });
 
 const states: [string, "claude-cloud" | "codex-cloud", string, () => Response, string | null, string | null][] = [
@@ -179,11 +179,16 @@ for (const lang of ["en", "uk"] as Locale[]) for (const small of [false, true]) 
   await pass(5_000);
   expect(notice()!.textContent).toStartWith(translate(lang, key, { provider: cloudName(lang, "claude-cloud"), time: "@", next: "@" }).split("@")[0]!);
   expect(live()).toEqual([0, false]);
+  // Somebody else is signed in: nothing of what the first one read stays on screen.
+  if (status === 409) {
+    expect(all("[data-tool-row], [data-feed-key]")).toHaveLength(0);
+    expect(dom.document.body.textContent).not.toContain("Next I run its test.");
+    return;
+  }
   // The step stays, and says what was known of it.
   expect(all("[data-tool-row]")).toHaveLength(1);
   expect(q("[data-tool-row]")!.textContent).toContain(translate(lang, "feed.wasRunning"));
   expect(q("[data-tool-row]")!.querySelector(".sr-only")).toBeNull();
-  if (status === 409) return;
   answer = newest;
   await pass(61_000, 500);
   expect(notice()).toBeNull();
@@ -389,8 +394,8 @@ for (const lang of ["en", "uk"] as Locale[]) test.each([
   await mount(<Placed pipeline={lane("claude-cloud", "passed")} />);
   if (!notice()) { click(earlier()!); await settle(); }
   expect(notice()!.textContent).toStartWith(translate(lang, key as "cloudConversation.olderLate", { provider: cloudName(lang, "claude-cloud"), next: "@" }).split("@")[0]!);
-  // The steps already here stay, and asking again before the time changes nothing.
-  expect(all("[data-feed-kind='answer']")).toHaveLength(1);
+  // The steps already here stay unless somebody else is signed in, and asking again before the time changes nothing.
+  expect(all("[data-feed-kind='answer']")).toHaveLength(status === 409 ? 0 : 1);
   const asked = () => requests.filter((url) => url.includes("before=")).length;
   expect(asked()).toBe(1);
   const again = earlier();
@@ -467,13 +472,15 @@ for (const lang of ["en", "uk"] as Locale[]) for (const runtime of ["claude-clou
   const entry = runtime === "claude-cloud"
     ? claudeTranscriptStep({ id: "1", at: AT, endedAt: null, payload: { type: "user", message: { role: "user", content: sent } } }, clean)
     : codexTranscriptStep({ id: "1", at: AT, endedAt: null, payload: { type: "userMessage", content: [{ type: "text", text: sent }] } }, clean);
-  const whats = ["missed", "newer", "older", "large", "unsettled"] as const;
+  const whats = ["missed", "newer", "older", "large", "unsettled", "stored", "partial"] as const;
   answer = reply([entry, ...whats.flatMap((what, index): CloudTranscriptStep[] => [
-    { id: `gap-${what}`, kind: "step", lines: [gapLine(runtime, lang, what)] }, said(runtime, `a${index}`, `Answer ${index}.`)])], false);
+    { id: `gap-${what}`, kind: "step", lines: [gapLine(lang, what)] }, said(runtime, `a${index}`, `Answer ${index}.`)])], false);
   await mount(<Placed pipeline={lane(runtime, "passed")} />);
   const rows = all("[data-notice='system']").map((row) => row.textContent ?? "");
-  expect(rows).toHaveLength(whats.length + 1);
-  for (const [index, words] of [sent, ...whats.map((what) => translate(lang, `cloudConversation.gap.${what}`))].entries()) expect(rows[index]).toContain(words);
+  expect(rows).toHaveLength(1);
+  expect(rows[0]).toContain(sent);
+  // A marker stands open in the line, in the reader's words, and is not folded away with the system rows.
+  expect(all("[data-notice='note']").map((row) => row.textContent)).toEqual(whats.map((what) => translate(lang, `cloudConversation.gap.${what}`)));
 });
 
 test("a window that let the newest steps go claims nothing about now, though the call's result was cut off", async () => {
@@ -501,4 +508,212 @@ test("a window that let the newest steps go claims nothing about now, though the
   expect(all("[data-turn-status]")).toHaveLength(0);
   expect(all("[data-log-feed-scroller] [data-tone='live'], [data-log-feed-scroller] [data-tone='running']")).toHaveLength(0);
   expect(told()).toEqual({ lastStepAt: newestStepAt, stale: true });
+});
+
+/* ── Steps kept on this machine: one line in every state ── */
+
+const EARLIER = Date.parse(AT) - 26 * 3_600_000;
+const stored = (runtime: "claude-cloud" | "codex-cloud", over: Record<string, unknown> = {}) => Response.json({ steps: [said(runtime, "2", "Reading the brief.")], before: null, live: true, stored: { at: EARLIER, ...over } });
+const refusedWith = (code: string, status = 503) => Response.json({ code }, { status });
+for (const lang of ["en", "uk"] as const) for (const runtime of ["claude-cloud", "codex-cloud"] as const) test(`what the line says of kept steps, and that they are not drawn as live (${lang}, ${runtime})`, async () => {
+  const provider = cloudName(lang, runtime), cases: [string, string, () => Response, (() => Response | Promise<Response>) | null, string, string[]][] = [
+    ["whole", "passed", () => stored(runtime, { whole: true }), null, "stored", [lang === "en" ? `Kept on this machine. Read from ${provider}:` : `Збережено на цій машині. ${provider} востаннє віддала кроки:`]],
+    ["cut", "passed", () => stored(runtime, { whole: true, cut: true }), null, "stored", [lang === "en" ? "without the earliest steps" : "без найперших кроків"]],
+    ["asking", "running", () => stored(runtime), () => new Promise<Response>(() => {}), "asking", [lang === "en" ? `Asking ${provider} for newer ones.` : `${provider} ще не відповіла на запит про новіші.`]],
+    ["silent", "running", () => stored(runtime), () => refusedWith("unavailable"), "late", [lang === "en" ? "did not answer" : "не відповідає"]],
+    ["slow", "running", () => stored(runtime), () => refusedWith("rate_limited", 429), "rate_limited", [lang === "en" ? "slow down" : "зачекати"]],
+    ["signed out", "running", () => stored(runtime), () => refusedWith("account_unavailable"), "account", [lang === "en" ? "signed out or cannot be used here now. The last steps are from" : "вийшов або зараз недоступний. Останні кроки станом на"]],
+    ["signed out, nothing kept", "running", () => refusedWith("account_unavailable"), null, "account", [lang === "en" ? "Sign it in to read the steps." : "Увійдіть у нього, щоб прочитати кроки."]],
+    ["gone", "passed", () => stored(runtime), () => refusedWith("session_gone", 410), "session_gone", [lang === "en" ? `${provider} no longer has this session. The last steps are from` : `${provider} більше не має цієї сесії. Останні кроки станом на`]],
+    ["gone, nothing kept", "passed", () => refusedWith("session_gone", 410), null, "session_gone", [lang === "en" ? "none of its steps were kept here" : "її кроків тут не збережено"]],
+    ["no proof", "running", () => refusedWith("submitter_unknown", 409), null, "submitter_unknown", [lang === "en" ? "open the cloud task from the “…” menu" : "відкрийте хмарну задачу з меню «…»"]],
+  ];
+  setLocale(lang);
+  for (const [name, state, first, then, kind, words] of cases) {
+    answer = url => url.includes("first=1") || !then ? first() : then();
+    const root = await mount(<Placed pipeline={lane(runtime, state)} />);
+    // A moment passes before anything is said of a provider that has not answered yet.
+    if (name === "asking") { expect(notice()).toBeNull(); await pass(1_500, 100); }
+    expect([name, all("[data-feed-notice]").length, notice()?.dataset.feedNotice]).toEqual([name, 1, kind]);
+    for (const part of words) expect(notice()!.textContent).toContain(part);
+    // Not today's, so the day is said too.
+    if (first().ok) { expect([name, notice()!.textContent!.includes(lang === "en" ? "31 Oct" : "31 жовт")]).toEqual([name, true]); expect(feed().textContent).toContain("Reading the brief."); }
+    // Kept steps of a stage that runs say nothing of what it does now: no pill and no activity strip.
+    if (state === "running") expect([name, all("[data-live-point]").length, all("[data-turn-status]").length]).toEqual([name, 0, 0]);
+    act(() => root.unmount()); mounted.splice(mounted.indexOf(root), 1); dom.document.body.replaceChildren();
+  }
+});
+
+test("a provider that answers takes the line about kept steps away", async () => {
+  answer = url => url.includes("first=1") ? stored("claude-cloud") : Response.json({ steps: [prose("2", "Reading the brief."), prose("3", "Now the test.")], before: null, live: true });
+  await mount(<Placed pipeline={lane()} />);
+  expect(notice()).toBeNull();
+  expect(feed().textContent!.split("Reading the brief.")).toHaveLength(2);
+  expect(feed().textContent).toContain("Now the test.");
+  expect(all("[data-live-point]")).toHaveLength(1);
+});
+
+/* ── Where kept steps meet what the window says about now ── */
+
+/** What the pane's header is told, beside the pane. */
+function ToldBeside() { const read = useCloudRead("cloud:lane-1:build:1"); return <output data-told="">{JSON.stringify(read)}</output>; }
+const headerTold = () => JSON.parse(q("[data-told]")!.textContent!) as { lastStepAt: number; stale: boolean };
+/** Whether anything says something happens now: the point at the end of the line, and a dot in a running colour. */
+const liveClaims = () => [all("[data-live-point]").length, all("[data-turn-status]").length, all("[data-log-feed-scroller] [data-tone='live'], [data-log-feed-scroller] [data-tone='running']").length > 0];
+const keptPage = (steps: CloudTranscriptStep[], before: string | null = null) => Response.json({ steps, before, live: true, stored: { at: EARLIER } });
+/** The start of a line, up to its first parameter: the clock in the rest is the reader's. */
+const startOf = (lang: Locale, key: string) => translate(lang, key as "cloudConversation.asking", { provider: cloudName(lang, "claude-cloud"), time: "@", next: "@" }).split("@")[0]!;
+
+for (const lang of ["en", "uk"] as const) for (const small of [false, true]) test.each(["is silent", "has not answered"] as const)(`kept steps that are not whole, with the newest let go, say one line and claim nothing about now while the provider %s (${lang}, ${small ? "phone" : "desktop"})`, async (provider) => {
+  setLocale(lang); phone = small;
+  /* Heavy records the feed draws small: two older pages push the newest result out of the window. */
+  const pad = "x".repeat(3 * 1024 * 1024);
+  const heavy = (id: string, text: string) => claude(id, { type: "assistant", pad, message: { role: "assistant", content: [{ type: "text", text }] } });
+  const result = claude("4", { timestamp: "2026-11-01T17:25:00.000Z", type: "user", pad, message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "ok" }] } });
+  const newest = held();
+  answer = (url) => {
+    const query = new URL(url, "http://localhost").searchParams, before = query.get("before");
+    if (before === "b2") return keptPage([heavy("2", "Second.")], "b1");
+    if (before === "b1") return keptPage([heavy("1", "First.")]);
+    if (query.get("first")) return keptPage([command, result], "b2");
+    return provider === "is silent" ? refusedWith("unavailable") : newest.answered.then(response => response.clone());
+  };
+  await mount(<><Placed pipeline={lane()} /><ToldBeside /></>);
+  await pass(1_500, 100);
+  const [kind, key] = provider === "is silent" ? ["late", "cloudConversation.late"] : ["asking", "cloudConversation.asking"];
+  const newestStepAt = headerTold().lastStepAt;
+  await act(async () => { feed().dispatchEvent(new dom.WheelEvent("wheel", { deltaY: -100, bubbles: true }) as unknown as Event); });
+  for (let page = 0; page < 2; page++) { click(earlier()!); await settle(); }
+  expect(feed().textContent).toContain(translate(lang, "cloudConversation.gap.newer"));
+  expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual([kind]);
+  expect(notice()!.textContent).toStartWith(startOf(lang, key));
+  expect(liveClaims()).toEqual([0, 0, false]);
+  expect(q("[data-tool-row]")!.textContent).toContain(translate(lang, "feed.wasRunning"));
+  expect(headerTold()).toEqual({ lastStepAt: newestStepAt, stale: true });
+  if (provider === "is silent") return;
+  // The answer takes the line about the kept steps away; the newest are still let go, so nothing reads as live.
+  await act(async () => { newest.release(Response.json({ steps: [command, result], before: "b2", live: true })); await drain(); });
+  await settle();
+  expect(notice()).toBeNull();
+  expect(feed().textContent).toContain(translate(lang, "cloudConversation.gap.newer"));
+  expect(liveClaims()).toEqual([0, 0, false]);
+  expect(headerTold()).toEqual({ lastStepAt: newestStepAt, stale: true });
+});
+
+const refusals = [
+  ["login_changed", 409, "running", "cloudConversation.loginChanged"],
+  ["submitter_unknown", 409, "running", "cloudConversation.submitterUnknown"],
+  ["session_gone", 410, "passed", "cloudConversation.gone"],
+] as const;
+for (const lang of ["en", "uk"] as const) for (const small of [false, true]) test.each(refusals)(`a refused read over kept steps leaves one line and nothing live: %s (${lang}, ${small ? "phone" : "desktop"})`, async (code, status, state, key) => {
+  setLocale(lang); phone = small;
+  const newest = held();
+  answer = (url) => url.includes("first=1") ? keptPage([input, prose("2", "Next I run its test."), command]) : newest.answered;
+  await mount(<><Placed pipeline={lane("claude-cloud", state)} /><ToldBeside /></>);
+  await pass(1_500, 100);
+  expect(notice()!.dataset.feedNotice).toBe("asking");
+  await act(async () => { newest.release(refusedWith(code, status)); await drain(); });
+  await settle();
+  expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual([code]);
+  expect(notice()!.textContent).toStartWith(startOf(lang, key));
+  expect(liveClaims()).toEqual([0, 0, false]);
+  if (code === "session_gone") {
+    expect(feed().textContent).toContain("Next I run its test.");
+    // In a turn that ended, the result of a step with no end is unknown.
+    expect(q("[data-tool-row]")!.textContent).not.toContain(translate(lang, "feed.wasRunning"));
+  } else {
+    expect(feed().textContent).not.toContain("Next I run its test.");
+    expect(all("[data-tool-row], [data-feed-key]")).toHaveLength(0);
+  }
+  expect(headerTold().stale).toBe(true);
+  const asked = transcripts().length;
+  await pass(60_000, 1_000);
+  expect(transcripts()).toHaveLength(asked);
+});
+
+for (const lang of ["en", "uk"] as const) for (const small of [false, true]) test.each(["slow to answer", "silent once"] as const)(`a window goes from kept to live: the line leaves and the newest step runs again, with a provider %s (${lang}, ${small ? "phone" : "desktop"})`, async (provider) => {
+  setLocale(lang); phone = small;
+  const newest = held(), fresh = () => Response.json({ steps: [prose("2", "Next I run its test."), command, prose("4", "The test is under way.")], before: null, live: true });
+  let asked = 0;
+  answer = (url) => {
+    if (url.includes("first=1")) return keptPage([input, prose("2", "Next I run its test."), command]);
+    if (provider === "slow to answer") return newest.answered;
+    return ++asked === 1 ? refusedWith("unavailable") : fresh();
+  };
+  await mount(<><Placed pipeline={lane()} /><ToldBeside /></>);
+  expect(liveClaims()).toEqual([0, 0, false]);
+  expect(q("[data-tool-row]")!.textContent).toContain(translate(lang, "feed.wasRunning"));
+  expect(headerTold().stale).toBe(true);
+  if (provider === "slow to answer") {
+    expect(notice()).toBeNull();
+    await pass(1_500, 100);
+    expect(notice()!.textContent).toStartWith(startOf(lang, "cloudConversation.asking"));
+    await act(async () => { newest.release(fresh()); await drain(); });
+    await settle();
+  } else {
+    expect(notice()!.textContent).toStartWith(startOf(lang, "cloudConversation.late"));
+    await pass(11_000, 500);
+  }
+  expect(all("[data-feed-notice]")).toHaveLength(0);
+  expect(liveClaims()).toEqual([1, 1, true]);
+  expect(dom.document.body.textContent).not.toContain(translate(lang, "feed.wasRunning"));
+  for (const words of ["Next I run its test.", "The test is under way."]) expect(feed().textContent!.split(words)).toHaveLength(2);
+  expect(all("[data-tool-row]")).toHaveLength(1);
+  expect(headerTold().stale).toBe(false);
+});
+
+for (const [code, status] of [["login_changed", 409], ["submitter_unknown", 409], [null, 403]] as const) for (const refusedRead of ["the refresh", "the way back"] as const) test(`kept steps leave the screen when ${refusedRead} is refused, and no read under way brings them back (${code ?? status})`, async () => {
+  const other = held(), refusal = () => Response.json(code ? { code } : { error: "no access" }, { status });
+  let refuse = false;
+  answer = (url) => {
+    const query = new URL(url, "http://localhost").searchParams, back = query.has("before");
+    if (query.get("first") && !refuse) return keptPage([prose("2", "Next I run its test."), command], "older");
+    if (!refuse) return refusedWith("unavailable");
+    return back === (refusedRead === "the way back") ? refusal() : other.answered;
+  };
+  await mount(<><Placed pipeline={lane()} /><ToldBeside /></>);
+  expect(feed().textContent).toContain("Next I run its test.");
+  expect(all("[data-tool-row]")).toHaveLength(1);
+  refuse = true;
+  if (refusedRead === "the refresh") { click(earlier()!); await settle(); await pass(11_000, 500); }
+  else { await pass(11_000, 500); click(earlier()!); await settle(); }
+  const gone = () => {
+    expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual([code ?? "not_found"]);
+    expect(all("[data-feed-key], [data-tool-row]")).toHaveLength(0);
+    for (const words of ["Next I run its test.", "bun test", "An older answer."]) expect(dom.document.body.textContent).not.toContain(words);
+    expect(earlier()).toBeUndefined();
+  };
+  gone();
+  await act(async () => { other.release(Response.json({ steps: [prose("1", "An older answer."), prose("2", "Next I run its test."), command], before: null, live: true })); await drain(); });
+  await settle();
+  gone();
+  await pass(30_000, 1_000);
+  gone();
+  // Put away and opened again under the right sign-in, it is read anew.
+  answer = reply([prose("2", "Next I run its test."), command]);
+  await scrolledOut(true); await pass(2_000, 500); await scrolledOut(false); await pass(2_000, 500);
+  expect(notice()).toBeNull();
+  expect(feed().textContent!.split("Next I run its test.")).toHaveLength(2);
+});
+
+for (const lang of ["en", "uk"] as const) for (const order of ["before", "after"] as const) test(`a gap reached ${order} the session was found gone stays marked and promises nothing (${lang})`, async () => {
+  setLocale(lang);
+  let gone = order === "after";
+  answer = (url) => {
+    const query = new URL(url, "http://localhost").searchParams;
+    if (query.has("before")) return Response.json({ steps: [prose("1", "The first answer.")], before: null, live: false, gap: true, stored: { at: EARLIER } });
+    return query.get("first") ? keptPage([prose("9", "The last answer.")], "older") : gone ? refusedWith("session_gone", 410) : refusedWith("unavailable");
+  };
+  await mount(<Placed pipeline={lane()} />);
+  // A feed this short asks for its earlier steps by itself.
+  if (earlier()) { click(earlier()!); await settle(); }
+  const markers = () => all("[data-notice='note']").map(row => row.textContent);
+  if (order === "before") {
+    expect(markers()).toEqual([translate(lang, "cloudConversation.gap.stored")]);
+    gone = true;
+    await pass(11_000, 500);
+  }
+  expect(all("[data-feed-notice]").map(node => node.dataset.feedNotice)).toEqual(["session_gone"]);
+  expect(markers()).toEqual([translate(lang, "cloudConversation.gapGone.stored")]);
+  for (const words of ["The first answer.", "The last answer."]) expect(feed().textContent).toContain(words);
 });

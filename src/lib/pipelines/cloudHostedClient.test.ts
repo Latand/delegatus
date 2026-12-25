@@ -1,10 +1,14 @@
 import { expect, jest, spyOn, test } from "bun:test";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import type WebSocket from "ws";
-import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
-import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal } from "./cloudHostedErrors";
+import { signInMemory } from "./cloudSignIns";
+import { DIFF_CHUNK_BYTES, createHostedCloudStageClient, CloudSubmissionNotStartedError, CodexSignedOutError, CodexSignInUnnamedError, hostedCloudDependencies, hostedCloudPrincipal, type HostedCloudDependencies } from "./cloudHostedClient";
+import { HostedLoginChanged, HostedRateLimit, HostedReplyTooLarge, HostedRpcRefusal, HostedSignedOut, HostedSubmitterUnknown } from "./cloudHostedErrors";
 import { createCloudTranscriptReader } from "./cloudTranscript";
 import type { Pipeline } from "./types";
 import type { CloudTaskAccess, CloudStageClient } from "./cloudStage";
@@ -934,6 +938,9 @@ test.each(["failed", "interrupted"])("the diff of a %s turn is still exported fr
 
 /* ── The conversation window's read ── */
 
+/** Who the fixture's native sign-in names; an attempt records it when it is submitted. */
+const submitter = { environmentPrincipal: hostedCloudPrincipal({ token: "fixture-auth", account: "fixture-routing" }) };
+
 const transcriptItems = (turnId: string, count: number) => Array.from({ length: count }, (_, index) => ({ turnId, startedAtMs: 1_000 * (index + 1), completedAtMs: 1_000 * (index + 1) + 500, item: { type: "agentMessage", id: `item-${index + 1}`, text: `step ${index + 1}` } }));
 function transcriptThread(f: ReturnType<typeof fixture>, turns: { id: string; status?: string; items: ReturnType<typeof transcriptItems> }[]) {
   f.respond((frame, socket) => {
@@ -951,7 +958,7 @@ test.each(["inProgress", "completed", "failed"])("a transcript of a turn that is
   const seen: string[] = [];
   let before: string | null = null;
   do {
-    const page = await f.client.readTranscript!({ ...f.access, before, limit: 3 });
+    const page = await f.client.readTranscript!({ ...f.access, ...submitter, before, limit: 3 });
     seen.push(...page.entries.map(entry => entry.id)); before = page.before;
   } while (before);
   expect(seen).toEqual([5, 4, 3, 2, 1].map(n => `${turn.id}:item-${n}`).concat(["turn-part-1:item-2", "turn-part-1:item-1"]));
@@ -964,8 +971,9 @@ test.each(["inProgress", "completed", "failed"])("a transcript of a turn that is
 test("a transcript entry carries the item's own times, and a page never asks for more than 100", async () => {
   const f = fixture();
   transcriptThread(f, [{ id: turn.id, items: transcriptItems(turn.id, 1) }]);
-  const page = await f.client.readTranscript!({ ...f.access, before: null, limit: 500 });
+  const page = await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 500 });
   expect(page.entries).toEqual([{ id: `${turn.id}:item-1`, at: "1970-01-01T00:00:01.000Z", endedAt: "1970-01-01T00:00:01.500Z", payload: { type: "agentMessage", id: "item-1", text: "step 1" } }]);
+  expect(page.who).toBe(submitter.environmentPrincipal);
   expect(f.frames.find(frame => frame.method === "thread/items/list")!.params).toMatchObject({ limit: 100, sortDirection: "desc", turnId: turn.id });
   expect(page.scrub("fixture-auth fixture-routing kept")).toBe("[redacted] [redacted] kept");
 });
@@ -973,20 +981,20 @@ test("a transcript entry carries the item's own times, and a page never asks for
 test("a running turn that lists nothing answers an empty page", async () => {
   const f = fixture();
   transcriptThread(f, [{ id: turn.id, status: "inProgress", items: [] }]);
-  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 100 })).toMatchObject({ entries: [], before: null });
+  expect(await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 100 })).toMatchObject({ entries: [], before: null });
 });
 
 test("a transcript under another sign-in is refused before the thread is read", async () => {
   const f = fixture();
   await expect(f.client.readTranscript!({ ...f.access, environmentPrincipal: "f".repeat(64), before: null, limit: 10 })).rejects.toBeInstanceOf(HostedLoginChanged);
   expect(f.frames.some(frame => frame.method?.startsWith("thread/"))).toBe(false);
-  await f.client.readTranscript!({ ...f.access, environmentPrincipal: hostedCloudPrincipal({ token: "fixture-auth", account: "fixture-routing" }), before: null, limit: 10 });
+  await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 10 });
 });
 
 test.each(["", "x", "[]", '["../other",null]', '["turn-fixture",""]', '["turn-fixture",7]'])("a transcript position the client did not write is refused: %s", async before => {
   const f = fixture();
-  if (!before) return void expect((await f.client.readTranscript!({ ...f.access, before: null, limit: 10 })).before).toBeNull();
-  await expect(f.client.readTranscript!({ ...f.access, before, limit: 10 })).rejects.toThrow("transcript position invalid");
+  if (!before) return void expect((await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 10 })).before).toBeNull();
+  await expect(f.client.readTranscript!({ ...f.access, ...submitter, before, limit: 10 })).rejects.toThrow("transcript position invalid");
   expect(f.frames.some(frame => frame.method === "thread/items/list")).toBe(false);
 });
 
@@ -996,7 +1004,7 @@ test.each([[{ "retry-after": "30" }, 30_000], [{}, null]] as const)("a refused h
     queueMicrotask(() => socket.emit("unexpected-response", {}, { statusCode: 429, headers, resume() {} }));
     return socket as unknown as WebSocket;
   } });
-  const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  const error = await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 10 }).catch(error => error);
   expect(error).toBeInstanceOf(HostedRateLimit);
   expect(error.retryAfterMs).toBe(wait);
   const polled = await f.client.poll(f.access).catch(error => error);
@@ -1011,7 +1019,7 @@ test("a frame over the socket's byte limit is told apart from a lost socket, and
       socket.emit("error", Object.assign(new Error("fixture"), { code }));
       return undefined;
     });
-    const error = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+    const error = await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 10 }).catch(error => error);
     expect({ large: error instanceof HostedReplyTooLarge, category: error.category }).toEqual({ large: expected, category: "unavailable" });
   }
 });
@@ -1031,7 +1039,7 @@ test("an item-list throttle rests both transcript windows for its delay, or a mi
     });
     let clock = 1_000_000;
     const lane = { id: "lane-1", project: "p", stages: [{ id: "review", kind: "run", runtime: "codex-cloud", effectiveRole: { model } }], closedAt: null, runs: [{ stageId: "review", attempts: [{ n: 1, state: "running", startedAt: "2026-11-01T00:00:00.000Z",
-      completedAt: null, effectiveRole: { model }, definition: { runtime: "codex-cloud" }, cloud: { phase: "polling", taskId: f.access.taskId, thread: f.access.thread, environmentId: f.access.environmentId, branch: f.access.branch, headSha } }] }] } as unknown as Pipeline;
+      completedAt: null, effectiveRole: { model }, definition: { runtime: "codex-cloud" }, cloud: { phase: "polling", taskId: f.access.taskId, thread: f.access.thread, environmentId: f.access.environmentId, branch: f.access.branch, headSha, ...submitter } }] }] } as unknown as Pipeline;
     const read = createCloudTranscriptReader({ pipeline: () => lane, client: () => f.client, account: () => f.access.account, now: () => clock });
     const window = (limit: number) => read({ pipelineId: "lane-1", stageId: "review", attempt: 1, before: null, limit, signal: new AbortController().signal }).catch(error => error);
     expect(await window(100)).toMatchObject({ code: "rate_limited", retryAfterMs: wait });
@@ -1056,9 +1064,131 @@ test("a throttled RPC reads to the engine as it did, and a spent quota is no thr
   const polled = await f.client.poll(f.access).catch(error => error);
   expect(polled).toBeInstanceOf(HostedRpcRefusal);
   expect({ category: polled.category, refusal: polled.refusal }).toEqual({ category: "account-limit", refusal: "account-limit" });
-  const watched = await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error);
+  const watched = await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 10 }).catch(error => error);
   expect(watched).toBeInstanceOf(HostedRateLimit);
   expect({ message: watched.message, category: watched.category }).toEqual({ message: polled.message, category: polled.category });
   info = "usageLimitExceeded";
-  expect(await f.client.readTranscript!({ ...f.access, before: null, limit: 10 }).catch(error => error)).toBeInstanceOf(HostedRpcRefusal);
+  expect(await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 10 }).catch(error => error)).toBeInstanceOf(HostedRpcRefusal);
+});
+
+test("a whole session is read back on one connection, 100 items to a page and turn after turn, up to the steps asked for", async () => {
+  const f = fixture();
+  transcriptThread(f, [{ id: "turn-part-1", items: transcriptItems("turn-part-1", 2) }, { id: turn.id, items: transcriptItems(turn.id, 720) }]);
+  const asked = () => f.frames.filter(frame => frame.method === "thread/items/list").map(frame => frame.params!.limit);
+  const first = await f.client.readTranscript!({ ...f.access, ...submitter, before: null, limit: 450 });
+  expect({ entries: first.entries.length, asked: asked(), sockets: f.sockets.length }).toEqual({ entries: 450, asked: [100, 100, 100, 100, 50], sockets: 1 });
+  f.frames.length = 0;
+  const rest = await f.client.readTranscript!({ ...f.access, ...submitter, before: first.before, limit: 500 });
+  expect({ entries: rest.entries.length, last: rest.entries.at(-1)!.id, before: rest.before, asked: asked(), sockets: f.sockets.length }).toEqual({ entries: 272, last: "turn-part-1:item-1", before: null, asked: [100, 100, 100, 100], sockets: 2 });
+});
+
+test("an attempt with no record of its sign-in is refused before anything is asked", async () => {
+  const f = fixture();
+  await expect(f.client.readTranscript!({ ...f.access, before: null, limit: 10 })).rejects.toBeInstanceOf(HostedSubmitterUnknown);
+  expect([f.authCalls(), f.sockets.length]).toEqual([0, 0]);
+});
+
+test("whom the native sign-in names is asked once for an unchanged file, and an answer that did not come is no answer", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-sign-in-")), file = path.join(home, "auth.json"), here = { account: { ...account, home }, signal: new AbortController().signal };
+  try {
+    let asked = 0, answer = async () => ({ token: "fixture-auth", account: "fixture-routing" });
+    const { client } = fixture({ authenticate: () => { asked++; return answer(); } }), signedIn = () => client.signedIn!(here);
+    expect(await signedIn()).toEqual({ state: "nobody" });
+    expect(asked).toBe(0);
+    fs.writeFileSync(file, "one");
+    for (let times = 0; times < 2; times++) expect(await signedIn()).toEqual({ state: "somebody", who: submitter.environmentPrincipal });
+    expect(asked).toBe(1);
+    // Offline, an unchanged file reuses the last answer and a changed one has none.
+    answer = async () => { throw new Error("Codex Cloud native authentication stopped"); };
+    expect(await signedIn()).toEqual({ state: "somebody", who: submitter.environmentPrincipal });
+    fs.writeFileSync(file, "another");
+    expect(await signedIn()).toEqual({ state: "unknown" });
+    answer = async () => { throw new CodexSignedOutError(); };
+    expect(await signedIn()).toEqual({ state: "nobody" });
+    answer = async () => { throw new Error("Codex Cloud requires an existing ChatGPT sign-in"); };
+    expect(await signedIn()).toEqual({ state: "somebody", who: null });
+    // A read under either is told apart from a provider that did not answer.
+    expect(await client.readTranscript!({ ...fixture().access, ...submitter, before: null, limit: 1 }).catch(error => error)).toBeInstanceOf(HostedSignedOut);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+/** A native CLI as far as its sign-in goes: like the real one it names nobody under a provider that needs no OpenAI sign-in. */
+function nativeCli(folder: string): string {
+  const file = path.join(folder, "codex");
+  fs.writeFileSync(file, `#!${process.execPath}
+const fs = require("node:fs"), path = require("node:path"), home = process.env.CODEX_HOME;
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  if (id === undefined) return;
+  const custom = fs.readFileSync(path.join(home, "config.toml"), "utf8").includes("model_provider");
+  let token = null;
+  try { token = JSON.parse(fs.readFileSync(path.join(home, "auth.json"), "utf8")).token ?? null; } catch {}
+  const result = method !== "getAuthStatus" ? {} : custom ? { authMethod: null, authToken: null, requiresOpenaiAuth: false }
+    : { authMethod: token ? "chatgpt" : null, authToken: token, requiresOpenaiAuth: true };
+  process.stdout.write(JSON.stringify({ id, result }) + "\\n");
+}).on("close", () => process.exit(0));
+`, { mode: 0o755 });
+  return file;
+}
+const named = (subject: string) => ["h", Buffer.from(JSON.stringify({ sub: subject, "https://api.openai.com/auth": { chatgpt_account_id: "fixture-routing" } })).toString("base64url"), "s"].join(".");
+
+test("a provider that needs no OpenAI sign-in leaves it unknown who is signed in, and never answers that nobody is", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-native-")), config = path.join(home, "config.toml"), auth = path.join(home, "auth.json");
+  const env = { ...account.env, LLV_CODEX_BINARY: nativeCli(home) }, here = { account: { ...account, home, env }, signal: new AbortController().signal };
+  const client = () => fixture({ authenticate: hostedCloudDependencies.authenticate }).client, who = (subject: string) => hostedCloudPrincipal({ token: named(subject), account: "fixture-routing" });
+  try {
+    fs.writeFileSync(config, ""); fs.writeFileSync(auth, JSON.stringify({ token: named("person-b") }));
+    expect(await client().signedIn!(here)).toEqual({ state: "somebody", who: who("person-b") });
+    fs.writeFileSync(config, 'model_provider = "other"\n');
+    expect(await client().signedIn!(here)).toEqual({ state: "unknown" });
+    expect(await hostedCloudDependencies.authenticate(here.account, here.signal).catch(error => error)).toBeInstanceOf(CodexSignInUnnamedError);
+    // A file without a sign-in is nobody only where native auth would need one.
+    fs.writeFileSync(auth, "{}");
+    expect(await client().signedIn!(here)).toEqual({ state: "unknown" });
+    fs.writeFileSync(config, "");
+    expect(await client().signedIn!(here)).toEqual({ state: "nobody" });
+    // A sign-in kept outside the file is asked for: neither its absence nor its age says who it is.
+    fs.rmSync(auth);
+    expect(await client().signedIn!(here)).toEqual({ state: "nobody" });
+    fs.writeFileSync(config, 'cli_auth_credentials_store = "keyring"\n');
+    const outside = fixture({ authenticate: async () => ({ token: named("person-b"), account: "fixture-routing" }) }).client;
+    expect(await outside.signedIn!(here)).toEqual({ state: "somebody", who: who("person-b") });
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+}, 30_000);
+
+test("the last confirmed sign-in outlives the client for its unchanged file, whichever call confirmed it, and a damaged memory asks again", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "codex-memory-")), auth = path.join(home, "auth.json"), memory = path.join(home, "state", "sign-ins.json");
+  const here = { account: { ...account, home }, signal: new AbortController().signal }, known = { state: "somebody", who: submitter.environmentPrincipal } as const;
+  let asked = 0, silent = false, during = () => {};
+  const next = (owns = true) => { const f = fixture({ authenticate: async () => { asked++; during(); if (silent) throw new Error("Codex Cloud native authentication stopped"); return { token: "fixture-auth", account: "fixture-routing" }; }, signIns: signInMemory(() => memory, () => owns) }); return f; };
+  try {
+    fs.writeFileSync(auth, "one");
+    // A Viewer that does not own traffic writes nothing.
+    await next(false).client.signedIn!(here);
+    expect(fs.existsSync(memory)).toBe(false);
+    // An ordinary read of the conversation confirms it as well.
+    const reading = next(); transcriptThread(reading, [{ id: turn.id, items: transcriptItems(turn.id, 1) }]);
+    await reading.client.readTranscript!({ ...reading.access, ...submitter, account: here.account, before: null, limit: 1 });
+    silent = true; asked = 0;
+    expect([await next().client.signedIn!(here), asked]).toEqual([known, 0]);
+    // Another file, a file replaced while it was read, and a memory that cannot be read are all asked about.
+    fs.writeFileSync(auth, "other");
+    expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
+    silent = false; during = () => fs.writeFileSync(auth, "renewed-meanwhile");
+    await next().client.signedIn!(here);
+    during = () => {}; silent = true;
+    expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
+    silent = false; await next().client.signedIn!(here); silent = true;
+    expect(await next().client.signedIn!(here)).toEqual(known);
+    // A client that remembers an older file takes the newer answer another one wrote.
+    const older = next();
+    await older.client.signedIn!(here);
+    fs.writeFileSync(auth, "renewed-elsewhere");
+    silent = false; await next().client.signedIn!(here); silent = true;
+    expect(await older.client.signedIn!(here)).toEqual(known);
+    for (const damaged of ["{", "null", '{"v":2,"homes":{}}', JSON.stringify({ v: 1, homes: { x: { version: 1, who: "y" } } })]) {
+      fs.writeFileSync(memory, damaged);
+      expect(await next().client.signedIn!(here)).toEqual({ state: "unknown" });
+    }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });
