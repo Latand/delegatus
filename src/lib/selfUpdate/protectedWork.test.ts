@@ -1078,7 +1078,7 @@ test.each(["warm", "cold"] as const)("a missing preview array cannot hold servin
     protectedWork: { owed: 1, items: [{ hostKey: host(1).hostKey }] } });
 });
 
-test.each(["before settlement", "detail", "receipt", "both"] as const)("replies survive losing inventory sources (%s)", missing => {
+test.each(["before settlement", "detail", "receipt", "both", "legacy preview"] as const)("replies survive losing inventory sources (%s)", missing => {
   const f = fixture(Array.from({ length: 6 }, (_, index) => host(index)));
   const id = "checkout-lost";
   f.deploy(id);
@@ -1088,10 +1088,18 @@ test.each(["before settlement", "detail", "receipt", "both"] as const)("replies 
   expect(original.items).toHaveLength(6);
   if (missing !== "receipt") rmSync(join(f.root, original.inventory));
   if (missing === "both" || missing === "receipt") rmSync(compactFile(f.dir, id));
+  if (missing === "legacy preview") {
+    writeFileSync(compactFile(f.dir, id), JSON.stringify({ ...original, items: original.items.slice(0, 4) }));
+  }
   const status = checkoutDeploymentByIdempotencyKey(f.dir, id)!;
   for (const work of [status.protectedWork, compactDeployment(status).protectedWork, viewerDeploymentSummary(status).protectedWork]) {
-    if (missing === "both") expect(work).toMatchObject({ state: "needs_decision", owed: 6, inventoryError: expect.any(String) });
-    else expect(work).toEqual(original);
+    if (missing === "both" || missing === "legacy preview") {
+      expect(work?.state).toBe("needs_decision");
+      expect(work?.owed).toBe(6);
+      expect(work?.items).toEqual(original.items.slice(0, 4));
+      expect(work?.inventoryError).toBe(missing === "both"
+        ? "The durable cut inventory is unreadable" : "The deployment work list is incomplete");
+    } else expect(work).toEqual(original);
   }
 });
 
