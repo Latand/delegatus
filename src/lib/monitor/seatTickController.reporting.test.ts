@@ -50,7 +50,7 @@ describe("seat auto-rotation through production seams", () => {
     const conversation = registry.ensureConversation("claude", transcript, null);
     let clock = TS;
     let busy = false;
-    const profile = emptyLaunchProfile({ cwd: dir, model: "opus" });
+    const profile = emptyLaunchProfile({ cwd: dir, model: "opus", title: "Rotation fixture seat" });
     function turn(value: boolean | "unknown") {
       busy = value === true;
       registry.reconcileConversations([{ engine: "claude", path: transcript, accountId: account.id, launchProfile: profile,
@@ -70,6 +70,8 @@ describe("seat auto-rotation through production seams", () => {
       ...productionSeatCommandDependencies,
       // The fixture project has no scanned catalog row; name it directly.
       resolveProject: named => ({ project: named, displayName: named }),
+      // The launch is replaced below, so no installed engine command is needed.
+      engineReadiness: () => "connected",
       spawn: async body => {
         spawns.push(body);
         if (spawnStatus !== 200) return { status: spawnStatus, body: { ok: false, error: "fixture spawn refused" } };
@@ -391,8 +393,11 @@ describe("seat auto-rotation through production seams", () => {
     expect(orchestratorSeatFor(PROJECT).history?.at(-1)?.seat.intent.error)
       .toContain("no longer has verified, allowed quota capacity");
   }));
+  /* A context rotation's accepted successor waits as the pending intent and
+     takes no authority before its launch settles (#4965). A launch that fails
+     there leaves the seat with the predecessor under its own epoch. */
   test("a provisional successor rollback is reported once and its failure card stays open until disabled", () => fixture(async f => {
-    const { abandonStillbornOrchestratorSeat } = await import("@/lib/orchestrator/seats");
+    const { reconcileOrchestratorSeatLaunch } = await import("@/lib/orchestrator/seatCommand");
     const { writeSeatTickSettings } = await import("./seatTickSettings");
     const cwd = path.dirname(f.registryPath);
     let launchId = "";
@@ -407,11 +412,14 @@ describe("seat auto-rotation through production seams", () => {
     await f.check();
     const { orchestratorSeatFor } = await import("@/lib/orchestrator/seats");
     const key = orchestratorSeatFor(PROJECT).pending!.intent.clientRequestId;
+    expect(key).toStartWith("seat-autorotate-");
+    expect(f.active()).toMatchObject({ conversationId: f.original.conversationId, seatEpoch: f.original.seatEpoch });
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("pending");
     expect(f.reports()).toHaveLength(0); expect(f.cards()).toHaveLength(0);
     const privatePath = path.join(process.env.HOME!, "private", "launch-fixture.txt");
-    expect(abandonStillbornOrchestratorSeat({ project: PROJECT, clientRequestId: key,
-      error: `fixture asynchronous launch failure ${privatePath}` })?.restored?.conversationId).toBe(f.original.conversationId);
+    expect(f.registry.failSpawn(launchId, `fixture asynchronous launch failure ${privatePath}`)).toBe(true);
+    f.advance(1); await reconcileOrchestratorSeatLaunch(PROJECT, f.command);
+    expect(orchestratorSeatFor(PROJECT)).toMatchObject({ pending: null, active: { conversationId: f.original.conversationId, seatEpoch: f.original.seatEpoch } });
     await f.check(); await f.check();
     expect(f.state().autoRotation?.lastAttempt?.state).toBe("failed"); expect(f.cards()).toHaveLength(1); expect(f.cards()[0]!.status).toBe("inbox");
     expect(f.reports().map(r => r.class)).toEqual(["failed"]);
@@ -707,21 +715,22 @@ test("a deploy admitted before a lost reply still wakes its idle seat exactly on
   const rig = idleWakeRig(f, () => clock);
   const revision = "a".repeat(40);
   const key = `lost-reply-${crypto.randomUUID()}`;
-  let admissions = 0;
+  let admissions = 0, reconciliations = 0;
   const status = { deploymentId: `deploy-${crypto.randomUUID()}`, idempotencyKey: key,
     requestedRevision: revision, revision, phase: "building", terminal: false,
     error: null, updatedAt: new Date(clock).toISOString() };
-  const binding = viewerMcpBindings(undefined, { post: async () => {
-    admissions++;
+  const binding = viewerMcpBindings(undefined, { post: async (path: string, body: unknown) => {
+    // The lost admission is settled once by a read-only reconciliation under its own key (#4014).
+    if (path === "/api/runtime/deployments") admissions++;
+    else {
+      expect({ path, body }).toEqual({ path: "/api/runtime/deployments/reconcile", body: { revision, idempotencyKey: key, reconcileOnly: true } });
+      reconciliations++;
+    }
     throw new Error("Viewer control did not reconnect after 2 attempts");
   } }, {
     callerAttribution: () => ({ kind: "manager", conversationId: f.seat.conversationId, role: null }),
     callerProject: () => f.project, viewerProjects: () => [f.project],
     authorizedSeats: () => [{ ...f.seat, project: f.project }],
-    findDeploymentByIdempotencyKey: async (originalKey: string) => {
-      expect(originalKey).toBe(key);
-      return status;
-    },
   } as never);
   await expect(binding.deploy_exact_sha({ revision, clientRequestId: key })).rejects.toThrow("Viewer control did not reconnect");
   status.phase = "succeeded";
@@ -729,12 +738,18 @@ test("a deploy admitted before a lost reply still wakes its idle seat exactly on
   clock += MINUTE;
   rig.deps.sources!.seatDeployments = seatDeploymentsFor;
   rig.deps.sources!.deployment = () => ({ state: "ok", value: status }) as never;
+  // The seat check, not the call that lost its reply, recovers the admission by its key.
+  rig.deps.sources!.deploymentByKey = async originalKey => {
+    expect(originalKey).toBe(key);
+    return status as never;
+  };
   const record = await runSeatTickCheck(f.project, rig.deps);
   expect(record!.reasons).toContain("deploy-settled");
   expect(rig.sent).toHaveLength(1);
   clock += 5 * MINUTE;
   expect((await runSeatTickCheck(f.project, rig.deps))!.reasons).not.toContain("deploy-settled");
-  expect(admissions).toBe(1);
+  expect(rig.sent).toHaveLength(1);
+  expect({ admissions, reconciliations }).toEqual({ admissions: 1, reconciliations: 1 });
 });
 
 
@@ -783,8 +798,10 @@ test("a fresh controller recovers pending original-key deployments without borro
       requestedRevision: revision, revision, phase: "succeeded", terminal: true,
       error: null, updatedAt: new Date(clock).toISOString() };
     let admissions = 0;
-    const binding = viewerMcpBindings(undefined, { post: async () => {
-      admissions++;
+    const settlements: unknown[] = [];
+    const binding = viewerMcpBindings(undefined, { post: async (path: string, body: unknown) => {
+      if (path === "/api/runtime/deployments") admissions++;
+      else settlements.push({ path, body });
       if (reply === "lost") throw new Error("Viewer control did not reconnect");
       return { state: reply, deploymentId: status.deploymentId, revision: reply === "busy" ? "c".repeat(40) : revision };
     } }, {
@@ -827,6 +844,9 @@ test("a fresh controller recovers pending original-key deployments without borro
     expect(f.row().announcedDeploys ?? []).toEqual(reply === "lost" ? [status.deploymentId] : []);
     expect(fresh.sent).toHaveLength(reply === "lost" ? 1 : 0);
     expect(admissions).toBe(1);
+    // Only a lost reply is asked about again, and that request can never admit a deployment.
+    expect(settlements).toEqual(reply === "lost"
+      ? [{ path: "/api/runtime/deployments/reconcile", body: { revision, idempotencyKey: key, reconcileOnly: true } }] : []);
   }
 });
 

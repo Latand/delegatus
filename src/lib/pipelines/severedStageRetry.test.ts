@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, spyOn, test } from "bun:test";
 
 /* Isolated state only: this suite seats registry rows, drives a runtime kill
    and ticks pipelines against them. The only pid it can ever signal is a child
@@ -29,6 +29,7 @@ const { AgentRegistry, setAgentRegistryForTests } = await import("@/lib/agent/re
 const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
 const { procBackend } = await import("@/lib/proc");
 const { captureProcessIdentity, processIdentityStatus } = await import("@/lib/processIdentity");
+const { ORPHANED_HOST_IN_FLIGHT_GRACE_MS } = await import("@/lib/runtime/orphanedHost");
 const { RuntimeJournal } = await import("@/runtime-host/journal");
 const { bindStructuredDeliveryQueue } = await import("@/lib/runtime/structuredDeliveryController");
 const { dispatchStructuredControl, RUNTIME_HOST_UNAVAILABLE_CODE } = await import("@/lib/runtime/structuredControls");
@@ -532,43 +533,27 @@ test.each(["busy", "terminal"] as const)(
 );
 
 /**
- * #2790, end to end through the pipeline's own recovery. The stage's agent is
- * a real process. While its turn is open, one of its descendants moves into a
- * transient user scope of its own (`systemd-run --user --scope`, the wrapper
- * the incident's build steps ran under; `setsid` where no user manager runs)
- * and that scope ends. Nothing may treat that as the agent going away. Then
- * the stream is lost while the agent keeps running: the row turns `dead` with
- * the agent's identity still recorded, as a host publishes it before its reap.
- * The recovery must end that process by its recorded identity before it
- * starts the replacement, so two writers never share the worktree.
+ * A structured stage whose agent is the given live process, mid-turn, with its
+ * writer claimed by `claimOwner`: the Viewer process that hosts the stream.
+ * Host evidence, the stops and the survivor reading are production's own.
  */
-test("a descendant's transient scope ending leaves the stage alone, and a lost stream stops the live agent before its replacement (#2790)", async () => {
-  const directory = fs.mkdtempSync(path.join(isolated, "scope-descendant-"));
+async function streamedStage(directory: string, agent: { pid: number }, claimOwner: { pid: number; startIdentity: string | null }) {
   const worktreeDir = path.join(directory, "worktree");
   fs.mkdirSync(worktreeDir, { recursive: true });
-  const descendantFile = path.join(directory, "descendant.pid");
-  const scoped = Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
-    { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
-  const wrapper = scoped ? "systemd-run --user --scope --quiet --collect --" : "setsid";
-  const agent = Bun.spawn(["bash", "-c",
-    `${wrapper} sleep 1 & d=$!; echo "$d" > "$1"; wait "$d"; echo ended > "$1.ended"; exec sleep 300`,
-    "agent", descendantFile], { stdout: "ignore", stderr: "ignore" });
   const agentIdentity = captureProcessIdentity(agent.pid);
+  if (!agentIdentity.startIdentity || !agentIdentity.bootEpoch) throw new Error("the agent stand-in has no complete identity");
   const agentAlive = () => processIdentityStatus(agentIdentity) === "alive";
-  const cgroupOf = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, "utf8"); } catch { return null; } };
-  try {
-    if (!agentIdentity.startIdentity || !agentIdentity.bootEpoch) throw new Error("the agent stand-in has no complete identity");
-    const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
-    const sessionId = crypto.randomUUID();
-    const transcript = path.join(directory, `${sessionId}.jsonl`);
-    fs.writeFileSync(transcript, OPEN_TURN_TRANSCRIPT);
-    const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd: worktreeDir, transport: "structured", accountId: null });
-    if (begun.kind !== "created") throw new Error("spawn receipt was unavailable");
-    const key = { engine: "claude" as const, sessionId };
-    /* The Viewer generation that hosted the stream; a pid no machine hands out. */
-    const goneViewer = { pid: 2_000_000_119, startIdentity: "gone-viewer" };
-    const columns = {
-      kind: "claude-broker" as const,
+  const registry = new AgentRegistry(path.join(directory, "agent-registry.json"), undefined, undefined, { sqliteMode: "off" });
+  const sessionId = crypto.randomUUID();
+  const transcript = path.join(directory, `${sessionId}.jsonl`);
+  fs.writeFileSync(transcript, OPEN_TURN_TRANSCRIPT);
+  const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd: worktreeDir, transport: "structured", accountId: null });
+  if (begun.kind !== "created") throw new Error("spawn receipt was unavailable");
+  const key = { engine: "claude" as const, sessionId };
+  const settled = registry.settleSpawn(begun.receipt.launchId, {
+    key, artifactPath: transcript, cwd: worktreeDir, accountId: null, status: "live", host: null,
+    structuredHost: {
+      kind: "claude-broker",
       endpoint: `stdio:${agent.pid}`,
       process: agentIdentity,
       eventCursor: 0,
@@ -577,50 +562,86 @@ test("a descendant's transient scope ending leaves the stage alone, and a lost s
       activeTurnRef: "open-turn",
       pendingAttention: [],
       activeFlags: [],
-    };
-    const settled = registry.settleSpawn(begun.receipt.launchId, {
-      key, artifactPath: transcript, cwd: worktreeDir, accountId: null, status: "live", host: null,
-      structuredHost: columns, claimEpoch: 1, claimOwner: `structured-host:${JSON.stringify(goneViewer)}`, pendingAction: null,
-    });
-    if (settled.kind !== "settled") throw new Error("structured conversation was unavailable");
-    setAgentRegistryForTests(registry);
-    const stage = {
-      registry, worktreeDir, transcript, launchId: begun.receipt.launchId, key,
-      conversationId: settled.conversation.id, child: { pid: agent.pid, kill: () => {} },
-    };
-    const spawns: string[] = [];
-    const agentAliveAtReplacement: boolean[] = [];
-    let interrupted: "dead" | null = null;
-    const base = stagePorts(stage as ReturnType<typeof severedStage>, spawns) as PipelinePorts & { advanceWallClock(ms: number): void };
-    const ports: PipelinePorts = {
-      ...base,
-      /* The runtime's reading of the host: running until the stream is lost. */
-      conversationTurnInterrupted: async () => interrupted,
-      restartRecoveryBootStartedAt: () => Date.now() - 60 * 60_000,
-      stopInterruptedStageAgent: undefined,
-      /* The production stop, with no structured control channel in this process. */
-      stopStageAgent: (target, options) => stopPipelineStageAgent(target, { automatic: options?.automatic }),
-      stageHostResident: defaultPipelinePorts().stageHostResident,
-      conversationHostEnded: defaultPipelinePorts().conversationHostEnded,
-      /* The machine's own CPU pressure decides nothing in this case. */
-      cpuPressureHold: () => null,
-      /* No runtime host answers in this process; the operator asked for no stop. */
-      conversationOperatorStopped: async () => false,
-      spawnAgent: async (input, onReserved) => {
-        if (spawns.length > 0) agentAliveAtReplacement.push(agentAlive());
-        return base.spawnAgent(input, onReserved);
-      },
-    };
+    },
+    claimEpoch: 1, claimOwner: `structured-host:${JSON.stringify(claimOwner)}`, pendingAction: null,
+  });
+  if (settled.kind !== "settled") throw new Error("structured conversation was unavailable");
+  setAgentRegistryForTests(registry);
+  const stage = {
+    registry, worktreeDir, transcript, launchId: begun.receipt.launchId, key,
+    conversationId: settled.conversation.id, child: { pid: agent.pid, kill: () => {} },
+  };
+  const spawns: string[] = [];
+  const agentAliveAtReplacement: boolean[] = [];
+  let interrupted: "dead" | null = null;
+  const base = stagePorts(stage as ReturnType<typeof severedStage>, spawns) as PipelinePorts & { advanceWallClock(ms: number): void };
+  const ports: PipelinePorts & { advanceWallClock(ms: number): void } = {
+    ...base,
+    /* The runtime's reading of the host: running until the stream is lost. */
+    conversationTurnInterrupted: async () => interrupted,
+    restartRecoveryBootStartedAt: () => Date.now() - 60 * 60_000,
+    stopInterruptedStageAgent: undefined,
+    /* The production stop, with no structured control channel in this process. */
+    stopStageAgent: (target, options) => stopPipelineStageAgent(target, { automatic: options?.automatic }),
+    stageHostResident: defaultPipelinePorts().stageHostResident,
+    conversationHostEnded: defaultPipelinePorts().conversationHostEnded,
+    /* The machine's own CPU pressure decides nothing in this case. */
+    cpuPressureHold: () => null,
+    /* No runtime host answers in this process; the operator asked for no stop. */
+    conversationOperatorStopped: async () => false,
+    spawnAgent: async (input, onReserved) => {
+      if (spawns.length > 0) agentAliveAtReplacement.push(agentAlive());
+      return base.spawnAgent(input, onReserved);
+    },
+  };
 
-    savePipelines([]);
-    const created = await createPipelineFromRequest({
-      task: "Build behind a scope-wrapped step", spec: "AC1", repoDir: worktreeDir, src: transcript,
-      stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }],
-    } as never, ports);
-    if (!created.pipeline) throw new Error(created.error ?? "pipeline creation was unavailable");
-    await tickPipelines([], ports);
-    await tickPipelines([], ports);
-    expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running", conversationId: stage.conversationId });
+  savePipelines([]);
+  const created = await createPipelineFromRequest({
+    task: "Build behind a scope-wrapped step", spec: "AC1", repoDir: worktreeDir, src: transcript,
+    stages: [{ id: "build", kind: "run", role: { roleId: "builder" }, access: "read-write", ["prompt"]: "Build it", next: null }],
+  } as never, ports);
+  if (!created.pipeline) throw new Error(created.error ?? "pipeline creation was unavailable");
+  await tickPipelines([], ports);
+  await tickPipelines([], ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running", conversationId: stage.conversationId });
+  return {
+    stage, ports, spawns, agentIdentity, agentAlive, agentAliveAtReplacement,
+    row: () => registry.readOnlySnapshot().entries[`claude:${sessionId}`]!,
+    /* The row turns `dead` with the agent's identity still recorded, as a host
+       publishes it before its reap. */
+    loseStream: async () => {
+      registry.upsert({ ...registry.readOnlySnapshot().entries[`claude:${sessionId}`]!, status: "dead" });
+      interrupted = "dead";
+      expect(await ports.stageHostResident({ stageId: "build", attempt: 1, launchId: stage.launchId,
+        conversationId: stage.conversationId, agentPath: transcript, paneId: null })).toBe(true);
+      expect(await defaultPipelinePorts().conversationHostProcess!(stage.conversationId)).toMatchObject({ state: "alive", pid: agent.pid });
+    },
+  };
+}
+
+/**
+ * #2790, end to end through the pipeline's own recovery. The stage's agent is
+ * a real process. While its turn is open, one of its descendants moves into a
+ * transient user scope of its own (`systemd-run --user --scope`, the wrapper
+ * the incident's build steps ran under; `setsid` where no user manager runs)
+ * and that scope ends. Nothing may treat that as the agent going away. Then
+ * the stream is lost while the agent and the Viewer that hosts it keep
+ * running. The recovery must end that process by its recorded identity before
+ * it starts the replacement, so two writers never share the worktree.
+ */
+test("a descendant's transient scope ending leaves the stage alone, and a lost stream stops the live agent before its replacement (#2790)", async () => {
+  const directory = fs.mkdtempSync(path.join(isolated, "scope-descendant-"));
+  const descendantFile = path.join(directory, "descendant.pid");
+  const scoped = Bun.spawnSync(["systemd-run", "--user", "--scope", "--quiet", "--collect", "--", "true"],
+    { stdout: "ignore", stderr: "ignore", timeout: 5_000 }).exitCode === 0;
+  const wrapper = scoped ? "systemd-run --user --scope --quiet --collect --" : "setsid";
+  const agent = Bun.spawn(["bash", "-c",
+    `${wrapper} sleep 1 & d=$!; echo "$d" > "$1"; wait "$d"; echo ended > "$1.ended"; exec sleep 300`,
+    "agent", descendantFile], { stdout: "ignore", stderr: "ignore" });
+  const cgroupOf = (pid: number) => { try { return fs.readFileSync(`/proc/${pid}/cgroup`, "utf8"); } catch { return null; } };
+  try {
+    /* This process stands in for the Viewer that still owns the writer. */
+    const s = await streamedStage(directory, agent, captureProcessIdentity(process.pid));
 
     /* 1. The descendant runs in a scope of its own, and that scope ends. */
     await settles(() => fs.existsSync(descendantFile), "the descendant's start");
@@ -631,23 +652,19 @@ test("a descendant's transient scope ending leaves the stage alone, and a lost s
     for (let attempt = 0; attempt < 100 && !fs.existsSync(`${descendantFile}.ended`); attempt += 1) await Bun.sleep(30);
     expect(fs.existsSync(`${descendantFile}.ended`)).toBe(true);
     await Bun.sleep(1_100);
-    await tickPipelines([], ports);
-    expect(agentAlive()).toBe(true);
-    expect(registry.readOnlySnapshot().entries[`claude:${sessionId}`]).toMatchObject({ status: "live", structuredHost: { process: agentIdentity } });
+    await tickPipelines([], s.ports);
+    expect(s.agentAlive()).toBe(true);
+    expect(s.row()).toMatchObject({ status: "live", structuredHost: { process: s.agentIdentity } });
     expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
     expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running" });
 
-    /* 2. The stream is lost; the agent is not. */
-    registry.upsert({ ...registry.readOnlySnapshot().entries[`claude:${sessionId}`]!, status: "dead" });
-    interrupted = "dead";
-    expect(await ports.stageHostResident({ stageId: "build", attempt: 1, launchId: stage.launchId,
-      conversationId: stage.conversationId, agentPath: transcript, paneId: null })).toBe(true);
-    expect(await defaultPipelinePorts().conversationHostProcess!(stage.conversationId)).toMatchObject({ state: "alive", pid: agent.pid });
-    await tickPipelines([], ports);
-    await tickPipelines([], ports);
+    /* 2. The stream is lost; the agent and its Viewer are not. */
+    await s.loseStream();
+    await tickPipelines([], s.ports);
+    await tickPipelines([], s.ports);
 
-    expect(agentAlive()).toBe(false);
-    expect(agentAliveAtReplacement).toEqual([false]);
+    expect(s.agentAlive()).toBe(false);
+    expect(s.agentAliveAtReplacement).toEqual([false]);
     const replaced = loadPipelines()[0]!;
     expect(replaced.runs[0]!.attempts).toHaveLength(2);
     expect(replaced.runs[0]!.attempts[0]!.error).toContain("exit: status unavailable; stopped by pipeline-stage-stop");
@@ -655,6 +672,55 @@ test("a descendant's transient scope ending leaves the stage alone, and a lost s
   } finally {
     try { agent.kill("SIGKILL"); } catch { /* gone */ }
     await Promise.race([agent.exited, Bun.sleep(2_000)]);
+  }
+}, 30_000);
+
+/**
+ * The same lost stream with the Viewer gone too: the engine outlived the
+ * restart, and it can still finish its turn and call its tools (#5525). It
+ * keeps its in-flight grace, whatever the recovery sees meanwhile, and is
+ * stopped once that ends. Its own conversation goes on only after the process
+ * is gone, and no fresh attempt ever starts beside it.
+ */
+test("an engine that outlived its Viewer keeps its grace, is stopped after it, and never has a second writer beside it", async () => {
+  const directory = fs.mkdtempSync(path.join(isolated, "orphaned-engine-"));
+  const agent = Bun.spawn(["sleep", "300"], { stdout: "ignore", stderr: "ignore" });
+  const realNow = Date.now;
+  let offsetMs = 0;
+  const clock = spyOn(Date, "now").mockImplementation(() => realNow() + offsetMs);
+  try {
+    /* The Viewer generation that hosted the stream; a pid no machine hands out. */
+    const s = await streamedStage(directory, agent, { pid: 2_000_000_119, startIdentity: "gone-viewer" });
+    const cutAt = new Date(Date.now()).toISOString();
+    const agentAliveAtResume: boolean[] = [];
+    s.ports.conversationRestartCut = async () => ({ recordedAt: cutAt }) as never;
+    s.ports.resumeSeveredTurn = async () => { agentAliveAtResume.push(s.agentAlive()); return true; };
+    await s.loseStream();
+
+    await tickPipelines([], s.ports);
+    const held = loadPipelines()[0]!;
+    const until = Date.parse(/is stopped at (\S+) and the conversation continues/.exec(held.stateDetail ?? "")?.[1] ?? "");
+    expect(until - Date.parse(cutAt)).toBeGreaterThanOrEqual(ORPHANED_HOST_IN_FLIGHT_GRACE_MS);
+    /* The grace runs from the first sight of the orphan; later ticks do not move it. */
+    offsetMs = until - realNow() - 30_000;
+    await tickPipelines([], s.ports);
+    expect(loadPipelines()[0]!.stateDetail).toBe(held.stateDetail);
+    expect(s.agentAlive()).toBe(true);
+    expect(loadPipelines()[0]).toMatchObject({ state: "running", runs: [{ attempts: [{ state: "running" }] }] });
+    expect(agentAliveAtResume).toEqual([]);
+
+    offsetMs = until - realNow() + 1_000;
+    for (let tick = 0; tick < 3; tick += 1) await tickPipelines([], s.ports);
+    expect(s.agentAlive()).toBe(false);
+    expect(agentAliveAtResume.length).toBeGreaterThan(0);
+    expect(agentAliveAtResume).not.toContain(true);
+    expect(s.spawns).toHaveLength(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ state: "running", conversationId: s.stage.conversationId });
+  } finally {
+    clock.mockRestore();
+    try { agent.kill("SIGKILL"); } catch { /* gone */ }
+    await agent.exited;
   }
 }, 30_000);
 
@@ -1193,11 +1259,16 @@ test.each([
   }
 }, 30_000);
 
-/* The same runtime path, refused: the lane's own source conversation is never
-   the runtime's to retire while its lane runs, so every conditional kill of
-   that still-idle host fails before a signal. A refusal no turn explains
-   spends a try, and the lane parks instead of waiting on it. */
-test("a still-idle host whose conditional kill the runtime refuses spends its tries and parks the lane", async () => {
+/* The same runtime path for a stage agent that is also its lane's source. Once
+   its stage has a verdict the source link alone no longer holds it (#4276): it
+   is stopped like any earlier agent and the next stage starts. An orchestrator
+   seat is never the runtime's to retire, so every conditional kill of that
+   still-idle host fails before a signal. A refusal no turn explains spends a
+   try, and the lane parks instead of waiting on it. */
+test.each([
+  ["a passed stage's idle host is stopped even when its conversation is the lane's source", false],
+  ["a still-idle host whose conditional kill the runtime refuses spends its tries and parks the lane", true],
+] as const)("%s", async (_name, seated) => {
   const spawns: string[] = [];
   const journalDir = fs.mkdtempSync(path.join(isolated, "prior-writer-refused-"));
   const journal = new RuntimeJournal(path.join(journalDir, "runtime.sqlite"), { structuredHosts: true });
@@ -1216,17 +1287,29 @@ test("a still-idle host whose conditional kill the runtime refuses spends its tr
       },
     }), { stageIsSource: true });
     const { ports, stage } = fixture;
+    if (seated) stage.registry.rememberMembership(stage.conversationId, {
+      kind: "orchestrator", containerId: "seated-project", role: "seat", slot: "orchestrator",
+      parentConversationId: null, stageId: null, stageOrder: null, round: null,
+    });
     await bindStructuredDeliveryQueue([], { registry: stage.registry, client });
     journal.append({ scope: { type: "session", id: stage.conversationId }, kind: "session-status", payload: {
       conversationId: stage.conversationId, sessionKey: stage.key, hostKind: "claude-broker", host: "hosted", turn: "idle",
       activeTurnId: null, attentionIds: [], provenance: "structured", artifactPath: stage.transcript,
       writerClaim: "structured-host:severed-stage-fixture:1", capabilities: { steer: true, structuredAttention: true },
     } });
-    for (let tick = 0; tick < 10 && loadPipelines()[0]!.state !== "needs_decision"; tick += 1) {
+    for (let tick = 0; tick < 10 && spawns.length < 2 && loadPipelines()[0]!.state !== "needs_decision"; tick += 1) {
       await tickPipelines([fixture.endedTurn], ports);
       ports.advanceWallClock(10_000);
     }
     const parked = loadPipelines()[0]!;
+    if (!seated) {
+      expect(fixture.alive()).toEqual(["dead", "dead"]);
+      expect(spawns).toHaveLength(2);
+      expect(keys.map(key => journal.operationResult(key)?.receipt.status)).toEqual(["delivered"]);
+      expect(parked.state).toBe("running");
+      expect(parked.runs[1]!.attempts[0]).toMatchObject({ n: 1, state: "running", launchId: "replacement-1" });
+      return;
+    }
     expect(parked.state).toBe("needs_decision");
     expect(spawns).toHaveLength(1);
     expect(fixture.alive()).toEqual(["alive", "alive"]);

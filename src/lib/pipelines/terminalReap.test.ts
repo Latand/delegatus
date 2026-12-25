@@ -911,6 +911,9 @@ async function socketScenario(named: string, failure?: SetupFailure, ownership: 
     }
     if (failure === "readiness") throw new Error("injected readiness failure");
     process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
+      // Signal 0 only asks whether a process exists. The host fence asks it of
+      // this test process, whose own lock ticket would otherwise read as stale.
+      if (signal === 0) return originalKill.call(process, pid, signal);
       signals.push(pid);
       if (pid !== recordedPid && pid !== helperPid) throw new Error("fixture refused a signal to an unrecorded process");
       return originalKill.call(process, pid, signal);
