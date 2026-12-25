@@ -2628,7 +2628,11 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     // after a waiting peer recovers its read. Backoff holds no readiness slot,
     // and unresolved merge ownership retains reconciliation priority.
     const readinessExpired = candidates.some(entry => readinessWaitExpired(entry.pipeline.merge!, now));
-    const rotateReads = readinessExpired || candidates.some(entry => entry.pipeline.merge!.readFailures || entry.pipeline.merge!.updates.at(-1)?.base);
+    // A paused refresh owns no capacity. Its peers still need to rotate:
+    // a draft stop can reopen before every sweep and reclaim the first turn.
+    // Keep rotating for a reopened stop even after the last refresh ends.
+    const rotateReads = refreshOutstanding || readinessExpired || candidates.some(({ pipeline: { merge } }) =>
+      merge!.readFailures || merge!.updates.at(-1)?.base || (merge!.state === "queued" && merge!.blockedAt));
     const updateRequestedAt = ({ pipeline }: QueueEntry) => {
       const update = pipeline.merge!.updates.at(-1);
       return update?.base ? update.requestedAt : "";
@@ -2651,10 +2655,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
       && (newest(entry) || entry.pipeline.merge!.updates.some(update => update.head === null)))
       .sort((a, b) => Number(newest(b)) - Number(newest(a))
         || (a.pipeline.merge!.readAt ?? "").localeCompare(b.pipeline.merge!.readAt ?? "")).slice(0, MERGE_BACKLOG_READS_PER_SWEEP);
-    const first = candidates[0]?.pipeline;
+    const first = selected[0]?.pipeline;
     const firstPr = first?.merge?.prNumber;
-    const queueReason = refreshOutstanding ? "waiting for merge readiness poll"
-      : `queued behind ${firstPr == null ? `pipeline ${first?.id}` : `PR #${firstPr} (pipeline ${first!.id})`}`;
+    const queueReason = refreshOutstanding || !first ? "waiting for merge readiness poll"
+      : `queued behind ${firstPr == null ? `pipeline ${first.id}` : `PR #${firstPr} (pipeline ${first.id})`}`;
     for await (const { pipeline } of mergeRows(candidates.filter(entry => !selected.includes(entry) && !slotReads.includes(entry)))) {
       if (!pipeline.hiddenAt) await retainQueueReason(ports, pipeline, queueReason, heldReason);
     }
