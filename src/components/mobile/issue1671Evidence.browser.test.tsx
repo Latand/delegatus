@@ -114,7 +114,7 @@ const RUNNING_PATH = runningPath("spare");
 const VIEWPORTS = [{ width: 390, height: 844 }, { width: 430, height: 932 }] as const;
 const SCHEMES = ["light", "dark"] as const;
 
-describe("lane diff comments", () => {
+describe("lane changes", () => {
   browserTest("the phone lists a lane's changed files and opens one read-only, in both languages and themes", async () => {
     const out = path.resolve(".artifacts/lane-diff-comments/phone");
     fs.rmSync(out, { recursive: true, force: true });

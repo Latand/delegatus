@@ -20,14 +20,27 @@ export interface ArtifactMeta {
   baseDir?: string;
 }
 
+/** Why a file is not shown. The server's answer names it by code; a bare
+    status is what pdf.js leaves of that answer. */
 export type ArtifactFailure =
   | "missing"
+  | "deleted"
+  | "removed"
   | "denied"
+  | "link"
+  | "workspace"
+  | "signIn"
   | "unsupported"
+  | "mismatch"
   | "oversized"
   | "changed"
+  | "commitGone"
+  | "busy"
   | "aborted"
   | "error";
+
+/** Asking again can answer differently. */
+export const RETRYABLE: ReadonlySet<ArtifactFailure> = new Set(["missing", "changed", "busy", "aborted", "error"]);
 
 /** The task a file is read for: a workspace member reads a file outside their
     projects because that task shows it, or because `from`, a document the task
@@ -68,6 +81,27 @@ export function failureFromStatus(status: number): ArtifactFailure {
   if (status === 413) return "oversized";
   if (status === 412) return "changed";
   return "error";
+}
+
+const FAILURE_BY_CODE: Record<string, ArtifactFailure> = {
+  "access-denied": "denied",
+  symlink: "link",
+  workspace_forbidden: "workspace",
+  member_required: "signIn",
+  unsupported: "unsupported",
+  "mime-mismatch": "mismatch",
+  "too-large": "oversized",
+  changed: "changed",
+  head_unknown: "commitGone",
+  "not-listed": "deleted",
+  busy: "busy",
+  aborted: "aborted",
+};
+
+/** The reason a refusal carries: its code where the server gave one, else its status. */
+export async function failureOf(response: Response): Promise<ArtifactFailure> {
+  const body = (await response.json().catch(() => null)) as { code?: unknown } | null;
+  return (typeof body?.code === "string" && FAILURE_BY_CODE[body.code]) || failureFromStatus(response.status);
 }
 
 /** The display basename of a linked path — never the full path (titles must

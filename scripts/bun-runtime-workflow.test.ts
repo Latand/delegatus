@@ -36,7 +36,7 @@ interface WorkflowStep {
   env?: Record<string, string>;
 }
 
-type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[]; driver?: string[] } }; steps: WorkflowStep[] };
+type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[] | string; driver?: string[] } }; steps: WorkflowStep[] };
 const workflow = Bun.YAML.parse(workflowSource) as { jobs: Record<string, WorkflowJob> };
 // The build job and the runtime checks that need no build.
 const steps = workflow.jobs["bun-runtime"].steps;
@@ -338,7 +338,11 @@ test("one stable runtime context receives the PR selection and every runtime job
   expect(readmeRules?.env?.LLV_STATE_DIR).toBe("${{ runner.temp }}/readme-rules-state");
   expect(scripts.join("\n")).not.toContain("capture-readme-media.test.ts");
   const shards = workflow.jobs["pull-request-tests"]!;
-  expect(shards.strategy?.matrix.shard).toEqual([1, 2, 3, 4, 5, 6]);
+  // Six shards ordinarily, twenty for a large batch; each list is 1..n without gaps.
+  const selection = String(shards.strategy?.matrix.shard);
+  expect(selection).toStartWith("${{ fromJSON(github.event.pull_request.changed_files > 150 && ");
+  const lists = [...selection.matchAll(/'(\[[\d,]+\])'/g)].map(match => JSON.parse(match[1]!) as number[]);
+  expect(lists).toEqual([20, 6].map(count => Array.from({ length: count }, (_, index) => index + 1)));
   expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
   expect(prSteps.at(-1)!.run).toContain('--shard "$SHARD"');
 });

@@ -3415,10 +3415,6 @@ export function KanbanBoard(props: KanbanBoardProps) {
           pipelineId={review.pipelineId}
           title={review.title}
           onClose={closeReview}
-          onOpenConversation={(conversationId) => {
-            closeReview();
-            openRecorded({ path: null, conversationId });
-          }}
         />
       ) : null}
       {/* The window's reader, and the agent it is bringing in, in a slot of
