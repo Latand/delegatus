@@ -835,6 +835,7 @@ test.each(["missing", "malformed", "prerelease", "numeric"])("refuses an unappro
     }));
     await f.git("add", "package.json"); await f.git("commit", "-m", "invalid release version");
     f.pipeline.lastPassedCommit = await f.git("rev-parse", "HEAD");
+    f.verify(f.pipeline.lastPassedCommit);
     f.pipeline.publishedCommit = f.pipeline.lastPassedCommit;
     f.reviewedAttempt.outputBaseHead = f.pipeline.lastPassedCommit;
     expect((await f.push("origin", "HEAD:refs/heads/main")).code).toBe(0);

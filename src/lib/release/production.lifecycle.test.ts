@@ -243,7 +243,7 @@ test("production observer and controller recover the closed preparation at its r
   result.ports.observe = async (...args) => {
     const observed = await result.productionObserve(...args);
     observedRecovery.push(observed?.recovery ?? null);
-    return observed && { ...observed, policy: { ...observed.policy, enabled: true, tickEnabled: true, mergeEnabled: true,
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64), policy: { ...observed.policy, enabled: true, tickEnabled: true, mergeEnabled: true,
       checks: "green", tools: [],
       deployments: [{ revision: oldCut, at: Date.parse(at) - 8 * 3_600_000 }, { revision: newerCut, at: Date.parse(at) - 7 * 3_600_000 }],
       isAncestor: async (ancestor: string, descendant: string) => ancestor === descendant || ancestor === oldCut && descendant === newerCut } };
@@ -435,7 +435,7 @@ test.each(["batch", "suffixed-title", "wrong-branch", "unmerged", "wrong-base", 
       if (scenario === "proof-withdrawn") fs.writeFileSync(result.pullRequestsFile, "[]");
       if (scenario === "engine-receipt-forge-unavailable") fs.unlinkSync(result.pullRequestsFile);
     }
-    return observed && { ...observed,
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64),
       policy: { ...observed.policy, ...(scenario.startsWith("engine-receipt") ? { minChanges: 0, minGapHours: 0,
         lastTag: { ...observed.policy.lastTag, at: Date.parse(at) - 24 * 3_600_000 } } : {}),
       tickEnabled: true, mergeEnabled: true,
@@ -505,7 +505,7 @@ if [ "$offset" = 1 ]; then set -- --no-replace-objects "$@"; fi
 PATH='${gitPath}' exec git "$@"
 `, { mode: 0o700 });
     }
-    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true, minChanges: 0,
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64), policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true, minChanges: 0,
       minGapHours: 0, lastTag: { ...observed.policy.lastTag, at: 0 }, deployments: [{ revision: h.cut, at: 0 }] } };
   };
   const admitted: { request: CreatePipelineRequest; key: string }[] = [];
@@ -570,7 +570,7 @@ test.each(["suffixed-title", "engine-receipt"])("reverting the main version duri
       await h.git("revert", "--no-edit", h.integrated);
       reverted = true;
     }
-    return observed && { ...observed, policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true } };
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64), policy: { ...observed.policy, tickEnabled: true, mergeEnabled: true } };
   };
   result.ports.create = async () => { throw new Error("unexpected publisher"); };
   expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-version-reverted");
@@ -636,7 +636,7 @@ test("a tag arriving during the engine handoff keeps the saved claim pending unt
       await h.git("tag", "-a", "v1.1.0", h.integrated, "-m", "Delegatus 1.1.0", "-m", `Release-Cut: ${h.cut}`);
       manifest = null;
     }
-    return observed;
+    return observed && { ...observed, captureSeal: "llv-readme-test:" + "a".repeat(64) };
   };
   result.ports.create = async () => { throw new Error("unexpected publisher"); };
   expect(await result.withForge(() => result.controller.reconcile(project))).toBe("release: release-in-flight");
