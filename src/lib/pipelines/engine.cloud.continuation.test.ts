@@ -6,6 +6,7 @@ import { setClaudeCloudTasks, setCodexCloudEnvironmentId } from "@/lib/projects/
 import { createClaudeCloudStageClient } from "./cloudClaudeClient";
 import { fakeClaudeCloud } from "./claudeCloud.fixture";
 import { PUBLICATION_PENDING_DETAIL } from "./headContinuation";
+import { publicationChallenge } from "./publicationGrant";
 import { CloudSubmissionNotStartedError } from "./cloudHostedClient";
 import { HostedCloudError } from "./cloudHostedErrors";
 import { create, stage, lane, attempt, fixture, step, submitted, taskId } from "./engine.cloud.fixture";
@@ -369,6 +370,77 @@ test("an answered decision waits for the publication of the stage's head instead
 }, 90_000);
 
 const operator = { kind: "operator" } as never;
+
+test.each(["success", "admission", "reservation", "transport"] as const)(
+  "a fresh owner grant retries only the refused continuation (%s)", async boundary => {
+    const f = await partialCloudBuilder(`continuation-grant-${boundary}`);
+    try {
+      const { ports } = f.h, exec = ports.exec, head = await f.head(), id = lane().id;
+      const verdict = attempt().verdict;
+      savePipelines([{ ...lane(), publicationRetryGate: {} }]);
+      let pushes = 0, changeOnRead = "";
+      const changeParent = () => {
+        const row = lane();
+        row.runs[0]!.attempts.at(-1)!.headContinuation!.parentSha = "a".repeat(40);
+        savePipelines([row]);
+      };
+      ports.exec = async (command, args, ...rest) => {
+        if (command === "git" && args[0] === "push") pushes++;
+        const result = await exec(command, args, ...rest);
+        if (changeOnRead && args[0] === changeOnRead) {
+          changeOnRead = "";
+          changeParent();
+        }
+        return result;
+      };
+      const allow = refusePushes(f.origin);
+      expect((await f.publish(head)).error).toContain("REFUSED-BY-POLICY");
+      allow();
+      const refused = lane();
+      const request = { action: "publish" as const, acceptedSha: head, publicationRetryChallenge: publicationChallenge(refused) };
+      expect(request.publicationRetryChallenge).toBeTruthy();
+      const retry = () => rawPatchPipeline(id, request, ports, operator);
+      expect((await rawPatchPipeline(id, request, ports, agentWithoutRole)).status).toBe(403);
+      for (const acceptedSha of [f.base, head.slice(0, 10), "f".repeat(40)]) {
+        expect((await rawPatchPipeline(id, { ...request, acceptedSha }, ports, operator)).status).toBe(409);
+      }
+      const other = structuredClone(refused);
+      other.delivery!.operation!.sha = other.runs[0]!.attempts.at(-1)!.headContinuation!.sha = "b".repeat(40);
+      expect((await rawPatchPipeline(id, { ...request, publicationRetryChallenge: publicationChallenge(other) }, ports, operator)).status).toBe(409);
+      expect(lane()).toEqual(refused);
+      expect(pushes).toBe(1);
+      if (boundary === "admission") {
+        changeOnRead = "merge-base";
+        expect((await retry()).status).toBe(409);
+        expect(changeOnRead).toBe("");
+        expect(lane().delivery!.operation).toEqual(refused.delivery!.operation);
+        expect(pushes).toBe(1);
+        return;
+      }
+      expect((await retry()).error).toBeUndefined();
+      expect((await retry()).status).toBe(409);
+      if (boundary === "reservation") changeParent();
+      if (boundary === "transport") changeOnRead = "ls-remote";
+      const { publishPipelineBranch } = await import("./git");
+      const result = await publishPipelineBranch(lane(), ports.exec, { acceptedSha: head });
+      expect(changeOnRead).toBe("");
+      expect(result.ok).toBe(boundary === "success");
+      expect(lane().delivery!.operation!.state).toBe("settled");
+      expect((await retry()).status).toBe(409);
+      expect(pushes).toBe(boundary === "success" ? 2 : 1);
+      expect(await f.remoteHead()).toBe(boundary === "success" ? head : f.base);
+      expect(lane()).toMatchObject({ state: "needs_decision", lastPassedCommit: f.base });
+      expect(attempt().verdict).toEqual(verdict);
+      expect(attempt().acceptedForReview).not.toBe(true);
+      if (boundary === "success") {
+        expect(publicationChallenge(lane())).toBeUndefined();
+        expect((await patchPipeline(id, { action: "retry-stage" }, ports)).error).toBeUndefined();
+        await submitted(f.h);
+        expect(f.submits.map(input => input.headSha)).toEqual([f.base, head]);
+        expect(pushes).toBe(2);
+      }
+    } finally { await f.cleanup(); }
+  }, 90_000);
 
 /** Another lane for the same branch, as creation records it. */
 async function competingLane(name: string, owner = lane()) {

@@ -45,7 +45,7 @@ export function unacceptedPublishedHeads(pipeline: Pipeline): string[] {
 }
 
 /** The attempt the lane is parked on, when `sha` is the head published for it. */
-function continuationAttempt(pipeline: Pipeline, sha: string): PipelineStageAttempt | null {
+export function continuationAttempt(pipeline: Pipeline, sha: string): PipelineStageAttempt | null {
   if (pipeline.state !== "needs_decision") return null;
   const attempt = pipeline.runs.find((run) => run.stageId === pipeline.cursor?.stageId)?.attempts.at(-1);
   return attempt?.headContinuation?.sha === sha && attempt.headContinuation.parentSha === pipeline.lastPassedCommit ? attempt : null;

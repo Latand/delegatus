@@ -233,7 +233,7 @@ import { cachedKindOf, canonicalRepository, pipelineRepository, recordedLanePull
 import { boundedRepository, editStoredWorkLinks, githubRepositoryOfRemote, normalizeWorkLinkInput, resolvePipelineLinks, workLinkInputs, type NormalizedWorkLink } from "@/lib/forge/workLinks";
 import { productionDeputyPrincipal } from "@/lib/orchestrator/deputies";
 import { mayAnswerPipelineDecision } from "./pipelineDecisionAuthority";
-import { automaticPublication, publicationChallenge, retryRequired, validRetry } from "./publicationGrant";
+import { automaticPublication, publicationChallenge, publicationRetryTarget, retryRequired, validRetry } from "./publicationGrant";
 import type { PublicationOrigin } from "./types";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import type {
@@ -20617,7 +20617,7 @@ async function applyPipelinePatch(
     if (pipeline.publicationRetryGate?.after) {
       if (!callerProven || !mayAnswerPipelineDecision(pipeline, actor, "decision")) return { error: "publication retry requires a lane owner", status: 403 };
       if (!req.publicationRetryChallenge || req.publicationRetryChallenge !== publicationChallenge(pipeline)
-        || req.acceptedSha !== pipeline.lastPassedCommit) return { error: retryRequired, status: 409 };
+        || req.acceptedSha !== publicationRetryTarget(pipeline)) return { error: retryRequired, status: 409 };
     }
     let accepted = pipeline.lastPassedCommit;
     if (req.acceptedSha !== undefined && req.acceptedSha.toLowerCase() !== pipeline.lastPassedCommit.toLowerCase()) {
@@ -20645,6 +20645,7 @@ async function applyPipelinePatch(
     // start of a Cloud retry, never accepted as passed or reviewed.
     const failedContinuation = moved && req.acceptedSha !== undefined && !custodyAcceptance
       ? failedStageContinuationAttempt(pipeline) : null;
+    if (pipeline.publicationRetryGate?.after && moved && !failedContinuation) return { error: retryRequired, status: 409 };
     let continuationRemoteSha = pipeline.publishedCommit;
     let replacesPassed = false;
     let custodyProducer: RepairProducerEvidence | undefined;
@@ -20742,7 +20743,7 @@ async function applyPipelinePatch(
       const after = current.publicationRetryGate?.after;
       const challenge = req.publicationRetryChallenge;
       if (after && (!callerProven || !mayAnswerPipelineDecision(current, actor, "decision"))) return { error: "publication retry requires a lane owner", status: 403 };
-      if (challenge !== publicationChallenge(current) || after && (!challenge || req.acceptedSha !== current.lastPassedCommit)) {
+      if (challenge !== publicationChallenge(current) || after && (!challenge || req.acceptedSha !== publicationRetryTarget(current))) {
         return { error: retryRequired, status: 409 };
       }
       const origin: PublicationOrigin = { source: "owner-action", actor: actor ?? { kind: "agent", role: null, conversationId: null }, decisionId: crypto.randomUUID(),
