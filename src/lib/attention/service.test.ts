@@ -527,6 +527,7 @@ test("the phone reads the root agent's recent requests as notices, newest first,
   /* The second superseded the first: one root, one speaker. */
   expect(notices[0]).toEqual({
     id: "attention_2",
+    project: frame.project,
     reason: "The lane needs a decision.",
     target: { kind: "pipeline", pipelineId: "lane-1" },
     contextLabel: "review stage",

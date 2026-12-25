@@ -57314,3 +57314,171 @@ describe("Year in Delegatus", () => {
     } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
   }, 360_000);
 });
+
+describe("agent attention while writing", () => {
+  browserTest("a notice preserves the active editor and dictation until clicked on desktop and phone", async () => {
+    type WritingWindow = import("../attention/needsYouPanel.fixture").WritingWindow;
+    const out = path.join(process.env.LLV_EVIDENCE_DIR || ".artifacts", "attention-writing");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/attention-writing"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
+    const failures: string[] = [];
+    try {
+      for (const phone of [false, true]) for (const screen of ["project", "legatus", "overview", "switch", "same"] as const) {
+        const name = `${phone ? "phone" : "desktop"}-${screen}`;
+        const writing = screen === "same" ? "same" : screen === "switch" ? "directed" : "other";
+        const seat = !phone && (screen === "project" || screen === "same") ? "&seat=beside" : "";
+        const url = `${server.base}?lang=en&legatus=normal&scenario=forms&forms=2&chat=long${seat}&agentAsk=1&writing=${writing}${screen === "overview" ? "&overview=1" : ""}`;
+        const { page, context, pageErrors } = await openFixture(browser, url, phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+          "light", "en", "reduce", phone, 1, new Date("2026-12-03T10:31:01Z"));
+        page.setDefaultTimeout(15_000);
+        try {
+          const raise = async () => {
+            await page.evaluate(() => {
+              (window as WritingWindow).__fixtureRaise = true;
+              document.dispatchEvent(new Event("visibilitychange"));
+            });
+            await page.waitForFunction(() => (window as WritingWindow).attention.waiting);
+          };
+          const project = () => page.evaluate(() => (window as WritingWindow).attention.project());
+          await page.locator(phone ? "[data-mobile2-bar]" : screen === "overview" ? '[data-testid="overview-body"]' : "[data-attention-count]").first().waitFor();
+          if (screen === "switch") {
+            expect(await project()).toBe("delegatus");
+            await raise();
+          }
+          if (screen === "legatus" || screen === "switch") {
+            if (phone) {
+              await page.click('[data-mobile2-open="projects"]');
+              await page.click("[data-mobile2-legatus]");
+            } else await page.click("[data-attention-count]");
+            await page.locator("[data-legatus-screen]").waitFor();
+          }
+          /* The state board has a search field. On the column layout the
+             conversation editor stays over the Overview. */
+          let search = false;
+          if (screen === "overview") {
+            await page.locator('[data-testid="overview-body"]').waitFor();
+            const reader = await page.evaluate(() => (window as WritingWindow).attention.reader);
+            if (phone) await page.evaluate(path => { location.hash = "#f=" + encodeURIComponent(path); }, reader);
+            else {
+              const member = page.locator(`[data-member="${reader}"]`).first();
+              const find = page.locator("[data-overview-search]");
+              await member.or(find).first().waitFor();
+              search = await find.isVisible();
+              if (!search) await member.click();
+            }
+          } else if (phone) await page.locator("[data-mobile2-seat-open]").first().click();
+
+          const composer = page.locator('[data-testid="composer-input-unit"]:visible').first();
+          const field = search ? page.locator("[data-overview-search]") : composer.locator("textarea[data-composer-field]");
+          await field.waitFor();
+          const mic = await page.evaluateHandle(() => {
+            const tracks: MediaStreamTrack[] = [];
+            const devices = navigator.mediaDevices;
+            const get = devices.getUserMedia.bind(devices);
+            devices.getUserMedia = async constraints => {
+              const stream = await get(constraints);
+              tracks.push(...stream.getAudioTracks());
+              return stream;
+            };
+            return tracks;
+          });
+          const recording = composer.locator('[data-composer-send="recording"]');
+          if (!search) {
+            await composer.locator("[data-mic-phase]").click();
+            await recording.waitFor();
+          }
+          await field.fill("Writing an answer");
+          await field.press("Home");
+          await field.press("ArrowRight");
+          const editor = await field.elementHandle();
+          const read = () => editor.evaluate(node => {
+            const input = node as HTMLTextAreaElement;
+            return {
+              url: location.href, stored: localStorage.getItem("llvProject"), project: (window as WritingWindow).attention.project(),
+              legatus: !!document.querySelector("[data-legatus-screen]"), overview: !!document.querySelector('[data-testid="overview-body"]'),
+              conversation: document.querySelector("[data-mobile2-conversation]")?.getAttribute("data-mobile2-conversation"),
+              focus: document.activeElement === input, text: input.value, caret: [input.selectionStart, input.selectionEnd],
+            };
+          });
+          const blurred = await editor.evaluateHandle(node => {
+            const events: string[] = [];
+            node.addEventListener("blur", event => events.push(event.type));
+            return events;
+          });
+          const before = await read();
+          expect(before.stored).toBe(screen === "project" || screen === "same" ? "delegatus" : "__overview__");
+          if (!phone) expect(before.legatus).toBe(screen === "legatus" || screen === "switch");
+          expect(before).toMatchObject({ focus: true, text: "Writing an answer", caret: [1, 1] });
+          if (screen !== "switch") await raise();
+          await page.evaluate(() => (window as WritingWindow).attention.release());
+          const notice = page.locator(phone ? "[data-mobile2-open=notices][data-mobile2-notice]" : 'button[data-sound-caption="your-move"]');
+          await notice.waitFor();
+          await page.screenshot({ path: path.join(out, name + ".png") });
+          expect(await read()).toEqual(before);
+          expect(await blurred.jsonValue()).toEqual([]);
+          if (search) expect(before.overview).toBe(true);
+          else {
+            expect(await mic.evaluate(tracks => tracks.map(track => track.readyState))).toEqual(["live"]);
+            expect(await recording.isVisible()).toBe(true);
+          }
+          expect(await page.evaluate(() => (window as WritingWindow).__fixtureAsk ?? [])).toEqual(!phone && screen === "switch" ? ["stand-down"] : []);
+          console.log(name, before.project, before.stored, search ? "search preserved" : "editor and microphone preserved");
+          const target = await page.evaluate(mobile => {
+            const { conversationId, target } = (window as WritingWindow).attention;
+            return mobile ? conversationId : target;
+          }, phone);
+          await notice.click();
+          if (phone) await page.click("[data-mobile2-notice-open=conversation]");
+          const destination = phone ? `[data-mobile2-screen="chat"][data-mobile2-conversation="${target}"]` : `[data-agent-window] [data-reader-path="${target}"]`;
+          await page.locator(destination).waitFor();
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, name + "-failed.png") });
+          const active = await page.locator("[data-mobile2-screen]").first().getAttribute("data-mobile2-conversation", { timeout: 500 }).catch(() => null);
+          failures.push(`${name}: ${active} ${pageErrors.join(" ")} ${String(error).slice(0, 550)}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
+describe("agent attention while writing", () => {
+  browserTest("a click survives a slow catalog and a missing summary row", async () => {
+    type WritingWindow = import("../attention/needsYouPanel.fixture").WritingWindow;
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/attention-writing"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const phone of [false, true]) for (const catalog of ["loading", "pinned"]) {
+        const url = `${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2&agentAsk=1&writing=other&catalog=${catalog}`;
+        const { page, context, pageErrors } = await openFixture(browser, url, phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+          "dark", "uk", "reduce", phone, 1, new Date("2026-12-03T10:31:01Z"));
+        page.setDefaultTimeout(12_000);
+        try {
+          if (catalog === "loading") await page.waitForFunction(() => (window as WritingWindow).attention.filesWaiting);
+          else await page.locator(phone ? "[data-phone-card]" : "[data-kanban-board] .card").first().waitFor();
+          await page.evaluate(() => {
+            (window as WritingWindow).__fixtureRaise = true;
+            (window as WritingWindow).attention.release();
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+          if (phone) await page.click("[data-mobile2-open=notices][data-mobile2-notice]");
+          const button = page.locator(phone ? "[data-mobile2-notice-open=conversation]" : "button[data-caption-what=attention]");
+          await button.waitFor();
+          expect(await button.innerText()).toContain("Експорт звітів");
+          await button.click();
+          await page.waitForFunction(() => (window as WritingWindow).attention.filesWaiting);
+          const target = await page.evaluate(mobile => {
+            const request = (window as WritingWindow).attention;
+            request.releaseFiles();
+            return mobile ? request.conversationId : request.target;
+          }, phone);
+          await page.locator(phone ? `[data-mobile2-screen=chat][data-mobile2-conversation="${target}"]` : `[data-agent-window] [data-reader-path="${target}"]`).waitFor();
+          expect(pageErrors).toEqual([]);
+          console.log(phone ? "phone" : "desktop", catalog, "opened the requested conversation");
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
+});
