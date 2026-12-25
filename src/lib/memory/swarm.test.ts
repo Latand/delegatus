@@ -10,7 +10,8 @@ import { canonicalScope, deleteRule, learnedRulesSnapshot, leaveLessons, project
 import { learnedRulesForLaunchProfile } from "./roleLaunch";
 import { memoryDeliveries, type MemoryEngineStart } from "./deliveryLedger";
 import { CLEAN_ROLE_IDS } from "./eligibility";
-import { renderLearnedRulesSelection } from "./roleRender";
+import { blockLayout, renderLearnedRulesSelection } from "./roleRender";
+import { storedLeftOutLine } from "./leftOutRules";
 import { scopeChars } from "./roleConsolidate";
 import { scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import { updatePreferences, telemetryFile, preferences } from "@/lib/telemetry/store";
@@ -114,9 +115,12 @@ test("off preserves the exact four-scope block; on inserts the fifth scope after
   const block = await learnedRulesForLaunchProfile(profile, start());
   expect(block).toBe(on.block);
   expect(memoryDeliveries()[0].delivery.rules).toContainEqual({ id: entry().id, hash: digest(TEXT) });
-  const clipped = learnedRulesSnapshot(PROJECT, "builder", Buffer.byteLength(on.block) - 1);
-  expect(Buffer.byteLength(clipped.block)).toBeLessThan(Buffer.byteLength(on.block));
-  expect(clipped.entries.length).toBeLessThan(on.entries.length);
+  // Long enough that dropping one rule also pays for the notice that says so.
+  packRules.push(entry(`Read the fixture's record ${"before the next step ".repeat(25)}`));
+  const full = learnedRulesSnapshot(PROJECT, "builder");
+  const clipped = learnedRulesSnapshot(PROJECT, "builder", Buffer.byteLength(full.block) - 1);
+  expect(Buffer.byteLength(clipped.block)).toBeLessThan(Buffer.byteLength(full.block));
+  expect(clipped.entries.length).toBeLessThan(full.entries.length);
 });
 
 test("an empty opted-in pack still has a separate scope; opting out removes it from the window cache", () => {
@@ -231,6 +235,32 @@ test("opt-out hides a frozen swarm selection without losing the original selecti
   const off = await learnedRulesForLaunchProfile(profile, start());
   expect(off).toBe(learnedRulesSnapshot(PROJECT, "builder").block);
   expect(memoryDeliveries().at(-1)!.delivery.rules.some(rule => rule.id === entry().id)).toBe(false);
+  updatePreferences({ swarmRules: true });
+  expect(await learnedRulesForLaunchProfile(profile, start())).toBe(first);
+});
+
+test.each([0, 1, 3])("opt-out leaves only the %i local omissions on a resumed attempt", async extra => {
+  packRules[0] = entry("Verify telescopes before opening observatory windows.");
+  const original = seed();
+  const rows = Array.from({ length: 36 + extra }, (_, i) => ({ ...original,
+    id: `r_${(i + 1).toString(16).padStart(16, "0")}`, rule: `Check ledger record ${i} `.padEnd(226, "x") }));
+  roleMemoryCollection()!.boundedPatch(rows.length + 1, tx => {
+    for (const row of rows) tx.put(row);
+    tx.put({ kind: "scope", scope: original.scope, revision: 2, active: rows.map(row => row.id), history: [] });
+  });
+  updatePreferences({ swarmRules: true });
+  const first = (await learnedRulesForLaunchProfile(profile, start()))!;
+  expect(blockLayout(first).omitted).toBe(extra + 1);
+  expect(storedLeftOutLine(first)).toContain("observatory");
+  updatePreferences({ swarmRules: false });
+  const off = (await learnedRulesForLaunchProfile(profile, start()))!;
+  expect(off).not.toContain("Swarm rules");
+  expect(off.match(/^- \[r_/gm)).toHaveLength(36);
+  expect(blockLayout(off).omitted).toBe(extra);
+  const notice = storedLeftOutLine(off);
+  expect(notice).not.toMatch(/swarm rules|observatory|opening|telescopes|windows/);
+  if (extra) expect(notice).toContain(`${extra} more active rule${extra === 1 ? "" : "s"}. Find one with search_memory: project ${PROJECT},`);
+  else expect(notice).toBe("");
   updatePreferences({ swarmRules: true });
   expect(await learnedRulesForLaunchProfile(profile, start())).toBe(first);
 });

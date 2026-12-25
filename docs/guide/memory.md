@@ -15,7 +15,8 @@ default is none.
 
 - **Rewrite a rule** it was given, by its id, with sharper or more general
   text. The rule keeps its id and level, and the earlier text is kept as a
-  version that can be restored.
+  version that can be restored. Only the curator can promote a role rule
+  to every project or rewrite it there.
 - **Leave one new rule**, when that rule would change what an agent does on a
   different task, at the narrowest level that holds: the agents of its role,
   every role in the project, or every project on the machine.
@@ -23,8 +24,14 @@ default is none.
   another id of one task is refused, and that detail belongs in the stage
   report.
 
-Agents of that level read the rules in their engine instructions at every
-start. Review and verification stages get none and leave none.
+At launch, Delegatus matches words in the task to rules locally. The block
+holds up to 24,000 bytes. It reserves up to 3,000 characters for principles
+and groups related practices and details under them. Review and verification
+stages get none and leave none.
+
+A role can keep 20,000 characters of rules for this project and 30,000
+across projects. The project and machine each have a target of 15,000.
+The rules window shows the size near each target.
 
 ### Manage the rules
 
@@ -81,7 +88,10 @@ searchable with `search_memory` and in the transcripts.
 ## Shared memory
 
 Claude and Codex keep separate memories. `search_memory` lets an agent on
-either engine query what both have learned.
+either engine query what both have learned, and find a learned rule from a
+question or a few words. Each hit says which words matched and whether the match
+is exact, strong or weak. When an agent starts with only part of its rules, its
+rules block says how many were left out and on which subjects.
 
 ### Turn it on
 

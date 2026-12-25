@@ -14,9 +14,9 @@ import { stopWorktreeSweepWorker } from "@/lib/pipelines/worktreeSweepWorker";
 import { defaultSeatTickSources } from "@/lib/monitor/seatTickSources";
 import { input as tickInput } from "@/lib/boardMaintenance/testFixture";
 import { roleIsClean } from "../eligibility";
-import { ROLE_MEMORY_BOUND, CURATION_INTERVAL_MS, type RoleMemoryRule, type RuleSource } from "../roleTypes";
+import { ROLE_MEMORY_BOUNDS, CURATION_INTERVAL_MS, type RoleMemoryRule, type RuleSource } from "../roleTypes";
 import { legacyAcceptedRules, legacySeatCopies, scopeChars } from "../roleConsolidate";
-import { canonicalScope, joinMovedScopes, leaveLessons, newRuleId, projectView, recordLessonRequest, learnedRulesBlock, learnedRulesSnapshot, roleMemoryCollection, roleScope, projectScope, restoreRule, deleteRule, storedLessonTexts } from "../roleStore";
+import { canonicalScope, joinMovedScopes, leaveLessons, newRuleId, projectView, recordLessonRequest, revertRule, learnedRulesBlock, learnedRulesSnapshot, roleMemoryCollection, roleScope, projectScope, restoreRule, deleteRule, storedLessonTexts } from "../roleStore";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { claimPass, curationCollection, readPassAuthority, currentPassAuthority, machinePassAuthority, passForConversationAuthority, currentPass, curationPanelRuns, curationStatus, curationStatusCooperatively, curationView, machinePass, patchPass, readPass, type CuratorPass } from "./store";
 import { curatorCallerOf } from "./guard";
@@ -40,6 +40,7 @@ import { groupHideState } from "@/lib/tasks/groupHide";
 import { commitTaskMembership } from "@/lib/tasks/membership";
 import { confirmMemoryDelivery, recordMemoryDelivery } from "../deliveryLedger";
 import { projectedScopeRows, projectViewRowsCooperatively } from "../roleViewSource";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 const PROJECT = "curation-fixture";
 const NOW = Date.parse("2026-10-11T00:00:00Z");
@@ -86,7 +87,7 @@ function input(scopes: Record<string, string[]>, edits: Partial<CurationApply> =
     return { scope, revision: held?.kind === "scope" ? held.revision : 0, order };
   }), ...edits };
 }
-const capacity = (id = "r_0000000000000000", ratio = 1) => Math.floor((ROLE_MEMORY_BOUND * ratio + 1) / (scopeChars([{ id, rule: "x".repeat(300), why }]) + 1));
+const capacity = (id = "r_0000000000000000", ratio = 1, bound: number = ROLE_MEMORY_BOUND) => Math.floor((bound * ratio + 1) / (scopeChars([{ id, rule: "x".repeat(300), why }]) + 1));
 function ended(p: CuratorPass, delta = 1000) { patchPass(p.id, { state: "succeeded", endedAt: at(delta) }); }
 
 test("scope reads identify compressed active and budget rules without enforcing the hint", async () => {
@@ -118,8 +119,8 @@ test("scope reads identify compressed active and budget rules without enforcing 
   expect(next.rules.find(r => r.id === active)?.earlierText).toHaveProperty("rule", compressed);
 });
 
-test("curation reads and applies the shared scope bound and refuses an overflow atomically", async () => {
-  expect(ROLE_MEMORY_BOUND).toBe(15_000);
+test("curation reads and applies the scope's own bound and refuses an overflow atomically", async () => {
+  expect(ROLE_MEMORY_BOUND).toBe(20_000);
   const scope = roleScope(PROJECT, "builder"), ids: string[] = [];
   // Fixed identifiers and actual injected-line sizes fill the exact code-point bound.
   while (true) {
@@ -127,7 +128,9 @@ test("curation reads and applies the shared scope bound and refuses an overflow 
     const used = scopeChars(ids.map(row));
     const available = ROLE_MEMORY_BOUND - used - (ids.length ? 1 : 0) - scopeChars([{ id, rule: "", why }]);
     if (available < 20) break;
-    ids.push(fixture(scope, { id, rule: "Check the owner. ".repeat(20).slice(0, Math.min(300, available)) }));
+    // Never leave a remainder too small to hold the last rule.
+    const size = available > 300 && available < 360 ? 200 : Math.min(300, available);
+    ids.push(fixture(scope, { id, rule: "Check the owner. ".repeat(20).slice(0, size) }));
   }
   expect(scopeChars(ids.map(row))).toBe(ROLE_MEMORY_BOUND);
   const extra = fixture(scope, { id: "r_bound_extra", state: "archived", reason: "budget" });
@@ -1158,7 +1161,7 @@ test("curator reads and the window distinguish rewrites across the same clock in
   const reread = await readCuration(next, scope);
   expect("rules" in reread && reread.rules.find(item => item.id === one)?.newSincePass).toBe(false);
 });
-test.each([roleScope(PROJECT, "builder"), "role:*:builder"])("pass undo preserves a later agent rewrite at the same clock instant in %s", to => {
+test.each([roleScope(PROJECT, "builder"), "role:*:builder"])("only project-local rules accept a later agent rewrite at the same clock instant in %s", to => {
   const scope = roleScope(PROJECT, "builder"), one = fixture(scope), p = pass();
   applyCuration(p, input({ [scope]: to === scope ? [one] : [], ...(to === scope ? {} : { [to]: [one] }) }, {
     rewrite: [{ id: one, rule: "Inspect the scope readers before changing stored guidance.", note: why }], ...(to === scope ? {} : { move: [{ id: one, to, note: "The target scope has the same readers." }] }),
@@ -1166,6 +1169,14 @@ test.each([roleScope(PROJECT, "builder"), "role:*:builder"])("pass undo preserve
   const source: RuleSource = { project: PROJECT, pipelineId: "clock-undo", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "clock-writer" };
   recordLessonRequest({ ...source, at: at() });
   const later = "Inspect current readers and scope ownership before changing stored guidance.";
+  if (to !== scope) {
+    expect(() => leaveLessons({ request: source, source, lessons: [], rewrite: { id: one, rule: later, why }, none: null, now: at() })).toThrow("only the curator");
+    expect(row(one).rule).toBe("Inspect the scope readers before changing stored guidance.");
+    ended(p);
+    expect(revertCuratorPass(p.id, at(2000)).skipped).toEqual([]);
+    expect(row(one).scope).toBe(scope);
+    return;
+  }
   leaveLessons({ request: source, source, lessons: [], rewrite: { id: one, rule: later, why }, none: null, now: at() });
   ended(p);
   expect(revertCuratorPass(p.id, at(2000)).skipped).toEqual([one]);
@@ -1372,6 +1383,109 @@ test.each([roleScope(PROJECT, "visual-critic"), projectScope(PROJECT)])("split u
   expect(row(one).rule).toBe(text); expect(row(part).reason).toBe("undone");
   expect(projectView(PROJECT).scopes.find(s => s.scope === to)!.active).toEqual([]);
 });
+test("a pass layers rules and links them to a principle, and its undo restores what they were", async () => {
+  const scope = roleScope(PROJECT, "builder"), everywhere = "role:*:builder";
+  const principle = fixture(everywhere), practice = fixture(scope), specific = fixture(scope, { layer: "practice" }), p = pass();
+  const listed = async () => (await readCuration(p, undefined, undefined, NOW)).scopes.filter(s => [scope, everywhere].includes(s.scope)).map(s => [s.scope, (s as { unlayered?: number }).unlayered]);
+  expect(new Map(await listed() as [string, number][])).toEqual(new Map([[scope, 1], [everywhere, 1]]));
+  applyCuration(p, input({ [scope]: [practice, specific], [everywhere]: [principle] }, { layer: [
+    { id: principle, layer: "principle" }, { id: practice, layer: "practice", parent: principle }, { id: specific, layer: "specific", parent: principle },
+  ] }), at(100));
+  expect([principle, practice, specific].map(id => [row(id).layer, row(id).parent])).toEqual([["principle", undefined], ["practice", principle], ["specific", principle]]);
+  expect([principle, practice, specific].map(id => [row(id).rule, row(id).versions])).toEqual(Array(3).fill([text, undefined]));
+  expect(new Map(await listed() as [string, number][])).toEqual(new Map([[scope, 0], [everywhere, 0]]));
+  const page = await readCuration(p, scope, undefined, NOW);
+  expect(page).toMatchObject({ holdsPrinciples: false, principles: [{ id: principle, scope: everywhere, rule: text }] });
+  // The parent is part of the same word: leaving it out unlinks the rule.
+  applyCuration(p, input({ [scope]: [practice, specific] }, { layer: [{ id: practice, layer: "specific" }] }), at(200));
+  expect([row(practice).layer, row(practice).parent]).toEqual(["specific", undefined]);
+  expect(row(specific).parent).toBe(principle);
+  ended(p); expect(revertCuratorPass(p.id, at(2000)).skipped).toEqual([]);
+  expect([principle, practice, specific].map(id => [row(id).layer, row(id).parent])).toEqual([[undefined, undefined], [undefined, undefined], ["practice", undefined]]);
+});
+test("curation counts distinct effective layer and parent changes in the result and the stored pass", () => {
+  const scope = "role:*:builder";
+  const id = fixture(scope, { id: "r_0000000000000001" }), p = pass();
+  const order = { [scope]: [id] };
+  const layer = [{ id, layer: "principle" as const }];
+  expect(applyCuration(p, input(order, { layer }), at(100)).counts.changed).toBe(1);
+  expect(readPass(p.id)!.counts.changed).toBe(1);
+  expect(applyCuration(p, input(order, { layer }), at(200)).counts.changed).toBe(0);
+  expect(readPass(p.id)!.counts.changed).toBe(1);
+  const parent = fixture(scope, { id: "r_0000000000000002", layer: "principle" });
+  const both = { [scope]: [id, parent] };
+  const rewrite = [{ id, rule: "Read the current scope before applying stored guidance.", note: "Clarify the check." }];
+  expect(applyCuration(p, input(both, { rewrite, layer: [{ id, layer: "practice", parent }] }), at(300)).counts.changed).toBe(1);
+  expect(readPass(p.id)!.counts.changed).toBe(2);
+  expect(applyCuration(p, input(both, { layer: [{ id, layer: "practice" }] }), at(400)).counts.changed).toBe(1);
+  expect(readPass(p.id)!.counts.changed).toBe(3);
+});
+
+test("reverting wording after a move restores only metadata valid in the current scope", () => {
+  const wide = "role:*:builder", local = projectScope(PROJECT);
+  const principle = fixture(wide, { id: "r_0000000000000001", layer: "principle" });
+  const id = fixture(wide, { id: "r_0000000000000002", layer: "specific", parent: principle });
+  const p = pass();
+  applyCuration(p, input({ [wide]: [], [local]: [id, principle] }, {
+    move: [id, principle].map(id => ({ id, to: local, note: "The condition applies to this project." })),
+    rewrite: [id, principle].map(id => ({ id, rule: "Read the current scope before applying stored guidance.", note: "Clarify the check." })),
+    layer: [id, principle].map(id => ({ id, layer: "practice" as const })),
+  }), at(100));
+  const restored = revertRule(row(principle).versions![0], at(200));
+  expect(restored.layer).toBeUndefined();
+  expect(restored.scope).toBe(local);
+  const child = revertRule(row(id).versions![0], at(300));
+  expect(child.layer).toBe("specific");
+  expect(child.parent).toBeUndefined();
+});
+
+test("a layer is refused where it cannot hold, and nothing is stored", () => {
+  const scope = roleScope(PROJECT, "builder"), everywhere = "role:*:builder", project = projectScope(PROJECT);
+  const principle = fixture(everywhere, { layer: "principle" }), long = fixture(everywhere, { rule: `${text} ${"Then read the owner again. ".repeat(6)}`.trim() });
+  const own = fixture(scope), shared = fixture(project), archived = fixture(scope, { state: "archived", reason: "stale", note: "The check it named is gone." }), p = pass();
+  const orders = { [scope]: [own], [everywhere]: [principle, long], [project]: [shared] };
+  for (const layer of [
+    [{ id: own, layer: "principle" as const }],
+    [{ id: long, layer: "principle" as const }],
+    [{ id: principle, layer: "principle" as const, parent: principle }],
+    [{ id: own, layer: "practice" as const, parent: own }],
+    [{ id: own, layer: "practice" as const, parent: long }],
+    [{ id: own, layer: "practice" as const, parent: "r_ffffffffffffffff" }],
+    // Other roles read the project's rules and never see a builder principle.
+    [{ id: shared, layer: "practice" as const, parent: principle }],
+    [{ id: archived, layer: "practice" as const }],
+    [{ id: own, layer: "practice" as const }, { id: own, layer: "specific" as const }],
+    [{ id: own, layer: "rule" as never }],
+  ]) refusal(p, input(orders, { layer }), "CURATE_LAYER");
+  // Moving or lengthening a principle must name its new layer in the same call.
+  const move = { move: [{ id: principle, to: scope, note: "Only this project's builders use it." }] };
+  const moved = { [scope]: [own, principle], [everywhere]: [long] };
+  refusal(p, input(moved, move), "CURATE_LAYER");
+  applyCuration(p, input(moved, { ...move, layer: [{ id: principle, layer: "practice" }] }), at(200));
+  expect(row(principle)).toMatchObject({ scope, layer: "practice" });
+});
+test("links follow a merged principle and drop when their principle goes away", () => {
+  const scope = roleScope(PROJECT, "builder"), everywhere = "role:*:builder";
+  const kept = fixture(everywhere, { layer: "principle" }), folded = fixture(everywhere, { layer: "principle" }), stale = fixture(everywhere, { layer: "principle" });
+  const child = fixture(scope, { layer: "practice", parent: folded }), orphan = fixture(scope, { layer: "specific", parent: stale }), p = pass();
+  applyCuration(p, input({ [everywhere]: [kept], [scope]: [child, orphan] }, {
+    merge: [{ into: kept, from: [folded], rule: text, note: "Both principles name one condition." }],
+    archive: [{ id: stale, reason: "stale", note: "The condition it named no longer exists.", where: "AGENTS.md" }],
+  }), at(100));
+  expect([row(child).parent, row(orphan).parent]).toEqual([kept, undefined]);
+  expect([row(child).layer, row(orphan).layer]).toEqual(["practice", "specific"]);
+});
+test("a new part and its principle can be layered in the call that splits them", () => {
+  const scope = roleScope(PROJECT, "builder"), everywhere = "role:*:builder";
+  const one = fixture(everywhere, { layer: "principle" }), p = pass();
+  const detail = "Inspect the requested scope through its stored revision before a second write.";
+  const part = `split:${one}:1`;
+  const parts = { split: [{ id: one, note: "Separate the principle from its local detail.", parts: [{ to: everywhere, rule: text }, { to: scope, rule: detail }] }] };
+  const result = applyCuration(p, input({ [everywhere]: [one], [scope]: [part] }, { ...parts, layer: [{ id: part, layer: "specific", parent: one }] }), at(100));
+  expect(result.counts.changed).toBe(2);
+  expect(row(one).layer).toBe("principle");
+  expect(row(result.placeholders[part])).toMatchObject({ layer: "specific", parent: one, rule: detail });
+});
 test("curator edits accept generic Node.js and Next.js guidance", () => {
   const scope = roleScope(PROJECT, "builder"), one = fixture(scope), p = pass();
   const rule = "Before changing Node.js or Next.js streaming behavior, test errors after the first write.";
@@ -1413,7 +1527,7 @@ test("restoring a budget archive participates in the order and cannot exceed the
   expect(projectView(PROJECT).scopes.find(s => s.scope === scope)!.active.map(r => r.id)).toEqual([one, restored]);
   const candidates = Array.from({ length: capacity() + 3 }, () => fixture(scope, { state: "archived", reason: "budget", rule: "General guidance applies before writing stored scope records. ".repeat(5) }));
   refusal(p, input({ [scope]: [one, restored, ...candidates] }, { restore: candidates }), "CURATE_BOUND");
-  expect(ROLE_MEMORY_BOUND).toBe(15_000);
+  expect(ROLE_MEMORY_BOUND).toBe(20_000);
 });
 test("pass undo skips a later writer, keeps new arrivals and reverses several calls", () => {
   const scope = roleScope(PROJECT, "builder"), one = fixture(scope), two = fixture(scope), p = pass();
@@ -2101,6 +2215,7 @@ for (const count of [capacity("r_host_000", 1.25) - 1, capacity("r_host_000", 1.
 
 describe("emergency retention asks every project whose pass reads the scope", () => {
   const OTHER = "curation-other-host";
+  const bound = ROLE_MEMORY_BOUNDS.machine; // the project scope has the same one
   const cases: { name: string; scope: string; lesson: "machine" | "project"; seatOn: string | null; archived: boolean }[] = [
     { name: "machine rules count a live host on another project", scope: "machine", lesson: "machine", seatOn: OTHER, archived: false },
     { name: "machine rules with no live host anywhere evict", scope: "machine", lesson: "machine", seatOn: null, archived: true },
@@ -2108,11 +2223,11 @@ describe("emergency retention asks every project whose pass reads the scope", ()
     { name: "a project's own rules count its own host", scope: projectScope(PROJECT), lesson: "project", seatOn: PROJECT, archived: false },
   ];
   for (const { name, scope, lesson, seatOn, archived } of cases) test(name, () => {
-    const ids = Array.from({ length: capacity("r_shared_00", 1.25) }, (_, i) => fixture(scope, {
+    const ids = Array.from({ length: capacity("r_shared_00", 1.25, bound) }, (_, i) => fixture(scope, {
       id: `r_shared_${String(i).padStart(2, "0")}`, createdAt: at(i), curatedAt: at(),
       rule: `Preserve condition category ${i}: ${"check durable evidence ".repeat(20)}`.slice(0, 300),
     }));
-    expect(scopeChars(ids.map(row))).toBeLessThan(ROLE_MEMORY_BOUND * 1.25);
+    expect(scopeChars(ids.map(row))).toBeLessThan(bound * 1.25);
     const f = hostingFixture();
     if (seatOn) f.seat(seatOn);
     const entry = {
@@ -2129,15 +2244,15 @@ describe("emergency retention asks every project whose pass reads the scope", ()
       expect(incoming.archived).toEqual(archived ? [ids[0]] : []);
       expect(row(ids[0]).state).toBe(archived ? "archived" : "active");
       expect(row(incoming.id).state).toBe("active");
-      if (archived) expect(incoming.scopeChars).toBeLessThanOrEqual(ROLE_MEMORY_BOUND * 1.25);
-      else expect(incoming.scopeChars).toBeGreaterThan(ROLE_MEMORY_BOUND * 1.25);
+      if (archived) expect(incoming.scopeChars).toBeLessThanOrEqual(bound * 1.25);
+      else expect(incoming.scopeChars).toBeGreaterThan(bound * 1.25);
     } finally { sources.mockRestore(); }
   });
 });
 
 test("a busy curator permits emergency eviction by evidence while keeping the returned and incoming rules", () => {
   const scope = roleScope(PROJECT, "builder");
-  const ids = Array.from({ length: capacity("r_emergency_00", 1.25) + 1 }, (_, i) => fixture(scope, {
+  const ids = Array.from({ length: capacity("r_emergency_00", 1.25) }, (_, i) => fixture(scope, {
     id: `r_emergency_${String(i).padStart(2, "0")}`, createdAt: at(i),
     rule: `Preserve condition category ${i}: ${"check durable evidence ".repeat(20)}`.slice(0, 300),
     curatedAt: i === 1 ? undefined : at(),
@@ -2153,7 +2268,7 @@ test("a busy curator permits emergency eviction by evidence while keeping the re
   pass();
   const incomingSource = { ...source, pipelineId: "emergency" };
   recordLessonRequest({ ...incomingSource, at: at(2000) });
-  const incoming = leaveLessons({ source: incomingSource, request: incomingSource, lessons: [{ scope: "role", rule: "Preserve new conditions until the curator can integrate them with existing guidance.", why }], none: null, now: at(2000) }).left[0];
+  const incoming = leaveLessons({ source: incomingSource, request: incomingSource, lessons: [{ scope: "role", rule: `Preserve new conditions: ${"check complete obligations ".repeat(20)}`.slice(0, 300), why }], none: null, now: at(2000) }).left[0];
   expect(incoming.archived).toEqual([ids[1]]);
   expect(row(ids[0]).state).toBe("active");
   expect(row(incoming.id).state).toBe("active");
@@ -2164,7 +2279,7 @@ test("a busy curator permits emergency eviction by evidence while keeping the re
 test.each(["unapplied", "applied"])("emergency retention credits application marks reported with the new lesson: %s", async usage => {
   const applied = usage === "applied";
   const scope = roleScope(PROJECT, "builder");
-  const ids = Array.from({ length: capacity(undefined, 1.25) + 1 }, (_, i) => fixture(scope, {
+  const ids = Array.from({ length: capacity(undefined, 1.25) }, (_, i) => fixture(scope, {
     id: `r_${i.toString(16).padStart(16, "0")}`, createdAt: at(i),
     rule: `Preserve condition category ${i}: ${"check durable evidence ".repeat(20)}`.slice(0, 300),
   }));
@@ -2181,7 +2296,7 @@ test.each(["unapplied", "applied"])("emergency retention credits application mar
   const { receipt } = await recordMemoryDelivery({ engine: "codex", conversationId: incomingSource.conversationId, attempt: incomingSource, cwd: dir, nativeMemoryEnabled: false }, false,
     () => learnedRulesSnapshot(PROJECT, "builder"));
   await confirmMemoryDelivery(receipt);
-  const incoming = leaveLessons({ source: incomingSource, request: incomingSource, lessons: [{ scope: "role", rule: "Preserve new conditions until the curator can integrate them with existing guidance.", why }], none: null, applied: applied ? [ids[0]] : [], now: at(2000) }).left[0];
+  const incoming = leaveLessons({ source: incomingSource, request: incomingSource, lessons: [{ scope: "role", rule: `Preserve new conditions: ${"check complete obligations ".repeat(20)}`.slice(0, 300), why }], none: null, applied: applied ? [ids[0]] : [], now: at(2000) }).left[0];
   expect(incoming.archived).toEqual([ids[applied ? 1 : 0]]);
   expect(row(ids[applied ? 0 : 1]).state).toBe("active");
   expect(row(ids[applied ? 1 : 0])).toMatchObject({ state: "archived", reason: "budget" });
