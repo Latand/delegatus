@@ -514,7 +514,8 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   );
   const overdueNote = ({ count, lateMs }: { count: number; lateMs: number }, attribute: "data-timeline-group-overdue" | "data-timeline-head-overdue" = "data-timeline-group-overdue") => count > 0
     ? <span className="bt-overdue-note" {...{ [attribute]: "" }}>{t("timeline.group.overdue", { count, duration: timelineDuration(lateMs, locale, t) })}</span> : null;
-  const workingAgents = working.reduce((sum, row) => sum + row.card.working, 0);
+  // A stage in the cloud has no agent on this machine, and its row stands in this group.
+  const workingAgents = working.reduce((sum, row) => sum + row.card.working + (row.card.cloud ? 1 : 0), 0);
 
   return <section ref={root} className="board-timeline" data-board-timeline="" data-phone={phone ? "1" : "0"} aria-label={t("timeline.title")}>
     <header className="bt-head">

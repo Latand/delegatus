@@ -338,7 +338,8 @@ function wantedEvidence(items: readonly FeedEntry[], pending: readonly string[])
   const memory = new Map<string, number>();
   const candidates: Item[] = [];
   const seenDedup = new Set<string>();
-  for (const { item, submissionDedup } of items) {
+  const seenDelivery = new Set<string>();
+  for (const { item, submissionDedup, deliveryId, delivered } of items) {
     const candidate = occurrenceCandidate(item);
     if (candidate) candidates.push(item);
     const memoryKey = item.structuredUserRef ?? nativeUserRefFor(item) ?? (item.kind === "sysmsg" ? item.deliveredMessage?.engineMessageId : null);
@@ -348,6 +349,11 @@ function wantedEvidence(items: readonly FeedEntry[], pending: readonly string[])
       drivers.push({ item, engineMessageId: item.deliveredMessage.engineMessageId, tsMs: candidate?.tsMs ?? Number.NaN, token });
     } else if (((item.kind === "user" && !item.selectedContext) || (item.kind === "tmsg" && item.internal && rawUserTextFor(item))) && candidate) {
       drivers.push({ item, engineMessageId: null, tsMs: candidate.tsMs, token });
+    }
+    /* A picture sent without words has no other row to ask for its sender. */
+    if (delivered && deliveryId && !seenDelivery.has(deliveryId)) {
+      seenDelivery.add(deliveryId);
+      drivers.push({ item, engineMessageId: deliveryId, tsMs: Number.NaN, token: "" });
     }
     /* One driver per RECORD, not per row: an image-only send paints several
        attachment rows that share one identity, and they need one answer. */

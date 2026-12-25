@@ -1,4 +1,5 @@
 import type { AccountContext } from "@/lib/accounts/contracts";
+import type { CloudSessionUsage } from "@/lib/activity/tokenUsage";
 import type { EffectivePipelineRole, PipelineStage, PipelineStageRuntime, PipelineStageAttempt } from "./types";
 import { stageVerdictFrom, type ParsedStageVerdict, type RejectedStageVerdict } from "./verdict";
 
@@ -32,6 +33,12 @@ export function isCloudRuntime(value: unknown): value is CloudRuntime { return v
 /** The provider's name in every operator-visible message. */
 export function cloudLabel(runtime: CloudRuntime): string { return runtime === "claude-cloud" ? "Claude Cloud" : "Codex Cloud"; }
 export function cloudEngine(runtime: CloudRuntime): "claude" | "codex" { return runtime === "claude-cloud" ? "claude" : "codex"; }
+/** A submission with no receipt whose outcome is unknown: the provider may be running it. */
+export function cloudSubmissionUnknown(cloud: CloudStageAttempt): boolean {
+  return !cloud.taskId && (cloud.submissionUnresolved === true || cloud.phase === "submitting"
+    || cloud.phase === "failed" && cloud.submissionUnresolved !== false);
+}
+
 /** How a cloud attempt's conversation is named where a local one names its
  * transcript file: the reader, the open agents, the Stages window and the
  * phone's screen all address it by this. No file stands behind it. */
@@ -73,8 +80,7 @@ export function stageExecution(stage: Pick<PipelineStage, "runtime">, attempt: P
   const requestedRuntime = attempt?.definition ? attempt.definition.runtime ?? "local"
     : attempt?.cloud ? "codex-cloud" : attempt ? "local" : stage.runtime ?? "local";
   const movedLocal = attempt?.executionRuntime === "cloud-then-local" || !!attempt?.cloud?.fallback;
-  const unresolved = !attempt?.cloud?.taskId && (attempt?.cloud?.submissionUnresolved === true || attempt?.cloud?.phase === "submitting"
-    || attempt?.cloud?.phase === "failed" && attempt.cloud.submissionUnresolved !== false);
+  const unresolved = !!attempt?.cloud && cloudSubmissionUnknown(attempt.cloud);
   const executionRuntime = movedLocal ? "local-after-cloud-failure" as const
     : attempt?.cloud?.taskId ? "cloud" as const
     : unresolved ? "unknown" as const
@@ -178,14 +184,15 @@ export type CloudStageAttempt = {
    * spend `refusals`, and `offline` counts consecutive offline responses. `ended`
    * names why watching stopped without a diff. */
   save?: { failures: number; nextAt: string; completed?: true; offline?: number; refusals?: number; headChanged?: true; ended?: string };
-  /** The provider's last answer about a Codex task, and when it was read (#4773). */
+  /** The provider's last answer about the task, and when it was read (#4773). */
   observed?: { state: CloudTaskObservation["state"]; at: string };
   result?: ParsedStageVerdict | RejectedStageVerdict;
 };
 
-export type CloudTaskObservation =
+export type CloudTaskObservation = (
   | { state: "pending" | "completed"; model: string | null }
-  | { state: "failed"; error: string; model: string | null };
+  | { state: "failed"; error: string; model: string | null }
+) & { usage?: CloudSessionUsage };
 
 export type CloudTaskAccess = {
   taskId: string;
@@ -197,6 +204,8 @@ export type CloudTaskAccess = {
   signal: AbortSignal;
   /** Recheck lane and account authority immediately before each remote effect. */
   assertCurrent: () => void;
+  /** The session's running totals as the final message and diff reads see them, also when that read then refuses. */
+  onUsage?: (usage: CloudSessionUsage) => void;
 };
 
 /** One read of what a hosted session has recorded, newest first. `before` is the

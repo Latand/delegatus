@@ -6,7 +6,10 @@ import recordedTurns from "./recordedTurns.json";
 
 export type Engine = "claude" | "codex";
 export type Step =
-  | { ask: string; pictures?: readonly string[] }
+  /** `sent`: the delivery's 64-hex token, on a message Delegatus delivered, as
+      a person's and an agent's both are. Without it, words typed into the engine.
+      `nobody`: a person's message the team has no member for. */
+  | { ask: string; pictures?: readonly string[]; sent?: string; by?: string; nobody?: true }
   | { say: string }
   | { think: string }
   /** `out: null` is a call that has not ended. */
@@ -46,8 +49,8 @@ function claude(step: Step, at: number, n: number, prompt = promptOf(n)): Engine
     message: { id: `m-${n}`, role: "assistant", content, usage: { input_tokens: 40, cache_read_input_tokens: prompt, cache_creation_input_tokens: 0, output_tokens: OUTPUT_TOKENS } },
   });
   if ("ask" in step) {
-    return { start: [JSON.stringify({ type: "user", uuid: `u-${n}`, timestamp: iso(at), message: { role: "user", content: step.pictures?.length
-      ? [{ type: "text", text: step.ask }, ...step.pictures.map((data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } }))]
+    return { start: [JSON.stringify({ type: "user", uuid: `u-${n}`, timestamp: iso(at), ...(step.sent ? { promptSource: "sdk" } : {}), message: { role: "user", content: step.pictures?.length
+      ? [...(step.ask ? [{ type: "text", text: step.ask }] : []), ...step.pictures.map((data) => ({ type: "image", source: { type: "base64", media_type: "image/png", data } }))]
       : step.ask } })], end: [], live: { start: null, end: null } };
   }
   if ("say" in step) {
@@ -123,7 +126,8 @@ function codex(step: Step, at: number, n: number): EngineRecord {
   const response = (payload: object, ms = at) => JSON.stringify({ type: "response_item", timestamp: iso(ms), payload });
   const completed = (item: object, from = at, to = at) => JSON.stringify({ type: "event_msg", timestamp: iso(to), payload: { type: "item_completed", turn_id: "turn-1", item, started_at_ms: from, completed_at_ms: to } });
   if ("ask" in step) {
-    return { start: [response({ type: "message", role: "user", content: [{ type: "input_text", text: step.ask }, ...(step.pictures ?? []).map((data) => ({ type: "input_image", image_url: `data:image/png;base64,${data}` }))] })], end: [], live: { start: null, end: null } };
+    const text = step.sent ? `<!-- llv:structured-user dedup=${step.sent} origin=${step.by ? `agent sender=${step.by}` : "operator"} -->\n${step.ask}` : step.ask;
+    return { start: [response({ type: "message", role: "user", content: [{ type: "input_text", text }, ...(step.pictures ?? []).map((data) => ({ type: "input_image", image_url: `data:image/png;base64,${data}` }))] })], end: [], live: { start: null, end: null } };
   }
   if ("say" in step) {
     return {

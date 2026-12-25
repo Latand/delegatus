@@ -1,5 +1,5 @@
 import { resolveConversationAlias, type AgentRegistryEntry, type RegistryFile } from "@/lib/agent/registry";
-import { registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
+import { hotRegistryRows, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 
@@ -12,11 +12,6 @@ function endedEntry(entry: AgentRegistryEntry): { endedAt: string } | null {
   return { endedAt: entry.updatedAt };
 }
 
-const OPEN_RECEIPTS: RegistryRowProjector<"receipts", ViewerConversationId | null> = {
-  id: "hostless-open-receipts-v1", collection: "receipts",
-  project: receipt => receipt.state === "completed" || receipt.state === "failed" || receipt.state === "conflicted"
-    ? null : receipt.conversationId,
-};
 const CURRENT_GENERATIONS: RegistryRowProjector<"conversations", { id: ViewerConversationId; key: string } | null> = {
   id: "hostless-current-generations-v1", collection: "conversations",
   project: conversation => {
@@ -30,8 +25,9 @@ const ENDED_ENTRIES: RegistryRowProjector<"entries", { endedAt: string } | null>
 
 /** Complete discovery keeps only the proof fields of immutable archive rows. */
 export function hostlessConversations(snapshot: RegistryFile): Map<string, HostlessConversationEvidence> {
-  const launching = new Set(registryRowProjection(snapshot, OPEN_RECEIPTS)
-    .flatMap(([, id]) => id ? [resolveConversationAlias(snapshot, id)] : []));
+  const launching = new Set(hotRegistryRows(snapshot, "receipts")
+    .flatMap(([, row]) => row.state === "completed" || row.state === "failed" || row.state === "conflicted"
+      ? [] : [resolveConversationAlias(snapshot, row.conversationId)]));
   const ended = new Map(registryRowProjection(snapshot, ENDED_ENTRIES));
   const hostless = new Map<string, HostlessConversationEvidence>();
   for (const [, conversation] of registryRowProjection(snapshot, CURRENT_GENERATIONS)) {

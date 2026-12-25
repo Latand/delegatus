@@ -627,6 +627,61 @@ test("a session that ends before its result is a confirmed failure", async () =>
   expect(await client.poll(bound)).toMatchObject({ state: "failed", error: expect.stringContaining("archived") });
 });
 
+const spentBy = (inputTokens: number) => ({ "claude-opus-5-5": { inputTokens, outputTokens: 20, cacheReadInputTokens: 80, cacheCreationInputTokens: 10 } });
+const counted = (input: number) => [{ model: "claude-opus-5-5", counts: { input, output: 20, cacheRead: 80, cacheWrite: 10, cacheWrite1h: 0, reasoning: 0, requests: 1 } }];
+
+test("a settled poll carries the totals of the session's newest result, which can be later than the bound one", async () => {
+  const usage = { "claude-opus-5-5": spentBy(10)["claude-opus-5-5"] };
+  const fake = provider({ modelUsage: usage });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const bound = access(await client.submit(submitInput()));
+  expect((await client.poll(bound)).usage).toEqual({ at: fake.dependencies.now!(), models: counted(10) });
+  fake.advance(60_000);
+  fake.push(fake.sessionId, { type: "result", subtype: "success", is_error: false, result: "", modelUsage: spentBy(25) });
+  const later = await client.poll(bound);
+  expect(later).toMatchObject({ state: "completed", model: "claude-opus-5-5" });
+  expect(later.usage).toEqual({ at: fake.dependencies.now!(), models: counted(25) });
+  /* A crashed turn can report nothing: the newest reading that holds counts stands. */
+  fake.push(fake.sessionId, { type: "result", subtype: "error_during_execution", is_error: true, result: "crashed", modelUsage: {} });
+  expect((await client.poll(bound)).usage?.models).toEqual(counted(25));
+});
+
+test("a failed turn and a session that ends early carry their totals; a running turn and an unreported one carry none", async () => {
+  const fake = provider({ onSend: (text, id) => {
+    if (!text.startsWith("Input part")) return null;
+    fake.push(id, { type: "user", uuid: "last-part", message: { role: "user", content: text } });
+    return { state: "queued" };
+  } });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const bound = access(await client.submit(submitInput()));
+  fake.push(fake.sessionId, { type: "result", subtype: "success", is_error: false, result: "", user_message_uuid: "earlier", modelUsage: spentBy(3) });
+  const running = await client.poll(bound);
+  expect(running).toEqual({ state: "pending", model: null });
+  fake.sessions.get(fake.sessionId)!.status = "archived";
+  expect((await client.poll(bound)).usage?.models).toEqual(counted(3));
+  fake.sessions.get(fake.sessionId)!.status = "active";
+  fake.push(fake.sessionId, { type: "result", subtype: "error_during_execution", is_error: true, result: "tool exploded", user_message_uuid: "last-part", modelUsage: spentBy(7) });
+  const failed = await client.poll(bound);
+  expect(failed).toMatchObject({ state: "failed" });
+  expect(failed.usage?.models).toEqual(counted(7));
+
+  const silent = provider();
+  const quiet = createClaudeCloudStageClient(silent.dependencies);
+  const submitted = access(await quiet.submit(submitInput()));
+  expect(await quiet.poll(submitted)).toEqual({ state: "completed", model: "claude-opus-5-5" });
+});
+
+test("the final message and diff reads report the newest totals, also when they then refuse", async () => {
+  const fake = provider({ modelUsage: spentBy(10) });
+  const client = createClaudeCloudStageClient(fake.dependencies);
+  const seen: unknown[] = [];
+  const bound = { ...access(await client.submit(submitInput())), onUsage: (usage: { models: unknown }) => { seen.push(usage.models); } };
+  fake.push(fake.sessionId, { type: "result", subtype: "success", is_error: false, result: "", modelUsage: spentBy(15) });
+  expect((await client.readFinalMessage(bound)).message).toContain("All checked.");
+  await expect(client.readDiff(bound)).rejects.toThrow("missing");
+  expect(seen).toEqual([counted(15), counted(15)]);
+});
+
 test("a writer's diff comes back whole from harness output, and a tampered export is refused", async () => {
   const patch = `diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+${"new ".repeat(5_000)}\n`;
   const fake = provider({ exportDiff: patch });

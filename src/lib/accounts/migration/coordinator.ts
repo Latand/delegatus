@@ -8,6 +8,7 @@ import { listClaudeAccounts } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import {
   agentRegistry,
+  conversationRegistryEntries,
   registryReceiptsForConversation,
   RegistryWriterBusyError,
   type AgentRegistry,
@@ -17,6 +18,7 @@ import {
   type RegistryFile,
   resolveConversationAlias,
 } from "@/lib/agent/registry";
+import { registryHasLookupIndex, registryRowKeys, registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { headCwd, headSessionStartedAt } from "@/lib/agent/transcript";
 import {
@@ -325,15 +327,16 @@ function projectedInventoryTurn(
     delivery settled at or after `turn.observedAt` as a turn nobody has looked
     at since (see `deliveryFencesTurn`), so a re-read after that delivery is
     new evidence even when the transcript did not move. */
-function latestDeliveredAt(snapshot: RegistryFile): Map<ViewerConversationId, number> {
+async function latestDeliveredAt(snapshot: RegistryFile): Promise<Map<ViewerConversationId, number>> {
   const latest = new Map<ViewerConversationId, number>();
-  for (const delivery of Object.values(snapshot.heldDeliveries)) {
-    if (delivery.state !== "delivered" || !delivery.deliveredAt) continue;
+  await forEachCooperatively(registryRowKeys(snapshot.heldDeliveries), key => {
+    const delivery = snapshot.heldDeliveries[key]!;
+    if (delivery.state !== "delivered" || !delivery.deliveredAt) return;
     const deliveredAt = Date.parse(delivery.deliveredAt);
-    if (!Number.isFinite(deliveredAt)) continue;
+    if (!Number.isFinite(deliveredAt)) return;
     const conversationId = resolveConversationAlias(snapshot, delivery.conversationId);
     latest.set(conversationId, Math.max(latest.get(conversationId) ?? deliveredAt, deliveredAt));
-  }
+  });
   return latest;
 }
 
@@ -372,7 +375,7 @@ async function inventory(
   const conversationByPath = new Map<string, RegistryConversation>();
   const launchProfileByPath = new Map<string, RegistryConversation["generations"][number]["launchProfile"]>();
   const hostedPaths = snapshot && activeRegisteredHostPaths(snapshot);
-  const deliveredAt = snapshot && latestDeliveredAt(snapshot);
+  const deliveredAt = snapshot && await latestDeliveredAt(snapshot);
   await forEachCooperatively(snapshot ? Object.values(snapshot.conversations) : [], (conversation) => {
     for (const generation of conversation.generations) {
       if (!conversationByPath.has(generation.path)) conversationByPath.set(generation.path, conversation);
@@ -384,7 +387,14 @@ async function inventory(
       if (current && !launchProfileByPath.has(pathname)) launchProfileByPath.set(pathname, current.launchProfile);
     }
   });
-  await forEachCooperatively(snapshot ? Object.values(snapshot.receipts) : [], (receipt) => {
+  if (snapshot && registryHasLookupIndex(snapshot)) {
+    await forEachCooperatively(files, ({ path }) => {
+      if (launchProfileByPath.has(path)) return;
+      const receipt = registryRowsMatching(snapshot, "receipts", "artifactPath", path)[0];
+      if (receipt?.artifactPath) launchProfileByPath.set(path, receipt.launchProfile);
+    });
+  } else if (snapshot) await forEachCooperatively(registryRowKeys(snapshot.receipts), key => {
+    const receipt = snapshot.receipts[key]!;
     if (receipt.artifactPath && !launchProfileByPath.has(receipt.artifactPath)) {
       launchProfileByPath.set(receipt.artifactPath, receipt.launchProfile);
     }
@@ -813,7 +823,7 @@ function sourceNeverStarted(
     && receipt.artifactLifecycle === "pending"
     && (receipt.artifactPath === null || receipt.artifactPath === source.path));
   if (!unmaterializedLaunch) return false;
-  const reachedEngine = Object.values(snapshot.heldDeliveries).some((delivery) =>
+  const reachedEngine = conversationRegistryEntries(snapshot, "heldDeliveries", conversation.id).some(([, delivery]) =>
     resolveConversationAlias(snapshot, delivery.conversationId) === conversation.id
     && (delivery.state === "delivered" || delivery.state === "delivery-uncertain" || delivery.attempts > 0));
   if (reachedEngine) return false;

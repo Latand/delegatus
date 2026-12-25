@@ -47,6 +47,7 @@ import { stageConversationFile } from "@/components/pipelines/cloudConversation"
 import { isCloudConversationPath } from "@/lib/pipelines/cloudStage";
 import { latestAttempt } from "@/lib/pipelines/stageChip";
 import { formatConversationHash } from "@/lib/accounts/identity";
+import { notePhoneBoard } from "@/lib/client/phoneOpen";
 import { PhoneCardPrototypeButton, usePrototypeButton } from "@/components/prototypeReview/PrototypeReviewButton";
 import { TaskIcon } from "@/components/tasks/TaskIcon";
 import { blockAgeSeconds } from "@/components/pipelines/pipelineBlockModel";
@@ -1066,6 +1067,8 @@ export function MobileKanban(props: MobileKanbanProps) {
     if (smooth && typeof element.scrollTo === "function") element.scrollTo({ left, behavior: reducedMotion() ? "auto" : "smooth" });
     else element.scrollLeft = left;
   }, []);
+  /* Every commit until a card is seen; after that it returns at once. */
+  useEffect(() => { notePhoneBoard(boardRoot.current); });
   const revealedCreations = useRef(new Set<string>());
   const revealedMaterialized = useRef(new Set<string>());
   const materializedCreationIds = useMaterializedCreationIds();

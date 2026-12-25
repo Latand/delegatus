@@ -29,6 +29,7 @@ import { pastAttempts, type PastAttempt, type WorkingConversations } from "./pip
 import { summarizePipeline, type KanbanLoop, type KanbanPipeline, type KanbanStageChip } from "./pipelineSummary";
 import { awaitsName, placeholderTitle } from "./placeholderTitle";
 import { reuseKanbanModel, structurallyEqual } from "./reuseKanbanModel";
+import { cloudStageRunning } from "./stageIdentity";
 
 export { summarizePipeline };
 export type { KanbanLoop, KanbanPipeline, KanbanStageChip };
@@ -124,6 +125,8 @@ export interface KanbanCard {
   stepSummary: TaskStepsSummary | null;
   /** Its members working now, by the rule every «working» count uses (`isWorkingAgent`, less a paused lane's hostless stages). */
   working: number;
+  /** A lane's current stage is running in a provider's cloud (`cloudStageRunning`). */
+  cloud: boolean;
   /** Something on the card needs the operator: `reasons` is not empty. */
   needsYou: boolean;
   /** Why, oldest first: every member's flagged reason and every lane parked
@@ -470,14 +473,14 @@ export type TimelineGroup = "working" | "needs-you" | "still" | "still-long";
 
 /**
  * The chart's one grouping (docs/design/board-timeline-manager-view.md §4), first
- * match wins. «Working» is the kanban's own count (`card.working`, by
- * `isWorkingAgent`), so the chart's top and the green numbers agree. A task that
+ * match wins. «Working» is an agent at work on this machine (`card.working`, by
+ * `isWorkingAgent`) or a stage running in the cloud (`card.cloud`). A task that
  * needs the operator stays in his own group however long it is quiet. The rest
  * stand; those quiet for longer than the board's «recent» span (the one that
  * keeps a card above the Without-motion divider) are the tail of «Stopped».
  */
 export function timelineGroup(card: KanbanCard, nowMs: number): TimelineGroup {
-  if (card.working > 0) return "working";
+  if (card.working > 0 || card.cloud) return "working";
   if (card.motion.key === "needs-you") return "needs-you";
   return workedRecently(card, nowMs) ? "still" : "still-long";
 }
@@ -1053,6 +1056,7 @@ function deriveKanbanModel(input: KanbanModelInput, cache?: ModelCache): KanbanM
         inFlight: inFlight.length > 0, pipelines: summaries.map(summary => summary.pipeline),
         steps: stepProjection.steps.map(step => ({ motion: step.motion, open: step.effectiveState === "open", hold: step.hold, since: step.since })) }, now * 1000),
       working,
+      cloud: summaries.some((summary) => cloudStageRunning(summary.pipeline)),
       needsYou,
       reasons,
       cleared,

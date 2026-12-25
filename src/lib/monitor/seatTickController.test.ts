@@ -1006,6 +1006,36 @@ test("the controller keeps unpaid report reminders after the delivered agenda dr
   expect(rig.written.at(-1)!.reportsOwed).toEqual([]);
 });
 
+test("a coversOwed report settles named completions even when their agenda bullets were cropped", async () => {
+  const { scopedReportId } = await import("@/lib/bridge/store");
+  const lanes = Array.from({ length: 5 }, (_, i) => ({ ...settledLane, id: `finish-${i}-${"x".repeat(90)}` }));
+  const log: import("@/lib/bridge/types").BridgeReportV1[] = [];
+  const stateFile = path.join(fs.mkdtempSync(path.join(SANDBOX, "cropped-report-")), "tick.json");
+  const tick = async (now: number) => {
+    const rig = harness({ now, stateFile,
+      pipelines: lanes.map(lane => ({ ...lane, movedAt: new Date(now - MINUTE).toISOString() })),
+      settings: { ...defaultSeatTickSettings(PROJECT), monitorPrompt: "Standing note ".padEnd(7_622, "n"), reason: "Instructions ".padEnd(500, "i") },
+    });
+    rig.deps.sources!.reports = reportPort(() => log);
+    await runSeatTickCheck(PROJECT, rig.deps);
+    return rig.sent[0]!.text;
+  };
+  const first = await tick(NOW);
+  const key = first.match(/File one report with key (wake-report:[^ ]+)/)![1]!;
+  for (const lane of lanes) expect(first).toContain(`lane ${lane.id.slice(0, 8)} completed`);
+  expect(readSeatTickState(PROJECT, stateFile).announcedLanes.length).toBeLessThan(lanes.length);
+  const at = new Date(NOW + MINUTE).toISOString();
+  log.push({ id: scopedReportId(PROJECT, key), key, seq: 1, at, coversOwedAt: at,
+    class: "completed", body: "Completed lanes reviewed", project: PROJECT,
+    origin: { kind: "manager", conversationId: CONVERSATION, role: "orchestrator" },
+  });
+  const later = await tick(NOW + 70 * MINUTE);
+  expect(later).not.toContain("Report owed");
+  const state = readSeatTickState(PROJECT, stateFile);
+  expect(state.reportsOwed).toEqual([]);
+  expect(state.reportsAcknowledged?.slice().sort()).toEqual(lanes.map(lane => `lane:${lane.id}:completed`));
+});
+
 test("a recorded wake report settles its delivered set and its key is skipped on later wakes", async () => {
   const { setSystemTime } = await import("bun:test");
   const { readBridgeReportLog, scopedReportId } = await import("@/lib/bridge/store");

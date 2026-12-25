@@ -633,7 +633,7 @@ test("an open Linked tasks menu follows what the catalog leaves out and who read
 
     /* Another member signs in while the menu stays open. */
     held = drawn();
-    setWorkspacesForTests({ mode: "team", canManage: false, workspaces: [] });
+    setWorkspacesForTests({ mode: "team", reader: { id: "member-b", role: "member" }, canManage: false, workspaces: [] });
     setTeamViewForTests({ mode: "team", me: { id: "member-b", name: "Member", role: "member", status: "active", color: "sky", initials: "M", telegram: null },
       members: [], methods: { approval: false, telegram: { available: false, botUsername: null }, passkey: { available: false } } });
     await board.settle();
