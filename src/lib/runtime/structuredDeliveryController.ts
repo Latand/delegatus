@@ -58,7 +58,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
-import { agentRegistry, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -69,7 +69,7 @@ import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestrat
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
-import { readConfirmedSendEvidence } from "./confirmedSend";
+import { readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
@@ -211,6 +211,7 @@ interface ControllerState {
      shares this object and has no such hook. */
   settleHostlessSessions?: ((conversationId?: string, idleLaunchId?: string) => Promise<number>) | null;
   updateStartupDeferral?: ((conversationId: string, deferred: boolean) => void) | null;
+  history?: DeliveryHistory;
   reconcileOlderFailures?: ((assertActive: () => void) => Promise<void>) | null;
   allowStartupRecovery?: (() => void) | null;
   completeActive: ((adopted: readonly StructuredDeliveryHost[], progress?: (phase: StructuredHostStartupPhase) => void, assertActive?: () => void, deferredConversationIds?: ReadonlySet<string>, prepared?: PreparedStartupPublication) => Promise<void>) | null;
@@ -574,32 +575,30 @@ async function projectLostTerminalAcknowledgement(
   return true;
 }
 
+type TerminalCandidate = ReturnType<typeof terminalDeliveryPage>[number];
+interface DeliveryHistory {
+  pending: Map<string, TerminalCandidate>;
+  ready?: () => void;
+  scanned?: boolean;
+}
+
 async function reconcileTerminalDeliveries(
   registry: AgentRegistry,
   client: RuntimeHostClient,
   isCurrent: () => boolean,
   assertActive: () => void,
-  cutoff: number,
-  history?: { retryOnly?: ReadonlySet<string> },
-): Promise<Set<string>> {
-  assertActive();
-  const retry = new Set<string>();
-  const include = (delivery: HeldDelivery, file: RegistryFile) => {
-    if (delivery.state !== "failed") return !history;
-    if (history?.retryOnly && !history.retryOnly.has(delivery.command.operationId)) return false;
-    // The owner records failure settlement. A reservation can predate it by days.
-    const owner = file.deliveryOperationOwners[delivery.command.operationId];
-    const old = owner?.deliveryId === delivery.id && owner.terminalState === "failed"
-      && Date.parse(owner.settledAt ?? "") < cutoff;
-    return old === Boolean(history);
+  history: DeliveryHistory,
+  cutoff?: number,
+): Promise<void> {
+  const authorize = () => {
+    assertActive();
+    if (!isCurrent()) throw new StructuredDeliveryControllerUnavailableError();
   };
+  authorize();
+  const deferred = cutoff === undefined ? history.pending.values() : undefined;
   const fallback = typeof registry.terminalDeliveryCandidates === "function" ? undefined
     : await registry.prepareReadOnlySnapshot(AbortSignal.timeout(30_000));
-  const unsettledDeliveries = fallback
-    ? registryRowsMatching(fallback, "heldDeliveries", "state", ["delivery-uncertain", "failed"]).filter(row => include(row, fallback))
-    : registry.terminalDeliveryCandidates(include);
-  assertActive();
-  if (!isCurrent()) return retry;
+  const retry = new Set<string>();
   const pendingOutcomes: Parameters<AgentRegistry["recordDeliveryOutcomesForOperations"]>[0][number][] = [];
   const pendingAcknowledgements: string[] = [];
   const flushOutcomes = async () => {
@@ -612,7 +611,14 @@ async function reconcileTerminalDeliveries(
     const written = await registry.deliveryWrite({ label: "delivery.startup-settle", operationId: outcomes[0]?.operationId ?? null },
       () => {
         assertActive();
-        if (isCurrent()) return registry.recordDeliveryOutcomesForOperations(outcomes);
+        // The writer accepts a compacted legacy failure with no recorded
+        // disposition only when its original reservation is still proven.
+        if (isCurrent()) return registry.recordDeliveryOutcomesForOperations(outcomes, deferred
+          ? (file, _id, operationId, held) => {
+            const expected = history.pending.get(operationId);
+            return expected ? (held?.id ?? file.deliveryOperationOwners[operationId]?.deliveryId) === expected.id : !!held;
+          }
+          : undefined);
       });
     if (!written.acquired) {
       for (const outcome of outcomes) retry.add(outcome.operationId);
@@ -624,23 +630,51 @@ async function reconcileTerminalDeliveries(
        stands in for it until then (#1612). */
     await acknowledgeTerminalProjection(client, acknowledgements);
   };
-  for (let offset = 0; offset < unsettledDeliveries.length && isCurrent(); offset += TERMINAL_RECONCILIATION_PAGE_SIZE) {
+  let after = "";
+  while (isCurrent()) {
     assertActive();
-    const page = unsettledDeliveries.slice(offset, offset + TERMINAL_RECONCILIATION_PAGE_SIZE);
+    const page: TerminalCandidate[] = [];
+    if (deferred) {
+      while (page.length < TERMINAL_RECONCILIATION_PAGE_SIZE) {
+        const next = deferred.next();
+        if (next.done) break;
+        page.push(next.value);
+      }
+      if (!page.length) break;
+    } else {
+      const rows = fallback ? terminalDeliveryPage(fallback, after, TERMINAL_RECONCILIATION_PAGE_SIZE)
+        : registry.terminalDeliveryCandidates(after, TERMINAL_RECONCILIATION_PAGE_SIZE);
+      if (!rows.length) break;
+      after = rows.at(-1)!.id;
+      for (const row of rows) {
+        if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff!) {
+          // A replacement inherits the remaining work, including compacted
+          // operations. Do not repopulate pages it already completed.
+          if (!history.scanned) history.pending.set(row.operationId, row);
+        } else page.push(row);
+      }
+    }
+    const evidencePage: ConfirmationPage = { assertActive: authorize, transcripts: new Map() };
     const outcomes = (await Promise.all(page.map(async (delivery) => {
+      const { operationId } = delivery;
       try {
         const snapshot = typeof registry.deliverySnapshotForOperation === "function"
-          ? registry.deliverySnapshotForOperation(delivery.command.operationId, { recipientEvidence: true }) : fallback!;
-        const evidence = delivery.error !== "delivery-discarded"
-          ? await readConfirmedSendEvidence(snapshot, delivery.command.operationId, true) : null;
+          ? registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }) : fallback!;
+        const owner = snapshot.deliveryOperationOwners[operationId];
+        const held = snapshot.heldDeliveries[delivery.id];
+        if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
+          || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
+        const evidence = held?.error !== SEND_DISCARDED_REASON
+          ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
         if (!isCurrent()) return null;
         if (evidence) {
-          assertActive();
-          const confirmed = await confirmJournalDelivery(client, delivery.command.operationId, evidence);
+          authorize();
+          const confirmed = await confirmJournalDelivery(client, operationId, evidence,
+            { authorizeBeforeWrite: authorize }, () => retry.add(operationId));
           if (!confirmed) return null;
           return {
             conversationId: delivery.conversationId,
-            operationId: delivery.command.operationId,
+            operationId,
             state: confirmed.verdict.state,
             error: confirmed.verdict.reason,
             disposition: confirmed.verdict.disposition,
@@ -649,37 +683,43 @@ async function reconcileTerminalDeliveries(
             route: confirmed.route,
           };
         }
-        const result = await client.operationStatus(delivery.command.operationId, { currentRetryLeaf: true });
+        const result = await client.operationStatus(operationId, { currentRetryLeaf: true });
         if (!result) return null;
         const outcome = terminalDeliveryOutcome(registry, result, {
           conversationId: delivery.conversationId,
-          operationId: delivery.command.operationId,
+          operationId,
         });
         if (!outcome) return null;
         if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
         return outcome;
       } catch (error) {
-        retry.add(delivery.command.operationId);
+        retry.add(operationId);
         /* Scoped to this one delivery on purpose (#1131): a status that could
            not be read contributes no outcome, so the row keeps the state it
            has and a later pass asks again. Nothing is terminalized on it,
            and the other rows in the page are still reconciled. */
         controllerDiagnosticError("[structured delivery] terminal receipt reconciliation failed", {
-          operationId: delivery.command.operationId,
+          operationId,
           conversationId: delivery.conversationId,
           error,
         });
         return null;
       }
     }))).filter((outcome): outcome is NonNullable<typeof outcome> => outcome !== null);
-    if (!isCurrent()) return retry;
+    if (!isCurrent()) return;
+    assertActive();
     pendingOutcomes.push(...outcomes.map(({ receiptOperationId, ...outcome }) => outcome));
     pendingAcknowledgements.push(...outcomes.map((outcome) => outcome.receiptOperationId));
-    if (history || pendingOutcomes.length >= TERMINAL_RECONCILIATION_SETTLEMENT_BATCH_SIZE) await flushOutcomes();
+    if (deferred || pendingOutcomes.length >= TERMINAL_RECONCILIATION_SETTLEMENT_BATCH_SIZE) await flushOutcomes();
+    if (!isCurrent()) return;
+    for (const row of page) {
+      if (retry.has(row.operationId)) history.pending.set(row.operationId, row);
+      else if (deferred) history.pending.delete(row.operationId);
+    }
     await yieldControllerTurn();
   }
   if (isCurrent()) await flushOutcomes();
-  return retry;
+  if (isCurrent() && !deferred) history.scanned = true;
 }
 
 type RegistrySessionProjection = Pick<RuntimeSession,
@@ -2733,6 +2773,9 @@ export async function bindStructuredDeliveryQueue(
     await detachRegistration(id, taken);
     return true;
   };
+  const history: DeliveryHistory = state.activeRegistry === registry && state.history
+    ? state.history : { pending: new Map() };
+  state.history = history;
   state.activeQueue = queue;
   state.activeRegistry = registry;
   setStructuredDeliveryKick((freshAdmission = false, conversationId, operationId) => {
@@ -2793,6 +2836,7 @@ export async function bindStructuredDeliveryQueue(
       state.updateStartupDeferral = null;
       state.allowStartupRecovery = null;
       state.reconcileOlderFailures = null;
+      state.history = undefined;
       setStructuredDeliveryKick(null);
     }
   };
@@ -2801,16 +2845,14 @@ export async function bindStructuredDeliveryQueue(
   const isCurrent = () => !stopped && state.activeQueue === queue;
   const failureCutoff = () => nativeNow() - 24 * 60 * 60_000;
   let historyRun: Promise<void> | undefined;
-  // A single unreadable receipt must not replay all of history on every retry.
-  let retryOnly: ReadonlySet<string> | undefined;
   state.reconcileOlderFailures = (assertActive) => historyRun ??= withoutOperationLease(async () => {
+    history.ready = assertActive;
     clearTimeout(historyRetry);
     await yieldControllerTurn();
-    if (!isCurrent()) return;
     try {
-      const retry = await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, failureCutoff(), { retryOnly });
-      retryOnly = retry.size ? retry : undefined;
-      if (!retryOnly) return;
+      if (!isCurrent() || startupPending) return;
+      await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, history);
+      if (!history.pending.size) return;
     } catch (error) {
       if (isCurrent()) controllerDiagnosticError("[structured delivery] historical reconciliation failed", { error });
     } finally {
@@ -2949,12 +2991,13 @@ export async function bindStructuredDeliveryQueue(
       }
       publishedFallbacks.clear();
       await phase("reconciling terminal delivery receipts");
-      await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, failureCutoff());
+      await reconcileTerminalDeliveries(registry, client, isCurrent, assertActive, history, failureCutoff());
       await phase("draining startup delivery queue");
       assertActive();
       startupPending = false;
       startupRecipientGuards.clear();
       await queue.drain();
+      if (isCurrent() && history.ready && history.pending.size) void state.reconcileOlderFailures?.(history.ready);
     });
     return completion;
   };

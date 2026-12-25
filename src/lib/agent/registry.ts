@@ -4060,6 +4060,19 @@ function discardableDeliveryFailure(error: string | null, disposition: DeliveryT
     && !error?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX));
 }
 
+/** Seek by state and key before decoding payloads. Keep only the identity
+ * needed to revisit a reservation after compaction. */
+export function terminalDeliveryPage(file: RegistryFile, after: string, limit: number) {
+  return registryCollectionPage(file, "heldDeliveries", after, limit,
+    { field: "state", value: ["delivery-uncertain", "failed"] }).map(id => {
+    const delivery = file.heldDeliveries[id]!;
+    const operationId = delivery.command.operationId;
+    const owner = file.deliveryOperationOwners[operationId];
+    return { id, operationId, conversationId: delivery.conversationId, state: delivery.state,
+      settledAt: owner?.deliveryId === id && owner.terminalState === "failed" ? owner.settledAt : null };
+  });
+}
+
 function terminalDeliveryFailureIsAbsorbing(delivery: HeldDelivery): boolean {
   return delivery.state === "failed"
     && (delivery.error === OPERATOR_DISCARDED_DELIVERY_REASON
@@ -14984,10 +14997,8 @@ export class AgentRegistry {
 
   /** Startup selects only unsettled outcomes; each operation is re-read
       before its existing settlement guard runs. */
-  terminalDeliveryCandidates(include?: (delivery: HeldDelivery, file: RegistryFile) => boolean): HeldDelivery[] {
-    return this.readKeyed(file => clone(registryRowsMatching(file, "heldDeliveries", "state", ["delivery-uncertain", "failed"])
-      .filter(delivery => !include || include(delivery, file))),
-      { skipColdKeyInitialization: true });
+  terminalDeliveryCandidates(after = "", limit = 16) {
+    return this.readKeyed(file => terminalDeliveryPage(file, after, limit), { skipColdKeyInitialization: true });
   }
 
   terminalizeHeldDelivery(id: string, reason: string): HeldDelivery {

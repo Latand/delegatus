@@ -2,12 +2,18 @@ import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration
 import { verifyBatchMembership } from "./inboxBatch";
 import type { RegistryFile } from "@/lib/agent/registry";
 
+export interface ConfirmationPage {
+  assertActive: () => void;
+  transcripts: Map<string, Promise<import("./claudeStreamBrokerHost").ClaudeTranscriptUser[]>>;
+}
+
 /** Positive recipient evidence for one admitted operation. Canonical UUIDs are
  * durably allocated before reporting delivery unless only observing an existing
  * allocation. Absence, unreadable history and a different key prove nothing;
  * this function never writes input. */
 async function legacyConfirmedSend(file: RegistryFile, operationId: string, consumeCanonicalTurn = true,
-  preloaded?: { ledger: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger; states: import("./claudeStreamBrokerHost").ClaudeDeliveryState[] }): Promise<boolean> {
+  preloaded?: { ledger: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger; states: import("./claudeStreamBrokerHost").ClaudeDeliveryState[] },
+  page?: ConfirmationPage): Promise<boolean> {
   const owner = file.deliveryOperationOwners[operationId];
   if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")) return false;
   if (owner.terminalReason === "delivery-discarded"
@@ -32,7 +38,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
       }));
     }
     if (conversation.engine !== "claude") return false;
-    const { FileClaudeDeliveryLedger, readClaudeTranscriptUsers } = await import("./claudeStreamBrokerHost");
+    const { FileClaudeDeliveryLedger, readClaudeTranscriptUsers, scanClaudeTranscriptUsers } = await import("./claudeStreamBrokerHost");
     const ledger = preloaded?.ledger ?? new FileClaudeDeliveryLedger();
     let states = preloaded?.states ?? ledger.load(generation.id);
     const entryId = owner.batchId ?? operationId;
@@ -45,7 +51,12 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     // A durable echo names the exact operation and payload, even if its runtime
     // transition timed out before that echo arrived.
     if (target.delivered && target.confirmation === "operation-bound" && target.engineMessageId) return true;
-    const users = readClaudeTranscriptUsers(generation.path);
+    let scan = page?.transcripts.get(generation.path);
+    if (page && !scan) {
+      scan = scanClaudeTranscriptUsers(generation.path);
+      page.transcripts.set(generation.path, scan);
+    }
+    const users = scan ? await scan : readClaudeTranscriptUsers(generation.path);
     // MCP and Viewer read in separate processes. The transcript read may have
     // overlapped another send's durable echo; allocate from the current ledger.
     states = ledger.load(generation.id);
@@ -89,6 +100,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
       && matchesState(user, state));
     if (allocated || (matchingStates.length === 1 && matchingStates[0]?.entry.id === entryId)) {
       if (consumeCanonicalTurn) {
+        page?.assertActive();
         if (ledger.confirmDelivered(generation.id, entryId, user.uuid, "inferred") === "refused") return false;
         const current = ledger.load(generation.id);
         const allocation = current.find((state) => state.entry.id === entryId);
@@ -116,7 +128,7 @@ export interface ConfirmedSendEvidence {
 }
 
 export async function readConfirmedSendEvidence(file: RegistryFile, operationId: string,
-  consumeCanonicalTurn = true): Promise<ConfirmedSendEvidence | null> {
+  consumeCanonicalTurn = true, page?: ConfirmationPage): Promise<ConfirmedSendEvidence | null> {
   const owner = file.deliveryOperationOwners[operationId];
   if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")
     || owner.terminalReason === "delivery-discarded"
@@ -168,7 +180,7 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
           ? { source: "claude-native-result", turnId: proof.turnId, sessionId: proof.sessionId,
             inputUuid: target.native.inputUuid, resultUuid: proof.resultUuid } : null;
       }
-      return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn, { ledger, states }) ? { source: "canonical", turnId: null } : null;
+      return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn, { ledger, states }, page) ? { source: "canonical", turnId: null } : null;
     } catch { return null; }
   }
   return await legacyConfirmedSend(file, operationId, consumeCanonicalTurn)
