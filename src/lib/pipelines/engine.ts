@@ -9882,6 +9882,24 @@ async function continueRestoredClaudeStage(
     await persist();
     return "terminal";
   }
+  if (background.length || attempt.backgroundWait) {
+    const host = await ports.conversationHostProcess?.(conversationId);
+    if (!current() || durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
+    if (background.length && (host?.state === "alive" || attempt.backgroundWait && host?.state !== "gone")) {
+      if (await holdForBackgroundTasks(pipeline, attempt, durable, ports, persist, background) !== "none") return true;
+    }
+    if (attempt.backgroundWait) {
+      if (!durable?.backgroundTasks && host?.state !== "gone") {
+        if (unixMs(ports.now()) < unixMs(attempt.backgroundWait.until)) return true;
+        return parkRestore("background work could not be verified before its deadline");
+      }
+      delete attempt.backgroundWait;
+      pipeline.stateDetail = null;
+      recovery.deadline = new Date(unixMs(ports.now()) + RESTORE_CONTINUATION_WAIT_MS).toISOString();
+      await persist();
+      if (!current()) return true;
+    }
+  }
   // A real running turn keeps working. Idle/dead runtime evidence also covers
   // the busy transcript Claude leaves after its synthetic no-response record.
   if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
@@ -10232,6 +10250,7 @@ async function holdForBackgroundTasks(
   durable: StageTurnEvidence | null,
   ports: PipelinePorts,
   persist: () => void | Promise<void>,
+  observed?: readonly RunningBackgroundTask[],
 ): Promise<"none" | "waiting" | "parked"> {
   const now = ports.now();
   /* A read that could not see the work cannot say it ended: a wait already
@@ -10239,7 +10258,7 @@ async function holdForBackgroundTasks(
   if (!durable?.backgroundTasks) {
     return attempt.backgroundWait && unixMs(now) < unixMs(attempt.backgroundWait.until) ? "waiting" : "none";
   }
-  const { live } = await stageBackgroundWork(attempt, durable.backgroundTasks, ports);
+  const live = observed ?? (await stageBackgroundWork(attempt, durable.backgroundTasks, ports)).live;
   if (live.length === 0) {
     if (durable.backgroundReportedAt && (durable.lastAgentEventAt ?? 0) <= durable.backgroundReportedAt) {
       const detail = "waiting: background work has ended; waiting for the agent's next turn and stage_report";
