@@ -124,10 +124,10 @@ function fixture(journal = makeJournal()) {
       } });
     },
     switchAccount: () => { liveBinding = { ...binding, accountId: "account-b" }; },
-    prove: (entryId?: string) => {
+    prove: (entryId?: string, turnId = "canonical-turn") => {
       const entry = journal.nativeQueueRead(conversationId).find(row => !entryId || row.entryId === entryId)!;
       proof = { threadId: binding.threadId, clientUserMessageId: entry.clientUserMessageId, revision: entry.revision,
-        turnId: "canonical-turn", itemId: "canonical-item", input: entry.versions.at(-1)!.input! };
+        turnId, itemId: "canonical-item", input: entry.versions.at(-1)!.input! };
     } };
 }
 
@@ -265,6 +265,46 @@ test.each(["add", "start", "update", "send-now"] as const)("native %s checks acc
     const peer = command("after-reset");
     f.journal.executeOperation(peer); await executor.execute(peer);
     expect(f.calls.at(-1)).toBe("thread/queue/add");
+  } finally { f.journal.close(); }
+});
+
+test("a guarded project-start native add rechecks its source grant after journal admission", async () => {
+  const f = fixture();
+  try {
+    f.idle();
+    const c = command("project-start-message-protected");
+    let authorized = true;
+    const executor = new NativeQueueExecutor({
+      client: f.client, resolveHost: () => f.host, binding: () => binding,
+      requiresDispatchGuard: (_conversationId, _origin, id) => id?.startsWith("project-start-message-") === true,
+      authorizeDispatch: (_conversationId, id) => {
+        if (id === c.operationId && !authorized)
+          throw new StructuredSendRefusedError("project start authority changed");
+      },
+    });
+    const transition = f.client.nativeQueueTransition!.bind(f.client);
+    f.client.nativeQueueTransition = async (id, change) => {
+      const result = await transition(id, change);
+      if (id === c.operationId && change.phase === "prepared") authorized = false;
+      return result;
+    };
+    f.journal.executeOperation(c);
+    await executor.execute(c);
+    expect(f.calls).toEqual([]);
+    expect(f.items).toEqual([]);
+    expect(f.journal.operationResult(c.operationId)?.receipt).toMatchObject({ status: "failed", reason: "project start authority changed" });
+
+    authorized = true;
+    f.idle();
+    const current = command("project-start-message-current-grant");
+    f.journal.executeOperation(current);
+    await executor.execute(current);
+    expect(f.calls.filter(method => method === "thread/queue/add")).toHaveLength(0);
+    expect(f.calls.filter(method => method === "turn/start")).toHaveLength(1);
+    expect(f.items).toEqual([]);
+    f.prove(current.operationId, "started");
+    await executor.reconcile(conversationId);
+    expect(f.journal.nativeQueueRead(conversationId).find(entry => entry.entryId === current.operationId)?.state).toBe("delivered");
   } finally { f.journal.close(); }
 });
 

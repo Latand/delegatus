@@ -4,6 +4,7 @@ import { controlProjectionForEntry } from "@/lib/agentState/controlStore";
 import { viewerMcpOwnerForEntry, type SeatTickConversation } from "@/lib/agent/registry";
 import { boardFor } from "@/lib/board/store";
 import { readOrchestratorSeatFileOrNull } from "@/lib/orchestrator/seats";
+import { assertProjectStartLaunch, assertProjectStartSend } from "@/lib/projects/startAuthority";
 import { cancelSendFailureNotice, initializeSendFailureNotices, recordSendFailureNotice, sendFailureWarningSuppressed, sweepSendFailureNotices } from "./sendFailureNotice";
 import { recordedAgentScope, recordedScopeProcess, sameAgentScope } from "./agentScope";
 import { withHostStopOrigin } from "./hostExit";
@@ -1178,10 +1179,15 @@ export async function bindStructuredDeliveryQueue(
   const nativeQueueExecutor = new NativeQueueExecutor({
     client,
     writerClaim: currentHostClaim,
-    requiresDispatchGuard: (conversationId, origin) => (origin?.role === "legatus" && !!origin.project)
+    requiresDispatchGuard: (conversationId, origin, id) => id?.startsWith("project-start-message-") === true
+      || (origin?.role === "legatus" && !!origin.project)
       || pipelineRequiresReaderUpgrade(conversationId, registry)
       || proactiveTasksRequireDispatchGuard(proactiveConversationTaskIds([conversationId], registry)),
     authorizeDispatch: (conversationId, operationId, origin) => {
+      if (operationId.startsWith("project-start-message-")) {
+        try { assertProjectStartSend(operationId, conversationId, registry); }
+        catch { throw new StructuredSendRefusedError("project start authority changed before native dispatch"); }
+      }
       const verdict = seatRecipient(conversationId);
       if (verdict.kind === "revoked") throw new StructuredSendRefusedError(verdict.reason);
       if (verdict.kind === "unknown") throw new StructuredDispatchDeferredError(verdict.reason);
@@ -1526,6 +1532,8 @@ export async function bindStructuredDeliveryQueue(
           if (recipient.kind === "unknown") throw new StructuredDispatchDeferredError(recipient.reason);
           throw new StructuredSendRefusedError(recipient.kind === "revoked" ? recipient.reason : LEGATUS_ACCESS_CHANGED);
         }
+        try { assertProjectStartSend(operationId, conversationId, registry); }
+        catch { throw new StructuredSendRefusedError("project start authority changed"); }
         if (origin?.kind === "agent" && origin.role === "seat-tick") {
           const observation = structuredDeliveryMcpObservation(conversationId, registry);
           if (observation?.unverified || observation?.denied.length) {
@@ -1540,6 +1548,10 @@ export async function bindStructuredDeliveryQueue(
             ? LEGATUS_HANDOFF_REVOKED : "owner relay continuation authorization revoked");
         if (!operationId.startsWith("spawn_message_")) return;
         const receipt = registry.spawnReceipt(operationId.slice("spawn_message_".length));
+        if (receipt) {
+          try { assertProjectStartLaunch(receipt, registry); }
+          catch { throw new StructuredSendRefusedError("project start launch authority changed"); }
+        }
         if (!ownerRelaySpawnAuthorized(receipt?.clientAttemptId))
           throw new StructuredSendRefusedError("owner relay first prompt authorization revoked");
       },
