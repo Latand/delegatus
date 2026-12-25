@@ -492,6 +492,25 @@ jobs:
         # npm's prepack builds the Viewer and the standalone runtime together.
         run: npm pack --pack-destination "$RUNNER_TEMP"
 
+      - name: Verify installed updater compatibility
+        shell: bash
+        run: |
+          set -euo pipefail
+          bun scripts/verify-installed-updater.ts
+
+          # Exercise the same build with one output unknown to the release.
+          probe=$(mktemp -d updater-unknown-XXXXXXXX)
+          trap 'rm -rf -- "$probe"' EXIT
+          printf '\n/%s/\n' "$probe" >> "$(git rev-parse --git-path info/exclude)"
+          echo probe > "$probe/output.js"
+          log="$RUNNER_TEMP/installed-updater-refusal.log"
+          if bun scripts/verify-installed-updater.ts > "$log" 2>&1; then
+            echo "Installed updater check accepted an unknown ignored folder" >&2
+            exit 1
+          fi
+          cat "$log"
+          grep -Fx "Rejected ignored path: $probe/" "$log"
+
       # Each check keeps its own home, configuration, state and temp roots and
       # its own log. All of them finish, and any one of them failing fails the
       # step, with every log printed.

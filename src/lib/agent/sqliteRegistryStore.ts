@@ -6747,6 +6747,17 @@ export class SqliteAgentRegistryStore {
     return !!entry && !entry.structuredHost?.process && !rowClaimsBeyondBaselineGrant(entry);
   }
 
+  /** Pin a WAL view while selecting identities in slices. Nested read()
+      calls borrow this transaction and release their lazy rows each page. */
+  async withPagedReader(select: (reader: SqliteAgentRegistryStore) => Promise<void>): Promise<void> {
+    const reader = new SqliteAgentRegistryStore(this.filename, { ...this.options, existingWriter: false, readOnly: true });
+    try {
+      beginRegistryTransaction(reader.db);
+      try { await select(reader); }
+      finally { reader.db.exec("ROLLBACK"); }
+    } finally { reader.close(); }
+  }
+
   read<T>(reader: (file: RegistryFile) => T, options: { skipColdKeyInitialization?: boolean } = {}): T {
     // A mutation consumes writer admission before calling its guard. Nested
     // readers borrow the open transaction; only its owner may end it.

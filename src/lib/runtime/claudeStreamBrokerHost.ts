@@ -188,10 +188,26 @@ class ClaudeNativeCapacityRefusal extends Error {
 }
 
 export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
-  constructor(private readonly directory = statePath("claude-delivery-ledger")) {}
+  constructor(private readonly directory = statePath("claude-delivery-ledger"), private readonly reconciliation = false) {}
+
+  // Only a reconciliation page shares immutable replays. Revalidate at every
+  // allocation check, including the ones before and after the durable append.
+  private replay?: { revision: string; states: ClaudeDeliveryState[] };
 
   load(sessionId: string): ClaudeDeliveryState[] {
-    return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    if (!this.reconciliation) return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    const filename = this.filename(sessionId);
+    const revision = () => {
+      const stat = fs.statSync(filename, { bigint: true, throwIfNoEntry: false });
+      return stat && `${filename}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    };
+    const before = revision();
+    if (!before) return [];
+    if (this.replay?.revision === before) return this.replay.states;
+    const states = replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    if (revision() !== before) throw new Error("Claude ledger changed during reconciliation");
+    this.replay = { revision: before, states };
+    return states;
   }
 
   /** A concurrently visible line can precede the writer's fsync. Positive
@@ -943,23 +959,53 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
+  const scan = transcriptUserScan();
+  for (const line of contents.split("\n")) scan.add(line);
+  return scan.users;
+}
+
+/** A reconciliation page shares one stable scan. A replacement or append
+ * during the scan cannot establish a unique canonical turn. */
+export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[]> {
+  const before = await fs.promises.stat(filename).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  });
+  if (!before?.size) return [];
+  const scan = transcriptUserScan();
+  let remainder = "";
+  for await (const chunk of fs.createReadStream(filename, { encoding: "utf8", end: before.size - 1 })) {
+    const lines = (chunk as string).split("\n");
+    lines[0] = remainder + lines[0];
+    remainder = lines.pop()!;
+    for (const line of lines) scan.add(line);
+  }
+  scan.add(remainder);
+  const after = await fs.promises.stat(filename);
+  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+    throw new Error("Claude transcript changed during reconciliation");
+  }
+  return scan.users;
+}
+
+function transcriptUserScan() {
   const users: ClaudeTranscriptUser[] = [];
   const seen = new Set<string>();
-  for (const line of contents.split("\n")) {
-    if (!line) continue;
+  const add = (line: string) => {
+    if (!line) return;
     let value: JsonObject | null = null;
-    try { value = record(JSON.parse(line)); } catch { continue; }
+    try { value = record(JSON.parse(line)); } catch { return; }
     const user = value && claudeTranscriptUserFromRecord(value);
-    if (!user) continue;
+    if (!user) return;
     // One input can have both an attachment and a user record. Allocate its
     // engine UUID once, retaining the first observation. Content matching
     // already accepts equal text and image counts across image transcoding.
     const identity = user.uuid ? JSON.stringify([user.uuid, user.text, user.imageCount]) : null;
-    if (identity && seen.has(identity)) continue;
+    if (identity && seen.has(identity)) return;
     if (identity) seen.add(identity);
     users.push(user);
-  }
-  return users;
+  };
+  return { users, add };
 }
 
 /** A writer process proven dead can read nothing more from its stdin. Its
