@@ -1980,10 +1980,13 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         && (decision.reasonCode === "tick_budget" || decision.reasonCode === "protection_budget"
           || extendedWindowReasons.has(decision.reasonCode)) && options.mode !== "dry-run") {
         try {
-          if (currentDirectory !== owner.directory && !fs.existsSync(currentDirectory)) saveOriginal?.(true);
-          else saveProtection?.();
-        }
-        catch (error) {
+          if (currentDirectory !== owner.directory && !fs.existsSync(currentDirectory)) {
+            // Permission repair leaves its progress on disk. A pre-repair
+            // snapshot would force the next tick to reject our own chmods.
+            if (decision.reasonCode === "permission_budget") forgetAttemptProtection(owner.directory);
+            else saveOriginal?.(true);
+          } else saveProtection?.();
+        } catch (error) {
           // A lost checkpoint costs traversal work. It grants no authority.
           decision.reason += `; checkpoint unavailable: ${attemptTempFailureDetail(error)}`;
         }

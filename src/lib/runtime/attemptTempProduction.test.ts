@@ -1537,6 +1537,7 @@ test.skipIf(process.platform !== "linux")("permission repair progress retries ne
       report = await runAttemptTempSweep({ ...workPorts, references }, workMode);
       if (report?.removed) break;
       expect(report?.outcomes.some(outcome => outcome.reasonCode === "permission_budget")).toBeTrue();
+      expect(slices).toBe(tick + 1);
     }
     expect(report).toMatchObject({ removed: 1, errors: 0 });
     expect(fs.existsSync(directory!)).toBeFalse();
