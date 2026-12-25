@@ -85,7 +85,7 @@ remote=$(mktemp -d)
 sent | tar -C "$src" -T - -cf - | tar -C "$remote" -xf -
 (cd "$remote" && PATH="$STUB_REMOTE_BIN:$PATH" CHECK_PLACE=runner "$@"); status=$?
 rm -rf "$remote"
-record "test-host, job ${JOB}, exit $status, worktree removed" ",\\"action\\":\\"run\\",\\"exit\\":$status,\\"queue_seconds\\":0"
+record "test-host, job ${JOB}, exit $status, worktree removed" ",\\"action\\":\\"run\\",\\"exit\\":$status,\\"queue_seconds\\":\${STUB_QUEUE_S:-0}"
 exit $status
 `;
 const STUB_BUN = `#!/bin/sh
@@ -119,7 +119,12 @@ const delayed = process.env.STUB_DG_MODE === "delayed";
 const setup = process.env.STUB_DG_CALLS + ".setup";
 const start = Date.now() - 1_210_000;
 let admitted = false;
-if (delayed) Date.now = () => start + (existsSync(setup) ? 10_000 : 0) + (admitted ? 1_200_000 : 0);
+if (delayed) {
+  // Synthetic intervals belong only to the fixture plan and its step.
+  process.env.LLV_CPU_WAIT_ROOTS = JSON.stringify(JSON.parse(process.env.LLV_CPU_WAIT_ROOTS).slice(-2));
+  delete process.env.LLV_RECORDED_CHECK_WAIT_ROOT;
+  Date.now = () => start + (existsSync(setup) ? 10_000 : 0) + (admitted ? 1_200_000 : 0);
+}
 const queueTimer = delayed ? (expire, ms) => {
   if (!existsSync(setup) || ms !== 1_440_000) throw new Error("queue timer did not start at the request");
   admitted = true;

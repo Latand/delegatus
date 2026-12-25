@@ -487,13 +487,13 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
   const token = randomUUID();
   const child = spawn(options.dgRun, args, { env: { ...env, [STEP_TOKEN]: [env[STEP_TOKEN], token].filter(Boolean).join(",") }, stdio: ["ignore", "pipe", "pipe"] });
   let started = false, setupFailure: string | undefined, runningAt: number | undefined, stopped = false, queueTimedOut = false, last: string | undefined;
-  let queueTimer: ReturnType<typeof setTimeout> | undefined, requestedAt: number | undefined, waitedMs = 0;
+  let queueTimer: number | ReturnType<typeof setTimeout> | undefined, requestedAt: number | undefined, waitedMs = 0;
   const writeWait = cpuWaitWriter(env);
   // Only the runner can confirm time in its queue. Snapshotting, connection
   // setup and gaps without a progress record all spend execution time.
   const confirmWait = (seconds: number) => {
-    if (requestedAt === undefined || runningAt !== undefined || stopped) return;
-    const elapsed = Math.min(Date.now() - requestedAt, seconds * 1000, budgets.queueSeconds * 1000);
+    if (requestedAt === undefined || stopped) return;
+    const elapsed = Math.min((runningAt ?? Date.now()) - requestedAt, seconds * 1000, budgets.queueSeconds * 1000);
     if (elapsed <= waitedMs) return;
     if (budgets.credited) writeWait(requestedAt, requestedAt + elapsed, true);
     waitedMs = elapsed;
@@ -563,6 +563,10 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
     last = record.message;
     if (record.exit !== undefined) {
       if (receipt.exit !== undefined || runningAt === undefined) setupFailure = "unexpected dg-run terminal record";
+      if (record.queueSeconds !== undefined && runningAt !== undefined) {
+        confirmWait(record.queueSeconds);
+        receipt.queueSeconds = record.queueSeconds;
+      }
       receipt.exit = record.exit;
       receipt.status = record.message;
     } else if (runningAt !== undefined) {
@@ -585,7 +589,8 @@ async function attempt(options: Options, copy: string, trees: { head: string; ba
         }, budgets.queueSeconds * 1000);
       }
       const queuedFor = /waited (\d+)s/.exec(record.message);
-      if (queuedFor) confirmWait(Number(queuedFor[1]));
+      if (record.queueSeconds !== undefined) confirmWait(record.queueSeconds);
+      else if (queuedFor) confirmWait(Number(queuedFor[1]));
       err(`gate-runner: dg-run: ${record.message}\n`);
     }
   });
