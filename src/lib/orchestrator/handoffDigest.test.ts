@@ -515,6 +515,50 @@ test("the pending designation is delivered inline and within budget at every ste
   expect([...formats]).toEqual(["inline", "with-core", "link-only"]);
 });
 
+/* The three openings a rotation has written, each with what a later handoff may
+   still quote of it. The paragraph names a request that is over by then. */
+const EARLIER_CALL = 'get_orchestrator({"project":"proj-a","designation":"req_earlier"})';
+const EARLIER_RECHECKS = "on pending or unknown ask again every 60 s, 15 times at most; otherwise end your turn.";
+const REPLACING = "You are replacing orchestrator conversation conversation_a for project proj-a. Its session and card remain on the board, linked to yours.";
+const WAITING = {
+  current: `Your designation is pending: conversation_a keeps the seat until yours commits. Change nothing until ${EARLIER_CALL} answers designation.state committed; ${EARLIER_RECHECKS} A later commit wakes you.`,
+  full: `This is pending; it keeps the seat until yours commits. First call ${EARLIER_CALL}: designation.state committed means the seat is yours; ${EARLIER_RECHECKS.replace("unknown ask", "unknown change nothing and ask")} A later commit wakes you.`,
+  short: `You replace conversation_a for proj-a, pending: it keeps the seat until yours commits. Change nothing until ${EARLIER_CALL} answers designation.state committed; ${EARLIER_RECHECKS}`,
+};
+test.each([
+  ["this release's", `${WAITING.current}\n\n${REPLACING}`, REPLACING],
+  ["the first full", `${REPLACING}\n\n${WAITING.full}`, REPLACING],
+  ["the first short", WAITING.short, "You replace conversation_a for proj-a."],
+])("a quoted handoff loses exactly %s pending designation", (_name, opening, kept) => {
+  const rest = `Read them before acting.\n\nNotes from the caller (3 lines):\nIt said:\n\n${Object.values(WAITING).join(" ")}`;
+  const { core, handoffs } = splitMandate(`${opening}\n\n${HANDOFF_HEADING}\n\n${opening}\n\n${rest}`);
+  expect(core).toBe(opening);
+  expect(handoffs).toEqual([`${kept}\n\n${rest}`]);
+
+  // A release that did not take it out quoted it in the history it left behind.
+  const lead = "(verbatim — summarizer timeout)\n\n- Earlier rotation history\nLane 7 waits.";
+  const { history } = splitMandate(`own the board\n\n${HISTORY_HEADING}\n${lead}\n\n- Earlier handoff\n${opening}\n\n${rest}\n\n- Earlier handoff\n${opening}`);
+  expect(history!.replaceAll("- Earlier handoff\n\n", "- Earlier handoff\n")).toBe(`${lead}\n\n- Earlier handoff\n${kept}\n\n${rest}\n\n- Earlier handoff\n${kept}`);
+
+  // Its budget may have ended inside the paragraph. The mark of that cut stays.
+  const cut = `${opening.slice(0, opening.indexOf('"designation"') + 20)} …[truncated]`;
+  const shortened = splitMandate(`own the board\n\n${HISTORY_HEADING}\n${lead}\n\n- Earlier handoff\n${cut}`).history!;
+  expect(shortened).toStartWith(lead);
+  expect(shortened).toEndWith("…[truncated]");
+  expect(shortened).not.toContain("get_orchestrator");
+});
+
+test("a file that carries a whole rotation leaves out the pending designation its launch carries inline", () => {
+  const composed = composeSuccessorMandate({ project: "proj-a", core: "c".repeat(3_000), history: null, budgetBytes: 3_000,
+    handoff: { designation: PENDING, header: [REPLACING], tasks: null, notes: "park the exporter lane" }, deliver: mandate => mandate });
+  if (composed.kind !== "fits") throw new Error("the linked rotation should fit");
+  expect(composed.linkedRotation).toBe("link-only");
+  expect(linkedRotationText(composed.mandate, "link-only")).toContain(PENDING);
+  expect(composed.files).toHaveLength(1);
+  expect(composed.files[0]).toContain(REPLACING);
+  expect(composed.files[0]).not.toContain(PENDING);
+});
+
 /* Invented identity material, one literal per prohibited class, assembled so
    no id-shaped or account-shaped value enters a public artifact. */
 const FIXTURE_ID = `conversation_${"7".repeat(8)}-${"7".repeat(4)}-4${"7".repeat(3)}-8${"7".repeat(3)}-${"7".repeat(12)}`;

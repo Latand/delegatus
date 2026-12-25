@@ -2271,6 +2271,56 @@ test("AC3: a failed summarizer falls back to the latest two handoffs, verbatim a
   expect(rotated.body.handoff).toMatchObject({ history: "fallback", reason: "timeout", historyDropped: false });
 });
 
+/* #5490: each successor is told to ask about its own request. That request is
+   over for the next one, which would be told `abandoned` and end its turn. */
+test.each([
+  ["the default mandate", undefined, undefined],
+  ["the stored mandate posted back", "own the board", undefined],
+  ["a mandate that only fits as a link", "c".repeat(MAX_STRUCTURED_TEXT_BYTES), "link-only"],
+] as const)("rotations in a row with a failing summarizer quote no earlier pending designation: %s", async (_name, core, mode) => {
+  const project = "proj-a";
+  await seatIncumbent("own the board", "req_wait_seed");
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(900 + recorded.spawns.length), path: "/tmp/successor.jsonl" } };
+    },
+    summarizeHandoffs: async request => {
+      recorded.digests.push(request);
+      return { kind: "fallback", reason: "timeout" };
+    },
+  });
+  const rotate = async (clientRequestId: string, mandate: string | undefined, handoffNotes: string) => {
+    const rotated = await executeOrchestratorRotation({ project, clientRequestId, handoffNotes, ...(mandate ? { mandate } : {}) }, deps);
+    expect(rotated.status).toBe(200);
+    const prompt = String(recorded.spawns.at(-1)!.prompt);
+    const files = await readHandoffFiles(project, prompt);
+    // Its own request, once, inline.
+    expect(prompt.split(`"designation":"${clientRequestId}"`)).toHaveLength(2);
+    expect(prompt.split("Your designation is pending")).toHaveLength(2);
+    expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+    return { mandate: orchestratorSeatFor(project).active!.mandate, everything: [prompt, ...files].join("\n"), files };
+  };
+  const first = await rotate("req_wait_first", core, "Lane 7 waits for review.");
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe(mode);
+  const second = await rotate("req_wait_second", core && first.mandate, "Lane 8 is merged.");
+  const third = await rotate("req_wait_third", core && second.mandate, "Lane 9 is parked.");
+
+  // Whatever the earlier handoff said besides is quoted word for word.
+  const end = mode ? "Read the complete mandate, rules and handoff before acting." : "Lane 7 waits for review.";
+  const [, designation, rest] = new RegExp(`^([^\\n]+)\\n\\n([^]*${end})`).exec(first.mandate.split(`${HANDOFF_HEADING}\n\n`)[1]!)!;
+  expect(designation).toStartWith("Your designation is pending");
+  expect(second.everything).toMatch(/- Earlier handoff\n|### Earlier handoff\n/);
+  expect(second.everything).toContain(rest!);
+  expect(second.everything).not.toContain("req_wait_first");
+  for (const spent of ["req_wait_first", "req_wait_second"]) expect(third.everything).not.toContain(spent);
+  // Nor does the summarizer get to repeat it.
+  expect(recorded.digests).toHaveLength(2);
+  expect(JSON.stringify(recorded.digests)).not.toContain("designation is pending");
+  // The file an earlier link still opens is no way back to the spent request either.
+  expect([...first.files, ...second.files].join("\n")).not.toContain("req_wait_");
+});
+
 test("AC3: a throwing summarizer never blocks the rotation", async () => {
   await seatIncumbent(stackedMandate("own the board", 2), "req_00001025");
 

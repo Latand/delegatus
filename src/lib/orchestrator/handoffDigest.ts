@@ -109,12 +109,45 @@ export function normalizeMarkers(value: string): string {
   return normalizeLineEndings(value).replace(/^#{1,6}[ \t]+/gm, "- ");
 }
 
+/* What a rotation told its own successor about a designation still pending
+   (#5490). `runOrchestratorRotation` writes the first form; the other two are
+   the full and the short handoff opening it wrote before the text was a part of
+   its own, and the last of them also names the seat being replaced. */
+const PENDING_CALL = String.raw`get_orchestrator\(\{.*\}\)`;
+const PENDING_RECHECK = String.raw`every [\d.]+ s, [\d.]+ times at most; otherwise end your turn\.`;
+const PENDING_DESIGNATION = new RegExp(`^(?:${[
+  String.raw`Your designation is pending: \S+ keeps the seat until yours commits\. Change nothing until ${PENDING_CALL} answers designation\.state committed; on pending or unknown ask again ${PENDING_RECHECK} A later commit wakes you\.`,
+  String.raw`This is pending; it keeps the seat until yours commits\. First call ${PENDING_CALL}: designation\.state committed means the seat is yours; on pending or unknown change nothing and ask again ${PENDING_RECHECK} A later commit wakes you\.`,
+  String.raw`(You replace \S+ for .+), pending: it keeps the seat until yours commits\. Change nothing until ${PENDING_CALL} answers designation\.state committed; on pending or unknown ask again ${PENDING_RECHECK}`,
+].join("|")})$`);
+/** The same paragraph where an earlier fallback cut its quotation short in it. */
+const PENDING_DESIGNATION_CUT = /^(?:Your designation is pending: |This is pending; it keeps the seat |(You replace \S+ for .+), pending: it keeps the seat ).*( …\[truncated\])$/;
+
+/** A quoted handoff, or a history that quotes some, without the paragraph that
+    told its own reader to wait for its designation. That request is over: a
+    later successor asking about it is told `abandoned` and would end its turn.
+    Only the opening of a handoff is looked at, so a caller's note that repeats
+    the paragraph stays like every other word. */
+export function withoutPendingDesignation(quoted: string): string {
+  let opening = 2;
+  return quoted.split("\n\n").flatMap((paragraph) => {
+    const label = /^(?:#{1,6}|-) Earlier handoff\n/.exec(paragraph)?.[0] ?? "";
+    if (label) opening = 2;
+    if (opening-- <= 0) return [paragraph];
+    const kept = paragraph.slice(label.length)
+      .replace(PENDING_DESIGNATION, (_, replaces?: string) => replaces ? `${replaces}.` : "")
+      .replace(PENDING_DESIGNATION_CUT, (_, replaces: string | undefined, cut: string) => `${replaces ?? ""}${cut}`.trimStart());
+    return kept || label ? [`${label}${kept}`.trimEnd()] : [];
+  }).join("\n\n");
+}
+
 export interface SplitMandate {
   /** Everything before the first history/handoff section. */
   core: string;
   /** The previous rotation-history body, heading removed. */
   history: string | null;
-  /** Prior handoff bodies, oldest first, headings removed. */
+  /** Prior handoff bodies, oldest first, headings removed. Neither of these
+      repeats an earlier successor's pending designation. */
   handoffs: string[];
 }
 
@@ -134,7 +167,7 @@ export function splitMandate(mandate: string): SplitMandate {
   let kind: "history" | "handoff" | null = null;
   let body: string[] = [];
   const close = (): void => {
-    const section = body.join("\n").trim();
+    const section = withoutPendingDesignation(body.join("\n").trim());
     if (section) {
       if (kind === "history") historyParts.push(section);
       else if (kind === "handoff") handoffs.push(section);
@@ -342,11 +375,13 @@ export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
   // One file carries the complete delivery and the caller's verbatim notes.
   // The refreshed table and even the spawn scaffold can travel in the file.
   // Only the operator's core needs to fit the full envelope on its own.
+  // The pending designation stays out of it: every format carries that inline,
+  // and a later successor may still open the file after the request is over.
   const linkedCore = withoutRoleTable(core);
   const bytes = byteLength(linkedCore);
   if (bytes > input.budgetBytes) return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
   const complete = [input.deliver(core, input.roleTable ?? null), history, HANDOFF_HEADING,
-    designation, fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
+    fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
   function linked(body: string, mode: LinkedRotation): ComposedMandate | null {
     const mandate = [linkedCore, HANDOFF_HEADING, ...(designation ? [designation] : []),
       "Read the complete mandate, rules and handoff before acting." + link(body)].join("\n\n");
