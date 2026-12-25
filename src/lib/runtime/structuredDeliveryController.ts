@@ -59,7 +59,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
-import { agentRegistry, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, MISSING_DELIVERY_TRANSCRIPT, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -70,7 +70,8 @@ import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestrat
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
-import { readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
+import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
+import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
@@ -98,7 +99,7 @@ import {
 import { stopConversationReleasedScopes, structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
 import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
-import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, settleDueSends, settleEchoedSend } from "./sendSettlement";
+import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, sendReceiptFor, settleDueSends, settleEchoedSend } from "./sendSettlement";
 import { runtimeImageCapability } from "./runtimeImageStore";
 import { noteVoiceWorkBoundary, realtimeBoundConversationIds } from "./voiceViewBinding";
 import { STRUCTURED_IMAGE_CAPABILITY } from "./structuredContent";
@@ -638,6 +639,8 @@ async function reconcileTerminalDeliveries(
     const visit = async (rows: TerminalCandidate[]) => {
       authorize();
       for (const row of rows) {
+        // Keep the full page for its cursor, even when every row is closed.
+        if (row.transcriptMissing) continue;
         if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff!) {
           if (!history.scanned) history.pending.set(row.operationId, row);
         } else recent.push(row);
@@ -673,10 +676,30 @@ async function reconcileTerminalDeliveries(
           ? registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }) : fallback!;
         const owner = snapshot.deliveryOperationOwners[operationId];
         const held = snapshot.heldDeliveries[delivery.id];
+        if (owner?.terminalReason === MISSING_DELIVERY_TRANSCRIPT) return null;
         if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
           || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
-        const evidence = held?.error !== SEND_DISCARDED_REASON
-          ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
+        let evidence;
+        let missing: MissingDeliveryTranscript | undefined;
+        try {
+          evidence = held?.error !== SEND_DISCARDED_REASON
+            ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
+        } catch (error) {
+          if (!(error instanceof MissingDeliveryTranscript) || error.owner.deliveryId !== delivery.id) throw error;
+          // A legacy owner may encode proven non-execution in its reason
+          // alone. Preserve the same retry contract the caller sees.
+          if (!sendReceiptFor(snapshot, operationId)?.duplicateRisk) return null;
+          missing = error;
+          // Wait out writer contention before taking fresh observations.
+          // Neither the journal RPC nor filesystem I/O may hold the writer.
+          authorize();
+          const admitted = await registry.deliveryWrite({ label: "delivery.missing-transcript", operationId }, authorize);
+          if (!admitted.acquired) {
+            retry.add(operationId);
+            return null;
+          }
+          authorize();
+        }
         if (!isCurrent()) return null;
         if (evidence) {
           authorize();
@@ -695,14 +718,29 @@ async function reconcileTerminalDeliveries(
           };
         }
         const result = await client.operationStatus(operationId, { currentRetryLeaf: true });
-        if (!result) return null;
-        const outcome = terminalDeliveryOutcome(registry, result, {
+        const outcome = result && terminalDeliveryOutcome(registry, result, {
           conversationId: delivery.conversationId,
           operationId,
         });
-        if (!outcome) return null;
-        if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
-        return outcome;
+        if (outcome && (delivery.state !== "failed" || outcome.state === "delivered"
+          || outcome.error === SEND_DISCARDED_REASON || outcome.error === DELIVERY_NEVER_HANDED_OVER)) return outcome;
+        if (!missing) return null;
+        // An open or mismatched journal receipt cannot settle this attempt.
+        // A successful lookup with no retained receipt supplies no proof.
+        if ((result && !outcome) || !await missing.stillMissing(authorize)) {
+          retry.add(operationId);
+          return null;
+        }
+        authorize();
+        // Another wait would invalidate the absence check. A competing
+        // writer or changed paths give the next pass a fresh evidence page.
+        const { owner: prior, paths } = missing;
+        const closed = registry.deliveryWriteNow({ label: "delivery.missing-transcript", operationId }, () => {
+          authorize();
+          return registry.closeMissingDeliveryTranscript(prior, paths);
+        });
+        if (!closed.acquired || !closed.value) retry.add(operationId);
+        return null;
       } catch (error) {
         retry.add(operationId);
         /* Scoped to this one delivery on purpose (#1131): a status that could

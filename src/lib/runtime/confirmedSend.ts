@@ -1,12 +1,39 @@
+import fs from "node:fs";
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { verifyBatchMembership } from "./inboxBatch";
-import type { RegistryFile } from "@/lib/agent/registry";
+import { claudeDeliveryPaths, MISSING_DELIVERY_TRANSCRIPT, type DeliveryOperationOwner, type RegistryFile } from "@/lib/agent/registry";
+
+function missingOpen(error: unknown, path: string): boolean {
+  const failure = error as NodeJS.ErrnoException;
+  return failure.code === "ENOENT" && failure.syscall === "open" && failure.path === path;
+}
+
+export class MissingDeliveryTranscript extends Error {
+  constructor(readonly owner: DeliveryOperationOwner, readonly paths: string[]) {
+    super(MISSING_DELIVERY_TRANSCRIPT);
+  }
+
+  /** Never reuse the page's scan after waiting for the writer. */
+  async stillMissing(authorize: () => void): Promise<boolean> {
+    for (const path of this.paths) {
+      authorize();
+      try {
+        const handle = await fs.promises.open(path, "r");
+        await handle.close();
+        return false;
+      } catch (error) {
+        if (!missingOpen(error, path)) throw error;
+      }
+    }
+    return true;
+  }
+}
 
 export interface ConfirmationPage {
   assertActive: () => void;
   claudeTurn?: Promise<void>;
   ledger?: import("./claudeStreamBrokerHost").FileClaudeDeliveryLedger;
-  transcripts: Map<string, Promise<import("./claudeStreamBrokerHost").ClaudeTranscriptUser[]>>;
+  transcripts: Map<string, Promise<import("./claudeStreamBrokerHost").ClaudeTranscriptUser[] | null>>;
 }
 
 /** Positive recipient evidence for one admitted operation. Canonical UUIDs are
@@ -40,7 +67,7 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
       }));
     }
     if (conversation.engine !== "claude") return false;
-    const { FileClaudeDeliveryLedger, readClaudeTranscriptUsers, scanClaudeTranscriptUsers } = await import("./claudeStreamBrokerHost");
+    const { FileClaudeDeliveryLedger, scanClaudeTranscriptUsers } = await import("./claudeStreamBrokerHost");
     const ledger = preloaded?.ledger ?? new FileClaudeDeliveryLedger();
     let states = preloaded?.states ?? ledger.load(generation.id);
     const entryId = owner.batchId ?? operationId;
@@ -53,19 +80,35 @@ async function legacyConfirmedSend(file: RegistryFile, operationId: string, cons
     // A durable echo names the exact operation and payload, even if its runtime
     // transition timed out before that echo arrived.
     if (target.delivered && target.confirmation === "operation-bound" && target.engineMessageId) return true;
-    let scan = page?.transcripts.get(generation.path);
-    if (page && !scan) {
-      scan = scanClaudeTranscriptUsers(generation.path);
-      page.transcripts.set(generation.path, scan);
+    // A legacy turn has no operation key. Establish uniqueness across all
+    // registered copies before allocating any UUID, even on a direct read.
+    const paths = claudeDeliveryPaths(file, owner);
+    const users: import("./claudeStreamBrokerHost").ClaudeTranscriptUser[] = [];
+    let readable = false;
+    for (const path of paths) {
+      page?.assertActive();
+      let scan = page?.transcripts.get(path);
+      if (!scan) {
+        scan = scanClaudeTranscriptUsers(path);
+        page?.transcripts.set(path, scan);
+      }
+      const records = await scan;
+      if (!records) continue;
+      readable = true;
+      for (const user of records) {
+        if (user.sessionId == null || user.sessionId === generation.id) users.push(user);
+      }
     }
-    const users = scan ? await scan : readClaudeTranscriptUsers(generation.path);
     // MCP and Viewer read in separate processes. The transcript read may have
     // overlapped another send's durable echo; allocate from the current ledger.
     states = ledger.load(generation.id);
     target = states.find(matches);
     if (!target || target.entry.contentDigest !== entryDigest) return false;
     if (target.delivered && target.confirmation === "operation-bound" && target.engineMessageId) return true;
-    if (states.some(state => state.nativeUnverified)) return false;
+    if (target.native || states.some(state => state.nativeUnverified)) return false;
+    if (!readable && page && paths.length && owner.terminalState === "failed" && owner.terminalDisposition !== "lost") {
+      throw new MissingDeliveryTranscript(owner, paths);
+    }
     const reserved = new Set(states.flatMap(state => state.native ? [state.native.inputUuid] : []));
     const consumed = new Set(states.filter((state) => state.delivered && state.entry.id !== entryId && state.engineMessageId)
       .map((state) => state.engineMessageId));
@@ -134,6 +177,7 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
   consumeCanonicalTurn = true, page?: ConfirmationPage): Promise<ConfirmedSendEvidence | null> {
   const owner = file.deliveryOperationOwners[operationId];
   if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")
+    || owner.terminalReason === MISSING_DELIVERY_TRANSCRIPT
     || owner.terminalReason === "delivery-discarded"
     || owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return null;
   const conversation = file.conversations[owner.conversationId];
@@ -171,7 +215,7 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
       if (target?.native) {
         const durable = await ledger.loadDurable(generation.id);
         target = durable.find(state => state.entry.id === (owner.batchId ?? operationId));
-        if (!target?.native || target.nativeUnverified) return null;
+        if (!target?.native || target.nativeUnverified || target.nativeNoWrite) return null;
         if (owner.batchId ? !verifyBatchMembership(target.entry, operationId, owner.contentDigest)
           : target.entry.contentDigest !== owner.contentDigest) return null;
         const proof = target.nativeResult;
@@ -183,8 +227,25 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
         // arrival. It names no turn owner, so none is claimed.
         if (!proof) {
           const { claudeInputArrived } = await import("./claudeTranscriptArrival");
-          return await claudeInputArrived(generation.path, durable, target, generation.id)
-            ? { source: "claude-native-transcript", turnId: null, sessionId: generation.id, inputUuid: target.native.inputUuid } : null;
+          const paths = claudeDeliveryPaths(file, owner);
+          let readable = false;
+          let inconclusive: unknown;
+          for (const path of paths) {
+            page?.assertActive();
+            try {
+              if (await claudeInputArrived(path, durable, target, generation.id)) {
+                return { source: "claude-native-transcript", turnId: null, sessionId: generation.id, inputUuid: target.native.inputUuid };
+              }
+              readable = true;
+            } catch (error) {
+              if (!missingOpen(error, path)) inconclusive = error;
+            }
+          }
+          if (inconclusive) throw inconclusive;
+          if (!readable && page && paths.length && owner.terminalState === "failed" && owner.terminalDisposition !== "lost") {
+            throw new MissingDeliveryTranscript(owner, paths);
+          }
+          return null;
         }
         // load() validates session, writer, process and ordered input membership
         // against the persisted intent. A transcript echo alone has no owner.

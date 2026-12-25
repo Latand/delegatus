@@ -2559,10 +2559,10 @@ const LATE_TIMEOUT_REASON = "delivery was started and the structured host did no
 
 const nativeId = (ordinal: number) => ["00000000", "0000", "4000", "8000", String(ordinal).padStart(12, "0")].join("-");
 
-function queuedCommandRecords(uuid: string, text: string, at: string): string {
+function queuedCommandRecords(sessionId: string, uuid: string, text: string, at: string): string {
   return [
-    { type: "queue-operation", operation: "remove", timestamp: at, sessionId: "fixture-session", reason: "absorbed_mid_turn", commandUuid: uuid },
-    { type: "attachment", uuid: `${uuid}-attachment`, timestamp: at, entrypoint: "sdk-cli", sessionId: "fixture-session",
+    { type: "queue-operation", operation: "remove", timestamp: at, sessionId, reason: "absorbed_mid_turn", commandUuid: uuid },
+    { type: "attachment", uuid: `${uuid}-attachment`, timestamp: at, entrypoint: "sdk-cli", sessionId,
       attachment: { type: "queued_command", commandMode: "prompt", prompt: [{ type: "text", text }], source_uuid: uuid } },
   ].map(record => JSON.stringify(record)).join("\n") + "\n";
 }
@@ -2609,7 +2609,12 @@ for (const projection of ["recorded", "owed"] as const) {
       /* The host's live echo, after the operation ended, and Claude's record of it. */
       const uuid = "ecbe8eba-fixture-echo";
       expect(ledger.confirmDelivered(active.generationId, operationId, uuid, "inferred")).toBe("accepted");
-      fs.writeFileSync(active.transcriptPath, queuedCommandRecords(uuid, text, new Date(Date.now() + 1_000).toISOString()));
+      const at = new Date(Date.now() + 1_000).toISOString();
+      // Even an allocated UUID and matching payload cannot bind another session.
+      const { confirmedSend } = await import("./confirmedSend");
+      fs.writeFileSync(active.transcriptPath, queuedCommandRecords("foreign-session", uuid, text, at));
+      expect(await confirmedSend(active.registry.readOnlySnapshot(), operationId, false)).toBe(false);
+      fs.writeFileSync(active.transcriptPath, queuedCommandRecords(active.generationId, uuid, text, at));
       const { settleEchoedSend } = await import("./sendSettlement");
       const sleeps: number[] = [];
       const settled = await settleEchoedSend(operationId, { registry: active.registry, client: active.client, progress: null,
@@ -2687,7 +2692,7 @@ for (const retiredAt of ["writer-wait", "after-commit"] as const) {
       active.journal.transitionOperation(operationId, "failed", { reason: LATE_TIMEOUT_REASON });
       active.registry.recordDeliveryOutcome(deliveryId, "failed", LATE_TIMEOUT_REASON);
       ledger.confirmDelivered(active.generationId, operationId, "fixture-late-echo", "inferred");
-      fs.writeFileSync(active.transcriptPath, queuedCommandRecords("fixture-late-echo", text, new Date(Date.now() + 1_000).toISOString()));
+      fs.writeFileSync(active.transcriptPath, queuedCommandRecords(active.generationId, "fixture-late-echo", text, new Date(Date.now() + 1_000).toISOString()));
       if (retiredAt === "writer-wait") { await holder.hold(); held = true; }
       task = settleEchoedSend(operationId, { registry: active.registry, client, progress: null, delaysMs: [0],
         assertActive: () => { if (!owned) throw new Error("echo settlement owner retired"); } }).then(value => value, error => error);

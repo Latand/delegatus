@@ -51,6 +51,7 @@ import {
 import { procBackend } from "@/lib/proc";
 import { durableSemanticTitle, firstMeaningfulPromptLine, SPAWN_TITLE_REQUIRED_ERROR } from "@/lib/title";
 import { ACCOUNT_MUTATION_ADMISSION_WAIT_MS, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
+import { claudeAccountsRoot, legacyClaudeHome, sharedClaudeProjectsRoot } from "@/lib/accounts/claude";
 import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { readRetiredAccountIds, retiredAccountIds } from "@/lib/accounts/accountsStore";
 import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
@@ -1088,6 +1089,7 @@ function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUn
 export function canReconcileUnconfirmedDelivery(owner: DeliveryOperationOwner): boolean {
   return owner.incomingUncertaintyObserved === true
     && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || owner.terminalDisposition === null)
+    && owner.terminalReason !== MISSING_DELIVERY_TRANSCRIPT
     && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
     && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
     && (owner.command.kind === "send" || owner.command.kind === "steer");
@@ -4069,6 +4071,34 @@ function terminalDeliveryState(
   return delivery?.state === "delivered" || delivery?.state === "failed" ? delivery.state : null;
 }
 
+export const MISSING_DELIVERY_TRANSCRIPT = "recipient transcript is missing, delivery remains unverified";
+
+/** A worktree move can register continuity before discovery updates the
+ * generation. Never substitute another session or a successor generation. */
+export function claudeDeliveryPaths(file: RegistryFile, owner: DeliveryOperationOwner): string[] {
+  const conversation = file.conversations[resolveConversationAlias(file, owner.conversationId)];
+  const id = owner.targetGenerationId ?? file.heldDeliveries[owner.deliveryId]?.generationId;
+  const generation = conversation?.generations.find(candidate => candidate.id === id);
+  if (!generation || conversation?.engine !== "claude") return [];
+  const entry = file.entries[sessionKeyId({ engine: "claude", sessionId: generation.id })];
+  const alternatives = [...conversation.continuityPaths, entry?.artifactPath];
+  const paths = new Set([generation.path]);
+  for (const name of alternatives) {
+    if (name && sessionKeyFromTranscript("claude", name)?.sessionId === generation.id) paths.add(name);
+  }
+  // An old native address may now live in the shared store. Derive only
+  // the standard projects/slug/session layout and let the async open
+  // distinguish an absent mirror from a temporarily unreadable one.
+  const slug = path.dirname(generation.path);
+  const projects = path.dirname(slug);
+  const home = path.dirname(projects);
+  if (path.basename(projects) === "projects" && path.basename(generation.path) === generation.id + ".jsonl"
+    && (home === legacyClaudeHome() || path.dirname(home) === claudeAccountsRoot())) {
+    paths.add(path.join(sharedClaudeProjectsRoot(), path.basename(slug), generation.id + ".jsonl"));
+  }
+  return [...paths];
+}
+
 const OPERATOR_DISCARDED_DELIVERY_REASON = "delivery-discarded";
 
 function discardableDeliveryFailure(error: string | null, disposition: DeliveryTerminalDisposition | null,
@@ -4086,13 +4116,15 @@ export function terminalDeliveryPage(file: RegistryFile, after: string, limit: n
     const operationId = delivery.command.operationId;
     const owner = file.deliveryOperationOwners[operationId];
     return { id, operationId, conversationId: delivery.conversationId, state: delivery.state,
+      transcriptMissing: Number(delivery.error === MISSING_DELIVERY_TRANSCRIPT),
       settledAt: owner?.deliveryId === id && owner.terminalState === "failed" ? owner.settledAt : null };
   });
 }
 
 function terminalDeliveryFailureIsAbsorbing(delivery: HeldDelivery): boolean {
   return delivery.state === "failed"
-    && (delivery.error === OPERATOR_DISCARDED_DELIVERY_REASON
+    && (delivery.error === MISSING_DELIVERY_TRANSCRIPT
+      || delivery.error === OPERATOR_DISCARDED_DELIVERY_REASON
       || delivery.error?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX) === true);
 }
 
@@ -4204,7 +4236,7 @@ function placeDeliveryForRetryInFile(
   /* A stop that has not reached the conversation yet cancelled what its
      migration held, this delivery included, before anything is placed. */
   settleStoppedMigrationOf(file, delivery.conversationId);
-  if (delivery.state === "delivered") return delivery;
+  if (delivery.state === "delivered" || delivery.error === MISSING_DELIVERY_TRANSCRIPT) return delivery;
   if (delivery.state === "delivery-uncertain" && !allowUncertain) {
     throw new Error("uncertain delivery requires an explicit client retry");
   }
@@ -15044,6 +15076,33 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Missing history ends evidence collection only for this failed attempt.
+      Keep the original reservation, primary failure and replay fence, even
+      when compaction removed the reservation while the read was outstanding. */
+  closeMissingDeliveryTranscript(prior: DeliveryOperationOwner, paths: readonly string[]): boolean {
+    return this.mutate(file => {
+      const operationId = prior.command.operationId;
+      const owner = file.deliveryOperationOwners[operationId];
+      if (!owner || owner.deliveryId !== prior.deliveryId || owner.createdAt !== prior.createdAt
+        || owner.requestDigest !== prior.requestDigest || owner.conversationId !== prior.conversationId
+        || owner.targetGenerationId !== prior.targetGenerationId || owner.settledAt !== prior.settledAt
+        || owner.terminalState !== "failed" || owner.terminalReason !== prior.terminalReason
+        || owner.terminalDisposition !== prior.terminalDisposition || ownsItsSettlement(owner)
+        || (owner.terminalDisposition !== "unverified" && owner.terminalDisposition !== null)
+        || owner.contentDigest !== prior.contentDigest || owner.batchId !== prior.batchId
+        || !paths.length || JSON.stringify(claudeDeliveryPaths(file, owner)) !== JSON.stringify(paths)) return false;
+      const held = file.heldDeliveries[owner.deliveryId];
+      if (held) {
+        if (held.command.operationId !== operationId || held.state !== "failed"
+          || terminalDeliveryFailureIsAbsorbing(held)) return false;
+        held.error = MISSING_DELIVERY_TRANSCRIPT;
+      }
+      owner.terminalReason = MISSING_DELIVERY_TRANSCRIPT;
+      owner.terminalDisposition = "unverified";
+      return true;
+    }, { deliveryOnly: true });
+  }
+
   /** Startup selects only unsettled outcomes; each operation is re-read
       before its existing settlement guard runs. */
   async selectTerminalDeliveries(visit: (page: ReturnType<typeof terminalDeliveryPage>) => Promise<void>, limit: number) {
@@ -15753,6 +15812,7 @@ export class AgentRegistry {
             owner.evidenceText = "";
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
+            && owner.terminalReason !== MISSING_DELIVERY_TRANSCRIPT
             && outcome.state === "delivered" && outcome.disposition === "delivered"
             && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || accepts && owner.terminalDisposition === null)
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
@@ -15766,6 +15826,7 @@ export class AgentRegistry {
             recordDeliveryRoute(owner, outcome.route);
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
+            && owner.terminalReason !== MISSING_DELIVERY_TRANSCRIPT
             && outcome.state === "failed" && outcome.disposition === "lost" && outcome.error === DELIVERY_NEVER_HANDED_OVER
             && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON) {
@@ -15870,7 +15931,7 @@ export class AgentRegistry {
          unknown-fate message after its receipt deadline; it may re-arm only
          under this unchanged identity. Delivered, discarded, and proven-lost
          outcomes remain terminal. */
-      const unverifiedFailure = delivery.state === "failed"
+      const unverifiedFailure = delivery.state === "failed" && delivery.error !== MISSING_DELIVERY_TRANSCRIPT
         && owner?.terminalDisposition === "unverified";
       if (delivery.state !== "delivery-uncertain" && !unverifiedFailure) return { reservation: clone(delivery), rearmed: false };
       if (unverifiedFailure) delivery.state = "delivery-uncertain";
