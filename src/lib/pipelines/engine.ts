@@ -9560,6 +9560,7 @@ async function stopQuietSurvivor(pipeline: Pipeline, stage: PipelineStage, attem
     const stop = await ports.stopOrphanedStageHost?.(attempt.conversationId!);
     if (!stop || stop.state === "not-orphaned") return;
     if (!("until" in stop)) { ports.scheduleTick?.(1_000); return; }
+    ports.scheduleTick?.(Math.max(1_000, stop.until - unixMs(ports.now())));
     detail = `the agent of stage ${stage.id} outlived the restart without its Viewer; its engine is stopped at ${new Date(stop.until).toISOString()} and the conversation continues (${stop.detail})`;
   } catch (error) { detail = `the agent of stage ${stage.id} outlived the restart and could not be stopped: ${redactBounded(String(error), 300)}`; }
   if (pipeline.stateDetail === detail) return;

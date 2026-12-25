@@ -1362,3 +1362,21 @@ test.each(["its own reservation", "another delivery"] as const)
     }
   } finally { journal.close(); await r.f.end(); }
 });
+
+test.each(["grace", "refused"] as const)("a quiet restart survivor schedules the next stop check after %s", async state => {
+  const r = await restoredStage();
+  try {
+    r.advance(65 * 60_000);
+    r.ports.conversationRestartSurvivor = () => true;
+    const delays: number[] = [];
+    r.ports.scheduleTick = ms => { if (ms !== undefined) delays.push(ms); };
+    r.ports.stopOrphanedStageHost = async () => ({ state, until: Date.parse(r.ports.now()) + 17_000, detail: "still in flight" });
+    for (let pass = 0; pass < 2; pass++) {
+      delays.length = 0;
+      await tickPipelines([], r.ports);
+      expect(delays.filter(delay => delay === 17_000)).toEqual([17_000]);
+      expect(loadPipelines()[0]!.state).toBe("running");
+      expect(r.sends).toHaveLength(0);
+    }
+  } finally { await r.f.end(); }
+});
