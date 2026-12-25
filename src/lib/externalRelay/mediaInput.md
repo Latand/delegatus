@@ -61,7 +61,9 @@ Owner service-tool answers use the same request collector, downloader, validator
 and preview encoder as the hosted loop. MCP returns image blocks beside metadata,
 without structured content when images are present. Each result maps refs to the
 zero-based image block index in media_images. Each answer allows ten images
-and at most 14 MiB serialized, each preview at most 1 MiB. Its request-local cache
+and at most 14 MiB serialized, each preview at most 1 MiB. When an answer
+reaches ten previews, MCP explains each omission in that answer's notes.
+This leaves seed eligibility and later previews unchanged. The request-local cache
 holds at most ten encoded previews (10 MiB before base64, about 13.34 MiB
 after encoding) and is cleared on disposal. When a native turn replays an album,
 tool images reserve space in the ten previews. The first inbound images fill the
@@ -74,7 +76,9 @@ costs no additional place. A fresh ref for the same image takes another place.
 Negotiated video originals leave the image allowance intact. Declared and
 returned originals share the 200 MiB byte budget. A failed download keeps
 its place and reserved bytes.
-Each result processes up to ten candidates and reports excess candidates by count.
+Each result limits downloads and individual notes to the first ten candidates
+and reports excess candidates by count. Ready photo refs beyond that cutoff
+still take a place. A later result can download them without a second charge.
 The service signals a count refusal with `availability: "missing"` and
 `reason: "request_image_limit"`. A size refusal uses `availability: "too_large"`.
 Neither descriptor has a ref or uses a place. A missing image without a reason

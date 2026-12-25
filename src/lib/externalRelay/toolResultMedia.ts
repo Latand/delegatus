@@ -32,7 +32,8 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
   };
   const seen = new Map(initial.map(media => [media.ref, identityOf(media)]));
   let toolImages = 0, toolVideos = 0;
-  const outcomes = new Map(initial.map(media => [media.ref, "Image supplied as inbound media."]));
+  // A counted ref has no entry until attempted. Null marks a download in progress.
+  const outcomes = new Map<string, string | null>(initial.map(media => [media.ref, "Image supplied as inbound media."]));
   let bytes = initial.reduce((sum, media) => sum + (media.byte_size ?? 0), 0);
   const files: InboundFile[] = [];
   const expiry = new Map(initial.map(media => [media.ref, Date.parse(media.expires_at ?? "")]));
@@ -98,11 +99,21 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
         }
         const notes: string[] = [];
         const refs: PreviewRef[] = []; resultRefs.set(result, refs);
-        // Bound both work and notes even for an untrusted, oversized descriptor list.
-        for (const candidate of candidates.slice(0, MAX_TOOL_MEDIA_REFS)) {
+        for (const [index, candidate] of candidates.entries()) {
+          // Beyond the result cap, only account for ready photos already issued
+          // by the service. Stop scanning as soon as the request is full.
+          const overflow = index >= MAX_TOOL_MEDIA_REFS;
+          if (overflow) {
+            if (toolImages >= MAX_TOOL_MEDIA_REFS || !hasInboundMedia(request)) break;
+            if (!object(candidate) || candidate.kind !== "photo" || candidate.availability !== "ready"
+              || typeof candidate.ref !== "string" || !candidate.ref || seen.has(candidate.ref)) continue;
+          }
           check();
           const parsed = descriptor.safeParse(candidate);
-          if (!parsed.success) { notes.push("Image unavailable: malformed media descriptor."); continue; }
+          if (!parsed.success) {
+            if (!overflow) notes.push("Image unavailable: malformed media descriptor.");
+            continue;
+          }
           const media = parsed.data;
           // A negotiated video original is downloaded like a photo and handed
           // over by local path; it has no image preview and is never a seed.
@@ -137,12 +148,14 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
               seen.set(media.ref, identity);
               toolImages++;
             }
+            if (overflow) continue;
             if (checked.availability === "too_large") throw new ExternalRelayError("too_large", 413);
             if (checked.availability === "unsupported_type") throw new ExternalRelayError("unsupported_media_type", 415);
             if (Date.parse(media.expires_at!) <= now()) throw new ExternalRelayError("media_unavailable", 422);
-            if (previous !== undefined) {
+            const outcome = outcomes.get(media.ref);
+            if (outcome !== undefined) {
               if (availableFiles.has(media.ref) && !videoRefs.has(media.ref)) refs.push({ ref: media.ref, noteIndex: notes.length });
-              notes.push(outcomes.get(media.ref)!);
+              notes.push(outcome ?? `${label} unavailable: download in progress.`);
               continue;
             }
             if (video) {
@@ -154,6 +167,7 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
             expiry.set(media.ref, Date.parse(media.expires_at!)); bytes += media.byte_size!;
             const projection: MediaRequest = { request_id: request.request_id, lease_id: request.lease_id, features: request.features,
               input: { respond_to: "tool_result", conversation: [{ id: "tool_result", reply_to: null, media: [item] }], documents: [] } };
+            outcomes.set(media.ref, null);
             const prepared = await prepareInboundMedia(relay, projection, runDir, options);
             if (disposed) { await prepared.dispose(); check(); }
             owned.push(prepared);
@@ -175,8 +189,9 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
           } catch (error) {
             check();
             if (error instanceof ExternalRelayError && error.code === "lease_lost") throw error;
+            if (overflow) continue;
             const note = `${label} unavailable: ${error instanceof ExternalRelayError && safeCauses.has(error.code) ? error.code : "download_failed"}.`;
-            if (seen.get(media.ref) === identityOf(media) && !outcomes.has(media.ref)) outcomes.set(media.ref, note);
+            if (seen.get(media.ref) === identityOf(media) && outcomes.get(media.ref) == null) outcomes.set(media.ref, note);
             notes.push(note);
           }
         }
@@ -195,7 +210,10 @@ export function createToolResultMedia(relay: Pick<PairedRelay, "api_base" | "cre
         if ((expiry.get(ref) ?? 0) <= now()) { result.media_notes![noteIndex] = "Image unavailable: media_unavailable."; continue; }
         const prior = included.get(ref);
         if (prior !== undefined) { result.media_images!.push({ ref, image_index: prior }); continue; }
-        if (images.length >= MAX_INPUT_MEDIA_REFS) continue;
+        if (images.length >= MAX_INPUT_MEDIA_REFS) {
+          result.media_notes![noteIndex] = `Image preview omitted: maximum ${MAX_INPUT_MEDIA_REFS} previews per answer.`;
+          continue;
+        }
         try {
           let preview = previews.get(ref);
           if (!preview) {

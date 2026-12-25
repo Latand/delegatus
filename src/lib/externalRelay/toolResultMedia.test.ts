@@ -170,6 +170,24 @@ test("refusals without refs and repeated refs leave room for ten distinct tool i
   } finally { await f.close(); }
 });
 
+test("only distinct well-formed ready photos beyond the result cap take a place", async () => {
+  const f = await harness();
+  try {
+    const photos = Array.from({ length: 8 }, (_, i) => photo(`visible_${i}`, f.png.length));
+    const deferred = photo("deferred", f.png.length);
+    const missing = { kind: "photo", availability: "missing" };
+    const first = projection([...photos, missing, missing, null, missing, photos[0],
+      { ...photo("invalid"), byte_size: 0 }, { ...photo("absent"), availability: "missing" }, deferred, deferred]);
+    await f.media.collect([first]);
+    expect(first.media_notes).toEqual([...Array(8).fill("Image attached."), ...Array(2).fill("Image unavailable: missing."), expect.stringContaining("image count")]);
+    expect(f.downloads).toHaveLength(8);
+    const next = projection([{ ...deferred, filename: "changed.png" }, deferred, photo("tenth", f.png.length), photo("eleventh", f.png.length)]);
+    await f.media.collect([next]);
+    expect(next.media_notes).toEqual(["Image unavailable: malformed.", "Image attached.", "Image attached.", expect.stringContaining("request_image_limit")]);
+    expect(f.downloads.slice(8).map(url => path.basename(url))).toEqual(["deferred", "tenth"]);
+  } finally { await f.close(); }
+});
+
 test("ready refs that expire in the queue keep their place across repeats and later results", async () => {
   const f: Awaited<ReturnType<typeof harness>> = await harness(request(), () => {
     if (f.downloads.length === 1) f.advance(200);
@@ -296,12 +314,17 @@ test("an image ref becomes a seed only after its download succeeds", async () =>
     started(); await held;
     return { raw: f.png, headers: { "content-type": "image/png", "content-length": String(f.png.length) } };
   });
-  const pending = f.media.collect([projection([photo("media_00000000000000000000000000000001", f.png.length)])]);
+  const item = photo("pending", f.png.length);
+  const pending = f.media.collect([projection([item])]);
   try {
     await entered;
-    expect(admittedSeedMedia(request(), { seed_media_refs: ["media_00000000000000000000000000000001"] }, f.media.seedRefs)).toBe(false);
-    release(); await pending;
-    expect(admittedSeedMedia(request(), { seed_media_refs: ["media_00000000000000000000000000000001"] }, f.media.seedRefs)).toBe(true);
+    const repeat = projection([item]);
+    const overlapping = f.media.collect([repeat]);
+    expect(admittedSeedMedia(request(), { seed_media_refs: [item.ref] }, f.media.seedRefs)).toBe(false);
+    release(); await Promise.all([pending, overlapping]);
+    expect(repeat.media_notes).toEqual(["Image unavailable: download in progress."]);
+    expect(f.downloads).toHaveLength(1);
+    expect(admittedSeedMedia(request(), { seed_media_refs: [item.ref] }, f.media.seedRefs)).toBe(true);
   } finally { release(); await pending; await f.close(); }
 });
 
@@ -462,10 +485,20 @@ test("refreshed inbound files retain returned media and the request-wide budget"
     expect(await fs.readFile(media.attachment(initial.ref).path)).toEqual(png);
     expect(admittedSeedMedia(input, { seed_media_refs: [initial.ref, returned[0]!.ref] }, media.seedRefs)).toBe(true);
     const tenth = photo("tenth", png.length);
-    const album = projection([initial, ...returned]), last = projection([tenth]);
+    const album = projection([initial, ...returned]);
+    const last = projection([{ kind: "photo", availability: "too_large" }, tenth, initial, tenth]);
     await media.collect([album, last]);
-    expect((await media.images([album, last])).content).toHaveLength(10);
-    expect((await media.images([last])).projections[0]!.media_images).toEqual([{ ref: tenth.ref, image_index: 0 }]);
+    const full = await media.images([album, last]);
+    expect(full.content).toHaveLength(10);
+    expect(full.projections[0]!.media_images).toEqual([initial, ...returned].map(({ ref }, image_index) => ({ ref, image_index })));
+    expect(full.projections[0]!.media_notes).toEqual(["Image supplied as inbound media.", ...Array(9).fill("Image attached.")]);
+    const omitted = "Image preview omitted: maximum 10 previews per answer.";
+    expect(full.projections[1]!.media_notes).toEqual(["Image unavailable: too_large.", omitted, "Image supplied as inbound media.", omitted]);
+    expect(full.projections[1]!.media_images).toEqual([{ ref: initial.ref, image_index: 0 }]);
+    const smaller = await media.images([last]);
+    expect(smaller.content).toHaveLength(2);
+    expect(smaller.projections[0]!.media_notes).toEqual(["Image unavailable: too_large.", "Image attached.", "Image supplied as inbound media.", "Image attached."]);
+    expect(smaller.projections[0]!.media_images).toEqual([tenth, initial, tenth].map(({ ref }, i) => ({ ref, image_index: i % 2 })));
     expect(media.seedRefs.has(tenth.ref)).toBe(true);
     const overflow = projection([photo("eleventh", png.length)]);
     await media.collect([overflow]);
