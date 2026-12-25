@@ -422,6 +422,8 @@ export interface SpawnReceipt {
   /** The exact pre-host writer boundary refused before setup admission. Kept
       with the receipt so journal compaction cannot erase this no-effect proof. */
   preHostWriterRefusal?: true;
+  /** A pipeline snapshot check refused this reservation before native dispatch. */
+  snapshotRefusedBeforeDispatch?: true;
   /** Pre-session custody. `preparing` proves no engine exec was admitted;
       `executing` without process evidence remains an uncertain launch. */
   hostSetup?: {
@@ -515,6 +517,7 @@ export interface SpawnReceipt {
 }
 
 interface StructuredSpawnFailureOptions {
+  snapshotRefusedBeforeDispatch?: true;
   /** A synchronous refusal before acceptance already reached its caller. */
   announce?: boolean;
   retainRegisteredHost?: boolean;
@@ -5779,6 +5782,7 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
       ...(Array.isArray(value.failureReporting.taskIds) ? { taskIds: value.failureReporting.taskIds.filter((id): id is string => typeof id === "string") } : {}),
     } } : {}),
     ...(value.failureRepairState === "pending" || value.failureRepairState === "handled" ? { failureRepairState: value.failureRepairState } : {}),
+    ...(value.snapshotRefusedBeforeDispatch === true ? { snapshotRefusedBeforeDispatch: true as const } : {}),
     membershipAdmitted: value.membershipAdmitted === false ? false : true,
     ...(normalizeCleanerSandboxObservation(value.cleanerSandbox) ? { cleanerSandbox: normalizeCleanerSandboxObservation(value.cleanerSandbox) } : {}),
     launchProfile: receiptLaunchProfile(value, policy),
@@ -11468,6 +11472,10 @@ export class AgentRegistry {
     }
     receipt.state = "failed";
     receipt.error = error;
+    if (options.snapshotRefusedBeforeDispatch && !receipt.hostSetup && !receipt.hostSetupStartedAt
+      && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath) {
+      receipt.snapshotRefusedBeforeDispatch = true;
+    }
     settleOwnedSetupFailure(receipt, options.releaseSetupOwner, options.setupCleanupEvidence);
     if (options.resumeClaimEpoch && receipt.hostSetup && failedResumeSetup(receipt)
       && receipt.admissionOwner && options.releaseSetupOwner

@@ -44,7 +44,7 @@ import { readRuntimeSnapshot } from "@/lib/runtime/snapshotReads";
 import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
 import { pipelinePublishesRemoteBranch, MISSING_DELIVERY_REMOTE, LOCAL_DELIVERY_PUBLISH_REFUSAL, publicationDeadlineKind, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
-import { controllerSnapshotPorts } from "./controllerSnapshot";
+import { controllerSnapshotPorts, SpawnAdmissionSnapshotRefused } from "./controllerSnapshot";
 import { claimIdleStop, claimWithdrawal, consumeWithdrawalRefusal, hasWithdrawalRefusal, idleStopReceiptMatches, markIdleStopDispatchSkipped, readIdleStop, readWithdrawal, recordWithdrawalRefusal, settleDeadWithdrawal, terminalIdleStopKey, terminalIdleStopOwner, withdrawalSettledDead, type IdleStopBinding, type WithdrawalBinding } from "./stageControlCustody";
 import { pipelineStageHostTerminationSourceCurrent, probePipelineStageHostTermination, type HostTerminationInput, type HostTerminationProbe } from "./hostTermination";
 import { guardHostTerminationCheckpoint, hostTerminationKey } from "./hostTerminationProof";
@@ -1098,6 +1098,10 @@ async function spawnPipelineAgent(
       accountId: begun.receipt.accountId ?? account.accountId,
     });
   } catch (error) {
+    if (error instanceof StateSnapshotChangedError && begun.kind !== "replay") {
+      await withoutOperationLease(() => registry.failStructuredSpawnOffLoop(begun.receipt.launchId,
+        "stage snapshot changed before dispatch", { snapshotRefusedBeforeDispatch: true, announce: false }));
+    }
     if ((error instanceof ActivationSuperseded || error instanceof RuntimeSwitchSuperseded || error instanceof OperationLeaseExpiredError) && begun.kind !== "replay") {
       // This adapter has not dispatched; only its own fresh reservation is safe to cancel.
       await withoutOperationLease(() => registry.failStructuredSpawnOffLoop(begun.receipt.launchId, "stage activation cancelled before dispatch"));
@@ -1157,7 +1161,8 @@ async function spawnPipelineAgent(
       await withoutOperationLease(async () => {
         const failure = await registry.failStructuredSpawnOffLoop(begun.receipt.launchId,
           roleMemoryDeferralReason(error)
-            ?? "stage Git guard preparation or activation recheck failed before dispatch");
+            ?? "stage Git guard preparation or activation recheck failed before dispatch",
+          error instanceof StateSnapshotChangedError ? { snapshotRefusedBeforeDispatch: true, announce: false } : {});
         if (failure.receipt?.state === "failed") await retireStageGitGuard(begun.receipt.launchId);
       });
     } catch (cleanupFailure) {
@@ -2302,8 +2307,15 @@ export function defaultPipelinePorts(
          captured before the launch was reserved answers `null` for it. Six
          production lanes parked on a transient runtime-host failure whose
          retry the engine could not reach for want of that one read. */
+      let reserved = false;
       try {
-        return await spawnPipelineAgent(input, onReserved, preparePrompt, admissionPhase);
+        return await spawnPipelineAgent(input, async reservation => {
+          reserved = true;
+          await onReserved(reservation);
+        }, preparePrompt, admissionPhase);
+      } catch (error) {
+        if (!reserved && error instanceof StateSnapshotChangedError) throw new SpawnAdmissionSnapshotRefused();
+        throw error;
       } finally {
         invalidateRegistryProjection();
       }
@@ -3531,7 +3543,7 @@ async function unreservedStageRetryRefusal(pipeline: Pipeline, stage: PipelineSt
     const receipts = new Map<string, NonNullable<ReturnType<typeof stageReservationReceipt>>>();
     const keys = new Map<string, string>();
     for (let call = 0; call < Math.max(1, attempt.spawnCalls); call++) {
-      const key = call === 0 ? base : `handshake_retry_${call}_${base}`.slice(0, 128);
+      const key = stageRequestKey(base, call);
       const receipt = stageReservationReceipt(pipeline, stage.id, attempt, key);
       keys.set(key, JSON.stringify(receipt));
       if (receipt) receipts.set(receipt.launchId, receipt);
@@ -9763,6 +9775,145 @@ class PipelineAdmissionHeld extends Error {
   constructor() { super("pipeline admission held for the automatic update"); }
 }
 
+const SNAPSHOT_LAUNCH_RETRIES = 3;
+
+function stageRequestKey(base: string, index: number): string {
+  return index === 0 ? base : `handshake_retry_${index}_${base}`.slice(0, 128);
+}
+
+function countSnapshotRefusal(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  requestKey: string, requestIndex: number, reason: string) {
+  const prior = attempt.snapshotLaunchRetry?.failures ?? 0;
+  const failures = Number.isSafeInteger(prior) && prior >= 0
+    ? Math.min(prior + 1, SNAPSHOT_LAUNCH_RETRIES + 1) : SNAPSHOT_LAUNCH_RETRIES + 1;
+  attempt.snapshotLaunchRetry = { failures, requestKey, requestIndex, receiptPending: true };
+  if (failures > SNAPSHOT_LAUNCH_RETRIES) {
+    pipeline.state = "paused";
+    pipeline.pausedState = "running";
+    pipeline.stateDetail = `stage launch snapshot retry exhausted after ${SNAPSHOT_LAUNCH_RETRIES} automatic retries: ${reason}; original request retained`;
+  } else {
+    pipeline.stateDetail = `stage spawn deferred: ${reason}; snapshot retry ${failures}/${SNAPSHOT_LAUNCH_RETRIES} on the next controller pass`;
+  }
+}
+
+function snapshotRefused(receipt: ReturnType<typeof stageReservationReceipt>, attempt: PipelineStageAttempt) {
+  return receipt?.state === "failed" && receipt.snapshotRefusedBeforeDispatch === true
+    && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
+    && !receipt.hostSetup && !receipt.hostSetupStartedAt
+    && (!attempt.launchId || attempt.launchId === receipt.launchId)
+    && (!attempt.conversationId || attempt.conversationId === receipt.conversationId);
+}
+
+function launchAuthority(pipeline: Pipeline) {
+  const delivery = pipeline.delivery;
+  return JSON.stringify([activationFence(pipeline), pipeline.repoDir, pipeline.worktreeDir, pipeline.branch,
+    pipeline.lastPassedCommit, delivery?.target, delivery?.ownerId, delivery?.epoch, delivery?.active,
+    delivery?.disposition, delivery?.publish]);
+}
+
+/** A stale controller cannot write its own checkpoint. Reopen just this lane
+ * and leave any new owner, control action or launch evidence untouched. */
+async function deferSnapshotLaunch(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  ports: PipelinePorts, beforeDispatch: boolean) {
+  spawnsThisProcess.delete(attemptKey(pipeline, stage, attempt));
+  await withControllerPipelineScope([pipeline.id], () => withPipelineMutation(async (rows, persist) => {
+    const live = rows.find(row => row.id === pipeline.id);
+    const current = live && currentAttempt(live, stage.id);
+    if (!live || live.state !== "running" || live.hiddenAt || live.closedAt || live.cursor?.stageId !== stage.id
+      || launchAuthority(live) !== launchAuthority(pipeline)
+      || !current || current.n !== attempt.n || !["pending", "spawning"].includes(current.state)
+      || current.report || current.verdict || current.completedAt || current.historical || openRuntimeSwitch(current)
+      || current.sessionId || current.agentPath || current.paneId || current.activation?.cancelRequested
+      || current.activation?.phase === "settled" || current.activation?.closeRequested
+      || current.activation?.id !== attempt.activation?.id
+      || JSON.stringify(current.activation?.owner) !== JSON.stringify(attempt.activation?.owner)
+      || JSON.stringify(current.snapshotLaunchRetry) !== JSON.stringify(attempt.snapshotLaunchRetry)
+      || (current.spawnCalls ?? 0) !== (attempt.spawnCalls ?? 0)) return;
+    // The admission clock and key are checkpointed together. Preparation
+    // before that checkpoint must never rewind a previous handshake.
+    const calls = current.spawnCalls ?? uncountedSpawnCallFloor(current);
+    const budget = current.spawnAdmissionBudget;
+    const index = budget?.inFlightSince && calls ? calls - 1 : Math.max(calls, current.retiredLaunches?.length ?? 0);
+    const key = stageRequestKey(clientAttemptId(live, stage, current), index);
+    if (current.activation && current.activation.phase !== "reserved" && current.activation.clientAttemptId !== key) return;
+    if (!beforeDispatch || current.launchId || current.conversationId || current.activation?.phase === "dispatching") {
+      // A lost reply can also carry StateSnapshotChangedError. Only a
+      // terminal refusal written by the adapter can release this permit.
+      const receipt = stageReservationReceipt(live, stage.id, current, key);
+      if (!receipt || !snapshotRefused(receipt, current) || !snapshotRefused(receipt, attempt)) {
+        // An adapter that lost its response before publishing a reservation
+        // has no proof of refusal. Leave its counted call on normal receipt
+        // recovery instead of replaying the reserving activation.
+        if (current.activation?.phase === "reserving" && !current.launchId && !current.conversationId
+          && !attempt.launchId && !attempt.conversationId && calls > 0) {
+          if (receipt) bindStageReservation(current, receipt);
+          delete current.activation;
+          await persist([live]);
+        }
+        return;
+      }
+      bindStageReservation(current, receipt);
+    }
+    // A terminal refusal ends the in-flight clock even if the Viewer died
+    // before checkpointing it. Preserve all previously charged phases.
+    if (budget) {
+      delete budget.inFlightSince;
+      delete budget.inFlightKind;
+    }
+    delete current.activation;
+    current.state = "spawning";
+    current.startedAt = null;
+    current.error = null;
+    setCursorState(live, stage.id, "spawning");
+    countSnapshotRefusal(live, current, key, index, "controller snapshot changed before dispatch");
+    await persist([live]);
+  }));
+  ports.scheduleTick?.(0);
+}
+
+/** Inspect the counted request before releasing it. A committed receipt owns
+ * its key forever. Only an absent, unsubmitted request may reuse the key. */
+async function reconcileSnapshotLaunch(pipeline: Pipeline, stage: PipelineStage, attempt: PipelineStageAttempt,
+  persist: () => void | Promise<void>) {
+  const retry = attempt.snapshotLaunchRetry!;
+  if (attempt.state !== "spawning" || attempt.report || attempt.verdict || attempt.completedAt || attempt.historical
+    || attempt.sessionId || attempt.agentPath || attempt.paneId) return false;
+  const calls = attempt.spawnCalls ?? uncountedSpawnCallFloor(attempt);
+  const index = retry.requestIndex;
+  let receipt: ReturnType<typeof stageReservationReceipt>;
+  try {
+    if (!Number.isSafeInteger(calls) || calls < 0 || !Number.isSafeInteger(retry.failures) || retry.failures < 1
+      || retry.failures > SNAPSHOT_LAUNCH_RETRIES + 1 || !Number.isSafeInteger(index) || index < 0
+      || (index !== Math.max(calls, attempt.retiredLaunches?.length ?? 0) && index !== calls - 1)
+      || retry.requestKey !== stageRequestKey(clientAttemptId(pipeline, stage, attempt), index)) {
+      throw new Error("saved snapshot request identity or count is invalid");
+    }
+    receipt = stageReservationReceipt(pipeline, stage.id, attempt, retry.requestKey);
+    if (attempt.launchId && attempt.launchId !== receipt?.launchId
+      || attempt.conversationId && attempt.conversationId !== receipt?.conversationId) {
+      throw new Error("original reservation identity changed");
+    }
+  } catch (error) {
+    countSnapshotRefusal(pipeline, attempt, retry.requestKey, index,
+      `original receipt lookup failed: ${redactBounded(error instanceof Error ? error.message : String(error), 300)}`);
+    await persist();
+    return true;
+  }
+  delete retry.receiptPending;
+  attempt.spawnCalls = receipt ? index + 1 : index;
+  if (receipt && !snapshotRefused(receipt, attempt)) {
+    bindStageReservation(attempt, receipt);
+    await persist();
+    return true;
+  }
+  attempt.launchId = null;
+  attempt.conversationId = null;
+  attempt.state = "pending";
+  setCursorState(pipeline, stage.id, "pending");
+  await persist();
+  return false;
+}
+
 function activationAwaitingAdmission(attempt: PipelineStageAttempt): boolean {
   return attempt.activation?.phase === "reserved"
     || attempt.activation?.phase === "reserving" && !attempt.launchId
@@ -9827,7 +9978,7 @@ function pendingLaunchDetail(attempt: PipelineStageAttempt, ports: PipelinePorts
 const activationExecutors = globalThis as unknown as { __llvActivationExecutors?: Set<string> };
 const activeActivations = activationExecutors.__llvActivationExecutors ??= new Set<string>();
 
-export async function drainStageActivations(ports: PipelinePorts): Promise<void> {
+export async function drainStageActivations(ports: PipelinePorts, deferred?: Set<string>): Promise<void> {
   if ((ports.structuredDeliveryPublication?.() ?? "ready") !== "ready") { await drainPipelineCloses(ports); return; }
   const owner = captureProcessIdentity(process.pid);
   for (const snapshot of await selectControllerPipelines("activation")) {
@@ -9901,6 +10052,14 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
             let finished = false;
             let admissionHeld = false;
             try {
+              // A Viewer can die after failing the registry receipt and
+              // before recording the retry on the pipeline.
+              if (stage && activation.replay && claimed.state === "running" && !activation.cancelRequested
+                && activation.fence === activationFence(claimed) && ["reserving", "dispatching"].includes(activation.phase)
+                && snapshotRefused(agentRegistry().spawnReceiptForClientAttempt(activation.clientAttemptId), attempt)) {
+                await deferSnapshotLaunch(claimed, stage, attempt, ports, false);
+                return;
+              }
               if (activation.phase === "settled") {
                 finished = true;
               } else if (activation.phase === "dispatching") {
@@ -9922,6 +10081,13 @@ export async function drainStageActivations(ports: PipelinePorts): Promise<void>
               // No receipt was admitted. Retain the checkpoint and its original
               // downstream key so release can recover it without another attempt.
               if (error instanceof PipelineAdmissionHeld) { admissionHeld = true; return; }
+              if (error instanceof StateSnapshotChangedError) {
+                if (stage) {
+                  deferred?.add(claimed.id);
+                  await deferSnapshotLaunch(claimed, stage, attempt, ports, error instanceof SpawnAdmissionSnapshotRefused);
+                }
+                return;
+              }
               if (!(error instanceof ActivationSuperseded)) throw error;
               // The callback has not granted a permit when its fresh-state CAS fails.
               finished = true;
@@ -10311,6 +10477,7 @@ async function spawnCorrelatedRunStage(
   ports: PipelinePorts, persist: () => void | Promise<void>, prepareInput: boolean,
 ): Promise<void> {
   const recoveringReservation = attempt.activation?.replay === true;
+  let enteredAdapter = recoveringReservation;
   let roleMemoryWaitReady = false;
   let admissionStartedAt = attempt.activation?.admissionStartedAt;
   try {
@@ -10441,11 +10608,14 @@ async function spawnCorrelatedRunStage(
         const expected = JSON.stringify(pipeline);
         const abort = new AbortController();
         const revalidate = pipelineRecordRevalidator(pipeline.id, (current) => {
-          if (attempt.activation && JSON.stringify(current) !== expected) abort.abort();
+          if (!attempt.activation || JSON.stringify(current) === expected) return;
+          const sameOwner = !attempt.roleMemoryWait && current && launchAuthority(current) === launchAuthority(pipeline)
+            && currentAttempt(current, stage.id)?.activation?.id === attempt.activation.id;
+          abort.abort(sameOwner ? new StateSnapshotChangedError() : new ActivationSuperseded());
         });
         assertInputCurrent = () => {
           revalidate();
-          if (abort.signal.aborted) throw new ActivationSuperseded();
+          abort.signal.throwIfAborted();
         };
         const watch = setInterval(revalidate, 50);
         const exec = createStageInputExec(ports.exec, abort.signal, revalidate, new ActivationSuperseded());
@@ -10453,10 +10623,10 @@ async function spawnCorrelatedRunStage(
           inputRevision = storedLessonRevision();
           const prompt = restartStagePrompt(await composeStageInput(pipeline, bound, attempt.effectiveRole, previousOutput, pipeline.worktreeDir, exec, reserve), attempt);
           revalidate();
-          if (abort.signal.aborted) throw new ActivationSuperseded();
+          abort.signal.throwIfAborted();
           return { ...spawnInput, prompt };
         } catch (error) {
-          if (abort.signal.aborted) throw new ActivationSuperseded();
+          abort.signal.throwIfAborted();
           throw error;
         } finally { clearInterval(watch); }
       }
@@ -10510,8 +10680,7 @@ async function spawnCorrelatedRunStage(
       const replay = attempt.activation?.replay === true;
       if (!replay) attempt.spawnCalls = retryIndex + 1;
       const callId = replay ? attempt.activation!.clientAttemptId
-        : retryIndex === 0 ? spawnInput.clientAttemptId
-        : `handshake_retry_${retryIndex}_${spawnInput.clientAttemptId}`.slice(0, 128);
+        : stageRequestKey(spawnInput.clientAttemptId, retryIndex);
       if (attempt.activation) {
         attempt.activation.clientAttemptId = callId;
         attempt.activation.phase = "reserving";
@@ -10534,6 +10703,7 @@ async function spawnCorrelatedRunStage(
         assertProactivePipelineExecution(current);
         const scopeEvidence = proactiveScopeReviewEvidence(current, stage.id);
         const scopePrompt = (prompt: string) => scopeEvidence ? `${prompt}\n\nFrozen scope-review evidence:\n${scopeEvidence}` : prompt;
+        enteredAdapter = true;
         spawned = await ports.spawnAgent({
           ...spawnInput,
           "prompt": scopePrompt(spawnInput.prompt),
@@ -10563,6 +10733,7 @@ async function spawnCorrelatedRunStage(
         finishSpawnAdmission(attempt, ports.now());
         break;
       } catch (error) {
+        if (error instanceof StateSnapshotChangedError) throw error;
         if (!attempt.launchId) {
           let receipt: ReturnType<typeof stageReservationReceipt>;
           try { receipt = stageReservationReceipt(pipeline, stage.id, attempt, callId); }
@@ -10729,6 +10900,10 @@ async function spawnCorrelatedRunStage(
     if (pipeline.stateDetail?.startsWith("rate limited until ")
       || pipeline.stateDetail?.startsWith("stage spawn deferred: ")) pipeline.stateDetail = null;
   } catch (error) {
+    if (error instanceof StateSnapshotChangedError) {
+      if (!enteredAdapter) throw new SpawnAdmissionSnapshotRefused();
+      throw error;
+    }
     if (error instanceof ActivationSuperseded) throw error;
     if (roleMemoryDeferralReason(error)) {
       if (attempt.launchId) {
@@ -12702,6 +12877,8 @@ async function tickRunStage(
     }
     return;
   }
+  // The refused call is settled first; only an attempt left without a launch follows the role table.
+  if (attempt.snapshotLaunchRetry?.receiptPending && await reconcileSnapshotLaunch(pipeline, stage, attempt, persist)) return;
   if (!followRoleTable(pipeline, stage, attempt, ports)) return;
   if (isCloudRuntime(attemptStage(stage, attempt).runtime) && !attempt.cloud?.fallback && !["committing", "passed", "skipped"].includes(attempt.state)) {
     await tickCloudStage(pipeline, stage, attempt, ports, persist);
@@ -13012,6 +13189,10 @@ async function tickRunStage(
       await persist();
       await spawnRunStage(pipeline, stage, attempt, spawnInput, ports, persist, true);
     } catch (error) {
+      if (error instanceof StateSnapshotChangedError) {
+        await deferSnapshotLaunch(pipeline, stage, attempt, ports, error instanceof SpawnAdmissionSnapshotRefused || !attempt.spawnCalls);
+        throw error;
+      }
       await park(pipeline, error instanceof Error ? error.message : String(error), attempt);
     }
 
@@ -16818,10 +16999,13 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
   let admissionWork: Promise<void> | null = null, activationWork: Promise<void> | null = null, admissionChanged = false;
   const ingressHeads: Awaited<ReturnType<typeof collectReviewIngressHeads>> = new Map();
   const ingressWork = new Map<string, Promise<void>>();
+  // An early activation drain and lane reconciliation can see the same
+  // attempt in one pass. A fresh refusal must wait for the next pass.
+  const snapshotDeferrals = new Set<string>();
   const dispatchStarts = () => {
     // A reserved launch may itself await slow host setup. Keep subsequent
     // queue heads polling while the existing activation executor owns it.
-    if (!activationWork) activationWork = drainStageActivations(ports)
+    if (!activationWork) activationWork = drainStageActivations(ports, snapshotDeferrals)
       .catch(error => { console.error("[pipelines] CPU-admitted activation failed", error); })
       .finally(() => { activationWork = null; });
   };
@@ -16996,7 +17180,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         else await reconcilePipelinePublication(pipeline.id, delivery.epoch, ports.exec, null);
       }
     }
-    await drainStageActivations(ports);
+    await drainStageActivations(ports, snapshotDeferrals);
     const recoveredLaunches = await recoverWaitingStageLaunches(ports);
     // Reconcile retained terminal receipts once per controller process. This
     // covers pre-upgrade owners without adding a full terminal-history walk to
@@ -17083,7 +17267,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
     const result = await withPipelineControllerMutation(async (pipelines, persist, assertCurrent) => {
       let changed = await reconcilePipelineFallbackTasks(pipelines, persist) || closedLaunchesChanged || provisioningChanged;
       await forEachCooperatively(pipelines, pipeline => withViewerOperation("pipelines.controller-lane", async () => {
-        if (scoped && pipelineControllerJobLanes().includes(pipeline.id)) return;
+        if (snapshotDeferrals.has(pipeline.id) || scoped && pipelineControllerJobLanes().includes(pipeline.id)) return;
         taskNoteAuthority.set(pipeline, () => assertCurrent(pipeline));
         const lanePorts = controllerSnapshotPorts(controllerPorts, () => assertCurrent(pipeline));
         watchHeldCloudTask(pipeline, ports, phaseDone);
@@ -17293,7 +17477,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
       }
     } else result.changed = await settlePendingStageGit(ports, settledGitIds) || result.changed;
     result.changed = await drainRuntimeSwitches(ports) || result.changed;
-    await drainStageActivations(ports);
+    await drainStageActivations(ports, snapshotDeferrals);
     /* A pass that ends on a pending cursor (a stage just passed and advanced,
        or provisioning finished) must not wait for an unrelated wake-up to
        materialize the next attempt (#337). */
