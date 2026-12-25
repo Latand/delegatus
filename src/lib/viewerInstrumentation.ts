@@ -1436,6 +1436,9 @@ export async function registerViewerRuntime(): Promise<void> {
                 () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
+              void import("@/lib/runtime/structuredDeliveryController")
+                .then(({ reconcileOlderFailedDeliveries }) => reconcileOlderFailedDeliveries(assertStartupActive))
+                .catch(error => console.error("[structured hosts] historical delivery reconciliation failed", error));
             });
             void startup.catch((error) => console.error("[structured hosts] background startup aborted", error));
           }
