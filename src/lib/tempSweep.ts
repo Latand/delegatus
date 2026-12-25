@@ -928,7 +928,7 @@ export async function removeTreeViaTrash(directory: string, options: {
     try { held = !options.dispatch(trash); }
     catch (error) { holdError = error; held = true; }
   }
-  if (held) {
+  if (held || protectedPathHold(directory) || protectedPathHold(trash)) {
     try { fs.lstatSync(directory); throw new Error("original path was acquired while trash is held; preserved both paths"); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     fs.renameSync(trash, directory);
@@ -981,7 +981,8 @@ export async function finishTreeTrash(journal: string, held: (trash: string) => 
   if (!final.isDirectory() || final.dev !== fs.statSync(path.dirname(trashPath)).dev
     || `${final.dev}:${final.ino}` !== row.identity || final.uid !== row.uid
     || (process.getuid && final.uid !== process.getuid()) || !matches()
-    || mountPointsUnder(trashPath).length || dispatch && !dispatch(trashPath)) return false;
+    || mountPointsUnder(trashPath).length || dispatch && !dispatch(trashPath)
+    || protectedPathHold(row.directory) || protectedPathHold(trashPath)) return false;
   let mutationStarted = false;
   try {
     await (remove ?? removeTreeWithinAttemptBudget)(

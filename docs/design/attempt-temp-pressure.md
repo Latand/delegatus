@@ -20,14 +20,20 @@ to the lower-level retention sweep; no production caller starts one.
 
 The helper saves directory listings in the ledger and a cut tree walk in its
 protection inventory. If a later check times out, the completed walk can also
-be saved. The next helper validates versions and marker contents again.
+be saved, including after a short tick or a restored quarantine. A listing
+interrupted within one directory switches to native pages of up to 32 records.
+The cursor, children and markers commit together. The next helper validates
+the directory generation before continuing and checks all versions and marker
+contents again before removal.
 An expired root gets a fresh lane, process, checkout and evidence decision
 before quarantine and before removal.
 
 On supported local Linux filesystems the helper watches each checkout
 directory before reading or validating it. Both registered passes share the
 queue for one tick. A changed entry, lost watch, mount change or overflow
-invalidates the read. The final check examines every invalidation after the
+invalidates the read. Touching an existing regular file leaves the link
+inventory valid. Directory permission changes invalidate it. The final
+check examines every invalidation after the
 last queue drain, including events for earlier checkouts. Outside aliases
 remain under the ordinary mutation fence. Where a watch cannot be established
 the helper uses full directory validation. Repeated unreadable protection
@@ -138,7 +144,8 @@ An inventory change restarts that proof, and descendant pins still hold the
 entire root. A continuing inventory receives up to the existing 30-second
 root window, within the tick's deadline. At dispatch, native mutation watches
 cover that proof while the sweep checks ownership, checkout links and process
-inputs again. Explicit keep and Git markers, recorded custody, linked report
+inputs again. The fence watches the protected-path list and checks both
+the original and quarantine names after free-space accounting. Explicit keep and Git markers, recorded custody, linked report
 evidence, sockets and mounts remain removal guards. Every lane-owned removal
 holds the existing retirement claim until the remover and journal cleanup
 settle during pressure cleanup. Pipeline activation

@@ -9,7 +9,7 @@ import { declaredIndexes } from "@/lib/state/declaredIndexes";
 import { withFileTransactionAsync, FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { attemptTempJournalPath, inspectTree, mountPointsUnder, sweepStaleTempDirs, resolvePhysicalPath, type ProcessScan } from "@/lib/tempSweep";
 import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
-import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
+import { protectedPathsFile, skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 import { CheckoutChangeFeed } from "./checkoutChangeFeed";
 import { checkoutMemoryCheckpoint, allocatedAttemptBytes, attemptReferencesClear, attemptTreeHold, attemptProcessReferencesClear, attemptProcessScanComplete, blockedSubtrees, inspectAttemptTree,
   privilegedCleanupUnavailable, snapshotAttemptProtection, closedAttemptProtection, removeAttemptTree, RepositoryLinkInventory, repositoryReferencesAttemptTemp, ledgerLinkedEvidence,
@@ -1213,7 +1213,8 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
     const retirement: { release?: () => void } = {};
     let recoveredTrash = false;
     let currentDirectory = owner.directory;
-    let saveProtection: (() => void) | undefined;
+    let saveProtection: AttemptProtection["checkpoint"];
+    let saveOriginal: AttemptProtection["checkpoint"];
     let requiredExpiry: number | null = null;
     const finished = (state: AttemptTempState) => (!!options.cleaner || owner.pipelineId !== null) && (state === "closed" || state === "expired");
     // Confirmed ordinary expiry still needs the bounded permission walk for
@@ -1294,7 +1295,13 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         outcome(owner.directory, "held", bytes, refused.reason, refused.reasonCode); return;
       }
       // The protected-path list and the recorded plan come before every proof.
-      const protectedHold = plan.hold(owner.directory);
+      const protectionHold = (directory: string) => {
+        const hold = plan.hold(owner.directory) ?? (directory === owner.directory ? null : plan.hold(directory));
+        if (hold?.source === "unreadable" && options.mode !== "dry-run" && noteFailure(hold.reason))
+          console.error("[attempt temp] protection unavailable", hold.reason);
+        return hold;
+      };
+      const protectedHold = protectionHold(owner.directory);
       if (protectedHold || !plan.allows(owner.directory)) {
         if (!options.selection) {
           try { store.defer(owner.directory, Math.max(owner.checkedAt, now() + EXPIRED_HOLD_RETRY_MS)); }
@@ -1475,7 +1482,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       const ownerAuthorityCurrent = () => {
         const binding = store.owner(owner.directory);
         requiredExpiry = store.requiredRootExpiry(owner.directory);
-        return (!cleaner || cleaner.allowed())
+        return !protectionHold(currentDirectory) && (!cleaner || cleaner.allowed())
           && sameOwner(binding)
           && (!options.selection || options.selection.current(binding))
           && !options.rootInUse?.(owner.directory)
@@ -1498,7 +1505,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       // the final empty-root fence retains the independent authority checks.
       const authorityWatches = () => [...attemptPathWatches(dispatchAuthority?.missingCheckouts ?? []),
         ...attemptPathWatches(options.selection?.watches ?? [], "authority"), ...attemptPathWatches([store.filename, store.filename + "-wal", statePath("state.sqlite"),
-        statePath("state.sqlite-wal")], "authority"), ...attemptPathWatches([statePath("project-aliases.json")]),
+        statePath("state.sqlite-wal")], "authority"), ...attemptPathWatches([statePath("project-aliases.json"), protectedPathsFile()]),
         ...(!owner.pipelineId || options.rootInUse ? attemptPathWatches([statePath("agent-registry.json"), statePath("agent-registry.sqlite"),
           statePath("agent-registry.sqlite-wal")], "authority") : []),
         ...(recoveredTrash ? store.trashRecoveryWatches(owner.directory) : [])];
@@ -1613,6 +1620,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         const at = now();
         const snapshot = await snapshotAttemptProtection(directory, remaining(), true, bytes, owner.directory);
         saveProtection = snapshot.checkpoint;
+        if (directory === owner.directory) saveOriginal = saveProtection;
         const protection: AttemptProtection = { ...snapshot, current: () => now() >= at
           && now() - at < ATTEMPT_TEMP_PROTECTION_MAX_AGE_MS && snapshot.current() };
         const hold = await attemptTreeHold(directory, owner.directory, { budgetMs: remaining(), bytes });
@@ -1822,8 +1830,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         dispatchGuard: dispatchEligible,
         remove: (directory, startMutation) => {
           const mutationStarted = () => { removalStarted = true; startMutation(); };
-          const startRemoval = () => { beforeRemoval ??= free(); mutationStarted(); };
-          if (options.remove) return options.remove(directory, () => eligible(directory), () => dispatchEligible(directory), startRemoval);
+          if (options.remove) {
+            beforeRemoval = free();
+            if (!dispatchEligible(directory)) throw new AttemptTempBudgetDeferred("authority changed before removal");
+            return options.remove(directory, () => eligible(directory), () => dispatchEligible(directory), mutationStarted);
+          }
           const closedRoot = dispatchState !== undefined && disposableClosed(dispatchState);
           // Permission repair proves the pinned directory it changes.
           // Recursive deletion still uses the full tree proof.
@@ -1869,7 +1880,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       }
       report.removed += result.removed.length + (result.trashFinished ?? 0);
       report.removedBytes += result.removedBytes + (result.trashFinished ? owner.bytes : 0);
-      if (beforeRemoval !== null) {
+      if (beforeRemoval !== null && removalStarted) {
         const afterRemoval = free();
         // The observed filesystem delta is the reclaim. Only a root measured
         // by du this visit can bound it; a stale ledger value is an
@@ -1893,6 +1904,11 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         reason = "owner-unknown"; reasonCode = "recovery_owner_unknown"; store.refreshTrashRecovery(owner.directory);
       }
       if (!result.removed.length && !result.trashFinished) {
+        const held = protectionHold(currentDirectory);
+        if (held && !failures.length) {
+          outcome(owner.directory, "held", bytes, skippedProtectedReason(held), "skipped_protected");
+          return;
+        }
         const observed = result.held?.[0];
         if (observed?.reason === "mount-boundary" || observed?.reason === "pinned") {
           disposition = "evidence";
@@ -1961,8 +1977,12 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
       }
       const decision = report.outcomes.at(-1);
       if ((routinePage || options.cleaner?.overCap) && decision?.directory === owner.directory && decision.disposition === "deferred"
-        && extendedWindowReasons.has(decision.reasonCode) && options.mode !== "dry-run") {
-        try { saveProtection?.(); }
+        && (decision.reasonCode === "tick_budget" || decision.reasonCode === "protection_budget"
+          || extendedWindowReasons.has(decision.reasonCode)) && options.mode !== "dry-run") {
+        try {
+          if (currentDirectory !== owner.directory && !fs.existsSync(currentDirectory)) saveOriginal?.(true);
+          else saveProtection?.();
+        }
         catch (error) {
           // A lost checkpoint costs traversal work. It grants no authority.
           decision.reason += `; checkpoint unavailable: ${attemptTempFailureDetail(error)}`;
@@ -1998,7 +2018,7 @@ async function sweepOwnedAttemptTemps(store: AttemptTempStore, options: AttemptT
         && (!options.scheduledOnly || last.disposition !== "removed")) {
         const current = store.owner(owner.directory);
         if (current) {
-          const actionable = ["tick_budget", "protection_checkpoint", "ledger_busy", "admission_busy"].includes(last.reasonCode)
+          const actionable = ["tick_budget", "protection_checkpoint", "protection_budget", "ledger_busy", "admission_busy"].includes(last.reasonCode)
             // A completed tree followed by a slow external proof keeps its
             // retry delay. Only unfinished walks need another immediate slice.
             || last.reasonCode === "root_budget" && !saveProtection && AttemptProtectionInventory.exists(owner.directory);

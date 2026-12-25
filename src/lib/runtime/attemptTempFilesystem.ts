@@ -10,6 +10,7 @@ import { reportMediaIndex } from "@/lib/reportMedia/lookup";
 import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
+import { discoverAttemptCopies } from "./attemptCopyDiscovery";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
 import { assertReadableNames, type CheckoutChangeFeed, CheckoutFeedUnavailable, maybeLossy, readCheckoutLink, type FedCheckout } from "./checkoutChangeFeed";
 import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
@@ -871,7 +872,6 @@ export function attemptProcessReferencesClear(original: string, current: string,
         // A process that refuses inspection has no working directory to read.
         const cwd = process.uninspectable === undefined ? process.cwd : undefined;
         return !!cwd && candidate.length > 0 && !candidate.startsWith("-")
-          && (!/\s/.test(candidate) || assignments.has(candidate))
           && processPathWithinLimits(cwd + path.sep + candidate)
           && referenced(cwd + path.sep + candidate);
       });
@@ -1089,7 +1089,17 @@ function markerHolds(file: string, directory: string, original: string): boolean
   // Quarantine moves the whole root; absolute fixture links still name its
   // original location. Translate only that exact containment boundary.
   const target = inside(lexical, original) ? directory + lexical.slice(original.length) : lexical;
-  try { return !inside(target, directory) || !inside(fs.realpathSync(target), fs.realpathSync(directory)); }
+  try {
+    if (!inside(target, directory) || !inside(fs.realpathSync(target), fs.realpathSync(directory))) return true;
+    // A separate gitdir can contain the only copy of a commit. Only an
+    // empty metadata directory proves an internal pointer is a stub.
+    if (path.basename(file) !== ".git") return false;
+    if (maybeLossy(content) || pointer.split(path.sep).includes("..")
+      || !fs.lstatSync(target).isDirectory()) return true;
+    const entries = fs.opendirSync(target);
+    try { return entries.readSync() !== null; }
+    finally { entries.closeSync(); }
+  }
   catch { return true; }
 }
 
@@ -1111,6 +1121,11 @@ const containerClassifier = `
       /*) ;; *) target=$(dirname "$file")/$target;; esac
     case "$target" in /attempt/*) ;; *) exit 75;; esac
     test -e "$target" || exit 75
+    if test "$(basename "$file")" = .git; then
+      test -d "$target" && test ! -L "$target" || exit 75
+      ls -A "$target" > /tmp/entries || exit 75
+      test ! -s /tmp/entries || exit 75
+    fi
     target=$(readlink -f "$target") || exit 75
     case "$target" in /attempt/*) ;; *) exit 75;; esac
   done`;
@@ -1226,6 +1241,7 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
   const final = fs.lstatSync(directory);
   if (!final.isDirectory() || final.isSymbolicLink() || `${final.dev}:${final.ino}` !== identity)
     throw new Error("attempt identity changed before namespace dispatch");
+  if (operation === "remove") settings.beforeRemoval?.();
   if (operation === "remove" && dispatchGuard && !dispatchGuard())
     throw new Error("attempt temp deferred: authority changed before namespace removal");
   // Only this owned tree is writable. No pull, network, socket, privileged
@@ -1250,10 +1266,8 @@ async function containerCommand(directory: string, operation: "inspect" | "remov
   let failure: unknown;
   const commandTimeout = Math.max(1, remaining() - cleanupReserveMs);
   const commandCutoff = sweepMonotonicNow() + commandTimeout;
-  // Record the baseline and durable intent before the destructive command.
   // The bind mount pins the admitted directory inode for the container even
   // if its source pathname is replaced after dispatch.
-  if (operation === "remove") settings.beforeRemoval?.();
   try {
     result = await run("docker", ["run", "--rm", "--name", name, "--pull=never", "--network=none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=4m",
     "--cap-drop=ALL", "--cap-add=DAC_OVERRIDE", "--cap-add=FOWNER", "--security-opt=no-new-privileges", "--pids-limit=32", "--memory=128m", "--cpus=1", "--user=0",
@@ -1344,7 +1358,7 @@ export async function attemptTreeHold(directory: string, original = directory, s
 export const ATTEMPT_PROTECTION_DIRECTORY_LIMIT = 16_384;
 export type AttemptProtection = {
   /** Save traversal work if a later proof runs out of time. */
-  checkpoint?: () => void;
+  checkpoint?: (restored?: boolean) => void;
   permissionsReady?: boolean;
   current: () => boolean;
   mutationDirectories?: readonly AttemptMutationWatch[];
@@ -1405,16 +1419,16 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
   };
   let inventory = AttemptProtectionInventory.exists(directory, original) || directory !== original && AttemptProtectionInventory.exists(original)
     ? new AttemptProtectionInventory(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget) : undefined;
-  let checkpointed = inventory !== undefined;
+  const checkpointed = inventory !== undefined;
   const checkpoint = () => {
     if (!inventory) {
-      checkpointed = true;
       inventory = new AttemptProtectionInventory(directory, signature(fs.lstatSync(directory, { bigint: true })), original, budget);
       inventory.seed(directories, readableDirectories, markerFiles, pending);
     }
   };
   let visited = 0;
   let active: string | undefined;
+  let interrupted: string | undefined;
   try {
     while (inventory ? inventory.pending() !== undefined : pending.length > 0) {
       if (attemptTempRemaining(until - performance.now()) <= 0 || visited >= ATTEMPT_PROTECTION_DIRECTORY_LIMIT) {
@@ -1436,23 +1450,47 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
       let entries: fs.Dir | undefined;
       let readable = false;
       try {
-        entries = fs.opendirSync(current);
-        for (let entry; (entry = entries.readSync());) {
-          budget();
-          if (entry.isDirectory()) children.push(path.join(current, entry.name));
-          const file = path.join(current, entry.name);
-          if (protectionMarker(file, entry.isDirectory())) {
+        const observe = (name: string, isDirectory: boolean) => {
+          if (maybeLossy(name)) assertReadableNames(current);
+          const file = path.join(current, name);
+          if (isDirectory) children.push(file);
+          if (protectionMarker(file, isDirectory)) {
             if (markerFiles.size + markersHere.size >= MARKER_LIMIT) throw new AttemptTempBudgetDeferred("attempt protection marker budget exceeded");
             const marker = fs.lstatSync(file, { bigint: true });
             markersHere.set(file, { version: signature(marker),
               content: marker.isFile() && marker.size <= BigInt(4096) ? markerContent(file) : undefined });
           }
+        };
+        const cursor = inventory?.listing(current, version);
+        if (inventory && cursor !== undefined) {
+          // A stream offset cannot outlive its helper. After the first cut
+          // switch this directory to the contents-bound native pager. Finish
+          // at most 32 names before committing each position.
+          const page = discoverAttemptCopies(current, cursor, () => performance.now(), until);
+          for (const name of page.names) {
+            if (path.basename(name) !== name) throw new Error("invalid attempt protection entry");
+            observe(name, fs.lstatSync(path.join(current, name)).isDirectory());
+          }
+          if (!page.done) {
+            inventory.record(current, version, true, children, markersHere, page.cursor);
+            active = undefined;
+            continue;
+          }
+        } else {
+          entries = fs.opendirSync(current);
+          interrupted = version;
+          for (let entry; (entry = entries.readSync());) {
+            budget();
+            observe(entry.name, entry.isDirectory());
+          }
+          interrupted = undefined;
         }
         // Some runtimes open the directory on the first read. Only a completed
         // iteration proves this directory can also be watched from the host.
         readable = true;
       } catch (error) {
         if (process.platform !== "linux" || !["EACCES", "EPERM"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+        interrupted = undefined;
         inaccessible = true;
       } finally { entries?.closeSync(); }
       if (inventory) inventory.record(current, version, readable, children, markersHere);
@@ -1486,9 +1524,13 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
       inventory.discard(); inventory = undefined;
       throw new AttemptTempBudgetDeferred(`attempt protection inventory invalidated: ${attemptTempFailureDetail(error)}`);
     }
-    if (!checkpointed && error instanceof AttemptTempBudgetDeferred) {
-      if (active) pending.push(active);
-      checkpoint();
+    if (error instanceof AttemptTempBudgetDeferred) {
+      if (!inventory) {
+        if (active) pending.push(active);
+        checkpoint();
+      }
+      if (active && interrupted && (process.platform === "linux" || process.platform === "darwin"))
+        inventory?.record(active, interrupted, true, [], new Map(), "");
     }
     throw error;
   } finally { inventory?.close(); }
@@ -1528,10 +1570,16 @@ export async function snapshotAttemptProtection(directory: string, budgetMs = 30
   // the rest of the window after the walk has finished. Retain the same
   // bounded slice we would have saved on a cut inside the walk. The reader
   // checks every directory and marker again, including across a rename.
-  const save = () => {
-    if (checkpointed || !fs.existsSync(directory)) return;
-    try { checkpoint(); }
-    finally { inventory?.close(); }
+  const save = (restored = false) => {
+    if (checkpointed && !restored || !fs.existsSync(directory)) return;
+    const version = signature(fs.lstatSync(directory, { bigint: true }));
+    const previous = directories.get(directory)!;
+    // Moving out and back changes only the root ctime. Keep all descendant
+    // versions intact so any late change invalidates the recovered walk.
+    if (version !== previous && (!restored || previous.split(":").slice(0, 4).join(":") !== version.split(":").slice(0, 4).join(":"))) return;
+    const saved = new AttemptProtectionInventory(directory, version, original);
+    try { saved.seed(new Map(directories).set(directory, version), readableDirectories, markerFiles, []); }
+    finally { saved.close(); }
   };
   return { namespace, current, permissionsReady, checkpoint: save, mutationDirectories: [...readableDirectories, ...[...markerFiles.keys()].map(file => ({ file }))], permissionChange: (file, mode, apply) => {
     if (namespace || !current()) throw new AttemptTempBudgetDeferred("protection changed before permission repair");
@@ -1729,11 +1777,11 @@ export async function removeAttemptTree(directory: string, original = directory,
       // The synchronous dispatch guard below is the last word.
       if (!await guard()) throw new AttemptTempBudgetDeferred("authority changed after permission repair");
     }
+    settings.beforeRemoval?.();
     assertAttemptMountsClear(fs.realpathSync(directory));
     // Mount and physical-path reads may observe a changed root or protection.
     // Admit from the final synchronous snapshots immediately before native rm.
     if (dispatchGuard && !dispatchGuard()) throw new AttemptTempBudgetDeferred("authority changed before native removal");
-    settings.beforeRemoval?.();
     try {
       if (settings.nativeRemove) await settings.nativeRemove(directory, () => { mutationStarted = true; settings.mutationStarted?.(); });
       else await removeTreeWithinAttemptBudget(directory, () => { mutationStarted = true; settings.mutationStarted?.(); }, undefined,

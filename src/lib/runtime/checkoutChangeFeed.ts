@@ -199,6 +199,10 @@ export class CheckoutChangeFeed {
       if (count <= 0) return this.breakAll();
       for (let offset = 0; offset + 16 <= count; offset += 16 + this.buffer.readUInt32LE(offset + 12)) {
         const wd = this.buffer.readInt32LE(offset), mask = this.buffer.readUInt32LE(offset + 4);
+        // A named IN_ATTRIB without IN_ISDIR changes only a leaf's
+        // metadata. A link target cannot change in place. Keep self events
+        // (zero name length), directory permissions and every name change.
+        if (mask === ATTRIB && this.buffer.readUInt32LE(offset + 12) > 0) continue;
         if (mask & QUEUE_OVERFLOW) this.breakAll();
         for (const checkout of this.watched.get(wd) ?? []) if (mask & (WATCH_ENDED | MOVE_SELF) || !checkout.above.has(wd)) checkout.broken = true;
         if (mask & WATCH_ENDED) this.watched.delete(wd);

@@ -44,6 +44,7 @@ linux("a quiet checkout answers every proof from one read", async () => {
 });
 
 const CHANGES = {
+  "directory mode change": f => fs.chmodSync(path.join(f.checkout, "src"), 0o750),
   "new file": f => fs.writeFileSync(path.join(f.checkout, "src/new"), ""),
   "removed file": f => fs.rmSync(path.join(f.checkout, "src/entry")),
   "new link": f => fs.symlinkSync(path.join(f.scratch, "held"), path.join(f.checkout, "src/cache")),
