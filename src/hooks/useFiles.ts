@@ -2079,6 +2079,17 @@ const defaultFilesFetcher: FilesFetcher = (input, init) => fetch(input, init);
    that read (bounded), so it can ask conditionally. */
 const RESTORE_WAIT_MS = 1_500;
 let snapshotStore: FilesSnapshotStore | null = typeof window === "undefined" ? null : indexedDbFilesSnapshotStore();
+/* The record is some 10 MB and its first read starts before the reader is
+   confirmed. The first confirmed reader takes that read instead of a second
+   one. Who may see the record is still decided when it is used. */
+const OPENING_READ_MS = 10_000;
+let openingRead = startOpeningRead();
+function startOpeningRead(): ReturnType<FilesSnapshotStore["read"]> | null {
+  if (!snapshotStore) return null;
+  const read = snapshotStore.read();
+  setTimeout(() => { if (openingRead === read) openingRead = null; }, OPENING_READ_MS);
+  return read;
+}
 let persistedEtag: string | null = null;
 let snapshotEpoch = 0;
 let snapshotSignature = browserCreationAuthority()?.signature;
@@ -2093,6 +2104,7 @@ function newFilesClientCache(): FilesClientCache {
     accessDenied: (owner) => {
       snapshotEpoch++;
       persistedEtag = null;
+      openingRead = null;
       void snapshotStore?.clear(owner);
     },
   });
@@ -2102,7 +2114,9 @@ function restoreFilesSnapshot(cache: FilesClientCache, store: FilesSnapshotStore
   if (!store) return Promise.resolve();
   const before = browserCreationAuthority();
   const epoch = snapshotEpoch;
-  const read = store.read().then((record) => {
+  const stored = openingRead ?? store.read();
+  if (before) openingRead = null;
+  const read = stored.then((record) => {
     if (!record || epoch !== snapshotEpoch) return;
     if (record.creations) cache.restoreCreations(record.creations);
     const current = browserCreationAuthority();
@@ -2257,6 +2271,7 @@ export function resetFilesClientCacheForTests(store: FilesSnapshotStore | null =
   snapshotSignature = browserCreationAuthority()?.signature;
   snapshotOwner = browserCreationAuthority()?.owner;
   snapshotStore = store;
+  openingRead = startOpeningRead();
   persistedEtag = null;
   persistScheduled = false;
   firstPersistDone = false;

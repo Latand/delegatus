@@ -11,6 +11,7 @@ import {
   type Workspace,
   type WorkspacesView,
 } from "@/lib/team/contract";
+import { readerAnswer, readerAsked } from "@/lib/client/earlyReader";
 
 import { teamRequest } from "./ui";
 import { ALL_WORKSPACES, createdLocally, deletedLocally, placedLocally, updatedLocally, type CurrentWorkspace, type TeamWorkspaces } from "./workspaceFilter";
@@ -64,7 +65,7 @@ export function refreshWorkspaces(): Promise<void> {
   inFlight = (async () => {
     do {
       again = false;
-      const answer = await teamRequest<WorkspacesView>(`/api/team/workspaces${catalogSubscribers > 0 ? "?catalog=1" : ""}`);
+      const answer = await teamRequest<WorkspacesView>(`/api/team/workspaces${catalogSubscribers > 0 ? "?catalog=1" : ""}`, {}, readerAnswer);
       if (!answer.ok) continue;
       /* A write still in flight keeps its optimistic picture; the answer after
          it lands replaces both. */
@@ -73,6 +74,10 @@ export function refreshWorkspaces(): Promise<void> {
   })().finally(() => { inFlight = null; });
   return inFlight;
 }
+
+/* The document asked already (`earlyReader.ts`): its answer is taken as the
+   module loads, beside the one that names the member. */
+const early = readerAsked("/api/team/workspaces") ? refreshWorkspaces() : null;
 
 function watchVisibility(): void {
   if (visibilityWatched || typeof document === "undefined") return;
@@ -91,7 +96,10 @@ export function useWorkspaces({ enabled = true, catalog = false }: { enabled?: b
     subscribers += 1;
     if (catalog) catalogSubscribers += 1;
     watchVisibility();
-    if (!store.confirmed || (catalog && store.confirmed.mode === "team" && !store.confirmed.catalog)) void refreshWorkspaces();
+    if (!store.confirmed || (catalog && store.confirmed.mode === "team" && !store.confirmed.catalog)) {
+      /* The first read is under way; a second one would tell the same. */
+      if (!early || inFlight !== early || catalog) void refreshWorkspaces();
+    }
     return () => {
       subscribers -= 1;
       if (catalog) catalogSubscribers -= 1;

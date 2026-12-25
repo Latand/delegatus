@@ -2,6 +2,7 @@
 
 import { useEffect, useSyncExternalStore } from "react";
 
+import { readerAnswer, readerAsked } from "@/lib/client/earlyReader";
 import { MEMBER_REQUIRED_CODE, memberInitials, type MessageSender, type TeamView } from "@/lib/team/contract";
 
 /*
@@ -41,7 +42,7 @@ export const readTeamAuthority = () => state;
 export async function refreshTeamView(): Promise<void> {
   if (typeof fetch !== "function") return;
   try {
-    const response = await fetch("/api/team", { cache: "no-store" });
+    const response = await readerAnswer("/api/team", () => fetch("/api/team", { cache: "no-store" }));
     if (response.status === 401) {
       emit({ ...state, signInRequired: true });
       return;
@@ -52,6 +53,10 @@ export async function refreshTeamView(): Promise<void> {
     /* the next page load asks again */
   }
 }
+
+/* The document asked already (`earlyReader.ts`): its answer is taken as the
+   module loads, before React has drawn anything. */
+if (readerAsked("/api/team")) loading = refreshTeamView();
 
 function ensureLoaded(): void {
   if (typeof window === "undefined") return;

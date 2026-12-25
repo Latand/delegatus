@@ -265,6 +265,21 @@ The build rebases over whichever lands first. With `git merge-tree --write-tree`
 - Remaining finished tasks page in: on scroll in the two surfaces that list them.
 - Under 1 MB: not met by this stage (about 1.56 MB gzip, 8.1 MB decoded predicted). The compact-row slice and its numbers are below.
 
+## A saved board is fetched, and its reader asked for, before the scripts
+
+A saved board is drawn only after `GET /api/team` and `GET /api/team/workspaces` have confirmed the reader. The application asked for them one after the other once its scripts had started, and it read the saved record, some 10 MB, from the browser's disk twice: once as its modules loaded, which was thrown away because nobody was confirmed yet, and once after the confirmation.
+
+The page head now does all three at once on every visible open of `/`, while the scripts download (`src/lib/client/earlyReader.ts`, `EARLY_RECORD_BOOT_SCRIPT` in `src/lib/client/filesSnapshotStore.ts`). The application takes the answers and the record as its modules load. The catalog itself is still asked for by the application.
+
+- **Who sees the record.** Nothing changed. It stays in the page's memory until the two answers name a reader, and `restoreFilesSnapshot` in `src/hooks/useFiles.ts` makes the same comparison as before: the record's owner and signature must equal the ones computed from the answers. A page that is signed out, another account, another role or another set of projects draws nothing of it. The first confirmed reader uses the opening read; any reader after that reads the disk again.
+- **Only a 200 is used.** After a refusal or a failure the application sends its own request, so a signed-out page learns that the way it always did.
+- **A request that hangs.** Two seconds after the document's request the application asks as well, and the first answer wins.
+- **Age.** An answer older than 10 s no longer says who is reading and is asked for again, and an unused record is let go after 10 s. Within that time a sign-out or a withdrawn access is noticed by the board's first list read, as in a page that was already open: a 401 or 403 clears the screen, the saved copy and the record in memory.
+- **No database yet, or a failed read.** The document undoes its open and the application reads, and creates the database, as before.
+- **Solo.** An installation without a team answers the second request with `mode: "solo"`: one small request more per open.
+
+The two requests alone gave nothing on a calm server (8 pairs): the answers take a few milliseconds there, and the disk read and the drawing decide. On a busy server they remove two waits in a row.
+
 ## Deferred — not currently justified
 
 - **Compact card rows for tasks and lanes** (predicted 3.52 MB decoded, 0.55 MB gzip). This needs the board model, chronology, timeline, needs-you and seat agenda to accept compact rows and to hydrate. It starts if the phone measurement misses 5 s with this stage.

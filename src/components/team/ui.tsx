@@ -38,14 +38,15 @@ export function Field({ label, children, hint }: { label: string; children: Reac
 export type ApiAnswer<T> = { ok: true; body: T } | { ok: false; status: number; error: string; code: string | null };
 
 /** JSON to a team route. Never throws: a network failure is an answer too. */
-export async function teamRequest<T>(url: string, init: { method?: string; body?: unknown } = {}): Promise<ApiAnswer<T>> {
+export async function teamRequest<T>(url: string, init: { method?: string; body?: unknown } = {},
+  through: (url: string, ask: () => Promise<Response>) => Promise<Response> = (_url, ask) => ask()): Promise<ApiAnswer<T>> {
   try {
-    const response = await fetch(url, {
+    const response = await through(url, () => fetch(url, {
       method: init.method ?? (init.body === undefined ? "GET" : "POST"),
       headers: init.body === undefined ? undefined : { "Content-Type": "application/json" },
       body: init.body === undefined ? undefined : JSON.stringify(init.body),
       cache: "no-store",
-    });
+    }));
     const body = await response.json().catch(() => ({})) as Record<string, unknown>;
     if (!response.ok) {
       return {
