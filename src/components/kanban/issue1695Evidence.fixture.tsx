@@ -5291,14 +5291,16 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     } as unknown as FileEntry)) : [];
     if (RAIL_STATE === "unreachable") return json({ error: "the catalog is unreachable in the evidence fixture" }, 503);
     if (RAIL_STATE === "loading") await new Promise(() => {});
-    const scoped = OVERVIEW_EMPTY || RAIL_STATE === "empty"
+    const scoped = OVERVIEW_EMPTY || RAIL_STATE === "empty" || TOUR_ENTRY === "empty"
       ? { files: [], projectCatalog: [], flows: [], pipelines: [], tasks: [] }
+      : TOUR_ENTRY === "single" || TOUR_ENTRY === "picker"
+      ? { files: [], projectCatalog: INSTALLER_PROJECTS.slice(0, TOUR_ENTRY === "single" ? 1 : 3), flows: [], pipelines: [], tasks: [] }
       : ORCH_WALK
       ? { files: seatOnly, projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
       : NEEDS_FILTER
       ? { files: needsFiles, projectCatalog: [{ project: PROJECT, conversations: needsFiles.length, smt: now }], flows: [], pipelines: needsPipelines, tasks: needsTasks }
       : ORCH_FIRST || (FM_SEAT && !fm.confirmed)
-      ? { files: SEAT_CLS ? files : [], projectCatalog: [{ project: PROJECT, conversations: SEAT_CLS ? files.length : 0, smt: now }, ...INSTALLER_PROJECTS.slice(0, TOUR_ENTRY === "single" ? 1 : undefined)], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
+      ? { files: SEAT_CLS ? files : [], projectCatalog: [{ project: PROJECT, conversations: SEAT_CLS ? files.length : 0, smt: now }, ...INSTALLER_PROJECTS], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
       : {
         files: RAIL && railNames.size ? shown.map((file) => (railNames.has(file.project) ? { ...file, projectName: railNamed(file.project, file.projectName) } : file)) : shown,
         projectCatalog: [...new Set(shown.map((file) => file.project))].filter((project) => !railCatalog.some((entry) => entry.project === project)).map((project) => {

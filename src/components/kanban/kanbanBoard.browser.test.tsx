@@ -20538,6 +20538,9 @@ describe("#2166 the interface walk", () => {
               expect(reading.inside && reading.modal && reading.focused).toBe(true);
               expect(Math.min(...reading.targets)).toBeGreaterThanOrEqual(phone ? 44 : 32);
               expect(await action.count()).toBe(spec.name === "picker" ? 3 : 1);
+              if (!phone && spec.kind === "project") {
+                expect(await page.locator("[data-rail-project]").count()).toBe(spec.name === "picker" ? 3 : spec.name === "single" ? 1 : 0);
+              }
               if (spec.name === "single") expect(await action.innerText()).toBe(translate(lang, "onboarding.walk.entry.open", { name: "atlas-api" }));
               expect(await page.locator("[data-onboarding-dialog], [data-walk-popover]").count()).toBe(0);
               for (const key of ["Shift+Tab", "Shift+Tab", "Tab", "Tab"]) {
