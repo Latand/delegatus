@@ -59,7 +59,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
-import { agentRegistry, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, MISSING_DELIVERY_TRANSCRIPT, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
 import { forEachStartupBatch } from "./startupWork";
@@ -70,7 +70,7 @@ import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestrat
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
-import { readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
+import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
@@ -638,6 +638,8 @@ async function reconcileTerminalDeliveries(
     const visit = async (rows: TerminalCandidate[]) => {
       authorize();
       for (const row of rows) {
+        // Keep the full page for its cursor, even when every row is closed.
+        if (row.transcriptMissing) continue;
         if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff!) {
           if (!history.scanned) history.pending.set(row.operationId, row);
         } else recent.push(row);
@@ -673,10 +675,23 @@ async function reconcileTerminalDeliveries(
           ? registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }) : fallback!;
         const owner = snapshot.deliveryOperationOwners[operationId];
         const held = snapshot.heldDeliveries[delivery.id];
+        if (owner?.terminalReason === MISSING_DELIVERY_TRANSCRIPT) return null;
         if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
           || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
-        const evidence = held?.error !== SEND_DISCARDED_REASON
-          ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
+        let evidence;
+        try {
+          evidence = held?.error !== SEND_DISCARDED_REASON
+            ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
+        } catch (error) {
+          if (!(error instanceof MissingDeliveryTranscript) || error.owner.deliveryId !== delivery.id) throw error;
+          authorize();
+          const closed = await registry.deliveryWrite({ label: "delivery.missing-transcript", operationId }, () => {
+            authorize();
+            return registry.closeMissingDeliveryTranscript(error.owner, error.paths);
+          });
+          if (!closed.acquired || !closed.value) retry.add(operationId);
+          return null;
+        }
         if (!isCurrent()) return null;
         if (evidence) {
           authorize();

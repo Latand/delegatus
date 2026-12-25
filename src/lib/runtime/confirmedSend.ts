@@ -1,6 +1,12 @@
 import { MIGRATION_DELIVERY_CANCELLATION_PREFIX } from "@/lib/accounts/migration/intentLiveness";
 import { verifyBatchMembership } from "./inboxBatch";
-import type { RegistryFile } from "@/lib/agent/registry";
+import { claudeDeliveryPaths, MISSING_DELIVERY_TRANSCRIPT, type DeliveryOperationOwner, type RegistryFile } from "@/lib/agent/registry";
+
+export class MissingDeliveryTranscript extends Error {
+  constructor(readonly owner: DeliveryOperationOwner, readonly paths: string[]) {
+    super(MISSING_DELIVERY_TRANSCRIPT);
+  }
+}
 
 export interface ConfirmationPage {
   assertActive: () => void;
@@ -134,6 +140,7 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
   consumeCanonicalTurn = true, page?: ConfirmationPage): Promise<ConfirmedSendEvidence | null> {
   const owner = file.deliveryOperationOwners[operationId];
   if (!owner || (owner.command?.kind !== "send" && owner.command?.kind !== "steer" && owner.command?.kind !== "inject")
+    || owner.terminalReason === MISSING_DELIVERY_TRANSCRIPT
     || owner.terminalReason === "delivery-discarded"
     || owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)) return null;
   const conversation = file.conversations[owner.conversationId];
@@ -183,8 +190,19 @@ export async function readConfirmedSendEvidence(file: RegistryFile, operationId:
         // arrival. It names no turn owner, so none is claimed.
         if (!proof) {
           const { claudeInputArrived } = await import("./claudeTranscriptArrival");
-          return await claudeInputArrived(generation.path, durable, target, generation.id)
-            ? { source: "claude-native-transcript", turnId: null, sessionId: generation.id, inputUuid: target.native.inputUuid } : null;
+          const paths = claudeDeliveryPaths(file, owner);
+          for (const path of paths) {
+            try {
+              page?.assertActive();
+              return await claudeInputArrived(path, durable, target, generation.id)
+                ? { source: "claude-native-transcript", turnId: null, sessionId: generation.id, inputUuid: target.native.inputUuid } : null;
+            } catch (error) {
+              const failure = error as NodeJS.ErrnoException;
+              if (failure.code !== "ENOENT" || failure.syscall !== "open" || failure.path !== path) throw error;
+            }
+          }
+          if (page && paths.length && owner.terminalState === "failed") throw new MissingDeliveryTranscript(owner, paths);
+          return null;
         }
         // load() validates session, writer, process and ordered input membership
         // against the persisted intent. A transcript echo alone has no owner.

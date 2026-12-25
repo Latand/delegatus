@@ -1,6 +1,6 @@
 import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
-import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
+import { MISSING_DELIVERY_TRANSCRIPT, compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { cacheCounter, MeasuredCache } from "@/lib/cacheTelemetry";
 import { beginRegistryTransaction } from "./registryTransaction";
 import { observeRegistryWriter } from "./registryWriter";
@@ -6630,8 +6630,9 @@ export class SqliteAgentRegistryStore {
     const operation = `CASE WHEN coalesce(json_extract(d.value_json,'$.command.operationId'),'') IN ('',0)
       THEN d.row_key ELSE json_extract(d.value_json,'$.command.operationId') END`;
     return this.db.query<{ id: string; operationId: string; conversationId: ViewerConversationId;
-      state: HeldDelivery["state"]; settledAt: string | null }, string[]>(`
+      state: HeldDelivery["state"]; settledAt: string | null; transcriptMissing: number }, string[]>(`
       SELECT d.row_key AS id, ${operation} AS operationId,
+        CASE WHEN json_extract(d.value_json,'$.error')=? THEN 1 ELSE 0 END AS transcriptMissing,
         json_extract(d.value_json,'$.conversationId') AS conversationId, json_extract(d.value_json,'$.state') AS state,
         CASE WHEN json_extract(o.value_json,'$.deliveryId')=d.row_key
           AND json_extract(d.value_json,'$.state')='failed'
@@ -6642,7 +6643,7 @@ export class SqliteAgentRegistryStore {
           THEN json_extract(o.value_json,'$.settledAt') END AS settledAt
       FROM registry_rows d LEFT JOIN registry_rows o ON o.collection='deliveryOperationOwners' AND o.row_key=${operation}
       WHERE d.collection='heldDeliveries' AND d.row_key IN (${keys.map(() => "?").join(",")})
-      ORDER BY d.row_key`).all(...keys);
+      ORDER BY d.row_key`).all(MISSING_DELIVERY_TRANSCRIPT, ...keys);
   }
 
   /** Seek the insertion tail independently of the held-state page. A long
