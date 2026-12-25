@@ -19415,6 +19415,15 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
           const element = page.locator(card("t-merge-wait"));
           await element.locator('[data-merge-state="held"]').waitFor({ state: "visible", timeout: 30_000 });
           await element.scrollIntoViewIfNeeded();
+          const holder = translate(lang, "pipelineBlock.merge.heldSeat");
+          const toggle = element.locator("[data-card-state-toggle]");
+          for (const collapsed of ["0", "1", "0"]) {
+            if (await element.getAttribute("data-collapsed") !== collapsed) await toggle.click();
+            expect(await element.getAttribute("data-collapsed")).toBe(collapsed);
+            expect(await toggle.innerText()).toContain(translate(lang, "kanban.motion.waiting"));
+            expect((await element.innerText()).split(holder)).toHaveLength(2);
+          }
+          await element.scrollIntoViewIfNeeded();
           await element.screenshot({ path: path.join(out, `held-${lang}-${scheme}.png`) });
           expect(await element.evaluate(card => {
             const arrow = card.querySelector(".pb-open > svg")!.getBoundingClientRect();

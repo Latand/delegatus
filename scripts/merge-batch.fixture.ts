@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
 import { report, git, MergeBatch, commandRunner, type CommandRunner, type LaneSnapshot } from "./merge-batch";
 
+import { loadPipelines } from "../src/lib/pipelines/store";
 import type { TestRun, TestSite } from "./local-gate-tests";
 
 export const site = (name: string, file = "example.test.ts"): TestSite => ({ file, suite: "suite", name, kind: "test", occurrence: 0 });
@@ -102,6 +103,7 @@ export const isBatchMerge = (args: string[]) => args[0] === "api" && args[1]?.en
 
 export function landingFixture(mode: "green" | "attributed" | "unknown" | "privacy-file" | "behind" | "lost-response" = "green", runOverride?: CommandRunner,
   setupRun?: (data: ReturnType<typeof fixture>) => CommandRunner) {
+  loadPipelines(); // Initialize the isolated registry the live hold reader requires.
   const f = fixture();
   const stateFile = join(f.root, "merge-batch.json");
   const calls: string[][] = [];

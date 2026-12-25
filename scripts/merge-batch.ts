@@ -3,9 +3,10 @@ import { execFileSync, spawn } from "node:child_process";
 import { closeSync, fsyncSync, existsSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync, renameSync, mkdirSync, rmSync, unlinkSync, lstatSync, rmdirSync, symlinkSync } from "node:fs";
 import { openGateRecording, publishGateExit } from "./gate-wait";
 import { GATE_CHECK_ROOT_ENV } from "../src/lib/runtime/gateCheckRecord";
+import { cpuPriorityFromEnv } from "../src/lib/runtime/cpuPriority";
 import { configuredGateLockDirectory } from "../src/lib/runtime/cpuAdmission";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { MERGE_BATCH_BRANCH_PREFIX, mergeBatchTitle } from "../src/lib/forge/mergeBatchTitle";
 import { recordWorktreeProvenance } from "../src/lib/pipelines/worktreeProvenance";
@@ -670,6 +671,29 @@ function laneCoversHead(lane: Lane, head: string): boolean {
 
 export type LaneSnapshot = { repository: string; pulls: Record<number, { held: boolean; mergeHeldBy: MergeHolder | null; owner: Lane | null }> };
 
+/** The stage launch pins the serving instance's SQLite database even when
+ * the shell's own LLV_STATE_DIR is an empty sandbox. Independent mergers
+ * can supply the same installation binding as the publication gate. */
+function liveBatchHolds(repository: string, numbers: number[]): Set<number> {
+  if (!numbers.length) return new Set();
+  if (!numbers.every(number => Number.isSafeInteger(number) && number > 0)) throw new Error("Invalid or changing open PR list");
+  const database = cpuPriorityFromEnv().database;
+  const managed = process.env.LLV_STAGE_GIT_RECEIPT || process.env.LLV_SPAWN_CAPABILITY;
+  const directory = database ? dirname(database) : process.env.LLV_GATE_STATE_DIR ?? (managed ? undefined : process.env.LLV_STATE_DIR);
+  if (!directory || !isAbsolute(directory) || (database && basename(database) !== "state.sqlite")) {
+    throw new Error("Missing live merge hold authority");
+  }
+  try {
+    const raw = execFileSync(process.execPath, [join(import.meta.dir, "merge-batch-holds.ts"), repository, ...numbers.map(String)], {
+      env: { ...process.env, DELEGATUS_STATE_DIR: undefined, LLV_STATE_OWNER: "tool", LLV_STATE_DIR: directory },
+      encoding: "utf8", timeout: 15_000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    const result: unknown = JSON.parse(raw);
+    if (Array.isArray(result) && result.every(number => numbers.includes(number))) return new Set(result);
+  } catch { /* No verified answer, no forge write. */ }
+  throw new Error("Cannot verify live merge holds");
+}
+
 function batchHold(snapshot: LaneSnapshot, number: number): string | null {
   const evidence = snapshot.pulls[number];
   if (typeof evidence?.held !== "boolean" || evidence.owner === undefined) throw new Error("Missing lane lookup for #" + number);
@@ -921,6 +945,7 @@ export class MergeBatch {
         + "pullRequests(first:100,after:$endCursor,states:OPEN,baseRefName:\"main\") { nodes { number state isDraft baseRefName headRefName headRefOid reviewDecision } pageInfo { hasNextPage endCursor } } } }",
       "--jq", ".data.repository.pullRequests.nodes[] | @json"]);
     const views = raw.split("\n").filter(Boolean).map(line => JSON.parse(line) as PrView).sort((a, b) => a.number - b.number);
+    const held = liveBatchHolds(repository, views.map(view => view.number));
     const seen = new Set<number>();
     const excluded: Selection["excluded"] = [];
     const candidates: Picked[] = [];
@@ -935,6 +960,7 @@ export class MergeBatch {
       const pin = limit?.find(pair => pair.number === number);
       const result = limit && !pin ? "outside scope" : pin && !view.headRefOid.startsWith(pin.reviewed) ? "head moved"
         : view.headRefName.startsWith(MERGE_BATCH_BRANCH_PREFIX) ? "batch branch"
+        : held.has(number) ? "merge held"
         : await this.eligibility(snapshot, view, required);
       if (typeof result === "string") excluded.push({ number, reason: result });
       else {
@@ -986,6 +1012,9 @@ export class MergeBatch {
           }
         };
         await verify(true);
+        if (liveBatchHolds(repository, [candidate.number]).size || batchHold(this.lanes(repository), candidate.number)) {
+          throw new Error("Draft eligibility changed, reselect #" + candidate.number);
+        }
         await this.gh(["pr", "ready", String(candidate.number), "--repo", repository]);
         await verify(false);
       }
@@ -1032,10 +1061,12 @@ export class MergeBatch {
   private assertReleased(state: RunState, repository: string) {
     // Automatic batches always use selection. A manual run can also carry
     // trusted evidence and must respect it when present.
-    if (!state.selected && !existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))) return;
-    const snapshot = this.lanes(repository);
-    for (const row of state.rows) {
-      if (row.status === "clean" && batchHold(snapshot, row.number)) throw new Error("Eligibility changed, reselect #" + row.number);
+    const members = state.rows.filter(row => row.status === "clean");
+    const held = liveBatchHolds(repository, members.map(row => row.number));
+    const snapshot = state.selected || existsSync(join(dirname(this.stateFile), "merge-batch-lanes.json"))
+      ? this.lanes(repository) : null;
+    for (const row of members) {
+      if (held.has(row.number) || (snapshot && batchHold(snapshot, row.number))) throw new Error("Eligibility changed, reselect #" + row.number);
     }
   }
 

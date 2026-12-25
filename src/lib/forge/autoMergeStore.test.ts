@@ -2611,20 +2611,40 @@ test.each(["queued", "checking", "waiting-checks", "updating", "refreshing", "bl
   });
 
 
-for (const takeover of [false, true]) {
-  test.each([false, true])(`a PR hold survives ${takeover ? "takeover" : "a new claim"} (draft %s) until the original lane releases it`, async draft => {
+for (const change of ["takeover", "a new claim", "a verified rename", "a claim using the old name", "a rename with a queued merge", "a manual reference"] as const) {
+  test.each([false, true])(`a PR hold survives ${change} (draft %s) until the original lane releases it`, async draft => {
     resetAutoMergeForTests();
     savePipelines([]);
+    const oldOwner = change === "a verified rename" || change === "a rename with a queued merge";
+    const oldName = "acme/former";
+    const { emptyRepositoryEntry, updateForgeCache } = await import("./cache");
+    if (oldOwner || change === "a claim using the old name") {
+      updateForgeCache(cache => { delete cache.repositories[oldName]; });
+    }
     const target = { ...missingPrLane("held-original").delivery!.target, pr: 7 };
+    if (oldOwner) target.remote = `https://github.com/${oldName}.git`;
     const original = claimedLane("held-original", target);
     original.publishedCommit = HEAD;
+    if (change === "a rename with a queued merge") {
+      const admission = mergeAdmission(original, T0, productionAutoMergePorts({
+        loadPipelines,
+        setting: () => ({ enabled: true, changedBy: "operator", changedAt: iso(T0 - 7_200_000) }),
+      }));
+      if (!("merge" in admission)) throw new Error(admission.reason);
+      original.merge = admission.merge;
+      expect(original.merge.repository).toBe(oldName);
+    }
     savePipelines([original]);
     let clock = T0;
     const toggle = (mergeHold: boolean) => patchPipeline(original.id, { action: "set-merge-hold", mergeHold },
       { ...defaultPipelinePorts(), now: () => iso(clock) }, { kind: "operator" });
     expect((await toggle(true)).error).toBeUndefined();
-    const successor = claimedLane("current-owner", target);
-    if (takeover) {
+    if (oldOwner || change === "a claim using the old name") {
+      updateForgeCache(cache => { cache.repositories[oldName] = { ...emptyRepositoryEntry(), canonical: REPO }; });
+    }
+    const upstream = change === "a claim using the old name" ? oldName : REPO;
+    const successor = claimedLane("current-owner", { ...target, remote: `https://github.com/${upstream}.git` });
+    if (change === "takeover") {
       const comparison = buildPipeline({ id: successor.id, task: original.task, project: PROJECT, repoDir: original.repoDir,
         stages: original.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
       assignPipelineDelivery(comparison, target, true);
@@ -2636,7 +2656,16 @@ for (const takeover of [false, true]) {
     successor.baseBranch = "main";
     successor.publishedCommit = HEAD;
     successor.runs[1]!.attempts[0]!.reviewHeadSha = HEAD;
-    savePipelines([loadPipelines().find(row => row.id === original.id)!, successor]);
+    const rows = [loadPipelines().find(row => row.id === original.id)!, successor];
+    if (change === "a manual reference") {
+      const draftLane = buildPipeline({ id: "reference", state: "draft", task: original.task, project: PROJECT, repoDir: original.repoDir,
+        stages: original.stages, srcPath: null, srcConversationId: null, now: iso(T0) });
+      assignPipelineDelivery(draftLane, { repository: PROJECT, remote: target.remote, branch: "refs/heads/reference" });
+      draftLane.mergeHeldBy = "creator";
+      draftLane.workLinks = [{ kind: "pr", repository: REPO, number: 7, addedAt: iso(T0), addedBy: "operator" }];
+      rows.push(draftLane);
+    }
+    savePipelines(rows);
     expect(successor.delivery!.epoch).toBe(original.delivery!.epoch + 1);
     const writes: string[] = [];
     let isDraft = draft;
@@ -2674,11 +2703,15 @@ for (const takeover of [false, true]) {
     clock += 4 * 24 * 60 * 60_000;
     expect(await archiveSettledPipelines(clock)).toBe(0);
     expect((await toggle(false)).error).toBeUndefined();
+    expect(loadPipelines().find(row => row.id === successor.id)?.mergeReleasedAt).toBe(iso(clock));
     expect(await archiveSettledPipelines(clock)).toBe(0);
     await pass();
     await pass();
     expect(writes).toEqual(draft ? ["ready", "merge"] : ["merge"]);
     expect(loadPipelines().find(row => row.id === successor.id)?.merge?.state).toBe("merged");
+    if (change === "a manual reference") {
+      expect(loadPipelines().find(row => row.id === "reference")).toMatchObject({ state: "draft", mergeHeldBy: "creator" });
+    }
   });
 }
 

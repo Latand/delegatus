@@ -96,27 +96,38 @@ export function lanePullRequest(pipeline: Pipeline): { repository: string; numbe
   return prs.length === 1 ? { repository: prs[0]!.repository, number: prs[0]!.number } : null;
 }
 
-/** Holds belong to the lane that can release them, across changes of PR owner.
- * Comparison lanes have no authority over another lane's publication. */
-export function indexMergeHolds(lanes: readonly Pipeline[], pullRequestOf = lanePullRequest) {
+/** Only delivery evidence can extend a hold to another lane. A manual link
+ * can reference any PR, even from a draft that has never published. */
+export function indexHeldPullRequests(lanes: readonly Pipeline[]) {
   const held = new Map<string, Pipeline["mergeHeldBy"]>();
-  const key = (repository: string, number: number) => `${repository.toLowerCase()}#${number}`;
-  function identity(lane: Pipeline) {
-    if (lane.merge?.prNumber) return key(lane.merge.repository, lane.merge.prNumber);
-    const pr = pullRequestOf(lane);
-    if (pr) return key(pr.repository, pr.number);
-    const target = lane.delivery?.target;
-    return target?.pr ? key(target.repository, target.pr) : null;
+  const owners = lanes.filter(lane => lane.mergeHeldBy && lane.delivery?.disposition !== "comparison");
+  if (!owners.length) return null;
+  const cache = forgeCacheView();
+  const canonical = canonicalRepository(cache);
+  const key = (repository: string, number: number) => `${canonical(repository).toLowerCase()}#${number}`;
+  for (const lane of owners) {
+    if (lane.merge?.prNumber) {
+      held.set(key(lane.merge.repository, lane.merge.prNumber), lane.mergeHeldBy);
+    } else if (lane.delivery?.target.pr) {
+      held.set(key(pipelineRepository(lane) ?? lane.delivery.target.repository, lane.delivery.target.pr), lane.mergeHeldBy);
+    } else {
+      const owned = pipelineWorkLinks(lane, cache).links.filter(link =>
+        link.kind === "pr" && link.via.some(via => via === "provenance" || via === "delivery-branch" || via === "lane-branch"));
+      if (owned.length === 1) held.set(key(owned[0]!.repository, owned[0]!.number), lane.mergeHeldBy);
+    }
   }
-  for (const lane of lanes) {
-    if (!lane.mergeHeldBy || lane.delivery?.disposition === "comparison") continue;
-    const pr = identity(lane);
-    if (pr) held.set(pr, lane.mergeHeldBy);
-  }
+  return (repository: string, number: number) => held.get(key(repository, number));
+}
+
+export function indexMergeHolds(lanes: readonly Pipeline[], pullRequestOf = lanePullRequest) {
+  const lookup = indexHeldPullRequests(lanes);
   return (lane: Pipeline) => {
-    if (lane.mergeHeldBy || !held.size) return lane.mergeHeldBy;
-    const pr = identity(lane);
-    return pr ? held.get(pr) : undefined;
+    if (lane.mergeHeldBy || !lookup) return lane.mergeHeldBy;
+    if (lane.merge?.prNumber) return lookup(lane.merge.repository, lane.merge.prNumber);
+    const pr = pullRequestOf(lane);
+    if (pr) return lookup(pr.repository, pr.number);
+    const target = lane.delivery?.target;
+    return target?.pr ? lookup(target.repository, target.pr) : undefined;
   };
 }
 

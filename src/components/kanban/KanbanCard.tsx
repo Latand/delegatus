@@ -577,6 +577,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   /* The closed card's one chain row (§6.1): the lane on top, the PR at its
      end, and how many other lanes are still open. */
   const topLane = livePipelines[0] ?? endedPipelines[0] ?? null;
+  const subjectLane = state?.subject.kind === "lane" ? state.subject.lane.pipeline : null;
+  const laneVisible = !!subjectLane && (collapsed ? topLane?.pipeline.id === subjectLane.id
+    : drawnLanes.some(row => row.pipeline.id === subjectLane.id));
   const otherOpen = Math.max(0, livePipelines.length - (topLane && livePipelines[0] === topLane ? 1 : 0));
   /* A summary written after the agent's note says more: the note shows only when newer. */
   const shownNote = noteShownBesideSummary(card.task?.note, card.task?.summary);
@@ -730,6 +733,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {state ? (
         <CardStateLine
           state={state}
+          laneVisible={laneVisible}
           nowMs={nowMs}
           title={title}
           motion={motionLine(!motionLinks)}

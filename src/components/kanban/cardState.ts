@@ -233,7 +233,7 @@ export function cardCheckLane(state: CardState | null): string | null {
  * (the component draws `TaskMotionLine` then). `clock` writes an epoch-ms
  * time as HH:MM in the operator's locale.
  */
-export function cardStateText(t: TFunction, state: CardState, clock: (ms: number) => string): string | null {
+export function cardStateText(t: TFunction, state: CardState, clock: (ms: number) => string, laneVisible = false): string | null {
   const subject = state.subject;
   if (subject.kind === "form") return subject.title ? t("cardState.you.form", { title: subject.title }) : t("cardState.you.plain");
   if (subject.kind === "conversation") return t("cardState.you.conversation", { need: needLabel(t, subject.need) });
@@ -263,7 +263,10 @@ export function cardStateText(t: TFunction, state: CardState, clock: (ms: number
   if (state.owner === "waiting" && lane.retryAtMs !== null) return t("cardState.waiting.retry", { time: clock(lane.retryAtMs) });
   if (state.owner === "waiting" && lane.cleared) return t("cardState.waiting.cleared", { who: clearedWho(t, lane.cleared) });
   if (state.owner === "waiting" && lane.stop) return t("cardState.waiting.stop", { why: laneStopWhy(t, lane.pipeline, lane.stop) });
-  if (lane.pipeline.mergeHeldBy) return mergeHoldText(t, lane.pipeline.mergeHeldBy);
+  if (lane.pipeline.mergeHeldBy) {
+    if (!laneVisible) return mergeHoldText(t, lane.pipeline.mergeHeldBy);
+    return state.owner === "waiting" ? t("kanban.motion.waiting") : null;
+  }
   const pr = lane.pipeline.merge?.prNumber ?? null;
   if (state.owner === "waiting" && laneMergeWord(lane.pipeline) === "waiting") {
     const status = pr ? t("cardState.waiting.checks", { pr }) : t("cardState.waiting.checksNoPr");

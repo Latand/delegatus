@@ -681,6 +681,73 @@ test("selected publication requires the exact gate and recovers one ordered land
   expect(f.calls.filter(args => args[1] === "close").map(args => args[2])).toEqual(["12", "13"]);
 });
 
+test("live holds fence draft readiness and the final batch PUT without a snapshot rewrite", async () => {
+  const { buildPipeline, assignPipelineDelivery, savePipelines, loadPipelines } = await import("../src/lib/pipelines/store");
+  const { defaultPipelinePorts, patchPipeline } = await import("../src/lib/pipelines/engine");
+  const { cpuPriorityEnv } = await import("../src/lib/runtime/cpuPriority");
+  const f = landingFixture();
+  const head = f.addPr(12, "first.txt", "first");
+  const view = f.views.get(12)!;
+  view.isDraft = true;
+  f.evidence();
+  const now = "2026-09-25T10:00:00.000Z";
+  const lane = buildPipeline({ id: "lane-12", task: "first", project: "repo-batch", repoDir: f.repo,
+    srcPath: null, srcConversationId: null, now, publication: "remote-branch",
+    stages: [{ id: "build", kind: "run", prompt: "build", next: null, effectiveRole: {
+      engine: "claude", model: null, effort: null, roleId: null, access: "read-write", promptScaffold: null,
+    } }] });
+  assignPipelineDelivery(lane, { repository: lane.project, remote: "https://github.com/example/fixture.git",
+    branch: "refs/heads/topic-12", pr: 12 });
+  lane.state = "completed";
+  lane.cursor = null;
+  lane.closedAt = now;
+  lane.publishedCommit = lane.lastPassedCommit = head;
+  savePipelines([lane]);
+  const toggle = async (mergeHold: boolean) => {
+    const result = await patchPipeline(lane.id, { action: "set-merge-hold", mergeHold },
+      { ...defaultPipelinePorts(), now: () => now }, { kind: "operator" });
+    expect(result.error).toBeUndefined();
+    expect(loadPipelines()[0]!.mergeHeldBy).toBe(mergeHold ? "operator" : undefined);
+  };
+  const binding = process.env.LLV_GATE_CPU_PRIORITY_SOURCE;
+  try {
+    const bind = (root: string) => Object.assign(process.env, cpuPriorityEnv({ database: join(root, "state.sqlite"), taskIds: [] }));
+    bind(f.root);
+    await expect(f.batch.select()).rejects.toThrow("Cannot verify live merge holds");
+    expect(existsSync(join(f.root, "state.sqlite"))).toBeFalse();
+    bind(process.env.LLV_STATE_DIR!);
+    let reads = 0;
+    const selecting = restartBatch(f, async args => {
+      const result = await f.batch.gh(args);
+      if (args[1] === "view" && ++reads === 2) await toggle(true);
+      return result;
+    });
+    await expect(selecting.select()).rejects.toThrow("Draft eligibility changed");
+    expect(f.calls.filter(args => args[1] === "ready")).toHaveLength(0);
+    expect((await f.batch.select()).chosen).toEqual([]);
+    await toggle(false);
+    await f.batch.select();
+    expect(f.calls.filter(args => args[1] === "ready")).toHaveLength(1);
+    await f.batch.build("--selected");
+    await f.batch.gate();
+    const landing = restartBatch(f, async args => {
+      const result = await f.batch.gh(args);
+      if (args.some(arg => arg.startsWith("query=query LandingSnapshot("))) await toggle(true);
+      return result;
+    });
+    await expect(landing.land()).rejects.toThrow("Eligibility changed");
+    expect(f.calls.filter(isBatchMerge)).toHaveLength(0);
+    expect(f.batch.read().mergeIntent).toBeUndefined();
+    await toggle(false);
+    expect((await restartBatch(f).land()).rows[0]!.status).toBe("merged");
+    expect(f.calls.filter(isBatchMerge)).toHaveLength(1);
+  } finally {
+    if (binding === undefined) delete process.env.LLV_GATE_CPU_PRIORITY_SOURCE;
+    else process.env.LLV_GATE_CPU_PRIORITY_SOURCE = binding;
+    savePipelines([]);
+  }
+});
+
 test("landing rechecks a hold after the gate and after the last member read", async () => {
   const f = landingFixture();
   f.addPr(12, "first.txt", "first");
