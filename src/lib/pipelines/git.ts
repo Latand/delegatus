@@ -1794,6 +1794,14 @@ export async function resetPipelineStage(pipeline: Pipeline, exec: ExecPort): Pr
   return { ok: true, sha: pipeline.lastPassedCommit };
 }
 
+const DIRTY_PIPELINE_WORKTREE = "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying";
+
+/** Whether a stored refusal is the dirty-checkout one. Records written before
+ * the text lost its last word still say "retrying review". */
+export function dirtyPipelineWorktree(error: string): boolean {
+  return error === DIRTY_PIPELINE_WORKTREE || error === `${DIRTY_PIPELINE_WORKTREE} review`;
+}
+
 /** Returns the clean checked-out SHA only when this worktree still owns its
     persisted branch. Review evidence must name this exact revision. */
 export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPort): Promise<PipelineGitResult> {
@@ -1824,7 +1832,7 @@ async function cleanPipelineCheckout(pipeline: Pipeline, exec: ExecPort, exact =
   const status = (await literalExec("git", ["status", "--porcelain",
     ...(exact ? ["--untracked-files=normal", "--ignore-submodules=none"] : []), "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir));
   if (status.code !== 0) return failure("checking the pipeline worktree", status);
-  if (status.stdout.trim()) return { ok: false, error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying" };
+  if (status.stdout.trim()) return { ok: false, error: DIRTY_PIPELINE_WORKTREE };
   const branch = (await literalExec("git", ["branch", "--show-current"], pipeline.worktreeDir));
   if (branch.code !== 0) return failure("checking the pipeline branch", branch);
   const checkedOut = branch.stdout.trim();
