@@ -32,6 +32,7 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/succession";
 import { projectStartSeatOperation } from "@/lib/projects/startContract";
+import { readProjectStartLink } from "@/lib/projects/startReceipt";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { projectDirectoryFallbacks } from "@/lib/scanner/projectDirectories";
 import { pathAllowed } from "@/lib/scanner/roots";
@@ -583,12 +584,27 @@ function replayedSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
   };
 }
 
+/** Panel reads and competing requests must leave the original dispatcher its
+ * bounded recovery window, even if it died before recording the launch id. */
+function projectDispatchDeadline(seat: OrchestratorSeat, settlement: LaunchSettlement): number | null {
+  const id = projectStartSeatOperation(seat.intent.clientRequestId);
+  if (!id || !(settlement.kind === "unreserved" || settlement.kind === "settled" && settlement.stranded)) return null;
+  const start = readProjectStartLink(id)?.checkpoint;
+  if (!start || start.project !== seat.project || start.nextAt === null || start.effects.seat !== "dispatching"
+    || start.source.conversationId !== seat.triggeredBy?.conversationId || start.source.seatEpoch !== seat.triggeredBy.seatEpoch)
+    return null;
+  const launch = settlement.kind === "settled" ? settlement.launchId : null;
+  if (start.launchId && start.launchId !== launch || seat.intent.launchId && seat.intent.launchId !== launch) return null;
+  return start.deadline;
+}
+
 export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatTransitionBlocker {
   const settlement: LaunchSettlement = seat.intent.mode === "spawn"
     ? dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId: seat.intent.clientRequestId })
     : { kind: "unknown" };
+  const deadline = projectDispatchDeadline(seat, settlement);
   const after = (ms: number) => {
-    const at = Date.parse(seat.designatedAt) + ms;
+    const at = Math.max(Date.parse(seat.designatedAt) + ms, deadline ?? 0);
     return Number.isFinite(at) ? new Date(at).toISOString() : null;
   };
   const [state, clearsAt]: [SeatTransitionBlocker["state"], string | null] = settlement.kind === "settled"
@@ -599,7 +615,7 @@ export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: Seat
         : settlement.admitting ? ["launching", null] : ["unknown", null];
   return { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: seat.intent.launchId,
     designatedAt: seat.designatedAt, automatic: !!seat.intent.automaticReplacement, state, clearsAt,
-    closable: state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
+    closable: !(deadline && deadline > Date.now()) && state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
 }
 
 function inProgressSeatResponse(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatCommandResult {
@@ -1039,6 +1055,7 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     if (pending.intent.clientRequestId === replayingRequestId) return null;
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (!Number.isFinite(age) || age < STRANDED_LAUNCH_GRACE_MS) return null;
+    if ((projectDispatchDeadline(pending, settlement) ?? 0) > Date.now()) return null;
     const retire = dependencies.retireStrandedLaunch;
     if (!retire) return null;
     return retire(pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON).then(retired => {
@@ -1075,6 +1092,7 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     if (pending.intent.clientRequestId === replayingRequestId && projectStartSeatOperation(replayingRequestId)) return null;
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (!Number.isFinite(age) || age < READ_FAILURE_GRACE_MS) return null;
+    if ((projectDispatchDeadline(pending, settlement) ?? 0) > Date.now()) return null;
     if (!dependencies.retireUnconsumedLaunch) return null;
     return dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId, SEAT_LAUNCH_UNADMITTED_REASON).then(retired => {
       /* Retired here, or still no admitted reservation at all: nothing reached

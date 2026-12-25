@@ -50,6 +50,10 @@ export const projectStartCheckpoint = z.strictObject({
   directory: directoryIdentity.nullable(),
   folderToken: z.uuid(),
   repositoryPresent: z.boolean(),
+  scratch: z.strictObject({
+    name: z.string().regex(/^\.delegatus-initial-repository-[A-Za-z0-9_-]+$/),
+    directory: directoryIdentity, metadata: directoryIdentity,
+  }).optional(),
   prepared: z.strictObject({ directory: directoryIdentity, digest: z.string().regex(/^[a-f0-9]{64}$/) }).nullable(),
   originalProject: z.string(),
   project: z.string().nullable(),
@@ -65,8 +69,8 @@ export const projectStartCheckpoint = z.strictObject({
     }),
   }),
   phase: z.enum(["admission", "folder", "registration", "repository", "identity", "task", "seat", "mandate", "delivery", "work", "settled"]),
-  effects: z.strictObject({ folder: effect, repository: effect, registration: effect, task: effect, seat: effect, delivery: effect }),
-  arrival: z.enum(["pending", "confirmed", "unknown"]),
+  effects: z.strictObject({ folder: effect, repository: effect, registration: effect, task: effect, seat: effect, delivery: effect.or(z.literal("failed")) }),
+  arrival: z.enum(["pending", "confirmed", "unknown", "lost"]),
   arrivedAt: z.string().nullable(),
   work: z.strictObject({ state: z.enum(["pending", "admitted", "unknown"]), pipelineIds: z.array(z.string()), launchIds: z.array(z.string()) }),
   disposition: z.enum(["accepted", "in-progress", "started", "partial", "unknown"]),
@@ -90,8 +94,9 @@ export const projectStartSeatOperation = (key: string | null | undefined) => /^p
 
 /** A caller may grant a fresh controller window only between effects.
  * Unknown or in-flight writes still need their own evidence. */
-export function canRenewProjectStart(checkpoint: ProjectStartCheckpoint, now: number): boolean {
+export function canRenewProjectStart(checkpoint: ProjectStartCheckpoint, now: number, resumed?: ProjectStartCheckpoint): boolean {
   return checkpoint.deadline <= now && checkpoint.phase !== "settled"
     && (checkpoint.nextAt !== null || checkpoint.cause?.code === "project_start_deadline")
-    && Object.values(checkpoint.effects).every(value => value === "not-started" || value === "observed" || value === "reused");
+    && Object.entries(checkpoint.effects).every(([step, value]) => value === "not-started" || value === "observed" || value === "reused"
+      || step === "task" && value === "dispatching" && resumed?.effects.task === "observed" && resumed.taskId === checkpoint.reservedTaskId);
 }

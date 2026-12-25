@@ -10,6 +10,7 @@ import { loadPipelines } from "@/lib/pipelines/store";
 import { createPipelineFromRequest, defaultPipelinePorts } from "@/lib/pipelines/engine";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
 import { saveRoleOverrides } from "@/lib/roles/store";
+import { lookupOriginalSend } from "@/lib/runtime/sendSettlement";
 import { enqueueStructuredMessage } from "@/lib/runtime/structuredMessageDelivery";
 import { defaultStartHost } from "@/lib/runtime/structuredSpawn";
 import { projectForCwd } from "@/lib/scanner/describe";
@@ -40,7 +41,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { requireOperatorAuthority, rotationActor, setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
 import { ORCHESTRATOR_PROMPT_VERSION, ORCHESTRATOR_SYSTEM_PROMPT } from "@/lib/orchestrator/prompt";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, orchestratorSeatFor } from "@/lib/orchestrator/seats";
-import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, setSeatCommandDependenciesForTests, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
+import { executeOrchestratorSeatRequest, productionSeatCommandDependencies, reconcileOrchestratorSeatLaunch, setSeatCommandDependenciesForTests, type SeatCommandDependencies } from "@/lib/orchestrator/seatCommand";
 import { persistProjectAliases } from "@/lib/projects/aliases";
 import { setBridgeReports } from "@/lib/projects/settings";
 import { readDeputies } from "@/lib/orchestrator/deputies";
@@ -89,6 +90,8 @@ function seatActive(project: string, conversationId: string, transcriptPath: str
 }
 
 for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", "leaf-collision", "rename-collision", "registration-refusal",
+  "reuse-collision", "expired-task", "expired-before-task", "settled-task", "abandoned-membership",
+  "git-before-checkpoint", "git-prepared", "git-installed", "brief-lost", "brief-unverified", "brief-expired",
   "expired-admission", "expired-registration", "expired-ambiguous", "reservation-restart", "membership-restart", "payload-restart", "active-stranded", "new", "before-task", "after-task", "deleted-task", "after-delivery", "existing", "directory-existing", "work-before-delivery-settlement", "unborn-existing", "changed-caller", "ambiguous-folder", "hostile", "parent-became-repository", "recipient-replaced", "recipient-replaced-after-claim", "recipient-replaced-before-response", "workspace-member", "codex-pre-exec", "claude-pre-exec", "seat-intent-restart", "queued-undelivered", "ordinary-worker"] as const) {
   test(`project start keeps original-key custody through the real Viewer's ${mode} path`, async () => {
     const oldHome = process.env.HOME;
@@ -140,7 +143,9 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
       let seatSpawnCalls = 0;
       let mandate = "";
       let readinessCalls = 0;
-      const restart = mode === "seat-intent-restart" || mode === "reservation-restart" || mode === "membership-restart" || mode === "payload-restart";
+      const gitRestart = mode === "git-before-checkpoint" || mode === "git-prepared" || mode === "git-installed";
+      const queued = mode === "queued-undelivered" || mode === "brief-lost" || mode === "brief-unverified" || mode === "brief-expired";
+      const restart = mode === "abandoned-membership" || mode === "seat-intent-restart" || mode === "reservation-restart" || mode === "membership-restart" || mode === "payload-restart";
       setSeatCommandDependenciesForTests({
         ...productionSeatCommandDependencies,
         engineReadiness: async () => {
@@ -188,7 +193,7 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
       let existing: ReturnType<typeof projectStartFixtureSeat> | undefined;
       let gitHead: string | undefined;
       let dirtyIndex: Buffer | undefined;
-      if (team || mode === "after-delivery" || mode === "existing" || mode === "work-before-delivery-settlement" || mode === "recipient-replaced" || mode === "recipient-replaced-after-claim" || mode === "recipient-replaced-before-response" || mode === "queued-undelivered") {
+      if (team || mode === "after-delivery" || mode === "existing" || mode === "work-before-delivery-settlement" || mode === "recipient-replaced" || mode === "recipient-replaced-after-claim" || mode === "recipient-replaced-before-response" || queued) {
         fs.mkdirSync(targetRoot);
         fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Existing fixture\n");
         const prepared = await preparePipelineRepository(targetRoot);
@@ -219,12 +224,16 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
         existing = projectStartFixtureSeat(testRegistry, sandbox, targetRoot, 52);
       }
       if (mode === "registration-refusal") fs.mkdirSync(path.join(targetRoot, ".gitignore"), { recursive: true });
+      if (gitRestart || mode === "reuse-collision") {
+        fs.mkdirSync(targetRoot);
+        fs.writeFileSync(path.join(targetRoot, "readme.txt"), "Keep this baseline");
+      }
       if (mode === "hostile") fs.symlinkSync(sourceRoot, targetRoot, "dir");
       const args = {
         clientRequestId: "fixture-project-start-key",
         operatorRequest: "Start the project and its first task.",
         target: existing ? { kind: "existing_project", project: existing.project }
-          : { kind: "new_project", name: "Sample", folder: mode === "registration-refusal" ? { mode: "reuse", root: targetRoot }
+          : { kind: "new_project", name: "Sample", folder: mode === "registration-refusal" || gitRestart || mode === "reuse-collision" ? { mode: "reuse", root: targetRoot }
             : mode === "parent-became-repository" || mode === "siblings" ? { mode: "create", root: targetRoot } : { mode: "by_name" } },
         task: { text: "Prepare the first implementation plan", dueAt: "2030-01-15T12:00:00Z" },
       };
@@ -298,10 +307,10 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
       const key = receiptKey("start_project", args.clientRequestId, source.conversationId);
       const recorded = receipts.lookup(key);
       if (!recorded?.binding?.projectStart) throw new Error("missing project start claim");
-      if (mode === "siblings" || mode === "leaf-collision") {
+      if (mode === "siblings" || mode === "leaf-collision" || mode === "reuse-collision") {
         const secondRoot = mode === "siblings" ? path.join(targetParent, "second") : targetRoot;
         const second = { ...args, clientRequestId: "second-project-start", target: {
-          kind: "new_project", name: "Second", folder: { mode: "create", root: secondRoot },
+          kind: "new_project", name: "Second", folder: { mode: mode === "reuse-collision" ? "reuse" : "create", root: secondRoot },
         } };
         expect(await service.callTool("start_project", second)).toMatchObject({ accepted: true });
         await advanceProjectStart(receipts, key);
@@ -310,8 +319,12 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
         const winner = fs.statSync(targetRoot).ino;
         await advanceProjectStart(receipts, receiptKey("start_project", second.clientRequestId, source.conversationId));
         const result = await service.callTool("start_project", second);
-        if (mode === "leaf-collision") {
-          expect(result).toMatchObject({ phase: "folder", cause: { code: "DUPLICATE_PROJECT" }, effects: { folder: "refused" } });
+        if (mode !== "siblings") {
+          if (mode === "reuse-collision") {
+            expect(result).toMatchObject({ phase: "registration", cause: { code: "target_changed" },
+              effects: { folder: "reused", registration: "refused" } });
+            expect(fs.readFileSync(path.join(targetRoot, "readme.txt"), "utf8")).toBe("Keep this baseline");
+          } else expect(result).toMatchObject({ phase: "folder", cause: { code: "DUPLICATE_PROJECT" }, effects: { folder: "refused" } });
           const corrected = { ...second, clientRequestId: "corrected-project-start",
             target: { ...second.target, name: "SECOND", folder: { mode: "create", root: path.join(parent, "other") } } };
           expect(await service.callTool("start_project", corrected)).toMatchObject({ accepted: true });
@@ -476,7 +489,7 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
           if (mode === "work-before-delivery-settlement" && operationId === projectStartKey("message", String(accepted.operationId)))
             await admitFirstWork();
           sent.push(operationId);
-          const status = mode === "queued-undelivered" ? "queued" : "delivered";
+          const status = queued ? "queued" : "delivered";
           return { operationId, replayed: false, receipt: {
             operationId, idempotencyKey: command.idempotencyKey,
             conversationId: command.conversationId, kind: command.kind, status,
@@ -501,7 +514,12 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
         });
         const stderr = await new Response(child.stderr).text();
         expect(await child.exited, stderr).toBe(0);
-      } else if (restart) {
+      } else if (restart || gitRestart) {
+        const peer = path.join(parent, ".delegatus-initial-repository-foreign");
+        if (gitRestart) {
+          fs.mkdirSync(peer);
+          fs.writeFileSync(path.join(peer, "keep"), "peer");
+        }
         // TASKS_FILE is fixed at import, before beforeEach selects the case
         // directory. Give the restarted process the same two isolated roots.
         testRegistry.close();
@@ -534,6 +552,26 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
             process.exit(77);
           } });
           const receipts = new SqliteMcpReceiptStore(process.env.FIXTURE_RECEIPTS!);
+          import fs from "node:fs";
+          import path from "node:path";
+          const save = receipts.updateProjectStart.bind(receipts);
+          receipts.updateProjectStart = (...args) => {
+            const start = args[3].projectStart;
+            if (start.prepared && mode === "git-before-checkpoint") process.exit(77);
+            const saved = save(...args);
+            if (saved && start.prepared) {
+              if (mode === "git-prepared") process.exit(77);
+              if (mode === "git-installed") {
+                const live = path.join(start.root, ".git");
+                const stat = fs.lstatSync;
+                fs.lstatSync = (name, ...options) => {
+                  if (name === live && fs.existsSync(live)) process.exit(77);
+                  return stat(name, ...options);
+                };
+              }
+            }
+            return saved;
+          };
           await advanceProjectStart(receipts, process.env.FIXTURE_KEY!);
         `], { env: { ...process.env, LLV_STATE_DIR: path.dirname(TASKS_FILE), FIXTURE_STATE: sandbox, FIXTURE_MODE: mode,
           FIXTURE_REGISTRY: path.join(sandbox, "registry.json"), FIXTURE_RECEIPTS: file, FIXTURE_KEY: key },
@@ -542,14 +580,43 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
         expect(await child.exited, stderr).toBe(77);
         testRegistry = new AgentRegistry(path.join(sandbox, "registry.json"));
         setAgentRegistryForTests(testRegistry);
-      } else if (mode === "before-task" || mode === "after-task" || mode === "deleted-task" || mode === "after-delivery") {
+        if (gitRestart) {
+          const stopped = receipts.lookup(key)!.binding!.projectStart!;
+          expect(stopped.phase).toBe("repository");
+          expect(Boolean(stopped.prepared)).toBe(mode !== "git-before-checkpoint");
+          const scratch = path.join(parent, stopped.scratch!.name);
+          expect(fs.readFileSync(path.join(scratch, "readme.txt"), "utf8")).toBe("Keep this baseline");
+          const installed = mode === "git-installed";
+          expect(fs.existsSync(path.join(targetRoot, ".git"))).toBe(installed);
+          if (installed) {
+            const marker = path.join(targetRoot, ".git", "delegatus-initialization.json");
+            const bytes = fs.readFileSync(marker);
+            fs.writeFileSync(marker, "{}");
+            for (const recoveryOnly of [true, false]) expect(await service.callTool("start_project", { ...args, recoveryOnly }))
+              .toMatchObject({ ok: false, code: "target_changed" });
+            fs.writeFileSync(marker, bytes);
+          }
+          expect(await service.callTool("start_project", args)).toMatchObject({
+            operationId: stopped.operationId, phase: "repository", nextAction: "original-key-lookup",
+            project: installed ? projectForCwd(targetRoot) : stopped.originalProject,
+          });
+          expect(receipts.lookup(key)!.binding!.projectStart).toEqual(stopped);
+          await advanceProjectStart(receipts, key);
+          expect(fs.existsSync(scratch)).toBe(false);
+          expect(fs.readFileSync(path.join(peer, "keep"), "utf8")).toBe("peer");
+          expect(fs.readdirSync(parent).filter(name => name.startsWith(".delegatus"))).toEqual([path.basename(peer)]);
+          expect(execFileSync("git", ["-C", targetRoot, "rev-list", "--count", "HEAD"], { encoding: "utf8" }).trim()).toBe("1");
+          if (stopped.prepared) expect(fs.statSync(path.join(targetRoot, ".git")).ino).toBe(stopped.prepared.directory.ino);
+        }
+      } else if (mode === "expired-task" || mode === "expired-before-task" || mode === "settled-task"
+        || mode === "before-task" || mode === "after-task" || mode === "deleted-task" || mode === "after-delivery") {
         // Lose the controller at a durable boundary. Reopen the store and
         // advance from its last successful compare-and-set.
         const update = receipts.updateProjectStart.bind(receipts);
         let stopped = false;
         receipts.updateProjectStart = (...args) => {
           const next = args[3].projectStart!;
-          const before = mode === "before-task" && next.effects.task === "dispatching";
+          const before = (mode === "before-task" || mode === "expired-before-task") && next.effects.task === "dispatching";
           const after = mode === "after-delivery" ? next.messageOperationId !== null : next.taskId !== null;
           if (!after && !before) return update(...args);
           stopped = true;
@@ -559,10 +626,36 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
         await advanceProjectStart(receipts, key, existing ? runtime : undefined);
         expect(stopped).toBe(true);
         const reserved = recorded.binding.projectStart.reservedTaskId;
-        expect(loadTasks().filter(row => row.id === reserved)).toHaveLength(mode === "before-task" ? 0 : 1);
+        expect(loadTasks().filter(row => row.id === reserved)).toHaveLength(mode === "before-task" || mode === "expired-before-task" ? 0 : 1);
         receipts.close();
         receipts = new SqliteMcpReceiptStore(file);
         service = openService(receipts);
+        if (mode === "expired-task" || mode === "expired-before-task" || mode === "settled-task") {
+          const previous = receipts.lookup(key)!.binding!;
+          expect(previous.projectStart).toMatchObject({ taskId: null, effects: { task: "dispatching" } });
+          const expired = { ...previous.projectStart!, deadline: 1 };
+          if (mode === "settled-task") {
+            expired.nextAt = null;
+            expired.cause = { code: "project_start_deadline", retryable: false };
+          }
+          expect(receipts.updateProjectStart(key, recorded.digest, previous, { ...previous, projectStart: expired }, () => {})).toBe(true);
+          await advanceProjectStart(receipts, key);
+          const held = receipts.lookup(key);
+          const missing = mode === "expired-before-task";
+          expect(await service.callTool("start_project", { ...args, recoveryOnly: true })).toMatchObject({
+            taskId: missing ? null : reserved, nextAction: missing ? "manual-check" : "retry-original-key",
+          });
+          expect(receipts.lookup(key)).toEqual(held);
+          expect(launchCount).toBe(0);
+          const resumed = await service.callTool("start_project", args);
+          if (missing) {
+            expect(resumed).toMatchObject({ taskId: null, state: "unknown", nextAction: "manual-check" });
+            expect(receipts.pendingProjectStarts(Date.now(), "", 8)).toEqual([]);
+            return;
+          }
+          expect(resumed).toMatchObject({ taskId: reserved, state: "in-progress", effects: { task: "observed" } });
+          expect(receipts.pendingProjectStarts(Date.now(), "", 8)).toEqual([key]);
+        }
         if (mode === "deleted-task") {
           mutateTasks(tasks => ({ tasks: tasks.filter(row => row.id !== reserved), result: undefined }));
           await advanceProjectStart(receipts, key);
@@ -603,6 +696,22 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
             launchCount++;
             mandate = reserved?.queuedPinnedSpawn?.prompt ?? "";
           }
+        }
+        if (mode === "membership-restart" || mode === "abandoned-membership" || mode === "reservation-restart" || mode === "seat-intent-restart") {
+          const project = projectForCwd(targetRoot)!;
+          const previous = receipts.lookup(key)!.binding!;
+          if (mode === "abandoned-membership") {
+            expect(receipts.updateProjectStart(key, recorded.digest, previous,
+              { ...previous, projectStart: { ...previous.projectStart!, deadline: 1 } }, () => {})).toBe(true);
+          }
+          await reconcileOrchestratorSeatLaunch(project, { ...productionSeatCommandDependencies, now: () => "2026-07-29T00:03:00Z" });
+          if (mode === "abandoned-membership") {
+            expect(orchestratorSeatFor(project).pending).toBeNull();
+            expect(testRegistry.spawnReceiptForClientAttempt(seatKey)?.state).toBe("failed");
+            return;
+          }
+          expect(orchestratorSeatFor(project).pending?.seatEpoch).toBe(originalSeatEpoch);
+          if (reserved) expect(testRegistry.spawnReceiptForClientAttempt(seatKey)?.state).toBe("starting");
         }
         await advanceProjectStart(receipts, key);
         expect(seatSpawnCalls).toBe(mode === "payload-restart" ? 0 : mode === "active-stranded" ? 2 : 1);
@@ -684,12 +793,38 @@ for (const mode of ["engine-offline", "engine-lost", "caller-lost", "siblings", 
         return;
       }
       expect(replay).toMatchObject({
-        state: "in-progress", effects: { folder: existing ? "reused" : "observed",
+        state: "in-progress", effects: { folder: existing || gitRestart ? "reused" : "observed",
           repository: existing && mode !== "directory-existing" ? "reused" : "observed", task: "observed" },
-        project: projectForCwd(targetRoot), arrival: existing && mode !== "queued-undelivered" ? "confirmed" : "pending",
+        project: projectForCwd(targetRoot), arrival: existing && !queued ? "confirmed" : "pending",
       });
       expect(loadTasksByIds(new Set([String(replay.taskId)]))).toMatchObject([{ project: replay.project, status: "inbox" }]);
-      if (mode === "queued-undelivered") {
+      if (queued) {
+        if (mode !== "queued-undelivered") {
+          const held = receipts.lookup(key)!.binding!;
+          const start = held.projectStart!;
+          const conversationId = existing!.conversationId;
+          const clientMessageId = projectStartKey("message", start.operationId);
+          const delivery = lookupOriginalSend(testRegistry.deliverySnapshotForMessageKey(conversationId, clientMessageId),
+            { ...start.relay, conversationId, clientMessageId });
+          if (delivery.kind !== "found" || !delivery.deliveryId) throw new Error("queued fixture has no delivery");
+          const lost = mode !== "brief-unverified";
+          testRegistry.recordDeliveryOutcome(delivery.deliveryId, "failed", "internal fixture detail", lost ? "lost" : "unverified");
+          if (mode === "brief-expired") expect(receipts.updateProjectStart(key, recorded.digest, held,
+            { ...held, projectStart: { ...start, deadline: 1 } }, () => {})).toBe(true);
+          await advanceProjectStart(receipts, key, runtime);
+          await advanceProjectStart(receipts, key, runtime);
+          const terminal = await service.callTool("start_project", args);
+          expect(terminal).toMatchObject({
+            phase: "delivery", taskId: start.taskId, seat: { conversationId }, messageOperationId: clientMessageId,
+            ...(lost ? { state: "partial", arrival: "lost", effects: { delivery: "failed" },
+              nextAction: "resend-brief-to-existing-seat", cause: { code: "brief_delivery_lost" } }
+              : { state: "unknown", arrival: "unknown", effects: { delivery: "unknown" },
+                nextAction: "manual-check", cause: { code: "brief_delivery_unverified" } }),
+          });
+          expect(JSON.stringify(terminal)).not.toContain("internal fixture detail");
+          expect(sent).toEqual([clientMessageId]);
+          expect(receipts.pendingProjectStarts(Date.now(), "", 8)).toEqual([]);
+        }
         expect(replay).toMatchObject({ arrival: "pending", phase: "delivery", effects: { delivery: "dispatching" } });
         expect(loadPipelines()).toEqual([]);
         expect(launchCount).toBe(0);

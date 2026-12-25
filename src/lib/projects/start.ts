@@ -28,7 +28,7 @@ import { knownProjectFileRootsForProject } from "@/lib/scanner/projectDirectorie
 import { publishNoReplace } from "@/lib/pipelines/dependencyScratch";
 import { createTask } from "@/lib/tasks/commands";
 import { taskSeatHoldingSnapshot } from "@/lib/tasks/seatHolding";
-import { loadTasksByIds, mutateTaskAppendAsync } from "@/lib/tasks/store";
+import { loadTasksByIds, mutateTaskAppendAsync, readTaskAppendAnswer } from "@/lib/tasks/store";
 import { cleanWorkspaceName, workspaceNameKey } from "@/lib/team/contract";
 import { existingTeamStore } from "@/lib/team/store";
 import { workspaceCatalog } from "@/lib/team/workspaces";
@@ -66,8 +66,11 @@ function verifiedDirectorySuccession(checkpoint: ProjectStartCheckpoint): boolea
     if (hash(contents) !== checkpoint.prepared.digest
       || !sameDirectory(projectStartDirectory(path.dirname(file)), checkpoint.prepared.directory)) return false;
     const marker = JSON.parse(contents) as { operationId?: unknown; project?: unknown };
-    if (canonical !== identity) return false;
-    return marker.operationId === checkpoint.operationId && marker.project === canonical;
+    // Installation precedes report(), which records the alias. Only the
+    // retained local installation may bridge that interval.
+    if (canonical !== identity && canonical !== checkpoint.originalProject) return false;
+    if (identity !== localRepositoryProjectId(checkpoint.root)) return false;
+    return marker.operationId === checkpoint.operationId && marker.project === identity;
   } catch { return false; }
 }
 
@@ -97,13 +100,16 @@ function disclosedProject(checkpoint: ProjectStartCheckpoint): string | null {
     if (!saved || saved.root !== checkpoint.root || saved.displayName !== input.target.name)
       throw new ProjectStartRefusal("target_changed");
   }
-  return verifiedDirectorySuccession(checkpoint) ? canonicalProject(originalProject) : originalProject;
+  if (!checkpoint.prepared || !fs.lstatSync(path.join(checkpoint.root, ".git"), { throwIfNoEntry: false })) return originalProject;
+  if (!verifiedDirectorySuccession(checkpoint)) throw new ProjectStartRefusal("target_changed");
+  return localRepositoryProjectId(checkpoint.root);
 }
 
 function publicResult(checkpoint: ProjectStartCheckpoint): McpToolPayload {
   const project = disclosedProject(checkpoint);
   const { operationId, phase, taskId, seat, launchId, messageOperationId, arrival, work, effects, cause } = checkpoint;
-  const nextAction = canRenewProjectStart(checkpoint, Date.now()) ? "retry-original-key"
+  const nextAction = arrival === "lost" ? "resend-brief-to-existing-seat"
+    : canRenewProjectStart(checkpoint, Date.now()) ? "retry-original-key"
     : checkpoint.nextAt !== null ? "original-key-lookup"
     : project && effects.repository === "refused" ? "resolve-cause-and-use-existing-project" : "manual-check";
   return {
@@ -307,7 +313,8 @@ export async function startProject(input: StartProjectInput, source: ProjectStar
     const target = { ...checkpoint, project };
     if (project) assertProjectStartTarget(target);
     else assertProjectStartRoot(target);
-    if (checkpoint.seat) assertProjectStartSeat(target);
+    if (checkpoint.seat) assertProjectStartSeat(checkpoint.project ? target
+      : { ...target, project: canonicalProject(checkpoint.originalProject) });
   };
   const inspect = async (renew = !recoveryOnly): Promise<McpToolPayload | null> => {
     assert();
@@ -315,16 +322,17 @@ export async function startProject(input: StartProjectInput, source: ProjectStar
     assert();
     if (!record) return null;
     const binding = record.binding;
-    const checkpoint = binding?.projectStart;
-    if (!binding || !checkpoint || checkpoint.source.conversationId !== source.conversationId) throw new ProjectStartRefusal("authority_changed", 403);
+    const held = binding?.projectStart;
+    if (!binding || !held || held.source.conversationId !== source.conversationId) throw new ProjectStartRefusal("authority_changed", 403);
     const disclosure = () => {
-      assertProjectStartSource(checkpoint.source, undefined, checkpoint.input.target.kind === "existing_project"
-        && verifiedDirectorySuccession(checkpoint));
-      disclose(checkpoint);
+      assertProjectStartSource(held.source, undefined, held.input.target.kind === "existing_project"
+        && verifiedDirectorySuccession(held));
+      disclose(held);
     };
     disclosure();
     if (record.digest !== digest) throw new ProjectStartRefusal("idempotency_conflict");
     const now = Date.now();
+    const checkpoint = held.deadline <= now ? reconcileDeadline(held) : held;
     if (renew && canRenewProjectStart(checkpoint, now)) {
       const resumed: ProjectStartCheckpoint = { ...checkpoint, nextAt: now, deadline: now + DEADLINE_MS,
         disposition: "in-progress", cause: null };
@@ -332,6 +340,8 @@ export async function startProject(input: StartProjectInput, source: ProjectStar
       const guard = () => {
         disclosure();
         if (!checkpoint.directory && projectStartDirectory(checkpoint.root)) throw new ProjectStartRefusal("DUPLICATE_PROJECT");
+        if (held !== checkpoint && reconcileDeadline(held).taskId !== checkpoint.taskId)
+          throw new ProjectStartRefusal("project_start_custody_unavailable");
         if (checkpoint.taskId) {
           const task = loadTasksByIds(new Set([checkpoint.taskId]))[0];
           if (!task || canonicalProject(task.project) !== checkpoint.project) throw new ProjectStartRefusal("target_changed");
@@ -381,6 +391,46 @@ type Effect = keyof ProjectStartCheckpoint["effects"];
 const observed = (effect: ProjectStartCheckpoint["effects"][Effect]) => effect === "observed" || effect === "reused";
 const finished = { nextAt: null, phase: "settled" } as const;
 
+function lookupBrief(checkpoint: ProjectStartCheckpoint) {
+  const conversationId = checkpoint.seat!.conversationId;
+  const clientMessageId = projectStartKey("message", checkpoint.operationId);
+  return lookupOriginalSend(agentRegistry().deliverySnapshotForMessageKey(conversationId, clientMessageId),
+    { ...checkpoint.relay, conversationId, clientMessageId });
+}
+
+function failedBrief(checkpoint: ProjectStartCheckpoint, arrival: ReturnType<typeof lookupBrief>): ProjectStartCheckpoint | null {
+  if (arrival.kind !== "found" || arrival.receipt.state !== "failed"
+    || arrival.operationId !== projectStartKey("message", checkpoint.operationId)
+    || checkpoint.messageOperationId && checkpoint.messageOperationId !== arrival.operationId) return null;
+  const lost = arrival.receipt.resend === "safe" && !arrival.receipt.duplicateRisk;
+  return {
+    ...checkpoint, phase: "delivery", nextAt: null, messageOperationId: arrival.operationId,
+    effects: { ...checkpoint.effects, delivery: lost ? "failed" : "unknown" },
+    arrival: lost ? "lost" : "unknown", disposition: lost ? "partial" : "unknown",
+    cause: { code: lost ? "brief_delivery_lost" : "brief_delivery_unverified", retryable: false },
+  };
+}
+
+/** A read-only projection, including for previously settled deadline rows.
+ * The append receipt and live task must agree before the caller can renew. */
+function reconcileDeadline(checkpoint: ProjectStartCheckpoint): ProjectStartCheckpoint {
+  if (checkpoint.nextAt === null && checkpoint.cause?.code !== "project_start_deadline") return checkpoint;
+  try {
+    if (checkpoint.effects.delivery === "dispatching" && checkpoint.seat)
+      return failedBrief(checkpoint, lookupBrief(checkpoint)) ?? checkpoint;
+    if (checkpoint.phase !== "task" || checkpoint.effects.task !== "dispatching" || !checkpoint.project) return checkpoint;
+    const id = checkpoint.reservedTaskId;
+    if (readTaskAppendAnswer(projectStartKey("task", checkpoint.operationId)) !== id) return checkpoint;
+    const task = loadTasksByIds(new Set([id]))[0];
+    return task && canonicalProject(task.project) === checkpoint.project
+      ? { ...checkpoint, taskId: id, effects: { ...checkpoint.effects, task: "observed" } } : checkpoint;
+  } catch {
+    // An unreadable downstream record cannot renew an expired dispatch.
+    // Stop polling. A later authorized lookup can still reconcile it.
+    return checkpoint;
+  }
+}
+
 export async function advanceProjectStart(store: ProjectStartReceiptStore, key: string, messageClient?: () => RuntimeHostClient | null): Promise<void> {
   const record = await store.lookup(key);
   let binding = record?.binding;
@@ -423,6 +473,7 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
   const uncertain = () => new ProjectStartRefusal("project_start_custody_unavailable");
   let effect: Effect | null = null;
   let folderCreationRefused = false;
+  let registrationRefused = false;
   let refusedSeatAdmission: string | null = null;
   try {
     release();
@@ -477,14 +528,20 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
         if (!dispatched) await mark("registration", "dispatching");
         if (!projectStartRegistration(originalProject, operationId)) {
           assert();
-          if (projectStartIdentity(root) !== originalProject) throw new ProjectStartRefusal("target_changed");
+          if (projectStartIdentity(root) !== originalProject) {
+            registrationRefused = !dispatched;
+            throw new ProjectStartRefusal("target_changed");
+          }
           const displayName = cleanWorkspaceName(input.target.name);
           if (!displayName) throw new ProjectStartRefusal("INVALID_NAME", 400, "target.name");
           const result = createManualProject(input.target.name, root, new Set(workspaceCatalog().projects.map(row => row.project)), {
             allowedRoots: suggestionRoots(), projectStart: { id: operationId, assertCurrent: assert,
               nameReservation: { scope: "global", key: workspaceNameKey(displayName) } },
           });
-          if (!result.ok) throw new ProjectStartRefusal(result.code);
+          if (!result.ok) {
+            registrationRefused = !dispatched;
+            throw new ProjectStartRefusal(result.code);
+          }
         }
         const saved = projectStartRegistration(originalProject, operationId);
         if (!saved || saved.root !== root || saved.displayName !== input.target.name) throw uncertain();
@@ -497,7 +554,8 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
       const dispatched = checkpoint.effects.repository === "dispatching";
       if (!dispatched) await mark("repository", "dispatching");
       const operation: RepositoryInitializationOperation = {
-        id: operationId, assertCurrent: assert, prepared: checkpoint.prepared,
+        id: operationId, assertCurrent: assert, prepared: checkpoint.prepared, scratch: checkpoint.scratch,
+        recordScratch: scratch => save({ scratch }),
         recordPrepared: prepared => save({ prepared }),
       };
       const ready = checkpoint.repositoryPresent ? await preflightPipelineRepo(root)
@@ -644,12 +702,10 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
       const clientMessageId = projectStartKey("message", operationId);
       const payload = checkpoint.relay;
       const registry = agentRegistry();
-      const lookup = () => lookupOriginalSend(registry.deliverySnapshotForMessageKey(seat.conversationId, clientMessageId),
-        { ...payload, conversationId: seat.conversationId, clientMessageId });
       if (checkpoint.effects.delivery === "not-started") await mark("delivery", "dispatching");
       // The registry reserves the original message key before dispatch.
       // An existing reservation always belongs to its delivery controller.
-      if (!checkpoint.messageOperationId && lookup().kind === "absent") {
+      if (!checkpoint.messageOperationId && lookupBrief(checkpoint).kind === "absent") {
         const guard = () => { assert(); assertProjectStartSeat(checkpoint); };
         guard();
         const path = registry.sessionTarget(seat.conversationId, "");
@@ -664,7 +720,9 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
         if (sent?.operationId) await save({ messageOperationId: sent.operationId });
         if (sent && !sent.ok && sent.admission === "refused") throw new ProjectStartRefusal(safeCode(sent.code, "delivery_refused"), sent.status);
       }
-      const arrival = lookup();
+      const arrival = lookupBrief(checkpoint);
+      const failure = failedBrief(checkpoint, arrival);
+      if (failure) { await save(failure); return; }
       if (arrival.kind !== "found") { await waiting("delivery", true); return; }
       if (arrival.receipt.state !== "delivered" || !arrival.receipt.acceptedAt || !arrival.receipt.settledAt) {
         await waiting("delivery", arrival.receipt.state === "failed");
@@ -701,10 +759,20 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
     if (error instanceof ProjectStartRefusal && (error.code === "release_changed" || error.code === "project_start_owner_changed")) return;
     const reason = error instanceof ProjectStartRefusal ? error : new ProjectStartRefusal(isMissing(error) ? "project_start_custody_unavailable" : "project_start_interrupted");
     const unknown = ["project_start_custody_unavailable", "project_start_deadline", "project_start_interrupted"].includes(reason.code);
+    if (reason.code === "project_start_deadline") {
+      const reconciled = reconcileDeadline(checkpoint);
+      if (reconciled !== checkpoint) {
+        await save(reconciled.phase === "delivery" ? reconciled : {
+          ...reconciled, nextAt: null, disposition: "partial", cause: refusalDetails(reason),
+        }, release);
+        return;
+      }
+    }
     const effects = { ...checkpoint.effects };
     const folderProvedNoEffect = checkpoint.effects.folder === "not-started" || folderCreationRefused;
-    if (checkpoint.input.target.kind === "new_project" && folderProvedNoEffect
-      && checkpoint.effects.registration === "not-started"
+    const unusedName = folderProvedNoEffect && checkpoint.effects.registration === "not-started"
+      || checkpoint.effects.folder === "reused" && registrationRefused;
+    if (checkpoint.input.target.kind === "new_project" && unusedName
       && !projectStartRegistration(checkpoint.originalProject, checkpoint.operationId)) {
       const displayName = cleanWorkspaceName(checkpoint.input.target.name);
       if (displayName) releaseProjectStartName({
@@ -733,6 +801,7 @@ export async function advanceProjectStart(store: ProjectStartReceiptStore, key: 
     // A launch/dispatch window keeps its uncertainty even if current
     // authority positively refuses further work.
     if (effect && effects[effect] === "dispatching") effects[effect] = unknown || ["authority_changed", "target_changed", "workspace_forbidden"].includes(reason.code) ? "unknown" : "refused";
+    if (registrationRefused) effects.registration = "refused";
     await save({
       nextAt: retryPendingSeatIntent && Date.now() < checkpoint.deadline ? Date.now() + RECHECK_MS : null,
       disposition: retryPendingSeatIntent || unknown ? "unknown" : "partial", effects,

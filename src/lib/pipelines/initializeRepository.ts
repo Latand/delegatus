@@ -236,19 +236,62 @@ async function report(root: string, initialization: RepositoryInitialization, as
   });
 }
 
-type PreparedIdentity = { directory: { dev: number; ino: number }; digest: string };
+type DirectoryIdentity = { dev: number; ino: number };
+type PreparedIdentity = { directory: DirectoryIdentity; digest: string };
+type ScratchIdentity = { name: string; directory: DirectoryIdentity; metadata: DirectoryIdentity };
 export interface RepositoryInitializationOperation {
   id: string;
   assertCurrent(): void;
+  scratch?: ScratchIdentity;
+  recordScratch(value: ScratchIdentity): Promise<void>;
   prepared: PreparedIdentity | null;
   recordPrepared(value: PreparedIdentity): Promise<void>;
 }
 
 const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
-// Include the prepared inode so a crash before the checkpoint write cannot
-// block a fresh preparation or cause adoption of an unclaimed sibling.
-const preparedName = (root: string, id: string, identity: PreparedIdentity) =>
+// Older checkpoints moved the metadata out of the scratch tree first.
+const legacyPreparedName = (root: string, id: string, identity: PreparedIdentity) =>
   path.join(path.dirname(root), `.delegatus-initialization-${id}-${identity.directory.ino}`);
+
+function directoryIdentity(location: string): DirectoryIdentity {
+  const stat = fsSync.lstatSync(location);
+  if (!stat.isDirectory()) throw new Error("project staging directory changed");
+  return { dev: stat.dev, ino: stat.ino };
+}
+
+function verifyDirectory(location: string, expected: DirectoryIdentity) {
+  const current = directoryIdentity(location);
+  if (current.dev !== expected.dev || current.ino !== expected.ino) throw new Error("project staging identity changed");
+}
+
+function scratchPath(root: string, scratch: ScratchIdentity) {
+  if (!/^\.delegatus-initial-repository-[A-Za-z0-9_-]+$/.test(scratch.name)) throw new Error("invalid repository staging name");
+  return path.join(path.dirname(root), scratch.name);
+}
+
+const OWNER = ".delegatus-initialization-owner";
+
+function verifyScratch(root: string, scratch: ScratchIdentity, id: string, installed: boolean) {
+  const location = scratchPath(root, scratch);
+  verifyDirectory(location, scratch.directory);
+  const marker = path.join(location, OWNER);
+  const stat = fsSync.lstatSync(marker);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== id.length || fsSync.readFileSync(marker, "utf8") !== id)
+    throw new Error("project staging owner changed");
+  const metadata = path.join(location, ".git");
+  if (!installed) verifyDirectory(metadata, scratch.metadata);
+  else if (fsSync.lstatSync(metadata, { throwIfNoEntry: false })) throw new Error("project staging metadata replaced");
+  return location;
+}
+
+async function retireScratch(root: string, operation: RepositoryInitializationOperation, installed: boolean) {
+  const scratch = operation.scratch;
+  if (!scratch) return;
+  operation.assertCurrent();
+  if (!fsSync.lstatSync(scratchPath(root, scratch), { throwIfNoEntry: false })) return;
+  const location = verifyScratch(root, scratch, operation.id, installed);
+  await fs.rm(location, { recursive: true });
+}
 
 // Re-run the same bounded selection on recovery. A newly ignored file, a
 // nested checkout or a changed directory invalidates the prepared baseline.
@@ -260,17 +303,17 @@ function snapshotDigest(data: Awaited<ReturnType<typeof snapshot>>) {
   ]));
 }
 
-/** The prepared directory consists solely of Git metadata. Installing it
- * consumes that directory in one exclusive rename, leaving no copy to retire. */
+/** Installation consumes only the verified metadata in one exclusive rename.
+ * The recorded worktree copy can be retired on either side of a restart. */
 export async function recoverProjectRepository(root: string, operation: RepositoryInitializationOperation): Promise<PipelineRepoPreflight> {
   const { prepared, assertCurrent } = operation;
   if (!prepared) throw new Error("project preparation is missing");
   const live = path.join(root, ".git");
-  const staged = preparedName(root, operation.id, prepared);
+  const staged = operation.scratch ? path.join(scratchPath(root, operation.scratch), ".git")
+    : legacyPreparedName(root, operation.id, prepared);
   const verify = (location: string) => {
-    const stat = fsSync.lstatSync(location);
-    if (!stat.isDirectory() || stat.dev !== prepared.directory.dev || stat.ino !== prepared.directory.ino)
-      throw new Error("project Git metadata changed");
+    if (location === staged && operation.scratch) verifyScratch(root, operation.scratch, operation.id, false);
+    verifyDirectory(location, prepared.directory);
   };
   await assertSafeRepositoryRoot(root);
   await assertNoRepositoryAncestor(root);
@@ -295,6 +338,7 @@ export async function recoverProjectRepository(root: string, operation: Reposito
   verify(live);
   const initialization = await readRepositoryInitialization(root);
   if (!initialization || initialization.commit !== saved.commit) throw new Error("project initialization receipt changed");
+  await retireScratch(root, operation, true);
   await report(root, initialization, assertCurrent);
   const ready = await preflightPipelineRepo(root);
   assertCurrent();
@@ -346,6 +390,7 @@ export async function preparePipelineRepository(
     const candidate = await fs.realpath(admission.path);
     let temporary: string | undefined;
     let scratch: fsSync.Stats | undefined;
+    let ownedScratch: ScratchIdentity | undefined;
     let directory: Awaited<ReturnType<typeof fs.open>> | undefined;
     try {
       await assertSafeRepositoryRoot(candidate);
@@ -374,8 +419,22 @@ export async function preparePipelineRepository(
       if (!initialize) return { ok: true, repoDir: candidate, gitCommonDir: path.join(candidate, ".git"), worktreeParent: path.dirname(candidate) };
       operation?.assertCurrent();
       const fingerprint = operation && snapshotDigest(data);
+      // A prior process may have stopped while copying the snapshot. Only
+      // the recorded private tree is eligible for cleanup.
+      if (operation) await retireScratch(candidate, operation, false);
       temporary = await fs.mkdtemp(path.join(path.dirname(candidate), ".delegatus-initial-repository-"));
       scratch = await fs.lstat(temporary);
+      if (operation) {
+        const metadata = path.join(temporary, ".git");
+        await fs.mkdir(metadata, { mode: 0o700 });
+        await fs.writeFile(path.join(temporary, OWNER), operation.id, { flag: "wx" });
+        ownedScratch = { name: path.basename(temporary), directory: { dev: scratch.dev, ino: scratch.ino },
+          metadata: directoryIdentity(metadata) };
+        await operation.recordScratch(ownedScratch);
+        operation = { ...operation, scratch: ownedScratch };
+        operation.assertCurrent();
+        verifyScratch(candidate, ownedScratch, operation.id, false);
+      }
       await git(temporary, ["init", "--initial-branch=main", "--template="], operation?.assertCurrent);
       const originalIgnore = data.files.find(file => file.relative === ".gitignore");
       const prefix = originalIgnore?.data.toString("utf8") ?? "";
@@ -464,7 +523,10 @@ export async function preparePipelineRepository(
           const identity = await fs.lstat(metadata);
           const retained = { directory: { dev: identity.dev, ino: identity.ino }, digest: digest(marker) };
           operation.assertCurrent();
-          if (!publishNoReplace(metadata, preparedName(candidate, operation.id, retained))) throw new Error("project preparation already exists");
+          // Transfer cleanup to recovery before the checkpoint write. A
+          // process exit on either side leaves the same recorded scratch tree.
+          verifyScratch(candidate, operation.scratch!, operation.id, false);
+          temporary = undefined;
           await operation.recordPrepared(retained);
           return recoverProjectRepository(candidate, { ...operation, prepared: retained });
         }
@@ -505,8 +567,14 @@ export async function preparePipelineRepository(
       await directory?.close();
       if (temporary && scratch) {
         const current = await fs.lstat(temporary).catch(() => null);
-        if (current?.isDirectory() && current.ino === scratch.ino && current.dev === scratch.dev)
-          await fs.rm(temporary, { recursive: true, force: true });
+        if (current?.isDirectory() && current.ino === scratch.ino && current.dev === scratch.dev) {
+          let owned = true;
+          if (ownedScratch && operation) {
+            try { verifyScratch(candidate, ownedScratch, operation.id, false); }
+            catch { owned = false; }
+          }
+          if (owned) await fs.rm(temporary, { recursive: true, force: true });
+        }
       }
     }
   });

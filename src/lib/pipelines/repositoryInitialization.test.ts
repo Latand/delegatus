@@ -66,6 +66,7 @@ test.each(["prepared", "installed"] as const)("project start recovers its prepar
         throw new Error("fixture authority replaced");
       }
     },
+    recordScratch: async value => { operation.scratch = value; },
     recordPrepared: async value => {
       recorded = value;
       if (stopAfter === "prepared") {
@@ -84,7 +85,7 @@ test.each(["prepared", "installed"] as const)("project start recovers its prepar
   fs.writeFileSync(peerFile, "keep peer data\n");
   const recovered = await recoverProjectRepository(dir, { ...operation, prepared: recorded });
   expect(recovered).toMatchObject({ ok: true, repoDir: dir });
-  expect(fs.readdirSync(path.dirname(dir)).some(name => name.startsWith(`.delegatus-initialization-${operation.id}-`))).toBe(false);
+  expect(fs.existsSync(path.join(path.dirname(dir), operation.scratch!.name))).toBe(false);
   expect(fs.readFileSync(peerFile, "utf8")).toBe("keep peer data\n");
   for (const filename of [path.join(dir, ".gitignore"), path.join(nested, ".gitignore")]) {
     const actual = fs.readFileSync(filename, "utf8");
@@ -109,6 +110,7 @@ test.each(["root", "ancestor"] as const)("prepared recovery preserves foreign Gi
   const operation: RepositoryInitializationOperation = {
     id: (location === "root" ? "d" : "e").repeat(64), prepared: null,
     assertCurrent: () => undefined,
+    recordScratch: async value => { operation.scratch = value; },
     recordPrepared: async value => {
       recorded = value;
       fs.mkdirSync(gitPath, { recursive: true });
@@ -136,6 +138,7 @@ test("prepared recovery refuses a nested repository created after preparation", 
   let recorded: RepositoryInitializationOperation["prepared"] = null;
   const operation: RepositoryInitializationOperation = {
     id: "f".repeat(64), prepared: null, assertCurrent: () => undefined,
+    recordScratch: async value => { operation.scratch = value; },
     recordPrepared: async value => { recorded = value; throw new Error("fixture interrupted after preparation"); },
   };
   expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
@@ -154,14 +157,36 @@ test("prepared recovery refuses a nested repository created after preparation", 
   expect(fs.existsSync(path.join(dir, ".git"))).toBe(false);
 });
 
+test("a metadata replacement at scratch admission survives refusal and retry", async () => {
+  const dir = folder();
+  let replacement = "";
+  const operation: RepositoryInitializationOperation = {
+    id: "8".repeat(64), prepared: null, assertCurrent: () => undefined,
+    recordScratch: async value => {
+      operation.scratch = value;
+      replacement = path.join(path.dirname(dir), value.name, ".git");
+      fs.renameSync(replacement, replacement + "-original");
+      fs.mkdirSync(replacement);
+      fs.writeFileSync(path.join(replacement, "peer"), "keep");
+    },
+    recordPrepared: async () => { throw new Error("unexpected publication"); },
+  };
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
+  expect(fs.readFileSync(path.join(replacement, "peer"), "utf8")).toBe("keep");
+  expect(fs.readdirSync(replacement)).toEqual(["peer"]);
+  expect(fs.existsSync(path.join(dir, ".git"))).toBe(false);
+});
+
 test("recovery leaves replaced Git staging untouched", async () => {
   const dir = folder();
   const operation: RepositoryInitializationOperation = {
     id: "9".repeat(64), prepared: null, assertCurrent: () => undefined,
+    recordScratch: async value => { operation.scratch = value; },
     recordPrepared: async value => { operation.prepared = value; throw new Error("fixture interruption"); },
   };
   expect((await preparePipelineRepository(dir, true, {}, operation)).ok).toBe(false);
-  const prepared = path.join(path.dirname(dir), `.delegatus-initialization-${operation.id}-${operation.prepared!.directory.ino}`);
+  const prepared = path.join(path.dirname(dir), operation.scratch!.name);
   fs.renameSync(prepared, prepared + "-old");
   fs.mkdirSync(prepared);
   fs.writeFileSync(path.join(prepared, "peer-data"), "peer staging data");

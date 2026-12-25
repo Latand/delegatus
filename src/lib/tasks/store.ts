@@ -37,7 +37,7 @@ import {
   type LegacyImportOutcome,
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
-import { readStateImport, SqliteStateCollection, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
+import { readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -1824,6 +1824,19 @@ export function mutateTasksAsync<R>(mutate: (tasks: BoardTask[]) => { tasks: Boa
   return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => mutateTasks(mutate, filePath), { subject: "tasks" }));
 }
 
+function appendAnswer(db: import("bun:sqlite").Database, generation: string): unknown {
+  const row = db.query<{ answer_json: string }, [string]>(
+    "SELECT answer_json FROM task_append_receipts WHERE claim_generation = ?",
+  ).get(generation);
+  return row ? JSON.parse(row.answer_json) : undefined;
+}
+
+/** Reconcile a timed-out append without entering the task writer. */
+export function readTaskAppendAnswer(generation: string): unknown {
+  assertNotOperatorStateUnderTest(path.dirname(path.resolve(TASKS_FILE)), "task store");
+  return appendAnswer(sharedStateReadonlyDatabase(legacyDatabasePath(TASKS_FILE)), generation);
+}
+
 /** Record the append's answer, including refusals, in the task transaction.
  * Build it after the task has its committed revision. The generation comes
  * from the MCP claim and is shared by every retry of that dispatch. */
@@ -1837,11 +1850,9 @@ export function mutateTaskAppendAsync<R>(
     return { state: tasks ? { ...current, tasks } : undefined, result: answer };
   }, true, {
     read(db) {
-      const row = db.query<{ answer_json: string }, [string]>(
-        "SELECT answer_json FROM task_append_receipts WHERE claim_generation = ?",
-      ).get(generation);
-      if (!row) return undefined;
-      const answer = parse(JSON.parse(row.answer_json));
+      const saved = appendAnswer(db, generation);
+      if (saved === undefined) return undefined;
+      const answer = parse(saved);
       return () => answer;
     },
     save(db, buildAnswer) {

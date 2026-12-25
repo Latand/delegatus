@@ -1008,7 +1008,7 @@ function projectStartTransition(receipt: Receipt | undefined, digest: string, ex
   next: McpRequestBinding, assertCurrent: () => void): Receipt | null {
   if (!receipt || receipt.digest !== digest || receipt.result || !expected.projectStart || !next.projectStart
     || (receipt.stage !== "claimed" && receipt.stage !== "dispatching"
-      && !(receipt.stage === "settled" && canRenewProjectStart(expected.projectStart, Date.now())
+      && !(receipt.stage === "settled" && canRenewProjectStart(expected.projectStart, Date.now(), next.projectStart)
         && next.projectStart.nextAt !== null && next.projectStart.deadline > Date.now()
         && next.claimGeneration !== expected.claimGeneration))
     || expected.projectStart.operationId !== next.projectStart.operationId
