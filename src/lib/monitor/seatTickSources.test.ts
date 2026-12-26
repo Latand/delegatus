@@ -2813,19 +2813,19 @@ test("a previous seat's missing child ledger is shown once across a conflict, re
   removeLedger(0);
   // Move the discovery queue in a second process after ingest, before commit.
   const ingest = SeatTickAccounting.prototype.ingest;
-  let writer: number | null = null;
+  const writerExits: number[] = [];
   const held = spyOn(SeatTickAccounting.prototype, "ingest").mockImplementation(function (this: InstanceType<typeof SeatTickAccounting>, ...args) {
     ingest.apply(this, args);
-    if (args[1]?.cursor.gap !== "ledger-missing" || writer !== null) return;
-    writer = Bun.spawnSync([process.execPath, "-e", `
+    if (args[1]?.cursor.gap !== "ledger-missing" || writerExits.length) return;
+    writerExits.push(Bun.spawnSync([process.execPath, "-e", `
       const { SeatTickAccounting } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickAccounting.ts"))});
       const store = new SeatTickAccounting(process.argv[1], process.argv[2]);
       store.discovery(store.owner(process.argv[3], 7), []);
-    `, first.state.accounting!.filename, f.project, f.seatId]).exitCode;
+    `, first.state.accounting!.filename, f.project, f.seatId]).exitCode);
   });
   try {
     const rejected = await childGather(f, successor, seatTickStateForEpoch(first.state, 8));
-    expect(writer).toBe(0);
+    expect(writerExits).toEqual([0]);
     expect(rejected.childrenUnavailable).toBe("ledger-pending");
     expect(rejected.signals.some(row => row.label.includes("ledger-missing"))).toBe(false);
   } finally { held.mockRestore(); }
