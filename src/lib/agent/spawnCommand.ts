@@ -108,7 +108,7 @@ import { launchRuntimeLabel, variantForParams } from "@/lib/roles/paramConfig";
 import { conversationRuntime } from "./conversationRuntime";
 import { AGENT_SPAWN_LINEAGE_ERROR, agentSpawnLineageError, authenticatedAgentSpawnCaller, isAgentInitiatedSpawn, mandatoryReviewsError, spawnLineageSelectorForCaller, type AuthenticatedSpawnCaller } from "@/app/api/spawn/admission";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
-import { CONTROL_REQUEST_HEADER, requestTime } from "@/lib/mcp/controlRequest";
+import { CONTROL_REQUEST_HEADER, SPAWN_ADMISSION_MS, requestTime } from "@/lib/mcp/controlRequest";
 import { spawnAccountErrorResponse } from "@/app/api/spawn/accountError";
 import { NoHealthyClaudeAccountError } from "@/lib/accounts/spawnHealth";
 import { attributeNamedAccountChoice } from "@/lib/accounts/accountOverrides";
@@ -619,6 +619,9 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   const requesterService = clientAttemptId && controlRequest && requestTime(controlRequest) !== null
     ? internalServiceClaim(req, { readOnly: true }) : null;
   const mcpDispatchId = requesterService?.claim === "valid" && requesterService.service === "mcp" ? controlRequest : null;
+  if (existingAttempt?.mcpDispatchId && existingAttempt.mcpDispatchId !== mcpDispatchId) {
+    return NextResponse.json({ error: "spawn attempt belongs to another request" }, { status: 409 });
+  }
   if (!explicitTitle && !derivedTitle && !existingAttempt) {
     return NextResponse.json({ error: SPAWN_TITLE_REQUIRED_ERROR }, { status: 400 });
   }
@@ -1077,6 +1080,13 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     });
     const beginAccountSpawnRequest = async (request: SpawnRequest, guard?: () => void) => {
       try { return await registry.beginSpawnRequestAsync(request, () => {
+        // Both normal and pinned-account preflight reservations enter here.
+        // Rechecks after reservation must still admit membership and replay.
+        if (mcpDispatchId && clientAttemptId?.startsWith("mcp_spawn_")
+          && (Date.now() >= requestTime(mcpDispatchId)! + SPAWN_ADMISSION_MS || registry.spawnAdmissionDecision(clientAttemptId))
+          && !registry.spawnReceiptForClientAttempt(clientAttemptId)) {
+          throw new SpawnAdmissionFenceConflictError();
+        }
         dependencies.assertLaunchReservation?.();
         guard?.();
       }); }

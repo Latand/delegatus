@@ -24,7 +24,7 @@ beforeEach(() => {
   previousStateDir = process.env.LLV_STATE_DIR;
   sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-spawn-deployer-"));
   process.env.LLV_STATE_DIR = path.join(sandbox, "state");
-  registry = new AgentRegistry(path.join(sandbox, "registry.json"));
+  registry = new AgentRegistry(path.join(sandbox, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
   setAgentRegistryForTests(registry);
 });
 afterEach(() => {

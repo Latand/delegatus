@@ -3966,6 +3966,32 @@ export class SqliteAgentRegistryStore {
     } finally { page.finalize(); }
   }
 
+  spawnAdmissionIdentity(): string | null {
+    return this.db.query(`SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='registry_spawn_admission'
+      AND tbl_name='registry_rows' AND EXISTS (SELECT 1 FROM sqlite_master WHERE type='table' AND name='registry_spawn_admissions')`).get()
+      ? databaseFileIdentity(this.filename) : null;
+  }
+
+  spawnAdmissionDecision(attempt: string) {
+    return this.db.query<{ dispatch: string | null; launch: string | null; conversation: string | null }, [string]>(
+      "SELECT dispatch,launch,conversation FROM registry_spawn_admissions WHERE attempt=?").get(attempt);
+  }
+
+  /** Called under the same registry writer as a fresh receipt. A positive
+   * decision survives removal of that receipt. A negative decision prevents
+   * even an older receiver from inserting it later. */
+  closeSpawnAdmission(attempt: string, dispatch: string, identity: string) {
+    if (!this.writerHeld || !this.db.inTransaction || this.spawnAdmissionIdentity() !== identity)
+      throw new Error("spawn admission continuity unavailable");
+    this.db.query(`INSERT INTO registry_spawn_admissions(attempt,dispatch) VALUES (?,?)
+      ON CONFLICT(attempt) DO NOTHING`).run(attempt, dispatch);
+    const decision = this.spawnAdmissionDecision(attempt);
+    if (!decision || decision.dispatch !== dispatch) throw new Error("spawn admission identity changed");
+    this.db.exec("COMMIT");
+    this.writerHeld = false;
+    return decision;
+  }
+
   private receiptAdmission(key: string, json: string | null): unknown[] | undefined {
     if (!json) return undefined;
     const receipt = this.normalizePartial({ version: 2, entries: {}, receipts: { [key]: parseSqliteJson(json, this.db) } }).receipts[key];
