@@ -70,8 +70,9 @@ import { sessionKeyFromTranscript, sessionKeyId, type SessionKey } from "@/lib/a
 import { statePath } from "@/lib/configDir";
 import { readAuto, type AutoState } from "@/lib/selfUpdate/auto";
 import { readJsonCache } from "@/lib/state/durableJson";
-import { journaledDeliveries, pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
-import { refreshLifecycleJournal, type LifecycleDelivery } from "@/lib/lifecycle/projector";
+import { pageFromEvents, readLifecycleJournal } from "@/lib/lifecycle/journal";
+import { refreshLifecycleSources } from "@/lib/lifecycle/sourceProjection";
+import { filesResponseWorkerEnabled, readLifecycleInWorker } from "@/lib/scanner/filesResponseWorker";
 import { scopedReportId } from "@/lib/bridge/store";
 import { recordDeploySnapshots } from "@/lib/bridge/taskChanges";
 import type { SeatTickReportLog } from "./seatTickReports";
@@ -663,7 +664,7 @@ export interface SeatTickSources extends SeatOrderPorts {
   /** Runs the lifecycle projection over the pipelines before the journal is
       paged, so stage events reach `lane-event` (docs/design/orchestrator-reports.md
       §1.9). Absent: the journal is read as it stands. */
-  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void;
+  refreshLifecycle?: (pipelines: readonly Pipeline[], deployments: ViewerDeploymentStatus[]) => void | Promise<void>;
   /** The report log, the project's Bridge reports setting and the operator's
       language (§5.1). Absent: the check keeps no report ledger, as with bridge
       reports off. */
@@ -945,14 +946,9 @@ export function defaultSeatTickSources(): SeatTickSources {
         () => registry.withdrawHeldDelivery(delivery.id, operationId, reason));
       return withdrawn.acquired ? withdrawn.value : "unknown";
     },
-    refreshLifecycle: (pipelines, deployments) => {
-      let deliveries: LifecycleDelivery[] = [];
-      try {
-        deliveries = agentRegistry().lifecycleDeliveries(journaledDeliveries());
-      } catch (error) {
-        console.error("[seat tick] lifecycle deliveries unavailable", error instanceof Error ? error.name : "unknown");
-      }
-      refreshLifecycleJournal({ pipelines: [...pipelines], deliveries, deployments });
+    refreshLifecycle: (_pipelines, deployments) => {
+      if (filesResponseWorkerEnabled()) return readLifecycleInWorker({ mode: "refresh", deployments }).then(() => {});
+      refreshLifecycleSources(deployments);
     },
     reports: {
       log: (project) => withViewerOperation("seat-tick.reports", () => performanceSpans.wait("seat-tick.reports", async () => {
@@ -3783,7 +3779,7 @@ async function gatherSeatTickInputWork(
   /* The projection writes stage, verdict, delivery and deploy events into the journal;
      nothing else runs it on a schedule, so the tick runs it before it reads. */
   try {
-    sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
+    await sources.refreshLifecycle?.(hotLanes, latest.recent ?? (latest.state === "ok" && latest.value ? [latest.value] : []));
   } catch (error) {
     console.error("[seat tick] lifecycle projection failed", error instanceof Error ? error.name : "unknown");
   }

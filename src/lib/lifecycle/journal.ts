@@ -4,7 +4,7 @@ import fs from "node:fs";
 import { readWorktreeRecoveries } from "@/lib/projects/worktreeRecoveryStore";
 
 import { statePath } from "@/lib/configDir";
-import { withFileTransaction, withFileTransactionSync } from "@/lib/state/fileTransaction";
+import { withFileTransaction, withFileTransactionAttempt, withFileTransactionSync } from "@/lib/state/fileTransaction";
 import {
   openJournalCollection,
   readableJournal,
@@ -315,11 +315,12 @@ function withRecoveries(stored: LifecycleJournalFile): LifecycleJournalFile {
  *   x:<eventId>      a retired id { order }: an event trimmed out of the
  *                    bounded history, kept so a late replay cannot add it again
  *   s:<key>          a permanent spawn-failure receipt { order }
+ *   p:<source>       projection checkpoints, private to the projector
  *
  * An append inserts its events and moves `meta` in one transaction. When the
  * journal holds more than its capacity, the same transaction turns the oldest
- * events into `x:` rows and drops the oldest `x:` rows beyond theirs, at most
- * a thousand of each per transaction. Readers keep a copy of the rows that
+ * events into `x:` rows and drops the oldest `x:` rows beyond theirs. A bulk
+ * append persists only the survivors. Readers keep a copy of the rows that
  * follows the collection's change log, so a read of an unchanged journal reads
  * no journal row and the read after an append reads the rows it wrote. Appends still take the legacy file's
  * write lock, which worktree recovery holds while it numbers its own events.
@@ -332,8 +333,7 @@ const META_KEY = "meta";
 const EVENT_PREFIX = "e:";
 const RETIRED_PREFIX = "x:";
 const SPAWN_PREFIX = "s:";
-/** Rows a single append may trim from either bound, like CHANGE_PRUNE_BATCH. */
-const TRIM_BATCH = 1_000;
+const PROJECTION_PREFIX = "p:";
 
 interface JournalMeta {
   lastSeq: number;
@@ -397,7 +397,7 @@ function headOf(journal: StoredJournal): number {
 function withTrim(held: ReadonlyMap<string, unknown>, records: JournalRow[], trimmed: { records: JournalRow[]; deleteKeys: string[] }, meta: JournalMeta) {
   const deleted = new Set(trimmed.deleteKeys);
   return {
-    records: [...records.filter(row => !deleted.has(row.key)), ...trimmed.records, { key: META_KEY, value: { ...meta } }],
+    records: [...records.filter(row => !deleted.has(row.key)), ...trimmed.records.filter(row => !deleted.has(row.key)), { key: META_KEY, value: { ...meta } }],
     deleteKeys: trimmed.deleteKeys.filter(key => held.has(key)),
   };
 }
@@ -506,12 +506,11 @@ export async function appendLifecycleEventsAsync(inputs: LifecycleEventInput[]):
 }
 
 /** Rows that keep both bounds after `journal` grew: the oldest events become
-    retired ids, and the oldest retired ids beyond their own bound go, at most
-    {@link TRIM_BATCH} of each. Mutates `journal` to match. */
+    retired ids, and the oldest retired ids beyond their own bound go. Mutates `journal` to match. */
 function trimRows(journal: StoredJournal): { records: JournalRow[]; deleteKeys: string[] } {
   const records: JournalRow[] = [];
   const deleteKeys: string[] = [];
-  const overflow = Math.min(TRIM_BATCH, journal.events.size - LIFECYCLE_JOURNAL_CAPACITY);
+  const overflow = journal.events.size - LIFECYCLE_JOURNAL_CAPACITY;
   if (overflow > 0) {
     const oldest = oldestTrimmable([...journal.events.values()].sort((a, b) => a.seq - b.seq),
       id => journal.events.has(id) || journal.retired.has(id), overflow);
@@ -524,30 +523,46 @@ function trimRows(journal: StoredJournal): { records: JournalRow[]; deleteKeys: 
       records.push({ key: `${RETIRED_PREFIX}${event.id}`, value: { order } });
     }
   }
-  const retiredOverflow = Math.min(TRIM_BATCH, journal.retired.size - RETIRED_ID_CAPACITY);
+  const retiredOverflow = journal.retired.size - RETIRED_ID_CAPACITY;
   if (retiredOverflow > 0) {
-    const fresh = new Set(records.map(row => row.key));
     const oldest = [...journal.retired].sort((a, b) => a[1] - b[1]).slice(0, retiredOverflow);
     for (const [id] of oldest) {
       const key = `${RETIRED_PREFIX}${id}`;
       journal.retired.delete(id);
-      if (fresh.has(key)) {
-        records.splice(records.findIndex(row => row.key === key), 1);
-        continue;
-      }
       deleteKeys.push(key);
     }
   }
   return { records, deleteKeys };
 }
 
-function appendStored(collection: SqliteStateCollection<JournalRow>, inputs: LifecycleEventInput[]): { appended: LifecycleEvent[]; skipped: number } {
+/** Read a consistent source cut outside the writer. Only a projector can
+ * change the checkpoint rows. The revision check inside the writer makes a
+ * losing concurrent reader repeat its selection against the winning cut. */
+export function projectJournal(
+  prepare: (get: (key: string) => unknown, file: LifecycleJournalFile) => { inputs: LifecycleEventInput[]; checkpoints: JournalRow[] },
+): number {
+  const location = journalLocation();
+  const collection = writableJournal(location);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const revision = collection.revision();
+    const { inputs, checkpoints } = prepare(key => collection.get(PROJECTION_PREFIX + key)?.value, readStoredJournal(collection));
+    if (!inputs.length && !checkpoints.length && collection.revision() === revision) return 0;
+    const result = withFileTransactionAttempt(location.legacyPath, BUSY, () => {
+      if (collection.revision() !== revision) return null;
+      return appendStored(collection, inputs, checkpoints);
+    });
+    if (result) return result.appended.length;
+  }
+  throw new Error("lifecycle projection changed repeatedly during refresh");
+}
+
+function appendStored(collection: SqliteStateCollection<JournalRow>, inputs: LifecycleEventInput[], checkpoints: JournalRow[] = []): { appended: LifecycleEvent[]; skipped: number } {
   let outcome: { appended: LifecycleEvent[]; skipped: number } = { appended: [], skipped: 0 };
   collection.patchSync(() => {
     const held = rowCopyFor(collection.filename).read(collection, LIFECYCLE_COLLECTION);
     const journal = storedJournalOf(held.rows.values());
     journal.meta.lastSeq = headOf(journal);
-    const records: JournalRow[] = [];
+    const records = checkpoints.map(row => ({ key: PROJECTION_PREFIX + row.key, value: row.value }));
     /* Recovery events the journal does not hold yet join it with the first
        write after them, as the legacy append folded them into the file. */
     const recovered: LifecycleEvent[] = [];
@@ -582,7 +597,8 @@ function appendStored(collection: SqliteStateCollection<JournalRow>, inputs: Lif
       appended.push(newEvent(id, 0, input));
     }
     outcome = { appended, skipped };
-    if (appended.length === 0 && !spawnFailureKeysChanged) return { records: [] };
+    if (appended.length === 0 && !spawnFailureKeysChanged && journal.events.size <= LIFECYCLE_JOURNAL_CAPACITY
+      && journal.retired.size <= RETIRED_ID_CAPACITY) return { records };
     for (const event of recovered) {
       journal.events.set(event.id, event);
       journal.meta.lastSeq = Math.max(journal.meta.lastSeq, event.seq);
@@ -730,7 +746,7 @@ export function lifecycleJournalLegacyCollection(journalPath = lifecycleJournalP
       const collection = openJournalCollection(journalLocation(journalPath));
       let mirror: { body: unknown; revision: number } | null = null;
       collection.checkpointMirror((rows, revision) => {
-        const stored = storedJournalOf(rows.map(row => decodeStoredRow(collection.filename, row.key, row.value)));
+        const stored = storedJournalOf(rows.filter(row => !row.key.startsWith(PROJECTION_PREFIX)).map(row => decodeStoredRow(collection.filename, row.key, row.value)));
         /* What the Viewer's own reader answers: worktree recovery's demotion
            checkpoint writes the same document over it, byte for byte. */
         mirror = { body: withRecoveries(fileOf(stored)), revision };
