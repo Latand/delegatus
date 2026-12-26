@@ -1,6 +1,6 @@
 import { claudeTierDisplayName } from "@/lib/agent/models";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { effectiveRemaining, gatingWindows } from "@/lib/accounts/migration/quotaPolicy";
+import { effectiveRemaining, gatingWindows, quotaFreshMs, AUTO_BALANCE_FRESH_MS } from "@/lib/accounts/migration/quotaPolicy";
 import type { Flow, FlowBlock } from "@/lib/flows/types";
 import { SESSION_WINDOW_MINUTES, WEEKLY_WINDOW_MINUTES, windowKeyForMinutes } from "@/lib/limitWindows";
 import { hostProviderRetryAt, type ProviderThrottleState } from "@/lib/limitsThrottle";
@@ -19,6 +19,7 @@ export const LIMITS_FRESHNESS_S = 20 * 60;
 export type QuotaReadingSource = LimitWindowSource;
 
 export interface QuotaReading {
+  freshMs?: number;
   limits: EngineLimits | null;
   observedAt: number | null;
   stale: boolean;
@@ -49,6 +50,7 @@ export interface ReconciledQuota {
 }
 
 export interface AccountQuotaLimits {
+  freshMs?: number;
   freshness: "fresh" | "stale";
   session: LimitWindow | null;
   weekly: LimitWindow | null;
@@ -64,6 +66,7 @@ export function quotaReadingFromAccountLimits(limits: AccountQuotaLimits | null 
     limits: { session: limits.session, weekly: limits.weekly, tiers: modelTierWindows(limits), plan: null, capturedAt: observedAt },
     observedAt,
     stale: limits.freshness === "stale",
+    freshMs: limits.freshMs ?? AUTO_BALANCE_FRESH_MS,
     source: "account",
   };
 }
@@ -79,6 +82,7 @@ export function quotaReadingFromEngineLimits(
   return {
     limits,
     observedAt: limits.capturedAt ?? staleSince ?? receivedAt,
+    ...(provenance.source === "live" ? { freshMs: quotaFreshMs(provenance) } : {}),
     stale: provenance.source === "cache" || provenance.source === "unavailable",
     source: provenance.source,
   };
@@ -91,7 +95,10 @@ function reconciledWindow(reading: QuotaReading, key: "session" | "weekly", now:
 function reconciledValue(reading: QuotaReading, value: LimitWindow | null, now: number): ReconciledQuotaWindow | null {
   if (!value) return null;
   const observedAt = value.observedAt ?? reading.observedAt;
-  const aged = observedAt !== null && now - observedAt > LIMITS_FRESHNESS_S;
+  const maxAge = reading.freshMs == null ? LIMITS_FRESHNESS_S
+    : (observedAt === reading.observedAt ? reading.freshMs : Math.min(reading.freshMs, AUTO_BALANCE_FRESH_MS)) / 1000;
+  const aged = observedAt !== null && (now - observedAt > maxAge
+    || reading.freshMs != null && value.resetsAt != null && observedAt <= value.resetsAt && value.resetsAt <= now);
   return { value, observedAt, stale: reading.stale || aged, source: value.source ?? reading.source };
 }
 

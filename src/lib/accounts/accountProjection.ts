@@ -1,6 +1,6 @@
 import { modelTierWindows } from "@/lib/types";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
-import { AUTO_BALANCE_FRESH_MS, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining, quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
+import { quotaFreshMs, codexSignOutConfirmed, codexWindowsAreLive, effectiveRemaining, quotaWindowExpired } from "@/lib/accounts/migration/quotaPolicy";
 
 /**
  * The per-account block `GET /api/accounts` sends for one durable quota
@@ -16,14 +16,14 @@ export function currentObservation(observation: DurableQuotaObservation | undefi
   const authAge = now - Date.parse(observation.authCheckedAt ?? "");
   return Number.isFinite(observedAge) && Number.isFinite(authAge)
     && observedAge >= 0 && authAge >= 0
-    && observedAge <= AUTO_BALANCE_FRESH_MS && authAge <= AUTO_BALANCE_FRESH_MS;
+    && observedAge <= quotaFreshMs(observation.provenance) && authAge <= quotaFreshMs(observation.provenance);
 }
 
 export function currentLiveObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
   return (observation?.provenance.source === "live"
     || ((observation?.engine === "copilot" || observation?.engine === "antigravity") && observation.provenance.source === "transcript"))
     && currentObservation(observation, now)
-    && (observation.engine !== "codex" || codexWindowsAreLive(observation.limits, Date.parse(observation.observedAt), now));
+    && (observation.engine !== "codex" || codexWindowsAreLive(observation.limits, Date.parse(observation.observedAt), now, quotaFreshMs(observation.provenance)));
 }
 
 export function liveFreshObservation(observation: DurableQuotaObservation | undefined, now: number): boolean {
@@ -34,7 +34,7 @@ export function freshQuotaObservation(observation: DurableQuotaObservation | und
   if (!observation || !liveFreshObservation(observation, now)) return false;
   const { limits } = observation;
   return ![limits?.session, limits?.weekly, ...modelTierWindows(limits)]
-    .some(window => quotaWindowExpired(window, now, Date.parse(observation.observedAt)));
+    .some(window => quotaWindowExpired(window, now, Date.parse(observation.observedAt), quotaFreshMs(observation.provenance)));
 }
 
 export type AccountAuthState = "authenticated" | "signed_out" | "unknown" | "error";
@@ -43,6 +43,7 @@ export interface AccountObservationProjection {
   paidCredits?: { balance: string | null; checkedAt: string | null };
   auth: { state: AccountAuthState; method: null; email: null; plan: string | null; checkedAt: string | null };
   limits: {
+    freshMs?: number;
     state: "fresh" | "stale" | "unavailable";
     session: NonNullable<DurableQuotaObservation["limits"]>["session"];
     weekly: NonNullable<DurableQuotaObservation["limits"]>["weekly"];
@@ -65,7 +66,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
   if (observation?.engine === "codex") {
     const authAge = now - Date.parse(observation.authCheckedAt ?? "");
     if (!authPresent) authState = "signed_out";
-    else if (authAge >= 0 && authAge <= AUTO_BALANCE_FRESH_MS && observation.authenticated !== null) {
+    else if (authAge >= 0 && authAge <= quotaFreshMs(observation.provenance) && observation.authenticated !== null) {
       if (observation.authenticated) authState = "authenticated";
       else if (codexSignOutConfirmed(observation)) authState = "signed_out";
       else if (authCurrent) authState = "error";
@@ -79,6 +80,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     engine: observation.engine,
     accountId: observation.accountId,
     authenticated: observation.authenticated,
+    limitReached: observation.limitReached,
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: Date.parse(observation.observedAt),
@@ -99,6 +101,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
       checkedAt: observation?.authCheckedAt ?? null,
     },
     limits: {
+      ...(observation?.provenance.pollMinutes ? { freshMs: quotaFreshMs(observation.provenance) } : {}),
       state: limitsFresh ? "fresh" : observation?.limits ? "stale" : "unavailable",
       session: observation?.limits?.session ?? null,
       weekly: observation?.limits?.weekly ?? null,

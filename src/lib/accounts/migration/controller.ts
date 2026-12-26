@@ -77,7 +77,7 @@ export function recordQuotaAttempt(engine: typeof QUOTA_ENGINES[number], result:
 const deliveryPort = createMigrationDeliveryPort();
 
 type QuotaPort = {
-  tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number): Promise<void | "done" | "deferred">;
+  tick(engine: "claude" | "codex" | "copilot" | "antigravity", remainingMs?: () => number, options?: { periodic: boolean }): Promise<void | "done" | "deferred">;
   unsettledForMs?(): number;
 };
 type QuotaOutcome = PromiseSettledResult<void | "done" | "deferred">;
@@ -93,7 +93,7 @@ const quotaOwners = quotaHost.__llvMigrationQuotaEngineOwners ??= new WeakMap();
 
 /** Per-engine probe ownership survives a cycle deadline. A later cycle can
  * keep healthy engines moving while it reuses the timed-out engine's owner. */
-function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS): QuotaTickOwner {
+function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS, periodic = false): QuotaTickOwner {
   let owners = quotaOwners.get(registry);
   if (!owners) quotaOwners.set(registry, owners = new WeakMap());
   let active = owners.get(quota);
@@ -109,7 +109,7 @@ function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = 
       const started = Date.now();
       const deadline = performance.now() + deadlineMs;
       let timer: ReturnType<typeof setTimeout> | undefined;
-      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine, () => deadline - performance.now())))
+      const work = Promise.resolve().then(() => withViewerOperation("controller.account-quota", () => quota.tick(engine, () => deadline - performance.now(), { periodic })))
         .then((value): QuotaOutcome => ({ status: "fulfilled", value }), (error): QuotaOutcome => {
           console.error("[account migration controller] quota tick failed", { engine, error: safeProviderDiagnostic(error) });
           return { status: "rejected", reason: error };
@@ -551,7 +551,7 @@ export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
   return pollAccountMigrationInventory({ poll: async () => {
     const unsettled = quota.unsettledForMs?.() ?? 0;
     if (unsettled >= QUOTA_STUCK_MS) onStuck(unsettled);
-    else ownedQuotaTick(registry, quota, deadlineMs);
+    else ownedQuotaTick(registry, quota, deadlineMs, true);
   } }, schedule);
 }
 
@@ -560,7 +560,7 @@ export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
  * the process, so the second poll that still finds it ends the worker. */
 export const QUOTA_STUCK_MS = 1.5 * ACCOUNT_MIGRATION_PASS_INTERVAL_MS;
 
-/** The Viewer starts a fresh quota worker, which reads every account again. */
+/** The replacement quota worker resumes from the durable observation clocks. */
 function endStuckQuotaWorker(unsettledMs: number): void {
   console.error("[account migration controller] quota read never settled; restarting the quota worker", { unsettledMs: Math.round(unsettledMs) });
   process.exit(75);

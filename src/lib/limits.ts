@@ -1,6 +1,10 @@
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
 import { runHeadlessClaudeOnce } from "@/lib/agent/claudeHeadless";
 import { readClaudeCredentialsAsync } from "@/lib/accounts/claudeCredentials";
+import { failedQuotaReading, MAX_RATE_LIMIT_BACKOFF_MS, QUOTA_RETRY_MS } from "@/lib/accounts/migration/quotaPolicy";
+import { providerThrottleAdmission } from "./limitsThrottle";
+import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
+import { currentObservation, freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { paidCredits } from "@/lib/accounts/creditGuard";
 import { claudeTierDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import fs from "node:fs";
@@ -43,12 +47,9 @@ const MAX_FILES = 12;
 const MAX_RECENT_SESSION_DAYS = 8;
 const CACHE_MS = 30_000;
 /** One Claude usage read per account per window, whichever path asks first —
-    the footer's poll or the quota controller's minute tick (issue #1849). It is
-    shorter than the controller's 60-second cadence, so each tick still reads
-    unless a footer poll already did inside the window. */
+    the footer's fallback or the quota controller (issue #1849). */
 const CLAUDE_REFRESH_WINDOW_MS = 50_000;
 const FAILURE_COOLDOWN_MS = 60_000;
-const MAX_RATE_LIMIT_BACKOFF_MS = 15 * 60_000;
 const CODEX_INITIALIZE_TIMEOUT_REASON = "app-server-initialize-timeout";
 
 export { providerThrottleRetryAt, PROVIDER_THROTTLE_GRACE_MS } from "./limitsThrottle";
@@ -313,7 +314,8 @@ function resolveRead(read: LimitRead, cached: EngineCacheEntry | null, staleSinc
     : consecutive429s > 0
     ? Math.min(FAILURE_COOLDOWN_MS * (2 ** (consecutive429s - 1)), MAX_RATE_LIMIT_BACKOFF_MS)
     : FAILURE_COOLDOWN_MS;
-  const retryAt = Math.max(now + exponentialMs, read.retryAt ?? 0);
+  const retryAt = Math.max(now + exponentialMs, read.retryAt ?? 0,
+    consecutive429s ? cached?.retryAt ?? 0 : 0);
   // Project from — and fall back to — the last reading that was not itself
   // derived from a rejection, so a projection never becomes the evidence the
   // next poll projects from or the number that outlives it.
@@ -385,6 +387,7 @@ type EngineReadOptions = {
   windowMs?: number;
   /** Skip the fresh-cache and backoff rests: an operator asked for a read now. */
   force?: boolean;
+  responseClock?: () => number;
 };
 
 function resolveEngineRead(engine: EngineName, accountId: string, now: number, clock: () => number, reader: () => Promise<LimitRead>, options: EngineReadOptions = {}): Promise<ResolvedRead> {
@@ -401,7 +404,7 @@ function resolveEngineRead(engine: EngineName, accountId: string, now: number, c
     const latest = lastCache(engine, accountId);
     if (!options.force && cacheIsFresh(latest, now, windowMs)) return cachedRead(latest!);
     const read = await reader();
-    const resolvedAt = clock();
+    const resolvedAt = read.reason === LIMITS_RATE_LIMITED_REASON && options.responseClock ? options.responseClock() : clock();
     const resolved = resolveRead(read, latest, new Date(resolvedAt).toISOString(), resolvedAt);
     logFallbackReasons([[engine, resolved.meta]]);
     remember(engine, accountId, resolved, now);
@@ -429,6 +432,71 @@ function listedAccount<T>(resolve: () => T): T | null {
 
 function noAccountRead(engine: string): Pick<ResolvedRead, "data" | "meta"> {
   return { data: null, meta: { source: "unavailable", reason: `no ${engine} account`, staleSince: null } };
+}
+
+/** A reset or automatic launch can skip the ordinary cache window. Only
+ * an operator can skip a provider wait, including one another process saw. */
+export function claudeProbeDeferred(accountId: string, now: number, row?: DurableQuotaObservation): boolean {
+  return !!(providerThrottleAdmission(row?.provenance, now)
+    || providerThrottleAdmission(lastCache("claude", accountId)?.provenance, now));
+}
+
+/** An admission or footer read can encounter the refusal before the worker.
+ * Attach that wait once to the same admitted sample, even across a restart. */
+async function recordClaudeThrottle(accountId: string, meta: LimitsProvenance, started: number) {
+  const at = Date.parse(meta.throttleAt ?? "");
+  if (meta.reason !== LIMITS_RATE_LIMITED_REASON || !Number.isFinite(at) || at < started) return;
+  const registry = agentRegistry();
+  await registry.deliveryWriteOrBusy({ label: "quota.provider-wait" }, () => {
+    const row = registry.quotaObservations("claude").find(item => item.accountId === accountId);
+    if (!row || Date.parse(row.observedAt) > started || Date.parse(row.authCheckedAt ?? "") > started
+      || (row.failedPollAt ?? 0) >= started || row.provenance.throttleAt === meta.throttleAt) return;
+    registry.recordQuotaObservation(failedQuotaReading(row, at, LIMITS_RATE_LIMITED_REASON, meta));
+  });
+}
+
+/** Admission keeps its short timeout and independent credential validation.
+ * A refusal here earns the same persisted backoff as a footer or worker read. */
+export async function claudeAdmissionRead(accountId: string, reader: () => Promise<LimitRead>): Promise<LimitRead> {
+  const now = Date.now();
+  const row = agentRegistry().quotaObservations("claude").find(item => item.accountId === accountId);
+  if (claudeProbeDeferred(accountId, now, row)) {
+    if (row?.authenticated === false && currentObservation(row, now)) {
+      return { data: null, reason: LIMITS_REAUTH_REQUIRED_REASON, source: "unavailable" };
+    }
+    if (row && freshQuotaObservation(row, now)) return { data: row.limits, reason: null, source: "live" };
+    return { data: null, reason: LIMITS_RATE_LIMITED_REASON, source: "unavailable" };
+  }
+  const read = await reader();
+  const cached = lastCache("claude", accountId);
+  if (read.reason === LIMITS_RATE_LIMITED_REASON || (read.data && cached?.consecutive429s && cached.at <= now)) {
+    const at = Date.now();
+    const resolved = resolveRead(read, cached, new Date(at).toISOString(), at);
+    remember("claude", accountId, resolved, at);
+    await recordClaudeThrottle(accountId, resolved.meta, now);
+  }
+  return read;
+}
+
+/** An open footer must not start another CLI on each browser poll. Prefer a
+ * newer local answer and respect existing provider backoff. With no scheduled
+ * reading (including older installations), retain the ordinary cache path. */
+function scheduledLimits(engine: EngineName, accountId: string, now: number) {
+  const row = agentRegistry().quotaObservations(engine).find(item => item.accountId === accountId);
+  if (!row) return null;
+  const resting = !!providerThrottleAdmission(row.provenance, now)
+    || row.failedPollAt != null && now >= row.failedPollAt && now - row.failedPollAt < QUOTA_RETRY_MS;
+  const at = Date.parse(row.observedAt);
+  const minutes = row.provenance.pollMinutes;
+  const scheduled = minutes === 3 || minutes === 10 || minutes === 30;
+  const fresh = scheduled && freshQuotaObservation(row, now);
+  if (!resting && !fresh && !(scheduled && now >= at && now - at < minutes * 60_000)) return null;
+  const cached = lastCache(engine, accountId);
+  if (cached && (snapshotObservedAt(cached) ?? 0) > at) return cachedRead(cached);
+  const data = row.limits && row.limits.capturedAt == null && Number.isFinite(at)
+    ? { ...row.limits, capturedAt: at / 1000 } : row.limits;
+  return { data, meta: fresh ? row.provenance
+    : { ...row.provenance, source: "cache" as const, staleSince: row.provenance.staleSince ?? row.observedAt } };
 }
 
 /** Claude Code + Codex plan limits, cached briefly so UI polling stays cheap. */
@@ -502,9 +570,12 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
       ? Promise.resolve(noAccountRead("Claude"))
       : claudeAccount.provider
       ? Promise.resolve({ data: null, meta: { source: "unavailable" as const, reason: "provider limits unknown", staleSince: null } })
-      : resolveClaudeRead(claudeAccount, now, clock),
+      : scheduledLimits("claude", claudeAccount.id, now) ?? resolveClaudeRead(claudeAccount, now, clock).then(async read => {
+        await recordClaudeThrottle(claudeAccount.id, read.meta, now);
+        return read;
+      }),
     codexAccount
-      ? resolveEngineRead("codex", codexAccount.id, now, clock, () => readCodexLimits({ account: codexAccount, liveReader: options.codexLiveReader, now: clock }))
+      ? scheduledLimits("codex", codexAccount.id, now) ?? resolveEngineRead("codex", codexAccount.id, now, clock, () => readCodexLimits({ account: codexAccount, liveReader: options.codexLiveReader, now: clock }))
       : Promise.resolve(noAccountRead("Codex")),
   ]);
   return {
@@ -532,10 +603,11 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
 
 /* ------------------------------- Claude ------------------------------- */
 
-function resolveClaudeRead(account: Pick<ClaudeAccount, "id" | "home">, now: number, clock: () => number, force = false): Promise<ResolvedRead> {
+function resolveClaudeRead(account: Pick<ClaudeAccount, "id" | "home">, now: number, clock: () => number,
+  options: { force?: boolean; reset?: boolean; responseClock?: () => number } = {}): Promise<ResolvedRead> {
   return resolveEngineRead("claude", account.id, now, clock,
-    () => fetchClaudeLimits(path.join(account.home, ".credentials.json"), clock),
-    { windowMs: CLAUDE_REFRESH_WINDOW_MS, force });
+    () => fetchClaudeLimits(path.join(account.home, ".credentials.json"), options.responseClock ?? clock),
+    { windowMs: options.reset ? 0 : CLAUDE_REFRESH_WINDOW_MS, force: options.force, responseClock: options.responseClock });
 }
 
 export type ClaudeAccountLimits = {
@@ -554,11 +626,12 @@ export type ClaudeAccountLimits = {
  */
 export async function readClaudeAccountLimits(
   account: Pick<ClaudeAccount, "id" | "home" | "provider">,
-  options: { now?: () => number; force?: boolean } = {},
+  options: { now?: () => number; force?: boolean; reset?: boolean; responseClock?: () => number } = {},
 ): Promise<ClaudeAccountLimits> {
   if (account.provider) return { data: null, provenance: { source: "unavailable", reason: "provider limits unknown", staleSince: null }, observedAt: null };
   const clock = options.now ?? Date.now;
-  const resolved = await resolveClaudeRead(account, clock(), clock, options.force);
+  const now = clock();
+  const resolved = await resolveClaudeRead(account, now, clock, options);
   return { data: resolved.data, provenance: resolved.meta, observedAt: resolved.observedAt };
 }
 

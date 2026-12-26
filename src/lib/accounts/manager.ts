@@ -22,7 +22,7 @@ import { refreshStaleExhaustion, type LiveLimitsDeps } from "./liveLimits";
 import { ClaudeCredentialUnavailableError, selectHealthyClaudeAccount } from "./spawnHealth";
 import { classifySpawnAccountAdmission, type SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { readProviderMessageHealth } from "./claudeProviderHealth";
-import { gatingWindows } from "./migration/quotaPolicy";
+import { gatingWindows, quotaFreshMs } from "./migration/quotaPolicy";
 import type { AccountSelectionSnapshot, DurableQuotaObservation } from "./migration/contracts";
 import { accountQuotaVerdict } from "./headlessSelection";
 
@@ -43,8 +43,8 @@ function claudeSelectionSnapshot(observations: DurableQuotaObservation[], accoun
     thresholdPercent: 100,
     observationAt: observation?.observedAt ?? null,
     authCheckedAt: observation?.authCheckedAt ?? null,
-    observationFresh: !!observation && now >= Date.parse(observation.observedAt) && now - Date.parse(observation.observedAt) <= 300_000,
-    authFresh: authAge >= 0 && authAge <= 300_000,
+    observationFresh: !!observation && now >= Date.parse(observation.observedAt) && now - Date.parse(observation.observedAt) <= quotaFreshMs(observation?.provenance),
+    authFresh: authAge >= 0 && authAge <= quotaFreshMs(observation?.provenance),
     windows,
   };
 }

@@ -717,7 +717,7 @@ test("an aged account quota snapshot renders a visible as-of hint", async () => 
   expect(view.host.querySelector('[data-account-row="acc"]')?.textContent).toContain("As of");
 });
 
-test("a header-opened panel ages quota hints and reset ETAs while it remains mounted", async () => {
+test("a mounted header panel ages quota without a known interval after five minutes and updates reset ETAs", async () => {
   const realSetInterval = globalThis.setInterval;
   const realClearInterval = globalThis.clearInterval;
   let tick: (() => void) | null = null;
@@ -730,7 +730,7 @@ test("a header-opened panel ages quota hints and reset ETAs while it remains mou
   globalThis.clearInterval = () => {};
   try {
     const now = Date.parse("2026-08-15T09:00:00.000Z") / 1000;
-    const observedAt = now - 19 * 60;
+    const observedAt = now - 4 * 60;
     const resetsAt = now + 5_401;
     setSystemTime(new Date(now * 1000));
     view = await mount(state(login({ phase: "authenticated" }), {

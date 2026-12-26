@@ -112,7 +112,7 @@ export function EngineAccountLines({ engine, label, limits: snapshot, host }: {
         const windows = windowsSummary(t, quota, limits);
         const waiting = active && loading;
         const old = [quota.weekly, quota.session, ...quota.tiers].find((window) => window?.stale) ?? null;
-        const age = limits?.capturedAt && now - limits.capturedAt > LIMITS_FRESHNESS_S ? fmtAge(limits.capturedAt) : null;
+        const age = old && limits?.capturedAt && now - limits.capturedAt > LIMITS_FRESHNESS_S ? fmtAge(limits.capturedAt) : null;
         const failed = active ? failure : null;
         const staleReason = [fmtQuotaStaleHint(Boolean(old), old?.observedAt ?? null, locale), age ? t("limits.stale", { stale: age }) : null, failed].filter(Boolean).join(" · ") || null;
         const missing = failed ?? (waiting ? "…" : t("limits.noDataYet"));

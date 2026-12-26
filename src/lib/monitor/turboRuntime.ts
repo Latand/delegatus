@@ -1,3 +1,4 @@
+import { quotaFreshMs } from "@/lib/accounts/migration/quotaPolicy";
 import { codexAccountSpendsCredits } from "@/lib/accounts/creditPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { ENGINE_MODELS } from "@/lib/agent/models";
@@ -26,11 +27,10 @@ import { TurboSweep, type TurboCandidate, type TurboSweepPorts } from "./turboSw
 const CONTINUATION = "Delegatus changed this conversation's speed (Turbo). Continue the task from where you stopped.";
 
 type Observation = ReturnType<ReturnType<typeof agentRegistry>["quotaObservations"]>[number];
-const QUOTA_FRESH_MS = 5 * 60_000;
 
 function staleObservation(observation: Observation): boolean {
   const observedAt = Date.parse(observation.observedAt);
-  return observation.provenance.staleSince != null || !Number.isFinite(observedAt) || observedAt > Date.now() || Date.now() - observedAt > QUOTA_FRESH_MS;
+  return observation.provenance.staleSince != null || !Number.isFinite(observedAt) || observedAt > Date.now() || Date.now() - observedAt > quotaFreshMs(observation.provenance);
 }
 
 /** A missing or stale reading counts as holding credits (§2.2). */

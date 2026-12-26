@@ -749,6 +749,8 @@ export interface EngineLimits {
 /** Origin and freshness are independent for each engine. Reasons are safe for
     display/logging and never contain credential material. */
 export interface LimitsProvenance {
+  /** Cadence of the live account probe that supplied this reading. */
+  pollMinutes?: 3 | 10 | 30;
   source: LimitsSource;
   reason: string | null;
   staleSince: string | null;

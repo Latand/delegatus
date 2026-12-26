@@ -121,6 +121,7 @@ export type AccountLimitWindow = { usedPercent: number; resetsAt: number | null;
 export type AccountTierLimitWindow = AccountLimitWindow & { tier: string; label?: string | null };
 
 export type AccountLimits = {
+  freshMs?: number;
   freshness: "fresh" | "stale";
   session: AccountLimitWindow | null;
   weekly: AccountLimitWindow | null;
@@ -215,7 +216,9 @@ export function parseAccountLimits(raw: unknown): AccountLimits | null {
     });
   if (!session && !weekly && !tiers.length) return null;
   const checkedAt = typeof record.checkedAt === "string" && Number.isFinite(Date.parse(record.checkedAt)) ? record.checkedAt : null;
-  return { freshness, session, weekly, ...(tiers.length ? { tiers } : {}), checkedAt };
+  const freshMs = record.freshMs;
+  return { freshness, session, weekly, ...(tiers.length ? { tiers } : {}), checkedAt,
+    ...(typeof freshMs === "number" && Number.isFinite(freshMs) && freshMs > 0 ? { freshMs } : {}) };
 }
 
 /** A tier window needs a tier name on top of a valid window; anything else is

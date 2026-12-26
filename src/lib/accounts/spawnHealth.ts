@@ -3,7 +3,7 @@ import { accountsCollectionRevision } from "./accountsStore";
 
 import { classifySpawnAccountAdmission, type SpawnAccountAdmission } from "@/lib/agent/accountLiveness";
 import { gatingWindows } from "@/lib/accounts/migration/quotaPolicy";
-import { fetchClaudeLimits } from "@/lib/limits";
+import { claudeAdmissionRead, fetchClaudeLimits } from "@/lib/limits";
 import { LIMITS_REAUTH_REQUIRED_REASON, type EngineLimits } from "@/lib/types";
 
 import { listClaudeAccountsAsync, listSavedClaudeProviderModels, readClaudeProviderToken, UnknownClaudeAccountError, UnsafeClaudeHomeError, type ClaudeAccount } from "./claude";
@@ -148,11 +148,11 @@ export function claudeValidityFromLimitRead(
 }
 
 async function liveValidityProbe(account: ClaudeAccount): Promise<ClaudeValidityProbeResult> {
-  const result = await fetchClaudeLimits(
+  const result = await claudeAdmissionRead(account.id, () => fetchClaudeLimits(
     path.join(account.home, ".credentials.json"),
     Date.now,
     CLAUDE_SPAWN_HEALTH_TIMEOUT_MS,
-  );
+  ));
   return { ...claudeValidityFromLimitRead(result), limitRead: result };
 }
 
