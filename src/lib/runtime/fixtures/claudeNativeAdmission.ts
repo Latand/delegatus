@@ -56,12 +56,15 @@ export async function admissionFixture(directory: string, sessionId: string, now
     expect(check()).toBe(true);
   };
   let ordinal = 100;
-  const finish = async (host: ClaudeStreamBrokerHost, ids: string[], idle = true) => {
+  const finish = async (host: ClaudeStreamBrokerHost, ids: string[], idle = true, subtype = "success") => {
     const inputs = new FileClaudeDeliveryLedger(ledgerDirectory).load(sessionId).filter(row => ids.includes(row.entry.id)).map(row => row.native!.inputUuid);
-    child!.stdin!.write(JSON.stringify({ type: "fixture-result", result: { type: "result", subtype: "success", is_error: false,
+    child!.stdin!.write(JSON.stringify({ type: "fixture-result", result: { type: "result", subtype, is_error: false,
       session_id: sessionId, uuid: nativeUuid(ordinal++), user_message_uuid: inputs.at(-1), user_message_uuids: inputs } }) + "\n");
     await until(() => store.load(sessionId).some(event => event.kind === "turn-ended" && event.turnId === ids[0]));
     if (idle) expect(await host.health()).toMatchObject({ status: "idle", activeTurnRef: null });
   };
-  return { open, wire, store, finish, until, ledgerDirectory };
+  const compact = () => child.stdin!.write(JSON.stringify({ type: "fixture-result", result: {
+    type: "system", subtype: "compact_boundary", session_id: sessionId, uuid: nativeUuid(ordinal++),
+  } }) + "\n");
+  return { open, wire, store, finish, until, ledgerDirectory, compact };
 }

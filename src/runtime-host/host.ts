@@ -5,7 +5,7 @@ import { canonicalNativeQueueProof, type NativeQueueCompactedProof, type NativeQ
 import { DeploymentRevisionRefused } from "@/lib/runtime/canonicalRevision";
 import { isStructuredHostKind, parseRuntimeScope, RUNTIME_RECEIPT_STATUSES, STARTUP_SESSION_VERSION_BATCH, RuntimeIdempotencyConflictError, DeploymentAdmissionClosedError, type RuntimeEvent, type RuntimeEventInput, type RuntimeOperationCommand, type RuntimeOperationReceipt, type RuntimeReceiptStatus, type RuntimeStartupOperationCursor, type RuntimeSocketRequest, type RuntimeSocketResponse, type RuntimeTransitionDetails } from "@/lib/runtime/contracts";
 import { structuredHostsEnabled } from "@/lib/runtime/flags";
-import { consumeRuntimeEvent, RuntimeConsumerDeferredError, type RuntimeConsumerPorts } from "@/lib/runtime/consumers";
+import { runtimeConsumerAction, RuntimeConsumerDeferredError, type RuntimeConsumerPorts } from "@/lib/runtime/consumers";
 
 import { RuntimeJournal, RuntimeJournalAdmissionDeadlineError } from "./journal";
 import type { ViewerDeploymentCoordinator } from "./deployment";
@@ -33,6 +33,8 @@ function turnStartedAt(receipts: readonly RuntimeOperationReceipt[] | undefined,
 }
 
 export class RuntimeHost {
+  private recoveryScheduled = false;
+  private recoveryRequested = false;
   private consumerQueue: Promise<void> = Promise.resolve();
   private readonly consumerFailures = new Map<string, number>();
   /** Events a consumer deferred (a fenced or busy state write), and the one
@@ -50,19 +52,44 @@ export class RuntimeHost {
     private readonly runtimeHostHealth?: () => RuntimeHostReadyEvidence,
     private readonly deferredRetryMs = 5_000,
   ) {
-    if (consumers && journal.isWritable()) journal.registerConsumer("orchestration");
+    if (consumers && journal.isWritable()) journal.registerConsumer("orchestration", () => this.scheduleRecovery());
+  }
+
+  private scheduleRecovery(): void {
+    if (!this.consumers) return;
+    this.recoveryRequested = true;
+    if (this.recoveryScheduled) return;
+    this.recoveryScheduled = true;
+    setImmediate(async () => {
+      this.recoveryRequested = false;
+      await this.recoverConsumersBestEffort();
+      this.recoveryScheduled = false;
+      if (this.recoveryRequested) this.scheduleRecovery();
+    });
   }
 
   async recoverConsumers(): Promise<number> {
     if (!this.consumers) return 0;
+    return this.consumeThrough(this.journal.publishedSeq());
+  }
+
+  // Capture the upper bound before joining the FIFO. An append during a
+  // yield gets its own ordered prefix and never waits on a later effect.
+  private consumeThrough(through: number): Promise<number> {
     return this.runConsumerExclusive(async () => {
       let recovered = 0;
       while (true) {
-        const events = this.journal.unconsumedEvents("orchestration");
+        const events = this.journal.unconsumedEvents("orchestration", 64, through);
         if (events.length === 0) return recovered;
+        const pending: string[] = [];
+        const flush = () => {
+          if (!pending.length) return;
+          this.journal.markConsumerBatch(pending, "orchestration");
+          pending.length = 0;
+        };
         for (const event of events) {
           try {
-            await this.consume(event);
+            await this.consume(event, { pending, flush });
           } catch (error) {
             /* A deferred event stays owed and its retry is scheduled; the
                events after it wait behind it, as they would behind a failure. */
@@ -70,7 +97,10 @@ export class RuntimeHost {
             throw error;
           }
           recovered += 1;
+          if (!pending.length) await new Promise<void>(resolve => setImmediate(resolve));
         }
+        flush();
+        await new Promise<void>(resolve => setImmediate(resolve));
       }
     });
   }
@@ -81,14 +111,10 @@ export class RuntimeHost {
     return run;
   }
 
-  private consumeExclusive(event: RuntimeEvent): Promise<void> {
-    if (!this.consumers) return Promise.resolve();
-    return this.runConsumerExclusive(() => this.consume(event));
-  }
-
-  private async consume(event: RuntimeEvent): Promise<void> {
-    if (!this.consumers || this.journal.consumerCompleted(event.eventId, "orchestration", event.seq)) return;
-    const session = event.scope.type === "session" ? this.journal.sessionState(event.scope.id) : null;
+  private async consume(event: RuntimeEvent, batch?: { pending: string[]; flush(): void }): Promise<void> {
+    // Recovery already read only uncheckpointed rows under the consumer FIFO.
+    if (!this.consumers || (!batch && this.journal.consumerCompleted(event.eventId, "orchestration", event.seq))) return;
+    const session = event.kind === "turn-ended" && event.scope.type === "session" ? this.journal.sessionState(event.scope.id) : null;
     const startedAt = event.kind === "turn-ended" ? turnStartedAt(session?.recentReceipts, event.payload.turnId) : null;
     const consumerEvent = event.kind === "turn-ended" && session
       ? { ...event, payload: {
@@ -97,8 +123,16 @@ export class RuntimeHost {
           ...(startedAt ? { turnStartedAt: startedAt } : {}),
         } }
       : event;
+    const action = runtimeConsumerAction(consumerEvent, this.consumers);
+    if (batch && !action) {
+      batch.pending.push(event.eventId);
+      return;
+    }
+    // Never hold a transaction across a port call or count a batch write
+    // failure against the next effect's quarantine budget.
+    batch?.flush();
     try {
-      for (const projection of await consumeRuntimeEvent(consumerEvent, this.consumers)) {
+      for (const projection of action ? await action() : []) {
         await this.consume(this.journal.append(projection));
       }
       this.consumerFailures.delete(event.eventId);
@@ -214,18 +248,17 @@ export class RuntimeHost {
           try { this.signalFlowPipelineProgress?.(); }
           catch { console.error("[flow pipeline controller] committed terminal wake failed"); }
         }
-        // Enqueue before answering, on the same FIFO as terminal/operation work.
-        // The journal's durable checkpoints still own completion and replay.
-        const consumption = this.consumeExclusive(appended).catch(() => {
-          console.error("[runtime consumer] committed event will retry asynchronously");
-        });
         const durableEnginePublication = request.method === "append"
           && event.effect === undefined && event.operationId === undefined
           && appended.scope.type === "session"
           && isStructuredHostKind(appended.producer.kind)
           && appended.producer.eventKey?.startsWith("engine-host:") === true
           && DURABLE_ENGINE_PUBLICATIONS.has(appended.kind);
-        if (!durableEnginePublication) await consumption;
+        if (durableEnginePublication) this.scheduleRecovery();
+        else if (this.consumers) await this.consumeThrough(appended.seq).catch(() => {
+          console.error("[runtime consumer] committed event will retry asynchronously");
+          this.scheduleDeferredRetry();
+        });
         result = request.method === "operation" && event.operationId
           ? { operationId: event.operationId, state: "accepted", seq: appended.seq, revision: appended.revision }
           : appended;
@@ -244,7 +277,7 @@ export class RuntimeHost {
           }
           result = this.journal.executeOperation(command, { admissionDeadline: deadline });
         } else result = this.journal.executeOperation(command);
-        setImmediate(() => { void this.recoverConsumersBestEffort(); });
+        this.scheduleRecovery();
       } else if (request.method === "operation-status") {
         const currentRetryLeaf = request.params?.currentRetryLeaf;
         if (currentRetryLeaf !== undefined && typeof currentRetryLeaf !== "boolean") {

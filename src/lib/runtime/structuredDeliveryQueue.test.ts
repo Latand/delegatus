@@ -5110,7 +5110,7 @@ for (const enabled of [false, undefined]) test(`seat inbox scope falls back to i
 });
 
 
-test.each(["gone", "unknown", "unreadable", "publishing", "actuated", "actuation-wins", "previously-actuated", "previously-actuated-legacy"] as const)("a proven dead stage fails its journaled follow-up once and late recovery cannot revive it: %s", async mode => {
+test.each(["gone", "window-wait", "window-requeue", "unknown", "unreadable", "publishing", "actuated", "actuation-wins", "previously-actuated", "previously-actuated-legacy"] as const)("a proven dead stage fails its journaled follow-up once and late recovery cannot revive it: %s", async mode => {
   const { isolatedStageRegistry, stageFollowup } = await import("./deadStageDelivery.fixture");
   const { captureProcessIdentity } = await import("@/lib/processIdentity");
   const { procBackend } = await import("@/lib/proc");
@@ -5163,6 +5163,15 @@ test.each(["gone", "unknown", "unreadable", "publishing", "actuated", "actuation
   if (mode === "unreadable") identityRead = spyOn(procBackend, "processIdentity").mockReturnValue(null);
   if (mode === "publishing") registry.upsert({ ...entry, status: "starting", pendingAction: "spawn",
     structuredHost: { ...entry.structuredHost!, process: null } });
+  if (mode === "window-wait" || mode === "window-requeue") {
+    const id = f.held.command.operationId;
+    if (mode === "window-requeue") {
+      journal.transitionOperation(id, "delivering");
+      journal.transitionOperation(id, "queued");
+    }
+    const wait = journal.transitionOperation(id, "queued", { reason: "input-window-full" }, { fromStatuses: ["queued"] });
+    expect(wait.receipt.revision).toBe(mode === "window-wait" ? 2 : 4);
+  }
   if (mode === "actuated") journal.transitionOperation(f.held.command.operationId, "delivering", {
     reason: "delivering-owner:earlier-executor@previous-writer" });
   if (mode === "previously-actuated" || mode === "previously-actuated-legacy") {
@@ -5176,9 +5185,9 @@ test.each(["gone", "unknown", "unreadable", "publishing", "actuated", "actuation
   try {
     await bindStructuredDeliveryQueue([], dependencies);
     const failed = journal.operationResult(f.held.command.operationId)!;
-    if (mode !== "gone") {
+    if (mode !== "gone" && mode !== "window-wait") {
       expect(failed.receipt.status).toBe(mode === "actuated" ? "delivering"
-        : mode === "actuation-wins" || mode === "previously-actuated" || mode === "previously-actuated-legacy" ? "uncertain" : "queued");
+        : mode === "actuation-wins" || mode === "window-requeue" || mode === "previously-actuated" || mode === "previously-actuated-legacy" ? "uncertain" : "queued");
       expect(failed.receipt.reason ?? "").not.toContain("stage host is gone");
       expect(commands).toBe(0);
       if (mode === "actuation-wins") {

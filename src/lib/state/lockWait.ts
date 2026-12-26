@@ -67,7 +67,8 @@ export function stateLockWaitsInFlight(): { callSite: string; ageMs: number; att
 
 function record(wait: Wait, outcome: string, synchronous: boolean): void {
   const durationMs = performance.now() - wait.start;
-  if (outcome !== "waiting") {
+  const step = outcome === "error";
+  if (outcome !== "waiting" && !step) {
     totals.completed++;
     if (outcome === "deferred") totals.deferred++;
     else if (outcome !== "success") totals.refused++;
@@ -76,10 +77,10 @@ function record(wait: Wait, outcome: string, synchronous: boolean): void {
     totals.buckets[durationMs < 5 ? 0 : durationMs < 50 ? 1 : durationMs < 250 ? 2 : durationMs < 1000 ? 3 : 4]!++;
   }
   const revision = performanceProcess.revision ?? process.env.LLV_HOT_STATE_RELEASE_REVISION;
-  recordBlockingWait({ site: "state-write-lock", subject: wait.subject, synchronous,
+  recordBlockingWait({ site: step ? "state-write-step" : "state-write-lock", subject: wait.subject, synchronous,
     durationMs, refused: outcome !== "success" && outcome !== "waiting",
     correlation: currentWaitCorrelation() ?? { label: wait.callSite },
-    stateWait: { callSite: wait.callSite, reason: wait.reason, outcome, attempts: wait.attempts,
+    stateWait: { callSite: wait.callSite, reason: step ? "operation" : wait.reason, outcome, attempts: wait.attempts,
       ...(wait.holder ? { holder: wait.holder } : {}),
       maxSliceMs: wait.maxSliceMs, backoffMs: wait.backoffMs, synchronousSleepMs: wait.synchronousSleepMs ?? 0, release: revision && /^[a-f0-9]{7,40}$/.test(revision) ? revision : null, pid: process.pid, processKind: stateLockProcessKind() },
   });
