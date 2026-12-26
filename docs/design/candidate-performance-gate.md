@@ -158,8 +158,9 @@ The driver, `scripts/candidate-artifact-evidence.ts`, does this in order:
 2. **Measure.** Run the scenario container. The runner samples load every
    second (§4) and reports its own container's CPU time
    (`/sys/fs/cgroup/cpu.stat`) at its start and end.
-3. **Classify.** Apply the load rule and the breach kinds (§4). A spoiled
-   attempt is measured again, at most three attempts in all.
+3. **Classify.** Apply the load rule and the breach kinds (§4). Outside load
+   and missing required readings can each trigger a retry, with at most three
+   initial attempts in all.
 4. **Compare.** Find the base: the nearest of up to 20 first-parent ancestors
    on `main` whose evidence verdict is `pass`, with the same scenario version
    and the same runner class (CPU count, memory rounded to GiB,
@@ -168,7 +169,7 @@ The driver, `scripts/candidate-artifact-evidence.ts`, does this in order:
    comparison unresolved and fails the job for retry.
 5. **Confirm.** When §5 flags a metric, build the base commit's gate image
    once and measure three fresh base/candidate pairs back to back. Retry each
-   spoiled pair once, starting with its base. The comparison with the
+   inconclusive pair once, starting with its base. The comparison with the
    historical ancestor triggers confirmation and contributes no paired vote.
 6. **Publish.** On push and dispatch events, create the
    `candidate-performance-evidence` check run on the measured commit with the
@@ -211,7 +212,7 @@ refuses to publish a larger one; nothing is truncated.
 | `confirmation` | the last complete confirmation pair and its load, or `null`; the reader reconstructs all paired ratios from adjacent clean base and candidate attempts |
 | `comparison` | regressions (metric, class, base, candidate, ratio, increase) and notes |
 | `verdict` | `pass`, `regression`, `failed` (a correctness or sufficiency breach) or `spoiled` (inconclusive after three attempts), with a one-line `detail` |
-| `cpu` | container CPU-seconds per attempt and the runner's whole-machine busy CPU-seconds for the job |
+| `cpu` | container CPU-seconds per attempt and the runner's whole-machine busy CPU-seconds for the job. A runner accounting failure records `runnerSeconds: null` and a named `runnerIssue` in a nonpassing envelope. |
 
 The envelope names no person, account, host name or local path. Logs stay in
 the workflow artifact.
@@ -277,7 +278,7 @@ reason in the right-hand column:
 | The envelope parses, is schema version 1 and is within size | "artifact evidence for `<sha>` is malformed: `<first field>`" |
 | `artifact.revision` and `artifact.image.revisionLabel` equal the revision, and `artifact.tree` equals the revision's tree in the mirror | "artifact evidence names `<revision>`/`<tree>`; the candidate is `<sha>`/`<tree>`" |
 | `scenario.version` is at least this release's minimum | "artifact evidence measured scenario `<n>`; this release accepts `<min>` or later" |
-| The producer recorded a pass, or a timing regression backed by raw measurements and a clean confirmation pair. The completed check and workflow attempt both report the corresponding conclusion. | A failed or spoiled measurement keeps the producer's reason. Inconsistent conclusions or missing evidence refuse deployment. |
+| The producer recorded a pass, or a timing regression backed by raw measurements and a clean confirmation pair. The completed check and workflow attempt both report the corresponding conclusion. | A failed or inconclusive measurement keeps the producer's reason. Inconsistent conclusions or missing evidence refuse deployment. |
 | Recomputed here: `candidatePerformanceEvidence(final.report)` passes, the load rule finds `final` clean, and §5 against the baseline and recorded pairs finds no regression | the recomputed reason; this release's rules win |
 
 The whole list runs at the start of `build-candidate`, before any image is
@@ -362,9 +363,11 @@ Every measured window (a CI attempt, a rehearsal run) samples once a second,
 from inside its container: host CPU from `/proc/stat` (including steal),
 swap-in from `/proc/vmstat`, host pressure from `/proc/pressure/{cpu,memory}`
 when present, and the container's own `cpu.stat` and `memory.pressure` from
-`/sys/fs/cgroup`. `/proc/stat`, `/proc/vmstat` and the container's `cpu.stat`
-are required; a run without them is spoiled as "load not measured". Pressure
-files are optional, so a kernel without them still classifies.
+`/sys/fs/cgroup`. The sampler uses `usage_usec` for container CPU time. If
+it is unavailable, the sampler can sum `user_usec` and `system_usec` from
+`cpu.stat` across the window. An attempt with a missing required reading
+records the field name. An attempt without a load report records a missing
+load summary. Pressure files are optional.
 
 The thresholds live in `CANDIDATE_LOAD_LIMITS` in
 `src/runtime-host/candidateLoadSampler.ts` and are copied into every envelope:
@@ -389,10 +392,11 @@ still read new reports.
 | `deadline` | an activation that did not complete, failed scope requests, refused or discarded projection builds, timeout retirements, a successor that never reported, a target that never moved, workers not re-hosted in time, unanswered pings, runtime timeouts, `SQLITE_BUSY` and failed writes, a board that never drew, unfinished or failed browser requests, views with no answer during writes | refuse | measure again |
 | `measurement` | too few writes, reads, builds, requests, rounds, calls, inputs, views or loop samples, a serving window under 75 s, a missing first build, browser or server-loop reading | refuse | measure again |
 
-A spoiled attempt never passes and is never compared for regressions. After
-three spoiled initial attempts in CI the verdict is `spoiled`. Each confirmation
-pair has one retry if either member is spoiled. Locally, after two
-spoiled pairs, the deployment is refused as retryable (§7).
+An inconclusive attempt is excluded from regression comparisons. When the
+initial attempts or a confirmation pair exhaust their retries, CI records
+`spoiled` for outside load or `missing-load` for missing readings in the
+last attempt. Each confirmation pair has one retry. Locally, after two
+inconclusive pairs, the deployment is refused as retryable (§7).
 
 Examples:
 

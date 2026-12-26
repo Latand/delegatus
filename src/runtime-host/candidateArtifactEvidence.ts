@@ -1,5 +1,8 @@
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
-import { CANDIDATE_LOAD_LIMITS, candidateLoadSignals, type CandidateLoadSummary } from "./candidateLoadSampler";
+import {
+  CANDIDATE_LOAD_LIMITS, assessCandidateLoad, candidateLoadSignals, candidateMissingLoadDetail,
+  type CandidateLoadSummary, type MissingLoadSensor,
+} from "./candidateLoadSampler";
 import {
   CANDIDATE_PERFORMANCE_MIN_SCENARIO_VERSION,
   CANDIDATE_PERFORMANCE_SCENARIO,
@@ -47,6 +50,7 @@ export interface CandidateArtifactAttempt {
   durationMs: number;
   load: CandidateLoadSummary | null;
   spoiled: boolean;
+  missingSensors?: MissingLoadSensor[];
   signals: string[];
   breaches: CandidateBreach[];
   cpu: number | null;
@@ -71,9 +75,11 @@ export interface CandidateArtifactEvidence {
   base: CandidateArtifactBase | null;
   confirmation: CandidateArtifactConfirmation | null;
   comparison: { regressions: CandidateTimingChange[]; notes: CandidateTimingChange[] };
-  verdict: "pass" | "regression" | "failed" | "spoiled";
+  verdict: "pass" | "regression" | "failed" | "spoiled" | "missing-load";
   detail: string;
-  cpu: { containerSeconds: (number | null)[]; runnerSeconds: number };
+  cpu: { containerSeconds: (number | null)[] } & (
+    { runnerSeconds: number; runnerIssue?: never } | { runnerSeconds: null; runnerIssue: string }
+  );
 }
 
 interface CandidateArtifactRefusal {
@@ -95,7 +101,8 @@ export function candidateLoadSummaryValid(value: unknown): value is CandidateLoa
   const partial = fields(value).partial;
   if (partial !== undefined && partial !== false) return false;
   const load = fields(value);
-  return positive(load.hostCpus) && positive(load.samples) && finite(load.durationMs) && Number(load.durationMs) > 0
+  const hostCpusValid = positive(load.hostCpus) || (load.hostCpus === 0 && load.outsideCores === null && load.stealPercent === null);
+  return hostCpusValid && positive(load.samples) && finite(load.durationMs) && Number(load.durationMs) > 0
     && typeof load.preflightTimedOut === "boolean" && loadNumbers.every(key => load[key] === null || finite(load[key]));
 }
 function timingsValid(value: unknown): value is CandidateTimingVector {
@@ -135,10 +142,13 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
   const attempts = evidence.attempts;
   if (!Array.isArray(attempts) || attempts.length === 0 || attempts.length > 3 + CANDIDATE_CONFIRMATION_PAIRS * 4 || attempts.some(value => {
     const item = fields(value);
+    const load = item.load;
+    if (load !== null && !candidateLoadSummaryValid(load)) return true;
     return !["initial", "confirmation-base", "confirmation-candidate"].includes(String(item.phase))
       || typeof item.startedAt !== "string" || !finite(item.durationMs)
-      || (item.load !== null && !candidateLoadSummaryValid(item.load))
       || (item.cpu !== null && !finite(item.cpu)) || typeof item.spoiled !== "boolean"
+      || (item.missingSensors !== undefined && (!Array.isArray(item.missingSensors)
+        || JSON.stringify(item.missingSensors) !== JSON.stringify(assessCandidateLoad(load, "ci").missingSensors)))
       || (item.timings !== null && !timingsValid(item.timings))
       || !Array.isArray(item.signals) || item.signals.some(signal => typeof signal !== "string")
       || !Array.isArray(item.breaches) || item.breaches.length > 20 || item.breaches.some(value => {
@@ -177,13 +187,17 @@ export function parseCandidateArtifactEvidence(text: string): CandidateArtifactE
         && JSON.stringify(attempt.timings) === JSON.stringify(run.timings);
     }))) malformed("confirmation.attempt");
   const cpu = fields(evidence.cpu);
-  if (!finite(cpu.runnerSeconds) || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== attempts.length
+  const runnerCpuValid = cpu.runnerSeconds === null
+    ? evidence.verdict !== "pass" && evidence.verdict !== "regression"
+      && typeof cpu.runnerIssue === "string" && cpu.runnerIssue.trim().length > 0
+    : finite(cpu.runnerSeconds) && cpu.runnerIssue === undefined;
+  if (!runnerCpuValid || !Array.isArray(cpu.containerSeconds) || cpu.containerSeconds.length !== attempts.length
     || cpu.containerSeconds.some(value => value !== null && !finite(value))) malformed("cpu");
   const comparison = fields(evidence.comparison);
   if (!Array.isArray(comparison.regressions) || !Array.isArray(comparison.notes)) malformed("comparison");
   const limits = fields(evidence.loadLimits);
   if (!Object.keys(CANDIDATE_LOAD_LIMITS).every(key => finite(limits[key]))) malformed("loadLimits");
-  if (!["pass", "regression", "failed", "spoiled"].includes(String(evidence.verdict))
+  if (!["pass", "regression", "failed", "spoiled", "missing-load"].includes(String(evidence.verdict))
     || typeof evidence.detail !== "string" || !evidence.detail || /[\r\n]/.test(evidence.detail)) malformed("verdict");
   return parsed as CandidateArtifactEvidence;
 }
@@ -247,7 +261,8 @@ export function candidateArtifactVerdict(
     || JSON.stringify(report.load) !== JSON.stringify(final.load) || report.cpu !== final.load.containerCpuSeconds) {
     return refuse("artifact final measurement disagrees with its scenario or load record");
   }
-  const signals = candidateLoadSignals(final.load, "ci");
+  const { missingSensors, signals } = assessCandidateLoad(final.load, "ci");
+  if (missingSensors.length) return refuse(`artifact measurement inconclusive: ${candidateMissingLoadDetail(missingSensors)}`);
   if (signals.length) return refuse(`artifact measurement was spoiled: ${signals.join(", ")}`);
   if (!evidence.attempts.some(attempt => attempt.phase === "initial" && !attempt.spoiled && attempt.load
     && JSON.stringify(attempt.load) === JSON.stringify(final.load)
