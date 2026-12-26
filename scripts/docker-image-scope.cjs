@@ -14,6 +14,7 @@ const files = new Set([
   "scripts/check-worker-client.mjs",
   "scripts/privacy-known-value-fingerprints.json", "scripts/cloud-checks.replay.fixture.json", "scripts/mac-app/smoke-platform.mjs",
   "scripts/fixtures/usage-metrics/recorded.json", "landing/site/demo/taskIcons.json",
+  "benchmarks/delegatus/pilot-manifest.json", "landing/runtime-tests/authenticator.mjs",
   // Docker copies these root files; Next loads them with NODE_ENV=production.
   ".env", ".env.local", ".env.production", ".env.production.local",
   ".babelrc", ".babelrc.json", ".babelrc.js", ".babelrc.mjs", ".babelrc.cjs",

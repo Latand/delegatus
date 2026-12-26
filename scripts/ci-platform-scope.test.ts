@@ -122,7 +122,7 @@ test("release packaging overrides a documentation-only first-parent merge scope"
     .toEqual({ run: true, reason: "the workflow invocation requires an unconditional build" });
 
   const workflow = fs.readFileSync(path.join(repositoryRoot, ".github/workflows/linux-app.yml"), "utf8");
-  expect(workflow).toContain('--always "${{ inputs.mode == \'release\' }}"');
+  expect(workflow).toContain('--always "${{ github.event_name != \'pull_request\' }}"');
   const parsed = Bun.YAML.parse(workflow) as { jobs: Record<string, { if?: string }> };
   for (const job of ["pack", "build", "smoke"]) {
     expect(parsed.jobs[job]!.if).toContain("needs.scope.outputs.run == 'true'");
