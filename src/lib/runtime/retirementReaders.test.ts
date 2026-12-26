@@ -2,7 +2,8 @@ import { expect, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { AgentRegistry, normalizeRegistry, type RegistryFile } from "@/lib/agent/registry";
+import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { AgentRegistry, conversationLookupFromSnapshot, normalizeRegistry, type RegistryFile } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore, registryStartupSelectionUnchanged } from "@/lib/agent/sqliteRegistryStore";
 import { runStructuredHostRetirementSweep } from "./structuredHostRetirement";
 import { adoptStructuredHostsAtStartup, pipelineStartupMemberships, pipelineStartupMembershipsAsync, startupConversationRows, structuredStartupDeferral } from "./startup";
@@ -1491,8 +1492,14 @@ for (const engine of ["codex", "claude"] as const) for (const prepared of [false
       structuredHost: { ...file.entries["codex:reader-0"]!.structuredHost!, kind: engine === "codex" ? "codex-app-server" as const : "claude-broker" as const,
         process: null, endpoint: "stdio:released" } }));
     const view: RegistryFile = { ...file, entries: Object.fromEntries(rows.map(entry => [`${engine}:${entry.key.sessionId}`, entry])) };
+    // Worker recovery resolves the host's conversation before claiming it.
+    // Keep those reads on the same prepared registry as the admission check.
+    const lookup = conversationLookupFromSnapshot(view);
     let preparations = 0, admissions = 0;
     const registry = {
+      ...lookup,
+      conversationMemberships: (id: ViewerConversationId) =>
+        view.memberships[lookup.canonicalConversationId(id)] ?? [],
       prepareReadOnlySnapshot: async () => { if (++preparations > 1) throw new Error("admission repeated the registry preparation"); return view; },
       structuredHostEntries: () => rows,
       startupHostSnapshot: () => view,
