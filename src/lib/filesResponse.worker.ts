@@ -282,7 +282,7 @@ async function writeCensus(): Promise<void> {
   await fs.promises.rename(`${target}.${process.pid}.tmp`, target);
 }
 
-async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<string, string>> {
+async function seatSource(request: SeatSourceWorkerRequest, id: string): Promise<Record<string, string>> {
   let value: unknown = null;
   if (request.type === "lifecycle") {
     const { refreshLifecycleSources } = await import("@/lib/lifecycle/sourceProjection");
@@ -290,7 +290,10 @@ async function seatSource(request: SeatSourceWorkerRequest): Promise<Record<stri
     const { queryLifecycleEvents } = await import("@/lib/lifecycle/journal");
     const { waitForStateLock } = await import("@/lib/state/lockWait");
     const { read } = request;
-    const journaled = await waitForStateLock("lifecycle.project", () => refreshLifecycleSources(read.deployments));
+    const journaled = await waitForStateLock("lifecycle.project", () => refreshLifecycleSources(read.deployments, {
+      completeLedger: read.completeLedger,
+      diagnostic: lifecycleDiagnostic => reply({ id, lifecycleDiagnostic }),
+    }));
     const page = await waitForStateLock("lifecycle.read", () => read.mode === "digest" ? pollLifecycleDigest(read.request)
       : read.mode === "query" ? queryLifecycleEvents(read.query) : {});
     value = { journaled, ...page };
@@ -418,7 +421,7 @@ async function handle(frame: string): Promise<void> {
     id = envelope.id;
     const request = workerRequest(envelope.request);
     if (!request) throw new Error("files response worker received an invalid request");
-    reply({ id, ok: true, result: await (request.type === "project" ? build(request) : seatSource(request)), rssBytes: residentBytes() });
+    reply({ id, ok: true, result: await (request.type === "project" ? build(request) : seatSource(request, id)), rssBytes: residentBytes() });
     if (request.type === "project") await writeCensus().catch(() => undefined);
   } catch (error) {
     reply({

@@ -8667,7 +8667,7 @@ async function lifecycleEvents(
       maxItems: typeof args.maxItems === "number" ? args.maxItems : undefined,
       acknowledge: args.acknowledge !== false,
     };
-    const result = await dependencies.readLifecycle({ mode, deployments, request });
+    const result = await dependencies.readLifecycle({ mode, deployments, completeLedger: deploymentProjection.error === undefined, request });
     return redactPayload({ mode, ...deploymentEvidence, ...result });
   }
   const query: LifecycleEventQuery = {
@@ -8679,7 +8679,7 @@ async function lifecycleEvents(
     afterSeq: typeof args.afterSeq === "number" ? args.afterSeq : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
   };
-  const page = await dependencies.readLifecycle({ mode, deployments, query });
+  const page = await dependencies.readLifecycle({ mode, deployments, completeLedger: deploymentProjection.error === undefined, query });
   return redactPayload({ mode, ...deploymentEvidence, ...page });
 }
 

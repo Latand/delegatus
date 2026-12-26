@@ -69,7 +69,7 @@ export type FilesResponseWorkerRequest = {
   boardEpoch?: string;
 };
 
-export type LifecycleRead = { deployments: import("@/lib/runtime/contracts").ViewerDeploymentStatus[] } & (
+export type LifecycleRead = { completeLedger?: boolean; deployments: import("@/lib/runtime/contracts").ViewerDeploymentStatus[] } & (
   | { mode: "refresh" }
   | { mode: "query"; query: import("@/lib/lifecycle/journal").LifecycleEventQuery }
   | { mode: "digest"; request: import("@/lib/lifecycle/digest").LifecycleDigestRequest }
@@ -338,6 +338,12 @@ function answer(worker: ResidentWorker, frame: string): void {
   }
   if (!record(parsed) || typeof parsed.id !== "string") {
     retire(worker, "unaddressed answer");
+    return;
+  }
+  // Forward adoption immediately, even when the subsequent page read
+  // fails or the caller has already abandoned its answer.
+  if (typeof parsed.lifecycleDiagnostic === "string" && (worker.pending?.id === parsed.id || worker.abandoned.has(parsed.id))) {
+    console.warn(parsed.lifecycleDiagnostic);
     return;
   }
   if (typeof parsed.rssBytes === "number") worker.rssBytes = parsed.rssBytes;

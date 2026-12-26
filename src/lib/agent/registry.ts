@@ -7790,6 +7790,10 @@ export class AgentRegistry {
       : project(this.readOnlySnapshot());
   }
 
+  retireLifecycleDeliveries(cursor: { identity: string; seq: number }): void {
+    this.sqliteStore?.retireLifecycleDeliveries(cursor);
+  }
+
   /** Stream only changed deliveries out of the pinned registry read. A
    * disappeared hold still needs the indexed owner lookup below. */
   lifecycleDeliveryChanges(previous: { identity: string; seq: number } | undefined, journaled: JournaledDeliveries,
@@ -7797,7 +7801,16 @@ export class AgentRegistry {
     return this.readKeyed(file => {
       const changes = this.sqliteStore && (this.sqliteMode === "read" || this.sqliteMode === "sqlite")
         ? this.sqliteStore.lifecycleDeliveryChanges(previous) : null;
+      const compacted = new Map<string, LifecycleDelivery>();
       if (changes) {
+        const open = new Set(journaled.open.map(row => row.id));
+        for (const { row_key, value_json } of changes.displaced) {
+          // A compacted open hold can have a newer successful retry in
+          // its operation owners. Resolve those below in the same snapshot.
+          const outcome = normalizeHeldDelivery(JSON.parse(value_json));
+          if (open.has(row_key) && !file.heldDeliveries[row_key]) compacted.set(row_key, outcome);
+          else visit(outcome, true);
+        }
         for (const { value_json } of changes.rows) visit(normalizeHeldDelivery(JSON.parse(value_json)), true);
       } else {
         for (const value of Object.values(file.heldDeliveries)) visit(value, false);
@@ -7812,6 +7825,11 @@ export class AgentRegistry {
           { field: "deliveryId", value: id }, { field: "custodyState", value: "terminal" },
         ], DELIVERY_OPERATION_OWNER_TERMINAL_LIMIT).map(key => file.deliveryOperationOwners[key]!);
         const owner = owners.find(item => item.terminalState === "delivered") ?? owners[0];
+        const displaced = compacted.get(id);
+        if (displaced && (!owner || displaced.state === "delivered")) {
+          visit(displaced, true);
+          continue;
+        }
         const at = owner?.settledAt ?? now();
         visit({
           id, conversationId: (owner?.conversationId ?? conversationId) as ViewerConversationId,

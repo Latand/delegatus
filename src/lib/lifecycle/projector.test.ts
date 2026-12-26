@@ -388,3 +388,23 @@ test("explicit snapshots cannot replay a trimmed attempt or settlement on an unr
   expect(project().appended).toBe(1);
   expect(project().appended).toBe(0);
 }, 60_000);
+
+test("frozen transcript progress and the outstanding stall survive journal eviction and restart", async () => {
+  const { appendLifecycleEvents } = await import("./journal");
+  const record = livenessRecord({ conversationId: "conversation_frozen" });
+  expect(refreshLifecycleJournal({ liveness: [record] }, { force: true }).appended).toBe(1);
+  appendLifecycleEvents(Array.from({ length: 10_000 }, (_, i) => ({ key: "live-fill-" + i, type: "stage_started" as const, at: T0 })));
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { refreshLifecycleJournal } from "./src/lib/lifecycle/projector";
+    const record = ${JSON.stringify(record)};
+    console.log(refreshLifecycleJournal({ liveness: [record] }, { now: 12000 }).appended);
+  `], { env: process.env, timeout: 30_000 });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(child.stdout.toString().trim()).toBe("0");
+  const progressed = { ...record, lastRecordAt: "2026-07-26T10:00:00.000Z" };
+  expect(refreshLifecycleJournal({ liveness: [{ ...progressed, lifecycle: "running" }] }, { force: true }).appended).toBe(1);
+  expect(refreshLifecycleJournal({ liveness: [progressed] }, { force: true }).appended).toBe(1);
+  expect(refreshLifecycleJournal({ liveness: [progressed] }, { force: true }).appended).toBe(0);
+  expect(refreshLifecycleJournal({ liveness: [record] }, { force: true }).appended).toBe(0);
+  expect(queryLifecycleEvents({ conversationId: record.conversationId! }).events.map(e => e.type)).toEqual(["agent_resumed", "agent_stalled"]);
+});

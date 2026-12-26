@@ -151,7 +151,29 @@ function installLifecycleDeliveryIndex(db: BunDatabase): void {
   db.exec(`CREATE TABLE IF NOT EXISTS registry_lifecycle_deliveries (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, row_key TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL, pending INTEGER NOT NULL
   )`);
+  // This clock belongs to the data. A backup restored to a new inode
+  // carries both the sequence and its lineage.
+  db.exec(`CREATE TABLE IF NOT EXISTS registry_lifecycle_origin (id INTEGER PRIMARY KEY CHECK(id=1), lineage TEXT NOT NULL);
+    INSERT OR IGNORE INTO registry_lifecycle_origin VALUES(1,hex(randomblob(16)));
+    CREATE TABLE IF NOT EXISTS registry_lifecycle_pending (seq INTEGER PRIMARY KEY, row_key TEXT NOT NULL, value_json TEXT NOT NULL)`);
   const next = deliveryBitSql("NEW");
+  // A retry can overwrite the outcome and retention can remove the whole
+  // reservation. Save only displaced terminal headers, never message bodies.
+  for (const action of ["UPDATE", "DELETE"]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_preserve_${action.toLowerCase()}
+      BEFORE ${action} ON registry_rows WHEN OLD.collection='heldDeliveries'
+        AND ${deliveryBitSql("OLD")} IN (2,4)
+        ${action === "UPDATE" ? "AND " + deliveryBitSql("OLD") + "!=" + next : ""}
+      BEGIN
+        INSERT INTO registry_lifecycle_pending(seq,row_key,value_json)
+          SELECT seq,row_key,json_object('id',row_key,'state',json_extract(OLD.value_json,'$.state'),
+            'conversationId',json_extract(OLD.value_json,'$.conversationId'),'attempts',json_extract(OLD.value_json,'$.attempts'),
+            'createdAt',json_extract(OLD.value_json,'$.createdAt'),'assignedAt',json_extract(OLD.value_json,'$.assignedAt'),
+            'deliveredAt',json_extract(OLD.value_json,'$.deliveredAt'))
+          FROM registry_lifecycle_deliveries WHERE row_key=OLD.row_key AND pending=${deliveryBitSql("OLD")}
+          ON CONFLICT(seq) DO NOTHING;
+      END`);
+  }
   for (const action of ["INSERT", "UPDATE"]) {
     const before = action === "UPDATE" ? deliveryBitSql("OLD") : "0";
     // A requeue never puts a hold after an outcome. A failed delivery
@@ -6713,11 +6735,13 @@ export class SqliteAgentRegistryStore {
   /** Pin the cursor with the values. A later commit has a larger seq,
    * even when it edits an older delivery or the change log was pruned. */
   lifecycleDeliveryChanges(previous?: { identity: string; seq: number }) {
-    const identity = databaseFileIdentity(this.filename);
-    if (!identity || !this.db.inTransaction) throw new Error("missing registry snapshot for lifecycle projection");
+    if (!this.db.inTransaction) throw new Error("missing registry snapshot for lifecycle projection");
+    const identity = this.db.query<{ lineage: string }, []>("SELECT lineage FROM registry_lifecycle_origin WHERE id=1").get()!.lineage;
     const seq = this.db.query<{ seq: number }, []>(
       "SELECT seq FROM sqlite_sequence WHERE name='registry_lifecycle_deliveries'").get()?.seq ?? 0;
     const full = !previous || previous.identity !== identity || previous.seq > seq;
+    const displaced = this.db.query<{ row_key: string; value_json: string }, [number]>(
+      "SELECT row_key,value_json FROM registry_lifecycle_pending WHERE seq>? ORDER BY seq").iterate(full ? 0 : previous.seq);
     const rows = full
       ? this.db.query<{ value_json: string }, []>(
         "SELECT value_json FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order").iterate()
@@ -6725,7 +6749,15 @@ export class SqliteAgentRegistryStore {
         SELECT d.value_json FROM registry_lifecycle_deliveries c
         CROSS JOIN registry_rows d ON d.collection='heldDeliveries' AND d.row_key=c.row_key
         WHERE c.seq>? AND c.pending!=0 AND c.pending=${deliveryBitSql("d")} ORDER BY c.seq`).iterate(previous.seq);
-    return { cursor: { identity, seq }, rows };
+    return { cursor: { identity, seq }, rows, displaced };
+  }
+
+  /** The journal has committed this cut. A crash before cleanup leaves
+   * headers below the cursor, which the next successful read also removes. */
+  retireLifecycleDeliveries({ identity, seq }: { identity: string; seq: number }): void {
+    if (!this.db.query("SELECT 1 FROM registry_lifecycle_pending WHERE seq<=? LIMIT 1").get(seq)) return;
+    this.db.query(`DELETE FROM registry_lifecycle_pending WHERE seq<=?
+      AND (SELECT lineage FROM registry_lifecycle_origin WHERE id=1)=?`).run(seq, identity);
   }
 
   /** One seek per filter value; limit before merging, decoding or sorting.
