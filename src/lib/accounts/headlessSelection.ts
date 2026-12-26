@@ -75,7 +75,7 @@ function exhaustedCapacity(windows: LimitWindow[], nowSeconds: number): Extract<
 }
 
 function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null,
-  paidCredits = false, ranking?: AccountCapacityRanking): Capacity {
+  paidCredits = false, ranking?: AccountCapacityRanking, includedOnly = false): Capacity {
   if (!observation) return { kind: "unknown" };
   const observedAt = Date.parse(observation.observedAt);
   const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
@@ -83,7 +83,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const authFresh = authAge >= 0 && authAge <= FRESH_QUOTA_MS;
   const codex = observation.engine === "codex";
   if (codex && authFresh && codexSignOutConfirmed(observation)) return { kind: "unavailable" };
-  paidCredits = paidCredits || accountHasSpendableCredits(observation.engine, observation.accountId, observation.limits);
+  paidCredits = !includedOnly && (paidCredits || accountHasSpendableCredits(observation.engine, observation.accountId, observation.limits));
   const guarded = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits);
   if (guarded && !paidCredits) return { kind: "exhausted", ...guarded };
   const observationFresh = now >= observedAt && now - observedAt <= FRESH_QUOTA_MS;
@@ -230,13 +230,15 @@ export function selectHeadlessAccount(
   paidCredits?: (accountId: string) => boolean,
   ranking?: AccountCapacityRanking,
   fallbackIds: ReadonlySet<string> = new Set(),
+  /** Guest relay answers count only freshly observed included quota. */
+  requireFreshQuota = false,
 ): HeadlessAccountSelection {
   const byAccount = new Map(observations.map((observation) => [observation.accountId, observation]));
   const excluded = new Set(excludedIds);
   const candidates = accounts
     .filter((account) => account.authPresent)
-    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), ranking) }))
-    .filter((candidate) => candidate.capacity.kind !== "unavailable");
+    .map((account) => ({ account, capacity: capacity(byAccount.get(account.id), now, model, paidCredits?.(account.id), ranking, requireFreshQuota) }))
+    .filter(({ capacity }) => capacity.kind !== "unavailable" && (!requireFreshQuota || capacity.kind !== "unknown"));
   if (!candidates.length) return { kind: "unavailable" };
   if (ranking === "seat") {
     const ranked = candidates.flatMap(({ account, capacity: verdict }) => {

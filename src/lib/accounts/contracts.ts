@@ -141,8 +141,10 @@ export interface AccountManager {
    * a new caller has to answer the question.
    * `unavailableIds` removes ineligible accounts; `excludedIds` only
    * deprioritizes accounts already attempted.
+   * Guest relay answers require fresh included quota and retain an eligible
+   * saved preference within the project's pool.
    */
-  resolveHeadlessSpawn(engine: AccountEngineName, requestedId: string | null, excludedIds: string[], project: string | null, model?: string | null, unavailableIds?: string[]): HeadlessSpawnAvailability;
+  resolveHeadlessSpawn(engine: AccountEngineName, requestedId: string | null, excludedIds: string[], project: string | null, model?: string | null, unavailableIds?: string[], mode?: "guest-relay"): HeadlessSpawnAvailability;
   /** The one seam every project-owned launch resolves its account through. */
   resolveProjectSpawn(engine: AccountEngineName, request: ProjectSpawnRequest): ProjectSpawnResolution;
   resolveTranscriptOwner(engine: AccountEngineName, transcript: string,
