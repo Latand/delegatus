@@ -769,6 +769,7 @@ test("durable retry revokes reconfigure and host recovery across a registry reop
     stageId: "plan", stageOrder: 0, round: 1, parentConversationId: null });
   const rows = loadPipelines(); const attempt = rows[0]!.runs[0]!.attempts[0]!;
   attempt.conversationId = conversation.id; attempt.runtimeSwitches![0]!.from.conversationId = conversation.id;
+  await releaseWorker(attempt.workerGrant!.id, "verified-exit");
   savePipelines(rows);
   const operationId = switchOperationKey(attempt.runtimeSwitches![0]!, "reconfigure");
   expect(registry.claimConversationReconfigure(conversation.id, { operationId, revision: 1, profile: { model: "opus", effort: "high", fast: false } }).kind).toBe("claimed");
@@ -981,6 +982,10 @@ for (const edit of ["model", "effort", "account", "standard", "priority"] as con
       claimEpoch: 1, claimOwner: null, pendingAction: null });
     const conversationId = registry.conversationForPath(transcript)!.id;
     const records = loadPipelines();
+    // Replace the simulated host and its grant with the registry conversation.
+    await releaseWorker(lane.runs[0]!.attempts[0]!.workerGrant!.id, "verified-exit");
+    registry.rememberMembership(conversationId, { kind: "pipeline", containerId: lane.id, role: "architect", slot: "plan:1",
+      stageId: "plan", stageOrder: 0, round: 1, parentConversationId: null });
     Object.assign(records[0]!.runs[0]!.attempts[0]!, { conversationId, agentPath: transcript });
     savePipelines(records);
     h.ports.pathForConversation = () => transcript;
@@ -2341,14 +2346,25 @@ test("a handoff successor report waits for its completed launch receipt", async 
 });
 
 
-test("a stopped unpublished handoff rolls back through its own switch driver", async () => {
+test.each([false, true])("a stopped unpublished handoff rolls back through its own switch driver (resident=%s)", async resident => {
   const h = switchHarness(); h.ports.resolveProjectSpawn = () => ({ kind: "available", account: { accountId: "default" } } as never);
   await requestSwitch(h, { engine: "codex", model: "gpt-6.1-sol", effort: "high" });
   h.ports.spawnAgent = async (_input, reserved) => { await reserved({ launchId: "launch-new", conversationId: "conversation_new", accountId: "default" }); throw new Error("launch acknowledgement unavailable"); };
   await tickPipelines([], h.ports);
   h.ports.spawnReceipt = id => id === "launch-new" ? { launchId: id, conversationId: "conversation_new", sessionId: null, transcript: null, paneId: null, accountId: "default", state: "path-pending", staged: true, error: "structured launch recovery: " + JSON.stringify({ phase: "unpublished", startedAt: h.wallClock(), checks: 3, nextTryAt: h.wallClock(), reason: "first delivery refused", stopped: true }) } : null;
   h.ports.failStageLaunch = () => true;
+  h.ports.stageHostResident = async target => resident && target.conversationId === "conversation_new";
   await tickPipelines([], h.ports);
+  const owner = "lane:" + loadPipelines()[0]!.id;
+  const grants = () => activeWorkers().filter(worker => worker.owner === owner).map(worker => worker.conversation);
+  if (resident) {
+    expect(h.continuations).toHaveLength(0);
+    expect(grants()).toEqual(["conversation_new"]);
+    h.ports.stageHostResident = async () => false;
+    h.advance(5001);
+    await tickPipelines([], h.ports);
+  }
+  expect(grants()).toEqual([STAGE_CONVERSATION]);
   expect(loadPipelines()[0]!.state).toBe("running");
   expect(h.continuations).toHaveLength(1);
   const attempt = loadPipelines()[0]!.runs[0]!.attempts[0]!;
@@ -2662,6 +2678,10 @@ for (const engine of ["codex", "claude"] as const) for (const scenario of ["succ
       turn: { state: "idle", source: "empty", terminalAt: null }, observedAt: h.ports.now() }]);
     const conversationId = registry.conversationForPath(transcript)!.id;
     const rows = loadPipelines();
+    // Replace the simulated host and its grant with the registry conversation.
+    await releaseWorker(lane.runs[0]!.attempts[0]!.workerGrant!.id, "verified-exit");
+    registry.rememberMembership(conversationId, { kind: "pipeline", containerId: lane.id, role: "architect", slot: "plan:1",
+      stageId: "plan", stageOrder: 0, round: 1, parentConversationId: null });
     Object.assign(rows[0]!.runs[0]!.attempts[0]!, { conversationId, agentPath: transcript });
     savePipelines(rows);
     h.ports.pathForConversation = () => registry.conversation(conversationId)!.generations.at(-1)!.path;

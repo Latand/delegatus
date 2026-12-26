@@ -12037,6 +12037,21 @@ export async function drainRuntimeSwitches(ports: PipelinePorts): Promise<boolea
       };
       const admitSwitchDispatch = async () => {
         await dispatchCheckpoint();
+        // A rollback has already restored the source identity on the attempt.
+        // Only the failed handoff's own exit can retire its reservation.
+        const launch = record.rollback && record.mode === "handoff" ? record.launch : undefined;
+        const grant = attempt.workerGrant && activeWorker(attempt.workerGrant.id);
+        if (grant && launch?.launchId && launch.conversationId && grant.owner === "lane:" + pipeline.id
+          && grant.binding === launch.launchId && grant.conversation === launch.conversationId) {
+          await releaseExitedStage(stage.id, { ...attempt, launchId: launch.launchId,
+            conversationId: launch.conversationId, agentPath: null, paneId: null }, ports);
+        }
+        // A parked switch can also have released its slot before a late report.
+        if (!attempt.workerGrant || !activeWorker(attempt.workerGrant.id)) {
+          if (!await admitStageWorker(pipeline, stage, attempt, ports, checkpoint, "local", { recovery: true }))
+            throw new RuntimeSwitchSuperseded();
+          await dispatchCheckpoint();
+        }
         if (!await admitStageWorker(pipeline, stage, attempt, ports, checkpoint, "local", {
           recovery: true, dispatch: true, conversation: attempt.conversationId ?? undefined,
         })) throw new RuntimeSwitchSuperseded();
