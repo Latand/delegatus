@@ -2100,7 +2100,18 @@ test("a checkout killed at its bound is finished by the retry instead of parking
     (await git(repo, "config", "filter.slow.smudge", "cat"));
     (await git(repo, "config", "filter.slow.clean", "cat"));
     advance(5_000);
-    await tickPipelines([], h.ports);
+    // This recovery requires the controller's full PID view. The runner may
+    // have a private namespace, whose refusal is covered in engine.indexLock.
+    const readlink = fs.readlinkSync;
+    try {
+      fs.readlinkSync = new Proxy(readlink, {
+        apply(target, receiver, args) {
+          if (args[0] === "/proc/self/ns/pid") return "pid:[4026531836]";
+          return Reflect.apply(target, receiver, args);
+        },
+      });
+      await tickPipelines([], h.ports);
+    } finally { fs.readlinkSync = readlink; }
     expect(loadPipelines()[0]).toMatchObject({ state: "running", baseRef: base, stateDetail: null });
     expect(fs.readFileSync(path.join(lane.worktreeDir, "tracked.txt"), "utf8")).toBe("complete file\n");
     expect(fs.readFileSync(path.join(lane.worktreeDir, "keep.txt"), "utf8")).toBe("untracked work survives\n");
