@@ -2,9 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { statePath } from "@/lib/configDir";
-import { attemptTempJournalPath, readAttemptTempTrash } from "@/lib/tempSweep";
+import { attemptTempJournalPath, readAttemptTempTrash, retireEmptyAttemptJournal } from "@/lib/tempSweep";
 import { writeJsonDurably } from "@/lib/state/durableJson";
-import { processIdentityProvenDead, type ProcessIdentity } from "@/lib/processIdentity";
+import { processIdentityProvenDead, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 
 type Claim = { directories: string[]; revision: string; owner: ProcessIdentity };
 
@@ -46,16 +46,25 @@ export function hasAttemptRetirementClaim(pipelineId: string) {
   return fs.existsSync(claimPath(pipelineId));
 }
 
+function pendingJournal(directory: string) {
+  return !!fs.lstatSync(attemptTempJournalPath(directory), { throwIfNoEntry: false });
+}
+
+function ownerProvenDead(owner: ProcessIdentity) {
+  return owner && Number.isSafeInteger(owner.pid) && owner.pid > 0
+    && (owner.startIdentity === null || typeof owner.startIdentity === "string" && owner.startIdentity.length > 0)
+    && processIdentityProvenDead(owner);
+}
+
 /** Called by every pipeline writer under its existing state lease. Claim
  * admission uses that same lease, but no lease survives content removal. */
 export function assertPipelineNotRetiring(pipelineId: string, revision: () => string) {
   const file = claimPath(pipelineId);
   if (!fs.existsSync(file)) return;
   const claim = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
-  // A crash after forgetting the ledger row has no candidate left to visit.
-  // With no journal and a proven-dead owner, no removal can still dispatch.
-  if (claim.owner && processIdentityProvenDead(claim.owner)
-    && !claim.directories.some(directory => fs.existsSync(attemptTempJournalPath(directory)))) {
+  // The ledger may already have forgotten this root. Recover the gap
+  // between the remover's last unlink and cancellation of its intent.
+  if (ownerProvenDead(claim.owner) && claim.directories.every(directory => retireEmptyAttemptJournal(directory))) {
     fs.unlinkSync(file); return;
   }
   if (claim.revision !== revision()) throw new Error("pipeline attempt retirement pending; retry after recovery");
@@ -69,12 +78,15 @@ export function admitAttemptRetirement(pipelineId: string, directory: string, re
   let directories: string[] = [];
   if (fs.existsSync(file)) {
     const prior = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
-    directories = prior.directories.filter(item => fs.existsSync(attemptTempJournalPath(item)));
+    // A replay cannot acquire an unsettled claim from another process.
+    if (!ownerProvenDead(prior.owner) && !(prior.owner && owner.startIdentity && sameRecordedProcessIdentity(owner, prior.owner)))
+      throw new Error("pipeline attempt retirement pending; retry after recovery");
+    directories = prior.directories.filter(pendingJournal);
   }
   directories = [...new Set([...directories, directory])];
   writeJsonDurably(file, { directories, revision, owner });
   return () => {
-    directories = directories.filter(item => fs.existsSync(attemptTempJournalPath(item)));
+    directories = directories.filter(pendingJournal);
     if (directories.length) writeJsonDurably(file, { directories, revision, owner });
     else fs.unlinkSync(file);
   };

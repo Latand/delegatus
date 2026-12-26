@@ -593,6 +593,7 @@ export function resetAutoMergeForTests(): void {
   draftReadBackoff().clear();
   admissionReasons.clear();
   laneReasons.clear();
+  laneFailures.clear();
   scheduleHost.__llvAutoMergeRunning = null;
   scheduleHost.__llvPostMergeRunning = null;
   scheduleHost.__llvAutoMergeStartedAt = undefined;
@@ -833,7 +834,7 @@ function canReconcileDraft(pipeline: Pipeline, owners: ReturnType<typeof indexMe
 // reconcile; a new PR, delivery epoch or published head starts it afresh.
 // Memory-only: a restart costs each failing lane one early read.
 const draftHost = globalThis as typeof globalThis & {
-  __llvDraftReadBackoff?: Map<string, { target: string; failures: number; until: number }>;
+  __llvDraftReadBackoff?: Map<string, { target: string; failures: number; until: number; reason?: string }>;
 };
 const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
 
@@ -848,7 +849,7 @@ const draftReadBackoff = () => (draftHost.__llvDraftReadBackoff ??= new Map());
  * required-check policy is read once per repository and base in a pass, and
  * a lane whose read failed is skipped until its backoff ends. */
 async function reconcileDraftReadiness(
-  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds>, ports: AutoMergePorts,
+  pipelines: readonly Pipeline[], owners: ReturnType<typeof indexMergeSuccessors>, heldBy: ReturnType<typeof indexMergeHolds>, ports: AutoMergePorts, visit: VisitLane,
 ): Promise<void> {
   // A failed read is not shared: one transient error must not reach the
   // other lanes of the repository in this pass.
@@ -856,21 +857,22 @@ async function reconcileDraftReadiness(
   const backoff = draftReadBackoff();
   const visited = new Set<string>();
   const snapshot = mergerSnapshot(ports);
-  for (const observed of pipelines) {
-    if (!canReconcileDraft(observed, owners, heldBy)) continue;
+  for (const observed of pipelines) await visit(observed, async () => {
+    if (!canReconcileDraft(observed, owners, heldBy)) return;
     const linked = ports.pullRequestOf(observed);
-    if (!linked?.repository || linked.number !== observed.delivery?.target.pr) continue;
+    if (!linked?.repository || linked.number !== observed.delivery?.target.pr) return;
     const { number, repository } = linked;
     const expected = observed.publishedCommit;
     const merge = observed.merge;
     if (ports.cachedState(repository, number) === "merged" || (merge?.state === "merged" && !merge.gitOnly
-      && merge.repository === repository && merge.prNumber === number)) continue;
-    if (mergerHoldReason(snapshot, observed, number)) continue;
+      && merge.repository === repository && merge.prNumber === number)) return;
+    if (mergerHoldReason(snapshot, observed, number)) return;
     visited.add(observed.id);
     const target = `${repository}#${number}@${observed.delivery?.epoch}:${observed.baseBranch}:${expected}`;
     const paused = backoff.get(observed.id);
-    if (paused?.target === target && ports.now() < paused.until) continue;
+    if (paused?.target === target && ports.now() < paused.until) return;
     let failed = false;
+    let failureReason: string | undefined;
     const currentOwner = () => {
       const rows = ports.loadPipelines();
       const live = rows.find(pipeline => pipeline.id === observed.id);
@@ -914,28 +916,28 @@ async function reconcileDraftReadiness(
         currentPolicy = await readPolicy();
       }
       const live = currentOwner();
-      if (!live) continue;
-      if (readiness.view.state !== "OPEN") continue;
+      if (!live) return;
+      if (readiness.view.state !== "OPEN") return;
       const targetMatches = /^[0-9a-f]{40}$/i.test(expected ?? "")
         && readiness.view.headRefOid === expected && readiness.view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === readiness.baseTip);
       if (!readiness.view.isDraft) {
         // A person (or an earlier pass) readied it; the merge step judges it.
         await reconcileDraftStop(live, expected, ports, null);
-        continue;
+        return;
       }
       const reason = targetMatches && publishedHeadAccepted(live)
         ? draftCheckStop(readiness.view, currentPolicy?.contexts ?? null, unknownRequirements(currentPolicy, observed.baseBranch))
         : MERGE_REASONS.draft;
       if (reason !== null) {
         await reconcileDraftStop(live, expected, ports, reason);
-        continue;
+        return;
       }
 
       await setDraft(false, live.lastPassedCommit);
       const after = await readMergeReadiness(repository, number, ports.run);
       const latest = currentOwner();
-      if (!latest) continue;
+      if (!latest) return;
       const stillReady = after.view.state === "OPEN" && after.view.headRefOid === expected
         && after.view.baseRefName === observed.baseBranch
         && (!currentPolicy?.baseTip || currentPolicy.baseTip === after.baseTip)
@@ -950,16 +952,20 @@ async function reconcileDraftReadiness(
         await reconcileDraftStop(latest, expected, ports, null);
       }
     } catch (error) {
+      // Draft polling has its own retry clock. A failed read here must
+      // still allow admission and the independent merge poll for this lane.
       failed = true;
-      ports.log?.(`[auto merge] PR #${number} draft readiness could not be verified`, error);
+      failureReason = laneFailureReason(error);
+      if (paused?.target !== target || paused.reason !== failureReason)
+        ports.log?.(`[auto merge] ${observed.id}: draft readiness failed for PR #${number}: ${failureReason}`);
     } finally {
       if (!failed) backoff.delete(observed.id);
       else {
         const failures = (paused?.target === target ? paused.failures : 0) + 1;
-        backoff.set(observed.id, { target, failures, until: ports.now() + githubReadBackoff(failures) });
+        backoff.set(observed.id, { target, failures, reason: failureReason, until: ports.now() + githubReadBackoff(failures) });
       }
     }
-  }
+  });
   for (const id of backoff.keys()) if (!visited.has(id)) backoff.delete(id);
 }
 
@@ -2327,8 +2333,20 @@ function notAdmitted(ports: AutoMergePorts, id: string, reason: string): void {
 
 // One bounded reason per retained completed lane with a merge record; evicted
 // when the lane leaves that collection. Shared by recreated scheduler ports.
-const laneHost = globalThis as typeof globalThis & { __llvAutoMergeLaneReasons?: Map<string, string> };
+const laneHost = globalThis as typeof globalThis & { __llvAutoMergeLaneReasons?: Map<string, string>; __llvAutoMergeLaneFailures?: Map<string, string> };
 const laneReasons = laneHost.__llvAutoMergeLaneReasons ??= new Map<string, string>();
+// Keep failures separate from status messages. A blocked status can be
+// observed on every pass before the very same write fails.
+const laneFailures = laneHost.__llvAutoMergeLaneFailures ??= new Map<string, string>();
+type VisitLane = (lane: Pipeline, work: () => Promise<unknown>) => Promise<void>;
+
+function laneFailureReason(error: unknown): string {
+  try {
+    const message = error instanceof Error ? error.message || error.name : String(error);
+    return message.replace(/[\r\n]+/g, " ").slice(0, 400);
+  } catch { return "unreadable lane error"; }
+}
+
 function laneStatus(ports: AutoMergePorts, id: string, reason: string): void {
   const bounded = reason.replace(/[\r\n]+/g, " ").slice(0, 400);
   if (laneReasons.get(id) === bounded) return;
@@ -2369,7 +2387,7 @@ function updateWaitOwner(merge: PipelineMerge): string | undefined {
 
 /** A wait label cannot outlive the update owner it describes. No forge read
  * or check-clock change is needed to retire that local dependency. */
-async function clearRetiredUpdateWaits(ports: AutoMergePorts, repository: string, rows: readonly Pipeline[], byId: ReadonlyMap<string, Pipeline>): Promise<void> {
+async function clearRetiredUpdateWaits(ports: AutoMergePorts, repository: string, rows: readonly Pipeline[], byId: ReadonlyMap<string, Pipeline>, visit: VisitLane): Promise<void> {
   for await (const candidate of mergeRows(rows)) {
     const row = byId.get(candidate.id) ?? candidate;
     const merge = row.merge;
@@ -2378,7 +2396,7 @@ async function clearRetiredUpdateWaits(ports: AutoMergePorts, repository: string
     if (!ownerId) continue;
     const owner = byId.get(ownerId);
     if (owner?.merge?.repository === repository && holdsBaseUpdate(owner, ports.now())) continue;
-    await commit(ports, row, live => { live.reason = null; });
+    await visit(row, () => commit(ports, row, live => { live.reason = null; }));
   }
 }
 
@@ -2407,8 +2425,20 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     : performanceSpans.sync("forge.auto-merge.read", ports.loadPipelines);
   const deliveryOwners = indexMergeSuccessors(pipelines, true);
   const heldBy = indexMergeHolds(pipelines, ports.pullRequestOf);
-  await reconcileDraftReadiness(pipelines, deliveryOwners, heldBy, ports);
-  await sweepDeferredPullRequestRefreshes(pipelines, ports, now);
+  const failed = new Set<string>();
+  const visit: VisitLane = async ({ id }, work) => {
+    if (failed.has(id)) return;
+    try { await work(); }
+    catch (error) {
+      failed.add(id);
+      const reason = laneFailureReason(error);
+      if (laneFailures.get(id) === reason) return;
+      laneFailures.set(id, reason);
+      ports.log?.(`[auto merge] ${id}: lane failed: ${reason}`);
+    }
+  };
+  await reconcileDraftReadiness(pipelines, deliveryOwners, heldBy, ports, visit);
+  await sweepDeferredPullRequestRefreshes(pipelines, ports, now, visit);
   const pending = new Set<string>();
   const retained = new Set<string>();
   // Keep at most eight due receipts. Persisted due times rotate older work to
@@ -2443,10 +2473,10 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     closedReads.sort((a, b) => a.due - b.due || a.pipeline.id.localeCompare(b.pipeline.id));
     if (closedReads.length > MERGE_BACKLOG_READS_PER_SWEEP) closedReads.pop();
   };
-  for (const { pipeline } of receipts) await stepLane(pipeline, ports, false);
-  for await (const pipeline of mergeRows(pipelines)) {
+  for (const { pipeline } of receipts) await visit(pipeline, () => stepLane(pipeline, ports, false));
+  const reconcile = async (pipeline: Pipeline) => {
     // Custody survives lane closure and visibility changes; this path only reads.
-    if (pipeline.merge?.effectUncertain || heldBy(pipeline)) continue;
+    if (pipeline.merge?.effectUncertain || heldBy(pipeline)) return;
     const { completed, hidden } = performanceSpans.sync("forge.auto-merge.admit", () => ({
       completed: pipeline.state === "completed", hidden: Boolean(pipeline.hiddenAt),
     }), 1);
@@ -2457,13 +2487,13 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         const reason = mergeWithdrawalReason(live, indexMergeSuccessors(ports.loadPipelines(), true));
         return reason ? withdrawPipelineMerge(live, reason, iso(ports.now())) : false;
       });
-      continue;
+      return;
     }
-    if (!completed) continue;
+    if (!completed) return;
     if (hidden) {
       if (!pipeline.merge) notAdmitted(ports, pipeline.id, "lane is hidden");
       else laneStatus(ports, pipeline.id, mergeStatus(pipeline.merge, true));
-      if (!pipeline.merge?.refresh?.pipelineId) continue;
+      if (!pipeline.merge?.refresh?.pipelineId) return;
     }
     const setting = ports.setting(pipeline.project);
     const merge = pipeline.merge;
@@ -2480,33 +2510,33 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         delete live.merge;
         return true;
       });
-      continue;
+      return;
     }
     if (!merge) {
       const admission = mergeAdmission(pipeline, now, ports);
       if ("reason" in admission) {
         notAdmitted(ports, pipeline.id, admission.reason);
-        continue;
+        return;
       }
       let reason = "lane was missing or unavailable at admission";
-      try {
-        const admitted = await ports.mutate(pipeline.id, (live) => {
-          const current = mergeAdmission(live, ports.now(), ports);
-          if ("reason" in current) { reason = current.reason; return false; }
-          live.merge = current.merge;
-          if (live.merge.reason) ports.log?.(`[auto merge] ${pipeline.id}: admission blocked: ${live.merge.reason}`);
-          return true;
-        });
-        if (!admitted) notAdmitted(ports, pipeline.id, reason);
-        else admissionReasons.delete(pipeline.id);
-      } catch (error) {
-        ports.log?.(`[auto merge] ${pipeline.id}: admission failed; will retry next sweep`, error);
+      let blocked: string | null = null;
+      const admitted = await ports.mutate(pipeline.id, (live) => {
+        const current = mergeAdmission(live, ports.now(), ports);
+        if ("reason" in current) { reason = current.reason; return false; }
+        live.merge = current.merge;
+        blocked = live.merge.reason;
+        return true;
+      });
+      if (!admitted) notAdmitted(ports, pipeline.id, reason);
+      else {
+        admissionReasons.delete(pipeline.id);
+        if (blocked) ports.log?.(`[auto merge] ${pipeline.id}: admission blocked: ${blocked}`);
       }
-      continue;
+      return;
     }
     if ((PIPELINE_MERGE_LIVE_STATES.has(merge.state) || merge.state === "refreshing") && merge.state !== "merging" && !setting.enabled) {
       await commit(ports, pipeline, (live) => { live.state = "cancelled"; live.reason = MERGE_REASONS.settingOff; live.nextReadAt = null; });
-      continue;
+      return;
     }
     // Only retirement by this reserved refresh may reopen a cancelled parent.
     if (merge.state !== "merged"
@@ -2582,15 +2612,15 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
           await commit(ports, pipeline, (live) => block(live, reason, now));
         }
       }
-      continue;
+      return;
     }
-    if (hidden) continue;
+    if (hidden) return;
     const pr = merge.prNumber === null ? ports.pullRequestOf(pipeline) : { repository: merge.repository, number: merge.prNumber };
     const cached = pr ? ports.cachedState(pr.repository, pr.number) : null;
     if ((merge.state === "blocked" || merge.state === "cancelled") && pr && cached !== "merged"
       && (merge.reason === MERGE_REASONS.closed || cached === "closed")) {
       scheduleClosedRead(pipeline, pr, false);
-      continue;
+      return;
     }
     if ((merge.state === "blocked" || merge.state === "cancelled") && pr && cached === "merged") {
       await commit(ports, pipeline, (live) => {
@@ -2603,8 +2633,9 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         live.mergedAt = iso(now);
       });
     }
-  }
-  for (const { pipeline, pr, stop } of closedReads) await reconcileBatchLanding(pipeline, pr, ports, stop);
+  };
+  for await (const pipeline of mergeRows(pipelines)) await visit(pipeline, () => reconcile(pipeline));
+  for (const { pipeline, pr, stop } of closedReads) await visit(pipeline, () => reconcileBatchLanding(pipeline, pr, ports, stop));
   // A refresh and all its successors occupy the original PR's queue slot.
   // Keep the original completion order even when its current carrier is newer.
   const rows = ports.selectPipelines ? await ports.selectPipelines("queue")
@@ -2639,8 +2670,8 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
   type QueueEntry = { pipeline: Pipeline; refreshLane: boolean };
   const queuedHold = indexMergeHolds(rows, ports.pullRequestOf);
   const queues = new Map<string, Map<string, QueueEntry>>();
-  for await (const pipeline of mergeRows(rows)) {
-    if ((pipeline.merge?.state !== "merging" && queuedHold(pipeline)) || await retainRefreshReviewStop(pipeline, ports)) continue;
+  for await (const pipeline of mergeRows(rows)) await visit(pipeline, async () => {
+    if ((pipeline.merge?.state !== "merging" && queuedHold(pipeline)) || await retainRefreshReviewStop(pipeline, ports)) return;
     performanceSpans.sync("forge.auto-merge.queue", () => {
       const merge = pipeline.merge;
       if (merge?.effectUncertain) return;
@@ -2661,7 +2692,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         queue.set(key, { pipeline, refreshLane });
       }
     }, 1);
-  }
+  });
   const limit = refreshLimit(ports);
   const snapshot = mergerSnapshot(ports);
   let firstReads = 0;
@@ -2687,7 +2718,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
       }
       if (pipeline.merge!.refresh?.pipelineId) continue;
       const hold = mergerHoldReason(snapshot, pipeline);
-      if (hold) await retainMergerHold(ports, pipeline, hold);
+      if (hold) await visit(pipeline, () => retainMergerHold(ports, pipeline, hold));
       else candidates.push(entry);
     }
     const dueNow = ({ pipeline }: QueueEntry) => {
@@ -2738,7 +2769,7 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
     const queueReason = refreshOutstanding || !first ? "waiting for merge readiness poll"
       : `queued behind ${firstPr == null ? `pipeline ${first.id}` : `PR #${firstPr} (pipeline ${first.id})`}`;
     for await (const { pipeline } of mergeRows(candidates.filter(entry => !selected.includes(entry) && !slotReads.includes(entry)))) {
-      if (!pipeline.hiddenAt) await retainQueueReason(ports, pipeline, queueReason, heldReason);
+      if (!pipeline.hiddenAt) await visit(pipeline, () => retainQueueReason(ports, pipeline, queueReason, heldReason));
     }
     // Creation may commit before its answer is lost. Repair that exact link
     // even when the recovered child already owns the last refresh slot.
@@ -2747,25 +2778,25 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
       const reservation = parent?.merge?.refresh;
       if (parent?.state === "completed" && parent.merge?.state === "refreshing" && reservation && !reservation.pipelineId
         && reservation.base === pipeline.refreshOf!.base && pipeline.creationRequest?.key === reservation.key
-        && pipeline.creationRequest.digest === reservation.digest) await startRefresh(parent, ports);
+        && pipeline.creationRequest.digest === reservation.digest) await visit(parent, () => startRefresh(parent, ports));
     }
     let merged = false, yielded = false;
-    for (const [position, { pipeline: head }] of [...slotReads, ...selected].entries()) {
+    for (const [position, { pipeline: head }] of [...slotReads, ...selected].entries()) await visit(head, async () => {
       // A slot read takes no ordinary turn: the first selected lane may still act.
       const index = Math.max(0, position - slotReads.length);
       const capacity = () => refreshCapacityReason(ports, repository);
       if (head.merge!.state === "refreshing") {
         await startRefresh(head, ports);
-        continue;
+        return;
       }
       const due = performanceSpans.sync("forge.auto-merge.queue", () => Date.parse(head.merge!.nextReadAt ?? ""), 1);
       if (Number.isFinite(due) && due > now && (head.merge!.readFailures || head.merge!.state === "merging" || !mergeWaitExpired(head.merge!, now))) {
         if (index > 0 && !head.hiddenAt) await retainQueueReason(ports, head, queueReason);
         if (!head.hiddenAt) laneStatus(ports, head.id, mergeStatus(head.merge!));
-        continue;
+        return;
       }
       if (head.merge!.state === "queued" && !head.merge!.readAt && head.merge!.prNumber !== null) {
-        if (firstReads >= MERGE_BACKLOG_READS_PER_SWEEP) continue;
+        if (firstReads >= MERGE_BACKLOG_READS_PER_SWEEP) return;
         firstReads++;
       }
       try {
@@ -2778,14 +2809,17 @@ export async function sweepAutoMerge(ports: AutoMergePorts): Promise<void> {
         yielded = Boolean(progress && (progress.readFailures || progress.state === "blocked" || updateWaitOwner(progress)));
         merged ||= progress?.state === "merged" || progress?.state === "merging";
       } catch (error) {
-        ports.log?.(`[auto merge] ${head.id}: step failed`, error);
         if (head.merge!.state !== "merging" && mergeWaitExpired(head.merge!, ports.now())) {
           await commit(ports, head, live => block(live, MERGE_REASONS.checksTimeout, ports.now()));
         }
+        throw error;
       }
-    }
-    await clearRetiredUpdateWaits(ports, repository, candidates.map(entry => entry.pipeline), byId);
+    });
+    await clearRetiredUpdateWaits(ports, repository, candidates.map(entry => entry.pipeline), byId, visit);
   }
+  // One bounded reason per lane that failed this pass. Recovery or departure
+  // lets a new incident with the same reason be reported again.
+  for (const id of laneFailures.keys()) if (!failed.has(id)) laneFailures.delete(id);
   });
 }
 
@@ -2802,8 +2836,9 @@ function hasParkedTerminalBudgetRecheck(pipeline: Pipeline): boolean {
 /** Completed lanes retain a current refresh intent until an exact PR read and
  * privacy-checked body read-back succeed. Each sweep handles a bounded batch;
  * failed rows receive a persisted retry time so peers continue to progress. */
-async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], ports: AutoMergePorts, now: number): Promise<void> {
-  if (!ports.exec) return;
+async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], ports: AutoMergePorts, now: number, visit: VisitLane): Promise<void> {
+  const exec = ports.exec;
+  if (!exec) return;
   const snapshot = mergerSnapshot(ports);
   const due = rows.filter(pipeline => (pipeline.state === "completed"
     || pipeline.state === "needs_decision" && hasParkedTerminalBudgetRecheck(pipeline))
@@ -2813,7 +2848,7 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
       || Date.parse(pipeline.delivery.pendingPullRequestRefresh.nextAttemptAt) <= now))
     .sort((a, b) => (a.delivery!.pendingPullRequestRefresh!.nextAttemptAt ?? "").localeCompare(b.delivery!.pendingPullRequestRefresh!.nextAttemptAt ?? "")
       || a.id.localeCompare(b.id)).slice(0, 8);
-  for (const original of due) {
+  for (const original of due) await visit(original, async () => {
     const pending = original.delivery!.pendingPullRequestRefresh!;
     // Recheck the exact intent under the mutation lease. A concurrent retry
     // or a new result on the same head owns its own schedule.
@@ -2846,7 +2881,7 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
       if (latest && authorized()) {
         const producer = pullRequests.stagePullRequestProducer(working, latest);
         try {
-          const result = await pullRequests.ensureStagePullRequest(working, producer, ports.exec, pending.sha,
+          const result = await pullRequests.ensureStagePullRequest(working, producer, exec, pending.sha,
             undefined, { allowTerminalRefresh: true, authorize: authorized });
           refreshed = result.ok && !working.delivery?.pendingPullRequestRefresh;
         } catch { /* durable retry below */ }
@@ -2863,7 +2898,7 @@ async function sweepDeferredPullRequestRefreshes(rows: readonly Pipeline[], port
       }
       return true;
     });
-  }
+  });
 }
 
 /** Closed PRs stay CLOSED in the forge cache after a batch lands. Recheck

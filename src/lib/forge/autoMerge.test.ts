@@ -2243,6 +2243,7 @@ describe("merge runner (#2187 §4.3-§4.4)", () => {
       observed.push(attempts);
     }
     expect(observed).toEqual([1, 1, 2, 2]);
+    expect(h.logs.filter(line => line.includes("draft-11: draft readiness failed"))).toHaveLength(1);
     expect(h.prs.get(11)!.isDraft).toBe(true);
     failing = false;
     h.advance(60_000);
@@ -3036,6 +3037,53 @@ describe("rollup reading", () => {
   });
 });
 
+test("a failing cancellation leaves its peer free and logs each failure reason once", async () => {
+  const h = harness({ lanes: [lane("stuck"), lane("peer")], prs: [openPr(11), openPr(12)] });
+  await h.sweep();
+  h.setSetting({ enabled: false });
+  const mutate = h.ports.mutate;
+  let failure: unknown = new Error("pipeline attempt retirement pending; retry after recovery");
+  h.ports.mutate = (id, change) => {
+    if (id === "stuck" && failure) throw failure;
+    return mutate(id, change);
+  };
+  const errors = () => h.logs.filter(line => line.includes("stuck:") && line.includes("failed"));
+  await h.sweep();
+  expect(h.merge("peer")?.state).toBe("cancelled");
+  expect(h.merge("stuck")?.state).not.toBe("cancelled");
+  await h.sweep();
+  expect(errors()).toHaveLength(1);
+  expect(errors()[0]).toContain("retirement pending");
+  failure = "changed reason\n" + "x".repeat(1000);
+  await h.sweep();
+  await h.sweep();
+  expect(errors()).toHaveLength(2);
+  expect(errors()[1]).toContain("changed reason");
+  expect(errors()[1]).not.toContain("\n");
+  expect(errors()[1]!.length).toBeLessThan(512);
+  const original = structuredClone(h.merge("stuck")!);
+  failure = null;
+  await h.sweep();
+  expect(h.merge("stuck")?.state).toBe("cancelled");
+  h.pipeline("stuck").merge = original;
+  failure = "changed reason\n" + "x".repeat(1000);
+  await h.sweep();
+  expect(errors()).toHaveLength(3);
+});
+
+test("a rejected queue note cannot stop the selected lane from polling", async () => {
+  const h = harness({ lanes: [lane("first"), lane("waiting")], prs: [openPr(11), openPr(12)] });
+  await h.sweep();
+  h.advance(MERGE_POLL_MS);
+  h.merge("waiting")!.reason = null;
+  const mutate = h.ports.mutate;
+  h.ports.mutate = (id, change) => id === "waiting" ? Promise.reject(new Error("note unavailable")) : mutate(id, change);
+  const before = h.merge("first")!.readAt;
+  await h.sweep();
+  expect(h.logs.some(line => line.includes("waiting:") && line.includes("note unavailable"))).toBeTrue();
+  expect(h.merge("first")!.readAt).not.toBe(before);
+});
+
 test("unchanged refusal reasons log once, changes log again, and departed hot lanes are evicted", async () => {
   let rows = deepFreeze([lane("reason-a"), lane("reason-b")]);
   const logs: string[] = [];
@@ -3079,7 +3127,10 @@ test("a restarted merge process reports its first refusal once with recreated sc
     const lanes = JSON.parse(process.env.MERGE_FIXTURE);
     const ports = () => productionAutoMergePorts({
       loadPipelines: () => lanes, now: () => ${T0},
-      setting: () => ({ enabled: false, changedAt: "${iso(T0)}", changedBy: "operator" }),
+      setting: project => {
+        if (project === "throws") throw new Error("setting unavailable");
+        return { enabled: false, changedAt: "${iso(T0)}", changedBy: "operator" };
+      },
       pullRequestOf: () => null, hasPublishedPrototype: () => false,
       run: async () => { throw new Error("unexpected forge read"); },
       mutate: async () => { throw new Error("unexpected row write"); },
@@ -3091,15 +3142,17 @@ test("a restarted merge process reports its first refusal once with recreated sc
   const observations: string[][] = [];
   for (let restart = 0; restart < 2; restart++) {
     const child = Bun.spawn([process.execPath, "-e", script], {
-      env: { ...process.env, MERGE_FIXTURE: JSON.stringify([lane("reason-restart")]) },
+      env: { ...process.env, MERGE_FIXTURE: JSON.stringify([lane("reason-restart"), { ...lane("error-restart"), project: "throws" }]) },
       stdout: "pipe", stderr: "pipe",
     });
     const [out, err, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
     expect({ exit, err }).toEqual({ exit: 0, err: "" });
     observations.push(out.trim().split("\n"));
   }
-  expect(observations[0]).toHaveLength(1);
+  expect(observations[0]).toHaveLength(2);
   expect(observations[0]![0]).toContain("reason-restart: not admitted:");
+  expect(observations[0]![1]).toContain("error-restart:");
+  expect(observations[0]![1]).toContain("setting unavailable");
   expect(observations[1]).toEqual(observations[0]);
 });
 
