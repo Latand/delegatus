@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -24,11 +24,12 @@ import { DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
 const roots: string[] = [];
 const originalState = process.env.LLV_STATE_DIR;
 
-beforeEach(() => {
-  // Successor reservations outlive the registry that requested them.
-  const state = fs.mkdtempSync(path.join(os.tmpdir(), "migration-workers-"));
-  roots.push(state);
-  process.env.LLV_STATE_DIR = state;
+const state = fs.mkdtempSync(path.join(os.tmpdir(), "migration-workers-"));
+process.env.LLV_STATE_DIR = state;
+afterAll(() => {
+  if (originalState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = originalState;
+  fs.rmSync(state, { recursive: true, force: true });
 });
 
 function registry(): AgentRegistry {
@@ -215,9 +216,11 @@ function mappedProvider(sources: string[], successors: string[], continuity: str
   }, async verify() {} };
 }
 
-afterEach(() => {
-  if (originalState === undefined) delete process.env.LLV_STATE_DIR;
-  else process.env.LLV_STATE_DIR = originalState;
+afterEach(async () => {
+  if (process.env.LLV_STATE_DIR !== state) throw new Error("migration fixture lost its state directory");
+  // The fake successors exit with their fixture, while the registry stays open.
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  for (const worker of activeWorkers()) await releaseWorker(worker.grant_id, "verified-exit");
   setBoardFileForTests(null);
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
@@ -1532,6 +1535,8 @@ describe("durable account migration coordinator", () => {
     current = store.transitionConversationMigration(current.id, current.migration!.revision, ["requested"], { phase: "preparing" });
     store.transitionConversationMigration(current.id, current.migration!.revision, ["preparing"], { phase: "successor-starting" });
     let calls = 0;
+    let bothStarted!: () => void;
+    const secondStarted = new Promise<void>(resolve => { bothStarted = resolve; });
     let releaseSecond!: () => void;
     const secondMayReturn = new Promise<void>((resolve) => { releaseSecond = resolve; });
     const cleaned: string[] = [];
@@ -1540,7 +1545,11 @@ describe("durable account migration coordinator", () => {
       async create(input) {
         calls += 1;
         const call = calls;
-        if (call === 2) await secondMayReturn;
+        if (call === 1) await secondStarted;
+        if (call === 2) {
+          bothStarted();
+          await secondMayReturn;
+        }
         return {
           operationId: input.operationId,
           nativeId: "same-claude-successor",
@@ -1890,6 +1899,8 @@ describe("durable account migration coordinator", () => {
   test("a 51-conversation drain keeps a two-card board from growing", async () => {
     const project = "issue-86-mass-drain";
     const sources = Array.from({ length: 51 }, (_, index) => `/drain-source-${index}.jsonl`);
+    const { setProjectWorkerLimit } = await import("@/lib/operator/workerLimit");
+    setProjectWorkerLimit(project, sources.length, { kind: "operator", via: "test" }, null);
     const forks = Array.from({ length: 51 }, (_, index) => `/source-account/drain-fork-${index}.jsonl`);
     const successors = Array.from({ length: 51 }, (_, index) => `/drain-successor-${index}.jsonl`);
     const visible = ["/visible-one.jsonl", "/visible-two.jsonl"];

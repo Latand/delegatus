@@ -139,7 +139,16 @@ async function completedFailureRetry(receiptState: "path-pending" | "completed" 
   expect(override.isError, override.raw).toBe(false);
   expect(override.answer.graphEdit).toMatchObject({ appliesFromAttempt: 2 });
   return { h, call, receipt, registry, old: structuredClone(retryAttempt()), transcript: fs.readFileSync(pathname, "utf8"),
-    close: async () => { await client.close(); await server.close(); registry?.close(); setAgentRegistryForTests(null); } };
+    close: async () => {
+      await client.close();
+      await server.close();
+      registry?.close();
+      setAgentRegistryForTests(null);
+      // One test can run several independent retries with the same launch IDs.
+      const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+      const worker = activeWorkers().find(row => row.owner === "lane:" + retryLane().id);
+      if (worker) await releaseWorker(worker.grant_id, "verified-exit");
+    } };
 }
 
 test.each(["claude", "codex"] as const)("%s report waits for its terminal transcript and settles on the short retry", async engine => {
