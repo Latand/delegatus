@@ -96,7 +96,7 @@ export async function toolSleep(ms: number, signal: AbortSignal): Promise<void> 
 }
 /** Request-local projections; the request ledger fences dispatch, and the service owns action outcomes. */
 export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest, lease: {
-  signal: AbortSignal; lose: () => void; ack: () => Promise<boolean>; beforeSend?: () => void | Promise<void>; deadlineAt?: number;
+  signal: AbortSignal; lose: (confirmed?: boolean) => void; ack: () => Promise<boolean>; beforeSend?: () => void | Promise<void>; deadlineAt?: number;
   verificationBudget?: (callId: string, deadlineAt: number, consume: boolean | "send") => Promise<{ deadlineAt: number; reads: number; allowed: boolean; recovering?: boolean }>;
 }, runtime: ToolLoopRuntime = {}, onProgress?: (tool: string, done: boolean, failed: boolean) => void, onToolState?: (pending: boolean) => void) {
   // I8/C8 admission and the authoritative index belong to the service. The
@@ -195,7 +195,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
           return parsed.data;
         } catch (error) {
           if (isUnknownFeatureRefusal(error)) await runtime.onUnknownFeature?.();
-          if (error instanceof ExternalRelayError && (error.status === 404 || error.status === 409 && error.code === "lease_lost")) lease.lose();
+          if (error instanceof ExternalRelayError && (error.status === 404 || error.status === 409 && error.code === "lease_lost")) lease.lose(true);
           if (error instanceof ExternalRelayError && [401, 426].includes(error.status)) rejectionCode = error.code;
           throw error;
         }
@@ -321,7 +321,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         if (rejectionCode) return refused(rejectionCode);
         if (error instanceof ExternalRelayError) {
           if (error.status === 404 || (error.status === 409 && error.code === "lease_lost")) {
-            lease.lose(); throw error;
+            lease.lose(true); throw error;
           }
           if ([401, 426].includes(error.status)) {
             terminal = true;

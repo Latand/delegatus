@@ -55,11 +55,12 @@ export function promptConversationMessage(message: ConversationMessage, clock?: 
   const row: typeof stored & { sent_at_local?: string } = local === undefined ? stored
     : Object.fromEntries(Object.entries(stored).flatMap(([key, value]) => key === "sent_at" ? [[key, value], ["sent_at_local", local]] : [[key, value]])) as typeof stored;
   const absent = !!known && !!row.reply_to && !known.has(row.reply_to);
-  const rendered = { ...row, ...(absent ? { reply_target: REPLY_TARGET_ABSENT } : {}), ...promptReplyContext({ quote, external_reply_context }) };
+  const author = row.author.self ? { ...row.author, name: "self" } : row.author;
+  const rendered = { ...row, author, ...(absent ? { reply_target: REPLY_TARGET_ABSENT } : {}), ...promptReplyContext({ quote, external_reply_context }) };
   if (row.service) {
     // A chat event; performed_by names the visible sender (author) only, never anyone the event concerns.
     const { service, ...event } = rendered;
-    return { ...event, text: row.text || undefined, service_event: { ...service, performed_by: row.author.name } };
+    return { ...event, text: row.text || undefined, service_event: { ...service, performed_by: author.name } };
   }
   if (row.kind !== "sticker") return rendered;
   const label = row.sticker_emoji ? `sticker ${row.sticker_emoji}` : "sticker";

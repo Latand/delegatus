@@ -68,7 +68,10 @@ export function ownerToolsProposerAuthority(req: NextRequest,
     try { requester = hasRequesterRelayCustody(conversation); }
     catch { throw refusedProposer(); }
     if (requester) throw refusedProposer();
-    if (liveOwnerRelayRunRecord(conversation)) return "owner-relay";
+    const live = liveOwnerRelayRunRecord(conversation);
+    // A lease the service ended carries no owner request, even before its stop is written.
+    if (live?.ownerTurn?.leaseLoss) throw refusedProposer();
+    if (live) return "owner-relay";
     if (principal === "owner" || liveOwnerRelayConversation(conversation)) throw refusedProposer();
     if (isSeat(conversation)) return "seat";
     try { requesterMcpAuthority(req); } catch { throw refusedProposer(); }

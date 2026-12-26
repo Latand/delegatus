@@ -347,6 +347,25 @@ test("an owner run that settles between binding and HTTP admission queues nothin
   expect(outbox()).toHaveLength(before);
 });
 
+test("an owner run whose lease the service ended before the stop is written queues nothing over a link", async () => {
+  const sender = actor(); ownerRun(sender, "owner-lease-lost");
+  const before = outbox().length;
+  let refusal: Record<string, unknown> | undefined;
+  const tools = toolsFor(sender, async (_post, body, headers) => {
+    changeRun("owner-lease-lost", row => ({ ...row, ownerTurn: { ...row.ownerTurn!, leaseLoss: { at: "2026-10-01T00:00:00.000Z", delivery: null } } }));
+    const response = await orchestratorPOST(routeRequest(undefined, body, headers));
+    refusal = { status: response.status, ...(await response.json()) };
+    throw new Error(String(refusal?.error));
+  });
+  expect(await tools.service.callTool("send_message_to_orchestrator", linkArgs("owner-lease-lost"))).toMatchObject({ ok: false });
+  expect(tools.bodies).toHaveLength(1);
+  expect(refusal).toMatchObject({ status: 403, code: "orchestrator_relay_refused", admission: "refused" });
+  expect(await tools.service.callTool("send_message_to_orchestrator", linkArgs("owner-lease-lost-retry")))
+    .toMatchObject({ ok: false, code: "orchestrator_relay_refused" });
+  expect(tools.bodies).toHaveLength(1);
+  expect(outbox()).toHaveLength(before);
+});
+
 test("an owner quote over the 8000-unit link limit is refused with what counts toward it", async () => {
   const sender = actor(); ownerRun(sender, "owner-too-long");
   const before = outbox().length;

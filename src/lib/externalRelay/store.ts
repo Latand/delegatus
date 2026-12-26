@@ -141,9 +141,13 @@ export type RunRecord = {
     entry?: RelayRunEntry;
     leaseDeadlineAt?: number;
     delivery?: import("./protocol").OwnerDelivery;
+    /** A service refusal closed this lease. Recovery may settle local custody only. */
+    leaseLoss?: { at: string; delivery: "unconfirmed" | null; answerStartedAt?: string };
     /** Persisted before /complete; an absent ACK never authorizes /send. */
     completionAttempt?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[] };
     lateAnswer?: { body: ExternalRelayCompletion; files: import("./attachments").StagedAttachment[];
+      /** Local outcome and private cause for a converted handoff. */
+      failureNotice?: OwnerTurnDiagnostic;
       clientKey?: string; payload?: import("./cloneSend").CloneSendInput; firstAttemptAt?: number; nextAttemptAt?: number;
       parts?: { payload: import("./cloneSend").CloneSendInput; firstAttemptAt?: number;
         receipt?: Extract<import("./cloneSend").CloneSendResult, { kind: "sent" }> }[];
@@ -635,7 +639,7 @@ export async function reserveRunAsync(
   let outcome: "added" | "duplicate" | "full" = "full";
   await updateRunLedgerAsync((ledger) => {
     const previous = ledger.runs.find(run => run.requestId === record.requestId);
-    if (previous && !(replaceStoppedOwner && previous.ownerTurn?.confirmed
+    if (previous && !(replaceStoppedOwner && previous.ownerTurn?.confirmed && !previous.ownerTurn.leaseLoss
       && record.ownerTurn?.restartRetries === 1 && previous.relayId === record.relayId && previous.targetId === record.targetId)) {
       outcome = "duplicate";
       return ledger;

@@ -19,7 +19,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { isStagingMode } from "@/lib/staging";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { noteRelayOutcome, relayActivity, relayOutcomeLabel } from "./activity";
-import { pruneAnswerRecords, recordAnswerCompletionRefusal, relayAnswersRoot, settleInterruptedAnswer, type RelayAnswerDelivery } from "./answers";
+import { pruneAnswerRecords, recordAnswerCompletionRefusal, relayAnswersRoot, settleInterruptedAnswer, settleInterruptedLeaseLoss, type RelayAnswerDelivery } from "./answers";
 import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
@@ -27,7 +27,7 @@ import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
 import { cloneDirectory } from "./cloneDirectory";
 import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
-import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_INVOCATION, RELAY_OWNER_TOOLS, RELAY_REPLY_TARGETS, RELAY_SERVICE_MESSAGES, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
+import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_INVOCATION, RELAY_MENTIONABLE, RELAY_OWNER_TOOLS, RELAY_REPLY_TARGETS, RELAY_SERVICE_MESSAGES, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
 import { offersRelayServiceStatus } from "./serviceStatus";
 import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
@@ -43,6 +43,7 @@ import {
   mergeRelayTargets,
   readRelayStore,
   readRunLedger,
+  settleRelayRequestClaimAsync,
   updateRelayStoreAsync,
   type PairedRelay,
   type RunRecord,
@@ -131,20 +132,29 @@ export function wakeExternalRelayPoller(id: string) {
 }
 const ownerRecoveries = new Set<string>();
 function ownerFailureReplyPending(run: RunRecord): boolean {
-  return !!run.ownerTurn?.failureReply && !run.completionAccepted
+  return !!run.ownerTurn?.failureReply && !run.ownerTurn.leaseLoss && !run.completionAccepted
     && !run.ownerTurn.completionAttempt && !run.ownerTurn.lateAnswer;
+}
+async function settleLostOwnerLease(run: RunRecord): Promise<void> {
+  settleInterruptedLeaseLoss(run);
+  if (run.ownerIdentity) await settleRelayRequestClaimAsync(run.requestId, run.leaseId,
+    run.ownerPid, run.ownerIdentity, "terminal", null, Date.now() + 5000);
 }
 export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Promise<void> {
   assertStateStartupMutation(externalRelayFile("runs"), "external-relay-sweep");
   for (const run of readRunLedger().runs) {
+    if (run.ownerTurn?.leaseLoss) {
+      if (relayRequestInFlight(run.requestId) || run.ownerPid !== process.pid && processMatches(run.ownerPid, run.ownerIdentity)) continue;
+      await settleLostOwnerLease(run);
+    }
     // Process death and local host receipts say nothing about remote execution.
-    if (run.cloudExecution && (run.cloudExecution === "uncertain" || !run.completionAccepted)) continue;
+    if (run.cloudExecution && (run.cloudExecution === "uncertain" || !run.completionAccepted && !run.ownerTurn?.leaseLoss)) continue;
     if (ownerRecoveries.has(run.requestId)) continue;
     // /complete may already have posted the answer. Neither restarting execution
     // nor /send can reconcile that request-scoped delivery without duplicating it.
     if (run.ownerTurn?.completionAttempt && !run.completionAccepted && !ownerStopPending(run)
       && (run.capacityReleased || run.ownerTurn.confirmed)) continue;
-    if (run.ownerTurn?.lateAnswer && !run.completionAccepted && !ownerStopPending(run)) {
+    if (run.ownerTurn?.lateAnswer && !run.ownerTurn.leaseLoss && !run.completionAccepted && !ownerStopPending(run)) {
       if (relayRequestInFlight(run.requestId) || processMatches(run.ownerPid, run.ownerIdentity) && run.ownerPid !== process.pid) continue;
       const pending = run.ownerTurn.lateAnswer;
       if (ownerLateAnswerTerminal(pending)) {
@@ -184,7 +194,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
             // Failure custody replaces the saved text with the scrubbed notice.
             settleInterruptedAnswer(run.relayId, run.targetId, run.requestId, "accepted", run.conversationId,
               sent.body.outcome === "answered" ? sent.body.answer : null, true,
-              !!(run.ownerTurn.failureReply || run.ownerTurn.diagnostic));
+              !!(pending.failureNotice || run.ownerTurn.failureReply || run.ownerTurn.diagnostic), pending.failureNotice);
             removeRunDirectory(run.runDir);
             dropRun(run.requestId);
           }
@@ -211,9 +221,10 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     // (the previous Viewer during a handover) keeps custody until it exits.
     const ownerHolds = () => ownerAlive && (run.ownerPid !== process.pid || relayRequestInFlight(run.requestId));
     if (ownerHolds()) continue;
-    const interruptedOwner = !!run.ownerTurn && (!run.ownerTurn.cancel || run.ownerTurn.restartPending === true) && !run.ownerTurn.diagnostic;
+    const interruptedOwner = !!run.ownerTurn && !run.ownerTurn.leaseLoss
+      && (!run.ownerTurn.cancel || run.ownerTurn.restartPending === true) && !run.ownerTurn.diagnostic;
     if (run.ownerTurn) {
-      if (ownerAlive && !run.ownerTurn.cancel) continue;
+      if (ownerAlive && !run.ownerTurn.cancel && !run.ownerTurn.leaseLoss) continue;
       if (!ownerAlive) {
         run.ownerTurn.admissionComplete = true;
         if (interruptedOwner) run.ownerTurn.restartPending = true;
@@ -242,7 +253,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     // The accepted completion already reached the requester. Stop custody
     // only held capacity and files until the host confirmed the stop.
     if (held.ownerTurn?.completionAttempt && !held.completionAccepted) continue;
-    if (held.completionAccepted || held.capacityReleased && !ownerFailureReplyPending(held)) {
+    if (held.ownerTurn?.leaseLoss || held.completionAccepted || held.capacityReleased && !ownerFailureReplyPending(held)) {
       removeRunDirectory(run.runDir);
       settle();
       continue;
@@ -315,7 +326,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
         // post. A crash or missing ACK must never authorize a later /send.
         let claimed = false;
         await changeRunAsync(run.requestId, row => {
-          if (!row.ownerTurn || row.completionAccepted || row.ownerTurn.completionAttempt || row.ownerTurn.lateAnswer) return row;
+          if (row.leaseId !== held.leaseId || !row.ownerTurn || row.ownerTurn.leaseLoss || row.completionAccepted
+            || row.ownerTurn.completionAttempt || row.ownerTurn.lateAnswer) return row;
           claimed = true;
           return { ...row, ownerTurn: { ...row.ownerTurn, completionAttempt: { body, files: [] } } };
         }, Date.now() + 5000);
@@ -330,6 +342,9 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
           body,
           relay.credential,
           { onResponseStatus: status => { responseStatus = status; }, prepareBody: () => {
+            const current = readRunLedger().runs.find(row => row.requestId === held.requestId);
+            if (!current || current.leaseId !== held.leaseId || current.ownerPid !== held.ownerPid || current.ownerIdentity !== held.ownerIdentity
+              || current.ownerTurn?.leaseLoss || current.completionAccepted) throw new ExternalRelayError("cancelled", 401);
             if (answer && !ownerRelayFailureReplyAuthorized(run.relayId, run.targetId, run.requestId))
               throw new ExternalRelayError("cancelled", 401);
             return body;
@@ -345,6 +360,25 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
         if (error instanceof ExternalRelayError && [400, 401, 404, 409, 413, 415, 422, 426].includes(error.status)
           && !(answer && error.status === 409 && error.code === "already_completed"))
           delivery = "refused";
+        if (held.ownerTurn && error instanceof ExternalRelayError && error.status === 409 && error.code === "lease_lost") {
+          const leaseLoss = { at: new Date().toISOString(), delivery: null };
+          let lost: RunRecord | undefined;
+          await changeRunAsync(run.requestId, row => {
+            if (row.leaseId !== held.leaseId || row.ownerPid !== held.ownerPid || row.ownerIdentity !== held.ownerIdentity
+              || !row.ownerTurn || row.completionAccepted) return row;
+            lost = { ...row, ownerTurn: { ...row.ownerTurn, leaseLoss, completionAttempt: undefined } };
+            return lost;
+          }, Date.now() + 5000);
+          if (lost) {
+            await settleLostOwnerLease(lost);
+            const current = readRunLedger().runs.find(row => row.requestId === held.requestId);
+            if (current?.leaseId === held.leaseId && current.ownerTurn?.leaseLoss) {
+              removeRunDirectory(held.runDir);
+              settle();
+            }
+          }
+          continue;
+        }
       }
       if (answer) {
         await changeRunAsync(run.requestId, row => ({ ...row,
@@ -353,8 +387,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
           ownerTurn: { ...row.ownerTurn!, ...(delivery !== "unconfirmed" ? { completionAttempt: undefined } : {}) },
         }), Date.now() + 5000);
         if (delivery !== "accepted") {
-          // Keep uncertain attempts fenced. A definite refusal leaves the
-          // saved reply eligible for late delivery once its deadline passes.
+          // Keep uncertain attempts fenced. Other definite refusals leave
+          // the saved reply eligible for late delivery after its deadline.
           settleInterruptedAnswer(run.relayId, run.targetId, run.requestId, delivery, held.conversationId, answer, false, true);
           continue;
         }
@@ -503,7 +537,9 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),
-    ...(rich ? ["relay_rich_messages", ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : [])] : [])];
+    ...(rich ? ["relay_rich_messages",
+      ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : []),
+      ...(relay?.features?.includes(RELAY_MENTIONABLE) ? [RELAY_MENTIONABLE] : [])] : [])];
   return { kinds: switches.compact ? ["answer", "compact"] : ["answer"],
     features: switches.owner_tools && relay?.features?.includes(RELAY_OWNER_TOOLS)
       ? [...features, RELAY_OWNER_TOOLS] : features };

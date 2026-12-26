@@ -3619,9 +3619,17 @@ be retried with the same payload; permanent text or format refusals retain
 custody across restart and orphan sweeps, without execution retry or `/send`.
 Only confirmed non-delivery permits switching to the late-send route.
 
-Owner runs durably retain their request and owner context. Startup first stops
-and confirms the interrupted execution, then retries it once with a distinct
-launch attempt id and persisted retry count. The retry delivers through `/send`.
+A confirmed `lease_lost` closes the owner run. The runner stops execution,
+records a terminal `lease_lost` receipt and suppresses further completion and
+late delivery. An accepted completion takes precedence over a racing heartbeat
+refusal. When an earlier completion may have reached the service, the receipt
+retains `delivery: unconfirmed` and recovery preserves the delivery custody.
+The local service deadline still allows the late-delivery route described above
+when the runner has received no terminal lease refusal.
+
+Owner runs durably retain their request and owner context. Startup can retry
+interrupted execution once after confirming its stop, using a distinct launch
+attempt id and a persisted retry count. The retry delivers through `/send`.
 Older custody rows may reconstruct the request from their retained answer
 record only when its owner text matches the verified request. Without delivery
 context their late answer remains pending; reconstruction supplies no numeric

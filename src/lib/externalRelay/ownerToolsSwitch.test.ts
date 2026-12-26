@@ -174,6 +174,7 @@ test("a live owner relay run may propose; requester-tier and guest runs may not,
     ["requester custody", run(conversation.conversation, "requester_run", { entry: requester }), false],
     ["settled requester run", run(conversation.conversation, "requester_settled", { entry: requester }, true), false],
     ["guest run", run(conversation.conversation, "guest_run", { rawRequest: { delivery: "guest" } } as never), false],
+    ["owner run after a lost lease", run(conversation.conversation, "owner_lease_lost", { leaseLoss: { at: "2026-10-01T00:00:00.000Z", delivery: null } }), false],
   ];
   for (const [name, row, admitted] of cases) {
     updateRunLedger(ledger => ({ ...ledger, runs: [row] }));

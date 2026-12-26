@@ -10,6 +10,7 @@ import type { RelayMediaKind, ExternalRelayAnswer, ExternalRelayRequester } from
 import { exemptFromMemberLimit, type RelayAnswerProfile } from "./profile";
 import type { OwnerTurnDiagnostic } from "./diagnostic";
 import { RELAY_FAILURE_NOTICE_OUTCOME } from "./activity";
+import type { RunRecord } from "./store";
 
 /**
  * One read-only record per relayed request this install claimed (relay.md
@@ -179,6 +180,7 @@ export function answerRecorder(base: {
   let begun = false;
   let finished = false;
   return {
+    startedAt: record.startedAt,
     get begun() { return begun; },
     get finished() { return finished; },
     recordCompletionRefusal(refusal: CompletionRefusal) {
@@ -221,9 +223,10 @@ export function answerRecorder(base: {
       record = {...record,...parts};
       try {writeRecord(file,record);} catch(error) {logFailure("write",error);}
     },
-    recordDelivery(result: Pick<RelayAnswerRecord, "outcome" | "delivery">) {
+    recordDelivery(result: Pick<RelayAnswerRecord, "outcome" | "delivery"> & Partial<Pick<RelayAnswerRecord, "answer">>) {
       if (!finished) return;
-      // Keep the locally generated answer even if delivery rejects it.
+      // Rejected deliveries keep the locally generated answer. An accepted
+      // format repair can supply the answer the receiver actually accepted.
       record = { ...record, ...result };
       try {
         writeRecord(file, record);
@@ -235,17 +238,36 @@ export function answerRecorder(base: {
 }
 export type AnswerRecorder = NonNullable<ReturnType<typeof answerRecorder>>;
 
+/** Reconcile the current answer when the runner died after recording lease loss. */
+export function settleInterruptedLeaseLoss(run: Pick<RunRecord, "relayId" | "targetId" | "requestId" | "conversationId" | "ownerTurn">): void {
+  const loss = run.ownerTurn?.leaseLoss;
+  if (!loss) return;
+  try {
+    const [file] = recordFiles(targetDir(run.relayId, run.targetId), run.requestId);
+    if (!file) return;
+    const record = readRecord(file);
+    if (!record || record.delivery === "accepted" || record.outcome === "lease_lost"
+      || loss.answerStartedAt !== undefined && record.startedAt !== loss.answerStartedAt) return;
+    writeRecord(file, { ...record, ...(run.conversationId ? { conversationId: run.conversationId } : {}),
+      state: "finished", outcome: "lease_lost", delivery: loss.delivery, finishedAt: loss.at,
+      durationMs: Math.max(0, Date.parse(loss.at) - Date.parse(record.startedAt)) });
+  } catch (error) {
+    logFailure("settle", error);
+  }
+}
+
 /** Settles a record a dead owner left running, as the orphan sweep settles its lease. */
 export function settleInterruptedAnswer(relayId: string, targetId: string, requestId: string, delivery: RelayAnswerDelivery, conversationId?: string,
-  answer?: ExternalRelayAnswer | null, deliveredLate = false, failureNotice = false): void {
+  answer?: ExternalRelayAnswer | null, deliveredLate = false, failureNotice = false, diagnostic?: OwnerTurnDiagnostic): void {
   const answered = failureNotice ? RELAY_FAILURE_NOTICE_OUTCOME : "answered";
   try {
     for (const file of recordFiles(targetDir(relayId, targetId), requestId)) {
       const record = readRecord(file);
       if (!record) continue;
+      const restoredDiagnostic = diagnostic && !record.diagnostic ? { diagnostic } : {};
       if (record.state !== "running") {
         if (deliveredLate) {
-          writeRecord(file, { ...record, delivery, ...(answer ? { answer, outcome: answered } : {}),
+          writeRecord(file, { ...record, ...restoredDiagnostic, delivery, ...(answer ? { answer, outcome: answered } : {}),
             ...(conversationId ? { conversationId } : {}) });
           continue;
         }
@@ -255,6 +277,7 @@ export function settleInterruptedAnswer(relayId: string, targetId: string, reque
       const now = Date.now();
       writeRecord(file, {
         ...record,
+        ...restoredDiagnostic,
         ...(conversationId ? { conversationId } : {}),
         state: "finished",
         outcome: answer ? answered : "failed:install_restarted",

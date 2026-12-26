@@ -242,6 +242,8 @@ export const inputSchema = z.object({
   format: relayFormatSchema.optional().catch(undefined),
   // Advertised as RELAY_INVOCATION; a malformed value reads as unknown, never as a refusal.
   invocation: invocationSchema.optional().catch(undefined),
+  // An absent map keeps legacy validation. A malformed declaration permits no mentions.
+  mentionable: z.array(id).optional().catch([]),
   instructions: boundedString(32000),
   owner_instructions: boundedString(16000).nullable(),
   documents: z
@@ -274,6 +276,7 @@ export const inputSchema = z.object({
 });
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
+export const RELAY_MENTIONABLE = "relay_mentionable";
 export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 /** The service says on each request whether somebody called the assistant (input.invocation). */
 export const RELAY_INVOCATION = "relay_invocation";
