@@ -553,7 +553,7 @@ test("owner Cloud trims duplicated optional history and sends one bounded turn",
   const base = contextRequest.input.conversation[0]!;
   const parent = { ...base, id: "direct-parent", text: "Direct parent must survive", sent_at: "2026-09-27T12:00:00Z" };
   const oldHistory = Array.from({ length: 20 }, (_, index) => ({ ...base, id: `old-${index}`, author: { ...base.author, self: true },
-    sent_at: `2026-09-${String(1 + index).padStart(2, "0")}T12:00:00Z`, text: "Old optional context ".repeat(120) }));
+    sent_at: `2026-09-${String(1 + index).padStart(2, "0")}T12:00:00Z`, text: "Old optional context ".repeat(90) }));
   const current = { ...base, id: "m1", text: "Hello", reply_to: parent.id, sent_at: "2026-09-28T12:00:00Z" };
   const request = { ...contextRequest, request_id: "owner_cloud_large_optional_history", input: { ...contextRequest.input,
     conversation: [parent, ...oldHistory, current], respond_to: current.id, request_text: current.text, tools: [],
