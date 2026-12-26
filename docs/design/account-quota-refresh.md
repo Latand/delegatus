@@ -41,23 +41,44 @@ The session and general weekly windows take priority over activity.
 
 | Account at the last successful read | Probe interval | Maximum age for live decisions |
 | --- | ---: | ---: |
-| Either window at or above 90% | 3 min | 4 min |
-| Running work or a recent launch | 10 min | 11 min |
-| Idle | 30 min | 31 min |
+| Either window at or above 90% | 3 min | 7 min |
+| Running work or a recent launch | 10 min | 14 min |
+| Idle | 30 min | 34 min |
 
 An account moving to a shorter interval is due on the first poll that sees
 the change. A stable offset under 2.5 seconds spreads CLI starts within a poll.
-A passed reset skips the delay and the cache on that poll. Operator refresh
-runs immediately. The footer reuses the saved observation between probes.
-A failed probe rests for three minutes across worker restarts. The worker keeps
-the observation and authentication clocks independent of that retry clock.
+A passed reset expires the old window and requests a read on that poll, subject
+to a provider wait. Operator refresh runs immediately.
 
-The panel, account limits tool, launch selection, automatic balancing,
-proactive reserve, seat pause conditions, pipeline recovery and unknown-reset
-parks use the same one-minute margin. Evidence without a known interval keeps
-the five-minute bound. A retained window keeps its timestamp and can use at
-most five minutes. A predicted reset or an old observation cannot release a
-paid-credit stop. Turbo still treats missing or stale balance evidence as paid.
+One missed read preserves the last live windows, observation time and
+authentication check. The row records the attempt in `failedPollAt` and
+the reason in provenance. The quota event reports a failure. This applies
+to a timeout, network error, rate refusal, empty reply or older answer.
+Sign-out, required reauthentication, a change of identity during a probe
+and a reported limit take effect immediately.
+
+A failed scheduled read is due again three minutes later, including after
+a worker restart. A second miss makes the reading stale immediately. If
+the worker or reply is late, the maximum age is one interval plus the
+three-minute retry and one minute of grace. For example, a busy account
+read at minute 0 can miss minute 10, retry at minute 13 and remain current
+through minute 14 only while that retry has yet to answer.
+
+A Claude usage request refused with HTTP 429 waits until the later of
+`Retry-After` and the exponential backoff (1, 2, 4, 8, then 15 minutes).
+The shared disk cache and the quota row carry the deadline. The worker,
+footer and launch checks respect it. For freshness, a longer provider wait
+replaces the three-minute retry allowance, up to 15 minutes. A ten-minute
+wait therefore gives a busy reading at most 21 minutes. A longer provider
+deadline still blocks probes for its full duration.
+
+The accounts panel, account limits tool, launch selection, automatic
+balancing, seat rotation and pause conditions, proactive reserve, footer,
+pipeline recovery and unknown-reset parks use the same bounds. Evidence
+without a known interval keeps five minutes. A retained window keeps its
+own timestamp and can use at most five minutes. A predicted reset or an
+old observation cannot release a paid-credit stop. Turbo treats missing
+or stale balance evidence as paid.
 
 These are intervals between probe attempts. A crossing first becomes visible
 when a probe returns it. Claude still runs `/usage` on the signed-in account,

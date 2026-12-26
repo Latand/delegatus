@@ -1,5 +1,5 @@
 import { claudeSpawnTier } from "@/lib/agent/models";
-import { modelTierWindows, tierWindowKey, type EngineLimits, type LimitWindow, type LimitsProvenance, type QuotaWindowKey } from "@/lib/types";
+import { LIMITS_RATE_LIMITED_REASON, modelTierWindows, tierWindowKey, type EngineLimits, type LimitWindow, type LimitsProvenance, type QuotaWindowKey } from "@/lib/types";
 
 import type { AutoBalancePolicy, DurableQuotaObservation, MigrationEvidence, MigrationEngine } from "./contracts";
 
@@ -10,6 +10,7 @@ export const AUTO_BALANCE_RETURN_ERC = 35;
 export const AUTO_BALANCE_SAMPLE_GAP_MS = 60 * 1000;
 export const AUTO_BALANCE_FRESH_MS = 5 * 60 * 1000;
 
+export const MAX_RATE_LIMIT_BACKOFF_MS = 15 * 60_000;
 export const QUOTA_RETRY_MS = 3 * 60_000;
 export const RECENT_LAUNCH_MS = 10 * 60_000;
 
@@ -22,7 +23,28 @@ export function quotaPollMinutes(limits: EngineLimits | null, busy: boolean): 3 
  * scheduled live reading can establish a different horizon from the legacy one. */
 export function quotaFreshMs(provenance?: LimitsProvenance): number {
   const minutes = provenance?.source === "live" ? provenance.pollMinutes : undefined;
-  return minutes === 3 || minutes === 10 || minutes === 30 ? (minutes + 1) * 60_000 : AUTO_BALANCE_FRESH_MS;
+  if (minutes !== 3 && minutes !== 10 && minutes !== 30) return AUTO_BALANCE_FRESH_MS;
+  const wait = provenance?.reason === LIMITS_RATE_LIMITED_REASON
+    ? Date.parse(provenance.retryAt ?? "") - Date.parse(provenance.throttleAt ?? "") : 0;
+  // Bound evidence even when the provider postpones its next read for longer.
+  const retry = Number.isFinite(wait) ? Math.min(MAX_RATE_LIMIT_BACKOFF_MS, Math.max(QUOTA_RETRY_MS, wait)) : QUOTA_RETRY_MS;
+  return (minutes + 1) * 60_000 + retry;
+}
+
+/** The first miss describes only the failed attempt. A second miss
+ * ends eligibility immediately, even during the dispatch grace minute. */
+export function failedQuotaReading(previous: DurableQuotaObservation, now: number, reason: string,
+  attempt?: LimitsProvenance): DurableQuotaObservation {
+  const prior = previous.provenance;
+  if (attempt?.throttleAt && prior.throttleAt === attempt.throttleAt && prior.reason === reason) return previous;
+  const stale = prior.source === "live" && (previous.failedPollAt != null && previous.failedPollAt < now
+    || now - Date.parse(previous.observedAt) > quotaFreshMs(prior));
+  const retryAt = attempt?.retryAt;
+  return { ...previous, failedPollAt: now, provenance: {
+    ...prior, reason, retryAt: retryAt ?? null,
+    throttleAt: retryAt ? attempt?.throttleAt ?? new Date(now).toISOString() : null,
+    ...(stale ? { source: "cache" as const, staleSince: previous.observedAt } : {}),
+  } };
 }
 
 /** Engines with durable quota observations. Migration remains two-engine. */

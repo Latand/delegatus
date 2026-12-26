@@ -8,7 +8,7 @@ export function proactiveAccountReserveError(accountId: string | null | undefine
   observation: DurableQuotaObservation | undefined, now: number, model?: string | null): string | null {
   if (!accountId || allowed !== null && !allowed.includes(accountId)) return "proactive account is outside the allowed pool";
   if (!observation || observation.accountId !== accountId || !observation.authenticated
-    || observation.provenance.source !== "live" || observation.provenance.reason !== null || observation.provenance.staleSince !== null) return "proactive capacity requires a successful live observation";
+    || observation.provenance.source !== "live" || (observation.provenance.reason !== null && observation.failedPollAt == null) || observation.provenance.staleSince !== null) return "proactive capacity requires a successful live observation";
   if ([observation.observedAt, observation.authCheckedAt].some(at => {
     const time = Date.parse(at ?? "");
     return !Number.isFinite(time) || now < time || now - time > quotaFreshMs(observation.provenance);

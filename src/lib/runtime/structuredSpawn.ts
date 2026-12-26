@@ -68,7 +68,7 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { rememberHandoffChild, persistHandoffLineage } from "@/lib/handoffLineage";
 import { en } from "@/lib/i18n/en";
 import { uk } from "@/lib/i18n/uk";
-import { fetchClaudeLimits } from "@/lib/limits";
+import { claudeAdmissionRead, fetchClaudeLimits } from "@/lib/limits";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, processIdentityStatus, sameRecordedProcessIdentity, systemBootEpoch } from "@/lib/processIdentity";
 import { captureProcessTree, signalProcessGroup } from "@/lib/processGroup";
@@ -157,11 +157,11 @@ export async function resolvePinnedSpawnAdmission(
   if (engine === "codex" || engine === "copilot" || engine === "antigravity") {
     return { kind: "admissible", basis: "current", stale: false, retryAt: null };
   }
-  return claudeValidityFromLimitRead(await fetchClaudeLimits(
+  return claudeValidityFromLimitRead(await claudeAdmissionRead(account.accountId, () => fetchClaudeLimits(
     path.join(account.home, ".credentials.json"),
     Date.now,
     PINNED_SPAWN_HEALTH_TIMEOUT_MS,
-  ), Date.now(), model);
+  )), Date.now(), model);
 }
 
 export interface StructuredHostAccessMaterialization {

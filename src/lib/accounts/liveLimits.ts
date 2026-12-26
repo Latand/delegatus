@@ -11,7 +11,7 @@ import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout
 import { codexSignOutConfirmed, gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
-import { forgetCachedLimits } from "@/lib/limits";
+import { claudeProbeDeferred, forgetCachedLimits } from "@/lib/limits";
 import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
 
 /**
@@ -62,7 +62,7 @@ export function recordLiveObservation(
   const previous = registry.quotaObservations?.(observation.engine).find(item => item.accountId === observation.accountId);
   const merged = observation.engine === "codex"
     ? reconcileCodexQuota(observation, previous, LIVE_READ_BOOT_ID)
-    : observation.engine === "claude" ? reconcileClaudeQuota(observation, previous, LIVE_READ_BOOT_ID)
+    : observation.engine === "claude" ? reconcileClaudeQuota(observation, previous, LIVE_READ_BOOT_ID, deps.now)
       : durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
   if (merged === previous) return merged;
   const durable = observation.engine === "claude" || observation.engine === "codex"
@@ -101,12 +101,16 @@ export async function recordLiveObservationOffLoop(
 export async function refreshAccountLimits(engine: MigrationEngine, accountId: string, deps: LiveLimitsDeps = {}): Promise<LimitsRefreshResult> {
   const probe = deps.probe ?? liveQuotaProbe;
   const now = deps.now ?? Date.now();
+  if (engine === "claude" && deps.phase === "spawn-admission") {
+    const row = (deps.registry ?? agentRegistry()).quotaObservations?.(engine).find(item => item.accountId === accountId);
+    if (claudeProbeDeferred(accountId, now, row)) return { kind: "probe_failed", detail: "oauth-rate-limited" };
+  }
   const found = probe.list(engine).find((candidate) => candidate.id === accountId);
   if (!found) return { kind: "unknown_account" };
   const account: ClaudeAccount | CodexAccount = engine === "claude" ? found as ClaudeAccount : found as CodexAccount;
   try {
     const observation = await Promise.race([
-      probe.probe(engine, account, now, { force: true }),
+      probe.probe(engine, account, now, deps.phase === "spawn-admission" && engine === "claude" ? { reset: true } : { force: true }),
       probeTimeout(deps.timeoutMs ?? PROBE_TIMEOUT_MS),
     ]);
     return { kind: "refreshed", account, observation: await recordLiveObservationOffLoop(observation, account.kind, { ...deps, now }), probed: observation };
@@ -190,6 +194,7 @@ export async function refreshStaleExhaustion(
   const pending: Promise<void>[] = [];
   for (const accountId of new Set(accountIds)) {
     const observation = observations.find((candidate) => candidate.accountId === accountId);
+    if (engine === "claude" && claudeProbeDeferred(accountId, now, observation)) continue;
     if (!exhaustionNeedsLiveRead(observation, now, options.model)) continue;
     const key = `${engine}:${accountId}`;
     const previous = reads.get(key);

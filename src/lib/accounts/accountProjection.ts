@@ -43,6 +43,7 @@ export interface AccountObservationProjection {
   paidCredits?: { balance: string | null; checkedAt: string | null };
   auth: { state: AccountAuthState; method: null; email: null; plan: string | null; checkedAt: string | null };
   limits: {
+    freshMs?: number;
     state: "fresh" | "stale" | "unavailable";
     session: NonNullable<DurableQuotaObservation["limits"]>["session"];
     weekly: NonNullable<DurableQuotaObservation["limits"]>["weekly"];
@@ -79,6 +80,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
     engine: observation.engine,
     accountId: observation.accountId,
     authenticated: observation.authenticated,
+    limitReached: observation.limitReached,
     limits: observation.limits,
     provenance: observation.provenance,
     observedAt: Date.parse(observation.observedAt),
@@ -99,6 +101,7 @@ export function accountProjection(observation: DurableQuotaObservation | undefin
       checkedAt: observation?.authCheckedAt ?? null,
     },
     limits: {
+      ...(observation?.provenance.pollMinutes ? { freshMs: quotaFreshMs(observation.provenance) } : {}),
       state: limitsFresh ? "fresh" : observation?.limits ? "stale" : "unavailable",
       session: observation?.limits?.session ?? null,
       weekly: observation?.limits?.weekly ?? null,
