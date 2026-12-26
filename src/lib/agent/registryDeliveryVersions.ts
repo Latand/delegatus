@@ -103,6 +103,9 @@ export function deliveryHeaderSql(collection: DeliveryCollection, keyed: boolean
   // pane. An empty session still permits a match by structured operation id.
   const host = collection === "receipts" ? `
     r.rowid AS host_order,
+    CASE WHEN c.archive_id IS NULL AND json_extract(value_json,'$.state') IS NULL
+      AND json_extract(value_json,'$.admissionOwner') IS NULL
+      AND json_extract(value_json,'$.queuedPinnedSpawn') IS NULL THEN 1 ELSE 0 END AS legacy_unprojected,
     CASE WHEN c.archive_id IS NULL AND (json_extract(value_json,'$.verifiedHost.agent') IS NOT NULL
       OR json_extract(value_json,'$.pane.panePid') IS NOT NULL)
       THEN coalesce(json_extract(value_json,'$.key.engine')||':'||json_extract(value_json,'$.key.sessionId'),'')

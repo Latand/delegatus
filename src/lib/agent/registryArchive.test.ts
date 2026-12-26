@@ -5,6 +5,7 @@ import { afterEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { AgentRegistry, normalizeRegistry } from "./registry";
+import { accountLiveSessionKind, liveAccountConversationIds } from "./accountLiveness";
 import { registryConversationsForPath, registryLivenessRows, registryRowsMatching, SqliteAgentRegistryStore } from "./sqliteRegistryStore";
 import { ARCHIVE_CANDIDATES, archiveCandidates, archiveInactiveRegistryRows, installRegistryArchive } from "./registryArchive";
 import { normalizeHostMemory } from "@/lib/runtime/agentMemoryState";
@@ -355,7 +356,7 @@ test.skipIf(process.platform !== "linux")("empty wake and host lookups leave rec
   expect(hosts).toBeLessThan(64);
 });
 
-test("pending operator wakes preserve the limit and order on current and older files", () => {
+test("pending operator wakes keep the same page when a peer drops the index during selection", () => {
   const { open, initial, filename } = fixture();
   for (const [i, state] of (["pending", "recorded", "pending", "reserved", "pending"] as const).entries()) {
     const launchId = `wake-${i}`;
@@ -368,9 +369,20 @@ test("pending operator wakes preserve the limit and order on current and older f
     expect(reader.pendingOperatorLaunchWakes(2).map(row => row.launchId)).toEqual(["wake-4", "wake-0"]);
     expect(reader.pendingOperatorLaunchWakes(8).map(row => row.launchId)).toEqual(["wake-4", "wake-0", "wake-2"]);
   };
+  const db = (store as unknown as { db: Database }).db;
+  const query = db.query.bind(db);
+  let dropped = false;
+  db.query = ((sql: string) => {
+    const statement = query(sql);
+    if (!dropped && sql.includes("INDEXED BY registry_operator_launch_wakes")) {
+      const peer = new Database(filename);
+      try { peer.run("DROP INDEX registry_operator_launch_wakes"); } finally { peer.close(); }
+      dropped = true;
+    }
+    return statement;
+  }) as typeof db.query;
   check(store);
-  const db = new Database(filename);
-  try { db.run("DROP INDEX registry_operator_launch_wakes"); } finally { db.close(); }
+  expect(dropped).toBe(true);
   const reader = new SqliteAgentRegistryStore(filename, { initialSnapshot: initial, normalize: normalizeRegistry, readOnly: true });
   stores.push(reader);
   check(reader);
@@ -389,6 +401,57 @@ function eagerReader({ filename, initial }: ReturnType<typeof fixture>) {
   }
 }
 
+test.each(["missing", "null"] as const)("resident receipts with %s state retain host evidence across replay", async state => {
+  const f = fixture();
+  const { entries, conversations, receipts } = f.initial;
+  const entry = entries[`codex:${id(1)}`]!;
+  entry.status = "unhosted";
+  entry.structuredHostOperationId = "operation";
+  const pid = { pid: 42, startIdentity: "fixture" };
+  const host = { kind: "tmux" as const, endpoint: "fixture", server: pid, paneId: "pane",
+    panePid: pid, windowName: "fixture", agent: pid, argv: [] };
+  const pane = { endpoint: "fixture", server: pid, paneId: "pane", target: "fixture", panePid: pid };
+  f.initial.receipts = {};
+  for (const [i, launchId] of ["session", "operation"].entries()) {
+    const accountId = `fixture-${i}`;
+    const conversationId = f.conversationId(i);
+    conversations[conversationId]!.generations[0]!.accountId = accountId;
+    f.initial.receipts[launchId] = { ...receipts["archive-launch-0"]!, launchId, accountId, conversationId,
+      createdAt: "2026-01-01T00:00:00Z", admissionOwner: null, queuedPinnedSpawn: null,
+      key: i ? null : entry.key, verifiedHost: i ? null : host, pane: i ? pane : null };
+  }
+  f.open();
+  const peer = new Database(f.filename);
+  const options = { now: () => Date.UTC(2026, 11, 26), pidAlive: (p: number) => p === pid.pid, processIdentity: () => pid.startIdentity };
+  const check = (file: ReturnType<typeof normalizeRegistry>, live: boolean) => {
+    expect(registryLivenessRows(file).receipts.map(row => row.launchId)).toEqual(live ? ["session", "operation"] : []);
+    for (const i of [0, 1]) {
+      expect(accountLiveSessionKind(file, "codex", `fixture-${i}`, options)).toBe(live ? "live_sessions" : null);
+      expect(liveAccountConversationIds(file, "codex", `fixture-${i}`, options)).toEqual(live ? [f.conversationId(i)] : []);
+    }
+  };
+  try {
+    peer.run(`UPDATE registry_rows SET value_json=${state === "missing" ? "json_remove(value_json,'$.state')" : "json_set(value_json,'$.state',NULL)"}
+      WHERE collection='receipts'`);
+    const metrics = { loads: 0, reads: 0 };
+    const sync = f.open(metrics), prepared = f.open();
+    const snapshots = async () => [sync.readOnlySnapshot().file, (await prepared.prepareReadOnlySnapshot()).file];
+    const held = await snapshots();
+    const loads = metrics.loads;
+    check(eagerReader(f).readOnlySnapshot().file, true);
+    for (const file of held) check(file, true);
+    peer.run("UPDATE registry_rows SET value_json=json_remove(value_json,'$.verifiedHost','$.pane') WHERE collection='receipts'");
+    const absent = await snapshots();
+    for (const file of absent) check(file, false);
+    for (const file of held) check(file, true);
+    peer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.verifiedHost',json(?)) WHERE collection='receipts' AND row_key='session'", [JSON.stringify(host)]);
+    peer.run("UPDATE registry_rows SET value_json=json_set(value_json,'$.pane',json(?)) WHERE collection='receipts' AND row_key='operation'", [JSON.stringify(pane)]);
+    for (const file of await snapshots()) check(file, true);
+    for (const file of absent) check(file, false);
+    expect(metrics.loads).toBe(loads);
+  } finally { peer.close(); }
+});
+
 test("settled host headers match eager SQL across archive, peer changes and held views", async () => {
   const f = fixture();
   const { entries, receipts } = f.initial;
@@ -399,7 +462,7 @@ test("settled host headers match eager SQL across archive, peer changes and held
   const pane = { endpoint: "fixture", server: pid, paneId: "pane", target: "fixture", panePid: pid };
   entry.structuredHostOperationId = "operation";
   const template = receipts["archive-launch-0"]!;
-  for (const launchId of ["host", "pane", "both", "neither", "operation", "cold"]) {
+  for (const launchId of ["host", "pane", "legacy", "both", "neither", "operation", "cold"]) {
     receipts[launchId] = { ...template, launchId, key: launchId === "operation" ? null : launchId === "cold" ? template.key : entry.key,
       verifiedHost: launchId === "neither" || launchId === "pane" ? null : host,
       pane: launchId === "pane" || launchId === "both" ? pane : null };
@@ -407,11 +470,16 @@ test("settled host headers match eager SQL across archive, peer changes and held
   const writer = f.open();
   archiveAll(writer);
   writer.mutate(file => { file.entries[`codex:${id(0)}`]!.status = "idle"; });
+  // This resident row belongs between two deferred rows in the same session.
+  const peer = new Database(f.filename);
+  try {
+    peer.run("UPDATE registry_rows SET value_json=json_remove(value_json,'$.state') WHERE collection='receipts' AND row_key='legacy'");
+  } finally { peer.close(); }
   const reader = f.open();
   const eager = eagerReader(f);
   const selected = (file: ReturnType<typeof normalizeRegistry>) => registryLivenessRows(file).receipts.map(row => row.launchId);
   const held = (await reader.prepareReadOnlySnapshot()).file;
-  const before = ["archive-launch-2", "host", "pane", "both", "operation"];
+  const before = ["archive-launch-2", "host", "pane", "legacy", "both", "operation"];
   expect(selected(held)).toEqual(before);
   expect(selected(eager.readOnlySnapshot().file)).toEqual(before);
   writer.mutate(file => {
@@ -419,7 +487,7 @@ test("settled host headers match eager SQL across archive, peer changes and held
     file.receipts.neither!.verifiedHost = host;
     file.receipts.operation!.verifiedHost = null;
   });
-  const after = ["archive-launch-2", "pane", "both", "neither"];
+  const after = ["archive-launch-2", "pane", "legacy", "both", "neither"];
   expect(selected((await reader.prepareReadOnlySnapshot()).file)).toEqual(after);
   expect(selected(eager.readOnlySnapshot().file)).toEqual(after);
   expect(selected(held)).toEqual(before);

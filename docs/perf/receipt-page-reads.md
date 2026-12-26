@@ -2,8 +2,12 @@
 
 The December 26 loop record identifies one 22,836 ms call by collection and
 method. It contains no SQL. Replaying the two consumers on synthetic state
-exposed **two different expensive statements**. The production statement
-and the effect on nightly pauses remain unconfirmed.
+exposed **two different expensive statements**. A separate read-only
+production replay identified the governor seat's pending launch lookup
+as the likely cause. SQLite 3.53.2 chose `registry_conversations_launch_cwd`
+and made 111,859 reads for zero results. Forcing the existing wake index
+took three reads for the same result. These are read calls, distinct from
+the page counts below. The original loop record cannot prove the plan.
 
 ## Statement replay
 
@@ -39,7 +43,15 @@ reader for an active governor seat (`src/lib/monitor/seatTickController.ts:2723`
 SQLite chose `registry_rows_failure_repair` on collection alone, then a
 temporary sort. Selecting the existing partial index
 `registry_operator_launch_wakes` also took one page on the base file.
-The reader checks availability so older files remain readable.
+The reader retries the original selection only if SQLite reports a missing
+wake index or no query solution during preparation or execution. This also
+covers read-only files and a peer removing the index during selection.
+
+A separate cold-cache comparison on a 330 MB synthetic file with three
+concurrent direct I/O workers measured 249–518 ms before the hint and
+1–2 ms with it. The runner did not reproduce the 22.8 s production pause.
+Compare the hour on each side of deployment and the first nightly backup
+after deployment before concluding that the pauses have stopped.
 
 `runStructuredHostRetirementSweep` asks for entries, which also selected
 receipts. Its separate open-state probes reuse pages within the sweep.
@@ -57,13 +69,26 @@ status except dead, including unhosted. It also retains dead rows with
 process, scope, claim, pending action or survivor evidence. Inventory
 recovery can settle a launch as unhosted (`src/lib/agent/registry.ts:12771`).
 All 2,500 candidates in this replay yielded zero structured retirement
-targets. Production's exact mix is unknown. Narrowing membership needs a
-separate audit of recovery and archive rules, since an unhosted entry can
-still link a verified receipt to a session.
+targets. The December 26 production census counted 2,517 candidates.
+Of those, 33 were idle or live, 44 were unhosted and 2,440 were dead with
+only `structuredHost.memory.unit` retained. These rows dated from October 2
+through November 25. A unit reference keeps cleanup possible even when
+there is no recorded process.
+
+The same selection feeds account removal (`src/lib/agent/accountLiveness.ts`),
+activity (`src/lib/lifecycle/liveness.ts`), member launches and pending spawn
+recovery (`src/lib/agent/registry.ts`), the reaper's starting check
+(`src/lib/reaperRuntime.ts`) and retirement (`src/lib/runtime/structuredHostRetirement.ts`).
+Clearing stale units could make entries eligible for archival and workspace
+cleanup. That requires a separate rehearsal on a verified copy, checking
+unit absence and other owners again before each batch and testing restoration
+from a saved key-to-unit list. This change leaves those records intact.
 
 The existing sliced header reader now keeps session and launch lookups for
-settled receipts with stored host or pane evidence. They share the view's
-lifetime and journal replacements. Archived rows never enter them. The
+settled receipts with stored host or pane evidence. It also tracks resident
+receipts whose missing or null state excludes them from the open projection.
+SQL tests the stored process fields before normalization. The lookups share
+the view's lifetime and journal replacements. Archived rows never enter them. The
 ordinary lookup reads no receipt bodies to reject candidates, including
 operation IDs. Only matches need hydration. The explicit eager compatibility
 mode retains the SQL path. There is no new database object, backfill, format
