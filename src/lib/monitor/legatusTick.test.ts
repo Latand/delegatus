@@ -65,7 +65,7 @@ import { PUT as operatorSettingsPUT } from "@/app/api/operator/settings/route";
 import { GET as legatusGET } from "@/app/api/legatus/route";
 import { GET as decisionLogGET } from "@/app/api/legatus/decisions/route";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
-import { updateOperatorSettings } from "@/lib/operator/settings";
+import { readOperatorSettings, updateOperatorSettings } from "@/lib/operator/settings";
 
 const DESTINATION = "agenda-destination";
 const WORKER = "conversation_agenda_destination";
@@ -787,6 +787,9 @@ test("the ordinary task tools follow the current designation through creation, r
   const changedBy = { kind: "operator" as const };
   try {
     expect(updateOperatorSettings({ legatus: { enabled: true, changedBy } }, AT)).toBeTruthy();
+    const { admitReservedLaunch } = await import("@/lib/tasks/launchMembership");
+    expect(() => admitReservedLaunch({ role: "legatus", engine: "codex", cwd: undefined, explicitProject: project, clientAttemptId: "forged" },
+      { launchId: "forged", conversationId: "conversation_stranger" }, () => {})).toThrow("service task");
     const created = await service.callTool("create_task", create);
     expect(created).toMatchObject({ ok: true, task: { project, text: create.text } });
     if (!created.ok) throw new Error(created.error);
@@ -810,6 +813,19 @@ test("the ordinary task tools follow the current designation through creation, r
     };
     expect(await screen(owner.id)).toMatchObject([{ id: taskId, project, hold: change.hold }]);
     expect(await screen(member.id)).toEqual([]);
+    const { taskFilesDependencies } = await import("@/lib/taskFiles/dependencies");
+    const { pipelineTaskLinkError } = await import("@/lib/pipelines/store");
+    const { spawnTaskProjectError } = await import("@/lib/agent/spawnAdmission");
+    const { loadPrototypeTask } = await import("@/lib/tasks/store");
+    const { orderTask } = await import("@/lib/decisions/orderReads");
+    expect(orderTask(taskId)).toBeNull();
+    expect(taskFilesDependencies().task(taskId)).toBeNull();
+    expect(loadPrototypeTask(taskId)).toBeNull();
+    expect(spawnTaskProjectError(taskId, "/work")).toEqual(spawnTaskProjectError("absent", "/work"));
+    expect(pipelineTaskLinkError({ project: DESTINATION }, [taskId], loadTasks()))
+      .toEqual(pipelineTaskLinkError({ project: DESTINATION }, [taskId], []));
+    const { productionObserverSources } = await import("@/lib/mcp/observer/sources");
+    expect(await productionObserverSources().legatusScreen(() => true, true)).toMatchObject({ tasks: [] });
     revoke();
     expect((await service.callTool("get_task", read)).ok).toBe(false);
     expect((await service.callTool("update_task", change)).ok).toBe(false);
@@ -828,6 +844,9 @@ test("the ordinary task tools follow the current designation through creation, r
     if (!createdBySuccessor.ok) throw new Error(createdBySuccessor.error);
     const successorTaskId = String(createdBySuccessor.taskId);
     expect(successorTaskId).not.toBe(taskId);
+    expect(await service.callTool("update_task", { taskId, clientRequestId: "finish-inherited", status: "done", full: true }))
+      .toMatchObject({ ok: true, task: { id: taskId, status: "done" } });
+    expect(await screen(owner.id)).toEqual(expect.arrayContaining([expect.objectContaining({ id: taskId, status: "done" })]));
     expect(await openService().callTool("create_task", successorCreate)).toMatchObject({ ok: true, taskId: successorTaskId, replay: true });
     expect(new Set(loadLegatusTasks(project).map(row => row.id))).toEqual(new Set([taskId, successorTaskId]));
   } finally {
@@ -938,6 +957,18 @@ test.each([true, false])("link_task_to_pipeline protects service tasks and their
     switchTo(true);
     saveTasks([privateTask, ordinaryTask]);
     const before = loadLegatusTasks(project);
+    for (const [tool, input] of [
+      ["get_task", { full: true }],
+      ["update_task", { text: "Forged edit" }],
+      ["link_task_to_pipeline", { pipelineId: pipeline.id, full: true }],
+    ] as const) {
+      const probe = async (taskId: string) => {
+        const response = await service.callTool(tool, { ...input, taskId, clientRequestId: "probe-" + tool + "-" + taskId });
+        if (response.ok) throw new Error("private task access");
+        return [response.error, response.code, response.details, response.retryable];
+      };
+      expect(await probe(privateTask.id)).toEqual(await probe("missing"));
+    }
     await refuse(service.callTool("get_task", { taskId: privateTask.id, full: true }));
     await refuse(link());
     expect(loadLegatusTasks(project)).toEqual(before);
@@ -1570,14 +1601,19 @@ test("Legatus reads its own taskless form before and after the operator answers,
   const operatorOnly = await form("Operator approval", LEGATUS, project, questions.map((question, index) => index ? question : { ...question, skippable: false }));
   expect(await readable(operatorOnly.id)).toMatchObject({ waitingReviewId: operatorOnly.id });
 
-  saveTasks([{ id: "agenda-task", project, text: "Choose next steps", status: "inbox", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT }]);
+  saveTasks([{ id: "agenda-task", project: DESTINATION, text: "Choose next steps", status: "inbox", placement: "unplaced", assignments: [], createdAt: AT, updatedAt: AT }]);
+  const bound = await form("Bound to a task", LEGATUS, DESTINATION, questions, "agenda-task");
+  // Restore a historical association that new publications refuse.
+  saveTasks(loadTasks().map(task => ({ ...task, project,
+    prototypeReviews: task.prototypeReviews?.map(round => ({ ...round, project })) })));
+  await expect(form("New association", LEGATUS, project, questions, "agenda-task")).rejects.toThrow("task not found");
   const native = await form("Native association", LEGATUS);
   mutatePrototypeRound(null, native.id, held => { held.nativeAssociation = {} as NonNullable<typeof held.nativeAssociation>; });
   const foreign = [
     await form("Neighbour in the agenda project", "conversation_agenda_neighbour"),
     await form("No recorded publisher", null),
     await form("Agenda project of another installation", LEGATUS, "legatus:another-installation"),
-    await form("Bound to a task", LEGATUS, project, questions, "agenda-task"),
+    bound,
     native,
   ];
   for (const round of foreign) {
@@ -1976,7 +2012,8 @@ test("rotation preserves delivered episodes and delivers unacknowledged and new 
     { conversationId: WORKER });
   using db = new Database(path.join(process.env.LLV_STATE_DIR!, "state.sqlite"));
   const legacyReconcile = db.transaction((seat: ReturnType<typeof designate>) => {
-    const generation = JSON.stringify([AT, seat.conversationId, seat.seatEpoch]);
+    // A switch cycle in the same millisecond still gets a fresh grant.
+    const generation = JSON.stringify([readOperatorSettings().legatus!.changedAt, seat.conversationId, seat.seatEpoch]);
     db.query(requeueWaitingLegatusFormsSql).run(generation);
     db.query(retireSupersededLegatusFormsSql).run(generation);
     db.query(`INSERT INTO legatus_agenda_reconciliation(singleton, generation) VALUES (1, ?)

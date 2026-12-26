@@ -3,7 +3,7 @@ import { readSeatText } from "@/lib/orchestrator/seatText";
 import { legatusMessageReceipt, legatusSeatOperationId, recoverLegatusMessage } from "@/lib/monitor/seatAgenda";
 import { unconfirmedMessagesForConversation } from "@/lib/monitor/seatRecoveryAlarmRead";
 import { captureLegatusTaskAuthority, currentLegatusSeat, legatusOwnsTasks, legatusSeatProjectAccess, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, isSystemRunTask } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { prototypeStageForConversation, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER } from "@/lib/prototypeReview/world";
 import { existingTeamStore } from "@/lib/team/store";
@@ -2653,7 +2653,7 @@ async function withTaskCallLease<R>(context: McpToolCallContext = {}, operation:
 
 function taskSeat(dependencies: ViewerMcpDomainDependencies) {
   const caller = boardAttribution(dependencies);
-  return caller.via ? null : currentLegatusSeat(caller.conversationId);
+  return caller.via || currentMcpHttpCaller()?.oauthMember ? null : currentLegatusSeat(caller.conversationId);
 }
 
 function assertTaskProject(project: string, dependencies: ViewerMcpDomainDependencies) {
@@ -2776,7 +2776,8 @@ async function refineBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     assertWorkspaceMcpCall();
     context?.assertCaller?.();
     const before = new Map(tasks.map(task => [task.id, fieldValues(task)]));
-    const outcome = refineTask(tasks, { callerConversationId: caller.conversationId!, taskId, text });
+    const outcome = refineTask(tasks, { callerConversationId: caller.conversationId!, taskId, text,
+      legatusProject: taskSeat(dependencies)?.project });
     if (outcome.ok) for (const entry of outcome.refined) {
       const task = outcome.tasks.find(task => task.id === entry.taskId)!;
       assertTaskProject(task.project, dependencies);
@@ -2804,7 +2805,7 @@ function admitTaskDuePatch(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
   if (args.refine !== undefined || !Object.hasOwn(args, "dueAt") && !Object.hasOwn(args, "dueTz")) return;
   const taskId = required(args, "taskId");
   const task = taskSelectionSource()?.read(taskId);
-  if (!task) return; // The ordinary command owns the missing-task refusal.
+  if (!task || (isLegatusProject(task.project) && !legatusOwnsTasks(taskSeat(dependencies), task.project))) return; // The ordinary command owns the missing-task refusal.
   assertTaskProject(task.project, dependencies);
   const result = taskDuePatch(task, args as PatchTaskInput, new Date().toISOString(), { actor: actionMember() ? "operator" : "agent", dueStepLane: dueStepLaneOf(dependencies) });
   if (!result.ok) throw new McpUnadmittedRefusal(result.error, { code: result.code ?? "TASK_INVALID_FIELD", field: result.field, status: result.status });
@@ -2836,7 +2837,8 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
   const checked: { row?: AgentLivenessRecord; probe: AgentLivenessSources["probe"] }[] = [];
   let checkedAssignments: string | undefined;
   if (maintainer && closingOrHiding) {
-    const task = loadTasks().find(t => t.id === taskId);
+    const held = taskSelectionSource()?.read(taskId);
+    const task = held && !isLegatusProject(held.project) ? held : undefined;
     checkedAssignments = JSON.stringify(task?.assignments);
     for (const { conversationId, path } of task?.assignments ?? []) {
       const sources = dependencies.livenessSources();
@@ -2850,6 +2852,7 @@ async function updateBoardTask(args: McpToolArgs, dependencies: ViewerMcpDomainD
     context?.assertCaller?.();
     const exitNotes: string[] = [];
     prior = readMutationTask(tasks, taskId);
+    if (prior && isLegatusProject(prior.project) && !legatusOwnsTasks(taskSeat(dependencies), prior.project)) prior = undefined;
     const legatusProject = prior && assertTaskProject(prior.project, dependencies);
     assertWorkspaceMcpCall(prior?.project);
     const pipelines = maintainer ? dependencies.listPipelineRecords?.() ?? dependencies.getPipelines?.().pipelines ?? [] : [];
@@ -3468,7 +3471,7 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
 }
 
 const refuseTaskLinkAuthority = (): never => {
-  throw new McpUnadmittedRefusal("task is outside this caller's project access", { code: "TASK_PROJECT_REFUSED", status: 403, retryable: false });
+  throw new McpUnadmittedRefusal("task not found", { code: "TASK_NOT_FOUND", status: 404, retryable: false });
 };
 
 async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPipelineDependencies, domain: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
@@ -3509,7 +3512,7 @@ async function linkTaskToPipeline(args: McpToolArgs, dependencies: LinkTaskToPip
         state: "handoff",
         error: null,
         at,
-      }], at);
+      }], at, assertServiceTask ? task?.project : undefined);
       if (outcome.ok) changedFields = changedFieldNames(before, outcome.task);
       return { tasks: outcome.ok ? outcome.tasks : undefined, result: outcome };
     });
@@ -7675,7 +7678,7 @@ async function listTasks(args: McpToolArgs, dependencies: ViewerMcpDomainDepende
       return lanes?.some(lane => canonicalProject(lane.project) === owner && pipelineMatchesPr(lane, number));
     }
     : !productionSource ? taskReferenceMatch(dependencies, scope.project, number) : undefined;
-  const fallback = !source && !productionSource ? taskReadModel(dependencies).filter(task => !isLegatusProject(task.project) || task.project === scope.project) : [];
+  const fallback = !source && !productionSource ? taskReadModel(dependencies).filter(task => !isLegatusProject(task.project) || task.project === scope.project && !isSystemRunTask(task)) : [];
   const queryIds = reference && !source
     ? fallback.filter(task => (!scope.project || canonicalProject(task.project) === scope.project) && reference(task)).map(task => task.id).sort() : undefined;
   const matchingIds = queryIds ? new Set(queryIds) : undefined;
@@ -7740,7 +7743,8 @@ async function getTask(args: McpToolArgs, dependencies: ViewerMcpDomainDependenc
   const stored = source?.read(taskId);
   const task = source ? (stored ? taskWithLinks(stored, dependencies) : null)
     : taskById.get(taskReadModel(dependencies))!.get(taskId);
-  if (!task) throw new Error("task not found");
+  if (!task || (isLegatusProject(task.project) && (!legatusOwnsTasks(taskSeat(dependencies), task.project)
+    || isSystemRunTask(task)))) throw new Error("task not found");
   assertTaskProject(task.project, dependencies);
   const workLinks = args.compact === true ? null : taskWorkLinks(task, carriedPipelines(task.pipelineIds, dependencies));
   const remote = isLegatusProject(task.project) ? { rows: [], unavailable: false } : await readRemoteAgentRows(task.project);
@@ -8856,7 +8860,7 @@ async function focusTargetProject(
     }
     case "task": {
       const task = dependencies.loadTasks().find((candidate) => candidate.id === target.taskId);
-      if (!task) throw new Error("task not found");
+      if (!task || isLegatusProject(task.project)) throw new Error("task not found");
       return task.project;
     }
     case "draft":
@@ -8996,7 +9000,7 @@ function prototypeDismissalAuthority(args: McpToolArgs, dependencies: ViewerMcpD
     const admission = permitAttentionDismissal(authority, seats, null);
     if (!admission.allowed) throw new McpToolRefusal(admission.error, { code: "DISMISS_NOT_PERMITTED" });
     const owner = target.taskId === null ? mcpPrototypeRound(null, target.reviewId)
-      : dependencies.loadTasks().find(task => task.id === target.taskId);
+      : dependencies.loadTasks().find(task => task.id === target.taskId && !isLegatusProject(task.project));
     if (!owner) throw new McpToolRefusal("prototype review not found", { code: "REVIEW_NOT_FOUND" });
     const verdict = permitAttentionDismissal(authority, seats, canonicalOrchestratorProject(owner.project));
     if (!verdict.allowed) throw new McpToolRefusal(verdict.error, { code: "DISMISS_NOT_PERMITTED" });
@@ -9056,7 +9060,7 @@ async function dismissThroughService(
     rawProject = project;
   } else if (target.kind === "prototype") {
     const round = target.taskId === null ? mcpPrototypeRound(null, target.reviewId) : null;
-    const task = target.taskId === null ? null : dependencies.loadTasks().find(t => t.id === target.taskId);
+    const task = target.taskId === null ? null : dependencies.loadTasks().find(t => t.id === target.taskId && !isLegatusProject(t.project));
     if (!round && !task) throw new McpToolRefusal("prototype review not found", { code: "REVIEW_NOT_FOUND" });
     rawProject = (round ?? task)!.project;
   } else if (target.kind === "pipeline") {
@@ -10557,7 +10561,7 @@ export function viewerMcpBindings(
             return (source ? source.read(taskId) : domainDependencies.loadTasks().find(task => task.id === taskId))?.project;
           };
           const project = taskProject();
-          if (project === undefined) throw new McpUnadmittedRefusal("task not found", { code: "TASK_NOT_FOUND", status: 404, retryable: false });
+          if (project === undefined) return refuseTaskLinkAuthority();
           const serviceProject = project && isLegatusProject(project) ? project : null;
           const seat = serviceProject ? taskSeat(domainDependencies) : null;
           if (serviceProject && seat?.project !== serviceProject) return refuseTaskLinkAuthority();

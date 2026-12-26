@@ -63,7 +63,7 @@ test("an ordinary launch cannot select a service task by id or inherit it from a
   for (const target of [{ taskIds: [task.id] }, { explicitProject: task.project }]) {
     const launch = { engine: "codex", cwd: "/repo", ...target };
     expect(() => admitReservedLaunch(launch, receipt, () => {}, ports(input => ensureTaskMembership(stored.tasks, input))))
-      .toThrow("the service task belongs to the local Legatus seat");
+      .toThrow("taskIds" in target ? "task service-task is not available" : "the service task belongs to the local Legatus seat");
   }
   const child = admitReservedLaunch({ engine: "codex", cwd: "/repo", parentConversationId: "conversation_seat" }, receipt,
     () => {}, ports(input => ensureTaskMembership(stored.tasks, input, { id: () => "child-task" })));
@@ -199,7 +199,7 @@ test("a recovered receipt re-establishes membership from its durable fields befo
     ports((input) => { commits.push(input); return { ok: true, tasks: [], taskIds: ["held"], created: [], changed: false }; }),
   );
   expect(result.ok && result.taskIds).toEqual(["held"]);
-  expect(commits).toEqual([{ project: "chosen", origin: { kind: "launch", key: "attempt-q" }, title: "Queued until later", description: "Continue the queued work", titled: true, identity: { launchId: "launch-q", conversationId: "conversation_q", clientAttemptId: "attempt-q", engine: "claude" }, admit: expect.any(Function),
+  expect(commits).toEqual([{ project: "chosen", origin: { kind: "launch", key: "attempt-q" }, title: "Queued until later", description: "Continue the queued work", titled: true, identity: { launchId: "launch-q", conversationId: "conversation_q", clientAttemptId: "attempt-q", engine: "claude" }, visibleTarget: expect.any(Function), admit: expect.any(Function),
     admitRelated: { identities: [{ conversationId: "conversation_q" }], admit: expect.any(Function) } }]);
   expect(() => admitRecoveredLaunch(
     { launchId: "launch-q", conversationId: "conversation_q", engine: "claude", cwd: "/repo", clientAttemptId: null, explicitProject: null, launchProfile: {}, launchDisplay: null },

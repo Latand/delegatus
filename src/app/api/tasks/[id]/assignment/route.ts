@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import fs from "node:fs";
 
@@ -13,7 +14,7 @@ import { taskForResponse } from "@/lib/prototypeReview/read";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { applyAssignmentPatches, assignmentRefFromBody, dismissUnstartedLaunch, removeAssignment, type AssignmentPatch } from "@/lib/tasks/commands";
 import { isoNow } from "@/lib/tasks/helpers";
-import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds, loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { ApiError } from "@/lib/types";
 
@@ -83,8 +84,9 @@ async function postAssignment(
   if (!path) return NextResponse.json({ error: "path is required" }, { status: 400 });
 
   const { id } = await ctx.params;
-  const task = dependencies.loadTasks().find((candidate) => candidate.id === id);
-  if (!task) return NextResponse.json({ error: "task not found" }, { status: 404 });
+  const task = dependencies.loadTasks === loadTasksForList ? loadOrdinaryTasksByIds(new Set([id]))[0]
+    : dependencies.loadTasks().find((candidate) => candidate.id === id);
+  if (!task || isLegatusProject(task.project)) return NextResponse.json({ error: "task not found" }, { status: 404 });
   const existingAssignment = task.assignments.some((assignment) => assignment.path === path);
   if (!existingAssignment) {
     const spawnParams = dependencies.spawnParamsForPath(path);

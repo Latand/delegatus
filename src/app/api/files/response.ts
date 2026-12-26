@@ -1,5 +1,5 @@
 import type { BoardTask } from "@/lib/tasks/types";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, ordinaryBoardTasks } from "@/lib/projects/serviceProject";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { finishedWorkIndex } from "@/lib/attention/finishedWork";
 import { withFinishedAttention } from "@/lib/attention/finishedAttention";
@@ -110,16 +110,6 @@ function projectedProjectCatalog(
     groups.set(project, group);
   }
   return [...groups.values()].sort((left, right) => right.smt - left.smt || left.project.localeCompare(right.project));
-}
-
-const ordinaryTaskSnapshots = new WeakMap<readonly BoardTask[], readonly BoardTask[]>();
-
-function ordinaryBoardTasks(tasks: readonly BoardTask[]): readonly BoardTask[] {
-  const cached = ordinaryTaskSnapshots.get(tasks);
-  if (cached) return cached;
-  const ordinary = tasks.some(task => isLegatusProject(task.project)) ? tasks.filter(task => !isLegatusProject(task.project)) : tasks;
-  if (Object.isFrozen(tasks)) ordinaryTaskSnapshots.set(tasks, ordinary);
-  return ordinary;
 }
 
 function resolveCatalogAlias(

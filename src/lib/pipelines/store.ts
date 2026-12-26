@@ -1,6 +1,7 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { retainArchivedTitle } from "@/lib/done/title";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
 import { retireContinuationPublication } from "./headContinuation";
 import { mergeStageRefusal, MergeStageRefusedError } from "./mergeStageAdmission";
@@ -1524,7 +1525,7 @@ export function archivedPipelinesRevision(): number {
 
 function pipelineSettledForArchive(pipeline: Pipeline, nowMs: number): boolean {
   if (pipeline.provisioningJob) return false;
-  const taskLinks = loadTasksByIds(new Set(pipeline.taskIds)).flatMap(task => task.workLinks ?? []);
+  const taskLinks = loadOrdinaryTasksByIds(new Set(pipeline.taskIds)).flatMap(task => task.workLinks ?? []);
   if (issueDeliveryHoldsArchive(pipeline, nowMs, taskLinks)) return false;
   // The receipt sweep reads the hot collection, even after closure or hiding.
   if (pipeline.merge?.effectUncertain) return false;
@@ -1729,7 +1730,7 @@ export function pipelineTaskLinkError(
   const tasksById = new Map(tasks.map((task) => [task.id, task]));
   for (const taskId of taskIds) {
     const task = tasksById.get(taskId);
-    if (!task) {
+    if (!task || isLegatusProject(task.project)) {
       if (options.allowMissing) continue;
       return `task not found: ${taskId}`;
     }

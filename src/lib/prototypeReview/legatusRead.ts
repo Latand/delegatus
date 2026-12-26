@@ -5,7 +5,7 @@ import { workspacePrincipalAllows } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
-import { loadPrototypeTask } from "@/lib/tasks/store";
+import { loadPrototypeTask, taskSelectionSource } from "@/lib/tasks/store";
 import { PrototypeError } from "./input";
 import { legatusReviewTask, historicalReviewTask } from "./legatusDecisions";
 import { legatusOperatorOnlyForm, operatorOnlySeatQuestions } from "./legatusEligibility";
@@ -37,7 +37,9 @@ export function legatusFormTarget(conversationId: string | null, reviewId: strin
   const seatRound = knownTask == null ? findSeatRound(reviewId) : undefined;
   let taskId = knownTask ?? null;
   if (knownTask === undefined && !seatRound) taskId = legatusReviewTask(reviewId) ?? historicalReviewTask(reviewId);
-  const task = taskId ? loadPrototypeTask(taskId) : null;
+  // Legacy service-bound rounds retain their form-level refusal by review id.
+  // A submitted task id still resolves through the ordinary task boundary.
+  const task = taskId ? knownTask === undefined ? taskSelectionSource()?.read(taskId) : loadPrototypeTask(taskId) : null;
   const round = seatRound ?? task?.prototypeReviews?.find(entry => entry.id === reviewId);
   if (!round || round.taskId !== taskId) throw new PrototypeError("form not found", 404);
   const project = canonicalProject(task?.project ?? round.project);

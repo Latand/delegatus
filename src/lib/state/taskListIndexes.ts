@@ -19,7 +19,7 @@ export function taskListIndexCurrent(name: string, sql: string | undefined) {
   return sql === `CREATE INDEX ${name} ${definitions[name]}`;
 }
 
-export function taskListSeekSql(scoped: boolean, phase: "head" | "tied" | "older") {
+export function taskListSeekSql(scoped: boolean, phase: "head" | "tied" | "older", service = false) {
   const index = scoped ? taskListIndex.project : taskListIndex.installation;
   const range = phase === "tied" ? `${time}=? AND ${id}<?`
     : phase === "older" ? `${time}<? AND ${time}>=?` : `${time}>=?`;
@@ -29,5 +29,6 @@ export function taskListSeekSql(scoped: boolean, phase: "head" | "tied" | "older
   return `SELECT ${id} AS id,${time} AS time,${project} AS project,${status} AS status
     FROM state_rows INDEXED BY ${index}
     WHERE ${taskListPredicate} ${scoped ? `AND ${project}=?` : `AND ${project} NOT GLOB 'legatus:*'`} AND ${status}=? AND ${range}
+    ${service ? "AND NOT (json_extract(value_json,'$.origin.kind') IS 'launch' AND json_extract(value_json,'$.origin.key') IS 'internal-autonomous-runs')" : ""}
     ORDER BY ${order} LIMIT ?`;
 }

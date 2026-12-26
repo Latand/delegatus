@@ -2,7 +2,7 @@ import { agentRegistry, type ConversationLookup } from "@/lib/agent/registry";
 import { publicProvisioningPipeline } from "@/lib/pipelines/provisioningRecord";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { rootIdentity } from "@/lib/root/store";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { freshness, listPresence } from "@/lib/view/presenceStore";
 import type { StoredViewSession } from "@/lib/view/types";
 
@@ -81,7 +81,7 @@ function byAge(left: AttentionRequestV1, right: AttentionRequestV1): number {
     the task file; a test passes its own rows. */
 const productionRecordSources: AttentionRecordSources = {
   pipelines: () => loadPipelinesForList(),
-  tasks: (ids, limit) => loadTasksByIds(ids, undefined, limit),
+  tasks: (ids, limit) => loadOrdinaryTasksByIds(ids, undefined, limit),
   present: (pipelines, now) => withLaneRoutes(pipelines, now.getTime() / 1000).map(publicProvisioningPipeline),
 };
 

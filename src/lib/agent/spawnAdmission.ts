@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -9,7 +10,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { pipelineTaskLinkError } from "@/lib/pipelines/store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { loadTasks } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds, loadTasks } from "@/lib/tasks/store";
 
 import type { RegistryFile, SpawnReceipt } from "./registry";
 
@@ -18,8 +19,8 @@ import type { RegistryFile, SpawnReceipt } from "./registry";
 export function spawnTaskProjectError(taskId: unknown, cwd: string, readTasks: typeof loadTasks = loadTasks): string | null {
   if (typeof taskId !== "string" || !taskId.trim()) return null;
   const id = taskId.trim();
-  const task = readTasks().find(candidate => candidate.id === id);
-  if (!task) return null;
+  const task = readTasks === loadTasks ? loadOrdinaryTasksByIds(new Set([id]))[0] : readTasks().find(candidate => candidate.id === id);
+  if (!task || isLegatusProject(task.project)) return null;
   const taskProject = canonicalProject(task.project);
   const rawCwd = cwd.trim();
   const launchCwd = rawCwd ? path.resolve(rawCwd === "~" || rawCwd.startsWith("~/") ? path.join(os.homedir(), rawCwd.slice(1)) : rawCwd) : "";

@@ -31,7 +31,7 @@ async function workspaceGET(request: NextRequest) {
   const reach = scopeOf(request);
   if (!reach) return workspaceDenied();
   try {
-    return NextResponse.json(legatusScreenRead(reach.allows, reach.owner, undefined, keysOwnerRequest(request)), { headers: { "cache-control": "private, no-store" } });
+    return NextResponse.json(legatusScreenRead(reach.allows, reach.owner, undefined, keysOwnerRequest(request), request.nextUrl.searchParams.get("taskAfter") ?? ""), { headers: { "cache-control": "private, no-store" } });
   } catch (error) {
     console.warn(`[legatus] screen read failed: ${error instanceof Error ? error.message : String(error)}`);
     return NextResponse.json({ error: "the Legatus read is unavailable" }, { status: 503 });

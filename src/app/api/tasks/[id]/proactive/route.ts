@@ -3,7 +3,7 @@ import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { refuseAnonymous, teamActor } from "@/lib/team";
 import { decideProactiveTask, proactiveDecisionSnapshot, validProactiveDecisionToken } from "@/lib/tasks/proactive";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { taskForResponse } from "@/lib/prototypeReview/read";
 
 export const runtime = "nodejs";
@@ -23,7 +23,7 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
   if (refusal) return refusal;
   const { id } = await ctx.params;
   try {
-    const task = loadTasksByIds(new Set([id]))[0];
+    const task = loadOrdinaryTasksByIds(new Set([id]))[0];
     if (!task?.proactive) return NextResponse.json({ error: "invented task not found" }, { status: 404 });
     return NextResponse.json({ ok: true, task: taskForResponse(req, task),
       ...proactiveDecisionSnapshot(task) }, { headers: { "Cache-Control": "no-store" } });

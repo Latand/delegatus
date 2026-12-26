@@ -23,7 +23,7 @@ import { seatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyVi
 import { allSeatConversationsIn, orchestratorSeatIn, previousOrchestratorSeatsIn, seatTaskLookup, type OrchestratorSeat, type PreviousOrchestratorSeat, type SeatConversations, type SeatNotesTask } from "@/lib/orchestrator/seats";
 import { currentSeatFailure, type SeatHostObservation } from "@/lib/orchestrator/seatFailure";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import type { ApiError } from "@/lib/types";
 
@@ -165,9 +165,9 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<SeatStatus |
   const retired = previousOrchestratorSeatsIn(record, project);
   /* The task store is read only when there is a seat to find notes for. A
      failed read leaves the rows without notes; the seat answer still stands. */
-  let tasks: ReturnType<typeof loadTasksForList> = [];
+  let tasks: ReturnType<typeof loadOrdinaryTasksForList> = [];
   if (retired.length || active) {
-    try { tasks = loadTasksForList(); } catch { tasks = []; }
+    try { tasks = loadOrdinaryTasksForList(); } catch { tasks = []; }
   }
   const seatDeputies = active?.conversationId && deputies
     ? deputiesForSeatIn(deputies, active.conversationId).map(seatDeputyView)

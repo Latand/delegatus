@@ -2062,7 +2062,7 @@ export function seatTickProjects(sources: SeatTickSources): string[] {
   const tasks = sources.tasks();
   const linked = tasks.some((task) => task.machine) ? linkedContext() : null;
   for (const task of tasks) {
-    if (linked && !runsHere(task, linked)) continue;
+    if (isLegatusProject(task.project) || linked && !runsHere(task, linked)) continue;
     if ((task.status === "inbox" || task.status === "assigned") && task.project) projects.add(canonicalProject(task.project));
   }
   return [...projects].sort();

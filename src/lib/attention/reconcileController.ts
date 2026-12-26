@@ -65,7 +65,7 @@ async function productionPorts(assertActive: () => void): Promise<AttentionRecon
     import("@/lib/pipelines/store"),
   ]);
   let observedRegistry: ReturnType<ReturnType<typeof registry.agentRegistry>["readOnlySnapshot"]> | undefined;
-  let observedTasks: ReturnType<typeof tasks.loadTasksForList> | undefined;
+  let observedTasks: ReturnType<typeof tasks.loadOrdinaryTasksForList> | undefined;
   let observedLanes: ReturnType<typeof pipelines.loadPipelinesForList> = [];
   let observedArchivedIds: string[] = [];
   let observedArchivedRevision: number | null = null;
@@ -83,7 +83,7 @@ async function productionPorts(assertActive: () => void): Promise<AttentionRecon
         const id = canonical(admission.conversationId);
         if (Number.isFinite(at) && at > (operatorWroteAt.get(id) ?? Number.NEGATIVE_INFINITY)) operatorWroteAt.set(id, at);
       }
-      observedTasks = tasks.loadTasksForList();
+      observedTasks = tasks.loadOrdinaryTasksForList();
       observedLanes = pipelines.loadPipelinesForList();
       observedArchivedIds = pipelineOwnershipIds(body.files, observedRegistry.memberships, new Set(observedLanes.map(lane => lane.id)), canonical);
       observedArchivedRevision = pipelines.archivedPipelinesRevision();
@@ -103,7 +103,7 @@ async function productionPorts(assertActive: () => void): Promise<AttentionRecon
     current: () => {
       assertActive();
       // Any source replacement while admission waited invalidates the observation.
-      if (tasks.loadTasksForList() !== observedTasks || pipelines.loadPipelinesForList() !== observedLanes) return false;
+      if (tasks.loadOrdinaryTasksForList() !== observedTasks || pipelines.loadPipelinesForList() !== observedLanes) return false;
       if (observedArchivedRevision === null || pipelines.archivedPipelinesRevision() !== observedArchivedRevision) return false;
       if (!observedRegistry || registry.agentRegistry().readOnlySnapshot() !== observedRegistry) return false;
       return true;

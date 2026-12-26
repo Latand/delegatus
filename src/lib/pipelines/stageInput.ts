@@ -12,7 +12,7 @@ import { prepareControllerArtifactDirectory, protectExistingControllerArtifacts 
 import { effectiveWorkerLimit } from "@/lib/operator/workerLimit";
 import { publicationRefusalText } from "./publicationRefusal";
 import { isStagePromptContext, renderStagePrompt, type StagePromptContext } from "./prompts";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { resolveStageTestGuidance } from "./testGuidance";
 import type { EffectivePipelineRole, Pipeline, PipelineStage } from "./types";
 import { realExec, type ExecPort } from "@/lib/workflows/provision";
@@ -55,7 +55,7 @@ async function validateStageContext(context: StagePromptContext, checkout: strin
 }
 
 function stagePromptContext(pipeline: Pipeline, context?: StagePromptContext): StagePromptContext {
-  const tasks = pipeline.taskIds.length ? loadTasksByIds(new Set(pipeline.taskIds)) : [];
+  const tasks = pipeline.taskIds.length ? loadOrdinaryTasksByIds(new Set(pipeline.taskIds)) : [];
   const details = tasks.filter(task => task.project === pipeline.project && task.details).map(task => task.details).join("\n\n");
   const resolved = { ...pipeline.inputContext, ...context };
   resolved.taskDetails = [...new Set([details, resolved.taskDetails].filter(Boolean))].join("\n\n") || undefined;

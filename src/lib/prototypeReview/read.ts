@@ -8,7 +8,7 @@ import { prototypeRoot, storedMediaPath } from "./store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { runsElsewhere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeDecision, PrototypeDecisionAuthor, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
 import { formTimerView } from "./formDeadlines";
@@ -168,7 +168,7 @@ export function readSeatRounds(project: string): PrototypeReviewRead {
 /** Every actionable decision of a project, oldest first: waiting forms and
     saved answers whose delivery needs attention. Rounds another installation owns are
     answered there, and a round the operator hid waits on nobody. */
-export function operatorDecisions(project: string, tasks: readonly BoardTask[] = loadTasksForList(), reviewId?: string | null): OperatorDecisionsRead {
+export function operatorDecisions(project: string, tasks: readonly BoardTask[] = loadOrdinaryTasksForList(), reviewId?: string | null): OperatorDecisionsRead {
   const key = canonicalProject(project);
   /* One dismissal snapshot serves every task and the requested round. */
   const index = prototypeDismissals();
@@ -187,7 +187,7 @@ export const ALL_DECISIONS_PROJECT = "*";
 /** Every actionable decision across projects, oldest first, for the Legatus
     column. `allows` is the caller's workspace reach; a project it refuses is
     left out whole, exactly as the project read refuses it. */
-export function operatorDecisionsAcross(allows: (project: string) => boolean, tasks: readonly BoardTask[] = loadTasksForList()): OperatorDecisionsRead {
+export function operatorDecisionsAcross(allows: (project: string) => boolean, tasks: readonly BoardTask[] = loadOrdinaryTasksForList()): OperatorDecisionsRead {
   return { project: ALL_DECISIONS_PROJECT, decisions: decisionsWhere(allows, tasks, loadSeatRounds(), prototypeDismissals()) };
 }
 
@@ -216,7 +216,7 @@ function decisionsWhere(allows: (project: string) => boolean, tasks: readonly Bo
 }
 
 /** One round of a project by its id, open or answered: a seat's own or a task's. */
-export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadTasksForList(), index = prototypeDismissals()): OperatorDecisionView | null {
+export function operatorDecisionRound(project: string, reviewId: string, tasks: readonly BoardTask[] = loadOrdinaryTasksForList(), index = prototypeDismissals()): OperatorDecisionView | null {
   const key = canonicalProject(project);
   const seat = loadSeatRounds(key).find(round => round.id === reviewId);
   if (seat) return withTimer(localRoundViews([seat], null)[0]!, seat, null, timerEnvironment(index));

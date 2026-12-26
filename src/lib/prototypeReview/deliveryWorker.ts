@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { runsElsewhere } from "@/lib/links/linked";
 import { loadTasksForList, taskFeedSource } from "@/lib/tasks/store";
@@ -113,7 +114,7 @@ export function deliverPrototypeDecision(taskId: string | null, reviewId: string
 async function scan(state: WorkerState, now: number, bounded: boolean): Promise<void> {
   const source = taskFeedSource();
   const inspect = (task: ReturnType<typeof loadTasksForList>[number]) => {
-    const elsewhere = runsElsewhere(task);
+    const elsewhere = isLegatusProject(task.project) || runsElsewhere(task);
     for (const round of task.prototypeReviews ?? []) {
       if (!elsewhere && round.decision && !prototypeDeliverySettled(round.decision.delivery)) state.owed.set(round.id, task.id);
       else { state.owed.delete(round.id); state.due.delete(round.id); }
@@ -151,7 +152,7 @@ function taskDeliveryBatch(state: WorkerState, limit: number): PrototypeReviewRo
   const after = state.postTaskAfter;
   const roundAfter = state.postTaskRoundAfter;
   const tasks = source ? withViewerOperation("prototype.state", () => source.keyRange(after ?? "t:", "t;", 16)) : loadTasksForList();
-  const selected = tasks.flatMap(task => task.prototypeReviews ?? []).filter(round =>
+  const selected = tasks.flatMap(task => isLegatusProject(task.project) ? [] : task.prototypeReviews ?? []).filter(round =>
     round.telegramPost?.state === "pending" && (roundAfter === undefined || round.id > roundAfter))
     .sort((left, right) => left.id.localeCompare(right.id)).slice(0, limit);
   if (source && selected.length === limit) state.postTaskRoundAfter = selected.at(-1)!.id;

@@ -85,7 +85,7 @@ export function productionObserverSources(): ObserverSources {
     },
     tasks: async () => (await import("@/lib/tasks/store")).loadTasksForList(),
     legatusDecisions: async (limit, before) => (await import("@/lib/prototypeReview/legatusDecisions")).readLegatusDecisions(limit, before),
-    legatusScreen: async (allows, owner) => (await import("@/lib/orchestrator/legatusScreen")).legatusScreenRead(allows, owner),
+    legatusScreen: async (allows, owner) => (await import("@/lib/orchestrator/legatusScreen")).legatusScreenRead(allows, owner, undefined, false),
     seatConversation: async (project) => (await import("@/lib/orchestrator/seats")).orchestratorSeatFor(project).active?.conversationId ?? null,
     conversationMessages: async (args) => (await paths()).call("conversation_messages", args),
     journal: async () => {

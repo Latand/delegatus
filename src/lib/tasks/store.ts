@@ -38,7 +38,7 @@ import {
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
 import { readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, ordinaryBoardTasks } from "@/lib/projects/serviceProject";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -689,6 +689,17 @@ export function loadLegatusTasks(project: string, filePath = TASKS_FILE): BoardT
   return loadTasksByIds(new Set(collection.taskProjectKeys([project]).map(key => key.slice(2))), filePath);
 }
 
+export function legatusTaskPage(project: string, after: string, limit: number, filePath = TASKS_FILE): BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection || !isLegatusProject(project)) return [];
+  const ids = collection.serviceTaskPage(project, after, limit);
+  const rows = new Map(loadTasksByIds(new Set(ids), filePath).map(task => [task.id, task]));
+  return ids.flatMap(id => {
+    const row = rows.get(id);
+    return row?.project === project ? [row] : [];
+  });
+}
+
 export function legatusWaitingTasks(project: string, now: number, waitingBefore: string, shownUnstarted: readonly string[],
   shownHolds: readonly string[], holdCursor: readonly [number, string] | null, filePath = TASKS_FILE): BoardTask[] {
   const collection = taskCollection(filePath, "read");
@@ -761,6 +772,11 @@ export function loadTasksByIds(ids: ReadonlySet<string>, filePath = TASKS_FILE, 
   const source = taskSelectionSource(filePath);
   if (!source) return loadTasksForList(filePath).filter(task => ids.has(task.id)).slice(0, limit);
   return source.select(ids, limit);
+}
+
+/** Ordinary HTTP and pipeline projections never resolve the private seat list. */
+export function loadOrdinaryTasksByIds(ids: ReadonlySet<string>, filePath = TASKS_FILE, limit = ids.size): BoardTask[] {
+  return loadTasksByIds(ids, filePath, limit).filter(task => !isLegatusProject(task.project));
 }
 
 type TaskListSnapshot = { aliases: string; tasks: readonly BoardTask[]; projects: ReadonlySet<string>;
@@ -860,6 +876,10 @@ function legacyTaskList(filePath: string): readonly BoardTask[] {
   return tasks;
 }
 
+export function loadOrdinaryTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
+  return ordinaryBoardTasks(loadTasksForList(filePath));
+}
+
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
   const collection = taskCollection(filePath, "read");
   if (!collection) return legacyTaskList(filePath);
@@ -932,7 +952,7 @@ function taskSyncWrite(filePath: string): { write: TaskSyncWrite; companion: Non
   const preservedStamps = new Set<string>();
   const aliases = projectAliasSnapshot().aliases;
   const write: TaskSyncWrite = {
-    linked: context.all, self: context.self, now: Date.now,
+    linked: new Set([...context.all].filter(project => !isLegatusProject(project))), self: context.self, now: Date.now,
     projectWatermark: (project, admittedDb) => {
       const projects = [project, ...Object.keys(aliases).filter(alias => canonicalProject(alias) === project)];
       return taskStore.maxTaskProjectStamp(projects, context.self!.prefix, admittedDb);
@@ -1775,12 +1795,12 @@ export function taskFeedSource(filePath = TASKS_FILE) {
 /** A validated keyed task, retaining legacy reads before promotion. */
 export function loadPrototypeTask(taskId: string, filePath = TASKS_FILE): BoardTask | null {
   const collection = taskCollection(filePath, "read");
-  if (!collection) return loadTasks(filePath).find(task => task.id === taskId) ?? null;
+  if (!collection) return loadTasks(filePath).find(task => task.id === taskId && !isLegatusProject(task.project)) ?? null;
   const row = collection.get(`t:${taskId}`);
   if (!row) return null;
   const task = coerceTask(row);
   if (!task) throw new Error("invalid persisted task row");
-  return task;
+  return isLegatusProject(task.project) ? null : task;
 }
 
 /** One prototype round update. Unlinked tasks need only their own row;
@@ -1794,6 +1814,7 @@ export function mutateTaskPrototypeRound<R>(taskId: string, reviewId: string,
     const raw = tx.get(`t:${taskId}`);
     const task = raw ? coerceTask(raw) : null;
     if (raw && !task) throw new Error("invalid persisted task row");
+    if (task && isLegatusProject(task.project)) return change(undefined, null);
     const round = task?.prototypeReviews?.find(round => round.id === reviewId);
     if (!task || !round) return change(undefined, task);
     const before = snapshotTasks([task]);
@@ -1834,6 +1855,7 @@ async function mutateTaskLocalField(field: "note" | "summary", taskId: string,
       if (!raw) return;
       const task = coerceTask(raw);
       if (!task) throw new Error("invalid persisted task row");
+      if (isLegatusProject(task.project)) return;
       const next = change(structuredClone(task));
       if (!next || JSON.stringify(next[field]) === JSON.stringify(task[field])) return;
       // Retain stored extensions and pin any derived linked stamps before

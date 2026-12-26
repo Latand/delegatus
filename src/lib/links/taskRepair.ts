@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import path from "node:path";
 import { assertStateStartupMutation } from "@/lib/stateOwnership";
 import { hasTaskMigration, mutateTasksFile, TASKS_FILE } from "@/lib/tasks/store";
@@ -22,7 +23,7 @@ export function repairLinkedTasks(filePath = TASKS_FILE): void {
   mutateTasksFile((state) => {
     if (state.migrations?.[marker]) return { state: undefined, result: undefined };
     const tasks = state.tasks.map((task) => {
-      if (!task.sync || !task.machine || task.machine === self.id || task.status !== "done") return task;
+      if (isLegatusProject(task.project) || !task.sync || !task.machine || task.machine === self.id || task.status !== "done") return task;
       if (task.board === undefined) return { ...task, board: "hidden" as const, boardAutoHidden: true as const };
       // Older releases stored automatic done-arrival hides as plain "hidden".
       // Explicit choices written after the arrival-default release carry this marker.

@@ -396,3 +396,48 @@ test("a keyed or paged read carries the resolved links of exactly the tasks it a
   expect(await read("")).toMatchObject({ body: { tasks: expect.any(Array) } });
   expect((await read("")).body).not.toHaveProperty("workLinks");
 });
+
+test("service rows stay out of keyed and paged reads, links, albums, spend and ordinary writes", async () => {
+  const { PATCH, DELETE } = await import("./[id]/route");
+  const assignment = await import("./[id]/assignment/route");
+  const send = await import("./[id]/send/route");
+  const album = await import("../task-album/route");
+  const spend = await import("../task-spend/route");
+  const { migrateEmptyTaskBoardVisibility } = await import("@/lib/tasks/boardVisibilityMigration");
+  const at = "2026-12-01T10:00:00.000Z";
+  const ordinary: BoardTask = { id: "ordinary", project: "repo", text: "Public work", createdAt: at, updatedAt: at,
+    status: "done", placement: "unplaced", assignments: [] };
+  const secret = { ...ordinary, project: "legatus:local", id: "seat-row", text: "Private work", updatedAt: "2026-12-02T10:00:00.000Z" };
+  saveTasks([secret, ordinary]);
+  savePipelines([]);
+  const before = loadTasks()[0];
+  expect(migrateEmptyTaskBoardVisibility([{ path: "fixture" }], () => at).applied).toBe(true);
+  expect(loadTasks()[0]).toEqual(before);
+  const read = async (query: string) => (await route.GET(new NextRequest("http://localhost/api/tasks?" + query))).json();
+  expect(await read("id=seat-row")).toEqual({ tasks: [] });
+  expect(await read("limit=1&doneBefore=2026-12-03T00:00:00Z")).toMatchObject({ tasks: [{ id: ordinary.id }], nextCursor: null });
+  expect(await read("limit=1&project=legatus:local")).toEqual({ tasks: [], nextCursor: null });
+  for (const get of [album.GET, spend.GET]) {
+    const response = await get(new NextRequest("http://localhost/api/task-" + (get === album.GET ? "album" : "spend") + "?ids=seat-row", { headers: { host: "localhost" } }));
+    expect(response.status).toBe(200);
+    expect((await response.json()).tasks).toEqual({});
+    expect(JSON.stringify(await read("id=ordinary&id=seat-row"))).not.toContain(secret.id);
+  }
+  for (const [method, suffix, handler, body] of [
+    ["PATCH", "", PATCH, { text: "Replacement" }],
+    ["DELETE", "", DELETE, undefined],
+    ["POST", "/assignment", assignment.POST, { path: "fixture" }],
+    ["DELETE", "/assignment", assignment.DELETE, { path: "fixture" }],
+    ["POST", "/send", send.POST, { paths: ["fixture"] }],
+  ] as const) {
+    const call = async (id: string) => {
+      const result = await handler(new NextRequest("http://localhost/api/tasks/" + id + suffix, {
+        method, headers: { host: "localhost", origin: "http://localhost" }, body: JSON.stringify(body),
+      }), { params: Promise.resolve({ id }) });
+      return [result.status, await result.json()];
+    };
+    expect(await call(secret.id)).toEqual(await call("missing"));
+    expect(await call("missing")).toEqual([404, { error: "task not found" }]);
+  }
+  expect(loadTasks()[0]).toEqual(before);
+});

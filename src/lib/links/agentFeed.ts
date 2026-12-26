@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { sharedLinkState } from "./runtimeState";
 /** Ephemeral, bounded agent summaries for one linked-board connection (M.6). */
 import { createHash, randomBytes } from "node:crypto";
@@ -125,6 +126,7 @@ function rowFor(file: FileEntry, tasks: ReturnType<typeof taskLookup>, projects:
   const stageId = membership?.stageId ?? attemptMatch?.stageId;
   const boundTask = task ?? (pipeline ? tasks.pipeline(pipeline) : undefined);
   const p = canonical(boundTask?.project ?? file.project);
+  if (isLegatusProject(p)) return null;
   const seat = !!conversationId && seats.get(p) === conversationId;
   const role = safeId(conversation?.agentRole ?? (conversationId ? snapshot.lineageEdges[conversationId]?.role : undefined));
   if (!projects.has(p) || !PROJECT.test(p)) return null;

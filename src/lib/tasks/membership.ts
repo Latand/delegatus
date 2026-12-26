@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 
 import type { Pipeline } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, isSystemRunTask } from "@/lib/projects/serviceProject";
 import { canonicalProject } from "@/lib/projects/aliases";
 
 import { isoNow } from "./helpers";
@@ -60,6 +60,8 @@ export interface MembershipInput {
   /** Set by launch admission; the reconcile pass and delete replacements
       record conversations that already run and pass none. */
   admit?: MembershipAdmission;
+  /** Resolve private targets as missing before comparing projects or applying pipeline fallback. */
+  visibleTarget?: (task: BoardTask) => boolean;
   /** Launch authority also follows related identities when an explicit target
       suppresses assignment inheritance. Failed assignments retain that history. */
   admitRelated?: { identities: readonly MembershipIdentity[]; taskIds?: readonly string[]; admit: MembershipAdmission };
@@ -230,7 +232,7 @@ export function ensureTaskMembership(existing: readonly BoardTask[], input: Memb
     if (keyed.length && (keyed.length !== unique.length || keyed.some((task) => !unique.includes(task.id)))) {
       return { ok: false, error: "this launch was admitted with a different task target set; a retry keeps the original", status: 409 };
     }
-    const indexes = unique.map((id) => tasks.findIndex((task) => task.id === id));
+    const indexes = unique.map((id) => tasks.findIndex((task) => task.id === id && (input.visibleTarget?.(task) ?? true)));
     const missing = indexes.findIndex((index) => index < 0);
     if (missing >= 0) {
       if (input.fallbackOrigin) return ensureTaskMembership(existing, {
@@ -280,6 +282,10 @@ export function ensureTaskMembership(existing: readonly BoardTask[], input: Memb
     return { ok: true, tasks: changed ? tasks : existing.slice(), taskIds: inherited.map(({ task }) => task.id), created: [], changed };
   }
 
+  if (isLegatusProject(project)) {
+    const refusal = input.admit?.([]);
+    if (refusal) return { ok: false, ...refusal };
+  }
   const id = deps.id?.() ?? crypto.randomUUID();
   const placeholder: BoardTask = {
     id,
@@ -493,6 +499,7 @@ function coveredBy(tasks: readonly BoardTask[]): CoveredIndex {
       if (assignment.state === "failed") continue;
       if (assignment.conversationId) index.conversationIds.add(assignment.conversationId);
       if (assignment.path) index.paths.add(assignment.path);
+      if (isLegatusProject(task.project)) continue;
       for (const key of [assignment.launchId, assignment.clientAttemptId]) {
         if (!key) continue;
         const list = index.launches.get(key) ?? [];
@@ -551,7 +558,7 @@ export function planAdmissions(
     for (const member of members) claimed.add(member.path);
     if (pipeline.taskIds.length) continue;
     for (const member of members) {
-      if (isCovered(covered, member) || plans.length >= batch) continue;
+      if (isLegatusProject(member.project) || isCovered(covered, member) || plans.length >= batch) continue;
       plans.push({
         project: member.project,
         origin: { kind: "pipeline", key: pipeline.id },
@@ -567,6 +574,7 @@ export function planAdmissions(
     if (entry.conversationId) covered.conversationIds.add(entry.conversationId);
   };
   const plan = (entry: FileEntry, inherit: MembershipIdentity[]) => {
+    if (isLegatusProject(entry.project)) return;
     const repair = launchTasksFor(covered, entry);
     if (repair.length) {
       plans.push({
@@ -630,6 +638,7 @@ export function admitScannedConversations(entries: readonly FileEntry[], pipelin
 /* ------------------------------------------------------------------------- */
 
 export interface RefineTaskInput {
+  legatusProject?: string;
   /** Server-derived caller identity: the conversation that holds membership. */
   callerConversationId: string;
   /** Optional explicit task; otherwise every pending task the caller belongs to. */
@@ -666,14 +675,16 @@ export function refineTask(existing: readonly BoardTask[], input: RefineTaskInpu
   if (!text) return { ok: false, error: "refinement text is required", status: 400 };
   const caller = input.callerConversationId;
   const holds = (task: BoardTask) => task.assignments.some((assignment) => assignment.state !== "failed" && assignment.conversationId === caller);
+  const visible = (task: BoardTask) => !isLegatusProject(task.project) || (task.project === input.legatusProject
+    && !isSystemRunTask(task));
   let targets: BoardTask[];
   if (input.taskId) {
-    const task = existing.find((candidate) => candidate.id === input.taskId);
+    const task = existing.find((candidate) => candidate.id === input.taskId && visible(candidate));
     if (!task) return { ok: false, error: "task not found", status: 404 };
     if (!holds(task)) return { ok: false, error: "only a conversation linked to the task may refine its title", status: 403 };
     targets = [task];
   } else {
-    targets = existing.filter((task) => task.origin && holds(task));
+    targets = existing.filter((task) => task.origin && holds(task) && visible(task));
     if (!targets.length) return { ok: false, error: "the calling conversation is not linked to a task", status: 404 };
   }
   const tasks = existing.slice();

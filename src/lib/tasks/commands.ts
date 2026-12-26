@@ -1,4 +1,4 @@
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, isSystemRunTask } from "@/lib/projects/serviceProject";
 import { taskDeclaration, acceptTaskSchema, retainAccountingHold } from "./accounting";
 import { textLengthError } from "@/lib/textLimits";
 import { matchesShortId } from "@/lib/shortIds";
@@ -11,7 +11,7 @@ import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { resolvedPrototypeSummary } from "@/lib/prototypeReview/read";
 import { isTaskAttachment } from "./attachments";
 import { taskRevision } from "./revision";
-import { taskMutationView } from "./mutationView";
+import { readMutationTask, taskMutationView } from "./mutationView";
 import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
 import { readDueStep, TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_FORMS, TASK_DUE_STEP_MOVE, type TaskDueStep } from "./dueStep";
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
@@ -702,7 +702,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
-  if (isLegatusProject(task.project) && task.project !== options.legatusProject) return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
+  if (isLegatusProject(task.project) && (task.project !== options.legatusProject || isSystemRunTask(task))) return { ok: false, error: "task not found", status: 404 };
   if (input.status === "done" && task.status !== "done" && hasUndeliveredDecision(task)) {
     const error = new TaskDecisionUndeliveredError();
     return { ok: false, status: error.status, code: error.code, field: "status", error: error.message };
@@ -1034,9 +1034,9 @@ function replaceLostMemberships(
 /** Deletes a task. Conversations whose only membership it held are bound to
     replacement placeholders in the same snapshot; nothing is left unbound. */
 export function deleteTask(existing: BoardTask[], id: string, deps: MembershipDeps = {}): { ok: true; tasks: BoardTask[]; replacements: string[] } | TaskRefusal {
-  const task = existing.find((candidate) => candidate.id === id);
+  const task = readMutationTask(existing, id);
   if (!task) return { ok: false, error: "task not found", status: 404 };
-  if (isLegatusProject(task.project)) return { ok: false, error: "the Legatus seat can close this task with update_task", status: 403, code: "TASK_PROJECT_REFUSED" };
+  if (isLegatusProject(task.project)) return { ok: false, error: "task not found", status: 404 };
   if (task.proactive) return { ok: false, error: "invented work retains its provenance; hide or reject it instead", status: 403 };
   const tasks = existing.filter((candidate) => candidate.id !== id);
   return replaceLostMemberships(tasks, task.project, task.assignments, null, deps);
@@ -1081,6 +1081,7 @@ function assignmentMatchesRef(assignment: TaskAssignment, ref: AssignmentRef): b
 export function removeAssignment(existing: BoardTask[], id: string, handle: string | AssignmentRef, now = isoNow(), deps: MembershipDeps = {}): TaskCommandResult {
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
+  if (isLegatusProject(existing[index]!.project)) return { ok: false, error: "task not found", status: 404 };
   const ref: AssignmentRef = typeof handle === "string" ? { path: handle } : handle;
   const task = existing[index]!;
   const assignments = task.assignments.filter((assignment) => !assignmentMatchesRef(assignment, ref));
@@ -1106,6 +1107,7 @@ export function removeAssignment(existing: BoardTask[], id: string, handle: stri
 export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: AssignmentRef, now = isoNow(), options: { linkedPipeline?: boolean } = {}): TaskCommandResult {
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
+  if (isLegatusProject(existing[index]!.project)) return { ok: false, error: "task not found", status: 404 };
   if (ref.launchId == null && ref.conversationId == null) return { ok: false, error: "launchId or conversationId is required", status: 400 };
   const task = existing[index]!;
   let matched = false;
@@ -1181,10 +1183,13 @@ export function applyAssignmentPatches(
   id: string,
   patches: AssignmentPatch[],
   now = isoNow(),
+  legatusProject?: string,
 ): TaskCommandResult {
-  const index = existing.findIndex((task) => task.id === id);
-  if (index < 0) return { ok: false, error: "task not found", status: 404 };
-  const task = existing[index]!;
+  const task = readMutationTask(existing, id);
+  if (!task || (isLegatusProject(task.project) && (legatusProject !== task.project
+    || isSystemRunTask(task)))) {
+    return { ok: false, error: "task not found", status: 404 };
+  }
   const assignments = mergeAssignments(task.assignments, patches);
   let status = task.status;
   if (status === "inbox" || status === "assigned") {
@@ -1198,7 +1203,9 @@ export function applyAssignmentPatches(
     assignments,
     updatedAt: now,
   };
+  const view = taskMutationView(existing);
+  if (view) return { ok: true, tasks: view.replace(updated), task: updated };
   const tasks = existing.slice();
-  tasks[index] = updated;
+  tasks[existing.indexOf(task)] = updated;
   return { ok: true, tasks, task: updated };
 }

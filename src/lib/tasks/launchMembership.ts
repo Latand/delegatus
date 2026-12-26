@@ -1,10 +1,12 @@
+import type { BoardTask } from "./types";
+import { serviceCuratorPass } from "./systemRun";
 import { proactiveConversationTaskIds, proactiveExecutionError, proactiveConversationContext, type ProactiveExecutionContext } from "./proactiveExecution";
 import { AccountCommitBusyError } from "@/lib/accounts/accountMutationContext";
 import { stateLockDeferral } from "@/lib/state/lockWait";
 import { appendLifecycleEvents } from "@/lib/lifecycle/journal";
 import { operatorSafeSummary } from "@/lib/lifecycle/vocabulary";
 import { currentLegatusSeat, localLegatusProject } from "@/lib/orchestrator/legatusSeat";
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, SYSTEM_RUN_ORIGIN } from "@/lib/projects/serviceProject";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { recordSpawnNoticeObligation } from "@/lib/spawnNotice/store";
 import { loadPipelinesForProjection, findPipelineRecord } from "@/lib/pipelines/store";
@@ -215,19 +217,37 @@ export function admitReservedLaunch(
       });
       return error ? { error, status: 403, code: "PROACTIVE_EXECUTION_FENCED" } : null;
     };
-    const designation = launch.role === "legatus" && launch.explicitProject && isLegatusProject(launch.explicitProject)
-      && launch.explicitProject === localLegatusProject();
+    const service = launch.explicitProject && isLegatusProject(launch.explicitProject) ? launch.explicitProject : null;
     const resuming = launch.purpose === "resume-successor" || launch.purpose === "migration-successor";
-    const ownService = designation ? launch.explicitProject : resuming ? currentLegatusSeat(receipt.conversationId)?.project : null;
+    const ownService = () => {
+      if (resuming && !launch.taskIds?.length) return currentLegatusSeat(receipt.conversationId)?.project;
+      if (!service || !launch.clientAttemptId || service !== localLegatusProject()) return null;
+      if (launch.role === "curator") return serviceCuratorPass(service, launch.clientAttemptId) ? service : null;
+      if (launch.role !== "legatus" || launch.taskIds?.length) return null;
+      const { pending, active } = orchestratorSeatForOrUnknown(service) ?? {};
+      return [pending, active].some(seat => seat && seat.intent.mode === "spawn"
+        && seat.intent.clientRequestId === launch.clientAttemptId && seat.intent.error === null
+        && (!seat.intent.launchId || seat.intent.launchId === receipt.launchId)
+        && (!seat.conversationId || seat.conversationId === receipt.conversationId)) ? service : null;
+    };
     const serviceRefusal = { error: "the service task belongs to the local Legatus seat", status: 403, code: "TASK_PROJECT_REFUSED" };
-    const admit: MembershipAdmission = tasks => proactive(tasks) ?? (() => {
-      if (tasks.some(task => isLegatusProject(task.project) && task.project !== ownService)) return serviceRefusal;
+    const visibleTarget = (task: BoardTask) => {
+      if (!isLegatusProject(task.project)) return !service || launch.role !== "curator";
+      if (task.project !== ownService()) return false;
+      return launch.role !== "curator" || task.origin?.kind === "launch"
+        && (task.origin.key === SYSTEM_RUN_ORIGIN || task.origin.key === launch.clientAttemptId);
+    };
+    const admit: MembershipAdmission = tasks => {
+      if (!tasks.length && service && (ownService() !== service || launch.role === "curator")) return serviceRefusal;
+      if (!tasks.every(visibleTarget)) return serviceRefusal;
+      const blocked = proactive(tasks);
+      if (blocked) return blocked;
       const refusal = firstRunsElsewhere(tasks);
       return refusal ? { error: refusal.error, status: refusal.status, code: refusal.code } : null;
-    })();
+    };
     const input: MembershipInput = { ...launchMembershipInput(launch, receipt, ports.pipelineContext, ports.projectForCwd, ports.seatIdentity),
-      admit, admitRelated: { identities, ...(taskIds.length ? { taskIds } : {}), admit: proactive } };
-    result = isLegatusProject(input.project) && input.project !== ownService
+      visibleTarget, admit, admitRelated: { identities, ...(taskIds.length ? { taskIds } : {}), admit: proactive } };
+    result = isLegatusProject(input.project) && input.project !== ownService()
       ? { ok: false, ...serviceRefusal } : ports.commit(input);
     // Receipt-owned targets survive detaching the visible assignment. Carry
     // them into this launch so its dispatch, descendants and recovery stay fenced.

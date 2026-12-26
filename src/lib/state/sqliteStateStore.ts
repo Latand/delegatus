@@ -683,6 +683,11 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   ON state_rows(collection, ${interruptionRecipientExpression}, row_key)
   WHERE collection GLOB 'interruption_obligations:*'`;
 
+const taskWaitingSince = "julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt')))";
+const waitingServiceTask = `collection='tasks' AND json_valid(value_json)
+  AND json_extract(value_json,'$.project') GLOB 'legatus:*'
+  AND json_extract(value_json,'$.status') IN ('inbox','assigned')
+  AND json_type(value_json,'$.chosen')='true' AND json_extract(value_json,'$.hold') IS NULL`;
 const taskHoldSinceMs = "CAST(round((julianday(json_extract(value_json,'$.hold.since')) - 2440587.5) * 86400000) AS INTEGER)";
 const timedTaskHold = `collection='tasks' AND json_valid(value_json) AND task_hold_ms IS NOT NULL
   AND json_extract(value_json,'$.status') <> 'done'
@@ -830,6 +835,9 @@ const stateSchema = [
     WHERE collection='tasks' AND json_valid(value_json)
       AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
       AND json_extract(value_json,'$.status') <> 'done'`,
+  `CREATE INDEX IF NOT EXISTS state_rows_task_waiting ON state_rows(
+    json_extract(value_json,'$.project'), ${taskWaitingSince}, row_key, task_due_ms)
+    WHERE ${waitingServiceTask}`,
   `CREATE INDEX IF NOT EXISTS state_rows_task_timed_hold ON state_rows(
     json_extract(value_json,'$.project'), ${taskHoldSinceMs}, row_key)
     WHERE ${timedTaskHold}`,
@@ -3158,6 +3166,19 @@ export class SqliteStateCollection<T> {
     `).all(project).map(row => row.row_key));
   }
 
+  /** A screen poll seeks one page in the project index. The extra key
+   * tells the owner whether to request another page. */
+  serviceTaskPage(project: string, after: string, limit: number): string[] {
+    if (this.options.collection !== "tasks") throw new Error("task selection requires tasks");
+    return this.readDb.query<{ row_key: string }, [string, string, number]>(`
+      SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
+      WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?
+        AND row_key>? AND NOT (json_extract(value_json,'$.origin.kind') IS 'launch'
+          AND json_extract(value_json,'$.origin.key') IS 'internal-autonomous-runs')
+      ORDER BY row_key LIMIT ?
+    `).all(project, "t:" + after, limit).map(row => row.row_key.slice(2));
+  }
+
   /** Seek after the last delivered hold, then wrap to cover newly eligible rows.
    * `shown` names `t:<id>:<until ms>` pairs, so a renewed hold that elapses again is selected. */
   elapsedProjectHoldKeys(project: string, now: number, machine: string, shown: readonly string[], cursor: readonly [number, string] | null): string[] {
@@ -3182,18 +3203,15 @@ export class SqliteStateCollection<T> {
   /** Read one page of unstarted service work ready for its ordinary reminder. */
   unstartedProjectTaskKeys(project: string, now: number, waitingBefore: string, shown: readonly string[], machine: string): string[] {
     return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number, string, string, string]>(`
-      SELECT row_key FROM state_rows INDEXED BY state_rows_task_project
-      WHERE collection='tasks' AND json_valid(value_json) AND json_extract(value_json,'$.project')=?1
-        AND json_extract(value_json,'$.status') IN ('inbox','assigned')
-        AND json_type(value_json,'$.chosen')='true'
-        AND json_extract(value_json,'$.hold') IS NULL
+      SELECT row_key FROM state_rows INDEXED BY state_rows_task_waiting
+      WHERE ${waitingServiceTask} AND json_extract(value_json,'$.project')=?1
         AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?5)
         AND (task_due_ms IS NULL OR task_due_ms > ?2)
-        AND julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))) <= julianday(?3)
+        AND ${taskWaitingSince} <= julianday(?3)
         AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
           WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
         AND row_key NOT IN (SELECT value FROM json_each(?4))
-      ORDER BY julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt'))), row_key
+      ORDER BY ${taskWaitingSince}, row_key
       LIMIT 51
     `).all(project, now, waitingBefore, JSON.stringify(shown), machine).map(row => row.row_key));
   }

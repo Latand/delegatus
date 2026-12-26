@@ -4,7 +4,7 @@ import { effectiveSeatTickSettings, readSeatTickSettings } from "@/lib/monitor/s
 import type { Pipeline } from "@/lib/pipelines/types";
 import { seatDecisionNotices, withPrototypeReviewSummaries } from "@/lib/prototypeReview/read";
 import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -133,7 +133,7 @@ export function withLaneRoutes(
     stores the board projects them from, with the same dismissals and supersession:
     the set `/api/files` stamps with, for a reader that has no board at hand. */
 export function storedWaitingRoundIds(
-  tasks: readonly BoardTask[] = loadTasksForList(), dismissals?: ReadonlyMap<string, AttentionDismissalV1>,
+  tasks: readonly BoardTask[] = loadOrdinaryTasksForList(), dismissals?: ReadonlyMap<string, AttentionDismissalV1>,
   seatDecisions: readonly PrototypeReviewNotice[] = seatDecisionNotices(),
 ): Set<string> {
   return waitingRoundIds(withPrototypeReviewSummaries(tasks, dismissals), seatDecisions);

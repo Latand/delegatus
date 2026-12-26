@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { LifecycleEvent } from "@/lib/lifecycle/journal";
 import type { CachedPullRequest } from "@/lib/forge/workLinks";
 import type { BoardTask } from "@/lib/tasks/types";
@@ -142,7 +143,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const tasks = Array.isArray(payload.tasks) ? payload.tasks as Array<BoardTask & { pipelineIds?: string[] }> : [];
       /* The full rows are read so the card row can carry hold, dueAt and
          statusBy; a member never sees a row outside their workspaces. */
-      const cards = tasks.filter((task) => principal.allows(task.project)).map(cardRow);
+      const cards = tasks.filter((task) => !isLegatusProject(task.project) && principal.allows(task.project)).map(cardRow);
       return { cards, count: cards.length, ...pageFields(payload) };
     }
 
@@ -153,7 +154,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       try { payload = await sources.getTask({ taskId }); }
       catch { throw new ObserverRefusal("no such card, or it is outside your workspaces"); }
       const task = payload.task as BoardTask | undefined;
-      if (!task || !principal.allows(task.project)) throw new ObserverRefusal("no such card, or it is outside your workspaces");
+      if (!task || isLegatusProject(task.project) || !principal.allows(task.project)) throw new ObserverRefusal("no such card, or it is outside your workspaces");
       return { taskId, task, ...(payload.workLinks ? { workLinks: payload.workLinks } : {}) };
     }
 
@@ -161,7 +162,7 @@ export async function callObserverTool(name: ObserverToolName, args: Args, princ
       const project = requireProject(principal, args);
       const needsYou = await sources.needsYou(project, text(args.cursor, "cursor", 512));
       const heldByOwner = (await sources.tasks())
-        .filter((task) => task.project === project && task.status !== "done" && task.hold?.kind === "operator")
+        .filter((task) => !isLegatusProject(task.project) && task.project === project && task.status !== "done" && task.hold?.kind === "operator")
         .map(cardRow);
       return { project, needsYou, heldByOwner, heldByOwnerCount: heldByOwner.length };
     }

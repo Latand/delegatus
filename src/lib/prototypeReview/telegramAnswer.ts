@@ -1,4 +1,4 @@
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import { runsElsewhere } from "@/lib/links/linked";
 import { normalizePrototypeAnswers, recommendedAnswers } from "./questions";
 import { FULL_TELEGRAM_PROTOTYPE_REFERENCE as fullReference, LEGACY_TELEGRAM_PROTOTYPE_REFERENCE as legacyReference,
@@ -175,7 +175,7 @@ export function routePrototypeAnswer(text: string, tasks?: readonly BoardTask[],
   const ref = references[0]?.toLowerCase();
   if (!ref) return "unavailable";
   const matches: Array<{ task?: BoardTask; round: PrototypeReviewRound }> = [
-    ...(tasks ?? loadTasksForList()).flatMap(task => (task.prototypeReviews ?? []).filter(round => prototypeReference(round) === ref).map(round => ({ task, round }))),
+    ...(tasks ?? loadOrdinaryTasksForList()).flatMap(task => (task.prototypeReviews ?? []).filter(round => prototypeReference(round) === ref).map(round => ({ task, round }))),
     ...(seatRounds ?? loadSeatRounds()).filter(round => prototypeReference(round) === ref).map(round => ({ round })),
   ];
   if (matches.length !== 1) return "unavailable";

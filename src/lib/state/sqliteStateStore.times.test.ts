@@ -119,7 +119,7 @@ test("unrelated bounded writes leave old projection work for separately committe
 });
 
 test("an older schema rebuilds time columns and indexes without changing payloads or revisions", () => {
-  const f = fixture([task("legacy")]);
+  const f = fixture([task("legacy"), task("private", { project: "legatus:local", hold: { until: AT } })]);
   const peer = new Database(f.filename);
   try {
     const before = peer.query("SELECT value_json,row_revision FROM state_rows WHERE collection='tasks'").all();
@@ -129,6 +129,7 @@ test("an older schema rebuilds time columns and indexes without changing payload
     peer.exec("DROP INDEX state_rows_task_due");
     peer.exec("DROP INDEX state_rows_task_legacy_stamp");
     peer.exec("DROP INDEX state_rows_task_timed_hold");
+    peer.exec("DROP INDEX state_rows_task_waiting");
     const columns = peer.query<{ name: string }, []>("PRAGMA table_info(state_rows)").all();
     for (const name of ["task_due_ms", "task_hold_ms", "task_updated_ms"]) {
       if (columns.some(column => column.name === name)) peer.exec(`ALTER TABLE state_rows DROP COLUMN ${name}`);
@@ -139,6 +140,8 @@ test("an older schema rebuilds time columns and indexes without changing payload
       expect(store.maxTaskProjectStamp(["fixture"], "local")).toBe(`${MS}.000.local`);
       expect(peer.query("SELECT name FROM sqlite_master WHERE type='index' AND name='state_rows_task_timed_hold'").get())
         .toEqual({ name: "state_rows_task_timed_hold" });
+      expect(store.elapsedProjectHoldKeys("legatus:local", MS, "", [], null)).toEqual([]);
+      expect(store.unstartedProjectTaskKeys("legatus:local", MS, AT, [], "")).toEqual([]);
       expect(peer.query("SELECT value_json,row_revision FROM state_rows WHERE collection='tasks'").all()).toEqual(before);
     } finally { store.close(); }
   } finally { peer.close(); }
@@ -189,5 +192,25 @@ test("every state write path publishes exact times and rolled-back writes publis
     SqliteStateCollection.commitPatchesSync([{ collection: store as SqliteStateCollection<unknown>, records: [task("combined")] }]); check();
     expect(() => store.replaceSync([task("rollback", { updatedAt: new Date(MS + 10).toISOString() })], { beforePersist: () => { throw new Error("refused"); } })).toThrow("refused");
     check(); expect(store.get("rollback")).toBeNull();
+  } finally { store.close(); }
+});
+
+test("the private task page and the unstarted queue seek past unrelated and finished history", () => {
+  const project = "legatus:local";
+  const waiting = Array.from({ length: 60 }, (_, i) => ({
+    ...task("t:" + String(i).padStart(3, "0"), { project, dueAt: undefined }), chosen: true, createdAt: AT,
+  }));
+  const f = fixture([
+    task("t:000-other", { project: "legatus:other" }),
+    { ...task("t:000-run", { project, status: "done" }), origin: { kind: "launch", key: "internal-autonomous-runs" } } as Task,
+    ...waiting.slice().reverse(),
+  ]);
+  const store = f.open();
+  try {
+    expect(store.serviceTaskPage(project, "", 51)).toEqual(waiting.slice(0, 51).map(row => row.id.slice(2)));
+    expect(store.serviceTaskPage(project, "049", 51)).toEqual(waiting.slice(50).map(row => row.id.slice(2)));
+    const first = store.unstartedProjectTaskKeys(project, MS, AT, [], "");
+    expect(first).toEqual(waiting.slice(0, 51).map(row => row.id));
+    expect(store.unstartedProjectTaskKeys(project, MS, AT, first, "")).toEqual(waiting.slice(51).map(row => row.id));
   } finally { store.close(); }
 });

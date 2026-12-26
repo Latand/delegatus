@@ -80,7 +80,7 @@ test("only the owner's screen loads service tasks and rotation keeps the same pr
   };
   for (const seatEpoch of [1, 2]) {
     const source = sources({ tasks, seatFor: project => ({ active: seat(project, { seatEpoch }), pending: null }) });
-    expect(legatusScreenRead(() => true, true, source).tasks).toMatchObject([{ id: "local-task", project: LEGATUS }]);
+    expect(legatusScreenRead(() => true, true, source, true).tasks).toMatchObject([{ id: "local-task", project: LEGATUS }]);
     expect(legatusScreenRead(() => true, false, source).tasks).toEqual([]);
     expect(legatusScreenRead(() => true, true, source, false).tasks).toEqual([]);
   }
@@ -96,7 +96,7 @@ test("the owner's task summaries carry the ordinary update token for stamped and
   const stamped: TaskWithRevision = {
     ...legacy, id: "stamped", revision: ["task-v1:00000000", "0000", "4000", "8000", "000000000001"].join("-"),
   };
-  const read = legatusScreenRead(() => true, true, sources({ tasks: () => [legacy, stamped] }));
+  const read = legatusScreenRead(() => true, true, sources({ tasks: () => [legacy, stamped] }), true);
   expect(read.tasks?.map(task => [task.id, task.revision])).toEqual([
     [legacy.id, taskRevision(legacy)], [stamped.id, stamped.revision],
   ]);

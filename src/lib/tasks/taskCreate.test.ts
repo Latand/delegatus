@@ -67,7 +67,7 @@ test("service task creation, finding matches and both replay targets require the
   const created = createTask([], input, [], authorized);
   if (!created.ok) throw new Error(created.error);
   expect(created.task).toMatchObject({ project, board: "hidden" });
-  expect(deleteTask(created.tasks, created.task.id)).toMatchObject(refusal);
+  expect(deleteTask(created.tasks, created.task.id)).toEqual(deleteTask(created.tasks, "missing"));
   expect(createTask(created.tasks, input, created.recentCreates, authorized)).toMatchObject({ ok: true, replay: true });
   expect(createTask(created.tasks, { ...input, project: "ordinary" }, created.recentCreates, deps)).toMatchObject({
     ok: true, replay: false, task: { project: "ordinary" },
@@ -81,7 +81,7 @@ test("service task creation, finding matches and both replay targets require the
     ok: true, matched: true, task: { id: created.task.id, finding: { count: 2 } },
   });
   const patch = { hold: { kind: "postponed", note: "Wait for the next run", until: "2026-07-06T09:00:00Z" } };
-  expect(patchTask(created.tasks, created.task.id, patch, deps.now())).toMatchObject(refusal);
+  expect(patchTask(created.tasks, created.task.id, patch, deps.now())).toEqual(patchTask(created.tasks, "missing", patch, deps.now()));
   expect(patchTask(created.tasks, created.task.id, patch, deps.now(), authorized)).toMatchObject({
     ok: true, task: { hold: { kind: "postponed", until: "2026-07-06T09:00:00.000Z" } },
   });

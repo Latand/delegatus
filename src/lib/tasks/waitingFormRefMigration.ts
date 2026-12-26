@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import path from "node:path";
 import { projectAliasResolver } from "@/lib/projects/aliases";
 import { WORKTREE_RECOVERY_COLLECTION } from "@/lib/projects/worktreeRecoveryStore";
@@ -77,6 +78,7 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
   let seatEvidenceComplete = true;
   const key = (project: string, ref: string) => JSON.stringify([project, ref]);
   const candidates = initial.tasks.flatMap(task => {
+    if (isLegatusProject(task.project)) return [];
     const hold = task.hold;
     return hold?.kind === "operator" && hold.ref && abbreviatedFormId.test(hold.ref)
       ? [{ task, hold: { ...hold, ref: hold.ref } }] : [];

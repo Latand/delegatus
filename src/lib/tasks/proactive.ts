@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { createHash } from "node:crypto";
 import { proactiveActive, type AutonomySetting } from "@/lib/monitor/autonomy";
 import { effectiveSeatTickSettings, readSeatTickSettings } from "@/lib/monitor/seatTickSettings";
@@ -257,7 +258,8 @@ export async function decideProactiveTask(taskId: string, decision: "reject" | "
   if (!store) throw new Error("candidate not found");
   try {
     return await patchTaskCompanion<Row, BoardTask>(store, get => {
-      const task = get(taskId);
+      const held = get(taskId);
+      const task = held && !isLegatusProject(held.project) ? held : undefined;
       if (!task?.proactive) throw new Error("invented task not found");
       const rows = projectKeys(task.project).flatMap(project => {
         const row = store.get(candidateKey(project, task.proactive!.candidateKey));

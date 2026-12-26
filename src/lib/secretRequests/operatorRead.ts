@@ -1,5 +1,5 @@
 import { projectAliasResolver } from "@/lib/projects/aliases";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { secretRequestRecords } from "./store";
 import { secretError, type SecretRequestRecord } from "./types";
 import { secretTarget, type SecretRequestNotice, type SecretRequestView } from "./view";
@@ -48,7 +48,7 @@ export async function operatorSecretRequests(project: string, now = Date.now()):
     }
   }));
   const taskIds = new Set(open.flatMap(row => row?.taskId ? [row.taskId] : []));
-  const tasks = new Map((taskIds.size ? loadTasksByIds(taskIds) : [])
+  const tasks = new Map((taskIds.size ? loadOrdinaryTasksByIds(taskIds) : [])
     .filter(task => canonical(task.project) === key).map(task => [task.id, task.text.split(/\r?\n/, 1)[0]?.slice(0, 120) ?? ""]));
   return open.flatMap((row): SecretRequestView[] => {
     if (!row || (row.state !== "pending" && row.state !== "writing") || (row.state === "pending" && row.expiresAt <= now)) return [];
