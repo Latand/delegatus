@@ -1,6 +1,6 @@
 import { expect, test, LIMITED_ACCOUNT } from "./engine.fixture";
 import { HostedCloudError, HostedSessionTimeout } from "./cloudHostedErrors";
-import { CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_SAVE_WINDOW_MS } from "./cloudStage";
+import { CLOUD_TURN_LIMIT_MS, CLOUD_SAVE_WINDOW_MS } from "./cloudStage";
 import { CONTAINER_TASK, type ContainerState } from "./fixtures/cloudContainer";
 import { lane, attempt, step } from "./engine.cloud.fixture";
 import { builderLane, type Lane, stepAfter, untilParked, finish, act, expectSavedOnly, expectCommitted, restarted, parkStillRunning } from "./engine.cloud.collect.fixture";
@@ -28,7 +28,7 @@ test.each([
     expect(f.container.calls.commands).toBe(commands);
     // Well past the stage wait limit, the export succeeds and the stage completes on its own.
     outage(f.container.state, false);
-    await stepAfter(f, 2 * CLOUD_CODEX_TURN_LIMIT_MS);
+    await stepAfter(f, 2 * CLOUD_TURN_LIMIT_MS);
     await finish(f);
     await expectCommitted(f);
     expect(lane().stateDetail ?? "").not.toContain("saving its diff");
@@ -40,7 +40,7 @@ test("an export outage that outlasts the window parks with the task named", asyn
   try {
     await stepAfter(f, 5_000); await stepAfter(f, 5_000);
     expect(lane().state).toBe("running");
-    await stepAfter(f, CLOUD_SAVE_WINDOW_MS + 2 * CLOUD_CODEX_TURN_LIMIT_MS);
+    await stepAfter(f, CLOUD_SAVE_WINDOW_MS + 2 * CLOUD_TURN_LIMIT_MS);
     expect(lane().state).toBe("needs_decision");
     expect(attempt().error).toContain(`Codex Cloud task ${CONTAINER_TASK}: no diff of the finished turn was saved`);
   } finally { await f.cleanup(); }
@@ -60,7 +60,7 @@ test("a parked lane's watcher saves the finished turn after a restart", async ()
 test("a turn that finished while Delegatus was down past the limit is collected on restart", async () => {
   const f = await builderLane({ status: "inProgress" });
   try {
-    f.h.advanceWallClock(10 * CLOUD_CODEX_TURN_LIMIT_MS);
+    f.h.advanceWallClock(10 * CLOUD_TURN_LIMIT_MS);
     // One pass in the new process reads the turn and saves it; publication needs this process's forge fake.
     expect(restarted(f, false, 1)).toEqual({ state: "running", exports: 1 });
     expect(attempt().cloud).toMatchObject({ phase: "completed", patch: { digest: expect.any(String) } });

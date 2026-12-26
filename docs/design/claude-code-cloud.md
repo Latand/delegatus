@@ -1043,10 +1043,11 @@ setup actions are described in `docs/design/claude-cloud-auto-prepare.md`.
 
 **Deadlines**
 
-`CLOUD_STAGE_DEADLINE_MS` in `cloudStage.ts` sets a per-attempt deadline:
-30 minutes for read-only stages, as `CLOUD_STAGE_TIMEOUT_MS` does today, and 90
-minutes for build and fix. It is persisted on the attempt and adjusted from S0
-and S3 timings.
+A persisted per-attempt deadline covers preparation and submission with
+`CLOUD_STAGE_TIMEOUT_MS`, 30 minutes. The session receipt replaces it with the
+observation limit both cloud runtimes share, `CLOUD_TURN_LIMIT_MS` (4 hours) or
+the stage's `cloudLimitMinutes`, for readers and writers alike
+(`cloud-stage-runtime.md`, "How long a task is observed").
 
 ### 4.5 How stage input and learned rules reach the session
 

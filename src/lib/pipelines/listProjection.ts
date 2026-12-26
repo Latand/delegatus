@@ -244,9 +244,10 @@ export function cloudAttemptRead(stage: PipelineStage, attempt: PipelineStageAtt
     ...(held ? { resultUnsettled: true as const } : {}),
     ...(hasCloudDiff(cloud) && !cloud.patch?.applied ? { diffSaved: true as const } : {}),
     // Tells a running turn from a stuck one while the attempt is unsettled (#4773).
-    ...(cloud.taskId && !attempt.verdict && execution.requestedRuntime === "codex-cloud" ? { remoteTurn: {
+    ...(cloud.taskId && !attempt.verdict ? { remoteTurn: {
       state: cloud.observed?.state ?? null, readAt: cloud.observed?.at ?? null,
-      limitAt: new Date(cloudWaitLimit(cloud)).toISOString() } } : {}),
+      limitAt: new Date(cloudWaitLimit(cloud)).toISOString(),
+      ...(cloud.limitMinutes ? { limitMinutes: cloud.limitMinutes } : {}) } } : {}),
     ...(cloud.submissionAbandoned ? { custodyReleased: { at: cloud.submissionAbandoned.at, reason: clampChars(hardenedRedact(cloud.submissionAbandoned.reason), 300) } } : {}),
     runtime: attempt.effectiveRole ? {
       engine: isCloudRuntime(execution.requestedRuntime) ? cloudEngine(execution.requestedRuntime) : attempt.effectiveRole.engine,
