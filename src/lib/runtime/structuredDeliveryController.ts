@@ -59,9 +59,10 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DELIVERY_DRAIN_ABSENT, requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
 import type { HeldDelivery, ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { actingOperation } from "@/lib/deliveryActuation";
-import { agentRegistry, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
+import { agentRegistry, MISSING_DELIVERY_TRANSCRIPT, terminalDeliveryPage, REGISTRY_WRITER_BUSY, RegistryWriterBusyError, resolveConversationAlias, type AgentRegistry, type AgentRegistryEntry, type ProcessIdentity, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForEntryKey } from "@/lib/agent/sqliteRegistryStore";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { forEachStartupBatch } from "./startupWork";
 import { hostlessConversations, hostlessConversationEvidence } from "./hostlessRegistryEvidence";
 import { BRANCH_SHARED_HOST_ERROR, branchSharesRootHost } from "@/lib/conversation/branchControl";
@@ -70,7 +71,8 @@ import { canonicalOrchestratorProject, isCurrentOrchestratorSeat, readOrchestrat
 
 import { isRuntimeHostTransportFailure, readRuntimeSession, runtimeHostClient, RuntimeHostUnavailableError, type RuntimeHostClient } from "./client";
 import { runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeEventInput, type RuntimeOperationReceipt, type RuntimeSession } from "./contracts";
-import { readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
+import { DELIVERY_NEVER_HANDED_OVER } from "./unverifiedDeliveryReasons";
+import { MissingDeliveryTranscript, readConfirmedSendEvidence, type ConfirmationPage } from "./confirmedSend";
 import { readEvidence } from "./evidence";
 import { normalizeViewerMcpObservation, type ViewerMcpObservation, StructuredDispatchDeferredError, StructuredSendRefusedError, type EngineHost, type HostState } from "./engineHost";
 import { StructuredDeliveryQueue, type StructuredDeliveryQueueTiming } from "./structuredDeliveryQueue";
@@ -98,7 +100,7 @@ import {
 import { stopConversationReleasedScopes, structuredHostKillRefFromRegistry, terminateStructuredHostTree } from "./structuredHostControl";
 import { publishFilesRevision } from "./filesRevision";
 import { setStructuredDeliveryKick } from "./structuredDeliverySignal";
-import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, settleDueSends, settleEchoedSend } from "./sendSettlement";
+import { confirmJournalDelivery, deliveryRouteOf, fencePendingSends, journalVerdict, mirrorSettledReceiptsAsync, SEND_DISCARDED_REASON, sendIsSettled, sendReceiptFor, settleDueSends, settleEchoedSend } from "./sendSettlement";
 import { runtimeImageCapability } from "./runtimeImageStore";
 import { noteVoiceWorkBoundary, realtimeBoundConversationIds } from "./voiceViewBinding";
 import { STRUCTURED_IMAGE_CAPABILITY } from "./structuredContent";
@@ -381,6 +383,14 @@ function invalidateStagedHostFiles(client: RuntimeHostClient): void {
   });
 }
 
+function currentHostEntry(registry: AgentRegistry, conversationId: string): AgentRegistryEntry | null {
+  const conversation = registry.conversation(conversationId as ViewerConversationId);
+  const generation = conversation?.generations.at(-1);
+  return conversation && generation
+    ? registry.hostEntry({ engine: conversation.engine, sessionId: generation.id }) ?? null
+    : null;
+}
+
 function hostResolver(
   registry: AgentRegistry,
   hosts: ReadonlyMap<string, EngineHost>,
@@ -409,10 +419,7 @@ function structuredHostClaim(
   registry: AgentRegistry,
 ): (conversationId: string) => string | null {
   return (conversationId) => {
-    const conversation = registry.conversation(conversationId as `conversation_${string}`);
-    const generation = conversation?.generations.at(-1);
-    if (!conversation || !generation) return null;
-    const entry = registry.hostEntry({ engine: conversation.engine, sessionId: generation.id });
+    const entry = currentHostEntry(registry, conversationId);
     if (!entry?.claimOwner || !entry.structuredHost) return null;
     return `${entry.claimOwner}:${entry.structuredHost.writerClaimEpoch}`;
   };
@@ -638,6 +645,8 @@ async function reconcileTerminalDeliveries(
     const visit = async (rows: TerminalCandidate[]) => {
       authorize();
       for (const row of rows) {
+        // Keep the full page for its cursor, even when every row is closed.
+        if (row.transcriptMissing) continue;
         if (row.state === "failed" && Date.parse(row.settledAt ?? "") < cutoff!) {
           if (!history.scanned) history.pending.set(row.operationId, row);
         } else recent.push(row);
@@ -673,10 +682,30 @@ async function reconcileTerminalDeliveries(
           ? registry.deliverySnapshotForOperation(operationId, { recipientEvidence: true }) : fallback!;
         const owner = snapshot.deliveryOperationOwners[operationId];
         const held = snapshot.heldDeliveries[delivery.id];
+        if (owner?.terminalReason === MISSING_DELIVERY_TRANSCRIPT) return null;
         if (deferred && (owner?.deliveryId !== delivery.id || owner.terminalState === "delivered"
           || (held && held.state !== "failed" && held.state !== "delivery-uncertain"))) return null;
-        const evidence = held?.error !== SEND_DISCARDED_REASON
-          ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
+        let evidence;
+        let missing: MissingDeliveryTranscript | undefined;
+        try {
+          evidence = held?.error !== SEND_DISCARDED_REASON
+            ? await readConfirmedSendEvidence(snapshot, operationId, true, evidencePage) : null;
+        } catch (error) {
+          if (!(error instanceof MissingDeliveryTranscript) || error.owner.deliveryId !== delivery.id) throw error;
+          // A legacy owner may encode proven non-execution in its reason
+          // alone. Preserve the same retry contract the caller sees.
+          if (!sendReceiptFor(snapshot, operationId)?.duplicateRisk) return null;
+          missing = error;
+          // Wait out writer contention before taking fresh observations.
+          // Neither the journal RPC nor filesystem I/O may hold the writer.
+          authorize();
+          const admitted = await registry.deliveryWrite({ label: "delivery.missing-transcript", operationId }, authorize);
+          if (!admitted.acquired) {
+            retry.add(operationId);
+            return null;
+          }
+          authorize();
+        }
         if (!isCurrent()) return null;
         if (evidence) {
           authorize();
@@ -695,14 +724,29 @@ async function reconcileTerminalDeliveries(
           };
         }
         const result = await client.operationStatus(operationId, { currentRetryLeaf: true });
-        if (!result) return null;
-        const outcome = terminalDeliveryOutcome(registry, result, {
+        const outcome = result && terminalDeliveryOutcome(registry, result, {
           conversationId: delivery.conversationId,
           operationId,
         });
-        if (!outcome) return null;
-        if (delivery.state === "failed" && outcome.state === "failed" && outcome.error !== SEND_DISCARDED_REASON) return null;
-        return outcome;
+        if (outcome && (delivery.state !== "failed" || outcome.state === "delivered"
+          || outcome.error === SEND_DISCARDED_REASON || outcome.error === DELIVERY_NEVER_HANDED_OVER)) return outcome;
+        if (!missing) return null;
+        // An open or mismatched journal receipt cannot settle this attempt.
+        // A successful lookup with no retained receipt supplies no proof.
+        if ((result && !outcome) || !await missing.stillMissing(authorize)) {
+          retry.add(operationId);
+          return null;
+        }
+        authorize();
+        // Another wait would invalidate the absence check. A competing
+        // writer or changed paths give the next pass a fresh evidence page.
+        const { owner: prior, paths } = missing;
+        const closed = registry.deliveryWriteNow({ label: "delivery.missing-transcript", operationId }, () => {
+          authorize();
+          return registry.closeMissingDeliveryTranscript(prior, paths);
+        });
+        if (!closed.acquired || !closed.value) retry.add(operationId);
+        return null;
       } catch (error) {
         retry.add(operationId);
         /* Scoped to this one delivery on purpose (#1131): a status that could
@@ -1340,6 +1384,15 @@ export async function bindStructuredDeliveryQueue(
         return hostResolver(registry, hosts)(conversationId) === null
           && (startupPending || await pipelineDeferred(conversationId) && hostResolver(registry, hosts)(conversationId) === null);
       },
+      hostAwaitsRegistration: (conversationId) => {
+        if (hostResolver(registry, hosts)(conversationId)) return false;
+        const entry = currentHostEntry(registry, conversationId);
+        const owner = entry?.claimOwner ? structuredClaimIdentity(entry.claimOwner) : null;
+        const engineProcess = entry?.structuredHost?.process;
+        return Boolean(entry && owner && engineProcess && entry.status !== "dead" && entry.status !== "unhosted"
+          && sameRecordedProcessIdentity(captureProcessIdentity(process.pid), owner)
+          && processIdentityStatus(engineProcess) !== "dead");
+      },
       canRecoverDeferredTarget: async (conversationId) => (startupRecoveryReady || startupPending)
         && !await pipelineDeferred(conversationId),
       reconfigureCancelled: (effect) => registry.reconfigureCancelled(effect.conversationId as ViewerConversationId, effect.operationId),
@@ -1932,9 +1985,13 @@ export async function bindStructuredDeliveryQueue(
       }
       let startupAdmission: Pick<import("./structuredRecovery").StructuredRecoveryRequest,
         "admissionGuard" | "authorityGuard" | "acceptSuccessorClaim"> = {};
-      if (startupPending && !startupRecoveryReady) {
+      const hostKey = sessionKeyId({ engine: conversation.engine, sessionId: generation.id });
+      /* The pass can run for minutes after it held a row, and the held rows
+         are asked again only once it ends. A message waiting for one has that
+         row judged now, on its own. */
+      if (startupPending && (!startupRecoveryReady || restartCutEvidenceHolds(hostKey))) {
         if (!startupRecipientGuards.has(conversation.id) && startupRecipientGuards.size >= 256) {
-          throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity");
+          throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError("recipient startup preparations are at capacity", { waitReason: "startup" });
         }
         const { prepareStructuredStartupRecipient } = await import("./startup");
         const prepared = await prepareStructuredStartupRecipient(registry, conversation.id, undefined, admission.operationId);
@@ -1946,9 +2003,9 @@ export async function bindStructuredDeliveryQueue(
          the message stays queued and recovery is asked again. Recovery
          refuses the row itself for every other caller; this answers the
          queue before a transport or a candidate is even looked up. */
-      if (restartCutEvidenceHolds(sessionKeyId({ engine: conversation.engine, sessionId: generation.id }))) {
+      if (restartCutEvidenceHolds(hostKey)) {
         throw new (await import("./structuredRecovery")).StructuredRecoveryHeldForUpdateError(
-          "recovery is held until the conversation's restart cut evidence is decided",
+          "recovery is held until the conversation's restart cut evidence is decided", { waitReason: "restart-check" },
         );
       }
       const recover = dependencies.recover

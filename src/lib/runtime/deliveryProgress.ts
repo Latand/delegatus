@@ -97,6 +97,8 @@ export interface DeliveryProgressRecord {
   executorId: string | null;
   terminal: { state: DeliveryProgressTerminalState; at: string; reason: string | null } | null;
   updatedAt: string;
+  /** Only a wait observation renews this timestamp. Deadline and diagnostic writes leave it alone. */
+  waitObservedAt?: string;
   /** Absent on records written before phase history was introduced. */
   phaseHistory?: DeliveryPhase[];
   /** Leading entries dropped by the per-send bound. */
@@ -187,11 +189,26 @@ function withPhase(current: Pick<DeliveryProgressRecord, "phaseHistory" | "phase
   return { phaseHistory: history.slice(dropped), phaseHistoryDropped: (current?.phaseHistoryDropped ?? 0) + dropped };
 }
 
+/** A record as the file holds it. A server before `restart-check` existed
+    refuses a record whose reason it does not know, and a rollback would then
+    leave that message without recovery. The file therefore says `startup`,
+    which every version reads, and dates the exact reason beside it. A write by
+    any other version moves `updatedAt` and so retires the date. */
+type StoredDeliveryProgressRecord = DeliveryProgressRecord & { restartCheckAt?: string };
+
+function storedRecord(record: DeliveryProgressRecord): string {
+  const stored: StoredDeliveryProgressRecord = record.waitReason === "restart-check"
+    ? { ...record, waitReason: "startup", restartCheckAt: record.updatedAt } : record;
+  return JSON.stringify(stored);
+}
+
 function parseRecord(json: string, db: BunDatabase): DeliveryProgressRecord | null {
   try {
-    const value = parseSqliteJson(json, db) as DeliveryProgressRecord;
+    const value = parseSqliteJson(json, db) as StoredDeliveryProgressRecord;
     if (!value || typeof value.operationId !== "string" || !isDeliveryWaitReason(value.waitReason)) return null;
-    return value;
+    if (value.restartCheckAt === undefined) return value;
+    const { restartCheckAt, ...record } = value;
+    return record.waitReason === "startup" && restartCheckAt === record.updatedAt ? { ...record, waitReason: "restart-check" } : record;
   } catch {
     return null;
   }
@@ -266,6 +283,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
         originalKey: note.originalKey ?? null,
         kind: note.kind ?? "send",
         waitReason: note.waitReason,
+        waitObservedAt: at,
         detail,
         attempt: note.attempted ? 1 : 0,
         admittedAt: note.admittedAt ?? null,
@@ -285,6 +303,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
     if (current.terminal) return;
     const reasonChanged = current.waitReason !== note.waitReason;
     const changed = refusal !== current.refusal || reasonChanged
+      || (note.waitReason === "restart-check" && current.waitObservedAt !== at)
       || note.attempted === true
       || note.progressed === true
       || detail !== current.detail
@@ -302,6 +321,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       originalKey: note.originalKey ?? current.originalKey,
       kind: note.kind ?? current.kind,
       waitReason: note.waitReason,
+      waitObservedAt: at,
       detail,
       attempt: current.attempt + (note.attempted ? 1 : 0),
       admittedAt: note.admittedAt ?? current.admittedAt,
@@ -347,6 +367,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
       originalKey: note.originalKey ?? current.originalKey,
       kind: note.kind ?? current.kind,
       waitReason: note.waitReason,
+      waitObservedAt: at,
       detail: boundedDetail(note.detail),
       attempt: current.attempt + 1,
       admittedAt: note.admittedAt ?? current.admittedAt,
@@ -637,7 +658,7 @@ export class DeliveryProgressStore implements DeliveryProgressSink {
           const record = this.records.get(operationId);
           if (!record) continue;
           upsert.run(record.operationId, record.conversationId, record.originalKey, record.terminal ? 1 : 0,
-            Date.parse(record.updatedAt), JSON.stringify(record));
+            Date.parse(record.updatedAt), storedRecord(record));
         }
         /* The checkpoint lands with every record still owed, so a file can
            never claim an ending it does not hold. */

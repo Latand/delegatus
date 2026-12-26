@@ -8,6 +8,7 @@ import { Database } from "bun:sqlite";
 import { AsyncResource } from "node:async_hooks";
 import { OperationLease, currentOperationLease } from "@/lib/operationLease";
 
+import { DELIVERY_WAIT_REASONS } from "./deliveryWaitReason";
 import { DELIVERY_PHASE_HISTORY_LIMIT, DELIVERY_TIMING_MARK_LIMIT, DELIVERY_PROGRESS_TERMINAL_RETENTION_MS, DeliveryProgressStore, readDeliveryProgress, setDeliveryProgressStoreForTests, type DeliveryProgressRecord } from "./deliveryProgress";
 
 /* Private temporary files only. */
@@ -132,6 +133,27 @@ function addRecentCompletions(filename: string, now: number): void {
   }
 }
 
+test("a restart wait is renewed only by an observation, even after reopening", () => {
+  const filename = path.join(root, "restart-observation.sqlite");
+  let now = Date.parse("2026-10-11T00:00:00Z");
+  const observed = new Date(now).toISOString();
+  const first = new DeliveryProgressStore(filename, () => now, noTimer);
+  first.note("waiting", "conversation", { waitReason: "restart-check" });
+  now += 30_000;
+  first.deadline("waiting", new Date(now + 600_000).toISOString(), "turn-boundary");
+  first.stalled("waiting");
+  first.close();
+  const next = new DeliveryProgressStore(filename, () => now, noTimer);
+  try {
+    expect(next.get("waiting")).toMatchObject({
+      waitReason: "restart-check", waitObservedAt: observed, updatedAt: new Date(now).toISOString(),
+    });
+    now += 30_000;
+    next.note("waiting", "conversation", { waitReason: "restart-check" });
+    expect(next.get("waiting")?.waitObservedAt).toBe(new Date(now).toISOString());
+  } finally { next.close(); }
+});
+
 test("recent completions cannot hide an open send after prune and restart or replace its history", () => {
   let now = Date.parse("2026-10-11T00:00:00Z");
   const filename = path.join(root, "busy-restart.sqlite");
@@ -161,7 +183,7 @@ test("recent completions cannot hide an open send after prune and restart or rep
     const at = new Date(now).toISOString();
     reopened.note("open-send", "conversation", { waitReason: "dispatching", attempted: true });
     const expected: DeliveryProgressRecord = { ...before, waitReason: "dispatching", detail: null, attempt: before.attempt + 1,
-      phaseSince: at, lastProgressAt: at, stalledSince: null, updatedAt: at,
+      phaseSince: at, lastProgressAt: at, stalledSince: null, updatedAt: at, waitObservedAt: at,
       phaseHistory: [...before.phaseHistory!, { phase: "dispatching", reason: null, at }] };
     expect(reopened.get("open-send")).toEqual(expected);
     expect(reopened.get("open-send")!.phaseHistory!.length).toBeLessThanOrEqual(DELIVERY_PHASE_HISTORY_LIMIT);
@@ -533,6 +555,49 @@ test("a record keeps its reason, attempt, progress, deadline and next wake acros
 
   expect(readDeliveryProgress(["operation-image", "operation-absent"], filename).get("operation-image")?.waitReason).toBe("dispatching");
   expect(readDeliveryProgress(["operation-image"], path.join(root, "missing.sqlite")).size).toBe(0);
+});
+
+/** The reasons the release before `restart-check` reads. It answers any other
+    one as an unreadable record and leaves the message without recovery. */
+const PREVIOUS_RELEASE_REASONS = ["queued", "wake-lost", "conversation-busy", "awaiting-turn", "interrupting", "interrupt-reconciling",
+  "awaiting-host", "recovering-host", "recovery-contended", "evidence-unreadable", "update-handoff", "update-drain", "compacting",
+  "switching-accounts", "switch-after-turn", "switch-failed", "startup", "checking", "dispatching"];
+
+test("every wait reason is stored as one the previous release reads, and reads back as itself", () => {
+  const filename = path.join(root, "reasons.sqlite");
+  const now = Date.parse("2026-12-22T14:00:00.000Z");
+  const store = new DeliveryProgressStore(filename, () => now, noTimer);
+  for (const reason of DELIVERY_WAIT_REASONS) store.note(reason, "conversation", { waitReason: reason, detail: "why it waits" });
+  expect(store.flush()).toBe(true);
+  store.close();
+  using db = new Database(filename, { readonly: true });
+  const stored = db.query<{ reason: string }, []>("SELECT DISTINCT json_extract(record_json, '$.waitReason') AS reason FROM delivery_progress").all();
+  expect(stored.map(row => row.reason).filter(reason => !PREVIOUS_RELEASE_REASONS.includes(reason))).toEqual([]);
+  const read = readDeliveryProgress(DELIVERY_WAIT_REASONS, filename);
+  expect(DELIVERY_WAIT_REASONS.map(reason => read.get(reason)?.waitReason)).toEqual([...DELIVERY_WAIT_REASONS]);
+  expect(read.get("restart-check")).toMatchObject({ detail: "why it waits", terminal: null });
+  expect(read.get("restart-check")).not.toHaveProperty("restartCheckAt");
+});
+
+test("a restart check the previous release took over after a rollback is an ordinary wait from its first write on", () => {
+  let now = Date.parse("2026-12-22T14:00:00.000Z");
+  const filename = path.join(root, "rollback.sqlite");
+  const store = new DeliveryProgressStore(filename, () => now, noTimer);
+  store.note("rolled-back", "conversation", { waitReason: "restart-check", originalKey: "key" });
+  store.close();
+  /* The previous release reads the record, counts its recovery attempt and
+     writes back every field it found, the ones it does not know included. */
+  const db = new Database(filename);
+  const found = JSON.parse(db.query<{ record_json: string }, []>("SELECT record_json FROM delivery_progress").get()!.record_json) as DeliveryProgressRecord;
+  now += 5_000;
+  db.query("UPDATE delivery_progress SET record_json = ?").run(JSON.stringify({ ...found, attempt: found.attempt + 1, updatedAt: new Date(now).toISOString() }));
+  db.close();
+  const upgraded = new DeliveryProgressStore(filename, () => now, noTimer);
+  expect(upgraded.get("rolled-back")).toMatchObject({ waitReason: "startup", attempt: 1, originalKey: "key" });
+  expect(upgraded.get("rolled-back")).not.toHaveProperty("restartCheckAt");
+  upgraded.settle("rolled-back", "delivered", null);
+  upgraded.close();
+  expect(readDeliveryProgress(["rolled-back"], filename).get("rolled-back")).toMatchObject({ waitReason: "startup", terminal: { state: "delivered" } });
 });
 
 test("a terminal record survives for investigation and is pruned after the retention", () => {

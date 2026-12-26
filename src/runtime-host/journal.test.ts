@@ -2107,11 +2107,12 @@ test("answer and interrupt operations update projected attention and turn axes",
 
 test("recovering sessions reject new actuation", () => {
   const dir = sandbox("recovering-actuation");
-  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { maxEvents: 100, now: () => 100 });
+  const journal = new RuntimeJournal(path.join(dir, "events.sqlite"), { structuredHosts: true, maxEvents: 100, now: () => 100 });
   journal.append({
     scope: runtimeScope("session", "conv-one"),
     kind: "session-status",
     payload: {
+      sessionKey: { engine: "codex", sessionId: "recovering-thread" },
       hostKind: "codex-app-server",
       host: "hosted",
       turn: "running",
@@ -2136,7 +2137,15 @@ test("recovering sessions reject new actuation", () => {
   });
   expect(send.receipt).toMatchObject({ status: "rejected", reason: "no-claim" });
   expect(interrupt.receipt).toMatchObject({ status: "rejected", reason: "no-claim" });
+  const queued = { kind: "send", conversationId: "conv-one", policy: "queue", text: "later" } as const;
+  const fenced = journal.executeOperation({ ...queued, turnId: "turn-one", idempotencyKey: "fenced" });
+  expect(fenced.receipt).toMatchObject({ status: "rejected", reason: "no-claim" });
   expect(journal.effectBatch()).toEqual([]);
+  const waiting = { ...queued, idempotencyKey: "waiting" };
+  const admitted = journal.executeOperation(waiting);
+  expect(admitted.receipt.status).toBe("queued");
+  expect(journal.executeOperation(waiting)).toMatchObject({ operationId: admitted.operationId, replayed: true });
+  expect(journal.effectBatch()).toHaveLength(1);
   journal.close();
 });
 

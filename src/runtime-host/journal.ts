@@ -3162,11 +3162,15 @@ export class RuntimeJournal {
     } else if (this.structuredHosts
       && command.kind === "send"
       && isStructuredHostKind(session?.hostKind)) {
+      // Registration can race the Viewer's last session read. Only an
+      // unfenced send with a delivery policy may wait in the outbox.
+      const canWait = command.policy && !command.turnId && !command.onlyIfIdle
+        && (session?.host === "registering" || session?.host === "recovering");
       if (command.policy === "queue" && session?.hostKind === "codex-app-server"
         && session.diagnostics?.queueCapability === "unknown") {
         status = "rejected";
         reason = "native-queue-capability-unknown";
-      } else if (!session || session.host !== "hosted") {
+      } else if (!session || (session.host !== "hosted" && !canWait)) {
         status = "rejected";
         reason = session?.host === "dead" || session?.host === "unhosted" ? "dead-host" : "no-claim";
       /* A NAMED turn is the fence. An explicit `null` on an ordinary send has

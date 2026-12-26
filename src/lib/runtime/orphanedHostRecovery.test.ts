@@ -18,6 +18,7 @@ import { FakeEngineHost, createFakeDeliveryLedger } from "./fixtures/fakeEngineH
 import { ORPHANED_HOST_STOP_REFUSED_HOLD_MS } from "./orphanedHost";
 import { surfaceOrphanedHosts } from "./orphanedHostAlarm";
 import { startupRowRetries } from "./startupRowRetries";
+import { dispatchStructuredControl } from "./structuredControls";
 import { StructuredDeliveryQueue, type StructuredDeliveryEffect } from "./structuredDeliveryQueue";
 import { terminateStructuredHostTree } from "./structuredHostControl";
 import { recoverDeadStructuredConversation } from "./structuredRecovery";
@@ -209,6 +210,74 @@ test("an alarmed orphan stopped by a direct kill has its card closed", async () 
     expect(outcome).toMatchObject({ ok: true });
     expect(processIdentityStatus(engineIdentity)).toBe("dead");
     expect(row.cards().map(card => card.status)).toEqual(["done"]);
+  } finally {
+    row.registry.close();
+    await stopFixtureTree(engine);
+  }
+});
+
+/** More transcript than one background read takes, ending on `last`. */
+function writeLongTranscript(file: string, last: readonly object[] = []): void {
+  const line = `${JSON.stringify({ type: "assistant", timestamp: "2026-11-17T05:00:00.000Z",
+    message: { role: "assistant", content: [{ type: "text", text: "x".repeat(64 * 1024) }] } })}\n`;
+  fs.writeFileSync(file, line.repeat(150) + last.map(record => `${JSON.stringify(record)}\n`).join(""));
+}
+const transcriptOf = (row: ReturnType<typeof orphanRow>) => row.registry.conversation(row.conversation.id)!.generations.at(-1)!.path;
+const resume = (row: ReturnType<typeof orphanRow>) => dispatchStructuredControl(
+  { path: "", conversationId: row.conversation.id, action: "resume" },
+  { registry: row.registry, client: null, enabled: () => true, onResumed: () => {}, republish: async () => false,
+    recover: async () => row.recover({ admittedAt: new Date().toISOString() }) });
+
+/* One read of the transcript's background work stops at its budget. The rest
+   read as work nobody could rule out, and an idle engine was kept for it. */
+test("a send to an idle orphan with a long transcript stops and resumes it at once", async () => {
+  const engine = child();
+  const engineIdentity = captureProcessIdentity(engine.pid!);
+  const row = orphanRow("long-idle", engineIdentity, await ended());
+  writeLongTranscript(transcriptOf(row));
+  const send = sendQueue(row, new Date().toISOString());
+  try {
+    await send.queue.drain();
+    expect(processIdentityStatus(engineIdentity)).toBe("dead");
+    expect(row.spawns()).toBe(1);
+    expect(send.transitions.some(([state]) => state === "failed")).toBe(false);
+  } finally {
+    row.registry.close();
+    await stopFixtureTree(engine);
+  }
+});
+
+test("an explicit resume retires an idle orphan and starts its successor once", async () => {
+  const engine = child();
+  const engineIdentity = captureProcessIdentity(engine.pid!);
+  const row = orphanRow("resume-idle", engineIdentity, await ended());
+  writeLongTranscript(transcriptOf(row));
+  try {
+    expect(await resume(row)).toMatchObject({ status: 200, body: { outcome: "resumed", spawned: true } });
+    expect(processIdentityStatus(engineIdentity)).toBe("dead");
+    expect(row.spawns()).toBe(1);
+  } finally {
+    row.registry.close();
+    await stopFixtureTree(engine);
+  }
+});
+
+test("an explicit resume leaves an orphan that still runs background work alone and names that work", async () => {
+  const engine = child();
+  const engineIdentity = captureProcessIdentity(engine.pid!);
+  const row = orphanRow("resume-working", engineIdentity, await ended());
+  writeLongTranscript(transcriptOf(row), [
+    { type: "assistant", timestamp: new Date().toISOString(), message: { role: "assistant",
+      content: [{ type: "tool_use", id: "toolu_fixture", name: "Bash", input: { command: "sleep 600", run_in_background: true } }] } },
+    { type: "user", timestamp: new Date().toISOString(), message: { role: "user", content: [{ type: "tool_result", tool_use_id: "toolu_fixture",
+      content: "Command running in background with ID: fixtureshell." }] }, toolUseResult: { backgroundTaskId: "fixtureshell" } },
+  ]);
+  try {
+    const answer = await resume(row);
+    expect(answer).toMatchObject({ status: 503 });
+    expect((answer!.body as { error: string }).error).toContain("fixtureshell");
+    expect(processIdentityStatus(engineIdentity)).toBe("alive");
+    expect(row.spawns()).toBe(0);
   } finally {
     row.registry.close();
     await stopFixtureTree(engine);

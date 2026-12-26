@@ -966,12 +966,15 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
 
 /** A reconciliation page shares one stable scan. A replacement or append
  * during the scan cannot establish a unique canonical turn. */
-export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[]> {
+export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[] | null> {
   const before = await fs.promises.stat(filename).catch(error => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   });
-  if (!before?.size) return [];
+  // Only an initially absent path is a candidate for an independent open
+  // check. An empty file is readable, disappearance mid-scan is retryable.
+  if (!before) return null;
+  if (!before.size) return [];
   const scan = transcriptUserScan();
   let remainder = "";
   for await (const chunk of fs.createReadStream(filename, { encoding: "utf8", end: before.size - 1 })) {

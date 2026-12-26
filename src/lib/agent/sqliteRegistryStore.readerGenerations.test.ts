@@ -226,10 +226,40 @@ test("preparing a snapshot after a peer write seeks the journal bounds without s
   } finally { db.close(); }
 });
 
+test("a short journal yields between pages and a cancelled waiter leaves its peer a complete view", async () => {
+  const { reader, writer, receipt, completeLoads } = fixture();
+  const initial = await reader.prepareReadOnlySnapshot();
+  const loaded = completeLoads();
+  const template = initial.file.receipts[receipt]!;
+  const keys = Array.from({ length: 192 }, (_, index) => `short-replay-${index}`);
+  writer.mutate(file => {
+    for (const launchId of keys) file.receipts[launchId] = { ...template, launchId };
+  }, false);
+
+  const controller = new AbortController();
+  const cancelled = reader.prepareReadOnlySnapshot(controller.signal, { recoveryIndexes: false });
+  let pages = 0;
+  let between = false;
+  const peer = reader.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false, onSlice: () => {
+    if (++pages === 1) {
+      controller.abort(new Error("reader withdrew"));
+      setImmediate(() => { between = true; });
+    }
+  } });
+  await expect(cancelled).rejects.toThrow("reader withdrew");
+  const current = await peer;
+  expect(pages).toBeGreaterThan(1);
+  expect(between).toBe(true);
+  expect(completeLoads()).toBe(loaded);
+  expect(current.revision).toBe(writer.revision());
+  expect(Object.keys(current.file.receipts)).toEqual([...Object.keys(initial.file.receipts), ...keys]);
+  expect(initial.file.receipts[keys[0]!]).toBeUndefined();
+  expect(current.file.receipts[keys.at(-1)!]).toEqual(writer.snapshot().file.receipts[keys.at(-1)!]);
+});
+
 /* Agents rewrite the same few rows (agent state, metrics, the revision) about
    ten times a second, so the half minute between two preparations journals
-   some 300 entries on a few dozen rows. The replay folds them; only many
-   distinct rows take the cooperative path. */
+   some 300 entries on a few dozen rows. The replay folds them into one change per row. */
 test("a preparation after many commits to a few rows replays them without a whole load", async () => {
   const { reader, writer, judge, receipt, completeLoads } = fixture();
   await reader.prepareReadOnlySnapshot();
