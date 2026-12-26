@@ -168,6 +168,20 @@ test.each(["available", "removed", "exhausted"])("override-stage to local replac
   const f = await builderLane({ offline: true });
   try {
     await untilParked(f);
+    const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+    if (status === "removed") {
+      // A Viewer upgraded while this task was running has no historical grant.
+      const { savePipelines } = await import("./store");
+      const { adoptCloudWorkers } = await import("@/lib/runtime/workerCustody");
+      const record = lane();
+      const legacy = record.runs[0]!.attempts[0]!;
+      await releaseWorker(legacy.workerGrant!.id, "verified-exit");
+      delete legacy.workerGrant;
+      savePipelines([record]);
+      await adoptCloudWorkers(() => {});
+    }
+    const original = activeWorkers()[0]!;
+    expect(original).toMatchObject({ kind: "cloud", dispatched: 1 });
     const old = attempt().accountId!;
     f.h.ports.allowedAccountIds = () => status === "removed" ? [LIMITED_ACCOUNT] : [old, LIMITED_ACCOUNT];
     f.h.ports.accountExhausted = (_engine, id) => status === "exhausted" && id === old;
@@ -183,6 +197,9 @@ test.each(["available", "removed", "exhausted"])("override-stage to local replac
     expect(first!.suspension).toBeUndefined();
     expect(second?.definition?.runtime).toBe("local");
     expect(second?.cloud).toBeUndefined();
+    expect(second?.workerGrant).toMatchObject({ kind: "local", replaces: original.grant_id, after: 1 });
+    expect(await releaseWorker(original.grant_id, "verified-exit")).toBeFalse();
+    expect(activeWorkers()).toMatchObject([{ grant_id: second!.workerGrant!.id, binding: second!.launchId }]);
     expect(f.h.spawnInputs).toHaveLength(1);
     // The old task is recorded, kept and never read again.
     expect(first!.cloud).toMatchObject({ taskId: CONTAINER_TASK, submissionAbandoned: { reason: expect.stringContaining(CONTAINER_TASK) } });

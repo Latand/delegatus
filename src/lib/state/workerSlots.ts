@@ -57,6 +57,18 @@ export function workerOccupancy() {
   return { byProject, machine };
 }
 
+/** Startup imports execution without rewriting historical attempts. Find
+ * only the imported generation, never a later occupant of this lane. */
+export function currentWorkerGrant(owner: string, generation: string) {
+  const file = filename();
+  if (!fs.existsSync(file)) return;
+  const db = sharedStateReadonlyDatabase(file);
+  if (!db.query("SELECT 1 FROM sqlite_master WHERE name='worker_active'").get()) return;
+  const row = db.query<{ grant_id: string }, [string, string]>(
+    "SELECT grant_id FROM worker_active WHERE owner=? AND generation=?").get(owner, digest(generation));
+  return row ? workerGrant(row.grant_id) : undefined;
+}
+
 export function workerGrant(id: string): WorkerGrant | undefined {
   const row = sharedStateReadonlyDatabase(filename()).query<{ facts: string }, [string]>(
     "SELECT facts FROM worker_grants WHERE id=?").get(id);

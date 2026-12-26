@@ -39,6 +39,47 @@ requests return a starting receipt with a pending initial message. Existing
 account, authorization, proactive work, child abuse and checkout safeguards
 still apply. A worker hold does not extend an independent authorization.
 
+## Launch paths after the December merge
+
+The entry points below share `acquireWorker` in `src/lib/state/workerSlots.ts`.
+A reservation counts immediately. Dispatch rechecks its owner and generation.
+`releaseWorker` deletes by exact grant ID. A repeated cleanup cannot remove a
+replacement. An unused reservation also requires the dispatch bit to be clear.
+
+### Pipeline stages
+
+These paths converge in `src/lib/pipelines/engine.ts`. For local work,
+`reconcileStageWorkers` and `releaseExitedStage` retire an unused launch,
+a receipt proven never to have started or a terminated host. The last case
+checks the tree and the registry revision again at release. A held retry
+schedules a new tick. An existing launch is reconciled by its original key.
+
+| Entry | Where capacity is checked | When the slot can return |
+| --- | --- | --- |
+| Manual, scheduled or automatic start, resume, graph transition, repeat, decision, skip and read-only review by an agent | `tickRunStage`, `drainStageActivations` and the reservation callback in `spawnCorrelatedRunStage` call `admitStageWorker` | Local cleanup above, including a cancelled activation |
+| Explicit retry, queued remote action, account recovery, interrupted attempt, fresh producer, role refresh and restart after a failed launch | `reserveRetry` in `applyPipelinePatch` and `settlePendingRemoteActions` preserve retry intent. The resulting cursor passes the same stage checks | Unused predecessor or verified exit. A live predecessor keeps the place until the stop succeeds |
+| Snapshot refusal, handshake or role-memory retry, staged delivery recovery | Activation replay and `recoverWaitingStageLaunches` check the bound attempt before re-entry | Positive pre-dispatch failure or exit of the exact retired launch |
+| Prior writer, including a provider refusal | `holdForPriorStageWriters` and `refusalLaunchProof` precede fresh dispatch | Prior host and recorded descendants have exited. A returning writer blocks dispatch |
+| Provider reset, restart continuation, verdict request, summary, commit and publication repair | `admitStageWorker` on continuation and `admitRepairWorker` before repair | The same stage keeps custody through delivery and returns it through local cleanup |
+| Runtime or account change, reconfigure, fork, replacement, continuation and rollback | `drainRuntimeSwitches` wraps dispatch and replacement launch in stage admission | Reuse the same host's place or verify the old writer's exit before replacement |
+| Codex and Claude Cloud, submission recovery, polling, saving and continuing the remote head | `tickCloudStage` reserves and `startCloudStageJob` checks before submission. Observations reuse the task | `cloudWorkerSettled` requires completion, confirmed failure or proven non-submission. Local fallback goes through local admission. Explicit abandonment transfers the slot atomically under the policy above |
+
+### Independent agents and recovery
+
+| Entry | Where capacity is checked | When the slot can return |
+| --- | --- | --- |
+| Launcher, nested delegation and authenticated autonomous MCP launch | `executeSpawnRequest` in `src/lib/agent/spawnCommand.ts` resolves the destination. `admitQueuedWorker` checks direct and queued launches | `reconcileWorkerHosts` in `src/lib/runtime/workerCustody.ts` verifies failed setup without dispatch or checks host exit |
+| Cleaner, board maintenance, memory curation, external relay and scheduled reports | `src/lib/agent/autonomousConversation.ts` and `src/lib/telegram/reportSpawn.ts` set `projectWorker` for the same admission path | Same helper cleanup, even after a restart |
+| Deferred pinned spawn and replay of held first messages | `src/lib/runtime/structuredSpawn.ts` rechecks queued admission and calls `assertWorkerDispatch` before starting the host. A message on a live host uses its existing place | `terminalizeStaleStructuredSpawns` runs helper cleanup. A delayed message alone cannot prove exit |
+| Startup import, Codex or Claude adoption, deferred adoption after scope exit and structured rehost | `src/lib/runtime/startup.ts` imports live hosts and Cloud tasks. `src/lib/runtime/registry.ts` and `src/lib/runtime/structuredRecovery.ts` call `recoverWorker` before claiming and before a new start | `releaseUnclaimedWorker` cancels unused helper reservations. Existing hosts and tasks keep their local, helper or Cloud cleanup path |
+| Conversation account migration, creation and publication of a successor | `advanceConversationMigration` in `src/lib/accounts/migration/coordinator.ts` checks the source, operation, grant and revision through creation and verification | Failed admission returns an unused grant. One continuing conversation retains its place through handoff and checks all generations at exit |
+
+Direct interactive operator launches (including manual reports), health checks,
+the update panel and seat or deputy coordination need no independent helper
+slot. The exemption ends at delegation. A pipeline launch always uses the
+stage path. The board and seat read active occupancy through `workerSnapshot`.
+Launch answers carry the matching grant counts at admission or the hold at refusal.
+
 ## Originating requirement
 
 The operator, 2026-10-12 about 05:55 Kyiv time, to the Delegatus orchestrator

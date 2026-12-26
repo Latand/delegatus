@@ -167,12 +167,28 @@ test("the active-owner query uses indexed keys independently of registry history
     db.exec(`CREATE TABLE IF NOT EXISTS registry_rows (collection TEXT NOT NULL, row_key TEXT NOT NULL,
       value_json TEXT NOT NULL, row_order INTEGER NOT NULL, PRIMARY KEY(collection, row_key));
       WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<50000)
-      INSERT INTO registry_rows SELECT 'entries','old-'||n,'{"status":"dead"}',n FROM seq`);
+      INSERT INTO registry_rows SELECT 'entries','old-'||n,'{"status":"dead"}',n FROM seq;
+      INSERT INTO registry_rows SELECT 'receipts',row_key,json_object('launchId',row_key,'state','completed'),row_order
+        FROM registry_rows WHERE collection='entries' AND row_order<=40000`);
+    expect(db.query("SELECT count(*) AS n FROM registry_rows WHERE collection='receipts'").get()).toEqual({ n: 40000 });
     const plan = db.query("EXPLAIN QUERY PLAN " + workerCandidatesSql)
       .all(JSON.stringify([project]), "new", null, null) as { detail: string }[];
     expect(plan.filter(step => step.detail.startsWith("SEARCH worker_active"))).toHaveLength(4);
     expect(plan.some(step => step.detail.includes("worker_project"))).toBe(true);
-    expect(plan.some(step => step.detail.includes("registry_rows"))).toBe(false);
+    expect(plan.some(step => /registry_rows|state_rows|SCAN worker_active/.test(step.detail))).toBe(false);
+    // End-to-end wall time also bounds any synchronous part of each reservation.
+    // Keep host scheduling noise out of the deterministic assertions.
+    const timings: number[] = [];
+    for (let n = 0; n < 32; n++) {
+      const start = performance.now();
+      const result = await acquireWorker({ ...helper, project: "probe", generation: String(n) });
+      timings.push(performance.now() - start);
+      expect(result.grant?.after).toBe(1);
+      expect(await releaseWorker(result.grant!.id, "unstarted")).toBeTrue();
+    }
+    timings.sort((a, b) => a - b);
+    console.log("reservation measurement", JSON.stringify({ receipts: 40000, samples: timings.length,
+      medianMs: timings[16], maxMs: timings.at(-1) }));
     expect((await acquireWorker(helper)).hold?.running).toBe(1);
     expect((await acquireWorker({ ...helper, project: "other" })).grant?.before).toBe(0);
     setProjectWorkerLimit(project, 2, actor, null);

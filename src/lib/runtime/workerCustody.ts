@@ -46,15 +46,17 @@ export async function reconcileWorkerHosts(registry: AgentRegistry) {
     // predecessor. Never use that evidence to release its successor.
     const migration = conversation.migration;
     const successor = migration?.operationId === worker.binding;
-    if (successor && migration?.phase !== "committed") continue;
+    if (migration?.phase === "successor-starting" || migration?.phase === "verifying"
+      || successor && migration?.phase !== "committed") continue;
+    const migrated = migration?.phase === "committed" && migration.providerReceipt?.nativeId === generation.id;
     const key = { engine: conversation.engine, sessionId: generation.id };
     const entry = registry.structuredRecoveryFacts(key).entries[sessionKeyId(key)];
     if (!entry || entry.artifactPath !== generation.path || entry.pendingAction || entry.claimOwner
       || entry.pendingHostExits?.length || entry.status === "starting" || entry.status === "handoff"
       || entry.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive") continue;
-    if (receipt && (!receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(key))) continue;
-    if (!receipt && !successor && worker.binding !== entry.structuredHostOperationId && worker.binding !== sessionKeyId(key)) continue;
-    await releaseExitedHost(registry, worker.grant_id, conversation, entry, receipt?.launchId ?? null);
+    if (!migrated && receipt && (!receipt.key || sessionKeyId(receipt.key) !== sessionKeyId(key))) continue;
+    if (!migrated && !receipt && !successor && worker.binding !== entry.structuredHostOperationId && worker.binding !== sessionKeyId(key)) continue;
+    await releaseExitedHost(registry, worker.grant_id, conversation, entry, migrated ? null : receipt?.launchId ?? null);
   }
 }
 
@@ -73,8 +75,8 @@ export async function adoptCloudWorkers(assertActive: () => void) {
   for (const lane of await selectControllerPipelines("legacy-cloud")) {
     for (const run of lane.runs) for (const attempt of run.attempts) {
       const cloud = attempt.cloud;
-      if (attempt.workerGrant || !cloud || cloud.fallback || cloud.phase === "completed" || cloud.failureConfirmed
-        || !cloud.taskId && (cloud.submissionAbandoned || cloud.phase !== "submitting" && !cloud.submissionUnresolved
+      if (attempt.workerGrant || !cloud || cloud.submissionAbandoned || cloud.fallback || cloud.phase === "completed" || cloud.failureConfirmed
+        || !cloud.taskId && (cloud.phase !== "submitting" && !cloud.submissionUnresolved
           && !(cloud.phase === "failed" && cloud.submissionUnresolved === undefined && (cloud.accountId || attempt.accountId)))) continue;
       assertActive();
       const result = await acquireWorker({ owner: "lane:" + lane.id, project: lane.project, directory: lane.repoDir,
@@ -131,6 +133,18 @@ export async function recoverWorker(registry: AgentRegistry, conversation: Regis
   }
   const live = !!entry?.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive";
   const binding = operation ?? receipt?.launchId ?? entry?.structuredHostOperationId ?? sessionKeyId(key);
+  // Migration replaces the native session of the same logical worker. The
+  // coordinator fences the operation and revision again before each effect.
+  // Never charge the source twice or let an unrelated operation borrow it.
+  const migration = conversation?.migration;
+  if (prior?.dispatched && prior.owner === owner && prior.kind === kind && migration && generation) {
+    if (operation === migration.operationId && migration.sourceGenerationId === generation.id
+      && (migration.phase === "successor-starting" || migration.phase === "verifying")
+      && (typeof reservation !== "object" || reservation.expected === prior.grant_id)
+      && activeWorker(prior.grant_id)) return prior.grant_id;
+    if (reconnect && live && migration.phase === "committed" && migration.providerReceipt?.nativeId === key.sessionId
+      && entry?.artifactPath === generation.path && activeWorker(prior.grant_id)) return prior.grant_id;
+  }
   if (prior && reconnect && live && (prior.binding === binding || prior.binding === sessionKeyId(key))) return prior.grant_id;
   if (!project) throw new WorkerRecoveryHeld();
   // A running lane can lose its native host without changing its cursor.

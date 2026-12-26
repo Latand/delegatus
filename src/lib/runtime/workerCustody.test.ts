@@ -13,7 +13,7 @@ import { captureProcessIdentity } from "@/lib/processIdentity";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
 import { adoptClaudeRegistryHosts, adoptCodexRegistryHosts } from "./registry";
 import { addStructuredRestartConversation } from "./startupRecipient.fixture";
-import { recoverWorker, WorkerRecoveryHeld } from "./workerCustody";
+import { recoverWorker, reconcileWorkerHosts, WorkerRecoveryHeld } from "./workerCustody";
 
 const original = process.env.LLV_STATE_DIR;
 let directory: string;
@@ -127,13 +127,31 @@ test("replacement needs positive exit evidence for the bound launch, including s
   expect(workerGrant(admitted!)).toMatchObject({ before: 0, after: 1 });
 });
 
-test("migration waits before provider creation and reuses the admitted operation at verification", async () => {
+test("upgrade imports an idle live host once above a lowered limit and preserves its slot", async () => {
+  const key = { engine: "codex" as const, sessionId: ["a".repeat(8), "aaaa", "4aaa", "8aaa", "a".repeat(12)].join("-") };
+  const { conversation } = addStructuredRestartConversation(registry, directory, { ...key, status: "idle", turn: "idle" });
+  const entry = registry.hostEntry(key)!;
+  registry.upsert({ ...entry, structuredHost: { ...entry.structuredHost!, process: captureProcessIdentity(process.pid) } });
+  const adopt = () => recoverWorker(registry, conversation, registry.hostEntry(key)!, undefined, true);
+  const grant = await adopt();
+  expect(workerGrant(grant!)).toMatchObject({ origin: "adoption", before: 1, after: 2, limit: 1 });
+  registry = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "off" });
+  await reconcileWorkerHosts(registry);
+  expect(await adopt()).toBe(grant);
+  await releaseWorker(blocker, "verified-exit");
+  expect((await acquireWorker({ project, owner: "another", generation: "two", kind: "local" })).hold?.running).toBe(1);
+  expect(activeWorkers().map(row => row.grant_id)).toEqual([grant!]);
+});
+
+test.each([false, true])("migration waits or continues its admitted source at capacity (source admitted %s)", async admitted => {
   const source = path.join(directory, "source.jsonl");
   const at = "2026-07-10T12:00:00.000Z";
   registry.reconcileConversations([{ engine: "codex", path: source, accountId: "source",
     launchProfile: emptyLaunchProfile({ cwd: directory, project, role: "worker", title: "Check migration admission" }),
     observedAt: at, turn: { state: "idle", source: "empty", terminalAt: null } }]);
   const conversation = registry.conversationForPath(source)!;
+  if (admitted) await releaseWorker(blocker, "verified-exit");
+  const original = admitted ? await recoverWorker(registry, conversation, null, "source-launch") : null;
   registry.requestConversationReseat(conversation.id, "destination");
   const creates: string[] = [];
   let verifies = 0;
@@ -147,6 +165,38 @@ test("migration waits before provider creation and reuses the admitted operation
     },
     async verify() { verifies++; },
   }, { authorizeTarget });
+  if (admitted) {
+    await advance();
+    expect(creates).toHaveLength(1);
+    expect(verifies).toBeGreaterThan(0);
+    expect(activeWorkers().map(row => row.grant_id)).toEqual([original!]);
+    const committed = registry.conversation(conversation.id)!;
+    expect(committed.migration?.phase).toBe("committed");
+    await expect(recoverWorker(registry, committed, null, "another")).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+    const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
+      stdin: "pipe", stdout: "ignore", stderr: "ignore",
+    });
+    try {
+      for (const generation of committed.generations) {
+        registry.upsert({ key: { engine: committed.engine, sessionId: generation.id }, artifactPath: generation.path,
+          cwd: directory, accountId: generation.accountId, launchProfile: generation.launchProfile,
+          structuredHostOperationId: generation.path === source ? "source-launch" : creates[0],
+          status: "dead", host: null, structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null,
+          hostExitProcess: { pid: 2147483647, startIdentity: "exited" },
+          structuredTerminationSurvivors: generation.path === source ? [captureProcessIdentity(child.pid)] : [] });
+      }
+      await reconcileWorkerHosts(registry);
+      expect(activeWorkers().map(row => row.grant_id)).toEqual([original!]);
+    } finally {
+      child.stdin.end();
+      await child.exited;
+    }
+    expect(child.exitCode).toBe(0);
+    await reconcileWorkerHosts(registry);
+    expect(activeWorkers()).toHaveLength(0);
+    expect(await releaseWorker(original!, "verified-exit")).toBeFalse();
+    return;
+  }
   await advance();
   await advance();
   setProjectWorkerLimit(project, 2, { kind: "operator", via: "test" }, null);

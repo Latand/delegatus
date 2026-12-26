@@ -1,5 +1,5 @@
 import { activeWorker } from "@/lib/state/workerIdentity";
-import { acquireWorker, activeWorkers, releaseWorker } from "@/lib/state/workerSlots";
+import { acquireWorker, activeWorkers, currentWorkerGrant, releaseWorker } from "@/lib/state/workerSlots";
 import { workerWaitDetail, type WorkerKind } from "@/lib/state/workerPolicy";
 import { isDeepStrictEqual } from "node:util";
 import { restoreRejectedPublicationRepair, retainPublicationRepairHead } from "./publicationRepairRollback";
@@ -2578,7 +2578,8 @@ export function defaultPipelinePorts(
         error: receipt.error,
         staged: receipt.key !== null,
         neverBegan: receipt.state === "failed" && !receipt.rejection
-          && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error))
+          && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error)
+            || receipt.snapshotRefusedBeforeDispatch === true && !receipt.hostSetup && !receipt.hostSetupStartedAt)
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
           && !evidence.generation,
         roleMemoryRetrySafe: receipt.state === "failed" && !receipt.rejection
@@ -9960,6 +9961,14 @@ async function continueRestoredClaudeStage(
   // the busy transcript Claude leaves after its synthetic no-response record.
   if (!outstanding && active === true && !interrupted && durable?.turn === "busy") return true;
   if (durable?.turn === "busy" && (durable.lastAgentOutputAt ?? 0) > unixMs(recovery.cutAt) && !idleTurnSilent(durable, ports)) return true;
+  // A continuation waiting for capacity has not made a delivery attempt.
+  // Resume its original window, even across a controller restart.
+  if (attempt.workerHold && !recovery.acceptedAt && !outstanding) {
+    const since = attempt.workerHold.since;
+    if (!await admitStageWorker(pipeline, stage, attempt, ports, persist, "local", { recovery: true })) return true;
+    recovery.deadline = new Date(unixMs(recovery.deadline) + Math.max(0, unixMs(ports.now()) - unixMs(since))).toISOString();
+    await persist();
+  }
   if (unixMs(ports.now()) >= unixMs(recovery.deadline)) {
     const taken = !!recovery.acceptedAt && !outstanding && completed;
     if (recovery.count >= RESTORE_CONTINUATION_LIMIT) return parkRestore(taken ? "no stage report arrived after the restart" : deliveryError ?? RESTORE_DELIVERY_TIMEOUT);
@@ -10606,8 +10615,9 @@ export async function drainStageActivations(ports: PipelinePorts, deferred?: Set
               }
               const stage = pipeline.stages.find(item => item.id === run.stageId);
               if (stage && !attempt.activation.cancelRequested && activationFence(pipeline) === reservation.fence
-                && activationAwaitingAdmission(attempt) &&
-                !await admitStageWorker(pipeline, stage, attempt, ports, () => persist([pipeline]))) return null;
+                && activationAwaitingAdmission(attempt)
+                && (!attempt.workerGrant || attempt.workerHold || !activeWorker(attempt.workerGrant.id))
+                && !await admitStageWorker(pipeline, stage, attempt, ports, () => persist([pipeline]))) return null;
               attempt.activation.owner = owner;
               if (reservation.phase !== "reserved") attempt.activation.replay = true;
               await persist([pipeline]);
@@ -13458,7 +13468,8 @@ async function holdForPriorStageWriters(pipeline: Pipeline, stage: PipelineStage
     }
   }
   const refused = refusedPredecessor(pipeline, stage, attempt);
-  if (refused && !await refusalLaunchProof(refused, attempt, ports)) {
+  const proof = refused && await refusalLaunchProof(refused, attempt, ports);
+  if (refused && !proof) {
     const now = ports.now();
     const detail = `refused stage ${stage.id} attempt ${refused.attempt} has a resident host, pending work or unverified exit`;
     if (bookControllerWaitRound(attempt, now, now, ports,
@@ -13468,6 +13479,18 @@ async function holdForPriorStageWriters(pipeline: Pipeline, stage: PipelineStage
     ports.cpuAdmissionSuspend?.(cpuStageKey(pipeline));
     await persist();
     return true;
+  }
+  // Once the registry drops the host, the durable stop can be the only
+  // remaining source of process identities. Consume that same exit proof
+  // under the writer, scoped to the exact refused launch.
+  if (refused && proof?.refusedWriter) {
+    const { sourceRevision } = proof.refusedWriter;
+    const grant = currentWorkerGrant("lane:" + pipeline.id, JSON.stringify([stage.id, refused.attempt, "local"]));
+    if (grant) await releaseWorker(grant.id, "verified-exit", () => {
+      const row = activeWorker(grant.id);
+      return row?.binding === refused.launchId && row.conversation === refused.conversationId
+        && refusalExitCurrent(refused, ports, sourceRevision);
+    });
   }
   delete attempt.priorWriterStop;
   delete attempt.priorWriterStops;
@@ -13703,6 +13726,13 @@ async function reconcileStageWorkers(ports: PipelinePorts) {
       await releaseWorker(owner.grant_id, "verified-exit");
     } else if (owner.binding && ports.spawnReceipt(owner.binding)?.neverBegan === true) {
       await releaseWorker(owner.grant_id, "no-dispatch");
+    } else if (owner.kind === "local" && owner.binding && owner.conversation && bound?.retiredLaunches?.some(
+      launch => launch.launchId === owner.binding && launch.conversationId === owner.conversation)) {
+      // A retry can retire a failed launch within the same attempt. Its
+      // replacement must never use the retired conversation's exit proof.
+      const run = lane.runs.find(run => run.attempts.includes(bound));
+      if (run) await releaseExitedStage(run.stageId, { ...bound, activation: undefined,
+        launchId: owner.binding, conversationId: owner.conversation, paneId: null, agentPath: null }, ports, owner.grant_id);
     } else if (bound?.conversationId && owner.kind === "local" && (bound !== attempt || lane.state !== "running"
       || SETTLED_ATTEMPT_STATES.has(bound.state) || bound.providerWait || bound.suspension)) {
       const run = lane.runs.find(run => run.attempts.includes(bound));
@@ -13728,8 +13758,9 @@ async function admitStageWorker(pipeline: Pipeline, stage: PipelineStage, attemp
   // An operator's explicit local retry abandons an unresolved Cloud
   // submission. Nothing settles that attempt afterwards, so its successor
   // takes over the lane's slot instead of waiting on it.
-  const abandoned = pipeline.runs.flatMap(run => run.attempts).find(prior => prior !== attempt
-    && prior.workerGrant?.kind === "cloud" && prior.cloud?.submissionAbandoned)?.workerGrant?.id;
+  const abandoned = pipeline.runs.flatMap(run => run.attempts.filter(prior =>
+    prior !== attempt && prior.cloud?.submissionAbandoned).map(prior =>
+      currentWorkerGrant("lane:" + pipeline.id, JSON.stringify([run.stageId, prior.n, "cloud"]))?.id)).find(Boolean);
   const decision = await acquireWorker({ ...stageWorker(pipeline, stage, attempt, kind), now: ports.now(),
     since: attempt.workerHold?.since, origin: options.recovery ? "recovery" : attempt.n > 1 ? "retry" : "start",
     ...(abandoned ? { supersedes: abandoned } : {}),
@@ -22273,11 +22304,18 @@ async function applyPipelinePatch(
         await releaseExitedStage(stage.id, attempt, ports);
         // Keep a live predecessor's slot through the conditional stop below.
         // Its successor still needs positive exit evidence at dispatch.
-        const prior = attempt.workerGrant && activeWorker(attempt.workerGrant.id);
+        const grant = attempt.workerGrant ?? currentWorkerGrant("lane:" + pipeline.id,
+          JSON.stringify([stage.id, attempt.n, attempt.cloud && !attempt.cloud.fallback ? "cloud" : "local"]));
+        const prior = grant && activeWorker(grant.id);
+        // Interrupted setup may leave the old attempt's reservation without
+        // a launch. A concurrent dispatch vetoes this delete in SQLite.
+        if (prior?.owner === "lane:" + pipeline.id && !prior.dispatched && !prior.binding && !attempt.activation) {
+          await releaseWorker(prior.grant_id, "unstarted");
+        }
         const ownsPredecessor = prior?.owner === "lane:" + pipeline.id && prior.dispatched;
         const decision = await acquireWorker({ ...stageWorker(pipeline, stage, attempt,
-          ownsPredecessor ? attempt.workerGrant!.kind : kind, ownsPredecessor ? attempt.n : attempt.n + 1),
-          expected: ownsPredecessor ? attempt.workerGrant!.id : undefined,
+          ownsPredecessor ? prior.kind : kind, ownsPredecessor ? attempt.n : attempt.n + 1),
+          expected: ownsPredecessor ? prior.grant_id : undefined,
           now: ports.now(), origin: "retry", since: pipeline.workerRetry?.hold.since });
         assertAuthority?.();
         if (decision.hold) {
