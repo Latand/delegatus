@@ -380,8 +380,16 @@ export function commitAgentObservation(registry: AgentRegistry, observation: Sta
   });
 }
 
+// The route and resources bundles share the serving registry through process.
+// Only scan freshness is volatile. Every semantic counter comes from storage.
+export type AgentScanMetrics = Pick<AgentStateMetrics, "at" | "afterKey" | "subjectsDeferred" | "lastCompleteReconciliationAt">;
+const shared = process as typeof process & { __llvAgentScans?: WeakMap<AgentRegistry, AgentScanMetrics> };
+export const latestAgentScan = shared.__llvAgentScans ??= new WeakMap<AgentRegistry, AgentScanMetrics>();
+
 export function readAgentStateMetrics(registry: AgentRegistry): AgentStateMetrics {
-  return registry.agentStateMetricsRead();
+  const metrics = registry.agentStateMetricsRead();
+  const scan = latestAgentScan.get(registry);
+  return scan ? { ...metrics, ...scan, at: Math.max(metrics.at, scan.at) } : metrics;
 }
 export function readAgentProjection(registry: AgentRegistry, subject: string): AgentProjection | null {
   return registry.agentStateRead((file, antigravityStates) => {
@@ -407,7 +415,7 @@ export function readAgentStatesPage(registry: AgentRegistry, after = "", limit =
   });
 }
 export function readAgentStatePage(registry: AgentRegistry, collection: "agentStateJournal" | "agentStateMetrics", after = "", limit = 32) {
-  const currentMetrics = collection === "agentStateMetrics" ? registry.agentStateMetricsRead() : null;
+  const currentMetrics = collection === "agentStateMetrics" ? readAgentStateMetrics(registry) : null;
   return registry.agentStateRead(file => {
     const keys = registryCollectionPage(file, collection, after, limit);
     return { rows: keys.map(key => collection === "agentStateMetrics"
@@ -427,25 +435,30 @@ export function requireAgentFilesRevision(registry: AgentRegistry, subject: stri
   });
 }
 
-export function acknowledgeAgentProjection(registry: AgentRegistry, subject: string, revision: number, at = Date.now()): boolean {
-  return registry.agentStateWrite((file, readMetrics, antigravityStates) => {
-    const primary = file.agentStates[subject];
-    const row = primary ?? antigravityStates.get(subject);
-    if (!row || row.revision !== revision || !row.pendingPublication) return false;
-    if (row.facts.turn.determined && row.facts.turn.value.state === "open" && agentTurnNativeCursor(row.facts.turn) !== undefined) {
-      row.turnPublished = true;
+export function acknowledgeAgentProjections(registry: AgentRegistry,
+  published: readonly Pick<AgentProjection, "subject" | "revision">[], at: number): void {
+  if (!published.length) return;
+  registry.agentStateWrite((file, readMetrics, antigravityStates) => {
+    let count = 0;
+    for (const { subject, revision } of published) {
+      const primary = file.agentStates[subject];
+      const row = primary ?? antigravityStates.get(subject);
+      if (!row || row.revision !== revision || !row.pendingPublication) continue;
+      if (row.facts.turn.determined && row.facts.turn.value.state === "open" && agentTurnNativeCursor(row.facts.turn) !== undefined) {
+        row.turnPublished = true;
+      }
+      row.pendingPublication = false;
+      row.pendingFilesRevision = false;
+      if (!primary) antigravityStates.set(subject, row);
+      count++;
     }
-    row.pendingPublication = false;
-    row.pendingFilesRevision = false;
-    if (!primary) antigravityStates.set(subject, row);
-    if (file.agentStateMetrics.current) {
+    if (count && file.agentStateMetrics.current) {
       const metrics = readMetrics();
-      metrics.pendingProjectionPublications = Math.max(0, metrics.pendingProjectionPublications - 1);
-      metrics.revision++;
+      metrics.pendingProjectionPublications = Math.max(0, metrics.pendingProjectionPublications - count);
+      metrics.revision += count;
       metrics.at = at;
       file.agentStateMetrics.current = metrics;
     }
-    return true;
   });
 }
 
