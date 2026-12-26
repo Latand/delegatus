@@ -941,7 +941,8 @@ function prepareBackup(database: StateDatabase, options: BackupOptions): BackupO
 
   const name = `${backupPrefix(database.name)}${stamp(now)}.sqlite`;
   const target = path.join(options.backupDirectory, name);
-  const partial = `${target}.${crypto.randomUUID()}.partial`;
+  // Leave room for the startup copy and SQLite sidecars on long state paths.
+  const partial = path.join(options.backupDirectory, `${database.name}.${crypto.randomUUID()}.partial`);
   return { state: "ready", source, partial, target, revision };
 }
 

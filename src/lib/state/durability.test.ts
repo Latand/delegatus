@@ -21,6 +21,7 @@ import {
   checkDatabaseAtActivation,
   checkStateDatabasesAtActivation,
   checkpointHotStateRollbackMirrorsInWorker,
+  listBackups,
   pruneBackups,
   raiseStorageIncidentCard,
   readStorageIncidents,
@@ -306,6 +307,24 @@ test("agent registry schema repair rechecks with its activation pragma", () => {
   expect(checks).toEqual(["quick_check", "quick_check"]);
 });
 
+test.skipIf(process.platform !== "linux")("task preparation publishes a readable backup at a 400-byte state path", () => {
+  const root = fs.realpathSync(sandbox());
+  const padding = 400 - Buffer.byteLength(root) - 2;
+  const directory = path.join(root, "x".repeat(Math.floor(padding / 2)), "y".repeat(Math.ceil(padding / 2)));
+  fs.mkdirSync(directory, { recursive: true });
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { prepareTaskRows } from ${JSON.stringify(path.join(import.meta.dir, "../tasks/store.ts"))};
+    console.log(prepareTaskRows());
+  `], { env: { ...process.env, LLV_STATE_DIR: directory }, timeout: 15000 });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(child.stdout.toString().trim()).toBe("0");
+  expect(fs.existsSync(path.join(directory, "tasks-row-preparation.json"))).toBe(true);
+  const backups = listBackups(backupDirectory(directory), "state.sqlite");
+  expect(backups).toHaveLength(1);
+  using copy = new Database(backups[0]!.file, { readonly: true });
+  expect(copy.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+});
+
 test("startup gives VACUUM INTO a missing file in a private directory", () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
@@ -345,7 +364,7 @@ test("startup refuses a partial name collision without removing the other copy",
   probeDatabase(database.filename, ["before"]);
   const backups = backupDirectory(directory);
   fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
-  const partial = `state-2026-09-19T10-00-00-000Z.sqlite.${NONCE}.partial`;
+  const partial = `state.sqlite.${NONCE}.partial`;
   fs.writeFileSync(path.join(backups, partial), "other copy");
   const uuid = spyOn(crypto, "randomUUID").mockReturnValue(NONCE as ReturnType<typeof crypto.randomUUID>);
   try {
