@@ -50,7 +50,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -2919,11 +2919,13 @@ async function childWork(
     if (ledgerGap && !read.cursor.atEnd && read.outcomes.length >= OUTCOME_LIMIT) readablePageLimited = true;
     if (ledgerGap) {
       if (child.input.status === "unknown") children.push(child.input);
-      const id = `child-ledger:${child.input.conversationId}:${generation.id}`;
-      ledgerWarnings.set(id, {
-        id, episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
+      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
+      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
+        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
+        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
         label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
-      });
+      };
+      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) ledgerWarnings.set(warning.id, warning);
     } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its

@@ -2,7 +2,7 @@ import { validFormPage } from "./seatTickForms";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { initializeStateCollections, SqliteStateCollection } from "@/lib/state/sqliteStateStore";
-import { seatTickWakeCommit } from "./seatTick";
+import { seatTickSignalVersion, seatTickWakeCommit, visibleAgendaVersions } from "./seatTick";
 import type { SeatChildrenAnchor } from "@/lib/agent/registry";
 import { emptySeatTickState, SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickChildInput, type SeatTickProjectState, type SeatTickOutstandingWake, type SeatTickRetiredWake, type SeatTickRetirementReason } from "./types";
 import { emptyLedgerCursor, type LedgerCursor, type LedgerOutcome } from "./seatTickChildLedger";
@@ -31,7 +31,17 @@ export type AccountingChild = Base & { kind: "child"; identity: string; rowKey: 
       under a seat two rotations ago, which is how the same child reached one
       wake twice, as failed and as finished. */
   harvestedEpoch?: number };
-export type AccountingSource = Base & { kind: "source"; identity: string; child: string; engine: string; generation: string; legacyBoundary?: { identity: string; bytes: number }; cursor: LedgerCursor };
+export type AccountingSource = Base & { kind: "source"; identity: string; child: string; engine: string; generation: string; legacyBoundary?: { identity: string; bytes: number }; cursor: LedgerCursor;
+  /** One delivered predecessor warning for this generation's missing ledger. */
+  missingShown?: string };
+
+export function missingLedgerWarning(source: AccountingSource, title: string) {
+  return {
+    id: `child-ledger:missing:${source.identity}`, actionable: true,
+    episode: JSON.stringify([source.cursor.identity, source.cursor.gap]),
+    label: `${title} — spawned child's event ledger has incomplete evidence (ledger-missing), generation ${source.generation}`,
+  };
+}
 export type AccountingOutcome = Base & { kind: "outcome"; identity: string; child: string; tuple: string[]; input: SeatTickChildInput; status: "owed" | "acknowledged"; landingKey: string | null; readyKey: string; gap: string | null };
 type Ticket = Base & { kind: "poll" | "ready" | "owner-poll" | "running"; target: string };
 /** Where a ticket enters its queue (#1465). The queues are FIFO by sequence;
@@ -223,7 +233,7 @@ function decodeAccountingRow(raw: unknown): AccountingRow | null {
       && (row.resolvedGeneration === undefined || nullableString(row.resolvedGeneration))
       && (row.harvestedEpoch === undefined || integer(row.harvestedEpoch))
       ? { ...row, pollKey: row.pollKey ?? null } : null;
-    case "source": return string(row.identity) && string(row.child) && string(row.engine) && string(row.generation)
+    case "source": return (row.missingShown === undefined || string(row.missingShown)) && string(row.identity) && string(row.child) && string(row.engine) && string(row.generation)
       && row.cursor && integer(row.cursor.offset) && integer(row.cursor.seq) && integer(row.cursor.settledThrough)
       && integer(row.cursor.initialSize) && nullableString(row.cursor.identity) && nullableString(row.cursor.activeTurn)
       && nullableString(row.cursor.gap) && typeof row.cursor.atEnd === "boolean" ? row : null;
@@ -572,7 +582,14 @@ export class SeatTickAccounting {
         tx.put({ ...this.base("outcome", identity), kind: "outcome", identity, child: child.key, tuple, input, status: "owed", landingKey: null, readyKey,
           gap: legacy && (endOffset === null || !source?.legacyBoundary || endOffset <= source.legacyBoundary.bytes) ? "legacy-delivery-ambiguous" : null });
       }
-      if (source) tx.put(source);
+      if (source) {
+        // Settlement can land between the poll's read and this transaction.
+        // Keep its receipt only while the same ledger is still missing.
+        const current = source.cursor.gap === "ledger-missing" ? tx.get(source.key) : null;
+        source.missingShown = current?.kind === "source" && current.cursor.identity === source.cursor.identity
+          ? current.missingShown : undefined;
+        tx.put(source);
+      }
       this.trackRunning(tx, row, child);
       tx.delete(child.pollKey!);
       child.pollKey = this.ticket(tx, row, "poll", child.key, position);
@@ -853,6 +870,19 @@ export class SeatTickAccounting {
         const child = tx.get(outcome.child);
         if (child?.kind === "child" && (child.harvestedEpoch ?? -1) < wake.seatEpoch) {
           tx.put({ ...child, harvestedEpoch: wake.seatEpoch });
+        }
+      }
+      // Bind a visible warning to its source in the same transaction as the
+      // landing. The ordinary item history can roll over before its next poll.
+      if (disposition === "landed" && wake.commit.itemsShown?.some(version => version.startsWith("child-ledger:missing:"))) {
+        for (const version of visibleAgendaVersions(row.state, wake.commit)) {
+          const match = /^child-ledger:missing:([a-f0-9]{64})@/.exec(version);
+          if (!match) continue;
+          const source = tx.get(key("source", this.project, match[1]!));
+          if (source?.kind === "source" && source.cursor.gap === "ledger-missing"
+            && seatTickSignalVersion(missingLedgerWarning(source, ""), null) === version) {
+            tx.put({ ...source, missingShown: version });
+          }
         }
       }
       const current = disposition === "landed" ? seatTickWakeCommit(row.state, wake.commit, Date.parse(state.lastWakeAt!), reachedAt) : row.state;
