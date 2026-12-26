@@ -15,6 +15,8 @@ export interface MemorySource {
 
 export interface ParsedMemory {
   anchor: string;
+  firstLine?: number;
+  lastLine?: number;
   kind: MemoryKind;
   title: string;
   summary: string;
@@ -35,9 +37,9 @@ export function parseMemory(source: MemorySource, text: string): ParsedMemory[] 
   }
   if (source.sourceKind === "claude_index") {
     if (!source.project) return [];
-    return text.split(/\r?\n/).flatMap(line => {
+    return text.split(/\r?\n/).flatMap((line, i) => {
       const link = /\[([^\]]+)\]\(([^)]+\.md)\)/.exec(line);
-      return link ? [{ anchor: `reference:${link[2]}`, kind: "reference" as const, title: link[1], summary: line, body: line, project: source.project }] : [];
+      return link ? [{ firstLine: i + 1, lastLine: i + 1, anchor: `reference:${link[2]}`, kind: "reference" as const, title: link[1], summary: line, body: line, project: source.project }] : [];
     });
   }
   if (source.sourceKind === "instruction") {
@@ -62,26 +64,34 @@ function sectionKind(heading: string): MemoryKind | null {
   return null;
 }
 
-function bullets(text: string, kind: MemoryKind, project: string | undefined, title: string, writtenAt?: string): ParsedMemory[] {
+function bullets(text: string, kind: MemoryKind, project: string | undefined, title: string, writtenAt?: string, offset = 0): ParsedMemory[] {
   const result: ParsedMemory[] = [];
   const lines = text.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     if (!/^[-*] /.test(lines[i])) continue;
+    const firstLine = offset + i + 1;
     let body = lines[i].slice(2);
     while (i + 1 < lines.length && /^\s+\S/.test(lines[i + 1])) body += "\n" + lines[++i].trim();
-    if (body.trim()) result.push({ anchor: `${title}\0${kind}\0${body.trim().replace(/\s+/gu, " ")}`, kind, title, summary: body, body, project, writtenAt });
+    if (body.trim()) result.push({ firstLine, lastLine: offset + i + 1, anchor: `${title}\0${kind}\0${body.trim().replace(/\s+/gu, " ")}`, kind, title, summary: body, body, project, writtenAt });
   }
   return result;
+}
+
+function* sections(text: string, separator: RegExp, offset = 0) {
+  for (const part of text.split(separator)) {
+    yield { part, offset };
+    offset += part.split("\n").length - 1;
+  }
 }
 
 function parseCodexRegistry(text: string): ParsedMemory[] {
   if (!/^# Task Group:\s*\S/m.test(text)) return [];
   const entries: ParsedMemory[] = [];
   // A task can have its own cwd; never grant project facts global scope on an unknown shape.
-  for (const group of text.split(/(?=^# Task Group:)/m)) {
+  for (const { part: group, offset: groupOffset } of sections(text, /(?=^# Task Group:)/m)) {
     if (!group.startsWith("# Task Group:")) continue;
     const groupTitle = group.split("\n")[0].replace(/^# Task Group:\s*/, "");
-    for (const task of group.split(/(?=^## Task \d+:)/m)) {
+    for (const { part: task, offset: taskOffset } of sections(group, /(?=^## Task \d+:)/m, groupOffset)) {
       const cwds = [...task.matchAll(/\bcwd(?:=|:)\s*([^,\n)]+)/g)].map(match => match[1].trim().replace(/^`|`$/g, ""));
       const projects = [...new Set(cwds.map(cwd => projectForCwd(cwd)).filter(Boolean))];
       if (!cwds.length || projects.length !== 1 || cwds.some(cwd => !projectForCwd(cwd))) continue;
@@ -89,11 +99,11 @@ function parseCodexRegistry(text: string): ParsedMemory[] {
       const title = /^## Task \d+:\s*(.+)$/m.exec(task)?.[1] ?? groupTitle;
       const writtenAt = [...task.matchAll(/\bupdated_at(?:=|:)\s*([^,\n)]+)/g)].map(match => match[1].trim()).sort().at(-1);
       const keywords = /^### keywords\r?\n([\s\S]*?)(?=^### |$(?![\s\S]))/mi.exec(task)?.[1] ?? "";
-      for (const section of task.split(/(?=^### )/m)) {
+      for (const { part: section, offset: sectionOffset } of sections(task, /(?=^### )/m, taskOffset)) {
         const heading = /^### (.+)$/m.exec(section)?.[1]?.trim();
         const kind = heading ? sectionKind(heading) : null;
         if (!kind) continue;
-        for (const entry of bullets(section, kind, project, title, writtenAt)) {
+        for (const entry of bullets(section, kind, project, title, writtenAt, sectionOffset)) {
           entry.anchor = `${groupTitle}\0${[...new Set(cwds)].sort().join("\0")}\0${entry.anchor}`;
           entry.keywords = keywords;
           entries.push(entry);
@@ -111,7 +121,7 @@ function parseCodexSummary(text: string): ParsedMemory[] {
   let project: string | undefined;
   let projectDepth = 0;
   let projectHeading = "";
-  for (const section of text.split(/(?=^#{2,6} )/m)) {
+  for (const { part: section, offset: sectionOffset } of sections(text, /(?=^#{2,6} )/m)) {
     const match = /^(#{2,6}) (.+)$/m.exec(section);
     if (!match) continue;
     const heading = match[2].trim(), depth = match[1].length;
@@ -126,7 +136,7 @@ function parseCodexSummary(text: string): ParsedMemory[] {
     }
     const kind = inRouting ? "reference" : globalSection ? "preference" : null;
     if (!kind || (inRouting && !project)) continue;
-    for (const entry of bullets(section, kind, project, heading)) {
+    for (const entry of bullets(section, kind, project, heading, undefined, sectionOffset)) {
       if (inRouting) entry.anchor = `${projectHeading}\0${entry.anchor}`;
       entries.push(entry);
     }
