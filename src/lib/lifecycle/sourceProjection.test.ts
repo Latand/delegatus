@@ -351,7 +351,8 @@ test("replaced takeover refusals keep their original detail and commit order", (
   savePipelines([first]);
   expect(refreshLifecycleSources([])).toBe(0);
   for (const [id, time] of [["first", later], ["second", at]] as const) {
-    savePipelines([{ ...first, remoteAction: { id, action: "takeover", state: "settled", at: time, actor: null, fence: "current", error: id } }]);
+    savePipelines([{ ...first, remoteAction: { id, action: "takeover", state: "settled", at: time, actor: null, fence: "a".repeat(64),
+      takeover: { expectedOwner: "previous", expectedEpoch: 1, reason: "transfer" }, error: id } }]);
   }
   expect(refreshLifecycleSources([])).toBe(2);
   expect(readLifecycleJournal().events.map(e => e.summary)).toEqual(["delivery takeover failed: first", "delivery takeover failed: second"]);
