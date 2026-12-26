@@ -12,6 +12,7 @@ import { pathToFileURL } from "node:url";
 process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "llv-severed-turn-resume-"));
 const { createPipelineFromRequest, tickPipelines, patchPipeline, reportStageCompletion } = await import("./engine");
 const { loadPipelines, savePipelines } = await import("./store");
+const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
 const { registerPipelineTick } = await import("./controllerSignal");
 type PipelinePorts = import("./engine").PipelinePorts;
 type StageTurnEvidence = import("./durableEvidence").StageTurnEvidence;
@@ -136,6 +137,10 @@ function harness() {
 
 /** A pipeline whose single read-only stage is running, pane-less and silent. */
 async function runningStage(h: ReturnType<typeof harness>) {
+  // The fake host reuses its launch and conversation IDs in every lane.
+  for (const worker of activeWorkers()) {
+    if (worker.owner.startsWith("lane:")) await releaseWorker(worker.grant_id, "verified-exit");
+  }
   savePipelines([]);
   const created = await createPipelineFromRequest({
     task: "Survive a deploy",
