@@ -112,7 +112,7 @@ export function ReceiptChip({ receipt, wait = null, actionsDisabled = false, onR
         {...(failed || uncertain ? { role: "status", "aria-live": "polite" as const } : {})}
       >
         {parked ? <Clock3 className="mr-1 h-3 w-3" aria-hidden /> : null}
-        {failed ? <span className="min-w-0 truncate">{label}</span> : label}
+        {failed ? <span className="min-w-0 truncate leading-4">{label}</span> : label}
       </Badge>
       {switchReason ? (
         <span data-receipt-switch-reason role="status" aria-live="polite" className="basis-full min-w-0 whitespace-normal break-words font-normal">{switchReason}</span>

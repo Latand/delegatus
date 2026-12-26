@@ -3593,7 +3593,7 @@ describe("retained message notice over the composer", () => {
               excerptShown: Math.round(Math.max(0, Math.min(excerpt.right, shown.right) - excerpt.left)),
               statusWidth: Math.round((line.querySelector('[role="status"]') as HTMLElement).getBoundingClientRect().width),
               lineHeight: parseFloat(getComputedStyle(text).lineHeight),
-              textHeight: Math.round(text.getBoundingClientRect().height),
+              textHeight: Math.round(text.getBoundingClientRect().height - parseFloat(getComputedStyle(text).paddingTop) - parseFloat(getComputedStyle(text).paddingBottom)),
               border: style.borderTopWidth, paragraphs: line.querySelectorAll("p").length,
               status: line.querySelector('[role="status"]')?.textContent,
               text: text.textContent, actions,
@@ -3608,9 +3608,10 @@ describe("retained message notice over the composer", () => {
           expect(before.text).not.toContain(lang === "uk" ? "Автоматичну перевірку" : "Automatic checking");
           expect(before.paragraphs).toBe(0);
           expect(before.border).toBe("0px");
-          /* One line: the text is one line high and the row is no taller than
-             its touch targets. */
-          expect(before.textHeight).toBeLessThanOrEqual(Math.ceil(before.lineHeight) + 1);
+          /* On the desktop the text is one line high. On the phone the message
+             has the line under the state. The row is no taller than its touch targets. */
+          const textLines = viewport.touch ? 2 : 1;
+          expect(before.textHeight).toBeLessThanOrEqual(Math.ceil(before.lineHeight * textLines) + 1);
           expect(before.height).toBeLessThanOrEqual(viewport.touch ? 44 : 24);
           expect(before.actions.map((action) => action.label))
             .toEqual([translate(lang, "composer.payloadRecheck"), translate(lang, "runtime.receipt.dismiss")]);
@@ -3635,7 +3636,7 @@ describe("retained message notice over the composer", () => {
             return box.left >= reason.left && box.right <= reason.right + 0.5;
           });
           expect(visible).toBe(true);
-          expect(checked.textHeight).toBeLessThanOrEqual(Math.ceil(checked.lineHeight) + 1);
+          expect(checked.textHeight).toBeLessThanOrEqual(Math.ceil(checked.lineHeight * textLines) + 1);
           /* The checked status is no wider than the one it replaces, so the
              excerpt keeps its room. */
           expect(checked.statusWidth).toBeLessThanOrEqual(before.statusWidth);
@@ -8708,7 +8709,7 @@ describe("the timeline feed", () => {
     if (form.scrollHeight > form.clientHeight + 1) faults.push(`the field's form hides ${form.scrollHeight - form.clientHeight} px of itself`);
     if (box(form).bottom > drawn + 1) faults.push(`the field ends ${Math.round(box(form).bottom - drawn)} px under the keyboard`);
     /* A line scrolled out of its list is out of sight with its controls. */
-    const listed = (element: Element) => { const list = element.closest(".fld-undelivered"); return !list || (box(element).top >= box(list).top - 1 && box(element).bottom <= box(list).bottom + 1); };
+    const listed = (element: Element) => { const list = element.closest("[data-lines]"); return !list || (box(element).top >= box(list).top - 1 && box(element).bottom <= box(list).bottom + 1); };
     const controls = [...form.querySelectorAll<HTMLElement>("button, a")].filter((control) => shown(control) && listed(control));
     for (const control of controls) {
       const at = box(control);
@@ -9006,13 +9007,13 @@ describe("the timeline feed", () => {
     const box = (element: Element) => element.getBoundingClientRect();
     const form = document.querySelector<HTMLElement>(".fld-form")!, field = form.querySelector<HTMLElement>(".fld")!, phone = field.hasAttribute("data-phone"), feed = document.querySelector<HTMLElement>(selector)!;
     const region = form.querySelector<HTMLElement>('[data-testid="composer-accessories"]');
-    if (!region) return { faults: ["nothing stands over the field"], lines: 0, under: null, between: [], scrolls: false, feed: 0 };
+    if (!region) return { faults: ["nothing stands over the field"], lines: 0, seen: [], under: null, between: [], scrolls: false, more: 0, feed: 0 };
     const shown = (element: Element) => box(element).width > 0 && box(element).height > 0 && element.checkVisibility({ visibilityProperty: true });
     const name = (element: Element) => `"${(element.getAttribute("aria-label") ?? element.textContent ?? "").slice(0, 28)}"`;
     /* What is left of an element after every list that scrolls it. */
     const drawn = (element: Element) => {
       const at = box(element); let { left, right, top, bottom } = at;
-      for (let up = element.parentElement; up && up !== form; up = up.parentElement) if (getComputedStyle(up).overflowY !== "visible") { const b = box(up); left = Math.max(left, b.left); right = Math.min(right, b.right); top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); }
+      for (let up = element.parentElement; up && up !== form; up = up.parentElement) if (getComputedStyle(up).overflowY !== "visible") { const b = box(up), frame = getComputedStyle(up); left = Math.max(left, b.left); right = Math.min(right, b.right); top = Math.max(top, b.top + parseFloat(frame.borderTopWidth)); bottom = Math.min(bottom, b.bottom - parseFloat(frame.borderBottomWidth)); }
       return { left, right, top, bottom };
     };
     const top = phone ? box(field).top : box(field.querySelector(".fld-frame")!).top;
@@ -9036,7 +9037,7 @@ describe("the timeline feed", () => {
     for (const line of lines) {
       const at = box(line), seen = drawn(line);
       /* Its words and its signs are whole or out of sight. */
-      for (const part of line.querySelectorAll("[data-payload-reason], [data-receipt-message], [data-testid=native-queue-row-status], p, button:not([data-payload-key] *), svg")) {
+      for (const part of line.querySelectorAll("[data-payload-reason], [data-receipt-message], [data-testid=native-queue-row-status], p, button:not([data-payload-key] *, [data-receipt-dismiss]), svg")) {
         const all = box(part), left = Math.min(all.bottom, seen.bottom) - Math.max(all.top, seen.top);
         if (shown(part) && left > 0.5 && left < all.height - 0.5) faults.push(`${name(line)}: a part of it is cut to ${left.toFixed(1)} of ${all.height.toFixed(1)} px`);
       }
@@ -9047,9 +9048,41 @@ describe("the timeline feed", () => {
       const middle = (at.top + at.bottom) / 2;
       for (const part of [line.querySelector(":scope > svg"), line.querySelector("[data-payload-reason]"), ...line.querySelectorAll("button > svg")]) if (part && shown(part) && Math.abs((box(part).top + box(part).bottom) / 2 - middle) > 1) faults.push(`${name(line)}: a part of it stands ${((box(part).top + box(part).bottom) / 2 - middle).toFixed(1)} px off its middle`);
     }
-    for (const button of region.querySelectorAll("[data-receipt-line]:first-of-type button")) if (shown(button) && drawn(button).bottom - drawn(button).top < box(button).height - 0.5) faults.push(`${name(button)} of the opened list's first message is out of sight`);
+    const whole = (element: Element) => drawn(element).bottom - drawn(element).top > box(element).height - 0.5;
+    /* A card, a header and a sentence too are whole or out of sight, their words with room for the tails of their letters. */
+    for (const part of region.querySelectorAll<HTMLElement>("[data-runtime-switch-hold] :is(p, button), summary, summary button, header, [data-testid=native-queue-notice], [data-payload-excerpt], [data-payload-reason] > [role=status]")) {
+      const all = box(part), seen = drawn(part), left = seen.bottom - seen.top;
+      if (shown(part) && left > 0.5 && left < all.height - 0.5) faults.push(`${name(part)} is cut to ${left.toFixed(1)} of ${all.height.toFixed(1)} px`);
+    }
+    for (const text of region.querySelectorAll<HTMLElement>(".truncate:not(.sr-only)")) if (shown(text) && text.clientHeight < parseFloat(getComputedStyle(text).fontSize) * 1.25) faults.push(`${name(text)} has ${text.clientHeight} px for its letters`);
+    /* The field stands at the bottom of its conversation, whose own box nothing has scrolled. */
+    for (let up = form.parentElement; up; up = up.parentElement) if (up.scrollTop && getComputedStyle(up).overflowY === "hidden") faults.push(`the conversation's box is scrolled by ${up.scrollTop} px`);
+    /* A frame is closed on both sides. */
+    for (const frame of region.querySelectorAll("[data-runtime-receipt-stack], [data-testid=native-queue-panel]")) if (shown(frame) && drawn(frame).bottom > drawn(frame).top && !whole(frame)) faults.push(`the frame of ${name(frame)} is open: ${(drawn(frame).bottom - drawn(frame).top).toFixed(1)} of ${box(frame).height.toFixed(1)} px`);
+    /* Where a list has more, a soft edge says so, drawn on its very edge. */
+    if (region.scrollHeight > region.clientHeight + 1) faults.push(`the room over the field hides ${region.scrollHeight - region.clientHeight} px of itself`);
+    const lists = [...region.querySelectorAll<HTMLElement>("[data-testid=composer-receipts], [data-testid=native-queue-panel], [data-testid=native-queue-rows]")].filter((list) => shown(list) && getComputedStyle(list).overflowY !== "visible");
+    for (const list of lists) for (const [side, more, edge] of [["above", list.scrollTop > 1, "::before"], ["below", list.scrollTop + list.clientHeight < list.scrollHeight - 1, "::after"]] as const) {
+      const style = getComputedStyle(list, edge), marked = style.content !== "none" && style.position === "sticky" && style.backgroundImage !== "none";
+      if (marked !== more) faults.push(`${name(list)} ${more ? "has more" : "has nothing"} ${side} and ${marked ? "says so" : "does not say so"}`);
+    }
+    if (phone) {
+      for (const line of region.querySelectorAll<HTMLElement>("[data-payload-key]")) {
+        const state = line.querySelector<HTMLElement>("[data-payload-reason] > [role=status]")!, words = line.querySelector<HTMLElement>("[data-payload-excerpt]")!, reason = box(state.parentElement!);
+        if (state.scrollWidth > state.clientWidth + 1 || box(state).right > reason.right + 0.5 || box(state).height > 29) faults.push(`the state of ${name(line)} is cut`);
+        if (box(words).top < box(state).bottom - 0.5 || box(words).width < 100 || box(words).height > 15) faults.push(`${name(line)} does not say which message it is about`);
+      }
+      for (const button of region.querySelectorAll<HTMLElement>("[data-testid=native-queue-panel] button")) if (shown(button) && (box(button).width < 43.5 || box(button).height < 43.5)) faults.push(`${name(button)} is ${Math.round(box(button).width)}×${Math.round(box(button).height)}`);
+    }
+    /* The opened list begins at one left edge, wherever its message has lines of its own. */
+    const first = region.querySelector<HTMLElement>("[data-runtime-receipt-stack][open] [data-receipt-line]");
+    if (first && box(first).width < 540) {
+      const edges = [first.querySelector("[data-receipt-message]")!, first.querySelector("[data-receipt-status]")!, first.querySelector("[data-operation] > button")!].map((part) => box(part).left);
+      if (Math.max(...edges) - Math.min(...edges) > 0.5) faults.push(`the opened list's message starts at ${edges.map((edge) => edge.toFixed(1)).join(", ")}`);
+    }
+    const seen = things.map((thing) => thing.matches("[data-runtime-receipt-stack]") && first && [first, ...first.querySelectorAll("[data-receipt-message], [data-receipt-status], button")].every(whole) ? "list" : name(thing));
     const round = (value: number) => Math.round(value * 10) / 10;
-    return { faults, lines: lines.filter((line) => line.matches("[data-payload-key]")).length, under: things.length ? round(top - drawn(things.at(-1)!).bottom) : null,
+    return { faults, seen, more: lists.filter((list) => list.matches("[data-lines]")).length, lines: lines.filter((line) => line.matches("[data-payload-key]")).length, under: things.length ? round(top - drawn(things.at(-1)!).bottom) : null,
       between: things.slice(1).map((thing, index) => round(drawn(thing).top - drawn(things[index]!).bottom)),
       scrolls: region.scrollHeight > region.clientHeight + 1, feed: Math.round(box(feed).height) };
   }, FEED);
@@ -9058,13 +9091,16 @@ describe("the timeline feed", () => {
     { name: "window", width: 1440, height: 900, extra: "&surface=pane", keyboard: 0 }, { name: "seat", width: 1440, height: 900, extra: "&surface=orchestrator", keyboard: 0 },
     { name: "column", width: 1440, height: 900, extra: "&surface=pane&column=1", keyboard: 0 }, { name: "short column", width: 1440, height: 640, extra: "&surface=pane&column=1", keyboard: 0 },
     { name: "phone", width: 390, height: 844, extra: "&surface=pane", keyboard: 0 }, { name: "phone with its keyboard", width: 390, height: 844, extra: "&surface=pane", keyboard: 336 },
+    { name: "seat on the phone", width: 390, height: 844, extra: "&surface=orchestrator", keyboard: 336 }, { name: "small phone", width: 320, height: 568, extra: "&surface=pane", keyboard: 0 },
   ] as const;
   /* One line, a long one beside the counts, three, six, three beside the feed's own states, the opened list of undelivered
-     messages, a message held for its account, and Codex's queue. */
+     messages, a message held for its account, and Codex's queue; the last three beside three notices as well. */
   const NOTICES = [
     { name: "one", extra: "&notices=one", lines: 1 }, { name: "long-counts", extra: "&notices=long&owed=1", lines: 1 }, { name: "three", extra: "&notices=three", lines: 3 }, { name: "six", extra: "&notices=six", lines: 6 },
     { name: "three-states-counts", extra: "&notices=three&states=1&owed=1&failed=1", lines: 3 }, { name: "list", extra: "&notices=one&states=1&owed=1&failed=1", lines: 1, open: true },
     { name: "held", extra: "&notices=one&hold=1", lines: 1 }, { name: "queue", extra: "&notices=one&queue=1", lines: 1, engine: "codex" },
+    { name: "all-list", extra: "&notices=three&states=1&owed=1&failed=1", lines: 3, open: true }, { name: "held-three", extra: "&notices=three&hold=1&owed=1", lines: 3 },
+    { name: "all-queue", extra: "&notices=three&states=1&owed=1&failed=1&queue=1", lines: 3, engine: "codex" },
   ] as const;
   for (const engineName of ENGINES) for (const surface of NOTICE_SURFACES) browserTest(`what was not delivered has its own place over the field in the ${surface.name} in ${engineName}`, async () => {
     const out = path.join(OUT, "..", engineName === "webkit" ? "undelivered-webkit" : "undelivered"), phone = surface.width < 768;
@@ -9088,10 +9124,32 @@ describe("the timeline feed", () => {
           const reading = await stackFaults(page), field = "open" in notice || "engine" in notice ? { faults: [] } : await fieldFaults(page), people = await senderFaults(page, false, true);
           readings[at] = reading;
           await page.screenshot({ path: path.join(out, `${at}.png`) });
-          faults.push(...[...reading.faults, ...field.faults.filter((fault) => notice.name !== "held" || !fault.startsWith("English")), ...people.faults.filter((fault) => !fault.endsWith("no name")), ...pageErrors].map((fault) => `${at}: ${fault}`));
+          faults.push(...[...reading.faults, ...field.faults.filter((fault) => !notice.name.startsWith("held") || !fault.startsWith("English")), ...people.faults.filter((fault) => !fault.endsWith("no name")), ...pageErrors].map((fault) => `${at}: ${fault}`));
           /* On the phone a notice is as high as a finger and needs no room before the next one. */
           if (reading.under !== 6 || reading.between.some((gap) => gap !== 6 && !(phone && gap === 0))) faults.push(`${at}: ${reading.between.join(", ")} px between and ${reading.under} px under`);
           if (reading.lines !== notice.lines) faults.push(`${at}: ${reading.lines} lines`);
+          if ("open" in notice && !reading.seen.includes("list")) faults.push(`${at}: the opened list hides its first message or its controls; in sight: ${reading.seen.join(", ")}`);
+          /* Scrolled by hand from end to end, it rests on whole lines everywhere and comes to everything it holds. */
+          if (reading.more) {
+            const met = new Set<string>(), all = await page.locator('[data-testid="composer-accessories"]').evaluate((region) => region.querySelectorAll("[data-payload-key], [data-runtime-switch-hold], [data-testid=native-queue-row]").length);
+            const scroll = (how: "top" | "on") => page.evaluate((how) => {
+              const lists = [...document.querySelectorAll<HTMLElement>("[data-lines]")];
+              for (const list of lists) list.scrollTop = how === "top" ? 0 : list.scrollTop + list.clientHeight * 0.7;
+              return lists.some((list) => list.scrollTop + list.clientHeight < list.scrollHeight - 1);
+            }, how);
+            let more = await scroll("top");
+            for (let step = 0; step < 14; step += 1) {
+              await page.waitForTimeout(260);
+              await rest(page);
+              const stop = await stackFaults(page);
+              faults.push(...stop.faults.map((fault) => `${at} scrolled ${step}: ${fault}`));
+              for (const key of await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-payload-key], [data-runtime-switch-hold] button, [data-testid=native-queue-row] p")].filter((line) => { const at = line.getBoundingClientRect(); let { top, bottom } = at; for (let up = line.parentElement; up; up = up.parentElement) if (up.closest(".fld-form") && getComputedStyle(up).overflowY !== "visible") { const b = up.getBoundingClientRect(); top = Math.max(top, b.top); bottom = Math.min(bottom, b.bottom); } return bottom - top > at.height - 0.5; }).map((line) => (line.closest("[data-payload-key], [data-runtime-switch-hold], [data-testid=native-queue-row]") as HTMLElement).getAttribute("data-payload-key") ?? line.closest("[data-entry]")?.getAttribute("data-entry") ?? "held"))) met.add(key);
+              if (!more) break;
+              if (step === 1 && ["all-list", "held-three", "all-queue"].includes(notice.name)) await page.screenshot({ path: path.join(out, `${at}-scrolled.png`) });
+              more = await scroll("on");
+            }
+            if (met.size !== all) faults.push(`${at}: scrolling met ${met.size} of ${all}`);
+          }
         } catch (error) { faults.push(`${at} stopped: ${String(error).slice(0, 300)}`); } finally { await context.close(); }
       });
     } finally { fs.writeFileSync(path.join(out, `readings-${place}.json`), JSON.stringify(readings, null, 1)); await browser.close(); served.stop(); }

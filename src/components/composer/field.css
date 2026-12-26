@@ -16,31 +16,45 @@
 /* Codex's box of accessories is there before anything is in it: empty, it takes no gap over the field. */
 .fld-form > [data-testid="composer-accessories"]:not(:has(> :not([hidden], :empty))) { position: absolute; }
 
-/* The opened list's message is one line on the desktop. In a narrow column its words and their cross come first, then
-   the whole state, then the controls. */
-.fld-form:not([data-phone]) [data-runtime-receipt-stack] { container: undelivered-list / inline-size; }
-.fld-form:not([data-phone]) [data-receipt-line] button { white-space: nowrap; flex: none; }
+/* The opened list's message is one line on the desktop. In a narrow column and on the phone its words and their cross
+   come first, then the whole state, then the controls, all from the left edge the list's header starts at. */
+.fld-form [data-runtime-receipt-stack] { container: undelivered-list / inline-size; }
+.fld-form [data-receipt-line] button { white-space: nowrap; flex: none; }
 @container undelivered-list (max-width: 559px) {
-  .fld-form:not([data-phone]) [data-receipt-line] { flex-wrap: wrap; row-gap: 4px; }
-  .fld-form:not([data-phone]) [data-receipt-line] > [data-receipt-message] { flex: 1 1 0; }
-  .fld-form:not([data-phone]) [data-receipt-line] > [data-operation] { order: 1; flex: 0 0 100%; flex-wrap: wrap; row-gap: 2px; }
-  .fld-form:not([data-phone]) [data-receipt-line] > [data-operation]:has(> button)::after { content: ""; order: 1; flex: 0 0 100%; }
-  .fld-form:not([data-phone]) [data-receipt-line] > [data-operation] > button { order: 2; }
+  .fld-form [data-runtime-receipt-details] > * { align-items: stretch; justify-content: flex-start; }
+  .fld-form [data-receipt-line] { flex-wrap: wrap; justify-content: flex-start; row-gap: 3px; }
+  .fld-form [data-receipt-line] > [data-receipt-message] { flex: 1 1 0; min-width: 0; text-align: left; }
+  .fld-form [data-receipt-line] > [data-operation] { display: flex; order: 1; flex: 0 0 100%; flex-wrap: wrap; row-gap: 3px; }
+  .fld-form [data-receipt-line] > [data-operation]:has(> button)::after { content: ""; order: 1; flex: 0 0 100%; }
+  .fld-form [data-receipt-line] > [data-operation] > button { order: 2; }
+  .fld-form [data-receipt-line] ~ :is([data-receipt-uncertain-why], [data-receipt-history]) { text-align: left; }
 }
-/* On the phone too the controls stand in one row, under the state. */
-.fld-form[data-phone] [data-receipt-line] { row-gap: 3px; }
-.fld-form[data-phone] [data-receipt-line] > [data-operation]:has(> button)::after { content: ""; order: 1; flex: 0 0 100%; }
-.fld-form[data-phone] [data-receipt-line]:has(> [data-operation] > button) button { order: 2; }
-/* What was not delivered: lines as far from each other as from the field. On the phone a line is as high as a finger. */
-.fld-undelivered { display: flex; flex-direction: column; flex: none; gap: 6px; min-width: 0; width: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; scroll-snap-type: y mandatory; }
-.fld-form[data-phone] .fld-undelivered { gap: 0; }
+/* On the phone the cross reaches past its line, a state too long for a line takes two. */
+.fld-form[data-phone] [data-receipt-line] > [data-receipt-dismiss] { margin: -11px -8px -17px 0; padding-bottom: 7px; }
+.fld-form[data-phone] [data-receipt-line] [data-receipt-status] { border-radius: 10px; }
+.fld-form[data-phone] [data-receipt-line] [data-receipt-status] > .truncate { white-space: normal; }
+
+/* What was not delivered: lines as far from each other as from the field. */
+.fld-undelivered { display: flex; flex-direction: column; flex: none; gap: 6px; min-width: 0; width: 100%; }
 .fld-undelivered > * { flex: none; }
-/* A list that ends on a whole line (useWholeLines) says by a soft edge that there is more. */
-[data-whole-lines] > * { scroll-snap-align: start; }
-[data-whole-lines] { --edge: color-mix(in srgb, var(--color-primary) 30%, transparent); }
-[data-whole-lines][data-below] { box-shadow: inset 0 -8px 6px -8px var(--edge); }
-[data-whole-lines][data-above] { box-shadow: inset 0 8px 6px -8px var(--edge); }
-[data-whole-lines][data-above][data-below] { box-shadow: inset 0 8px 6px -8px var(--edge), inset 0 -8px 6px -8px var(--edge); }
+/* On the phone a line is as high as a finger: the whole state, and under it the message it is about. */
+.fld-form[data-phone] .fld-undelivered { gap: 0; }
+.fld-form[data-phone] .fld-undelivered [data-payload-reason] { display: flex; flex-direction: column; padding-block: 4px; white-space: normal; line-height: 14px; }
+.fld-form[data-phone] .fld-undelivered [data-payload-excerpt] { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fld-form[data-phone] .fld-undelivered [data-payload-dash] { display: none; }
+.fld-form[data-phone] [data-testid="native-queue-panel"] button { min-width: 44px; min-height: 44px; }
+.fld-form[data-phone] [data-native-queue-controls] { flex: 0 1 100%; flex-wrap: wrap; justify-content: flex-end; gap: 6px; }
+
+/* What stands over the field scrolls by whole lines (useWholeLines) and says by a soft edge on which side there is more. */
+[data-testid="composer-receipts"] > * { flex: none; }
+[data-testid="native-queue-panel"][data-tight] > [data-testid="native-queue-rows"] { flex: none; min-height: 0; overflow: visible; }
+[data-lines] { scroll-snap-type: y mandatory; --under: 6px; }
+[data-lines] [data-line] { scroll-snap-align: start; }
+[data-lines]::before, [data-lines]::after { position: sticky; z-index: 2; flex: none; height: 6px; pointer-events: none; background: radial-gradient(50% 100% at 50% var(--from), color-mix(in srgb, var(--color-primary) 30%, transparent), transparent); }
+[data-lines][data-above]::before { content: ""; display: block; --from: 0%; top: 0; margin-bottom: calc(0px - var(--under)); }
+[data-lines][data-below]::after { content: ""; display: block; --from: 100%; bottom: 0; margin-top: calc(0px - var(--under)); }
+/* Its things stand 6 px apart, the soft edge among them too. */
+[data-testid="composer-receipts"][data-lines] { --under: 12px; }
 
 .fld { --hit: 28px; flex: none; min-width: 0; color: var(--color-primary); }
 .fld[data-phone] { --hit: 44px; }

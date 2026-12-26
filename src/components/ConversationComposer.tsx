@@ -111,7 +111,6 @@ import { publishMessageRowRecovery } from "./conversation/rowRecovery";
 import { useRenderedMessageRows } from "./conversation/renderedRows";
 import { publishUnconfirmedDeliveries, useUnconfirmedDeliveriesPainted, type UnconfirmedDelivery } from "./conversation/unconfirmedDeliveries";
 import { UnconfirmedCounter } from "./conversation/UnconfirmedCounter";
-import { UndeliveredNotices } from "./composer/UndeliveredNotices";
 import {
   ComposerAdmissionTimeoutError,
   COMPOSER_DISCARD_RETRY_DELAYS_MS,
@@ -1101,6 +1100,7 @@ export function RuntimeComposerReceipts({
     lastFirstRowSpace.current = px;
     onFirstRowSpace?.(px);
   }, [onFirstRowSpace]);
+  const listCap = unknownReceipts.length ? 288 : 192;
   const measureFirstRow = useCallback(() => {
     const stack = stackRef.current;
     const row = stack?.querySelector<HTMLElement>("[data-runtime-receipt-details] > *");
@@ -1110,16 +1110,11 @@ export function RuntimeComposerReceipts({
        controls; the message and the sentence under them scroll in the list. */
     const lead = row.querySelector("[data-delivery-check-lead]") ?? row;
     const rowBottom = lead.getBoundingClientRect().bottom - frame.top + stack.scrollTop;
-    const cap = parseFloat(window.getComputedStyle(stack).maxHeight);
     /* Never more than the list holds (its content plus its 1 px frame on each
        side) or than its own cap lets it show. */
-    const space = Math.ceil(Math.min(rowBottom + RECEIPTS_FIRST_ROW_CLOSING, stack.scrollHeight + 2, Number.isFinite(cap) ? cap : Infinity));
-    /* On the phone the notices above the list share its box and scroll out of
-       the region to let the first row in, so their height counts too. */
-    const held = isMobile ? stack.closest<HTMLElement>('[data-testid="composer-receipts"]') : null;
-    const above = held ? Math.max(0, Math.round(frame.top - held.getBoundingClientRect().top + held.scrollTop)) : 0;
-    reportFirstRowSpace(space > 0 ? space + above : null);
-  }, [reportFirstRowSpace, isMobile]);
+    const space = Math.ceil(Math.min(rowBottom + RECEIPTS_FIRST_ROW_CLOSING, stack.scrollHeight + 2, listCap));
+    reportFirstRowSpace(space > 0 ? space : null);
+  }, [reportFirstRowSpace, listCap]);
   useLayoutEffect(() => {
     const stack = stackRef.current;
     if (!stack) { setMoreBelow(false); reportFirstRowSpace(null); return; }
@@ -1128,7 +1123,6 @@ export function RuntimeComposerReceipts({
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => { measureMoreBelow(); measureFirstRow(); });
     observer.observe(stack);
-    if (stack.parentElement) observer.observe(stack.parentElement);
     for (const child of Array.from(stack.children)) observer.observe(child);
     const firstRow = stack.querySelector("[data-runtime-receipt-details] > *");
     if (firstRow) observer.observe(firstRow);
@@ -1136,13 +1130,20 @@ export function RuntimeComposerReceipts({
   }, [shown, detailsOpen, measureMoreBelow, measureFirstRow, reportFirstRowSpace, attemptGroups.length, textlessRows.length]);
   useEffect(() => () => { onFirstRowSpace?.(null); }, [onFirstRowSpace]);
   /* Opening brings the first row's status and controls into view inside the
-     list and the region. It is the lead that is asked for, not the whole row:
-     a row taller than the room would otherwise push the region's own scroll
-     past the surfaces above the list and cut their first line. */
+     list, and the region then shows the list (`useWholeLines`). The lead alone
+     is asked for, since a whole row can be taller than the room, and the list
+     alone is scrolled: `scrollIntoView` also moves the conversation's clipped
+     box, which lifted the field off the bottom of a small screen. */
   useLayoutEffect(() => {
     if (!detailsOpen) return;
-    const row = stackRef.current?.querySelector<HTMLElement>("[data-runtime-receipt-details] > *");
-    (row?.querySelector<HTMLElement>("[data-delivery-check-lead]") ?? row)?.scrollIntoView?.({ block: "nearest" });
+    const stack = stackRef.current;
+    const row = stack?.querySelector<HTMLElement>("[data-runtime-receipt-details] > *");
+    if (!stack || !row) return;
+    const frame = stack.getBoundingClientRect();
+    const lead = (row.querySelector<HTMLElement>("[data-delivery-check-lead]") ?? row).getBoundingClientRect();
+    const header = stack.querySelector(":scope > summary")?.getBoundingClientRect().height ?? 0;
+    const below = lead.bottom - (frame.bottom - 1), over = lead.top - (frame.top + 1 + header);
+    if (below > 0) stack.scrollTop += Math.max(0, Math.min(below, over));
   }, [detailsOpen, shown]);
   /* Phone focus (the chip's line is hidden while the list is open): into the
      list on opening, back on the chip on closing — unless the operator has
@@ -6082,7 +6083,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
           : checkedAt !== null
             ? <span className="font-semibold tabular-nums text-warning" role="status" data-payload-checked>{t(PAYLOAD_STATUS_CHECKED[status], { time: hhmm(checkedAt) })}</span>
             : <span className="font-semibold text-warning" role="status">{t(status)}</span>}
-        <span data-payload-excerpt>{` — ${preview}`}</span>
+        <span data-payload-excerpt><span data-payload-dash>{" — "}</span>{preview}</span>
         <span className="sr-only">{` · ${detail}`}</span>
       </span>
       <span className="flex shrink-0 items-center">
@@ -6122,7 +6123,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
     });
   };
   const payloadRecovery = hasPayloadRecovery ? (
-    <UndeliveredNotices label={t("composer.payloadRecovery")}>
+    <section data-testid="composer-payload-recovery" className="fld-undelivered" aria-label={t("composer.payloadRecovery")}>
       {payloadStorageError ? <p role="alert" className="truncate px-1.5 text-caption text-warning" title={payloadStorageError}>{payloadStorageError}</p> : null}
       {visiblePayloadRows.map(row => {
         const persisted = row.receipt ? { ...row.receipt, kind: "send", at: row.receipt.at ?? "", text: row.submission.text } as RuntimeReceipt : undefined;
@@ -6183,7 +6184,7 @@ export const ConversationComposerCore = memo(function ConversationComposerCore({
         });
       })}
       {pendingDeliveries.current.filter(incompleteNoticeShown).map(incompleteNotice)}
-    </UndeliveredNotices>
+    </section>
   ) : null;
   /* THE OTHER WAYS TO SEND: under the desktop's «⋯», after the agent's own
      actions, and in the phone's «Next message» sheet. */

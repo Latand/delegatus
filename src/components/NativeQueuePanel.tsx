@@ -21,7 +21,6 @@ import type { NativeQueueMutation, NativeQueueSubmission } from "@/hooks/useNati
 import type { TFunction } from "@/lib/i18n";
 import { stripTaskReferenceLines, taskReferencePrelude, taskReferencesFromText, type SelectedContextRef } from "@/lib/selection/selectedContext";
 
-import { useWholeLines } from "./composer/useWholeLines";
 import { TaskChipBadges } from "./orchestrator/TaskChipRow";
 
 function TaskQueueText({ text, selectedContext, fallback }: { text: string; selectedContext?: SelectedContextRef; fallback: string }) {
@@ -140,8 +139,6 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
      paragraphs long, and re-rendering the whole queue on every keystroke is the
      kind of cost the operator feels as lag in the one control they are using. */
   const editRef = useRef<HTMLTextAreaElement | null>(null);
-  const rowsRef = useRef<HTMLUListElement | null>(null);
-  useWholeLines(rowsRef, true);
 
   useEffect(() => {
     if (editing) editRef.current?.focus();
@@ -342,10 +339,11 @@ export function NativeQueuePanel({ view, error, thread, cardId, binding, unresol
           only an overflowing one shrinks against the room above. The floor is
           about half a row: a panel squeezed to almost nothing still shows the
           queue it is a view of, rather than a bare header over an empty strip.
-          Where a row does not fit, the list ends on the part of it that does. */}
-      <ul ref={rowsRef} data-testid="native-queue-rows" className="min-h-14 divide-y divide-border/40 overflow-y-auto overscroll-contain">
+          The list ends on a whole row; where not even one fits, the panel
+          scrolls as a whole and ends on a whole line (`useWholeLines`). */}
+      <ul data-testid="native-queue-rows" className="min-h-14 divide-y divide-border/40 overflow-y-auto overscroll-contain">
         {view.rows.map((row, index) => (
-          <li key={row.entryId} data-testid="native-queue-row" data-entry={row.entryId} data-state={row.state} className="px-2 pb-1.5 pt-0.5">
+          <li key={row.entryId} data-testid="native-queue-row" data-entry={row.entryId} data-state={row.state} className="px-2 pb-1.5 pt-1">
             {editing === row.entryId ? (
               <div className="flex flex-col gap-1">
                 <TaskChipBadges tasks={row.selectedContext?.tasks ?? taskReferencesFromText(row.text)} project={row.selectedContext?.project} />
@@ -469,7 +467,7 @@ function RowControls({
     if (order) void run({ action: "reorder", queuedSubmissionIds: order });
   };
   return (
-    <div className="flex shrink-0 items-center gap-0.5">
+    <div data-native-queue-controls className="flex shrink-0 items-center gap-0.5">
       {can("move") ? (
         <>
           <button
