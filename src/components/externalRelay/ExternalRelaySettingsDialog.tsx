@@ -7,11 +7,14 @@ import { Z } from "@/components/layers";
 import { useLocale } from "@/lib/i18n";
 
 import { TrustedRequesterProposal } from "./TrustedRequesters";
+import { OwnerToolsProposal } from "./OwnerTools";
 import { ExternalRelaySection } from "./ExternalRelaySection";
 import { OPEN_EXTERNAL_RELAY_SETTINGS_EVENT } from "./openExternalRelaySettings";
 
 /** The external relay's settings (docs/design/relay.md §B.9), in the shell the linked-installs settings use. */
-export function ExternalRelaySettingsDialog({ onClose, proposal, clearProposal }: { onClose: () => void; proposal?: string; clearProposal?: () => void }) {
+/** An agent's proposal opened from its single-use link: a trusted-requester change or the owner-tools switch. */
+export type RelayProposalLink = { kind: "requester" | "owner-tools"; id: string };
+export function ExternalRelaySettingsDialog({ onClose, proposal, clearProposal }: { onClose: () => void; proposal?: RelayProposalLink; clearProposal?: () => void }) {
   const { t } = useLocale();
   const [relays, setRelays] = useState<number | null>(null);
   useEffect(() => {
@@ -30,8 +33,10 @@ export function ExternalRelaySettingsDialog({ onClose, proposal, clearProposal }
           {/* What a relay is matters before the first pairing; once one is paired the dialog opens on it. */}
           {relays === 0 ? <p data-external-relay-intro="" className="text-ui text-muted">{t("externalRelay.intro")}</p> : null}
           {/* Siblings need distinct keys: one shared proposal id duplicated stale proposal panels. */}
-          {proposal && clearProposal ? <TrustedRequesterProposal key={`proposal:${proposal}`} id={proposal} close={clearProposal} /> : null}
-          <ExternalRelaySection key={`settings:${proposal ?? ""}`} onRelays={setRelays} />
+          {proposal && clearProposal ? proposal.kind === "requester"
+            ? <TrustedRequesterProposal key={`proposal:${proposal.id}`} id={proposal.id} close={clearProposal} />
+            : <OwnerToolsProposal key={`owner-tools:${proposal.id}`} id={proposal.id} close={clearProposal} /> : null}
+          <ExternalRelaySection key={`settings:${proposal?.id ?? ""}`} onRelays={setRelays} />
         </div>
       </section>
     </div>
@@ -40,13 +45,13 @@ export function ExternalRelaySettingsDialog({ onClose, proposal, clearProposal }
 
 export function ExternalRelaySettingsHost() {
   const [open, setOpen] = useState(false);
-  const [proposal, setProposal] = useState<string>();
+  const [proposal, setProposal] = useState<RelayProposalLink>();
   useEffect(() => {
     const onOpen = () => setOpen(true);
     const openProposal = () => {
-      const match = /^#relay-requester=([a-f0-9]{48})$/.exec(window.location.hash);
+      const match = /^#relay-(requester|owner-tools)=([a-f0-9]{48})$/.exec(window.location.hash);
       if (!match) return;
-      setProposal(match[1]);
+      setProposal({ kind: match[1] === "requester" ? "requester" : "owner-tools", id: match[2]! });
       setOpen(true);
       window.history.replaceState(window.history.state, "", window.location.pathname + window.location.search);
     };

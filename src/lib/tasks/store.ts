@@ -37,7 +37,7 @@ import {
   type LegacyImportOutcome,
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
-import { readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
+import { readStateCollectionRevision, readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -806,7 +806,10 @@ export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly Board
   const collection = taskCollection(filePath, "read");
   if (!collection) return loadTasksForList(filePath).filter(task => task.status !== "done");
   const aliasSnapshot = projectAliasSnapshot();
-  const key = JSON.stringify([databaseFileIdentity(collection.filename), collection.signature(), aliasSnapshot.aliases]);
+  // A file-signature cache hit cannot prove the store still admits reads.
+  const revision = readStateCollectionRevision(collection.filename, TASK_COLLECTION);
+  if (revision === null) throw new StateSnapshotChangedError();
+  const key = JSON.stringify([collection.filename, databaseFileIdentity(collection.filename), revision, aliasSnapshot.aliases]);
   const held = openTaskOwner.__delegatusOpenRetentionTasks;
   if (held?.key === key) return held.tasks;
   const canonical = projectAliasResolver(aliasSnapshot);

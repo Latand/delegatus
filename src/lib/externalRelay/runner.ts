@@ -74,7 +74,7 @@ import {
   type ExternalRelayProgress,
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, knownMessageIds, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
 import { relayClock } from "./relayClock";
 import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
@@ -95,6 +95,7 @@ import {
   RELAY_MEMBER_LIMIT_WINDOW_MS,
 } from "./profile";
 import {
+  changeRun,
   changeRunAsync,
   claimRelayRequestAsync,
   reserveRelayActionVerificationAsync,
@@ -164,12 +165,13 @@ function explicitDelegatusHandoff(owner: OwnerInstruction): boolean {
 function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerInstruction): string {
   const chain = ownerReplyChain(request, owner.messageId);
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
+  const known = knownMessageIds(request.input.conversation);
   const quoted = request.input.conversation.filter(message => message.id !== owner.messageId && chain.has(message.id))
     .map(message => {
-      const rendered = promptConversationMessage(message);
-      const { id, reply_to, author, bot_reply, text, kind, sticker_format, media_description } = rendered;
+      const rendered = promptConversationMessage(message, undefined, known);
+      const { id, reply_to, reply_target, author, bot_reply, text, kind, sticker_format, media_description } = rendered;
       const service_event = "service_event" in rendered ? rendered.service_event : undefined;
-      return { id, reply_to, assistant: author.self, bot_reply, text, kind, service_event, sticker_format, media_description, ...promptReplyContext(message) };
+      return { id, reply_to, reply_target, assistant: author.self, bot_reply, text, kind, service_event, sticker_format, media_description, ...promptReplyContext(message) };
     });
   return [
     "Decide whether the verified owner's current instruction asks to send work to a Delegatus project orchestrator.",
@@ -317,8 +319,20 @@ export async function runClaimedRequest(
   if (requestClaim.kind === "duplicate") return null;
   if (requestClaim.kind === "terminal")
     return requestClaim.completion ? { ...requestClaim.completion, lease_id: leaseId } : null;
-  if (recovery) await changeRunAsync(requestId, row => ({ ...row,
-    ownerPid: claimOwnerPid, ownerIdentity: claimOwnerIdentity }), ownerRelayStoreDeadline());
+  if (recovery) {
+    let leaseLost = false;
+    await changeRunAsync(requestId, row => {
+      if (row.leaseId === leaseId && row.ownerTurn?.leaseLoss) {
+        leaseLost = true;
+        return row;
+      }
+      return { ...row, ownerPid: claimOwnerPid, ownerIdentity: claimOwnerIdentity };
+    }, ownerRelayStoreDeadline());
+    if (leaseLost) {
+      await settleRelayRequestClaimAsync(requestId, leaseId, claimOwnerPid, claimOwnerIdentity, "terminal", null, ownerRelayStoreDeadline());
+      return null;
+    }
+  }
   const terminal: { completion: ExternalRelayCompletion | null } = { completion: null };
   let claimSettled = false;
   let claimTerminal = false;
@@ -395,12 +409,14 @@ export async function runClaimedRequest(
       durationMs: Date.now() - deadline.receivedAt, promptBytes: chain?.promptBytes ?? null }));
   };
   let leaseUnavailable = false;
+  let confirmedLeaseLost = false;
+  let leaseLossSettlement: Promise<void> | undefined;
   let owner: ReturnType<typeof ownerTierFor> = null;
   let ownerExecution = false;
   let quotaResultStaysLocal = false;
   let executionDeadline = Infinity;
   let executionTimer: ReturnType<typeof setTimeout> | undefined;
-  const ownerPastWindow = () => ownerExecution && (!!recovery || leaseUnavailable || Date.now() >= serviceDeadline.at);
+  const ownerPastWindow = () => !confirmedLeaseLost && ownerExecution && (!!recovery || leaseUnavailable || Date.now() >= serviceDeadline.at);
   let admissionHeld = false;
   const admissionCutoff = () => admissionHeld ? deadline.declineAt : deadline.at;
   let rounds = 0;
@@ -444,6 +460,36 @@ export async function runClaimedRequest(
   };
   let executionScope = false;
   const loopRecord = () => ({ ...(loop ? { rounds, toolCalls: loop.records } : ownerTools?.records.length ? { toolCalls: ownerTools.records } : {}), ...(chain ? { chain } : {}) });
+  const settleLeaseLoss = (delivery: "unconfirmed" | null = null) => leaseLossSettlement ??= (async () => {
+    claimTerminal = true;
+    journal.outcome = "lease_lost";
+    journal.delivery = delivery;
+    try {
+      if (recorded && owner) {
+        const leaseLoss = { at: new Date().toISOString(), delivery, answerStartedAt: recorder?.startedAt };
+        const markLeaseLoss = (row: RunRecord): RunRecord => row.leaseId === leaseId && row.ownerPid === claimOwnerPid
+          && row.ownerIdentity === claimOwnerIdentity && row.ownerTurn && !row.completionAccepted
+          // The retained attempt records an unknown delivery. It must not hold
+          // the slot or own the conversation once its execution has ended.
+          ? { ...row, ...(delivery === "unconfirmed" && !ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}),
+            ownerTurn: { ...row.ownerTurn, leaseLoss, lateAnswer: undefined,
+            ...(delivery === null ? { completionAttempt: undefined } : {}) } } : row;
+        try {
+          // Keep the restart fence ahead of cancellation, leaving the ledger
+          // unlocked for the live stop callback's own zero-wait cutoff write.
+          changeRun(requestId, markLeaseLoss, 0);
+        } catch (error) {
+          if (!(error instanceof RelayStoreBusy)) throw error;
+          await changeRunAsync(requestId, markLeaseLoss, ownerRelayStoreDeadline());
+        }
+      }
+    } finally {
+      if (recorder?.finished) recorder.recordDelivery({ outcome: "lease_lost", delivery });
+      else recorder?.finish({ outcome: "lease_lost", answer: null, delivery, ...loopRecord() });
+      journalFinished();
+      await settleClaim("terminal", ownerRelayStoreDeadline());
+    }
+  })();
   const finish = (body: ExternalRelayCompletion, authorizeFixedHandoff?: () => boolean,
     receiptOperationId?: string): Promise<ExternalRelayCompletion | null> => {
     if (finishing) return finishing;
@@ -463,26 +509,24 @@ export async function runClaimedRequest(
         if (releaseRequested) void pendingBeat.catch(() => console.error("External relay heartbeat refresh failed during demotion"));
         else await pendingBeat;
       }
-      if (caps?.rich && leaseUnavailable && !ownerExecution) return null;
-      // Custody keeps the cause of an explained expired handoff, so a late
-      // delivery after a restart still settles the record as a failure notice.
-      let handoffCause: OwnerTurnDiagnostic | null = null;
-      const withHandoffCause = (turn: NonNullable<RunRecord["ownerTurn"]>) =>
-        handoffCause && !turn.diagnostic ? { ...turn, diagnostic: handoffCause } : turn;
-      const explainExpiredHandoff = (): Extract<ExternalRelayCompletion, { outcome: "answered" }> | null => {
+      if (confirmedLeaseLost || caps?.rich && leaseUnavailable && !ownerExecution) return null;
+      const explainExpiredHandoff = () => {
         if (!ownerPastWindow() || !owner || !request || body.outcome !== "declined" || body.reason !== "handoff") return null;
         // The service can no longer accept a handoff. Keep an explanation in
         // the same durable delivery path as every other late owner answer.
         stagedAttachments = [];
         const cause = ownerTurnDiagnostic("observation", "The service window closed before the handoff could be requested", ownerCredentials);
         const answer = ownerFailureAnswer(request, owner, cause, ownerCredentials);
-        if (!answer) return null;
-        handoffCause = cause;
-        recordDiagnostic(cause);
-        return { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt };
+        return answer ? { body: { lease_id: leaseId, outcome: "answered" as const, answer, duration_ms: Date.now() - deadline.receivedAt }, cause } : null;
       };
-      const expiredHandoff = explainExpiredHandoff();
-      if (expiredHandoff) { body = expiredHandoff; failureNotice = true; }
+      let expiredHandoff = explainExpiredHandoff();
+      if (expiredHandoff) { body = expiredHandoff.body; failureNotice = true; }
+      const withHandoffCause = (turn: NonNullable<RunRecord["ownerTurn"]>) =>
+        expiredHandoff && !turn.diagnostic ? { ...turn, diagnostic: expiredHandoff.cause } : turn;
+      const savedLateAnswer = (row: RunRecord) => ({
+        ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments,
+        ...(expiredHandoff ? { failureNotice: expiredHandoff.cause } : {}),
+      });
       if (recovery && ownerExecution && owner && (body.outcome === "declined" || body.outcome === "failed")) {
         const cause = ownerTurnDiagnostic("launch", `Owner retry could not start: ${body.reason}`, ownerCredentials);
         recordDiagnostic(cause);
@@ -491,6 +535,7 @@ export async function runClaimedRequest(
         const answer = ownerFailureAnswer(request!, owner, cause, ownerCredentials, priorHandoffStatus);
         if (answer) { body = { lease_id: leaseId, outcome: "answered", answer, duration_ms: Date.now() - deadline.receivedAt }; failureNotice = true; }
       }
+      if (confirmedLeaseLost) return null;
       if (request?.delivery === "guest" && body.outcome === "answered") {
         const answer = checkedAnswer(body.answer, request, { handoff: false, ignore: false });
         const { service } = body.answer;
@@ -535,6 +580,11 @@ export async function runClaimedRequest(
           body.answer.attachments = await uploadAnswerAttachments(relay, request, stagedAttachments, deadline.at, callAbort.signal, answerDrops,
             { authorize: () => { if (leaseUnavailable || allowOwnerReply && !allowOwnerReply()) throw new Error("relay authorization revoked"); } });
         } catch (error) {
+          if (confirmedLeaseLost) return null;
+          if (owner && error instanceof ExternalRelayError && (error.status === 404 || error.status === 409 && error.code === "lease_lost")) {
+            loseLease(true);
+            return null;
+          }
           if (!ownerPastWindow() && (leaseUnavailable || callAbort.signal.aborted || error instanceof ExternalRelayError && (error.status === 404 || error.status === 409 && error.code === "lease_lost"))) {
             leaseUnavailable = true;
             recorder?.annotateV2({ outcome: "lease_lost", drops: answerDrops });
@@ -547,6 +597,7 @@ export async function runClaimedRequest(
         }
         if (body.outcome === "answered" && !body.answer.text.trim() && !body.answer.attachments?.length) body = failed(body.lease_id, "invalid_answer");
       }
+      if (confirmedLeaseLost) return null;
       if (ownerPastWindow() && body.outcome === "answered" && stagedAttachments.length) {
         body.answer.attachments = stagedAttachments.map(file => ({ attachment_id: file.id, kind: file.kind, caption: file.caption }));
       }
@@ -561,56 +612,77 @@ export async function runClaimedRequest(
       const until = releaseRequested ? deliveryStart : deadline.at;
       if (body.outcome === "answered" && (allowOwnerReply && !allowOwnerReply() || authorizeFixedHandoff && !authorizeFixedHandoff()))
         body = failed(body.lease_id, "cancelled");
-      if (finishQuietly && body.outcome === "answered" && ownerPastWindow()) {
-        claimTerminal = true;
-        journal.delivery = null;
-        return body;
-      }
-      if (ownerPastWindow() && body.outcome === "answered") {
+      const initiallyLate = ownerPastWindow();
+      if (initiallyLate && body.outcome === "answered") {
+        // Drain the leased transport before switching to an independent send.
+        // Its last heartbeat may still report that the service ended the run.
+        await transport?.close(true);
+        if (confirmedLeaseLost) return null;
+        if (finishQuietly) {
+          claimTerminal = true;
+          journal.delivery = null;
+          return body;
+        }
         // Persist before sending: a restart can replay this idempotent delivery.
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), lateAnswer: savedLateAnswer(row) } }), ownerRelayStoreDeadline());
+        if (expiredHandoff) recordDiagnostic(expiredHandoff.cause);
       }
-      const initiallyLate = ownerPastWindow();
       const completionAllowed = allowOwnerReply || authorizeFixedHandoff
         ? () => (!allowOwnerReply || allowOwnerReply()) && (!authorizeFixedHandoff || authorizeFixedHandoff()) : undefined;
       if (!initiallyLate && allowOwnerReply && recorded && body.outcome === "answered") {
         await changeRunAsync(requestId, row => ({ ...row,
           ownerTurn: { ...row.ownerTurn!, completionAttempt: { body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
       }
+      if (confirmedLeaseLost) return null;
       completionInFlight = true;
+      const repairContext = caps?.rich && body.outcome === "answered" && body.answer.action === "reply" && body.answer.format !== undefined
+        ? caps : undefined;
       let sent: Awaited<ReturnType<typeof completeRelayRequest>>;
       try {
         sent = initiallyLate && body.outcome === "answered"
           ? await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!)
           : transport
-          ? await transport.complete(body, until, caps?.plainMax ?? 4000, ownerStatusReply ? "status" : failureReply ? "failure" : !!allowOwnerReply,
-            receiptOperationId)
+          ? await transport.complete(body, until, caps?.plainMax ?? 4000,
+            ownerStatusReply ? "status" : failureReply ? "failure" : !!allowOwnerReply, repairContext, receiptOperationId)
           : await completeRelayRequest(relay, requestId, body, () => until, completionAllowed, runtime?.onUnknownFeature, caps?.plainMax,
-            recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; });
+            recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; }, repairContext, () => !confirmedLeaseLost);
       } catch {
-        if (allowOwnerReply && body.outcome === "answered") {
-          console.error("Owner relay completion acknowledgement unavailable; delivery retained");
+        if (confirmedLeaseLost || body.outcome === "answered" && (allowOwnerReply || repairContext)) {
+          // The helper may already have sent a repaired variant. Replaying
+          // the original here cannot establish which variant was accepted.
+          console.error("Relay completion acknowledgement unavailable; delivery retained");
           sent = { body, delivery: "unconfirmed" };
         } else {
           console.error("External relay helper completion unavailable; using Viewer transport");
           sent = await completeRelayRequest(relay, requestId, body, () => until, completionAllowed, runtime?.onUnknownFeature, caps?.plainMax,
-            recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; });
+            recorder?.recordCompletionRefusal, undefined, refusal => { completionDowngrade = refusal.reason; }, undefined, () => !confirmedLeaseLost);
         }
       } finally { completionInFlight = false; }
+      // A service that already announced the owner action in the chat leaves
+      // this ignore nothing to deliver: its own lease_lost refusal of the
+      // quiet completion settles the turn quietly rather than as a lost lease.
+      if (!initiallyLate && sent.delivery !== "accepted"
+        && (confirmedLeaseLost || sent.refusalCode === "lease_lost" && !announcedQuietly && (owner || answerRoute === "owner-project"))) {
+        confirmedLeaseLost = true;
+        await settleLeaseLoss(sent.delivery === "unconfirmed" ? "unconfirmed" : null);
+        return null;
+      }
       if (sent.delivery === "refused" && body.outcome === "declined" && body.reason === "handoff") {
-        const explained = explainExpiredHandoff();
-        if (explained) {
-          body = explained;
+        expiredHandoff = explainExpiredHandoff();
+        if (expiredHandoff) {
+          body = expiredHandoff.body;
           failureNotice = true;
-          recorder?.annotateV2({ outcome: RELAY_FAILURE_NOTICE_OUTCOME, answer: explained.answer });
+          recorder?.annotateV2({ outcome: RELAY_FAILURE_NOTICE_OUTCOME, answer: expiredHandoff.body.answer });
         }
       }
       if (!finishQuietly && !initiallyLate && body.outcome === "answered" && sent.delivery === "refused"
-        && (ownerPastWindow() || sent.refusalCode === "lease_lost")
+        && sent.refusalCode !== "malformed"
+        && !sent.formatRepaired && ownerPastWindow()
         && ownerExecution && allowOwnerReply?.()) {
         await changeRunAsync(requestId, row => ({ ...row,
-          ownerTurn: { ...withHandoffCause(row.ownerTurn!), completionAttempt: undefined, lateAnswer: { ...row.ownerTurn?.lateAnswer, body, files: stagedAttachments } } }), ownerRelayStoreDeadline());
+          ownerTurn: { ...withHandoffCause(row.ownerTurn!), completionAttempt: undefined, lateAnswer: savedLateAnswer(row) } }), ownerRelayStoreDeadline());
+        if (expiredHandoff) recordDiagnostic(expiredHandoff.cause);
         sent = await deliverOwnerLateAnswer(relay, requestId, body, stagedAttachments, allowOwnerReply!);
       }
       if (!initiallyLate && allowOwnerReply && recorded && sent.delivery !== "unconfirmed") {
@@ -645,7 +717,7 @@ export async function runClaimedRequest(
         await changeRunAsync(requestId, row => ({ ...row,
           ...(!ownerRunPending() && !ownerStopPending(row) ? { capacityReleased: true as const } : {}) }), ownerRelayStoreDeadline());
       }
-      claimTerminal = finishQuietly || sent.delivery !== "refused";
+      claimTerminal = finishQuietly || sent.delivery !== "refused" || sent.refusalCode === "malformed";
       // An unknown acknowledgement still suppresses duplicate execution, but
       // cannot attest that the chat received the proposed answer.
       terminal.completion = claimTerminal && (sent.delivery === "accepted" || completion.outcome !== "answered") ? completion : null;
@@ -659,12 +731,17 @@ export async function runClaimedRequest(
       if (initiallyLate && completion.outcome === "answered" && (failureReply || diagnostic)) failureNotice = true;
       journal.outcome = completion.outcome === "answered" && sent.delivery !== "accepted" ? `failed:delivery_${sent.delivery}` : outcomeLabel(completion);
       journal.delivery = sent.delivery;
-      recorder?.recordDelivery({ outcome: journal.outcome, delivery: sent.delivery });
+      recorder?.recordDelivery({ outcome: journal.outcome, delivery: sent.delivery,
+        ...(sent.formatRepaired && sent.delivery === "accepted" && completion.outcome === "answered" ? { answer: completion.answer } : {}) });
       if (failureNotice && completion.outcome === "answered") markRelayFailureNotice(completion);
       return completion;
     } finally {
       notifyInitialLease();
       if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+      if (confirmedLeaseLost && !completionAccepted) {
+        try { await settleLeaseLoss(); }
+        catch { console.error("External relay lease loss settlement unavailable"); }
+      }
       if (!claimSettled) {
         try { await settleClaim(claimTerminal ? "terminal" : "release", deadline.at); }
         catch { console.error("External relay request claim cleanup failed"); }
@@ -723,11 +800,13 @@ export async function runClaimedRequest(
   let runFinished = false;
   let cloudUncertain = false;
   const callAbort = new AbortController();
-  const loseLease = () => {
-    if (ownerPastWindow()) return;
+  const loseLease = (confirmed = false) => {
+    if (!confirmed && ownerPastWindow()) return;
+    confirmedLeaseLost ||= confirmed;
     leaseUnavailable = true;
     if (requesterLease) endRequesterLease(requesterLease);
-    if (!ownerExecution) { run?.cancel(); callAbort.abort(); }
+    if (confirmed && !completionInFlight) void settleLeaseLoss().catch(() => console.error("External relay lease loss settlement pending"));
+    if (confirmed || !ownerExecution) { callAbort.abort(); if (!runFinished) run?.cancel(); }
   };
   const identityTimers: ReturnType<typeof setTimeout>[] = [];
   // A refused cutoff write can leave cancel absent from the ledger. The
@@ -835,7 +914,7 @@ export async function runClaimedRequest(
       }
       else if (frame.phase === "failed") {
         if ((frame.status === 404 || frame.status === 409 && frame.code === "lease_lost") && !completionAccepted) {
-          loseLease();
+          loseLease(true);
           firstAck.resolve();
         }
         firstBeat.resolve();
@@ -1664,7 +1743,7 @@ export async function runClaimedRequest(
           timer.unref();
           identityTimers.push(timer);
         }
-      if (leaseUnavailable && !ownerExecution) launchedRun.cancel();
+      if (confirmedLeaseLost || leaseUnavailable && !ownerExecution) launchedRun.cancel();
       let requestTimer: ReturnType<typeof setTimeout> | undefined;
       const expired = executionExpired ? executionExpired.then((): Awaited<typeof launchedRun.done> =>
         ({ status: "timeout", answer: null, durationMs: Date.now() - started, code: null, signal: null }))
@@ -1807,6 +1886,8 @@ export async function runClaimedRequest(
         );
     return await finish(body);
   } catch (error) {
+    if (owner && error instanceof ExternalRelayError && error.status === 409 && error.code === "lease_lost" && error.payload) loseLease(true);
+    if (confirmedLeaseLost) return null;
     if (cloudUncertain) {
       // No completion or retry can establish what the disconnected Cloud did.
       // The durable row fences redelivery, including after Viewer restart.
@@ -1871,6 +1952,10 @@ export async function runClaimedRequest(
   } finally {
     try {
       if (requesterLease) endRequesterLease(requesterLease);
+      if (confirmedLeaseLost && !completionAccepted) {
+        try { await settleLeaseLoss(); }
+        catch { console.error("External relay lease loss settlement unavailable"); }
+      }
       if (!claimSettled) {
         try { await settleClaim(claimTerminal ? "terminal" : "release", deadline.at); }
         catch { console.error("External relay request claim cleanup failed"); }
@@ -1920,7 +2005,8 @@ export async function runClaimedRequest(
       try {
         const held = readRunLedger().runs.find(r => r.requestId === requestId);
         // Pending stops and released owner stops both keep their custody record.
-        const custodyPending = !!held?.cloudExecution && (held.cloudExecution === "uncertain" || !held.completionAccepted) || !!held?.ownerTurn?.completionAttempt || !!held?.ownerTurn?.lateAnswer || ownerRunPending() || !!held && ownerStopPending(held) || !!held?.ownerTurn?.released;
+        const custodyPending = !!held?.cloudExecution && (held.cloudExecution === "uncertain" || !held.completionAccepted && !held.ownerTurn?.leaseLoss)
+          || !!held?.ownerTurn?.completionAttempt || !!held?.ownerTurn?.lateAnswer || ownerRunPending() || !!held && ownerStopPending(held) || !!held?.ownerTurn?.released;
         if (recorded && !custodyPending && !(completionAccepted && !capacityReleased)) await dropRunAsync(requestId, ownerRelayStoreDeadline());
       } catch (error) {
         console.error("External relay run ledger cleanup failed", error instanceof Error ? error.name : "unknown");
