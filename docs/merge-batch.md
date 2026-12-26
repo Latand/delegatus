@@ -158,6 +158,13 @@ It scans the candidate commits and generated PR body with the trusted scanner
 from current main. It pushes only the batch branch and opens or updates one PR
 with the original PRs and their closing issue references. The repository's
 tracker audit runs as a required hosted check on the published candidate.
+Right after each push of the batch branch, before the batch PR opens or is
+edited, it cancels the workflow runs still queued or running on each member's
+own branch for the exact head the batch carries, so the batch's required
+checks never wait behind them. The two privacy workflows keep running there,
+as does any run on another head or branch, or whose workflow it cannot name. A
+refused cancel or an unreadable run list is recorded under "Lane runs cancelled
+at publication" in the report and never stops the publication.
 
 The script reads main's required checks and their GitHub App identities from
 branch protection and requires strict updates. It waits for the required

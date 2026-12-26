@@ -38,6 +38,7 @@ concurrency:
 
 jobs:
   cases:
+    if: (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/'))
     name: Candidate performance (scale 0.1)
     runs-on: ubuntu-24.04
     timeout-minutes: 45

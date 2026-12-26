@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   newcomer:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository
+    if: ${{ (github.event_name != 'pull_request' || vars.LANE_PR_CHECKS != 'privacy-only' || !startsWith(github.head_ref, 'pipeline/')) && (github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository) }}
     runs-on: macos-latest
     # A healthy run takes about 14 minutes; the limit leaves room for slow hosted runners.
     timeout-minutes: 30
