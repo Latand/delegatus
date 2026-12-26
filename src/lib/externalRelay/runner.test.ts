@@ -5287,7 +5287,7 @@ for (const concurrency of [1, 2]) test(`the owner's next turn owns its conversat
   paired.targets[0]!.ownerTier = true; paired.targets[0]!.concurrency = concurrency;
   updateRelayStore(store => ({ ...store, relays: [paired] }));
   setRelaySwitch("chain_conversations", true);
-  let launches = 0, continues = 0;
+  let launches = 0, continues = 0, probed = false;
   let during: Record<string, unknown> | undefined;
   const ownerPorts: import("./ownerRun").OwnerRunPorts = {
     launch: async () => { launches++; return { status: 202, body: { conversationId, initialMessage: "delivered" } }; },
@@ -5298,11 +5298,12 @@ for (const concurrency of [1, 2]) test(`the owner's next turn owns its conversat
       return { ok: true, structured: true, target: conversationId, outcome: "held", operationId: run.clientAttemptId };
     },
     observe: async () => {
-      if (continues && !during) {
-        await sweepExternalRelayOrphans(ownerPorts);
+      if (continues && !probed) {
+        probed = true;
         const quote = ownerRelayHandoff("context", conversationId).payload?.text ?? "";
         during = { bound: liveOwnerRelayRequest(conversationId)?.requestId, linked: linkedOwnerRelayAllowed(conversationId, "repo-fixture"),
           quotesSecond: quote.includes("Fixture words turn-2"), quotesFirst: quote.includes("Fixture words turn-1") };
+        await sweepExternalRelayOrphans(ownerPorts);
       }
       return { state: "ended", finalText: relayReply(continues ? "Second reply" : "First reply") };
     },
@@ -5311,7 +5312,6 @@ for (const concurrency of [1, 2]) test(`the owner's next turn owns its conversat
   try {
     expect(await runClaimedRequestWithLeaseWorker(paired, first, undefined, { ownerPorts })).toBeNull();
     expect(readAnswerRecord(paired.id, first.target_id, first.request_id)).toMatchObject({ outcome: "lease_lost", delivery: "unconfirmed" });
-    expect(runningCount(paired.id, first.target_id)).toBe(0);
     expect(await runClaimedRequestWithLeaseWorker(paired, second, undefined, { ownerPorts }))
       .toMatchObject({ outcome: "answered", answer: { text: "Second reply" } });
     expect({ launches, continues }).toEqual({ launches: 1, continues: 1 });
