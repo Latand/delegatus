@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -36,6 +37,53 @@ function fixture(directory = true, cleaner = false) {
     authority: async () => ({ expiresAt: NOW - 1, reason: "young", revision: "one", current: () => true }), references: async () => true };
   return { root, store, row, ports };
 }
+
+test("unrelated state writes during every evidence check allow expired captures to retire", async () => {
+  const { root, row, store, ports } = fixture();
+  const prior = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  try {
+    saveTasks([], statePath("tasks.json"));
+    const writer = new Database(statePath("state.sqlite"));
+    try {
+      writer.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; CREATE TABLE heartbeat (beat INTEGER)");
+      // Drive a second connection on every read, including inside the final
+      // mutation check. A timer alone can miss that synchronous interval.
+      const remove = fs.promises.rm;
+      let refusal = "removal never dispatched";
+      const spy = spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+        if (String(target).includes(".delegatus-trash-")) {
+          try { writer.exec("INSERT INTO heartbeat VALUES (2)"); refusal = "write succeeded"; }
+          catch (error) { refusal = String(error); }
+          // The slot must already be free when native removal yields.
+          await Promise.resolve();
+          writer.exec("INSERT INTO heartbeat VALUES (1)");
+        }
+        return remove(target, options);
+      });
+      const result = await sweepTemporaryData(store, { ...ports, taskReferences: (...args) => {
+        writer.exec("INSERT INTO heartbeat VALUES (1)");
+        return openTaskReferencesEvidence(...args);
+      } }).finally(() => spy.mockRestore());
+      expect(result, JSON.stringify(result.kept)).toMatchObject({ removed: 1, errors: 0 });
+      expect(refusal).toMatch(/locked|busy/i);
+      expect(writer.query<{ writes: number }, []>("SELECT COUNT(*) AS writes FROM heartbeat").get()!.writes).toBeGreaterThan(4);
+      expect(fs.existsSync(row.directory)).toBeFalse();
+    } finally { writer.close(); }
+  } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
+});
+
+test("an unreadable state database keeps the capture intact", async () => {
+  const { root, row, store, ports } = fixture();
+  const prior = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  try {
+    fs.mkdirSync(statePath("state.sqlite"), { recursive: true });
+    const result = await sweepTemporaryData(store, { ...ports, taskReferences: openTaskReferencesEvidence });
+    expect(result.removed).toBe(0);
+    expect(fs.readFileSync(path.join(row.directory, "screen.png"), "utf8")).toBe("capture");
+  } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
+});
 
 test("an exhausted parent admits no evidence row and leaves the due page untouched", async () => {
   const { row, store, ports } = fixture();
