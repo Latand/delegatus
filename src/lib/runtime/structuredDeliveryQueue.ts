@@ -1,3 +1,4 @@
+import { WorkerRecoveryHeld } from "./workerCustody";
 import { createHash } from "node:crypto";
 import { hostControlFactsFromHealth, sameHostControlRoute, type HostControlFacts } from "@/lib/agentState/control";
 import { DELIVERY_ATTEMPT_LIMIT } from "@/lib/accounts/migration/contracts";
@@ -4334,8 +4335,9 @@ export class StructuredDeliveryQueue {
         this.retrySoon();
         return;
       }
-      if (error instanceof StructuredRecoveryHeldForUpdateError) {
+      if (error instanceof WorkerRecoveryHeld || error instanceof StructuredRecoveryHeldForUpdateError) {
         releaseAdmissionWait();
+        this.noteWait(effect, "recovering-host", { wake: "retry", detail: error.message });
         this.retrySoon();
         return;
       }

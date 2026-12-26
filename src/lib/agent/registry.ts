@@ -1,3 +1,5 @@
+import { isWorkerGrant, isWorkerHold, type WorkerGrant, type WorkerHold } from "@/lib/state/workerPolicy";
+import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { DEPLOYER_GRANT_TTL_MS, normalizeDeployerGrant, type DeployerGrant, type DeployerGrantApproval } from "@/lib/orchestrator/deployerGrant";
 import { measureRegistryRead } from "./registryReadPerformance";
 import { proveSetupExit, validSetupScope, type SetupExitProof, type SetupScope } from "./setupTreeProof";
@@ -304,6 +306,8 @@ export interface AgentRegistryEntry {
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
   structuredHostOperationId?: string | null;
+  /** A receiptless boot claim has not granted native exec yet. */
+  workerPreparation?: { grant: string; epoch: number };
   /** Migration or stage replacement revoked this generation's writer. Its original custody stays
       recorded until native teardown has accounted for the process tree. */
   structuredWriterRetired?: true;
@@ -353,6 +357,8 @@ export interface QueuedPinnedSpawn {
 }
 
 export interface SpawnReceipt {
+  workerGrant?: WorkerGrant;
+  workerHold?: WorkerHold;
   /** A reservation becomes wakeable when its structured launch payload commits. */
   operatorLaunchWake?: { project: string; state: "reserved" | "pending" | "recorded" };
   /** Immutable invented-task custody, independent from editable membership. */
@@ -366,6 +372,8 @@ export interface SpawnReceipt {
   clientAttemptId: string | null;
   /** The authenticated MCP control request that reserved this launch. */
   mcpDispatchId?: string;
+  workerProject?: string;
+  workerAuthority?: string;
   /** Controller provenance for a scheduled Cleaner launch, derived by the
       spawn route from its durable run record and retained for recovery. */
   scheduledCleanerRunId?: string;
@@ -425,6 +433,7 @@ export interface SpawnReceipt {
   preHostWriterRefusal?: true;
   /** A pipeline snapshot check refused this reservation before native dispatch. */
   snapshotRefusedBeforeDispatch?: true;
+  stageSetupRefusedBeforeDispatch?: true;
   /** Pre-session custody. `preparing` proves no engine exec was admitted;
       `executing` without process evidence remains an uncertain launch. */
   hostSetup?: {
@@ -519,6 +528,7 @@ export interface SpawnReceipt {
 
 interface StructuredSpawnFailureOptions {
   snapshotRefusedBeforeDispatch?: true;
+  stageSetupRefusedBeforeDispatch?: true;
   /** A synchronous refusal before acceptance already reached its caller. */
   announce?: boolean;
   retainRegisteredHost?: boolean;
@@ -661,6 +671,8 @@ export interface SpawnRequest {
   launchProfile?: Partial<LaunchProfile>;
   clientAttemptId?: string | null;
   mcpDispatchId?: string;
+  workerProject?: string;
+  workerAuthority?: string;
   /** Trusted in-process marker; request bodies cannot set receipt provenance. */
   scheduledCleanerRunId?: string | null;
   requestDigest?: string | null;
@@ -5745,6 +5757,10 @@ function normalizeReceipt(value: SpawnReceipt, policy?: McpGrantPolicy): SpawnRe
     || value.proactiveTaskIds.length > 128 || value.proactiveTaskIds.some(id => typeof id !== "string" || !id))) {
     throw new Error("retained proactive task authority is unreadable");
   }
+  if (value.workerAuthority !== undefined && (typeof value.workerAuthority !== "string" || !value.workerAuthority)
+    || value.workerProject !== undefined && (typeof value.workerProject !== "string" || !value.workerProject)
+    || value.workerGrant !== undefined && !isWorkerGrant(value.workerGrant)
+    || value.workerHold !== undefined && !isWorkerHold(value.workerHold)) throw new Error("invalid worker admission");
   const memoryCap = normalizeAgentMemoryCap(value.memoryCap);
   const state = value.state === "completed" || value.state === "failed" || value.state === "pane-bound" || value.state === "host-verified" || value.state === "prompt-delivered" || value.state === "path-pending" || value.state === "conflicted"
     ? value.state
@@ -8964,10 +8980,9 @@ export class AgentRegistry {
     return this.readKeyed(file => clone(registryOpenSpawnReceipts(file)));
   }
 
-  *reaperKeys(kind: Parameters<SqliteAgentRegistryStore["reaperKeys"]>[0]): Generator<string> {
+  *reaperKeys(kind: Parameters<SqliteAgentRegistryStore["reaperKeys"]>[0], after = ""): Generator<string> {
     const store = this.sqliteStore;
     if (!store || !this.usesPagedInventory()) return;
-    let after = "";
     for (;;) {
       const keys = store.reaperKeys(kind, after, 32);
       if (!keys.length) return;
@@ -9042,8 +9057,8 @@ export class AgentRegistry {
     return false;
   }
 
-  *reaperOpenSpawnReceipts(): Generator<SpawnReceipt> {
-    for (const id of this.reaperKeys("open")) {
+  *reaperOpenSpawnReceipts(after = ""): Generator<SpawnReceipt> {
+    for (const id of this.reaperKeys("open", after)) {
       const receipt = this.spawnReceipt(id);
       if (receipt) yield receipt;
     }
@@ -10298,6 +10313,7 @@ export class AgentRegistry {
         ...(!parentConversationId && !conversationId && !rejection && input.origin?.kind === "operator" && input.operatorLaunchWakeProject
           ? { operatorLaunchWake: { project: input.operatorLaunchWakeProject, state: "reserved" } } : {}),
         clientAttemptId: input.clientAttemptId ?? null,
+        ...(purpose === "launch" && input.workerProject ? { workerProject: input.workerProject, workerAuthority: input.workerAuthority } : {}),
         ...(purpose === "launch" && input.mcpDispatchId !== undefined ? { mcpDispatchId: input.mcpDispatchId } : {}),
         ...(input.scheduledCleanerRunId && input.scheduledCleanerRunId === input.clientAttemptId
           ? { scheduledCleanerRunId: input.scheduledCleanerRunId } : {}),
@@ -10429,6 +10445,50 @@ export class AgentRegistry {
       }
       return { kind: "created", receipt: clone(receipt) };
     }
+  }
+
+  /** Upgrade only the launch still owned by this replay. The caller derives
+      the project from the durable directory, never from replay parameters. */
+  upgradeWorkerDestination(previous: SpawnReceipt, project: string, authority?: string): SpawnReceipt {
+    return this.mutate(file => {
+      const current = file.receipts[previous.launchId];
+      if (!current?.launcher || current.purpose !== "launch" || current.state !== "starting"
+        || current.key || current.hostSetupStartedAt || current.cwd !== previous.cwd
+        || current.queuedPinnedSpawn?.spec.cwd !== current.cwd || current.explicitProject !== previous.explicitProject
+        || current.launcher.conversationId !== previous.launcher?.conversationId || current.conversationId !== previous.conversationId
+        || !current.admissionOwner || !previous.admissionOwner || !sameRecordedProcessIdentity(current.admissionOwner, previous.admissionOwner))
+        throw new Error("worker launch changed during upgrade");
+      if (!current.workerProject) {
+        current.workerProject = project;
+        if (authority) current.workerAuthority = authority;
+      }
+      return clone(current);
+    });
+  }
+
+  /** A delayed admission callback cannot overwrite a successor's launch. */
+  recordWorkerDecision(previous: SpawnReceipt, decision: { grant?: WorkerGrant; hold?: WorkerHold }, time: number): SpawnReceipt {
+    return this.mutate(file => {
+      const current = file.receipts[previous.launchId];
+      if (!current) throw new Error("worker receipt missing");
+      const queue = current.queuedPinnedSpawn;
+      if (!queue || current.state !== "starting" || current.key || current.hostSetupStartedAt
+        || !current.admissionOwner || !previous.admissionOwner || !sameRecordedProcessIdentity(current.admissionOwner, previous.admissionOwner)
+        || current.workerProject !== previous.workerProject || current.conversationId !== previous.conversationId) return clone(current);
+      if (decision.hold) {
+        current.workerHold = decision.hold;
+        delete current.workerGrant;
+        queue.retryAt = decision.hold.retryAfter;
+        current.admissionOwner = null;
+      } else if (decision.grant) {
+        current.workerGrant = decision.grant;
+        if (current.workerHold && queue.admissionDeadlineAt) {
+          queue.admissionDeadlineAt = new Date(time + DEPLOY_ADMISSION_BUDGET_MS).toISOString();
+        }
+        delete current.workerHold;
+      }
+      return clone(current);
+    });
   }
 
   /** Atomically adopts a structured receipt whose pre-host owner exited.
@@ -11561,9 +11621,10 @@ export class AgentRegistry {
     }
     receipt.state = "failed";
     receipt.error = error;
-    if (options.snapshotRefusedBeforeDispatch && !receipt.hostSetup && !receipt.hostSetupStartedAt
+    if ((options.snapshotRefusedBeforeDispatch || options.stageSetupRefusedBeforeDispatch) && !receipt.hostSetup && !receipt.hostSetupStartedAt
       && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath) {
-      receipt.snapshotRefusedBeforeDispatch = true;
+      if (options.snapshotRefusedBeforeDispatch) receipt.snapshotRefusedBeforeDispatch = true;
+      if (options.stageSetupRefusedBeforeDispatch) receipt.stageSetupRefusedBeforeDispatch = true;
     }
     settleOwnedSetupFailure(receipt, options.releaseSetupOwner, options.setupCleanupEvidence);
     if (options.resumeClaimEpoch && receipt.hostSetup && failedResumeSetup(receipt)
@@ -12157,6 +12218,24 @@ export class AgentRegistry {
     });
   }
 
+  /** The claim and the pre-exec proof change under the same registry lock.
+      Consume the proof before any native permit, even for a fallback. */
+  setWorkerPreparation(claim: AgentRegistryEntry, grant: string, preparing: boolean): void {
+    this.mutate(file => {
+      const current = file.entries[sessionKeyId(claim.key)];
+      if (!current?.claimOwner || current.claimOwner !== claim.claimOwner || current.claimEpoch !== claim.claimEpoch
+        || current.structuredHost?.writerClaimEpoch !== claim.claimEpoch || current.structuredWriterRetired
+        || current.structuredHost.process || current.pendingHostExits?.length || current.structuredTerminationSurvivors?.length)
+        throw new Error("worker adoption claim changed");
+      if (preparing) current.workerPreparation = { grant, epoch: claim.claimEpoch };
+      else {
+        if (current.workerPreparation?.grant !== grant || current.workerPreparation.epoch !== claim.claimEpoch)
+          throw new Error("worker preparation changed");
+        delete current.workerPreparation;
+      }
+    });
+  }
+
   /** Writes mutable host state only while the caller still owns its writer fence. */
   setStructuredHostClaimed(
     key: SessionKey,
@@ -12177,6 +12256,9 @@ export class AgentRegistry {
         || (entry.structuredWriterRetired && (!releaseClaim || (status !== "dead" && status !== "unhosted")))
         || (entry.structuredTerminationSurvivors?.length ?? 0) > 0) return null;
       let normalizedHost = normalizeStructuredHost(preserveStructuredScope(entry.structuredHost, structuredHost));
+      if (releaseClaim && normalizedHost && !normalizedHost.protocolVersion) {
+        normalizedHost.protocolVersion = entry.structuredHost.protocolVersion;
+      }
       const handoffClaimEpoch = entry.structuredHost.releaseHandoffClaimEpoch;
       const completesHandoff = entry.pendingAction === "handoff"
         && Boolean(normalizedHost?.process)
@@ -14211,7 +14293,7 @@ export class AgentRegistry {
     id: ViewerConversationId,
     expectedRevision: number,
     expectedPhases: ConversationMigration["phase"][],
-    patch: Partial<Pick<ConversationMigration, "phase" | "error" | "errorCode" | "providerReceipt" | "successorLaunchProfile" | "targetId" | "revision">>,
+    patch: Partial<Pick<ConversationMigration, "retiredWorkerGrant" | "phase" | "error" | "errorCode" | "providerReceipt" | "successorLaunchProfile" | "targetId" | "revision">>,
   ): RegistryConversation {
     return this.mutate((file) => {
       const conversation = file.conversations[resolveConversationAlias(file, id)];
@@ -14354,6 +14436,7 @@ export class AgentRegistry {
       }
       conversation.migration = {
         ...current,
+        retiredWorkerGrant: undefined,
         phase: migrationTurnIsBusy(file, conversation) ? "waiting-turn" : "requested",
         targetId: intent.targetId,
         revision: intent.revision,
@@ -15322,8 +15405,15 @@ export class AgentRegistry {
     });
   }
 
-  completeSuccessorCleanup(operationId: string): void {
-    this.mutate((file) => { delete file.pendingSuccessorCleanups[operationId]; });
+  completeSuccessorCleanup(operationId: string, retired?: { conversationId: ViewerConversationId; grant: string }): void {
+    this.mutate(file => {
+      if (retired) {
+        const migration = file.conversations[retired.conversationId]?.migration;
+        if (migration?.operationId === operationId && (migration.phase === "rolled-back" || migration.phase === "failed-recoverable"))
+          migration.retiredWorkerGrant = retired.grant;
+      }
+      delete file.pendingSuccessorCleanups[operationId];
+    });
   }
 
   beginDeliveryAttempt(id: string, generationId: string,
