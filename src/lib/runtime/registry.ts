@@ -1,3 +1,4 @@
+import { activeWorker } from "@/lib/state/workerIdentity";
 import { assertWorkerCurrent, recoverWorker, releaseUnclaimedWorker, WorkerRecoveryHeld } from "./workerCustody";
 import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
 import { agentScopeBlockers, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
@@ -837,6 +838,25 @@ export interface AdoptedClaudeHost {
 
 export type StructuredHostAdoptionFilter = (entry: AgentRegistryEntry) => boolean;
 export type StructuredHostAdoptionProgress = (entry: AgentRegistryEntry) => void;
+/** Receiptless adoption has no spawn setup journal. Arm only a fresh
+ * reservation. A failed or interrupted exec must never re-arm its proof. */
+async function bootPreparation(registry: AgentRegistry, claimed: AgentRegistryEntry, grant: string | null) {
+  if (!grant || claimed.structuredHost?.process) return null;
+  const row = activeWorker(grant);
+  if (!row || row.dispatched || !row.binding || registry.spawnReceipt(row.binding)) return null;
+  await registry.deliveryWriteOrBusy({ label: "adoption.worker-prepare", operationId: grant },
+    () => registry.setWorkerPreparation(claimed, grant, true));
+  let preparing = true;
+  const permit = () => {
+    assertWorkerCurrent(grant);
+    if (preparing) {
+      registry.setWorkerPreparation(claimed, grant, false);
+      preparing = false;
+    }
+  };
+  return { beforeExec: permit, record: permit };
+}
+
 /** Setup can outlast the reservation's authority. A worker hold here has
  * not reached native startup and must not mark the host dead. */
 async function admitClaimedWorker(registry: AgentRegistry, claimed: AgentRegistryEntry, worker: string | null,
@@ -1771,12 +1791,13 @@ export async function adoptCodexRegistryHosts(
           /* The production static method calls `this.open`; keep its class
              receiver instead of extracting it into an unbound function. */
           custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
+          const preparation = custody ?? await bootPreparation(registry, claimed, worker);
           if (!await admitClaimedWorker(registry, claimed, worker, Boolean(socketOwner), dependencies.assertActive)) {
             dependencies.workerHeld?.(entry);
             try { await custody?.cleanup(); } finally { options.releaseCleanup?.(); }
             return;
           }
-          const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
+          const host = await withStructuredSetupCustody(preparation, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : CodexAppServerHost.adopt(entry.key.sessionId, options));
           memberCurrent?.();
@@ -1962,12 +1983,13 @@ export async function adoptClaudeRegistryHosts(
           }
           /* Claude adoption has the same receiver-bound static open seam. */
           custody = await memberAdoptionCustody(registry, claimed, owner, memberCurrent);
+          const preparation = custody ?? await bootPreparation(registry, claimed, worker);
           if (!await admitClaimedWorker(registry, claimed, worker, false, dependencies.assertActive)) {
             dependencies.workerHeld?.(entry);
             try { await custody?.cleanup(); } finally { options.releaseCleanup?.(); }
             return;
           }
-          const host = await withStructuredSetupCustody(custody, () => dependencies.adoptHost
+          const host = await withStructuredSetupCustody(preparation, () => dependencies.adoptHost
             ? dependencies.adoptHost(entry.key.sessionId, options)
             : ClaudeStreamBrokerHost.adopt(entry.key.sessionId, options));
           memberCurrent?.();

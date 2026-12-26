@@ -201,3 +201,59 @@ test("startup imports an existing Cloud task once and retains an uncertain submi
   expect(activeWorkers()).toHaveLength(1);
   expect(submits).toHaveLength(1);
 }, 30000);
+
+test("Git guard refusal survives registry reopen and releases exactly one retry at limit one", async () => {
+  const { AgentRegistry, setAgentRegistryForTests, defaultPipelinePorts, accountManager, spyOn, path } = await import("./engine.fixture");
+  const runtime = await import("@/lib/runtime/client");
+  const root = process.env.LLV_STATE_DIR!;
+  const open = () => new AgentRegistry(path.join(root, "guard-registry.json"), undefined, undefined, { sqliteMode: "off" });
+  let registry = open();
+  setAgentRegistryForTests(registry);
+  const resolve = spyOn(accountManager, "resolveProjectSpawn").mockReturnValue({ kind: "available", account: {
+    engine: "claude", accountId: "fixture-account", kind: "managed", home: root, transcriptRoot: root, env: { NODE_ENV: "test" },
+  } });
+  const client = spyOn(runtime, "runtimeHostClient").mockReturnValue({} as never);
+  try {
+    const h = harness();
+    const lane = await create(h.ports, [{ id: "build", kind: "run", role: { roleId: "builder" },
+      engine: "claude", model: "fable", prompt: "Build", next: null }] as never);
+    setProjectWorkerLimit(lane.project, 1, actor, null);
+    const retry = h.ports.spawnAgent;
+    const defaults = defaultPipelinePorts();
+    h.ports.stageHostTermination = defaults.stageHostTermination;
+    h.ports.spawnReceipt = id => defaultPipelinePorts().spawnReceipt(id);
+    // The isolated state root exists and has no Git directory. Run the
+    // production reservation, git rev-parse and failure transition.
+    h.ports.spawnAgent = (input, ...args) => defaults.spawnAgent({ ...input, cwd: root, requestedAccountId: null }, ...args);
+    for (let n = 0; n < 4 && !row()?.launchId; n++) await tickPipelines([], h.ports);
+    expect(current().stateDetail).toContain("Git guard cannot read");
+    const launch = row()!.launchId!;
+    const original = row()!.workerGrant!.id;
+    registry.close();
+    registry = open();
+    setAgentRegistryForTests(registry);
+    expect(registry.spawnReceipt(launch)).toMatchObject({ state: "failed", membershipAdmitted: true, stageSetupRefusedBeforeDispatch: true });
+    expect(h.ports.spawnReceipt(launch)?.neverBegan).toBeTrue();
+    h.ports.spawnAgent = retry;
+    await tickPipelines([], h.ports);
+    expect(activeWorkers()).toHaveLength(0);
+    expect((await patchPipeline(lane.id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+    for (let n = 0; n < 4; n++) {
+      h.advanceWallClock(10_000);
+      await tickPipelines([], h.ports);
+    }
+    expect(h.spawnInputs).toHaveLength(1);
+    expect(row()?.workerGrant?.id).not.toBe(original);
+    expect(activeWorkers().map(owner => owner.grant_id)).toEqual([row()!.workerGrant!.id]);
+    const ambiguous = await registry.beginSpawnRequestAsync({ engine: "claude", cwd: root, transport: "structured",
+      clientAttemptId: "ambiguous", launchProfile: { title: "Unknown launch" } });
+    if (ambiguous.kind !== "created") throw new Error("expected a fresh receipt");
+    await registry.failStructuredSpawnOffLoop(ambiguous.receipt.launchId, "stage Git guard preparation or activation recheck failed before dispatch");
+    expect(h.ports.spawnReceipt(ambiguous.receipt.launchId)?.neverBegan).toBeFalse();
+  } finally {
+    resolve.mockRestore();
+    client.mockRestore();
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+}, 60000);

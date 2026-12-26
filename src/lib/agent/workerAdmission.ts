@@ -17,8 +17,15 @@ export function workerAuthority(id: string | undefined) {
   if (seat) return JSON.stringify([seat.project, seat.seatEpoch, id]);
 }
 
+export function legacyQueuedWorker(receipt: SpawnReceipt) {
+  return !receipt.workerProject && receipt.purpose === "launch" && !!receipt.launcher && !!receipt.queuedPinnedSpawn;
+}
+
 export function assertWorkerDestination(receipt: SpawnReceipt) {
+  if (legacyQueuedWorker(receipt)) throw new Error("delegated launch lacks a worker destination");
   if (!receipt.workerProject) return;
+  if (receipt.queuedPinnedSpawn && receipt.queuedPinnedSpawn.spec.cwd !== receipt.cwd)
+    throw new Error("queued worker directory changed");
   if (receipt.workerAuthority && workerAuthority(receipt.launcher?.conversationId) !== receipt.workerAuthority) {
     throw new Error("worker launcher authority changed after admission");
   }
@@ -31,6 +38,17 @@ export function assertWorkerDestination(receipt: SpawnReceipt) {
 }
 
 export async function admitQueuedWorker(registry: AgentRegistry, receipt: SpawnReceipt, now: number, dispatch = false) {
+  if (legacyQueuedWorker(receipt)) {
+    const directory = fs.realpathSync.native(receipt.cwd);
+    const project = projectForCwd(directory);
+    if (!project) throw new Error("delegated launch has no project");
+    const { resolve } = identities([{ directory, project }]);
+    if (receipt.explicitProject && resolve(receipt.explicitProject) !== resolve(project))
+      throw new Error("delegated project must match its working directory");
+    const authority = workerAuthority(receipt.launcher!.conversationId);
+    receipt = await registry.deliveryWriteOrBusy({ label: "spawn.worker-upgrade", operationId: receipt.launchId },
+      () => registry.upgradeWorkerDestination(receipt, project, authority));
+  }
   if (!receipt.workerProject) return receipt;
   if (!receipt.queuedPinnedSpawn || !receipt.admissionOwner) {
     if (dispatch) throw new Error("worker launch lost its queued request");

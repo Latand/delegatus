@@ -1,5 +1,5 @@
 import { reconcileWorkerHosts } from "./workerCustody";
-import { admitQueuedWorker, assertWorkerDestination } from "@/lib/agent/workerAdmission";
+import { admitQueuedWorker, assertWorkerDestination, legacyQueuedWorker } from "@/lib/agent/workerAdmission";
 import { activeWorker } from "@/lib/state/workerIdentity";
 import { runtimeControlFacts } from "@/lib/agentState/control";
 import { describeProcesses } from "./agentScopeLeftovers";
@@ -1377,10 +1377,10 @@ async function actuateQueuedPinnedSpawn(
       throw new Error(supervisedRuntimeHostUnavailableReason("structured spawn runtime host"));
     }
     assertActive();
-    if (admissionClaim.receipt.workerProject) {
+    if (admissionClaim.receipt.workerProject || legacyQueuedWorker(admissionClaim.receipt)) {
       try {
         assertMemberLaunchAllowed(admissionClaim.receipt);
-        assertWorkerDestination(admissionClaim.receipt);
+        if (admissionClaim.receipt.workerProject) assertWorkerDestination(admissionClaim.receipt);
         assertProactiveTaskExecution([...(receipt.failureReporting?.taskIds ?? []),
           ...proactiveConversationTaskIds([receipt.conversationId, receipt.parentConversationId], registry)]);
       } catch (error) {
@@ -3711,8 +3711,8 @@ export async function spawnStructuredConversation(
   const operationId = input.receipt.launchId;
   const foregroundAdmissionOwner = input.receipt.admissionOwner;
   const assertWorkerDispatch = () => {
-    if (!input.receipt.workerProject) return;
     assertWorkerDestination(input.receipt);
+    if (!input.receipt.workerProject) return;
     const worker = input.receipt.workerGrant && activeWorker(input.receipt.workerGrant.id);
     if (!worker?.dispatched || worker.binding !== operationId || worker.conversation !== input.receipt.conversationId)
       throw new Error("worker grant is no longer current");
@@ -3887,7 +3887,7 @@ export async function spawnStructuredConversation(
       assertAdmissionCurrent();
       // The foreground request can have waited in the deferred executor.
       // A revoked reservation must not create even a runtime operation.
-      if (input.receipt.workerProject) {
+      if (input.receipt.workerProject || legacyQueuedWorker(input.receipt)) {
         const current = await admitQueuedWorker(input.registry, input.receipt, now());
         input = { ...input, receipt: current };
         if (current.workerHold || !current.admissionOwner) return;

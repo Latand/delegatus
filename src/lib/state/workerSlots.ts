@@ -1,3 +1,7 @@
+import { reserveOffLoop } from "./reservation";
+import { currentOperationLease, trackLeasedOperation } from "@/lib/operationLease";
+import { noteWriterAdmitted } from "./admissionWitness";
+import { forgetStateStamps } from "./stateStamp";
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "bun:sqlite";
 import fs from "node:fs";
@@ -30,7 +34,7 @@ export interface WorkerRequest {
    *  produces a release proof, so waiting on it would hold the owner forever. */
   supersedes?: string;
 }
-type Decision = { grant: WorkerGrant; hold?: never } | { grant?: never; hold: WorkerHold };
+export type Decision = { grant: WorkerGrant; hold?: never } | { grant?: never; hold: WorkerHold };
 const filename = () => statePath("state.sqlite");
 const digest = (id: string) => createHash("sha256").update(id).digest("hex");
 const projectRevision = (db: Database) =>
@@ -80,6 +84,23 @@ export const workerCandidatesSql = `SELECT * FROM worker_active WHERE project IN
 
 export async function acquireWorker(request: WorkerRequest): Promise<Decision> {
   const now = request.now ?? new Date().toISOString();
+  try {
+    // A lost reply can still mean a committed reservation. Keep retries on
+    // the same owner and generation and never dispatch without the answer.
+    noteWriterAdmitted();
+    return await trackLeasedOperation("worker.reserve", () =>
+      reserveOffLoop(filename(), { ...request, now }, currentOperationLease()?.abort.signal));
+  } catch (error) {
+    console.warn("[worker admission] reservation unavailable", error instanceof Error ? error.message : "unknown");
+    return { hold: { kind: "worker", reason: "unavailable", running: null, limit: null,
+      since: request.since ?? now, retryAfter: new Date(Date.parse(now) + 5000).toISOString() } };
+  } finally { forgetStateStamps(); }
+}
+
+/** Runs on the reservation thread, including all path discovery, admission
+ * retries, file-lock durability and the single SQLite check and commit. */
+export async function reserveOnThread(request: WorkerRequest, cancelled: Int32Array): Promise<Decision> {
+  const now = request.now!;
   const wait = (reason: WorkerHold["reason"], running: number | null = null, limit: number | null = null): Decision =>
     ({ hold: { kind: "worker", reason, since: request.since ?? now,
       retryAfter: new Date(Date.parse(now) + 5000).toISOString(), running, limit } });
@@ -90,6 +111,7 @@ export async function acquireWorker(request: WorkerRequest): Promise<Decision> {
       "SELECT 1 FROM sqlite_master WHERE name='worker_active_clock'").get()) await initializeStateCollectionsAsync(file, []);
     const generation = digest(request.generation);
     for (let attempt = 0; attempt < 4; attempt++) {
+      if (Atomics.load(cancelled, 0)) return wait("unavailable");
       const reader = sharedStateReadonlyDatabase(file);
       const revision = projectRevision(reader);
       const prepared = reader.query<{ project: string; directory: string | null }, []>(
@@ -156,6 +178,7 @@ export async function acquireWorker(request: WorkerRequest): Promise<Decision> {
         return { grant };
       }, undefined, commit => withFileTransactionAttempt(statePath("worker-limit.json"), "worker limit is changing", () => {
         if (JSON.stringify(readWorkerLimits()) !== JSON.stringify(settings)) throw new Error("worker limit changed");
+        if (Atomics.load(cancelled, 0)) throw new Error("worker reservation cancelled");
         commit();
       }));
       if (result) return result;

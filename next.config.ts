@@ -104,6 +104,7 @@ const nextConfig: NextConfig = {
         "account-migration-controller-worker": "./src/lib/accountMigrationController.worker.ts",
         "account-removal-worker": "./src/lib/accountRemoval.worker.ts",
         "provision-toolchain-worker": "./src/lib/pipelines/provisionToolchain.worker.ts",
+        "worker-reservation": "./src/lib/state/reservation.worker.ts",
         "state-backup-worker": "./src/lib/stateBackup.worker.ts",
         "role-memory-delivery-index-worker": "./src/lib/roleMemoryDeliveryIndex.worker.ts",
         "worktree-sweep-worker": "./src/lib/worktreeSweep.worker.ts",

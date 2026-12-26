@@ -528,7 +528,7 @@ test("spawn admission rejects an explicit model outside the selected engine cata
   });
 });
 
-for (const transport of ["mcp", "capability", "rotated deputy"] as const) {
+for (const transport of ["mcp", "capability", "rotated deputy", "legacy replay", "legacy restart"] as const) {
   test(`same-origin ${transport} helper revalidates the queued launch without src after restart`, () => withSandboxRuntimeSocket(async () => {
     const { acquireWorker, releaseWorker, workerOccupancy } = await import("@/lib/state/workerSlots");
     const { internalServiceHeaders } = await import("@/lib/agent/operatorAuthority");
@@ -566,13 +566,27 @@ for (const transport of ["mcp", "capability", "rotated deputy"] as const) {
         ...(transport !== "capability" ? internalServiceHeaders("mcp") : { "x-llv-spawn-capability": parent.capability }) },
       body: JSON.stringify({ title: "Inspect the queue", engine: "claude", model: "opus", cwd, ["prompt"]: "inspect the queue",
         role: "builder", notifyLauncher: false, clientAttemptId: "delegated-" + transport.replace(" ", "-"),
+        ...(transport.startsWith("legacy") ? { accountId: "claude-test" } : {}),
         ...(transport !== "capability" ? { launcherConversationId: launcher.id } : {}) }),
     }), { ...base, registry: () => store, defer: () => { launches++; } });
     const response = await post();
     const held = await response.json();
     expect(held).toMatchObject({ state: "starting", initialMessage: "pending", launched: false, workerHold: { limit: 1 } });
     expect(response.status).toBe(202);
-    expect(await (await post()).json()).toMatchObject({ launchId: held.launchId, workerHold: { running: 1 } });
+    if (transport.startsWith("legacy")) {
+      const file = JSON.parse(fs.readFileSync(filename, "utf8"));
+      const previous = file.receipts[held.launchId];
+      delete previous.workerProject;
+      delete previous.workerHold;
+      delete previous.queuedPinnedSpawn.admissionDeadlineAt;
+      previous.queuedPinnedSpawn.retryAt = previous.createdAt;
+      fs.writeFileSync(filename, JSON.stringify(file));
+      expect(store.spawnReceipt(held.launchId)?.workerProject).toBeUndefined();
+    }
+    if (transport !== "legacy restart") {
+      expect(await (await post()).json()).toMatchObject({ launchId: held.launchId, workerHold: { running: 1 } });
+      expect(store.spawnReceipt(held.launchId)?.workerProject).toBe(project);
+    }
     const restarted = new AgentRegistry(filename, undefined, undefined, { sqliteMode: "off" });
     const queued = restarted.spawnReceipt(held.launchId)!;
     expect(queued.queuedPinnedSpawn).toBeDefined();
@@ -581,7 +595,7 @@ for (const transport of ["mcp", "capability", "rotated deputy"] as const) {
       clientAttemptId: queued.clientAttemptId!, claimedAt: queued.createdAt,
     }, { registry: () => restarted, now: () => Date.parse(queued.createdAt) + elapsed,
       liveness: async () => [] }, undefined, 60_000);
-    expect((await observe(120_001)).state).toBe("running");
+    if (queued.workerHold) expect((await observe(120_001)).state).toBe("running");
     let delivered: string | undefined;
     expect(queued.workerGrant).toBeUndefined();
     let runtimeCalls = 0;
@@ -591,6 +605,7 @@ for (const transport of ["mcp", "capability", "rotated deputy"] as const) {
       snapshot: async () => ({ revision: 0, sessions: [] }) } as unknown as RuntimeHostClient;
     const wake = (elapsed: number) => terminalizeStaleStructuredSpawns(restarted, client, {
       now: () => Date.parse(queued.createdAt) + elapsed, resolveSpawnAccount: base.resolveSpawnAccount,
+      resolvePinnedSpawnAdmission: base.resolvePinnedSpawnAdmission,
       spawnStructuredConversation: async input => {
         if (lowerDuringSetup) {
           setProjectWorkerLimit(project, 1, { kind: "operator", via: "test" }, null);
@@ -603,8 +618,10 @@ for (const transport of ["mcp", "capability", "rotated deputy"] as const) {
       },
     });
     for (const ms of [119999, 120000, 126000]) await wake(ms);
+    expect((await observe(126_001)).state).toBe("running");
     expect(launches).toBe(0);
-    expect(restarted.spawnReceipt(held.launchId)?.workerHold?.since).toBe(queued.workerHold?.since);
+    expect(restarted.spawnReceipt(held.launchId)).toMatchObject({ workerProject: project, workerHold: { running: 1, limit: 1 } });
+    if (queued.workerHold) expect(restarted.spawnReceipt(held.launchId)?.workerHold?.since).toBe(queued.workerHold.since);
     if (transport === "mcp") {
       setProjectWorkerLimit(project, 2, { kind: "operator", via: "test" }, null);
       lowerDuringSetup = true;
@@ -749,6 +766,9 @@ test("direct spawn records one durable operator gesture while MCP service spawn 
     const idlessDirect = await post(undefined);
     const direct = await post("operator_spawn_gesture_20260815");
     const replay = await post("operator_spawn_gesture_20260815");
+    const interactive = store.spawnReceiptForClientAttempt("operator_spawn_gesture_20260815")!;
+    expect(interactive.workerProject).toBeUndefined();
+    expect(interactive.workerGrant).toBeUndefined();
     const mcp = await post(undefined, internalServiceHeaders("mcp"));
 
     expect([idlessDirect.status, direct.status, replay.status, mcp.status]).toEqual([400, 202, 202, 202]);

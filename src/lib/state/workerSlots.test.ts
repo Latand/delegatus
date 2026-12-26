@@ -176,23 +176,72 @@ test("the active-owner query uses indexed keys independently of registry history
     expect(plan.filter(step => step.detail.startsWith("SEARCH worker_active"))).toHaveLength(4);
     expect(plan.some(step => step.detail.includes("worker_project"))).toBe(true);
     expect(plan.some(step => /registry_rows|state_rows|SCAN worker_active/.test(step.detail))).toBe(false);
-    // End-to-end wall time also bounds any synchronous part of each reservation.
-    // Keep host scheduling noise out of the deterministic assertions.
-    const timings: number[] = [];
-    for (let n = 0; n < 32; n++) {
-      const start = performance.now();
-      const result = await acquireWorker({ ...helper, project: "probe", generation: String(n) });
-      timings.push(performance.now() - start);
-      expect(result.grant?.after).toBe(1);
-      expect(await releaseWorker(result.grant!.id, "unstarted")).toBeTrue();
+    const holders: string[] = [];
+    for (let n = 0; n < 64; n++) {
+      const cwd = path.join(directory, "active-" + n);
+      fs.mkdirSync(cwd);
+      const result = await acquireWorker({ ...helper, project: directoryProjectId(cwd), directory: cwd,
+        owner: "holder-" + n, dispatch: true });
+      holders.push(result.grant!.id);
     }
-    timings.sort((a, b) => a - b);
-    console.log("reservation measurement", JSON.stringify({ receipts: 40000, samples: timings.length,
-      medianMs: timings[16], maxMs: timings.at(-1) }));
+    for (let round = 0; round < 2; round++) {
+      let ticks = 0;
+      const prefixes: number[] = [], pauses: number[] = [], elapsed: number[] = [];
+      for (let n = 0; n <= 32; n++) {
+        let longest = 0, last = performance.now();
+        const sample = () => {
+          const now = performance.now();
+          longest = Math.max(longest, now - last);
+          last = now;
+          ticks++;
+        };
+        // Include all later turns up to settlement, excluding release.
+        const heartbeat = setInterval(sample, 1);
+        const start = last = performance.now();
+        const pending = acquireWorker({ ...helper, project: "probe", generation: String(n) });
+        const prefix = performance.now() - start;
+        const result = await pending;
+        clearInterval(heartbeat);
+        sample();
+        if (n) {
+          prefixes.push(prefix);
+          pauses.push(longest);
+          elapsed.push(last - start);
+        }
+        expect(result.grant?.after).toBe(1);
+        expect(await releaseWorker(result.grant!.id, "unstarted")).toBeTrue();
+      }
+      expect(ticks).toBeGreaterThan(33);
+      const stats = (times: number[]) => ({ median: times.sort((a, b) => a - b)[16], max: times.at(-1),
+        over20: times.filter(ms => ms > 20).length });
+      console.log("reservation measurement", JSON.stringify({ round, receipts: 40000, paths: holders.length, samples: pauses.length,
+        prefix: stats(prefixes), pause: stats(pauses), elapsed: stats(elapsed), load: os.loadavg() }));
+    }
+    for (const id of holders) await releaseWorker(id, "verified-exit");
     expect((await acquireWorker(helper)).hold?.running).toBe(1);
     expect((await acquireWorker({ ...helper, project: "other" })).grant?.before).toBe(0);
     setProjectWorkerLimit(project, 2, actor, null);
     expect((await acquireWorker({ ...helper, owner: "other-helper" })).grant?.before).toBe(1);
     expect(projectWorkerCounts().machine).toBe(3);
   } finally { db.close(); }
+});
+
+test("revoked controller authority cannot commit a queued reservation after the writer unlocks", async () => {
+  const { OperationLease } = await import("@/lib/operationLease");
+  const warm = await acquireWorker({ ...lane, project: "elsewhere" });
+  const db = new Database(path.join(directory, "state.sqlite"));
+  const lease = new OperationLease();
+  try {
+    db.exec("BEGIN IMMEDIATE");
+    const pending = lease.run(() => acquireWorker(helper));
+    await new Promise(resolve => setImmediate(resolve));
+    lease.expire();
+    expect((await pending).hold?.reason).toBe("unavailable");
+  } finally {
+    db.exec("ROLLBACK");
+    db.close();
+  }
+  expect(await releaseWorker(warm.grant!.id, "unstarted")).toBeTrue();
+  expect((await acquireWorker(lane)).grant?.before).toBe(0);
+  expect(activeWorkers().map(row => row.owner)).toEqual([lane.owner]);
 });

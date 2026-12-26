@@ -1212,7 +1212,8 @@ async function spawnPipelineAgent(
         const failure = await registry.failStructuredSpawnOffLoop(begun.receipt.launchId,
           roleMemoryDeferralReason(error)
             ?? "stage Git guard preparation or activation recheck failed before dispatch",
-          error instanceof StateSnapshotChangedError ? { snapshotRefusedBeforeDispatch: true, announce: false } : {});
+          error instanceof StateSnapshotChangedError ? { snapshotRefusedBeforeDispatch: true, announce: false }
+            : { stageSetupRefusedBeforeDispatch: true });
         if (failure.receipt?.state === "failed") await retireStageGitGuard(begun.receipt.launchId);
       });
     } catch (cleanupFailure) {
@@ -2579,7 +2580,8 @@ export function defaultPipelinePorts(
         staged: receipt.key !== null,
         neverBegan: receipt.state === "failed" && !receipt.rejection
           && (receipt.membershipAdmitted === false || admittedButFailedBeforeDispatch || isRoleMemoryDeferralReason(receipt.error)
-            || receipt.snapshotRefusedBeforeDispatch === true && !receipt.hostSetup && !receipt.hostSetupStartedAt)
+            || (receipt.snapshotRefusedBeforeDispatch === true || receipt.stageSetupRefusedBeforeDispatch === true)
+              && !receipt.hostSetup && !receipt.hostSetupStartedAt)
           && !receipt.key && !receipt.pane && !receipt.verifiedHost && !receipt.artifactPath
           && !evidence.generation,
         roleMemoryRetrySafe: receipt.state === "failed" && !receipt.rejection
@@ -13725,7 +13727,11 @@ async function reconcileStageWorkers(ports: PipelinePorts) {
     if (owner.kind === "cloud" && bound?.cloud && cloudWorkerSettled(bound.cloud)) {
       await releaseWorker(owner.grant_id, "verified-exit");
     } else if (owner.binding && ports.spawnReceipt(owner.binding)?.neverBegan === true) {
-      await releaseWorker(owner.grant_id, "no-dispatch");
+      const binding = owner.binding;
+      await releaseWorker(owner.grant_id, "no-dispatch", () => {
+        const receipt = ports.spawnReceipt(binding);
+        return receipt?.neverBegan === true && receipt.launchId === binding && receipt.conversationId === owner.conversation;
+      });
     } else if (owner.kind === "local" && owner.binding && owner.conversation && bound?.retiredLaunches?.some(
       launch => launch.launchId === owner.binding && launch.conversationId === owner.conversation)) {
       // A retry can retire a failed launch within the same attempt. Its

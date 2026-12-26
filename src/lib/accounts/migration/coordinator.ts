@@ -1,4 +1,5 @@
-import { assertWorkerCurrent, recoverWorker, releaseUnclaimedWorker, WorkerRecoveryHeld } from "@/lib/runtime/workerCustody";
+import { conversationWorker } from "@/lib/state/workerIdentity";
+import { assertWorkerCurrent, recoverWorker, releaseRetiredSuccessor, releaseUnclaimedWorker, WorkerRecoveryHeld } from "@/lib/runtime/workerCustody";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import type { AgentEngine } from "@/lib/agent/cli";
 import crypto from "node:crypto";
@@ -1047,8 +1048,12 @@ async function cleanupDiscardedSuccessor(
     console.warn("[account-migration] successor cleanup could not be queued", { operationId: receipt.operationId });
   }
   try {
+    const worker = conversationWorker(latest.id);
     await provider.cleanup?.(receipt);
-    await offLoop(registry, "migration.cleanup", receipt.operationId, () => registry.completeSuccessorCleanup(receipt.operationId));
+    const retired = provider.cleanup && worker?.binding === receipt.operationId
+      ? { conversationId: latest.id, grant: worker.grant_id } : undefined;
+    await offLoop(registry, "migration.cleanup", receipt.operationId, () => registry.completeSuccessorCleanup(receipt.operationId, retired));
+    if (retired) await releaseRetiredSuccessor(registry, registry.conversation(latest.id) ?? latest);
   } catch (error) {
     await offLoop(registry, "migration.cleanup", receipt.operationId,
       () => registry.recordSuccessorCleanupFailure(receipt.operationId, error instanceof Error ? error.message : String(error)));
@@ -1160,8 +1165,8 @@ export async function advanceConversationMigration(
   if (migration.phase === "rolled-back" || migration.phase === "failed-recoverable") return conversation;
   const successorProvider = isCopyOnly(provider) ? copyAdapter(provider) : provider;
   let receipt: ProviderReceipt | null = migration.providerReceipt;
+  let worker: string | null = null;
   try {
-    let worker: string | null = null;
     if (receipt) worker = await recoverWorker(registry, conversation, null, migration.operationId);
     if (migration.providerReceipt) {
       receipt = migration.providerReceipt;
@@ -1400,6 +1405,17 @@ export async function advanceConversationMigration(
     if (error instanceof RegistryWriterBusyError) return latest ?? conversation;
     if (isStructuredDeliveryControllerUnavailable(error)) return latest ?? conversation;
     const durableReceipt = latest?.migration?.providerReceipt;
+    // A provider receipt owns cleanup. An unknown fork may still return
+    // one, even after rollback. Neither is proof of non-execution.
+    const refused = !receipt && !durableReceipt && !(error instanceof CodexForkOutcomeUnknownError)
+      && worker && conversationWorker(conversation.id)?.binding === migration.operationId ? worker : undefined;
+    if (refused && latest?.migration?.phase === "rolled-back" && latest.migration.operationId === migration.operationId
+      && latest.migration.revision === migration.revision) {
+      const recorded = await advance("migration.refusal", () => registry.transitionConversationMigration(
+        conversationId, migration.revision, ["rolled-back"], { retiredWorkerGrant: refused }));
+      await releaseRetiredSuccessor(registry, recorded);
+      return recorded;
+    }
     const fencedByDurableReceipt = receipt !== null && durableReceipt !== null && durableReceipt !== undefined
       && !sameProviderReceiptOutcome(durableReceipt, receipt);
     if (latest && (
@@ -1435,6 +1451,7 @@ export async function advanceConversationMigration(
         phase: "failed-recoverable",
         error: safe.message,
         errorCode: safe.code,
+        retiredWorkerGrant: refused,
       }));
     } catch (transitionError) {
       /* The lock refused the failure: a pass with no change, and the next one
@@ -1442,6 +1459,7 @@ export async function advanceConversationMigration(
       if (transitionError instanceof RegistryWriterBusyError) return latest ?? conversation;
       throw transitionError;
     }
+    if (refused) await releaseRetiredSuccessor(registry, failed);
     await cleanupDiscardedSuccessor(successorProvider, receipt, failed, registry);
     return failed;
   }

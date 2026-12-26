@@ -1,3 +1,4 @@
+import { structuredClaimIdentity } from "@/lib/agent/structuredClaimIdentity";
 import { activeWorker, conversationWorker } from "@/lib/state/workerIdentity";
 import type { AgentRegistry, AgentRegistryEntry, RegistryConversation } from "@/lib/agent/registry";
 import { sessionKeyId } from "@/lib/agent/sessionKey";
@@ -24,12 +25,37 @@ async function releaseExitedHost(registry: AgentRegistry, grant: string, convers
   });
 }
 
+/** A migration may borrow a live source's grant. Only a separate grant
+ * bound to the exact failed operation can be retired by its proof. */
+export async function releaseRetiredSuccessor(registry: AgentRegistry, conversation: RegistryConversation) {
+  const grant = conversation.migration?.retiredWorkerGrant;
+  if (!grant) return;
+  const worker = activeWorker(grant);
+  if (!worker || worker.conversation !== conversation.id || worker.binding !== conversation.migration?.operationId) return;
+  await releaseWorker(grant, "no-dispatch", () => {
+    const current = registry.conversation(conversation.id)?.migration;
+    return current?.operationId === worker.binding && current?.retiredWorkerGrant === grant
+      && (current.phase === "failed-recoverable" || current.phase === "rolled-back");
+  });
+}
+
+function bootNeverStarted(entry: AgentRegistryEntry | null, grant: string, dispatched: boolean) {
+  if (!entry || entry.pendingAction || entry.pendingHostExits?.length || entry.structuredTerminationSurvivors?.length
+    || entry.structuredHost?.process || entry.paneAgent || entry.hostExitProcess
+    || entry.structuredHost?.signalDomain && !entry.structuredHost.signalDomain.retired
+    || (entry.status !== "dead" && entry.status !== "unhosted")) return false;
+  const claimant = entry.claimOwner && structuredClaimIdentity(entry.claimOwner);
+  if (entry.claimOwner && (!claimant || processIdentityStatus(claimant) !== "dead")) return false;
+  return !dispatched || entry.workerPreparation?.grant === grant && entry.workerPreparation.epoch === entry.claimEpoch;
+}
+
 /** A terminal status alone cannot retire a worker. Probe the owning generation
  * and its recorded tree, then compare the grant again under the state writer. */
 export async function reconcileWorkerHosts(registry: AgentRegistry) {
   for (const worker of activeWorkers()) {
-    if (worker.kind !== "helper" || !worker.conversation || !worker.binding) continue;
+    if (!worker.conversation || !worker.binding) continue;
     const receipt = registry.spawnReceipt(worker.binding);
+    if (receipt && worker.kind !== "helper") continue;
     if (receipt && (receipt.state === "failed" || receipt.state === "conflicted") && !receipt.key
       && !receipt.verifiedHost && !receipt.admissionOwner && (!receipt.hostSetupStartedAt || receipt.hostSetup?.cleanupConfirmed)) {
       await releaseWorker(worker.grant_id, "no-dispatch", () => {
@@ -46,11 +72,27 @@ export async function reconcileWorkerHosts(registry: AgentRegistry) {
     // predecessor. Never use that evidence to release its successor.
     const migration = conversation.migration;
     const successor = migration?.operationId === worker.binding;
+    if (successor && migration.retiredWorkerGrant === worker.grant_id) {
+      await releaseRetiredSuccessor(registry, conversation);
+      continue;
+    }
     if (migration?.phase === "successor-starting" || migration?.phase === "verifying"
       || successor && migration?.phase !== "committed") continue;
     const migrated = migration?.phase === "committed" && migration.providerReceipt?.nativeId === generation.id;
     const key = { engine: conversation.engine, sessionId: generation.id };
     const entry = registry.structuredRecoveryFacts(key).entries[sessionKeyId(key)];
+    if (!receipt && !successor && entry?.artifactPath === generation.path
+      && (worker.binding === entry.structuredHostOperationId || worker.binding === sessionKeyId(key))
+      && bootNeverStarted(entry, worker.grant_id, !!worker.dispatched)) {
+      await releaseWorker(worker.grant_id, worker.dispatched ? "no-dispatch" : "unstarted", () => {
+        const current = registry.hostEntry(key);
+        return current?.claimEpoch === entry.claimEpoch && current.artifactPath === entry.artifactPath
+          && current.structuredHostOperationId === entry.structuredHostOperationId
+          && bootNeverStarted(current, worker.grant_id, !!worker.dispatched);
+      });
+      continue;
+    }
+    if (worker.kind !== "helper") continue;
     if (!entry || entry.artifactPath !== generation.path || entry.pendingAction || entry.claimOwner
       || entry.pendingHostExits?.length || entry.status === "starting" || entry.status === "handoff"
       || entry.structuredHost?.process && processIdentityStatus(entry.structuredHost.process) === "alive") continue;

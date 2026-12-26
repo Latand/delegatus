@@ -86,13 +86,13 @@ test("rehost holds across a registry reopen and fences another generation", asyn
   const { conversation } = addStructuredRestartConversation(registry, directory,
     { sessionId: randomUUID(), status: "dead", turn: "idle" });
   const resume = (operation: string) => recoverWorker(registry, registry.conversation(conversation.id), null, operation);
-  await expect(resume("resume")).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+  expect(await resume("resume").catch(error => error)).toBeInstanceOf(WorkerRecoveryHeld);
   registry = new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "off" });
-  await expect(resume("resume")).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+  expect(await resume("resume").catch(error => error)).toBeInstanceOf(WorkerRecoveryHeld);
   await releaseWorker(blocker, "verified-exit");
   const grant = await resume("resume");
   expect(await resume("resume")).toBe(grant);
-  await expect(resume("stale")).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+  expect(await resume("stale").catch(error => error)).toBeInstanceOf(WorkerRecoveryHeld);
   expect(activeWorkers()).toHaveLength(1);
   expect(workerGrant(grant!)).toMatchObject({ before: 0, after: 1, origin: "recovery" });
 });
@@ -106,14 +106,14 @@ test("replacement needs positive exit evidence for the bound launch, including s
   const entry = { ...registry.hostEntry(key)!, structuredHostOperationId: launch };
   registry.upsert(entry);
   const replace = () => recoverWorker(registry, conversation, registry.hostEntry(key)!, sessionKeyId(key), false, "reserve");
-  await expect(replace()).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+  expect(await replace().catch(error => error)).toBeInstanceOf(WorkerRecoveryHeld);
   const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
     stdin: "pipe", stdout: "ignore", stderr: "ignore",
   });
   try {
     registry.upsert({ ...entry, hostExitProcess: { pid: 2147483647, startIdentity: "exited" },
       structuredTerminationSurvivors: [captureProcessIdentity(child.pid)] });
-    await expect(replace()).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+    expect(await replace().catch(error => error)).toBeInstanceOf(WorkerRecoveryHeld);
     expect(activeWorkers()[0]?.grant_id).toBe(original!);
   } finally {
     child.stdin.end();
@@ -172,7 +172,7 @@ test.each([false, true])("migration waits or continues its admitted source at ca
     expect(activeWorkers().map(row => row.grant_id)).toEqual([original!]);
     const committed = registry.conversation(conversation.id)!;
     expect(committed.migration?.phase).toBe("committed");
-    await expect(recoverWorker(registry, committed, null, "another")).rejects.toBeInstanceOf(WorkerRecoveryHeld);
+    expect(await recoverWorker(registry, committed, null, "another").catch(error => error)).toBeInstanceOf(WorkerRecoveryHeld);
     const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], {
       stdin: "pipe", stdout: "ignore", stderr: "ignore",
     });
@@ -217,3 +217,88 @@ test.each([false, true])("migration waits or continues its admitted source at ca
   expect(row.binding).toBe(creates[0]!);
   expect(workerGrant(row.grant_id)).toMatchObject({ project, helpers: 1, after: 1 });
 });
+
+const reopen = () => new AgentRegistry(registry.filename, undefined, undefined, { sqliteMode: "off" });
+const nextLane = () => acquireWorker({ project, owner: "lane:next", kind: "local", generation: "next" });
+
+for (const engine of ["codex", "claude"] as const) {
+  for (const boundary of ["reserve", "refusal", "exec", "survivor"]) {
+    test(`${engine} receiptless boot reconciles only proven non-start after ${boundary}`, async () => {
+      const key = { engine, sessionId: ["a".repeat(8), "aaaa", "4aaa", "8aaa", "a".repeat(12)].join("-") };
+      const { conversation } = addStructuredRestartConversation(registry, directory,
+        { ...key, status: "unhosted", turn: "idle" });
+      registry.rememberMembership(conversation.id, { kind: "pipeline", containerId: "previous",
+        role: "builder", stageId: "build", stageOrder: 0, round: 1, slot: "build:1", parentConversationId: null });
+      await releaseWorker(blocker, "verified-exit");
+      const reserved = await recoverWorker(registry, conversation, registry.hostEntry(key), undefined, false, "reserve");
+      expect((await nextLane()).hold?.running).toBe(1);
+      if (boundary !== "reserve") {
+        const { beforeStructuredSetupExec } = await import("./structuredSetupCustody");
+        const adopt = engine === "codex" ? adoptCodexRegistryHosts : adoptClaudeRegistryHosts;
+        let calls = 0;
+        await adopt(registry, () => ({} as never), { NODE_ENV: "test", LLV_STRUCTURED_HOSTS: "1" },
+          () => true, undefined, {
+            admit: () => null, onFailure: () => {},
+            adoptHost: async () => {
+              calls++;
+              if (boundary === "exec") beforeStructuredSetupExec();
+              throw new Error("adoption interrupted");
+            },
+          });
+        expect(calls).toBe(1);
+        const entry = registry.hostEntry(key)!;
+        expect(entry.claimOwner).toBeNull();
+        if (boundary === "survivor") registry.upsert({ ...entry, structuredTerminationSurvivors: [captureProcessIdentity(process.pid)] });
+      }
+      for (let pass = 0; pass < 3; pass++) await reconcileWorkerHosts(reopen());
+      if (boundary === "exec" || boundary === "survivor") {
+        expect((await nextLane()).hold?.running).toBe(1);
+        expect(activeWorkers()[0]?.grant_id).toBe(reserved!);
+      } else {
+        expect((await nextLane()).grant?.before).toBe(0);
+        expect(await releaseWorker(reserved!, "verified-exit")).toBeFalse();
+      }
+    });
+  }
+}
+
+for (const outcome of ["refusal", "rollback during creation", "borrowed", "unknown", "cleanup", "cleanup pending"]) {
+  test(`migration rollback across restart protects the exact worker after ${outcome}`, async () => {
+    const { CodexForkOutcomeUnknownError } = await import("@/lib/accounts/migration/provider");
+    const source = path.join(directory, "source.jsonl");
+    const at = "2026-07-10T12:00:00.000Z";
+    registry.reconcileConversations([{ engine: "codex", path: source, accountId: "source",
+      launchProfile: emptyLaunchProfile({ cwd: directory, project, role: "worker", title: "Switch worker" }),
+      observedAt: at, turn: { state: "idle", source: "empty", terminalAt: null } }]);
+    const conversation = registry.conversationForPath(source)!;
+    await releaseWorker(blocker, "verified-exit");
+    if (outcome === "borrowed") await recoverWorker(registry, conversation, null, "source-launch");
+    registry.requestConversationReseat(conversation.id, "destination");
+    let grant = "";
+    const failed = await advanceConversationMigration(conversation.id, registry, {
+      virtualSource: true,
+      async create(input) {
+        grant = activeWorkers()[0]!.grant_id;
+        if (outcome === "rollback during creation") registry.rollbackConversationMigration(conversation.id);
+        if (outcome === "unknown") throw new CodexForkOutcomeUnknownError();
+        if (!outcome.startsWith("cleanup")) throw new Error("refused before host setup");
+        return { operationId: input.operationId, nativeId: "successor", path: path.join(directory, "successor.jsonl"),
+          historyHash: "sample", continuityPaths: [], host: { kind: "codex-app-server", identity: "successor", epoch: 1, verifiedAt: at } };
+      },
+      async verify() { throw new Error("verification refused"); },
+      async cleanup() { if (outcome === "cleanup pending") throw new Error("unconfirmed cleanup"); },
+    });
+    expect(failed.migration?.phase).toBe(outcome === "rollback during creation" ? "rolled-back" : "failed-recoverable");
+    expect(grant).toBeTruthy();
+    if (outcome !== "rollback during creation") expect(registry.rollbackConversationMigration(conversation.id).migration?.phase).toBe("rolled-back");
+    for (let pass = 0; pass < 3; pass++) await reconcileWorkerHosts(reopen());
+    if (outcome === "refusal" || outcome === "rollback during creation" || outcome === "cleanup") {
+      expect(reopen().conversation(conversation.id)?.migration?.retiredWorkerGrant).toBe(grant);
+      expect((await nextLane()).grant?.before).toBe(0);
+      expect(await releaseWorker(grant, "verified-exit")).toBeFalse();
+    } else {
+      expect((await nextLane()).hold?.running).toBe(1);
+      expect(activeWorkers()[0]?.grant_id).toBe(grant);
+    }
+  });
+}
