@@ -35,6 +35,8 @@ test.each(["viewer", "runtime"])("a waiting send wakes once after the %s process
     } });
     const operationId = "window-waiter";
     await client.command({ kind: "send", conversationId, operationId, idempotencyKey: operationId, policy: "queue", text: "waiting" });
+    const follower = "window-follower";
+    await client.command({ kind: "send", conversationId, operationId: follower, idempotencyKey: follower, policy: "queue", text: "later" });
     let viewer = await open("viewer");
     const read = async () => (await client.operationStatus(operationId))?.receipt;
     const queued = await read();
@@ -47,6 +49,13 @@ test.each(["viewer", "runtime"])("a waiting send wakes once after the %s process
       await open("runtime");
     }
     expect(await read()).toEqual(queued);
+    expect((await client.operationStatus(follower))?.receipt).toMatchObject({
+      status: "queued", reason: "input-window-full", revision: 2,
+    });
+    const fenced = await client.transitionOperation(follower, "failed", { reason: "recipient gone" },
+      { requirePristineAdmission: true, fromStatuses: ["queued"] });
+    expect(fenced.receipt.status).toBe("failed");
+    await expect(client.transitionOperation(follower, "delivering")).rejects.toThrow();
     viewer.send("free");
     for (let i = 0; i < 200 && (await read())?.status !== "delivered"; i++) await Bun.sleep(10);
     expect(await read()).toMatchObject({ status: "delivered", turnId: "running" });

@@ -346,6 +346,18 @@ export interface RuntimeOperationReceipt {
 }
 export type RuntimeReceipt = RuntimeOperationReceipt;
 
+/** A window annotation can be the sole transition since admission. A claim
+ * followed by any requeue costs at least two revisions, even if it carries
+ * the same wait reason. Keep older ambiguous receipts fenced. */
+export function pristineJournalAdmission(receipt: {
+  kind?: string; status: string; revision?: number; reason?: string | null; deliveryUnverified?: boolean;
+} | null | undefined): boolean {
+  if (!receipt || receipt.deliveryUnverified === true || receipt.reason === "delivery-auto-retry") return false;
+  if (receipt.revision === 1) return receipt.status === "pending" || receipt.status === "queued";
+  return receipt.revision === 2 && receipt.kind === "send" && receipt.status === "queued"
+    && receipt.reason === "input-window-full" && receipt.deliveryUnverified === false;
+}
+
 /** `interrupt-then-turn-started`: the running turn was interrupted and this
     message started the next one (docs/design/copilot-engine.md 3.4). */
 export type RuntimeDeliveryMode = "interrupt-then-turn-started";
@@ -370,8 +382,8 @@ export interface RuntimeTransitionOptions {
   retirementClaim?: RuntimeRetirementClaim;
   /** Compare-and-set fence evaluated inside the journal write transaction. */
   fromStatuses?: readonly RuntimeReceiptStatus[];
-  /** A dead-host failure is safe only while the original admission is still
-      untouched. Checked atomically against the journal receipt revision. */
+  /** A dead-host failure is safe only while the admission remains unclaimed.
+      Checked atomically against the journal receipt revision. */
   requirePristineAdmission?: boolean;
   /** A pristine recipient-expiry fence is refused when its admitted inject
       writer has been replaced. Checked with the receipt CAS in the journal. */

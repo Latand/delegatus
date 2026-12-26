@@ -24,7 +24,7 @@ import { parseMessageOrigin, type MessageOrigin } from "./messageOrigin";
 import { SEAT_QUOTA_RECOVERY_ROLE } from "./recoveryNotices";
 import { CHECKOUT_MERGER_OPERATION_PREFIX } from "./checkoutMergerRecovery";
 import type { RuntimeKillTarget, RuntimeRetirementClaim, RuntimeTransitionOptions, RuntimeInjectionBinding, RuntimeSendSettings, RuntimeTransitionDetails } from "./contracts";
-import { DELIVERY_REASON_LIMIT, INPUT_WINDOW_RECHECK_MS, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
+import { DELIVERY_REASON_LIMIT, INPUT_WINDOW_RECHECK_MS, pristineJournalAdmission, MODEL_CHANGE_AWAITS_CONTEXT } from "./contracts";
 import { captureProcessIdentity, processIdentityProvenDead, sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { evidenceAgrees, readEvidence, readEvidenceSync, readEvidenceWithin, readOptionalEvidence, type Evidence } from "./evidence";
 import type { CompactCapableHost, DeliveryAcceptanceObservation, DeliveryReceipt, DeliveryTimingMark, DeliveryTimingObserver, EngineHost, FirstDispatchEvidence, QueueEntry, RuntimeInjectOutcome, RuntimeSteerOutcome } from "./engineHost";
@@ -53,6 +53,7 @@ export interface StructuredDeliveryEffect {
 export type StructuredDeliveryTransition = "queued" | "delivering" | "applying" | "delivered" | "applied" | "answered" | "interrupted" | "failed" | "uncertain";
 
 interface StructuredOperationStatus {
+  kind?: string;
   retirementClaim?: RuntimeRetirementClaim | null;
   status: string;
   revision?: number;
@@ -467,12 +468,6 @@ function isReconfigureEffect(effect: DeliveryEffect): effect is StructuredReconf
 /** An account pick that has not started moving the conversation: it waits for the next engagement (#1846). */
 function isParkableSwitch(effect: DeliveryEffect, receipt: StructuredOperationStatus | null): boolean {
   return isReconfigureEffect(effect) && Boolean(effect.accountId) && receipt?.status !== "applying";
-}
-
-/** A receipt still at its admission revision: queued and never moved, so no
-    host was handed the operation. The first-dispatch evidence reads the same. */
-function neverDispatched(receipt: StructuredOperationStatus | null | undefined): boolean {
-  return receipt?.revision === 1 && (receipt.status === "queued" || receipt.status === "pending");
 }
 
 /** What engages a conversation: a message for its next turn. */
@@ -2454,7 +2449,7 @@ export class StructuredDeliveryQueue {
            (2026-10-07, run 3: ten minutes of neither moving). */
         const carriedSends = effect.accountId
           ? effects.filter((later) => (later.kind === "send" || later.kind === "steer")
-            && neverDispatched(durableStatuses.get(later.operationId))).map((later) => later.operationId)
+            && pristineJournalAdmission(durableStatuses.get(later.operationId))).map((later) => later.operationId)
           : [];
         const blocked = await this.drainReconfigure(effect, carriedSends);
         if (blocked) {
@@ -2502,7 +2497,7 @@ export class StructuredDeliveryQueue {
         const reason = `account switch failed: ${hold.reason}`;
         if (effect.kind === "native-queue") {
           if (!await this.executeNative(effect, reason, lane)) return true;
-        } else if (!neverDispatched(durableStatuses.get(effect.operationId))) {
+        } else if (!pristineJournalAdmission(durableStatuses.get(effect.operationId))) {
           // The receipt sweep reconciles an earlier actuation by its original
           // operation and fences it when the failed-switch admission window ends.
           const admission = durableStatuses.get(effect.operationId);
@@ -2987,7 +2982,7 @@ export class StructuredDeliveryQueue {
       const retainedDispatch = this.firstDispatches.get(effect.operationId);
       const firstDispatch: FirstDispatchEvidence | undefined = claim.readable && typeof claim.value === "string"
         && !!claim.value && claim.value !== UNKNOWN_HOST_CLAIM
-        && ((durable?.revision === 1 && (durable.status === "queued" || durable.status === "pending"))
+        && (pristineJournalAdmission(durable)
           || retainedDispatch?.writerClaim === claim.value)
         ? {operationId: effect.operationId, writerClaim: claim.value, firstDispatch: true}
         : undefined;
@@ -2996,7 +2991,7 @@ export class StructuredDeliveryQueue {
       const priorDeliveryUnverified = durable?.deliveryUnverified === true || durable?.reason === "delivery-auto-retry"
         // Older receipts may already have lost their retry reason. Only a
         // pristine admission or explicit retained evidence proves no prior send.
-        || (!!effect.roleMemoryRevision && durable?.deliveryUnverified !== false && durable?.revision !== 1);
+        || (!!effect.roleMemoryRevision && durable?.deliveryUnverified !== false && !pristineJournalAdmission(durable));
       if (this.port.bindDeliveryGeneration) {
         try {
           if (!await this.checking(lane, effect, "binding the host generation in the delivery record",
@@ -4151,7 +4146,7 @@ export class StructuredDeliveryQueue {
    * and that one may have arrived.
    */
   private async fenceSettled(operationId: string, durable: StructuredOperationStatus | null | undefined): Promise<void> {
-    if (neverDispatched(durable) && !durable?.presentationOperationId) {
+    if (pristineJournalAdmission(durable) && !durable?.presentationOperationId) {
       try {
         await this.transitionUnlessSettled(operationId, "failed", { reason: DELIVERY_NEVER_HANDED_OVER },
           { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });

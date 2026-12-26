@@ -2444,7 +2444,12 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const uuids = new Set(awaited.flatMap(([id]) => this.deliveries.find(state => state.entry.id === id)?.native?.inputUuid ?? []));
         const read = await readClaudeArrivals(this.eventTranscriptPath, uuids,
           Math.min(...awaited.map(([, pending]) => pending.queued!.since)), this.arrivalMark?.end);
-        for (const arrival of read.arrivals) this.acceptArrival(arrival);
+        for (const arrival of read.arrivals) {
+          // A busy writer fence proves nothing about this read. Keep the
+          // earlier offset so the same writer can retry without a new record.
+          if (!this.nativeCurrent()) return;
+          this.acceptArrival(arrival);
+        }
         // An input written during this read was not looked for in it.
         const known = new Set(awaited.map(([id]) => id));
         if (this.awaitedArrivals().every(([id]) => known.has(id))) this.arrivalMark = { end: read.end, version };
@@ -2460,7 +2465,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private acceptArrival(arrival: ClaudeArrival): void {
     const members = claudeArrivalMembers(this.deliveries, arrival, this.identity.sessionId);
-    if (!members || !this.nativeCurrent()) return;
+    if (!members) return;
     let released = false;
     for (const state of members) {
       const id = state.entry.id;
@@ -2471,9 +2476,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       const turnId = arrival.midTurn ? running ?? pending.queued.behind ?? id : members[0]!.entry.id;
       const receipt: DeliveryReceipt = { outcome: turnId === id ? state.disposition : "steered", turnId };
       state.nativeArrival = receipt;
-      if (arrival.midTurn && running && this.nativeAdmission) {
-        // Keep the entry in nativeOutstanding for terminal proof and duplicate
-        // detection. A plain stdout replay cannot free this slot.
+      // A merged opening prompt keeps its oldest member as the turn
+      // anchor. Its verified followers, like mid-turn reads, still belong
+      // to nativeOutstanding until the terminal result names them.
+      const joined = arrival.midTurn ? running !== null : turnId !== id && this.turnQueue.includes(turnId);
+      if (joined && this.nativeAdmission) {
         const position = this.turnQueue.indexOf(id);
         if (position >= 0) {
           this.turnQueue.splice(position, 1);

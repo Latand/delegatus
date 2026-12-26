@@ -39,6 +39,7 @@ import { runtimeHostClient, readRuntimeSession, type RuntimeHostClient, type Run
 import {
   RUNTIME_DELIVERY_DISCARDED_REASON,
   normalizeRuntimeDeliveryFailure,
+  pristineJournalAdmission,
   type RuntimeDeliveryMode,
   type RuntimeDeliveryFailure,
   type RuntimeOperationReceipt,
@@ -175,12 +176,6 @@ const DELIVERED_RECEIPT_STATUSES: ReadonlySet<RuntimeReceiptStatus> = new Set<Ru
   "delivered",
   "turn-started",
   "steered",
-]);
-
-/** Receipt statuses the journal will still act on. */
-const OPEN_RECEIPT_STATUSES: ReadonlySet<RuntimeReceiptStatus> = new Set<RuntimeReceiptStatus>([
-  "pending",
-  "queued",
 ]);
 
 export type SendReceiptState = "delivered" | "failed" | "in-flight";
@@ -646,11 +641,6 @@ async function fenceOperation(
     }
     throw error;
   }
-}
-
-function pristineJournalAdmission(receipt: RuntimeOperationReceipt): boolean {
-  return OPEN_RECEIPT_STATUSES.has(receipt.status) && receipt.revision === 1
-    && receipt.deliveryUnverified !== true && receipt.reason !== "delivery-auto-retry";
 }
 
 /**

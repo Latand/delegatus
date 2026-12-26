@@ -366,3 +366,75 @@ test("a full window lets a peer proceed and wakes on normal turn completion", as
   expect(f.wire).toHaveLength(4);
   expect(f.rows().at(-1)?.entry.id).toBe("blocked");
 }, 20_000);
+
+test.each(["restored", "replaced"])("a failed writer check leaves the read retryable with ownership %s", async owner => {
+  const f = await fullWindow(owner === "restored" ? 37 : 38);
+  f.admit("waiting");
+  await f.queue.drain();
+  let checks = 0;
+  f.host.setWriterFence(() => {
+    if (++checks === 1) throw new Error("writer check busy");
+    return owner === "restored";
+  });
+  f.write(removal(f.first.uuid, "fixture first"));
+  await f.until(() => checks >= 1);
+  f.write(assistant("continued work"));
+  if (owner === "replaced") {
+    expect(await settled(f.first.receipt)).toBe("waiting");
+    expect(f.host.inputWindowFull).toBe(true);
+    expect(f.receipt("waiting")?.status).toBe("queued");
+    expect(f.wire).toHaveLength(3);
+    return;
+  }
+  expect(await settled(f.first.receipt, 5000)).toEqual({ outcome: "steered", turnId: "running" });
+  await f.until(() => f.wire.length >= 4);
+  await f.queue.drain();
+  expect(f.wire).toHaveLength(4);
+  expect(f.rows().at(-1)?.entry.id).toBe("waiting");
+  await f.finish(f.host, ["running", "first", "second", "waiting"]);
+}, 15_000);
+
+test.each([{ merged: true }, { merged: false }])("an opening prompt frees only a proven follower (merged $merged)", async ({ merged }) => {
+  const f = await fullWindow(merged ? 39 : 40);
+  f.admit("third");
+  f.admit("fourth");
+  await f.queue.drain();
+  await f.finish(f.host, ["running"], false);
+  f.write(merged
+    ? userRecord(f.second.uuid, "fixture first\nfixture second", { mergedSendUuids: [f.first.uuid] })
+    : userRecord(f.first.uuid, "fixture first"));
+  expect(await settled(f.first.receipt, 5000)).toMatchObject({ turnId: "first" });
+  expect(await settled(f.second.receipt, merged ? 5000 : undefined)).toEqual(
+    merged ? { outcome: "steered", turnId: "first" } : "waiting");
+  await f.until(() => f.wire.length >= (merged ? 5 : 4));
+  await f.queue.drain();
+  expect(f.host.inputWindowFull).toBe(true);
+  expect(f.rows().slice(3).map(row => row.entry.id)).toEqual(merged ? ["third", "fourth"] : ["third"]);
+  if (!merged) {
+    expect(f.receipt("fourth")?.status).toBe("queued");
+    return;
+  }
+  await f.finish(f.host, ["first", "second", "third", "fourth"]);
+  await f.until(() => f.receipt("fourth")?.status === "delivered");
+  expect(f.rows().slice(1).every(row => row.nativeResult?.turnId === "first")).toBe(true);
+  expect(f.wire).toHaveLength(5);
+}, 20_000);
+
+test("the full window annotates the head and followers without claiming them", async () => {
+  const f = await fullWindow(41);
+  for (const id of ["head", "follower", "raced"]) f.admit(id);
+  await f.queue.drain();
+  expect(f.wire).toHaveLength(3);
+  const fence = (id: string) => f.journal.transitionOperation(id, "failed", { reason: "recipient gone" },
+    { fromStatuses: ["pending", "queued"], requirePristineAdmission: true });
+  for (const id of ["head", "follower", "raced"]) {
+    expect(f.receipt(id)).toMatchObject({ revision: 2, status: "queued", reason: "input-window-full" });
+  }
+  for (const id of ["head", "follower"]) {
+    expect(fence(id).receipt.status).toBe("failed");
+    expect(() => f.journal.transitionOperation(id, "delivering")).toThrow();
+  }
+  f.journal.transitionOperation("raced", "delivering");
+  f.journal.transitionOperation("raced", "queued", { reason: "input-window-full" });
+  expect(() => fence("raced")).toThrow("no longer a pristine admission");
+});
