@@ -1223,6 +1223,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       this.ledgerFailure = error;
       this.failWithoutLedger(error);
     },
+    paused => {
+      if (paused) this.child.stdout.pause();
+      else if (!this.stdoutPaused && !this.heldStdoutPaused) this.child.stdout.resume();
+    },
   );
   private readonly projectLedgerEvent = createEngineHostLedgerProjection();
   private readonly turnSilence: TurnSilence;
@@ -3116,7 +3120,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private publishEvent(event: RuntimeEvent, persisted: RuntimeEvent): void {
-    this.eventSync.appended();
+    this.eventSync.appended(persisted.seq);
     this.cursor = persisted.seq;
     this.observeStartupWrite(persisted);
     if (event.kind === "turn-ended") this.durableWindowTurns.delete(event.turnId);
@@ -3232,7 +3236,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (Buffer.byteLength(this.stdoutBuffer) > MAX_LINE_BYTES) this.fail(new Error("Claude emitted an oversized JSONL frame"));
     if (this.stdoutPaused && !this.dead && !this.released) {
       this.stdoutPaused = false;
-      this.child.stdout.resume();
+      if (!this.eventSync.inputPaused) this.child.stdout.resume();
     }
   }
 
@@ -3920,7 +3924,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private resumeHeldStdout(): void {
     if (!this.heldStdoutPaused || this.dead || this.released || this.releasing) return;
     this.heldStdoutPaused = false;
-    this.child.stdout.resume();
+    if (!this.eventSync.inputPaused) this.child.stdout.resume();
     this.acceptStdout("");
   }
 

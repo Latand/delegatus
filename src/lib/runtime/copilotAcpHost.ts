@@ -320,6 +320,7 @@ export class CopilotAcpHost implements EngineHost {
       this.ledgerFailed = true;
       this.fail(error);
     },
+    paused => paused ? this.child.stdout.pause() : this.child.stdout.resume(),
   );
   private readonly turnSilence: TurnSilence;
   private readonly readImage: (ref: StructuredImageRef) => Buffer;
@@ -935,7 +936,7 @@ export class CopilotAcpHost implements EngineHost {
       this.fail(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return;
     }
-    this.eventSync.appended();
+    this.eventSync.appended(nextCursor);
     this.eventWindowRevision += 1;
     this.eventWindow.append(sequenced);
     for (const subscriber of this.subscribers) {

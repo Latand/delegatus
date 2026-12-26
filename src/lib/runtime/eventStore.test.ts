@@ -1076,15 +1076,19 @@ test("streamed events flush on a fixed timer and a stalled sync cannot overlap o
     store.append("stream", idle(3));
     const sync = store.pendingSync("stream")!;
     jest.advanceTimersByTime(250);
-    await expect(sync).rejects.toThrow("start deadline");
+    let saved = false;
+    void sync.then(() => { saved = true; }, () => {});
     expect(calls).toHaveLength(1);
     calls[0]!(null);
-    expect(calls).toHaveLength(1);
-    await expect(store.pendingSync("stream")!).rejects.toThrow("start deadline");
+    expect(calls).toHaveLength(2);
+    expect(saved).toBeFalse();
+    calls[1]!(null);
+    await sync;
+    expect(saved).toBeTrue();
     store.append("other", idle(1));
     jest.advanceTimersByTime(30_000);
     await expect(store.pendingSync("other")!).rejects.toThrow("timed out");
-    calls[1]!(null);
+    calls[2]!(null);
     await expect(store.pendingSync("other")!).rejects.toThrow("timed out");
   } finally {
     jest.useRealTimers();
@@ -1109,3 +1113,50 @@ test("a replacement cannot receive sync credit for a displaced pending file", as
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+test("continuous input submits text within budget without a timer tick", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-burst-"));
+  const store = new FileRuntimeEventStore(directory);
+  let now = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => now);
+  const started: number[] = [];
+  const submit = fs.fsync.bind(fs);
+  const sync = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+    started.push(now);
+    submit(fd, done);
+  }) as typeof fs.fsync);
+  try {
+    for (let seq = 1; seq <= 301; seq++, now++) store.append("stream", { kind: "delta", seq, turnId: "turn", text: "a" });
+    store.append("stream", idle(302));
+    expect(started[0]).toBeLessThanOrEqual(250);
+  } finally {
+    clock.mockRestore();
+    sync.mockRestore();
+    await store.pendingSync("stream");
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+for (const queued of [true, false]) test.each(["replace", "unlink", "truncate"])(
+  `refuses %s of a ${queued ? "queued" : "submitted"} prefix without a later append`, async damage => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "event-prefix-"));
+    const store = new FileRuntimeEventStore(directory);
+    const file = store.ledgerPath("stream");
+    const calls: Array<() => void> = [];
+    const sync = spyOn(fs, "fsync").mockImplementation(((_fd, done) => { calls.push(() => done(null)); }) as typeof fs.fsync);
+    try {
+      store.append("stream", idle(1));
+      if (queued) store.append("stream", idle(2));
+      const pending = store.pendingSync("stream")!;
+      if (damage === "replace") {
+        fs.renameSync(file, file + ".old");
+        fs.copyFileSync(file + ".old", file);
+      } else if (damage === "unlink") fs.unlinkSync(file);
+      else fs.truncateSync(file, fs.statSync(file).size - 1);
+      while (calls.length) calls.shift()!();
+      await expect(pending).rejects.toThrow();
+    } finally {
+      sync.mockRestore();
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });

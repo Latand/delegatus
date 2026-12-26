@@ -21,19 +21,26 @@ under the registry operation lock. Each uses the same JSONL prefix on adoption.
 
 1. Write the complete line or pinned batch on the calling thread. Readers see
    the new prefix immediately, including after a process crash.
-2. Submit callback-based `fs.fsync` on the open file descriptor. The first
-   evidence record starts immediately. Ordinary text and usage can share a
-   100 ms timer. Further writes during a sync share one successor, starting
-   when the callback runs. Only bytes already written at submission get credit.
-3. Enforce a 250 ms queue deadline from the first waiting write. A stalled
-   predecessor prevents safe submission. Reject the waiting group at the
-   deadline. An in-flight operation gets 30 seconds before failure and keeps
-   its descriptor until the kernel returns. A late callback cannot restore
-   the writer's authority. Each process owns its in-flight descriptors.
-4. Capture the promise for each state snapshot or event sequence. The
-   single writer can keep parsing frames. Failed syncs reject waiters, stop
-   the host and prevent a successful release. Each adopting host writes and
-   syncs session status before returning, covering any surviving cached bytes.
+2. Submit callback-based `fs.fsync` on the open descriptor. Evidence
+   starts immediately. Ordinary text and usage share a 100 ms budget.
+   Both the timer and the monotonic clock on append enforce that budget
+   during continuous input.
+3. Queue one successor immediately behind a busy descriptor. It starts
+   from the completion callback without another batching delay. Only the
+   kernel wait and callback scheduling can extend the start past the budget.
+   Pause input after 100 ms behind a predecessor or 64 material changes in
+   one batch. Resume after the backlog drains. A 30 second timeout rejects
+   both batches and retains the active descriptor until the kernel returns.
+4. Before granting credit, check that the descriptor and path still have
+   the submitted device, inode and at least the submitted length. Later
+   appends need their own sync. Collapse adjacent cursor updates in a
+   batch and publish material changes in order.
+5. On failure, reject receipts, streams and release. A confirmed child exit
+   can still release the registry claim under its writer epoch, retaining
+   the last synced cursor. A late completion cannot restore authority.
+   Each adopting host syncs session status before returning, covering
+   surviving cached bytes. A callback dispatch record fences retries. Only
+   a transport write followed by resolution confirms a live answer.
 
 A Claude terminal inferred from a matching native transcript can commit to
 agent state before the live broker writes its matching end. The transcript

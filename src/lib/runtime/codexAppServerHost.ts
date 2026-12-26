@@ -143,7 +143,6 @@ type PendingRpc = {
 type Subscriber = RuntimeEventSubscriber;
 type TurnBoundary = Extract<RuntimeEvent, { kind: "turn-started" | "turn-ended" }>;
 type PendingAnswer = {
-  sent: boolean;
   promise: Promise<void>;
   resolve(): void;
   reject(error: Error): void;
@@ -186,6 +185,8 @@ type PendingAttention = {
   origin: "current" | "restored";
   isBlocking?: boolean;
   answer?: PendingAnswer;
+  // The waiter can expire independently of the transport write.
+  sent?: boolean;
   params: JsonObject;
   receipt?: CodexRequestReceipt;
 };
@@ -1329,6 +1330,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.ledgerFailed = true;
       this.failWithoutLedger(error);
     },
+    paused => paused ? this.child.stdout.pause() : this.child.stdout.resume(),
   );
   private readonly projectLedgerEvent = createEngineHostLedgerProjection();
   private readonly turnSilence: TurnSilence;
@@ -3619,7 +3621,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       settle.reject(new StructuredAnswerError("attention answer timed out; outcome is uncertain and the answer will not be redelivered", "uncertain"));
     }, this.requestTimeoutMs);
     void promise.catch(() => {});
-    attention.answer = { ...settle, promise, timer, sent: false };
+    attention.answer = { ...settle, promise, timer };
     try {
       if (!attention.receipt) throw new Error("Codex callback has no durable identity");
       attention.receipt = { ...attention.receipt, dispatch: { digest, at: new Date().toISOString(),
@@ -3629,7 +3631,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (sync) await sync;
       if (attention.answer?.promise !== promise || this.attentions.get(attentionRef) !== attention) return promise;
       if (this.ledgerFailed || this.dead || this.released || this.releasing || !this.writerFenceAllowsActuation()) throw new Error("Codex answer dispatch could not be recorded under the current owner");
-      attention.answer.sent = true;
+      attention.sent = true;
       this.write({ jsonrpc: "2.0", id: attention.rpcId, result });
     } catch (error) {
       clearTimeout(timer);
@@ -4176,7 +4178,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       this.failWithoutLedger(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return;
     }
-    this.eventSync.appended();
+    this.eventSync.appended(nextCursor);
     if (source === "live" && (sequenced.kind === "item" || sequenced.kind === "delta") && sequenced.codexSilence) {
       this.turnSilence.observe(sequenced);
     }
@@ -5083,6 +5085,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       await this.eventSync.through();
       if (!connected() || this.attentions.get(attentionId) !== attention || attention.receipt.serverResolution) return;
       this.openingAuthority?.();
+      attention.sent = true;
       this.write({ jsonrpc: "2.0", id, result });
       this.settleGateCheck(attentionId, attention);
     };
@@ -5308,7 +5311,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       const answer = resolved[1].answer;
       const previous = resolved[1].receipt;
       // A server-side cancellation can arrive during the dispatch sync.
-      const resolution = previous?.dispatch && answer?.sent !== false ? "answered" : "server-resolved";
+      const resolution = previous?.dispatch && resolved[1].sent ? "answered" : "server-resolved";
       const receipt: CodexRequestReceipt | undefined = previous ? { ...previous, serverResolution: { at: receivedAt ?? new Date().toISOString(), outcome: resolution } } : undefined;
       this.deleteAttention(resolved[0]);
       this.emit({ kind: "attention-resolved", id: resolved[0], resolution, ...(receipt ? { codexReceipt: receipt } : {}) });
@@ -5320,7 +5323,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       if (answer) {
         clearTimeout(answer.timer);
         void this.eventSync.acknowledge(undefined).then(() => {
-          if (answer.sent) answer.resolve();
+          if (resolution === "answered") answer.resolve();
           else answer.reject(new Error("Codex request was resolved before dispatch"));
         }, answer.reject);
       }

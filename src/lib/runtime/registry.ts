@@ -599,9 +599,9 @@ async function bindStructuredHostPersistence(
       });
   };
   const stop = () => withoutOperationLease(() => enqueue(async () => {
-    if (stopped) return;
     const sync = host.pendingEventSync?.();
     if (sync) await sync;
+    if (stopped) return;
     /* The held terminal write releases the claim once the tree is gone. */
     if (heldTerminal !== null) {
       stopped = true;

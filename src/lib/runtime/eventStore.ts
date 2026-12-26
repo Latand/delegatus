@@ -236,13 +236,13 @@ function validEvent(value: unknown): value is RuntimeEvent {
 // A journal producer cursor can advance even on a delta. Group text and
 // usage snapshots for up to 100 ms. Evidence brings the group forward.
 const STREAM_SYNC_MS = 100;
-const MAX_SYNC_START_MS = 250;
 const SYNC_TIMEOUT_MS = 30_000;
 
 type SyncBatch = PromiseWithResolvers<void> & {
   fd: number;
   file: LedgerIdentity;
   first: number;
+  due: number;
   timer?: ReturnType<typeof setTimeout>;
   complete?: boolean;
   failed?: boolean;
@@ -279,6 +279,19 @@ function startSync(filename: string, queue: LedgerSync): void {
   batch.timer = setTimeout(() => fail(new Error("runtime event ledger sync timed out")), SYNC_TIMEOUT_MS);
   const finish = (error: unknown) => {
     clearTimeout(batch.timer);
+    if (!error && !batch.failed) {
+      try {
+        // Appends may extend the submitted prefix. A shorter or displaced
+        // ledger cannot back a cursor even when the descriptor synced.
+        const current = fs.fstatSync(batch.fd);
+        const onPath = fs.statSync(filename);
+        const { dev, ino, size } = batch.file;
+        if (current.dev !== dev || current.ino !== ino || current.size < size
+          || onPath.dev !== dev || onPath.ino !== ino || onPath.size < size) {
+          throw new Error("runtime event ledger changed during sync");
+        }
+      } catch (cause) { error = cause; }
+    }
     try { fs.closeSync(batch.fd); } catch (closeError) { error ??= closeError; }
     if (error) fail(error);
     else if (!batch.failed) {
@@ -306,19 +319,18 @@ function scheduleSync(filename: string, fd: number, file: LedgerIdentity, first:
     prior.file = file;
     prior.first = Math.min(first, prior.first);
   } else {
-    const batch: SyncBatch = { ...Promise.withResolvers<void>(), fd, file, first };
+    const batch: SyncBatch = { ...Promise.withResolvers<void>(), fd, file, first, due: performance.now() + STREAM_SYNC_MS };
     queue.pending = batch;
     // The writer also observes this rejection through pendingSync.
     void batch.promise.catch(error => console.error("[runtime event ledger] sync failed", error));
-    if (queue.active) {
-      // No overlap, even on a stuck disk. Refuse a late acknowledgement.
-      batch.timer = setTimeout(() => {
-        refusePending(queue, new Error("runtime event ledger sync start deadline exceeded"));
-      }, MAX_SYNC_START_MS);
-    } else if (!urgent) batch.timer = setTimeout(() => startSync(filename, queue), STREAM_SYNC_MS);
+    // A busy descriptor already has its successor queued. Its completion
+    // starts that successor immediately, even after a slow successful sync.
+    if (!queue.active && !urgent) batch.timer = setTimeout(() => startSync(filename, queue), STREAM_SYNC_MS);
   }
   const batch = queue.pending!;
-  if (urgent) startSync(filename, queue);
+  if (queue.active?.failed) refusePending(queue, new Error("runtime event ledger sync timed out"));
+  // A continuous reduction can keep the timer from running.
+  else if (urgent || performance.now() >= batch.due) startSync(filename, queue);
   return batch;
 }
 

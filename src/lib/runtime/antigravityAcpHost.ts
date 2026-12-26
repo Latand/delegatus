@@ -982,6 +982,7 @@ export class AntigravityAcpHost implements EngineHost {
       this.ledgerFailed = true;
       this.fail(error);
     },
+    paused => paused ? this.child.stdout.pause() : this.child.stdout.resume(),
   );
   private readonly turnSilence: TurnSilence;
   private readonly readImage: (ref: StructuredImageRef) => Buffer;
@@ -2381,7 +2382,7 @@ export class AntigravityAcpHost implements EngineHost {
       this.fail(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return false;
     }
-    this.eventSync.appended();
+    this.eventSync.appended(nextCursor);
     if (!this.ledgerReconciliationPending) {
       const afterFp = this.currentLedgerFingerprint();
       if (this.deliveryIndex && this.deliveryIndexHealthy) {
