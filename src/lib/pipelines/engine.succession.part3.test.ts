@@ -1,4 +1,5 @@
-import { expect, test, spawnSync, fs, path, AccountAuthenticationRequiredError, selectProjectAccount, IDLE_TURN_QUIET_MS, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision, durableStageTurnEvidence, patchPipeline, ORIGIN_MAIN_SHA, entry, harness, create, withRuntimeSnapshot, PASS_TEXT, pinStageHead, runningStructuredStage, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, providerQuotaRecord, stampPipelinePrompt, BUDGET_STAGES, movingHeadHarness, continueReview, movingHead, driveLegacyTerminalRecheck, stagedRecoveryHarness, recoveryReport, expectProviderParkAt, providerRecoveryHarness } from "./engine.fixture";
+import { STAGED_RECOVERY_PREFIX } from "@/lib/runtime/stagedRecovery";
+import { expect, test, spawnSync, fs, path, AccountAuthenticationRequiredError, selectProjectAccount, IDLE_TURN_QUIET_MS, defaultPipelinePorts, tickPipelines, AgentRegistry, setAgentRegistryForTests, loadPipelines, savePipelines, pipelineIdentity, pipelineRevision, durableStageTurnEvidence, patchPipeline, ORIGIN_MAIN_SHA, entry, harness, create, withRuntimeSnapshot, PASS_TEXT, runningStructuredStage, LIMITED_ACCOUNT, SPARE_ACCOUNT, stageTranscript, readFixtures, providerQuotaRecord, stampPipelinePrompt, BUDGET_STAGES, movingHeadHarness, continueReview, movingHead, driveLegacyTerminalRecheck, recoveryReport, expectProviderParkAt, providerRecoveryHarness } from "./engine.fixture";
 import type { PipelinePorts } from "./engine.fixture";
 
 test.each(["en", "uk"] as const)("a parked provider retry names its automatic resume time in %s", async (locale) => {
@@ -159,19 +160,29 @@ test("unknown usage reset probes at 30 minutes and parks at six hours with its c
 
 
 test("a staged unpublished report bypasses the recovery probe and follows the pass edge", async () => {
-  const f = await stagedRecoveryHarness();
-  await tickPipelines([], f.h.ports);
+  const h = harness();
+  await runningStructuredStage(h);
   const pipeline = loadPipelines()[0]!;
   const attempt = pipeline.runs[0]!.attempts[0]!;
-  attempt.report = recoveryReport(f.h.ports.now());
+  attempt.state = "spawning";
+  attempt.agentPath = null;
+  attempt.sessionId = null;
+  attempt.report = recoveryReport(h.ports.now());
   savePipelines([pipeline]);
-  f.h.ports.conversationAgentActive = async () => false;
-  pinStageHead(f.h);
-  f.advance(3 * 60_000);
-  const probes = f.lookups.length;
-  await tickPipelines([], f.h.ports);
-  expect(f.attempt().state).toBe("passed");
-  expect(f.lookups).toHaveLength(probes);
+  h.ports.pathForConversation = () => null;
+  h.setConversationActive(false);
+  const startedAt = Date.parse(attempt.report.at) - 180_000;
+  h.ports.spawnReceipt = launchId => ({
+    launchId, conversationId: attempt.conversationId!, sessionId: null, paneId: null, transcript: null,
+    state: "path-pending", staged: true, stagedTranscript: "/codex/stage-1.jsonl",
+    error: STAGED_RECOVERY_PREFIX + JSON.stringify({ phase: "unpublished", startedAt, nextTryAt: startedAt, checks: 1, reason: "timeout" }),
+  });
+  let probes = 0;
+  h.ports.recoverStagedLaunch = async () => { probes++; };
+  h.ports.originalLaunchOperations = async () => { probes++; return "unknown"; };
+  await tickPipelines([], h.ports);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("passed");
+  expect(probes).toBe(0);
 });
 
 

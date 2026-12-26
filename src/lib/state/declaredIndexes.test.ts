@@ -39,6 +39,7 @@ test("state reopens with every declared index and preserves all table data", () 
     try {
       fixture.exec("INSERT INTO pipeline_tick_work(row_key,row_order,generation,dirty,due_at,attempt_cursor) VALUES ('fixture',4,9,0,424242,7)");
       fixture.exec("UPDATE pipeline_tick_cursor SET row_order=4,row_key='fixture'");
+      fixture.exec("INSERT INTO pipeline_report_wait(row_key,conversation,report_seq,due_at) VALUES ('fixture','conversation_fixture',3,424242)");
       fixture.exec("INSERT INTO pipeline_ref_inputs VALUES ('pipelines','fixture','{}')");
       fixture.exec("INSERT INTO pipeline_attempt_refs VALUES ('fixture',1,'build',1,0,0,0,1,1)");
       fixture.exec("INSERT INTO pipeline_owner_refs VALUES ('pipelines','fixture','conversation','conversation_fixture',1)");
@@ -377,6 +378,7 @@ test("every persistent index declaration has a reopen fixture", () => {
   const covered = [
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts",
     "lib/state/pipelineControllerSchedule.ts", "lib/state/pipelineControllerReferences.ts", "lib/state/historyProjection.ts",
+    "lib/state/pipelineReportSchedule.ts",
     "lib/state/pipelineEvidenceIndex.ts",
     "lib/agent/sqliteRegistryStore.ts", "lib/agent/registryArchive.ts", "lib/agent/registryArchiveRetirement.ts",
     "lib/activity/store.ts", "lib/activity/tokenStore.ts", "lib/team/store.ts",
