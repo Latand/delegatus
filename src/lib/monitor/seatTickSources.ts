@@ -2784,6 +2784,7 @@ async function childWork(
   if (migration) gaps.add(migration);
   const children: SeatTickChildInput[] = [];
   const ledgerWarnings = new Map<string, SeatTickSignalInput>();
+  const shown = new Set(state.itemsShown);
   /* Enumerated once per check and handed to every projection (#1783): the
      roots decide whether a child's transcript is one this Viewer can read. */
   const roots = transcriptRoots();
@@ -2919,11 +2920,13 @@ async function childWork(
     if (ledgerGap && !read.cursor.atEnd && read.outcomes.length >= OUTCOME_LIMIT) readablePageLimited = true;
     if (ledgerGap) {
       if (child.input.status === "unknown") children.push(child.input);
-      const id = `child-ledger:${child.input.conversationId}:${generation.id}`;
-      ledgerWarnings.set(id, {
+      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
+      const id = `child-ledger:${missing ? "missing:" : ""}${child.input.conversationId}:${generation.id}`;
+      const warning = {
         id, episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
         label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
-      });
+      };
+      if (!missing || !shown.has(seatTickSignalVersion(warning, seat))) ledgerWarnings.set(id, warning);
     } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its

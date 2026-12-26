@@ -2779,6 +2779,35 @@ test("a settled child with an unknown registry turn clears the gap and stays ack
   expect(new SeatTickAccounting(first.state.accounting!.filename, fixture.project).ready(10)).toEqual([]);
 });
 
+test("a previous seat's missing child ledger is shown once across rotation and a new loss still appears", async () => {
+  const { seatTickStateForEpoch } = await import("./seatTickState");
+  const { seatTickWakePayload } = await import("./report");
+  const f = replayChildren("old-ledgers", ["first", "second"].map(title => ({ title, host: "dead", ledger: true })));
+  const first = await childGather(f);
+  const accounting = new SeatTickAccounting(first.state.accounting!.filename, f.project);
+  const removeLedger = (index: number) => fs.unlinkSync(statePath("structured-host-events", `${f.workers[index]!.generation}.jsonl`));
+  const successor = { seatConversationId: f.successorId, seatEpoch: 8 };
+  removeLedger(0);
+  const missing = await childGather(f, successor, seatTickStateForEpoch(first.state, 8));
+  const warning = missing.signals.find(row => row.label.includes("ledger-missing"))!;
+  expect(warning.label).toContain("first");
+  const decision = seatTickDecision(missing);
+  if (decision.verdict.kind !== "wake") throw new Error("expected a missing ledger warning");
+  const payload = seatTickWakePayload({ ...missing, ...decision.verdict, mandateCarriesContract: true });
+  expect(payload.text).toContain(warning.label);
+  const commit = seatTickWakeCommitPlan(decision.verdict, { fingerprint: missing.changeFingerprint, eventsThrough: 0,
+    terminalChildren: missing.children.flatMap(child => child.outcomeId ? [child.outcomeId] : []), frozenText: payload.text })!;
+  const wake = { clientMessageId: "old-ledger-warning", conversationId: f.successorId, seatEpoch: 8, operationId: null, commit };
+  expect(accounting.prepare(accounting.readState(), wake)).toBe(true);
+  expect(accounting.settle(wake.clientMessageId, seatTickWakeCommit(decision.state, commit, f.now), "landed")).toBe(true);
+  const reopened = new SeatTickAccounting(first.state.accounting!.filename, f.project).readState();
+  const again = await childGather(f, successor, reopened);
+  expect(again.signals).not.toContainEqual(warning);
+  removeLedger(1);
+  const rotated = await childGather(f, { ...successor, seatEpoch: 9 }, seatTickStateForEpoch(again.state, 9));
+  expect(rotated.signals.filter(row => row.label.includes("ledger-missing")).map(row => row.label)).toEqual([expect.stringContaining("second")]);
+});
+
 test("one unreadable child ledger is named once and healthy workers stay in the wake", async () => {
   const f = replayChildren("damaged-ledger", [
     { title: "worker with an unreadable ledger", host: "dead" },

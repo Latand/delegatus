@@ -1165,6 +1165,9 @@ export function seatTickDecision(input: SeatTickCheckInput): SeatTickDecision {
     const priorityCount = firstRoutine === -1 ? ordinary.length : firstRoutine;
     const held = heldAsks(ordinary, input.policy.itemsPerWake, decision.verdict.seatOwnedLanes)
       .slice(0, input.policy.itemsPerWake - priorityCount);
+    const cleaner = decision.verdict.reasons.some(reason => reason.kind === "disk-cleaner")
+      && ordinary.find(item => item.kind === "signal" && item.id.startsWith("disk-cleaner:"));
+    if (cleaner && priorityCount + held.length < input.policy.itemsPerWake) held.push(cleaner);
     const agendaVerdict = agendaWake(agenda, input.policy.itemsPerWake - priorityCount - held.length);
     const room = input.policy.itemsPerWake - priorityCount - held.length - agendaVerdict.items.length;
     const items = [...ordinary.slice(0, priorityCount), ...held, ...agendaVerdict.items,
@@ -1175,9 +1178,26 @@ export function seatTickDecision(input: SeatTickCheckInput): SeatTickDecision {
   }
   if ((decision.verdict.kind === "quiet" || decision.verdict.kind === "proactive")
     && seatTickWakeDue(input.state.lastWakeAt ?? input.seat.designatedAt ?? null, input.now, input.settings.wakeIntervalMs)) {
-    return { ...decision, cards, verdict: agendaWake(agenda, input.policy.itemsPerWake) };
+    const verdict = agendaWake(agenda, input.policy.itemsPerWake);
+    if (verdict.items.length < input.policy.itemsPerWake) verdict.items.push(...routineCleanerItems(input));
+    return { ...decision, cards, verdict };
   }
   return { ...decision, cards };
+}
+
+// Only add routine removals once another reason has earned a wake. A batch
+// shares one bullet and earns its individual receipts only if that bullet lands.
+function routineCleanerItems(input: SeatTickCheckInput): SeatTickItem[] {
+  // Keep the receipt list bounded even after a long outage. Further batches
+  // stay in the pending queue for later wakes.
+  const reports = input.signals.filter(signal => signal.actionable === false && signal.id.startsWith("disk-cleaner:")).slice(0, 100);
+  if (!reports.length) return [];
+  const [itemVersion, ...creditVersions] = reports.map(signal => seatTickSignalVersion(signal, input.seat));
+  const { id, label } = reports.length === 1 ? reports[0]! : {
+    id: "disk-cleaner:summary",
+    label: `Прибирання диска без помилок. Проходів із видаленнями: ${reports.length}. Звіти: disk-cleaner/reports.json.`,
+  };
+  return [{ kind: "signal", id, label, itemVersion, creditVersions }];
 }
 
 /** A task ask due its repeat: delivering its line earns the repeat stamp. */
@@ -1653,6 +1673,7 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
   const versionedReasons = new Set<SeatTickWakeReasonKind>(["unmerged-pr", "unstarted-task", "overdue-task", "own-lane-settled", "stalled", "stopped-lane", "interval", "permission-request", "worker-ask", "disk-pressure", "disk-cleaner", "release-settled", "release-blocked", "maintenance-settled"]);
   const cards: SeatTickCard[] = [];
   const reasons: SeatTickWakeReason[] = [];
+  const reasonItems = new Set<SeatTickItem>();
   let guardHeld = 0;
   for (const reason of candidates) {
     const pending = reason.kind === "overdue-task" || reason.kind === "unstarted-task"
@@ -1674,6 +1695,11 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
         detail: `Wakes for "${reason.kind}" stopped producing any board or pipeline change; the tick has stopped re-sending it until state moves`,
       });
       continue;
+    }
+    // The interval covers the entire page. Repeated asks already have a
+    // reservation in itemPage and must still take turns on crowded pages.
+    if (reason.kind !== "interval") {
+      for (const item of pending) if (!dueAskRepeat(item)) reasonItems.add(item);
     }
     if (reason.kind === "unmerged-pr") {
       const first = input.pullRequests.find(pr => `#${pr.number}` === pending[0]?.id)!;
@@ -1768,8 +1794,19 @@ function decide(input: SeatTickCheckInput): SeatTickDecision {
        page showed has left its queue, so the page cursor never excludes one. */
     if (catchUp && input.childrenCatchUpPending) gaps.push({ source: "children", gap: "ledger-pending",
       detail: "more finished-child outcomes remain queued than this check reached; none is acknowledged, and later wakes carry them" });
-    if (catchUp) offered = offered.filter(item => !catchUp.after || item.outcomeIds?.length || seatTickCatchUpItemCursor(item) > catchUp.after)
+    const routine = routineCleanerItems(input);
+    if (catchUp) offered = [...offered, ...routine].filter(item => !catchUp.after || item.outcomeIds?.length || seatTickCatchUpItemCursor(item) > catchUp.after)
       .sort((a, b) => seatTickCatchUpItemCursor(a) < seatTickCatchUpItemCursor(b) ? -1 : seatTickCatchUpItemCursor(a) > seatTickCatchUpItemCursor(b) ? 1 : 0);
+    else {
+      // Keep the relative order within both groups, including the dedicated
+      // deploy, child and event obligations that have no versioned reason.
+      const leads = (item: SeatTickItem) => reasonItems.has(item) || item.kind === "deploy" || item.kind === "event"
+        || !!item.outcomeIds?.length || (item.kind === "signal" && item.id.startsWith("prototype-answer:"));
+      const priority = offered.filter(leads);
+      const rest = offered.filter(item => !leads(item));
+      if (!priority.length && rest.length) priority.push(rest.shift()!);
+      offered = [...priority, ...routine, ...rest];
+    }
     const items = catchUp ? offered.map(item => ({ ...item, finalMessageFrom: undefined,
       label: `${item.occurredAt ?? "time unavailable"}: ${item.label.replace(/\s+/g, " ")}` }))
       : itemPage(offered, composed, seatOwnedLanes, input.policy.itemsPerWake);
@@ -2722,6 +2759,8 @@ function childrenShown(before: readonly string[], shown: readonly string[]): str
  * equal requests, and this projection has no durable request identity. */
 export function seatTickSignalVersion(signal: SeatTickSignalInput, recipient: Pick<SeatTickSeatInput, "conversationId" | "seatEpoch"> | null): string {
   const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  // A predecessor's lost ledger belongs to the project across seat rotations.
+  if (signal.id.startsWith("child-ledger:missing:")) return `${signal.id}@${hash(signal.episode)}`;
   return `${hash(["signal", signal.id])}@${hash([signal.episode ?? signal.label, recipient?.conversationId ?? null, recipient?.seatEpoch ?? null])}`;
 }
 
