@@ -7,7 +7,7 @@ import { ownFixtureTree, stopFixtureTree } from "@/lib/testing/fixtureProcess";
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import * as startupActivity from "@/lib/scanner/activity";
 import * as pipelineState from "@/lib/state/sqliteStateStore";
-import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost } from "./structuredDeliveryController";
+import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost, STARTUP_RECIPIENT_RENEW_INTERVAL_MS } from "./structuredDeliveryController";
 import { kickStructuredDeliveryQueue } from "./structuredDeliverySignal";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { adoptStructuredHostsAtStartup } from "./startup";
@@ -250,7 +250,12 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
   savePipelines([]);
   const { registry, conversation, sessionId, artifactPath } = structuredRestartFixture(directory,"codex","unhosted");
   const retryStartup = race === "dispatch-retry-pipeline";
-  if (retryStartup) savePipelines([recipientDispatchPipeline(conversation.id)]);
+  // The census never completes, so no later startup pass renews the proof.
+  const stalledStartup = race === "dispatch-stalled-pipeline";
+  const editsRecipientPipeline = retryStartup || stalledStartup;
+  if (editsRecipientPipeline) savePipelines([recipientDispatchPipeline(conversation.id)]);
+  // The delivery controller's clock; only the stalled case moves it.
+  let skew = 0;
   const key = { engine: "codex" as const, sessionId };
   const socketDirectory = path.join(directory,"socket"); fs.mkdirSync(socketDirectory,{mode:0o700});
   const socketPath = path.join(socketDirectory,"rpc.sock");
@@ -333,8 +338,8 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
     replacementSequence++;
     const entry=registry.startupHostSnapshot(key).entries[`codex:${sessionId}`]!;
     if (race.endsWith("-pipeline")) {
-      const pipeline = recipientDispatchPipeline(race === "dispatch-recipient-pipeline" || retryStartup ? conversation.id : undefined);
-      if (retryStartup) pipeline.spec = "updated task";
+      const pipeline = recipientDispatchPipeline(race === "dispatch-recipient-pipeline" || editsRecipientPipeline ? conversation.id : undefined);
+      if (editsRecipientPipeline) pipeline.spec = "updated task";
       savePipelines([pipeline]);
     }
     else if (race.endsWith("-seat")) seats=[activeSeat("recipient-wire", replacementSequence + 1, conversation.id, artifactPath)];
@@ -438,7 +443,7 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
   let startup: Promise<unknown> | undefined;
   try {
     await bindStructuredDeliveryQueue([],{registry,client,recover,deferStartupWork:true,
-      watchdogIntervalMs:0,settlementSweepMs:0,hostlessSettleIntervalMs:0});
+      watchdogIntervalMs:0,settlementSweepMs:0,hostlessSettleIntervalMs:0,now:() => Date.now() + skew});
     const boot = () => adoptStructuredHostsAtStartup({registry,client,orchestratorSeats:() => seats,
       refreshTranscriptState:async () => {},schedule:() => ({unref(){}}),adopt:async () => [],adoptClaude:async () => []})
       .then(() => {finished=true;});
@@ -477,6 +482,22 @@ export async function addressedRecipientSocket(kind: "unhosted" | "live" | "stam
       const operation = journal.operationResult("recipient-original")!;
       expect(operation.receipt.status).not.toBe("delivered");
       expect(operation.receipt.operationId).toBe("recipient-original");
+      if (stalledStartup) {
+        expect(operation.receipt.status).toBe("queued");
+        // The census stays blocked for the rest of the case. One renewal
+        // interval after the refusal the proof is read again from current
+        // state, and the original operation is handed over once.
+        skew += STARTUP_RECIPIENT_RENEW_INTERVAL_MS;
+        await kick();
+        await observe(sendReturned.promise, "renewing the refused proof while the census is stalled");
+        expect(journal.operationResult("recipient-original")?.receipt).toMatchObject({
+          status: "delivered", conversationId: conversation.id, idempotencyKey: "recipient-original",
+        });
+        await kick();
+        expect(finished).toBe(false);
+        expect(messages().map(row => row.payload.id)).toEqual(["recipient-original"]);
+        expect(spawns).toBe(0);
+      }
       if (race === "dispatch-refresh-seat" || retryStartup) {
         // A later pass may renew the proof for this same live recipient.
         expect(operation.receipt.status).toBe("queued");

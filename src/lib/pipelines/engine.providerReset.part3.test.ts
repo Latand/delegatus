@@ -6,9 +6,11 @@ import type { DurableQuotaObservation } from "./engine.fixture";
 // Keep case deadlines above that contention; the comparator still caps the file.
 setDefaultTimeout(30_000);
 
-for (const engine of ["claude", "codex"] as const) {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+for (const engine of ["codex"] as const) {
   test.each(["auth", "auth-window", "capacity"] as const)(`${engine} successor %s cut respects capacity bounds and source reset recovery`, async cause => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
+    const f = await providerRecoveryHarness(engine, "usage_limit_exceeded",
       "You've hit your session limit", 60 * 60_000);
     const unavailable: string[][] = [];
     f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT];
@@ -41,8 +43,8 @@ for (const engine of ["claude", "codex"] as const) {
     }
     f.h.setConversationActive(false);
     f.h.durableTurns.set(spare.agentPath!, { turn: "terminal", message: null, terminalProviderMessage: {
-      ts: f.now(), errorClass: cause !== "capacity" ? engine === "claude" ? "authentication_failed" : "unauthorized"
-        : engine === "claude" ? "overloaded" : "other",
+      ts: f.now(), errorClass: cause !== "capacity" ? "unauthorized"
+        : "other",
       text: cause !== "capacity" ? "OAuth session expired and could not be refreshed" : "Selected model is at capacity. Please try a different model.",
     } });
     await tickPipelines([], f.h.ports);
@@ -77,13 +79,15 @@ for (const engine of ["claude", "codex"] as const) {
 
 
 // A reset crossed after the cut opens one new account window in the chain.
-for (const engine of ["claude", "codex"] as const) {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+for (const engine of ["codex"] as const) {
   test.each([
     [15_000, 6 * 24 * 60 * 60_000],
     [2 * 60 * 60_000, 6 * 24 * 60 * 60_000],
     [15_000, -120_000],
   ])(`${engine} reset recovery chooses the source window (cut delay %i ms, spare reset %i ms)`, async (spareCutDelay, spareResetDelay) => {
-    const errorClass = engine === "claude" ? "rate_limit" : "usage_limit_exceeded";
+    const errorClass = "usage_limit_exceeded";
     const f = await providerRecoveryHarness(engine, errorClass, "You've hit your session limit", 60 * 60_000);
     const sourceResume = f.resetsAt! * 1_000 + 60_000;
     f.h.ports.claudeAccountReset = id => id === LIMITED_ACCOUNT ? f.resetsAt : null;
@@ -139,7 +143,7 @@ for (const engine of ["claude", "codex"] as const) {
 
   for (const pinned of [false, true]) {
     test.each(["pane", "host-death"] as const)(`${engine} source reset relaunches %s with pinned=${pinned} without capacity probes`, async path => {
-      const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
+      const f = await providerRecoveryHarness(engine, "usage_limit_exceeded",
         "You've hit your session limit", 120_000, pinned);
       f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT];
       f.h.ports.resolveProjectSpawn = (_engine, input) => {
@@ -234,8 +238,10 @@ test.each(["deferred", "unresolved"] as const)("parked quota retry bounds its %s
 }, 60_000);
 
 
-test.each(["claude", "codex"] as const)("an exhausted %s cut tries a stale allowed spare before parking", async (engine) => {
-  const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded",
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(["codex"] as const)("an exhausted %s cut tries a stale allowed spare before parking", async (engine) => {
+  const f = await providerRecoveryHarness(engine, "usage_limit_exceeded",
     "You've hit your session limit", 120_000);
   const lane = loadPipelines()[0]!;
   lane.runs[0]!.attempts[0]!.providerRecoveryBudget = { tries: 3, startedAt: f.h.ports.now() };

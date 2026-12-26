@@ -82,25 +82,22 @@ test("the hint bubble and the offline chip keep their text contrast", () => {
   expect(contrast(secondary, canvas)).toBeGreaterThanOrEqual(7.4);
 });
 
-test("a state colour is left alone: muted call, connecting mic, context Send", () => {
+test("a muted call keeps its own colour under the pointer", () => {
   for (const scope of RULES.split(/(?=^\/\* `data-theme="dark"` pins)/m)) {
     expect(scope).toContain('.vc-btn:not([data-on]):hover { color: var(--color-accent); }');
     expect(scope).not.toMatch(/\.vc-btn:hover\s*\{[^}]*color:/);
-    expect(scope).toContain('.composer-ghost:not([aria-pressed="true"]):not([data-mic-phase="starting"]) { color: var(--color-muted); }');
-    expect(scope).toContain('button[data-composer-send][data-composer-send-tone="info"] { --dc-send: var(--color-info); }');
   }
   expect(RULES.split(/(?=^\/\* `data-theme="dark"` pins)/m).length).toBe(2);
 });
 
-test("a Send or Stop that cannot act keeps its dim on hover and press, in both scopes", () => {
-  const scopes = RULES.split(/(?=^\/\* `data-theme="dark"` pins)/m);
-  expect(scopes.length).toBe(2);
-  for (const scope of scopes) {
-    const states = scope.split("\n").filter((line) => /composer-send/.test(line) && /:(?:hover|active):not\(:disabled\)/.test(line));
-    /* Six for Send and its phone visual, one for the phone Stop's press. */
-    expect(states.length).toBe(7);
-    for (const line of states) expect(line).toContain(':not([aria-disabled="true"])');
-  }
+/* The field's own rules (components/composer/field.css) read the same tokens. */
+const FIELD = fs.readFileSync(path.join(import.meta.dir, "../components/composer/field.css"), "utf8");
+
+test("a Send that cannot act keeps its dim under the pointer and the press, and Stop is never a second fill", () => {
+  const states = FIELD.split("\n").flatMap((line) => line.match(/\.fld-send:(?:hover|active)[^{]*/g) ?? []);
+  expect(states.length).toBeGreaterThanOrEqual(2);
+  for (const state of states) expect(state).toContain(':not(:disabled, [aria-disabled="true"])');
+  expect(FIELD).toMatch(/\.fld \.fld-stop \{[^}]*background: none;/);
 });
 
 /* The rest of the dark controls (the audit of 2026-10-16). */
@@ -224,20 +221,19 @@ const asSelector = (utility: string): string => `.${utility.replace(/[:/]/g, (ch
 test("no focus-visible or focus-within ring below 100 % alpha is left unmapped in either dark scope", () => {
   const rings = translucentFocusRings();
   expect(rings.size).toBeGreaterThan(10);
-  for (const utility of ["focus-visible:ring-danger/30", "focus-visible:ring-danger/50", "focus-visible:ring-warning/40", "focus-visible:ring-warning/50", "focus-within:ring-info/40"]) expect(rings.has(utility)).toBe(true);
+  for (const utility of ["focus-visible:ring-danger/30", "focus-visible:ring-danger/50", "focus-visible:ring-warning/40", "focus-visible:ring-warning/50"]) expect(rings.has(utility)).toBe(true);
   for (const scope of RULES.split(/(?=^\/\* `data-theme="dark"` pins)/m)) {
     for (const utility of rings) expect(scope).toContain(asSelector(utility));
   }
 });
 
-test("the danger, warning and info rings are drawn in their own colour, in both scopes", () => {
+test("the danger and warning rings are drawn in their own colour, in both scopes", () => {
   const scopes = RULES.split(/(?=^\/\* `data-theme="dark"` pins)/m);
   expect(scopes.length).toBe(2);
   for (const scope of scopes) {
     const lines = scope.replace(/^ +/gm, "");
     expect(lines).toMatch(/:is\(\.focus-visible\\:ring-danger\\\/30, \.focus-visible\\:ring-danger\\\/40, \.focus-visible\\:ring-danger\\\/50\):focus-visible \{ --tw-ring-color: var\(--color-danger\); \}/);
     expect(lines).toMatch(/:is\(\.focus-visible\\:ring-warning\\\/40, \.focus-visible\\:ring-warning\\\/50\):focus-visible \{ --tw-ring-color: var\(--color-warning\); \}/);
-    expect(lines).toMatch(/\.focus-within\\:ring-info\\\/40:focus-within \{ --tw-ring-color: var\(--color-info\); \}/);
   }
 });
 

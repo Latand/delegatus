@@ -15,7 +15,13 @@ const idleStopBinding = z.object({
   // The admission guard refused before runtime dispatch. Recovery can replace
   // this operation with a fresh idempotency key after refreshing idle proof.
   dispatchSkipped: z.boolean().optional(),
-  // Parked refusals must prove these processes exited even if the host row
+  // An empty journal permits only the original running refusal command.
+  recovery: z.object({
+    pipelineId: z.string().min(1), stageId: z.string().min(1), attempt: z.number().int().positive(),
+    turnTs: z.number().positive(), controlGeneration: z.string().min(1).nullable(),
+    launchId: z.string().min(1), sessionId: z.string().min(1), transcriptPath: z.string().min(1),
+  }).strict().optional(),
+  // Refusals must prove these processes exited even if the host row
   // is cleared or replaced after dispatch. Older bindings use registry proof.
   stopIdentities: z.array(z.object({ pid: z.number().int().positive(), startIdentity: z.string().nullable(),
     bootEpoch: z.string().nullable().optional() }).strict()).min(1).max(7).optional(),

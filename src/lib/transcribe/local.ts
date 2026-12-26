@@ -4,7 +4,7 @@ import path from "node:path";
 import { cacheEntryPath } from "@/lib/configDir";
 import { endLeasedHelper, spawnLeasedHelper } from "@/lib/helperLease";
 
-import { transcriptionLanguage, transcriptionResult } from "./languages";
+import { transcriptionLanguage, hasTranscript, transcriptionResult } from "./languages";
 
 import type { TranscribeResponse } from "./types";
 
@@ -78,7 +78,8 @@ export function localTranscribe(audioPath: string, language: string,
           reject(new Error(parsed.error));
           return;
         }
-        resolve(options.autoLanguage ? { text: typeof parsed.text === "string" ? parsed.text : "" }
+        if (!hasTranscript(parsed)) throw new Error("Invalid transcript");
+        resolve(options.autoLanguage ? { text: parsed.text }
           : transcriptionResult(parsed.text, [parsed.language], language));
       } catch {
         reject(new Error("local STT returned invalid output"));

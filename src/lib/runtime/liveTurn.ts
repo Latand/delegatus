@@ -1,4 +1,5 @@
 import { rasterImagePath } from "@/lib/imagePolicy";
+import { visualArgs } from "@/lib/visual/tool";
 
 export const LIVE_TURN_TEXT_LIMIT = 64 * 1024;
 export const LIVE_TURN_ITEM_LIMIT = 32;
@@ -70,6 +71,12 @@ export interface RuntimeLiveTurnItem {
   /** Tool activity row. Absent on prose rows and on snapshots written before
       tool projection existed, which therefore normalize to prose. */
   tool?: RuntimeLiveTurnTool;
+  /** The engine's own text part this prose row holds: a Claude message id
+      with its content-block index, a Codex agent-message item id. A row whose
+      deltas named a part is cut where the transcript cuts, so it is the unit
+      a visual component may be drawn in. Absent on a row an older host fed
+      without keys, which shows text until its transcript row replaces it. */
+  partKey?: string;
 }
 
 export interface RuntimeLiveTurn {
@@ -133,7 +140,28 @@ function contentText(value: unknown): string {
     .join("\n");
 }
 
-function itemIdentity(value: unknown): { itemId: string | null; text: string } | null {
+/** The text parts of a content array, one entry per part, as the transcript cuts them. */
+function contentParts(value: unknown): string[] {
+  if (typeof value === "string") return value ? [value] : [];
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((part) => {
+    const item = record(part);
+    const type = text(item?.type);
+    const body = item && (type === "text" || type === "input_text" || type === "output_text") ? text(item.text) : "";
+    return body ? [body] : [];
+  });
+}
+
+interface AssistantIdentity {
+  itemId: string | null;
+  text: string;
+  /** The message's id: the prefix of the part keys its streamed deltas carried. */
+  messageId: string | null;
+  /** The record's text parts, when it holds more than one. */
+  parts: string[];
+}
+
+function itemIdentity(value: unknown): AssistantIdentity | null {
   const item = record(value);
   if (!item) return null;
   const type = text(item.type);
@@ -144,9 +172,12 @@ function itemIdentity(value: unknown): { itemId: string | null; text: string } |
     || type === "assistant"
     || (type === "message" && role === "assistant");
   if (!assistant) return null;
+  const parts = text(item.text) ? [] : contentParts(item.content).length ? contentParts(item.content) : contentParts(message?.content);
   return {
     itemId: text(item.id) || text(item.uuid) || text(message?.id) || null,
     text: text(item.text) || contentText(item.content) || contentText(message?.content),
+    messageId: text(message?.id) || null,
+    parts: parts.length > 1 ? parts : [],
   };
 }
 
@@ -158,8 +189,12 @@ function itemIdentity(value: unknown): { itemId: string | null; text: string } |
  * Bounded argument projection: a flat record whose string values are clipped,
  * nested values are folded into clipped JSON strings, and the whole thing is
  * capped by key count and serialized size. Total: any input yields a record.
+ * A figure an agent shows is drawn from its arguments, so a call of `tool`
+ * that is one keeps them whole, up to that tool's own limit.
  */
-export function boundedToolArgs(value: unknown): Record<string, unknown> {
+export function boundedToolArgs(value: unknown, tool = ""): Record<string, unknown> {
+  const figure = visualArgs(tool, value);
+  if (figure) return figure;
   const source = record(value);
   if (!source) {
     if (value === undefined || value === null || value === "") return {};
@@ -391,7 +426,7 @@ function normalizedTool(value: unknown): RuntimeLiveTurnTool | null {
     name: clipChars(name || "tool", TOOL_NAME_LIMIT),
     engine: tool.engine === "codex" ? "codex" : "claude",
     status: tool.status === "ok" ? "ok" : tool.status === "err" ? "err" : tool.status === "unknown" ? "unknown" : "run",
-    args: boundedToolArgs(tool.args),
+    args: boundedToolArgs(tool.args, name),
     ...(tool.argsOmitted === true ? { argsOmitted: true } : {}),
   };
 }
@@ -421,6 +456,7 @@ function normalizedList(value: unknown): RuntimeLiveTurnItem[] {
             ? { omittedItems: Math.floor(item.omittedItems) }
             : {}),
           ...(tool ? { tool } : {}),
+          ...(!tool && typeof item.partKey === "string" && item.partKey ? { partKey: item.partKey } : {}),
         };
       });
 }
@@ -537,16 +573,46 @@ export function runtimeLiveTurnItems(value: RuntimeLiveTurn | null | undefined):
   return value ? normalizedItems(value) : [];
 }
 
+/**
+ * One streamed text fragment. `partKey` names the engine's text part it
+ * belongs to: a fragment is appended only to the streaming row of the same
+ * part and starts a new row otherwise, so the live pass cuts text where the
+ * transcript does. A fragment without a key (an older host during a release
+ * handover) joins the newest keyless streaming row, as before.
+ */
 export function appendRuntimeLiveTurnDelta(
   value: RuntimeLiveTurn | null | undefined,
   turnId: string,
   fragment: string,
   occurredAt: string | null = null,
+  partKey: string | null = null,
 ): RuntimeLiveTurn | null {
   if (!fragment) return value ?? null;
   const current = itemsForTurn(value, turnId, occurredAt);
   const latest = current.at(-1);
-  const items = latest?.phase === "streaming" && !latest.tool
+  if (partKey) {
+    /* The newest row of this part. It is usually the last row; a tail the
+       host's privacy projection held back can arrive after the next part
+       began, and still belongs to its own part. */
+    const at = current.findLastIndex((candidate) => !candidate.tool && candidate.partKey === partKey);
+    if (at >= 0) {
+      const existing = current[at]!;
+      /* The completed record is authoritative for a row that already settled. */
+      if (existing.phase !== "streaming") return value ?? null;
+      const items = current.slice();
+      items[at] = { ...existing, text: existing.text + fragment };
+      return bounded(turnId, items);
+    }
+    return bounded(turnId, [...current, {
+      itemId: null,
+      text: fragment,
+      phase: "streaming" as const,
+      startedAt: occurredAt,
+      completedAt: null,
+      partKey,
+    }]);
+  }
+  const items = latest?.phase === "streaming" && !latest.tool && !latest.partKey
     ? [...current.slice(0, -1), { ...latest, text: latest.text + fragment }]
     : [...current, {
       itemId: null,
@@ -558,19 +624,57 @@ export function appendRuntimeLiveTurnDelta(
   return bounded(turnId, items);
 }
 
-function projectAssistantText(
+const PART_ID = /:part:\d+$/;
+/** The transcript record a prose row's words are in: its own id, or the record it is one part of. */
+export const liveRecordId = (itemId: string): string => itemId.replace(PART_ID, "");
+
+/* A completed record with several text parts projects one row per part, in
+   order, where it used to join them with a newline: the transcript draws one
+   row per part, and a visual component lives inside one. Each part settles
+   the oldest row its message is still streaming, or adds its own. */
+function projectAssistantParts(
   current: RuntimeLiveTurnItem[],
-  identity: { itemId: string | null; text: string },
+  identity: AssistantIdentity,
   occurredAt: string | null,
 ): RuntimeLiveTurnItem[] {
-  const existingIndex = identity.itemId
+  let items = current;
+  identity.parts.forEach((part, index) => {
+    items = projectAssistantText(items, {
+      itemId: identity.itemId ? `${identity.itemId}:part:${index}` : null,
+      text: part,
+      messageId: identity.messageId,
+      parts: [],
+    }, occurredAt, `${identity.messageId ?? identity.itemId ?? "record"}:part:${index}`);
+  });
+  return items;
+}
+
+function projectAssistantText(
+  current: RuntimeLiveTurnItem[],
+  identity: AssistantIdentity,
+  occurredAt: string | null,
+  fallbackPartKey: string | null = null,
+): RuntimeLiveTurnItem[] {
+  if (identity.parts.length > 1) return projectAssistantParts(current, identity, occurredAt);
+  let existingIndex = identity.itemId
     ? current.findIndex((candidate) => !candidate.tool && candidate.itemId === identity.itemId)
     : -1;
+  /* A Codex agent message completes the row its deltas named by item id. A
+     Claude record carries no content-block index, and records arrive in block
+     order, so it settles the oldest row of its message still streaming. */
+  if (existingIndex < 0 && identity.itemId) {
+    existingIndex = current.findIndex((candidate) => !candidate.tool && candidate.phase === "streaming" && candidate.partKey === identity.itemId);
+  }
+  if (existingIndex < 0 && identity.messageId) {
+    const prefix = `${identity.messageId}:`;
+    existingIndex = current.findIndex((candidate) => !candidate.tool && candidate.phase === "streaming" && candidate.partKey?.startsWith(prefix) === true);
+  }
   if (existingIndex >= 0) {
     const existing = current[existingIndex]!;
     const items = current.slice();
     items[existingIndex] = {
       ...existing,
+      itemId: existing.itemId ?? identity.itemId,
       /* A non-empty completed item is authoritative: it repairs missed streamed
          suffixes and may legitimately rewrite a divergent draft. Engines that
          complete with an empty body leave the observed stream intact. */
@@ -582,7 +686,8 @@ function projectAssistantText(
     return items;
   }
   const latest = current.at(-1);
-  if (latest?.phase === "streaming" && !latest.tool) {
+  /* A row that named its part is settled only by that part's own record. */
+  if (latest?.phase === "streaming" && !latest.tool && !latest.partKey) {
     return [
       ...current.slice(0, -1),
       {
@@ -596,12 +701,15 @@ function projectAssistantText(
     ];
   }
   if (!identity.text) return current;
+  /* A record that arrived whole is one text part by construction. */
+  const partKey = fallbackPartKey ?? identity.itemId;
   return [...current, {
     itemId: identity.itemId,
     text: identity.text,
     phase: "awaiting-echo",
     startedAt: occurredAt,
     completedAt: occurredAt,
+    ...(partKey ? { partKey } : {}),
   }];
 }
 
@@ -626,7 +734,7 @@ function projectToolActivity(
         /* A finish report carries no arguments and keeps the call's own; a
            repeated call record (replay) refreshes them. */
         ...(activity.args && Object.keys(activity.args).length && !tool.argsOmitted
-          ? { args: boundedToolArgs(activity.args) }
+          ? { args: boundedToolArgs(activity.args, activity.name ?? tool.name) }
           : {}),
       },
     };
@@ -644,7 +752,7 @@ function projectToolActivity(
       name: clipChars(activity.name || "tool", TOOL_NAME_LIMIT),
       engine: activity.engine,
       status: activity.status,
-      args: boundedToolArgs(activity.args ?? {}),
+      args: boundedToolArgs(activity.args ?? {}, activity.name ?? ""),
       ...(activity.argsOmitted ? { argsOmitted: true } : {}),
     },
   }];

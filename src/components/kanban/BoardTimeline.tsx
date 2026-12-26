@@ -13,7 +13,7 @@ import { DONE_TASK_BOARD_RETENTION_MS } from "@/lib/tasks/boardVisibility";
 import { roleNameById } from "@/components/builderCopy";
 import type { Pipeline, PipelineRoleId } from "@/lib/pipelines/types";
 import type { BoardTask } from "@/lib/tasks/types";
-import { STAGE_TONES, stageDisplayName, type StageChipState } from "@/components/pipelines/pipelineModel";
+import { STAGE_TONES, attemptConversation, stageDisplayName, type StageChipState } from "@/components/pipelines/pipelineModel";
 import { StageGlyph } from "./StageGlyph";
 import { stoppedLanesText } from "@/components/pipelines/stoppedAge";
 import { useAttemptWork, loadAttemptWork, type WorkLoader, type WantedWork } from "./useAttemptWork";
@@ -275,6 +275,13 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   const since = (start: number | null, end: number | null) => start === null ? t("timeline.startUnknown") : end === null ? elapsed(null, null)
     : t("timeline.since", { start: startWords(start, nowMs, locale), duration: duration(start, end) });
   const attemptIdentity = (attempt: TimelineAttempt) => attempt.conversationId || attempt.agentPath || null;
+  /* What a row opens: the attempt's transcript, or the cloud conversation it ran as. */
+  const openTarget = (attempt: TimelineAttempt): AttemptConversation | null => {
+    if (attemptIdentity(attempt)) return { conversationId: attempt.conversationId, agentPath: attempt.agentPath };
+    const pipeline = attempt.pipelineId ? pipelinesById.get(attempt.pipelineId) : undefined;
+    const record = pipeline?.runs.find(run => run.stageId === attempt.stageId)?.attempts.find(entry => entry.n === attempt.attempt);
+    return pipeline && record ? attemptConversation(pipeline, attempt.stageId, record) : null;
+  };
   const turnDuration = (attempt: TimelineAttempt) => attempt.observedTurn
     ? t("timeline.lastTurn", { duration: duration(attempt.observedTurn.startedAtMs, attempt.observedTurn.endAtMs) })
     : t("timeline.workUnknown");
@@ -458,7 +465,7 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
           const box = clipSpan(from, to, view, laneWidth, 2);
           return box ? [{ ...box, startMs: from, endMs: to }] : [];
         }) : attempt.observedTurn && observedBox ? [{ ...observedBox, startMs: attempt.observedTurn.startedAtMs, endMs: attempt.observedTurn.endAtMs }] : [];
-        const target = onOpenConversation && attemptIdentity(attempt) ? { conversationId: attempt.conversationId, agentPath: attempt.agentPath } : null;
+        const target = onOpenConversation ? openTarget(attempt) : null;
         const model = attempt.engine && attempt.model ? { engine: attempt.engine, model: attempt.model } : null;
         const earlier = hiddenBefore(attempt);
         // A start without an end draws the same 3 px tick the task row draws.
@@ -507,7 +514,8 @@ export function BoardTimeline({ project, cards, pipelines, members, nowMs, prefe
   );
   const overdueNote = ({ count, lateMs }: { count: number; lateMs: number }, attribute: "data-timeline-group-overdue" | "data-timeline-head-overdue" = "data-timeline-group-overdue") => count > 0
     ? <span className="bt-overdue-note" {...{ [attribute]: "" }}>{t("timeline.group.overdue", { count, duration: timelineDuration(lateMs, locale, t) })}</span> : null;
-  const workingAgents = working.reduce((sum, row) => sum + row.card.working, 0);
+  // A stage in the cloud has no agent on this machine, and its row stands in this group.
+  const workingAgents = working.reduce((sum, row) => sum + row.card.working + (row.card.cloud ? 1 : 0), 0);
 
   return <section ref={root} className="board-timeline" data-board-timeline="" data-phone={phone ? "1" : "0"} aria-label={t("timeline.title")}>
     <header className="bt-head">

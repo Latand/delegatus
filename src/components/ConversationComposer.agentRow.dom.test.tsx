@@ -69,6 +69,7 @@ const subscribe = (listener: () => void) => {
 };
 
 import { resetOutboxForTests } from "./conversation/outbox";
+import { messageRowRecovery } from "./conversation/rowRecovery";
 import { RuntimeComposerReceipts, ConversationComposer } from "./ConversationComposer";
 
 const realFetch = globalThis.fetch;
@@ -239,22 +240,73 @@ test("while the agent works Stop is its own button beside Send, and Send stays S
   }
 });
 
-test("«⋯ More actions» holds Interrupt, Compact, Re-check and the terminal command, named for what it does (uk)", async () => {
+/* «Interrupt and send» on a waiting message stops only the turn the operator
+   saw: the request names that turn, a turn the server says has moved stops
+   nothing and reports nothing, and a snapshot that has moved sends nothing. */
+test("the queue interrupt names the turn the operator saw and never stops a successor", async () => {
+  setLocale("uk");
+  let answer: () => object = () => ({ ok: true });
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const body = init?.body ? JSON.parse(String(init.body)) : null;
+    requests.push({ url: String(input), body });
+    const reply = body?.action === "interrupt" ? answer() : { ok: true };
+    const ok = (reply as { ok?: boolean }).ok !== false;
+    return { ok, status: ok ? 200 : 409, json: async () => reply } as Response;
+  }) as typeof fetch;
+  const interrupts = () => requests.filter((request) => (request.body as { action?: string } | null)?.action === "interrupt")
+    .map((request) => [request.url, (request.body as { turnId?: string }).turnId]);
+  const { host, root } = await mount({ working: true });
+  try {
+    const seen = messageRowRecovery(CONVERSATION)!.interruptQueue!;
+    await settle(() => { void seen(); });
+    expect(interrupts()).toEqual([["/api/conversation-host", "turn-1"]]);
+
+    /* The server's turn has moved: it refuses, and the composer says nothing. */
+    answer = () => ({ ok: false, outcome: "failed", code: "stale-turn", error: "the turn this interrupt was meant for is no longer running" });
+    await settle(() => { void messageRowRecovery(CONVERSATION)!.interruptQueue!(); });
+    expect(interrupts()).toHaveLength(2);
+    expect(host.textContent).not.toContain("no longer running");
+    expect(host.textContent).not.toContain(translate("uk", "composer.failedInterrupt"));
+
+    /* Another refusal is said in the operator's language, never the server's words. */
+    answer = () => ({ ok: false, outcome: "failed", error: "host is unavailable" });
+    await settle(() => { void messageRowRecovery(CONVERSATION)!.interruptQueue!(); });
+    expect(host.textContent).toContain(translate("uk", "composer.failedInterrupt"));
+    expect(host.textContent).not.toContain("host is unavailable");
+
+    /* The snapshot moves to turn-2: the action the row held for turn-1 sends nothing. */
+    answer = () => ({ ok: true });
+    runtimeView = { ...runtimeView!, session: { ...runtimeView!.session, activeTurnId: "turn-2", liveTurn: { turnId: "turn-2", text: "" } } };
+    await settle(() => notify());
+    await settle(() => { void seen(); });
+    expect(interrupts()).toHaveLength(3);
+    await settle(() => { void messageRowRecovery(CONVERSATION)!.interruptQueue!(); });
+    expect(interrupts().at(-1)).toEqual(["/api/conversation-host", "turn-2"]);
+
+    /* The composer's own Stop stays unbound: it stops whatever runs. */
+    await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-interrupt]")!.click());
+    expect(interrupts().at(-1)).toEqual(["/api/conversation-host", undefined]);
+  } finally {
+    flushSync(() => root.unmount());
+  }
+});
+
+test("«⋯ More actions» holds Compact, Re-check and the terminal command, named for what it does (uk)", async () => {
   setLocale("uk");
   const { host, root } = await mount({ working: true });
   try {
     const menu = await openMore(host);
     expect(menu).not.toBeNull();
     const labels = menuLabels(menu);
-    expect(labels.some((label) => label.includes("Перервати хід"))).toBe(true);
+    /* Stop stands beside Send while the turn runs; the menu does not offer it again. */
+    expect(host.querySelector("[data-composer-interrupt]")).not.toBeNull();
+    expect(labels.filter((label) => /^(Перервати|Зупинити)/.test(label))).toEqual([]);
     expect(labels.some((label) => label.includes("Стиснути контекст"))).toBe(true);
     expect(labels.some((label) => label.includes("Перевірити хост"))).toBe(true);
     const terminal = labels.find((label) => label.includes("Скопіювати команду для терміналу"));
     expect(terminal).toBeDefined();
     expect(terminal).toContain(translate("uk", "attach.copyTerminalCommandHint"));
     expect(menu.textContent).not.toContain("Підключитися");
-    /* The interrupt in the menu is the same action as the button. */
-    expect(labels.findIndex((label) => label.includes("Перервати хід"))).toBe(0);
   } finally {
     flushSync(() => root.unmount());
   }
@@ -269,12 +321,21 @@ test("the terminal action copies a command and says so, in both locales", () => 
   }
 });
 
+test("the running host keeps a manual interrupt while the board still says idle", async () => {
+  const { host, root } = await mount({ working: true });
+  try {
+    await settle(() => root.render(<ConversationComposer file={file(false)} />));
+    expect(host.querySelector("[data-composer-interrupt]")).not.toBeNull();
+  } finally { flushSync(() => root.unmount()); }
+});
+
 test("three failed sends are one chip in the bottom row; the list waits behind it and opens above the field", async () => {
   const { host, root } = await mount({ receipts: THREE_UNDELIVERED });
   try {
     const chip = rowControls(host)!.querySelector<HTMLButtonElement>("[data-receipts-chip]");
     expect(chip).not.toBeNull();
-    expect(chip!.textContent).toContain(translate("en", "runtime.receipt.chip", { count: 3 }));
+    expect(chip!.querySelector(".sr-only")?.textContent).toContain(translate("en", "runtime.receipt.chip", { count: 3 }));
+    expect(chip!.className).not.toContain("text-danger");
     expect(chip!.getAttribute("aria-expanded")).toBe("false");
     /* Nothing above the field: the list and the region it would take are hidden. */
     const stack = host.querySelector("[data-runtime-receipt-stack]")!;
@@ -447,14 +508,14 @@ test("phone: the chip shares one row above the field, and the open list takes th
   setLocale("uk");
   const { host, root } = await mount({ receipts: THREE_UNDELIVERED });
   try {
-    const line = host.querySelector<HTMLElement>("[data-composer-status-line]")!;
+    const line = host.querySelector<HTMLElement>(".fld-over")!;
     expect(line).not.toBeNull();
     /* Inside the composer's own unit, above the field. */
     const unit = host.querySelector('[data-testid="composer-input-unit"]')!;
-    expect(unit.firstElementChild).toBe(line);
+    expect(unit.firstElementChild!.firstElementChild).toBe(line);
     const chip = line.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
     expect(chip.textContent).toContain("Не доставлено: 3");
-    /* The phone has no desktop bottom row and no separate Stop. */
+    /* The phone has no desktop bottom row, and an idle agent nothing to stop. */
     expect(rowControls(host)).toBeNull();
     expect(host.querySelector("[data-composer-interrupt]")).toBeNull();
 
@@ -484,12 +545,10 @@ test("an unconfirmed delivery says so in the open list and on the chip, once, in
     const { host, root } = await mount({ receipts: ONE_UNCONFIRMED });
     try {
       const chip = rowControls(host)!.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
-      /* The chip is yellow because the fate is unknown, so its words say that
-         too instead of claiming the message was not delivered. */
+      /* The neutral counter retains an accessible label for uncertain receipts. */
       expect(chip.textContent).toContain(translate(locale, "runtime.receipt.chipUnconfirmed", { count: 1 }));
       expect(chip.textContent).not.toContain(translate(locale, "runtime.receipt.chip", { count: 1 }));
       expect(chip.getAttribute("aria-label")).toBe(translate(locale, "runtime.receipt.chipUnconfirmedAria", { count: 1 }));
-      expect(chip.className).toContain("text-warning");
 
       await settle(() => chip.click());
       const card = host.querySelector<HTMLElement>("[data-runtime-receipt-stack] [data-delivery-check-card]")!;
@@ -548,7 +607,7 @@ test("phone: opening from the chip moves focus into the list, closing from its h
   mobile = true;
   const { host, root } = await mount({ receipts: ONE_UNCONFIRMED });
   try {
-    const line = host.querySelector<HTMLElement>("[data-composer-status-line]")!;
+    const line = host.querySelector<HTMLElement>(".fld-over")!;
     const chip = line.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
     const stack = host.querySelector<HTMLDetailsElement>("[data-runtime-receipt-stack]")!;
     chip.focus();
@@ -595,7 +654,7 @@ test("phone: closing the list leaves the focus alone when the operator has moved
   mobile = true;
   const { host, root } = await mount({ receipts: ONE_UNCONFIRMED });
   try {
-    const line = host.querySelector<HTMLElement>("[data-composer-status-line]")!;
+    const line = host.querySelector<HTMLElement>(".fld-over")!;
     const chip = line.querySelector<HTMLButtonElement>("[data-receipts-chip]")!;
     const stack = host.querySelector<HTMLDetailsElement>("[data-runtime-receipt-stack]")!;
     await settle(() => chip.click());

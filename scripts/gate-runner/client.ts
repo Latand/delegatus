@@ -9,7 +9,8 @@ import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { configuredGateLockDirectory, machineHome } from "../../src/lib/runtime/cpuAdmission";
-import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE } from "../../src/lib/git/publicationCheckReceipt";
+import { cpuWaitWriter } from "../../src/lib/runtime/cpuWaitReporter";
+import { installedPrivacyAdmission, PRIVACY_SLOT_UNAVAILABLE, SCAN_ADMISSION_MS } from "../../src/lib/git/publicationCheckReceipt";
 import { bounds, callers, describe, expired, type Bound } from "./callers";
 import { envClass } from "./env-classes";
 import { LOAD_PROBE, localAdmission, parseLoad, saturationReason } from "./load";
@@ -298,6 +299,9 @@ export function health(env: Env, alias: string, now = Date.now()): Health {
 
 export interface Shipment {
   tree: string; commit: string; head?: string; base?: string; parent?: string; bundle: string; changed: string[];
+  /** A merge in progress: the commits being merged in that main already
+   * holds, whose content is public. Empty outside a merge of main. */
+  merged?: string[];
   /** The capture's own repository, its alternate and the commit the bundle leaves out. */
   gitDir: string; objects: string; prerequisite: string;
 }
@@ -340,7 +344,8 @@ export function ship(tree: Tree, scratch: string, mirrorMain: string | undefined
     const prerequisite = has(mirrorMain) ? mirrorMain! : shipGit(["merge-base", head, upstream.out]);
     const bundle = path.join(scratch, "run.bundle");
     shipGit(["bundle", "create", "--quiet", bundle, "refs/gate/tree", "refs/gate/head", "refs/gate/base", "--not", prerequisite]);
-    return { tree: treeId, commit, head, base: upstream.out, bundle, changed: [], gitDir: ship, objects, prerequisite };
+    const merged = mergeHeads(tree.root).filter(id => git(["--git-dir", ship, "merge-base", "--is-ancestor", id, upstream.out], { env: base }).ok);
+    return { tree: treeId, commit, head, base: upstream.out, bundle, changed: [], gitDir: ship, objects, prerequisite, ...(merged.length ? { merged } : {}) };
   }
   const exported = tree.record.head;
   shipGit(["read-tree", exported], { GIT_INDEX_FILE: index });
@@ -358,6 +363,23 @@ export function ship(tree: Tree, scratch: string, mirrorMain: string | undefined
   shipGit(["bundle", "create", "--quiet", bundle, "refs/gate/tree", "--not", parent]);
   const changed = shipGit(["diff", "--name-only", "-z", "--diff-filter=ACMRT", parent, commit]).split("\0").filter(Boolean);
   return { tree: treeId, commit, parent, bundle, changed, gitDir: ship, objects, prerequisite: parent };
+}
+
+/** The commits a merge in progress brings in (`MERGE_HEAD`, one per line for
+ * an octopus), or none. A line that names no commit is left out: its content
+ * is then read as any other change on top of the head. */
+function mergeHeads(root: string): string[] {
+  const file = git(["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"], { cwd: root });
+  if (!file.ok) return [];
+  let text: string;
+  try { text = fs.readFileSync(file.out, "utf8"); } catch { return []; }
+  const heads: string[] = [];
+  for (const line of text.split("\n").map(entry => entry.trim())) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(line)) continue;
+    const commit = git(["rev-parse", "--verify", "-q", `${line}^{commit}`], { cwd: root });
+    if (commit.ok && commit.out === line) heads.push(line);
+  }
+  return heads;
 }
 
 /** Settings under which `add -A` would keep an entry's recorded blob or mode
@@ -383,7 +405,8 @@ function trustNoStat(root: string, env: Env): void {
 
 // ---------------------------------------------------------------- privacy
 
-type CacheEntry = { ok: boolean; at: number; line?: string };
+type Admission = { start: number; end: number };
+type CacheEntry = { ok: boolean; at: number; line?: string; admission?: Admission };
 function privacyKey(parts: string[]): string { return createHash("sha256").update(parts.join("\0")).digest("hex"); }
 function readPrivacyCache(env: Env): Record<string, CacheEntry> {
   try { return JSON.parse(fs.readFileSync(path.join(cacheDirectory(env), "privacy-cache.json"), "utf8")); } catch { return {}; }
@@ -422,7 +445,9 @@ function scanBase(tree: Tree, shipment: Shipment): string | null {
  * out: what they exclude from the bundle is public, and a push whose phases
  * fetch main in between asks about the same tree. */
 function shipmentPrivacyKey(tree: Tree, shipment: Shipment, env: Env): string {
-  return privacyKey(["v3", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env)]);
+  return privacyKey(["v3", tree.kind, shipment.commit, shipment.head ?? "", scanBase(tree, shipment) ?? "none", privacySettingsDigest(env),
+    // A merge's public parents narrow what is read whole.
+    ...(shipment.merged?.length ? [`merged:${shipment.merged.join(",")}`] : [])]);
 }
 
 /** Files the tree's own gate reads to reach a verdict besides its subject:
@@ -477,36 +502,76 @@ function recordPasses(env: Env, key: string, pairs: string[], now = Date.now()):
 /** One scan per subject at a time: the phases of one push (and several
  * agents on one lane) capture the same tree within seconds of each other. The
  * first claims the subject; the others wait for its cached answer. */
-type Flight = { owner: true; release: () => void } | { owner: false; entry: CacheEntry } | { owner: false; waited: number };
+type Flight = { owner: true; release: () => void; observe: (start: number, end: number) => void; left: number }
+  | { owner: false; entry: CacheEntry } | { owner: false; waited: number };
 async function claimScan(env: Env, key: string, until: number, signal?: AbortSignal): Promise<Flight> {
+  const started = Date.now();
+  const mirror = cpuWaitWriter(asProcessEnv(env));
+  let credit = 0;
+  // The owner records the same interval on the live claim and the cached
+  // answer, so a follower waking after release also sees its final end.
+  const share = (wait?: Admission) => {
+    if (!wait || !Number.isSafeInteger(wait.start) || !Number.isSafeInteger(wait.end)) return;
+    const start = Math.max(started, wait.start), end = Math.min(Date.now(), wait.end);
+    if (end - start <= credit || end - start > SCAN_ADMISSION_MS) return;
+    mirror(start, end, true);
+    credit = end - start;
+  };
+  const left = () => until + credit - Date.now();
+  const expired = (): Flight => ({ owner: false, waited: Date.now() - started });
+  const alone = (): Flight => ({ owner: true, release: () => {}, observe: () => {}, left: left() });
   const dir = path.join(cacheDirectory(env), "privacy-scans");
-  try { fs.mkdirSync(dir, { recursive: true }); } catch { return { owner: true, release: () => {} }; }
+  try { fs.mkdirSync(dir, { recursive: true }); } catch { return alone(); }
   const file = path.join(dir, `${key}.lock`);
   const self = `${process.pid} ${processStart(process.pid) ?? "?"}`;
-  const started = Date.now();
+  let announced = false;
   for (;;) {
+    if (signal?.aborted) return expired();
+    const hit = readPrivacyCache(env)[key];
+    if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) {
+      share(hit.admission);
+      return left() > 0 ? { owner: false, entry: hit } : expired();
+    }
     try {
       fs.writeFileSync(file, self, { flag: "wx" });
-      const release = () => { try { if (fs.readFileSync(file, "utf8") === self) fs.rmSync(file); } catch { /* gone */ } };
+      let claim = self;
+      const release = () => { try { if (fs.readFileSync(file, "utf8") === claim) fs.rmSync(file); } catch { /* gone */ } };
+      const observe = (start: number, end: number) => {
+        const next = `${file}.${process.pid}.next`;
+        const update = `${self} ${start} ${end}`;
+        try {
+          fs.writeFileSync(next, update);
+          fs.renameSync(next, file);
+          claim = update;
+        } catch { /* The owner's own ledger remains authoritative. */ }
+      };
       // The previous holder writes its answer before it lets go.
       const answered = readPrivacyCache(env)[key];
-      if (answered && answered.line !== PRIVACY_SLOT_UNAVAILABLE) { release(); return { owner: false, entry: answered }; }
-      return { owner: true, release };
+      if (answered && answered.line !== PRIVACY_SLOT_UNAVAILABLE) {
+        release();
+        share(answered.admission);
+        return left() > 0 ? { owner: false, entry: answered } : expired();
+      }
+      if (left() <= 0) { release(); return expired(); }
+      return { owner: true, release, observe, left: left() };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return { owner: true, release: () => {} };
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") return alone();
     }
-    const hit = readPrivacyCache(env)[key];
-    if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return { owner: false, entry: hit };
     let holder = "";
-    try { holder = fs.readFileSync(file, "utf8"); } catch { continue; }
-    const [pid, start] = holder.split(" ");
+    try { holder = fs.readFileSync(file, "utf8"); } catch { if (left() <= 0) return expired(); continue; }
+    const [pid, start, from, to] = holder.split(" ");
     if (!pid || processStart(Number(pid)) !== start) {
-      // The holder is gone without an answer: the next claim scans.
       try { if (fs.readFileSync(file, "utf8") === holder) fs.rmSync(file); } catch { /* raced */ }
+      if (left() <= 0) return expired();
       continue;
     }
-    if (Date.now() >= until || signal?.aborted) return { owner: false, waited: Date.now() - started };
-    await new Promise(resolve => setTimeout(resolve, 250));
+    share({ start: Number(from), end: Number(to) });
+    if (left() <= 0) return expired();
+    if (!announced) {
+      console.error("gate-runner: waiting for the privacy scan of the same tree");
+      announced = true;
+    }
+    await new Promise(resolve => setTimeout(resolve, Math.min(250, Math.max(0, left()))));
   }
 }
 function processStart(pid: number): string | null {
@@ -540,20 +605,32 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
   const hit = readPrivacyCache(env)[key];
   if (hit && hit.line !== PRIVACY_SLOT_UNAVAILABLE) return hit.ok ? { ok: true } : { ok: false, line: hit.line ?? "refused" };
   const chain = callers();
-  const budget = scanBudget(env, Date.now(), bounds(chain));
+  const now = Date.now();
+  const enclosing = bounds(chain, "/proc", now);
+  for (const bound of enclosing) {
+    const waited = bound.endsAt - bound.startedAt - bound.allowanceMs;
+    if (waited > 0) console.error(`gate-runner: ${bound.label} excluded ${waited} ms waiting for admission before the privacy scan`);
+  }
+  const budget = scanBudget(env, now, enclosing);
   progress.budget = budget;
   progress.startedAt = Date.now();
   const flight = await claimScan(env, key, progress.startedAt + budget.ms, signal);
-  // Waiting for a concurrent scan spends this caller's budget.
-  const left = Math.max(0, budget.ms - (Date.now() - progress.startedAt));
   if (!flight.owner) {
     if ("entry" in flight) return flight.entry.ok ? { ok: true } : { ok: false, line: flight.entry.line ?? "refused" };
     return { ok: false, line: `a concurrent scan of the same tree did not finish within ${Math.round(flight.waited / 1000)} s (${budget.source})`, unfinished: true };
   }
   try {
-    let slot;
+    let slot, admission: Admission | undefined;
     if (tree.kind === "git" && env.CI === undefined) {
-      try { slot = await installedPrivacyAdmission()?.(asProcessEnv(env), signal); }
+      try {
+        slot = await installedPrivacyAdmission()?.(asProcessEnv(env), signal, {
+          timeoutMs: SCAN_ADMISSION_MS,
+          observeWait(start, end) {
+            admission = { start, end };
+            flight.observe(start, end);
+          },
+        });
+      }
       catch { return { ok: false, line: PRIVACY_SLOT_UNAVAILABLE, unfinished: true }; }
     }
     let verdict: ScanVerdict;
@@ -561,13 +638,13 @@ export async function privacy(tree: Tree, shipment: Shipment, env: Env, signal?:
       // Catalog files may have refreshed while waiting for machine admission.
       if (slot) key = shipmentPrivacyKey(tree, shipment, env);
       progress.startedAt = Date.now();
-      verdict = await scanShipment(tree, shipment, env, { until: progress.startedAt + left, budget, startedAt: progress.startedAt, slotFd: slot?.fd, signal });
+      verdict = await scanShipment(tree, shipment, env, { until: progress.startedAt + flight.left, budget, startedAt: progress.startedAt, slotFd: slot?.fd, signal });
     } finally { slot?.release(); }
     // A configuration error, an unreadable capture or a scan that ran out of
     // time says nothing about the tree.
     if (verdict.ok || verdict.cacheable) {
       const cache = readPrivacyCache(env);
-      cache[key] = { ok: verdict.ok, at: Date.now(), ...(verdict.ok ? {} : { line: verdict.line }) };
+      cache[key] = { ok: verdict.ok, at: Date.now(), admission, ...(verdict.ok ? {} : { line: verdict.line }) };
       writePrivacyCache(env, cache);
     }
     return verdict.ok ? { ok: true } : { ok: false, line: verdict.line, ...(verdict.unfinished ? { unfinished: true as const } : {}) };
@@ -583,7 +660,7 @@ export interface ScanBudget { ms: number; source: string }
  * fallback here keeps the other half. Tests set it outright. */
 export function scanBudget(env: Env, now = Date.now(), enclosing: Bound[] = []): ScanBudget {
   const override = Number(env.LLV_GATE_RUNNER_SCAN_TIMEOUT_MS);
-  if (override > 0) return { ms: override, source: "LLV_GATE_RUNNER_SCAN_TIMEOUT_MS" };
+  if (Number.isSafeInteger(override) && override > 0) return { ms: override, source: "LLV_GATE_RUNNER_SCAN_TIMEOUT_MS" };
   let budget: ScanBudget = { ms: 15 * 60_000, source: "the default budget" };
   const deadline = Number(env.LLV_GATE_PUSH_DEADLINE);
   if (env.LLV_GATE_PUSH_DEADLINE && Number.isFinite(deadline)) budget = { ms: Math.max(30_000, Math.floor(deadline - now - 60_000)), source: "the push deadline less a minute" };
@@ -678,9 +755,21 @@ async function scanShipment(tree: Tree, shipment: Shipment, env: Env, options: S
       runs.push(["--repository", scan, "--base", from, "--check-commits", "--require-known-values", "--added-lines"]);
       // What the captured tree changes on top of its head has no commit to
       // read: those files are read whole.
-      const uncommitted = captured(["diff", "--name-only", "-z", "--diff-filter=ACMRT", shipment.head!, shipment.tree]);
+      const uncommitted = captured(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", shipment.head!, shipment.tree]);
       if (!uncommitted.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
       subject = uncommitted.out.split("\0").filter(Boolean);
+      // A merge of main in progress: a file the tree holds exactly as a
+      // merged parent main already published is main's, and public. Only
+      // what differs from every such parent (the lane's side is the head)
+      // is read whole: a resolution, or an edit made during the merge.
+      // Reading every file main changed since the lane's base ran the
+      // pre-commit scan past its budget.
+      for (const parent of shipment.merged ?? []) {
+        const differs = captured(["diff", "--name-only", "-z", "--no-renames", "--diff-filter=ACMRT", parent, shipment.tree]);
+        if (!differs.ok) return { ok: false, line: "the capture's objects are unreadable", cacheable: false };
+        const own = new Set(differs.out.split("\0").filter(Boolean));
+        subject = subject.filter(name => own.has(name));
+      }
       const unread = subject.filter(name => !passed.has(`${entries.get(name)?.blob}\t${name}`));
       if (unread.length) runs.push(["--repository", scan, "--base", from, "--require-known-values", "--paths", ...unread.map(name => path.join(scan, name))]);
     } else {
@@ -800,7 +889,7 @@ async function outsideStop(signal: NodeJS.Signals, startedAt: number): Promise<S
   const seconds = Math.round((at - startedAt) / 1000);
   if (clientStop) return { ok: false, line: `${clientStop} reached this command during the scan after ${seconds} s`, cacheable: false, unfinished: true };
   const chain = callers();
-  const due = expired(bounds(chain), at);
+  const due = expired(bounds(chain, "/proc", at), at);
   return { ok: false, line: `the scan process alone was ended by ${signal} after ${seconds} s, not by this client${due ? `; the ${due.label} deadline had come` : ""} (callers: ${describe(chain)})`, cacheable: false, unfinished: true };
 }
 
@@ -1004,7 +1093,7 @@ export function applyReturn(plan: { target: string; body: Buffer }[]): void {
 /** Why a stop ended this command: what it interrupted, how far a scan had
  * come against which budget, and whether a caller's own deadline had come. */
 export function cancellationReason(signal: NodeJS.Signals, step: string, scan: ScanProgress, now = Date.now(), chain = callers()): string {
-  const due = expired(bounds(chain), now);
+  const due = expired(bounds(chain, "/proc", now), now);
   const progress = step === "the privacy scan" && scan.startedAt !== undefined && scan.budget
     ? ` after ${Math.round((now - scan.startedAt) / 1000)} s of its ${Math.round(scan.budget.ms / 1000)} s budget (${scan.budget.source})` : "";
   return `${signal} reached this command during ${step}${progress}; ${due ? `the ${due.label} deadline had come` : "no caller's deadline had come"} (callers: ${describe(chain)})`;

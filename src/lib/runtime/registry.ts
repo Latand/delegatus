@@ -1,9 +1,10 @@
 import { assertWorkerCurrent, recoverWorker, releaseUnclaimedWorker, WorkerRecoveryHeld } from "./workerCustody";
-import { recordedAgentScope, sameAgentScope } from "./agentScope";
+import { recordedAgentScope, sameAgentScope, type AgentScopeIdentity } from "./agentScope";
+import { agentScopeBlockers, describeAgentScope, describeProcesses, recordReleasedAgentScope } from "./agentScopeLeftovers";
 import fs from "node:fs";
 import { orchestratorSeatStoreSignature } from "@/lib/orchestrator/seatStore";
 import { verifiedBackgroundWork } from "@/lib/pipelines/backgroundTasks";
-import { backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
+import { agentScopeProcesses, backgroundCommandSpareFor, type BackgroundCommandSpare } from "./backgroundCommandSpare";
 import { ORPHANED_HOST_REAP, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { startupHostSnapshot, startupStructuredHostEntries } from "./startupSnapshot";
 import { forEachCooperatively, yieldToRuntime } from "@/lib/cooperative";
@@ -12,7 +13,9 @@ import { performanceSpans } from "@/lib/performanceSpans";
 import { withoutOperationLease } from "@/lib/operationLease";
 import { CODEX_MISSING_ROLLOUT_REASON, isMissingCodexRolloutError } from "./hostEndCause";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
-import { forgetOrphanedHostGrace, orphanedHostFirstObservedAt, protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
+import { InterruptionJournalBusyError } from "./interruptionObligations";
+import { recordOrphanedSeatCut } from "./orphanedSeatCut";
+import { forgetOrphanedHostGrace, ORPHANED_SEAT_BACKGROUND_GRACE_MS, orphanedHostFirstObservedAt, protectsSeatRecipient, structuredHostOrphaned } from "./orphanedHost";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
 import { confirmMemoryDelivery, type MemoryDeliveryReceipt } from "@/lib/memory/deliveryLedger";
 import type {
@@ -29,6 +32,7 @@ import type {
 } from "@/lib/agent/registry";
 import { adoptionRefusal } from "@/lib/links/adoptionGuard";
 import { sessionKeyId, type SessionKey } from "@/lib/agent/sessionKey";
+import { readStableTailRecords } from "@/lib/scanner/activity";
 import {
   captureProcessIdentity,
   processIdentityMayOwn,
@@ -43,7 +47,7 @@ import type { CopilotAcpHost } from "./copilotAcpHost";
 import type { AntigravityAcpHost } from "./antigravityAcpHost";
 import { StructuredHostAdoptionCleanupError, type HostState } from "./engineHost";
 import { structuredHostsEnabled } from "./flags";
-import { conversationTurnLiveness, readTranscriptCutEvidence, type TurnLivenessDependencies } from "./liveness";
+import { conversationTurnLiveness, engineRecordSince, hostTurnReading, readTranscriptCutEvidence, type TurnLivenessDependencies } from "./liveness";
 import { restartCutEvidenceHolds } from "./restartCutHold";
 import { verifiedSignalDomainProcesses } from "./agentSignalSandbox";
 import { isDeepStrictEqual } from "node:util";
@@ -52,7 +56,7 @@ import { registryConversationsForEntryKey, registryKeysMatchingBounded, registry
 import { entryRevision, readAgentProjection, subjectId as agentStateSubjectId } from "@/lib/agentState/store";
 import { cachedAgentObservationForRevision } from "@/lib/agentState/projectionCache";
 import { fileSignature } from "@/lib/agentState/transcript";
-import { hostTurnRecordIdentity } from "./eventStore";
+import { hostTurnRecordIdentity, readHostTurnRecord } from "./eventStore";
 import type { StructuredHostTerminationDependencies } from "./structuredHostControl";
 import { assertMemberLaunchAllowed } from "@/lib/team/memberLaunchAuthority";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
@@ -950,22 +954,41 @@ function orphanArtifactVersion(entry: AgentRegistryEntry): string | null {
   catch { return null; }
 }
 
+/** Whether the turn a row still names ended after its host stopped recording.
+    The host's ledger says which turn it started last; only the engine's own
+    records since that turn's boundary can show it ended. A turn the engine has
+    not written about yet, or evidence that cannot be read, proves nothing. */
+async function abandonedTurnEnded(engine: "claude" | "codex", sessionId: string, transcriptPath: string): Promise<boolean> {
+  const ledger = readHostTurnRecord(sessionId, { frames: engine === "claude" });
+  const host = hostTurnReading(ledger);
+  if (host.state === "unreadable") return false;
+  const record = engineRecordSince(engine, ledger, await readStableTailRecords(transcriptPath));
+  return record === "closed" || host.state === "closed" && record === "empty";
+}
+
 /** A checkpoint can predate the last tool call. Require an unchanged native
-    boundary as well as an idle registry before signalling a surviving seat. */
+    boundary before signalling a surviving seat. The row's turn ref counts as
+    open work while its owner may still clear it; once that owner is proven gone
+    nothing ever will, and the engine's own records decide. Answers the check to
+    repeat before every signal, or why the seat keeps its engine. */
 async function seatStopGuard(entry: AgentRegistryEntry, { protectedSeat, signature }: ReturnType<typeof orphanSeatEvidence>) {
-  const process = entry.structuredHost?.process;
-  if (!process || processIdentityProvenDead(process)) return () => true;
+  const host = entry.structuredHost;
+  const process = host?.process;
+  if (!host || !process || processIdentityProvenDead(process)) return () => true;
   // A designation during a grace or a wait for the writer invalidates the
   // earlier permission to stop an ordinary orphan.
   if (!protectedSeat) return () => orchestratorSeatStoreSignature() === signature;
   const version = orphanArtifactVersion(entry);
   const engine = entry.key.engine;
-  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex")
-    || entry.structuredHost?.activeTurnRef || entry.structuredHost?.pendingAttention.length) return null;
+  if (!version || !entry.artifactPath || (engine !== "claude" && engine !== "codex")) return "a transcript that cannot be read";
+  if (host.pendingAttention.length) return "an unanswered permission or question";
+  if (host.activeTurnRef && !structuredHostOrphaned(entry)) return "an open turn";
   const evidence = await readTranscriptCutEvidence(engine, entry.artifactPath);
-  if (!evidence.verified || evidence.turn !== "terminal") return null;
+  if (!evidence.verified) return "a transcript that cannot be read";
+  if (evidence.turn !== "terminal"
+    || host.activeTurnRef && !await abandonedTurnEnded(engine, entry.key.sessionId, entry.artifactPath)) return "a turn not proven finished";
   return (current: AgentRegistryEntry | undefined) => !!current?.structuredHost
-    && !current.structuredHost.activeTurnRef && !current.structuredHost.pendingAttention.length
+    && (current.structuredHost.activeTurnRef ?? null) === (host.activeTurnRef ?? null) && !current.structuredHost.pendingAttention.length
     && current.artifactPath === entry.artifactPath && orphanArtifactVersion(current) === version;
 }
 
@@ -994,7 +1017,7 @@ async function terminateVerifiedStructuredOrphan(
   if (!entry) return false;
   const custody = structuredCustodyIdentity(entry);
   const seatIdle = await seatStopGuard(entry, orphanSeatEvidence(snapshot));
-  if (!seatIdle) return false;
+  if (typeof seatIdle === "string") return false;
   // Every recovery caller shares this fence, including terminal rows and
   // skipped adoption. A closed foreground turn does not settle native jobs.
   // A proven-dead root still owes the existing captured-descendant cleanup.
@@ -1157,6 +1180,8 @@ async function endRecordedStructuredTree(
     return spared;
   };
   let capture: StructuredTerminationCapture | null = null;
+  let releasedMembers: readonly number[] | null = null;
+  let blockedScope: string | null = null;
   const authorize = (): { status: 409; error: string } | null => {
     const current = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
     const recorded = current?.structuredHost?.process ?? null;
@@ -1199,9 +1224,26 @@ async function endRecordedStructuredTree(
        identities captured from the recorded root's tree. A process the agent
        detached into its scope (a long test run) can outlive the engine by
        hours; killing the whole cgroup once the root was dead ended such a run
-       during a startup retry. The row keeps the scope until systemd collects
-       it, which refuses a successor beside those processes meanwhile. */
+       during a startup retry, and keeping the row on that scope refused every
+       resume until the run ended. So the scope is put on record and released:
+       its processes run on, and the successor starts in a scope of its own. */
     scopeMembers: "verified",
+    releaseScope: async scope => {
+      if (engine !== "claude" && engine !== "codex" || !processIdentityProvenDead(root)) return false;
+      // A setup still adopting this row owns its cleanup, its scope included.
+      const { unfinishedStructuredAdoption } = await import("@/lib/agent/registry");
+      if (registry.agentStateRead(file => unfinishedStructuredAdoption(file, key))) return false;
+      const members = await (dependencies.scopeProcesses ?? agentScopeProcesses)(scope);
+      const blockers = agentScopeBlockers(members, key.sessionId);
+      const [blocker] = blockers;
+      if (blocker) {
+        blockedScope = `${scope.unit} holds ${describeProcesses(members, blockers)}`;
+        throw new Error(`the agent scope cannot be released over pid ${blocker[0]}: ${blocker[1]}`);
+      }
+      await recordReleasedAgentScope(registry.filename, { key: sessionKeyId(key), scope, root, releasedAt: new Date().toISOString() });
+      releasedMembers = members;
+      return true;
+    },
     spareBackgroundCommands,
   });
   if (outcome.ok) {
@@ -1209,8 +1251,12 @@ async function endRecordedStructuredTree(
     if (left) console.error("[structured hosts] recovery left the agent's running background commands in place", {
       key: sessionKeyId(key), pid: root.pid, source, tasks: left.taskIds,
     });
+    const members = releasedMembers as readonly number[] | null;
+    if (members) console.error(`[structured hosts] released ${targetScope!.unit} of exited host ${sessionKeyId(key)}; still running there: ${describeProcesses(members)}`);
     return true;
   }
+  if (dependencies.onRefused) dependencies.onRefused(outcome.error);
+  else if (blockedScope) console.error(`[structured hosts] cleanup of exited host ${sessionKeyId(key)} refused: ${outcome.error}; ${blockedScope}`);
   if (outcome.terminationStarted && outcome.survivors.length > 0) {
     (await registry.deliveryWriteOrBusy({ label: "registry.recordStructuredTerminationSurvivors" }, registry.recordStructuredTerminationSurvivors.bind(registry, key, root, outcome.survivors)));
   }
@@ -1220,7 +1266,12 @@ async function endRecordedStructuredTree(
 /** Test seams for the termination ladder an orphan stop runs. */
 export type StructuredOrphanStopDependencies = Pick<StructuredHostTerminationDependencies,
   "signal" | "sleep" | "graceMs" | "deadlineMs" | "protectedPids" | "stopScope" | "scopeLoadState"
-  | "spareBackgroundCommands" | "scopeProcesses">;
+  | "spareBackgroundCommands"> & {
+    /** Every pid the recorded scope holds. */
+    scopeProcesses?(scope: AgentScopeIdentity): Promise<number[]>;
+    /** Told why the stop refused, by a caller that reports it itself. */
+    onRefused?(error: string): void;
+  };
 
 /** Stops the engine process a terminal row still records, and everything it
     started, once no live writer claim owns that row, so a claim refused over
@@ -1244,6 +1295,28 @@ export async function stopTerminalStructuredOrphan(
     { caller: "terminal-recovery", claimRefusal: claimDecision?.refusal ?? null });
 }
 
+/** Why a resume could not claim its row: the refusal code, whether the
+    recorded engine still runs, why its cleanup refused, and the processes its
+    scope or an unfinished stop still holds, the blocking ones first. */
+export async function structuredClaimRefusalDetail(
+  registry: AgentRegistry,
+  key: SessionKey,
+  refusal: StructuredHostClaimDecision["refusal"],
+  cleanupRefusal: string | null,
+  dependencies: StructuredOrphanStopDependencies = {},
+): Promise<string> {
+  const entry = startupHostSnapshot(registry, key).entries[sessionKeyId(key)];
+  const engine = entry?.structuredHost?.process;
+  const parts: string[] = [refusal ?? "unknown"];
+  if (engine) parts.push(`recorded engine pid ${engine.pid} is ${processIdentityStatus(engine)}`);
+  if (cleanupRefusal) parts.push(`its cleanup refused: ${cleanupRefusal.slice(0, 200)}`);
+  const survivors = (entry?.structuredTerminationSurvivors ?? []).filter(identity => processIdentityStatus(identity) !== "dead");
+  if (survivors.length) parts.push(`an unfinished stop holds ${describeProcesses(survivors.map(identity => identity.pid))}`);
+  const scope = recordedAgentScope(entry?.structuredHost);
+  if (scope) parts.push(await describeAgentScope(scope, dependencies.scopeProcesses ?? agentScopeProcesses, key.sessionId));
+  return parts.join("; ");
+}
+
 export type OrphanedStructuredHostStop =
   | { state: "stopped" }
   /** The row is no orphan any more (claimed again, ended, or retired) by the
@@ -1257,16 +1330,19 @@ export type OrphanedStructuredHostStop =
 
 /** Work an orphan may still finish on its own: an open turn, pending
     attention, or Claude background shells. Unreadable background evidence
-    counts as work. Null when none is in flight. */
-async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number): Promise<string | null> {
+    counts as work. Null when none is in flight. `turnEnded`: the caller has
+    proven the turn the row names over. `background` names the work when that is
+    all there is. */
+async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number, turnEnded: boolean): Promise<{ detail: string; background: string[] } | null> {
   const host = entry.structuredHost;
-  if (host?.activeTurnRef) return "an open turn";
-  if (host?.pendingAttention.length) return "pending attention";
+  const work = (detail: string, background: string[] = []) => ({ detail, background });
+  if (host?.activeTurnRef && !turnEnded) return work("an open turn");
+  if (host?.pendingAttention.length) return work("pending attention");
   if (entry.key.engine !== "claude") return null;
-  if (!entry.artifactPath) return "background work that cannot be read";
+  if (!entry.artifactPath) return work("background work that cannot be read");
   const background = await verifiedBackgroundWork(entry.artifactPath, now);
-  if (background.state !== "read") return `background work that cannot be read (${background.reason})`;
-  return background.names.length ? `background work (${background.names.join(", ")})` : null;
+  if (background.state !== "read") return work(`background work that cannot be read (${background.reason})`);
+  return background.names.length ? work(`background work (${background.names.join(", ")})`, background.names) : null;
 }
 
 /**
@@ -1276,7 +1352,11 @@ async function orphanedHostInFlightWork(entry: AgentRegistryEntry, now: number):
  * reconnect it. It goes through the same identity-fenced ladder as every
  * other orphan stop.
  *
- * A surviving seat keeps its work through settlement or exit. Other
+ * A surviving seat keeps an open turn, an unanswered request and anything
+ * that cannot be read through settlement or exit. One whose turn is proven
+ * over and which holds only background work waits at most
+ * `ORPHANED_SEAT_BACKGROUND_GRACE_MS` from the first durable observation of
+ * that, and its resumed engine is told what was cut. Other
  * orphans with work in flight get a bounded grace first and are left alone
  * until `graceMs` after the later of `admittedAt`, the durable admission of
  * the send that needs it, and the first durable observation of this orphan
@@ -1322,14 +1402,16 @@ export async function stopOrphanedStructuredHost(
   const now = options.now();
   const seat = orphanSeatEvidence(snapshot);
   const seatIdle = await seatStopGuard(entry, seat);
-  const inFlight = await orphanedHostInFlightWork(entry, now);
-  if (!seatIdle || inFlight && seat.protectedSeat) {
+  const work = typeof seatIdle === "string" ? null : await orphanedHostInFlightWork(entry, now, seat.protectedSeat);
+  if (typeof seatIdle === "string" || work && !work.background.length && seat.protectedSeat) {
     return { state: "grace", until: now + options.graceMs,
-      detail: "the orchestrator engine still owns work or has no verified idle boundary; waiting for settlement or exit" };
+      detail: `the orchestrator engine still holds ${typeof seatIdle === "string" ? seatIdle : work!.detail}; waiting for settlement or exit` };
   }
+  const inFlight = work?.detail ?? null;
   if (inFlight) {
     const observed = await orphanedHostFirstObservedAt(registry.filename, rowKey, engine, now);
-    const until = Math.max(observed, Number.isFinite(admitted) ? admitted : observed) + options.graceMs;
+    const until = seat.protectedSeat ? observed + Math.min(options.graceMs, ORPHANED_SEAT_BACKGROUND_GRACE_MS)
+      : Math.max(observed, Number.isFinite(admitted) ? admitted : observed) + options.graceMs;
     if (now < until) {
       const detail = `the orphaned host still has in-flight work (${inFlight}); `
         + `it is stopped at ${new Date(until).toISOString()} unless it settles first`;
@@ -1341,6 +1423,17 @@ export async function stopOrphanedStructuredHost(
     }
   }
   options.recheck?.();
+  let withdrawCut: (() => Promise<void>) | null = null;
+  if (seat.protectedSeat && work) {
+    try { withdrawCut = await recordOrphanedSeatCut(registry, entry, work.background, now); }
+    catch (error) {
+      // A held journal is released in moments; anything else must not keep the messages waiting.
+      if (error instanceof InterruptionJournalBusyError) {
+        return { state: "grace", until: now + 1_000, detail: "the notice of the background work its stop ends is waiting to be written" };
+      }
+      console.error("[structured hosts] a seat's cut background work could not be recorded", { key: rowKey, error: String(error) });
+    }
+  }
   const stopped = await endRecordedStructuredTree(registry, key, engine, ORPHANED_HOST_REAP,
     /* Asked before every signal and again at retirement, when the engine is
        already gone: it pins custody and the gone owner, not the engine. */
@@ -1353,6 +1446,9 @@ export async function stopOrphanedStructuredHost(
     await forgetOrphanedHostGrace(registry.filename, rowKey);
     return { state: "stopped" };
   }
+  // Refused before the engine ended: its background work was not cut.
+  if (!processIdentityProvenDead(engine)) await withdrawCut?.().catch(error =>
+    console.error("[structured hosts] an unneeded cut notice could not be withdrawn", { key: rowKey, error: String(error) }));
   const after = startupHostSnapshot(registry, key).entries[rowKey];
   if (!after || !structuredHostOrphaned(after)) return { state: "not-orphaned" };
   const survivors = after.structuredTerminationSurvivors?.length ?? 0;

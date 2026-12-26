@@ -166,8 +166,8 @@ async function httpTaskCall(request: TaskExecutorRequest, signal: AbortSignal): 
     const response = await transport.handleRequest(new Request(url, { method: "POST", headers, signal }), {
       parsedBody: body,
       authInfo: { token: request.caller.capability ?? "local-peer", clientId: MCP_HTTP_CLIENT_ID, scopes: [],
-        extra: { nativePeer: request.caller.nativePeer, unidentified: !request.caller.capability && !request.caller.nativePeer,
-          paginationIdentity: request.caller.paginationIdentity, cancelSignal: () => signal } },
+        extra: { nativePeer: request.caller.nativePeer, unidentified: !request.caller.capability && !request.caller.nativePeer && !request.caller.oauthMember,
+          oauthMember: request.caller.oauthMember, paginationIdentity: request.caller.paginationIdentity, cancelSignal: () => signal } },
     });
     return await serialized(response);
   } finally { await server.close().catch(() => undefined); }
@@ -229,6 +229,12 @@ input.on("line", (line: string) => {
       .then(conversationId => send({ id: request.id, result: { conversationId } }))
       .catch(error => send({ id: request.id, error: `task executor could not identify the caller (${callerIdentificationFailureClass(error, request.deadlineAt, admission.signal)})` }))
       .finally(() => admission.close());
+    return;
+  }
+  if (request.name === "relayLaunched") {
+    try { send({ id: request.id, result: { relayLaunched: agentRegistry().relayLaunchedConversation(String(request.args.conversationId ?? "")) } }); }
+    catch { send({ id: request.id, error: "task executor could not read this conversation's launch" }); }
+    finally { admission.close(); }
     return;
   }
   if ((!TASK_EXECUTOR_TOOLS.has(request.name) && request.name !== "httpTaskCall") || !request.caller) {

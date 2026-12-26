@@ -6,6 +6,7 @@ import { preflightCodexProtocol } from "@/lib/accounts/codexPinnedProtocol";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { assertProactiveTaskExecution, proactiveConversationTaskIds } from "@/lib/tasks/proactiveExecution";
 import type { SpawnReceipt } from "./registry";
+import { projectStartSeatOperation } from "@/lib/projects/startContract";
 import { RegistryWriterBusyError } from "./registry";
 import { FileTransactionBusyError } from "@/lib/state/fileTransaction";
 import { recordActualSpawnAccountOffLoop } from "./spawnAccountSettlement";
@@ -30,9 +31,11 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { accountsCollectionRevision } from "@/lib/accounts/accountsStore";
 import { UnknownAccountError } from "@/lib/accounts/codex";
 import { UnknownClaudeAccountError } from "@/lib/accounts/claude";
+import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { accountProbeIdentity, accountProbeSnapshot, AccountAdmissionChangedError, AccountMutationBusyError, isAccountAdmissionRetryable, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { accountManager, ProjectAccountRefusedError, resolveHealthySpawnAccount, type HealthySpawnAccountResolution } from "@/lib/accounts/manager";
 import { emptyLaunchProfile, validExplicitProject } from "@/lib/accounts/migration/contracts";
+import { requestClaudeAccountDecision } from "@/lib/accounts/claudeAccountDecisions";
 import { recordOperatorRequest } from "@/lib/activity/requestLedger";
 import { antigravityBinaryGap, copilotBinaryGap, freshSpecFor, type AgentEngine } from "@/lib/agent/cli";
 import { NoAntigravityAccountError, UnknownAntigravityAccountError } from "@/lib/accounts/antigravity";
@@ -71,17 +74,17 @@ import { runtimeHostClient, isRuntimeHostTransportFailure } from "@/lib/runtime/
 import { DEPLOY_ADMISSION_BUDGET_MS } from "@/lib/runtime/admissionBudget";
 import { publishFilesRevision } from "@/lib/runtime/filesRevision";
 import { runtimeImageCapability, runtimeImageStore, type RuntimeImageUpload } from "@/lib/runtime/runtimeImageStore";
-import { assertStructuredTextEnvelope, type StructuredImageRef } from "@/lib/runtime/structuredContent";
+import { assertStructuredTextEnvelope, StructuredEnvelopeTooLargeError, type StructuredImageRef } from "@/lib/runtime/structuredContent";
 import { composeStructuredFirstMessage } from "@/lib/runtime/structuredFirstMessage";
 import { withRuntimeAdmissionRetry, queuedPinnedSpawnTitle, reconcileStructuredSpawnReplay, resolvePinnedSpawnAdmission, spawnStructuredConversation, structuredClaudePermissionMode } from "@/lib/runtime/structuredSpawn";
 import { structuredSpawnGap, spawnTransport, type SpawnTransport } from "@/lib/runtime/spawnTransport";
 import { adoptPipelineAttemptFromSource, pipelineAttemptTargetForSource } from "@/lib/pipelines/engine";
 import { loadPipelines } from "@/lib/pipelines/store";
 import { listFiles } from "@/lib/scanner";
-import { projectForCwd } from "@/lib/scanner/describe";
+import { projectForCwd, projectInfoFromCwd } from "@/lib/scanner/describe";
 import { AccountProjectBindingsUnreadableError, accountProjectBindings, accountsHiddenFromMember, allowedAccountIdsForProject, hiddenAccountsSelectionRefusal, MemberAccountRefusedError } from "@/lib/accounts/projectBindings";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
-import { conversationWorkspacePrincipal, memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
+import { memberWorkspacePrincipal, workspacePrincipalAccess, type WorkspacePrincipal } from "@/lib/team/workspacePrincipal";
 import { existingTeamStore } from "@/lib/team/store";
 import { TeamError } from "@/lib/team/members";
 import { projectDirectoryCandidates } from "@/lib/scanner/projectDirectories";
@@ -91,6 +94,7 @@ import { en } from "@/lib/i18n/en";
 import { uk } from "@/lib/i18n/uk";
 import type { ApiError } from "@/lib/types";
 import { telegramSetUp } from "@/lib/telegram/launchReadiness";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { VIEWER_AUTONOMOUS_SPAWN_HEADER } from "./capabilityHeader";
@@ -141,11 +145,12 @@ function prefersUkrainian(req: Pick<NextRequest, "headers">): boolean {
     of capacity carries none. */
 function projectAccountRefusedResponse(error: ProjectAccountRefusedError | MemberAccountRefusedError, project: string | null, hidden = false): NextResponse<ApiError> {
   const reason = error instanceof MemberAccountRefusedError ? error.reason
-    : error.resolution.kind === "not_allowed" ? "outside_account_list" : undefined;
+    : error.resolution.kind === "not_allowed" ? "outside_account_list"
+      : error.resolution.kind === "inactive" ? "account_inactive" : undefined;
   /* A member's automatic pick on a project with no account list chose among
      accounts they are not shown: a refusal of capacity or availability names
      none of them and no limit window, whichever seam raised it. */
-  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed";
+  const concealed = hidden && error instanceof ProjectAccountRefusedError && error.resolution.kind !== "not_allowed" && error.resolution.kind !== "inactive";
   const message = concealed ? hiddenAccountsSelectionRefusal(error.engine, project ?? "") : error.message;
   const body: ApiError & { code: string; reason?: string } = { error: message, code: "project_account_refused", ...(reason ? { reason } : {}) };
   return NextResponse.json(body, { status: 409 });
@@ -173,7 +178,12 @@ function pinFallbackTitle(req: Pick<NextRequest, "headers">): string {
     : PIN_FALLBACK_TITLE_EN;
 }
 
+/** Guards every admission pass of one launch. A `guardOnly` pass runs outside
+    the account lease: it may refuse, and must leave every store unwritten. */
+export type AccountAdmissionCommit = (pass?: { guardOnly: boolean }) => void;
+
 export interface SpawnCommandDependencies {
+  projectStartAdmission?(): void;
   /** Trusted in-process service authority; never read from the request body.
       `null` launches unbound, and absent leaves the launch to inherit its
       actor's or its parent's reach. */
@@ -243,10 +253,12 @@ export interface SpawnCommandDependencies {
   assertAccountAdmission?(accountId: string): void;
   /** Trusted context rotation uses subscription capacity and rechecks it at reservation. */
   seatRecovery?: boolean;
+  /** Only the seat intent can attest that a file carries the complete role. */
+  seatRulesInFile?: boolean;
   /** Collect trusted caller evidence outside the account lease, then return a
       short guard commit. Catalog and credential identity are rechecked first. */
   assertLaunchReservation?(): void;
-  prepareAccountAdmission?(accountId: string): (() => void) | Promise<() => void>;
+  prepareAccountAdmission?(accountId: string): AccountAdmissionCommit | Promise<AccountAdmissionCommit>;
 }
 
 class CuratorSpawnAdmissionError extends Error {
@@ -309,6 +321,9 @@ interface SuggestResponse {
   cwd: string | null;
   /** Whether the recorded source directory currently exists. */
   cwdExists: boolean;
+  /** The project of the home folder, where an agent with no project picked
+      starts (`cwd: "~"`); null for a caller who may not start one there. */
+  home: { project: string; displayName: string } | null;
   spawnTransport: "structured";
   imageInput: {
     claude: ReturnType<typeof runtimeImageCapability>;
@@ -322,6 +337,11 @@ function addDir(dirs: string[], cwd: string | null, project: string): void {
   if (!cwd || dirs.includes(cwd)) return;
   if (project && projectForCwd(cwd) !== project) return;
   dirs.push(cwd);
+}
+
+function homeFolderProject(): SuggestResponse["home"] {
+  const info = projectInfoFromCwd(admittedSpawnCwd("~"));
+  return info ? { project: info.project, displayName: info.displayName } : null;
 }
 
 /** Recent real working directories to prefill the spawn dialog; the current
@@ -358,6 +378,7 @@ export async function spawnSuggestions(req: NextRequest): Promise<NextResponse<S
     dirs,
     cwd: srcCwd,
     cwdExists,
+    home: !scope || scope.owner ? homeFolderProject() : null,
     spawnTransport: transport,
     imageInput: {
       claude: runtimeImageCapability("claude", true),
@@ -547,7 +568,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let launchTier = tierResolution.tier;
 
   const userPrompt = typeof body.prompt === "string" ? body.prompt.trim() : "";
-  let prompt = roleSpawnPrompt(role.value, userPrompt);
+  let prompt = roleSpawnPrompt(role.value, userPrompt, dependencies.seatRulesInFile);
   const { images, error: imageError } = collectImagePayloads(body);
   if (imageError) {
     return NextResponse.json({ error: imageError.error }, { status: imageError.status });
@@ -584,6 +605,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
 
   const registry = registryForCaller ?? await prepareAgentRegistry(req.signal, () => dependencies.registry());
   const clientAttemptId = typeof body.clientAttemptId === "string" ? body.clientAttemptId : null;
+  if (projectStartSeatOperation(clientAttemptId)) {
+    try {
+      if (!dependencies.projectStartAdmission) throw new Error("project start requires serving Viewer admission");
+      dependencies.projectStartAdmission();
+    } catch {
+      return NextResponse.json({ error: "project start admission unavailable", code: "project_start_admission", admission: "refused" }, { status: 403 });
+    }
+  }
   const existingAttempt = clientAttemptId ? registry.spawnReceiptForClientAttempt(clientAttemptId) : null;
   const controlRequest = req.headers.get(CONTROL_REQUEST_HEADER);
   // Only the MCP service can attest which durable claim dispatched this launch.
@@ -672,7 +701,14 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
   let relatedAuthority: (string | null)[] = [];
   let workspacePrincipal: WorkspacePrincipal | null = null;
   let workspaceAccountId: string | null = null;
+  let grantsTelegram = false;
   const authorizeLaunch = (receipt: SpawnReceipt | null = existingAttempt) => {
+    dependencies.projectStartAdmission?.();
+    if (grantsTelegram && spawnActor.kind === "member") {
+      const member = existingTeamStore()?.member(spawnActor.memberId);
+      if (member?.role !== "owner" || member.status !== "active")
+        throw new TeamError("telegram_owner_required", "telegram MCP requires the installation owner's grant", 403);
+    }
     if (workspacePrincipal) {
       const allows = workspacePrincipalAccess(workspacePrincipal);
       const cwdProject = projectForCwd(cwd);
@@ -723,7 +759,16 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     prompt = await composeStructuredFirstMessage(prompt, cwd);
     assertStructuredTextEnvelope(prompt);
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 413 });
+    const message = error instanceof Error ? error.message : String(error);
+    const status = error instanceof StructuredEnvelopeTooLargeError ? 413 : 422;
+    /* Nothing is reserved yet, which 409 would not say: the draft card reads it
+       as a conflict that may have left a worker alive. As for the account refusals below, only an MCP
+       dispatch needs a fence to read as not started; others replay this key. */
+    if (mcpDispatchId && clientAttemptId && !existingAttempt) {
+      await fenceSpawnAdmissionRejection(body as Record<string, unknown>, status,
+        `${message} No launch was reserved under this attempt, so a new request is safe.`, dependencies);
+    }
+    return NextResponse.json({ error: message }, { status });
   }
 
   let launchId: string | null = null;
@@ -784,16 +829,24 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     workspacePrincipal = existingAttempt?.launchProfile.workspace ?? (dependencies.workspacePrincipal !== undefined ? dependencies.workspacePrincipal
       : spawnActor.kind === "member" && team
         ? memberWorkspacePrincipal(team, spawnActor.memberId, explicitProject ?? projectForCwd(cwd))
-        : conversationWorkspacePrincipal((id: string) => registry.conversation(id as `conversation_${string}`), authenticatedCaller?.kind === "agent"
+        : turnWorkspacePrincipal((id: string) => registry.conversation(id as `conversation_${string}`), authenticatedCaller?.kind === "agent"
           ? authenticatedCaller.conversationId : launcher.value?.conversationId ?? pipelineSourceConversationId ?? parentConversationId));
     authorizeLaunch();
     // A replay must retain the guarded workspace and its disk-mode identity.
     if (diskCleaner && existingAttempt && (existingAttempt.agentRole !== "cleaner" || !guardedDiskCleanerProfile(existingAttempt.launchProfile))) {
       return NextResponse.json({ error: "disk cleaner cannot reuse a writable launch" }, { status: 409 });
     }
+    const member = spawnActor.kind === "member" ? team?.member(spawnActor.memberId) : null;
+    // Browser origin and project access do not confer an installation connector.
+    const telegramRestricted = Boolean(workspacePrincipal)
+      || (spawnActor.kind === "member" && (member?.role !== "owner" || member.status !== "active"))
+      || (spawnActor.kind === "agent" && authenticatedCaller?.kind !== "agent");
+    if (requestedTelegram && telegramRestricted)
+      return refuse("telegram MCP requires the installation owner's grant");
     const seatParent = parentRecord?.agentRole === "orchestrator"
       && parentRecord.delegationDepth === 0
       && parentProfile?.parentConversationId == null
+      && !parentProfile?.workspace
       && parentProfile?.mcpServers.includes("telegram") === true;
     const seatLaunch = role.value?.role === "orchestrator" && !parentConversationId
       && authenticatedCaller?.kind !== "agent";
@@ -802,7 +855,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       parentConversationId,
       agentRole: role.value?.role ?? null,
     });
-    const implicitRootTelegram = requestedMcpServers === null && sessionOrigin === "operator-root";
+    const implicitRootTelegram = !telegramRestricted && requestedMcpServers === null && sessionOrigin === "operator-root";
     /* Whether Telegram is set up on this installation decides the grant. A
        connection that is down this minute changes nothing here: the launch
        repairs it, or the host starts without the tool and gets it back on a
@@ -818,12 +871,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (telegramWanted && (engine === "copilot" || engine === "antigravity")) {
       return refuse(`telegram MCP is unsupported by the ${engine === "antigravity" ? "Antigravity" : "Copilot"} engine`);
     }
-    if (telegramWanted) {
-      if (!existingAttempt && !seatLaunch && !seatParent && sessionOriginFor({
-        origin: { kind: authenticatedCaller?.kind === "agent" ? "agent" : "operator" },
-        parentConversationId, agentRole: role.value?.role ?? null,
-      }) === "delegated") return refuse("telegram MCP requires an operator-owned orchestrator seat parent");
-    }
+    if (telegramWanted && !existingAttempt && !seatLaunch && !seatParent && sessionOrigin === "delegated")
+      return refuse("telegram MCP requires an operator-owned orchestrator seat parent");
     const requestedSeatGrant = requestedTelegram && seatParent;
     const telegramSeatGrant = requestedSeatGrant && !telegramLeftOut;
     if (telegramSeatGrant && authenticatedCaller?.kind === "agent"
@@ -862,7 +911,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
        keep the Viewer baseline. This is the request as it was asked, which is
        what an attempt is matched by when it is replayed; the launch itself
        takes {@link grantedServers}. */
-    const requestedServers = ownerRelayHandoffOnly ? ["viewer"]
+    const requestedServers = ownerRelayHandoffOnly || telegramRestricted ? ["viewer"]
       : requestedTelegram && (existingAttempt || (telegramLeftOut && !reportClassGrant))
       ? grantedMcpServers(requestedMcpServers ?? [])
       : existingAttempt && implicitRootTelegram && !reportClassGrant
@@ -874,8 +923,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       : (seatLaunch || requestedSeatGrant) && requestedTelegram
         ? grantedMcpServers(requestedMcpServers)
       : mcpServersForSession({ origin: sessionOrigin, requested: requestedMcpServers });
-    const grantedServers = ownerRelayHandoffOnly ? ["viewer"]
-      : telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
+    const grantedServers = telegramLeftOut ? requestedServers.filter((name) => name !== "telegram") : requestedServers;
+    grantsTelegram = grantedServers.includes("telegram");
     const requestDigestForAccount = (accountId: string, preserveOperationalTitleReplay = false) => {
       const digests = spawnRequestDigests({
         engine,
@@ -1091,6 +1140,18 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     };
     let account: HealthySpawnAccountResolution;
     const ranking = dependencies.seatRecovery ? "seat-recovery" : undefined;
+    /* Operator decision, 2026-12-19: a launch that names a Claude account which
+       cannot start is refused, never started on another Claude account, and
+       the operator is asked in a decision form (one per project and account
+       while it is open). The answer goes back to the agent that asked. */
+    const refuseClaudePin = async (reason: string, problem: "limit" | "login" | null) => {
+      if (spawnProject && problem) requestClaudeAccountDecision({ work: { kind: "launch", project: spawnProject,
+        requesterConversationId: authenticatedCaller?.kind === "agent" ? authenticatedCaller.conversationId : null,
+        title: String(requestProfileTitle ?? "").slice(0, 200) }, accountId: requestedAccountId!, problem });
+      /* The receipt keeps 240 characters, so the cause is cut short first. */
+      return await terminalizePinnedAccountFailure(new Error(`Claude account ${requestedAccountId} cannot start this launch (${reason.slice(0, 40)}). `
+        + `Delegatus never starts it on another Claude account; sign in again or pass another accountId.${problem ? " Operator asked in a form." : ""}`));
+    };
     try {
       assertRequestedAccountBinding();
       account = existingAttempt && existingAttempt.accountId !== null && !(existingAttempt.accountPin && requestedAccountId)
@@ -1135,7 +1196,8 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (admission.kind === "retry-at" || admission.kind === "admissible") {
             account = { ...pinned, admission, requestedAdmission: admission };
           } else {
-            return await terminalizePinnedAccountFailure(error);
+            return await refuseClaudePin(error instanceof Error ? error.message : String(error),
+              admission.reason === "hard-limit" ? "limit" : admission.reason === "auth-failed" ? "login" : null);
           }
         } catch (fallbackError) {
           if (isAccountAdmissionRetryable(fallbackError)) throw fallbackError;
@@ -1161,6 +1223,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
       return await terminalizePinnedAccountFailure(new Error("the requested account is unavailable for this launch"));
     }
     const pinFallback = Boolean(requestedAccountId && !queuedUntil && account.accountId !== requestedAccountId);
+    if (pinFallback && engine === "claude") {
+      const refused = account.requestedAdmission;
+      return await refuseClaudePin(refused?.kind === "unavailable" ? refused.reason : "the account is not available",
+        refused?.kind !== "unavailable" ? null : refused.reason === "hard-limit" ? "limit" : refused.reason === "auth-failed" ? "login" : null);
+    }
     /* Idempotency binds the caller's requested account even when policy
        degrades that pin to a fallback account. A replay can therefore recover
        the admitted fallback while a changed pin still conflicts. */
@@ -1299,7 +1366,7 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
           if (selection.kind !== "available") throw new ProjectAccountRefusedError(selection, engine, spawnProject);
         }
         dependencies.assertAccountAdmission?.(account.accountId);
-        commitAccountAdmission?.();
+        commitAccountAdmission?.({ guardOnly: !accountMutationHeld() });
       }
     });
     if (begun.kind === "conflict") return NextResponse.json({ error: "spawn attempt conflicts with its original request" }, { status: 409 });

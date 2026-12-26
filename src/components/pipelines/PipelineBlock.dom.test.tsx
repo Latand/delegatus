@@ -237,6 +237,33 @@ test("the column-balance reader finds every stage pill through its current name 
   expect(pills.map((pill) => pill.querySelector(".pb-name")?.textContent)).toEqual(["Implement", "Review", "Verify", "Merge"]);
 });
 
+test.each(["en", "uk"] as const)("the existing status shows who holds a merge and returns to its original text on release (%s)", lang => {
+  setLocale(lang);
+  const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
+  const actors = [
+    ["creator", "merge held by creator", "злиття призупинив автор"],
+    ["project seat", "merge held by project seat", "злиття призупинив сіт проєкту"],
+    ["operator", "merge held by operator", "злиття призупинив оператор"],
+  ] as const;
+  const completed = searchPipeline({ state: "completed", cursor: null, closedAt: iso(30), runs: [] });
+  for (const lane of [searchPipeline(), completed, { ...completed, merge: { state: "queued", requestedAt: iso(30) } as Pipeline["merge"] }]) {
+    const progress = () => pipelineProgress(t, summarizePipeline(lane), stage => stage.id);
+    const card = () => mount(<PipelineBlock summary={summarizePipeline(lane)} density="card" nowMs={NOW_MS} />).textContent;
+    const original = [progress(), card()];
+    for (const [actor, en, uk] of actors) {
+      lane.mergeHeldBy = actor;
+      const text = lang === "en" ? en : uk;
+      expect(progress()).toBe(original[0] + " · " + text);
+      expect(card()).toContain(text);
+      const task = mount(<PipelineBlock summary={summarizePipeline(lane)} density="task" nowMs={NOW_MS} />);
+      expect(task.querySelector(".pb-merge")?.textContent).toBe(text);
+      expect(task.querySelector("[data-merge-note]")).toBeNull();
+      delete lane.mergeHeldBy;
+      expect([progress(), card()]).toEqual(original);
+    }
+  }
+});
+
 test.each(["card", "task"] as const)("CPU waiting preserves %s work links and stage controls", density => {
   const pipeline = searchPipeline({ stateDetail: cpuQueueDetail(2, 7 * 60_000) });
   for (const lang of ["en", "uk"] as const) {

@@ -6,7 +6,7 @@ import path from "node:path";
 import * as cooperative from "@/lib/cooperative";
 import { persistProjectAliases, resetProjectAliasesForTests } from "@/lib/projects/aliases";
 import { recordLessonRequest, roleMemoryCollection } from "../roleStore";
-import { ROLE_MEMORY_BOUND, type RoleMemoryRule, type RoleMemoryScopeRow } from "../roleTypes";
+import { ROLE_MEMORY_BOUNDS, type RoleMemoryRule, type RoleMemoryScopeRow } from "../roleTypes";
 import * as store from "./store";
 import { NextRequest } from "next/server";
 import { GET } from "@/app/api/monitor/seat-tick/settings/route";
@@ -19,6 +19,7 @@ import { saveTasks } from "@/lib/tasks/store";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { readSeatTickSettings, effectiveSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { curationAnswer } from "./answer";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 const PROJECT = "status-project", SCOPE = `role:${PROJECT}:builder`, ID = "r_status";
 const NOW = Date.parse("2026-10-12T12:00:00Z"), AT = new Date(NOW).toISOString();

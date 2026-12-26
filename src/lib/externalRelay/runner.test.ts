@@ -1248,11 +1248,13 @@ test("a duplicate claim leaves the held lease alone", async () => {
   const script = stub(
     `const a=process.argv.slice(2);await Bun.stdin.text();await Bun.sleep(500);await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`,
   );
+  const paired = relay(`${server.origin}/v1`);
+  const request = { ...sampleRequest, request_id: "rq_duplicate" };
+  const first = runClaimedRequest(paired, request, undefined, { command: script });
   try {
-    const paired = relay(`${server.origin}/v1`);
-    const request = { ...sampleRequest, request_id: "rq_duplicate" };
-    const first = runClaimedRequest(paired, request, undefined, { command: script });
-    for (let i = 0; i < 30 && readRunLedger().runs.length === 0; i++) await Bun.sleep(20);
+    // The ledger becomes visible before reserveRunAsync returns and marks the
+    // request active. Wait for the original module before checking its copy.
+    for (let i = 0; i < 30 && runningCount(paired.id, "target_1") === 0; i++) await Bun.sleep(20);
     expect(readRunLedger().runs.map((run) => run.requestId)).toContain(request.request_id);
     const routeCopy = await import("./runner.ts" + "?route-copy") as typeof import("./runner");
     expect(routeCopy.runningCount(paired.id, "target_1")).toBe(1);
@@ -1261,7 +1263,7 @@ test("a duplicate claim leaves the held lease alone", async () => {
     expect((await first)?.outcome).toBe("answered");
     expect(completions).toHaveLength(1);
   } finally {
-    await server.close();
+    try { await first; } finally { await server.close(); }
   }
 });
 test("newly confirmed targets default to a 30 minute hard cap and have no grants", async () => {
@@ -1426,6 +1428,7 @@ for (const engine of ["codex", "claude"] as const)
     const script = stub(engine === "codex"
       ? `await Bun.stdin.text();console.log(JSON.stringify({type:'item.started',item:{type:'command_execution',command:'false'}}));await Bun.sleep(5000);`
       : `await Bun.stdin.text();console.log(JSON.stringify({type:'system',subtype:'init',tools:['StructuredOutput','Bash'],mcp_servers:[]}));await Bun.sleep(5000);`);
+    const journal = spyOn(console, "info").mockImplementation(() => {});
     const start = Date.now();
     try {
       const paired = relay(`${server.origin}/v1`);
@@ -1434,11 +1437,16 @@ for (const engine of ["codex", "claude"] as const)
         ...sampleRequest, request_id: `rq_violation_${engine}`,
       }, undefined, { command: script });
       expect(outcome).toMatchObject({ outcome: "failed", reason: "profile_violation" });
+      const finished = journal.mock.calls.find(([label]) => label === "External relay request finished");
+      expect(JSON.parse(String(finished?.[1]))).toMatchObject({
+        profileViolation: engine === "codex" ? "unexpected Codex item" : "unexpected Claude tools",
+      });
       expect(completions).toHaveLength(1);
       expect(Date.now() - start).toBeLessThan(4000);
       expect(readRunLedger().runs).toEqual([]);
       expect(runningCount(paired.id, "target_1")).toBe(0);
     } finally {
+      journal.mockRestore();
       await server.close();
     }
   });
@@ -5417,9 +5425,12 @@ test(`owner ${mode} answers an oversized required parent through a context file`
 
 test.each([
   ["codex", "avatar"], ["claude", "avatar"],
+  ["codex", "album"], ["claude", "album"],
   ["codex", "frames"], ["claude", "frames"],
   ["codex", "bad-type"], ["claude", "bad-type"],
 ] as const)("read-tool result images reach the next %s turn with contract-bound seeds (%s)", async (engine, mode) => {
+  // Only a fresh session replays inbound photos alongside the tool result.
+  if (mode === "album") setRelaySwitch("chain_conversations", false);
   const capture = JSON.parse(fs.readFileSync(path.join(x1Dir, "tool_result_images.json"), "utf8"));
   const tool = mode === "frames" ? "get_media" : "get_profile_photo";
   const sample = capture[tool];
@@ -5430,6 +5441,12 @@ test.each([
     mime_type: mode === "bad-type" ? "image/svg+xml" : "image/png" });
   const request = x1Request("member"); request.request_id = `tool_images_${engine}_${mode}`;
   request.features = [...new Set([...(request.features ?? []), "requester_context", "relay_media_in"])];
+  const album = mode === "album" ? await (await import("sharp")).default({
+    create: { width: 2, height: 3, channels: 3, background: "blue" },
+  }).png().toBuffer() : null;
+  if (album) request.input.conversation[0]!.media = Array.from({ length: 10 }, (_, i) =>
+    ({ kind: "photo" as const, availability: "ready" as const, mime_type: "image/png",
+      ref: `album_${i}`, byte_size: album.length, expires_at: "2099-01-01T00:00:00Z" }));
   request.input.tools = [...request.input.tools!.filter(item => item.name !== "generate_image"),
     { name: "generate_image", summary: "Generate an image", mode: "direct", effect: "action", parameters: { type: "object", properties: { seed_media_refs: { type: "array" } } } }];
   let downloads = 0;
@@ -5447,14 +5464,16 @@ test.each([
       expect(req.url).toStartWith(`/v1/requests/${request.request_id}/media/`);
       expect(req.headers["delegatus-relay-lease"]).toBe(request.lease_id);
       downloads++;
-      return { raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } };
+      const bytes = album && req.url.includes("/media/album_") ? album : png;
+      return { raw: bytes, headers: { "content-type": "image/png", "content-length": String(bytes.length) } };
     }
     return { body: { status: "ok" } };
   });
   const paired = relay(`${server.origin}/v1`); paired.targets[0]!.engine = engine;
   paired.targets[0]!.id = request.target_id;
   const marker = path.join(root, `tool-result-paths-${engine}-${mode}`);
-  const expected = mode === "bad-type" ? 0 : descriptors.length;
+  const expected = mode === "bad-type" ? 0 : album ? 10 : descriptors.length;
+  const previews = Array.from({ length: expected }, (_, i) => (album && i < 9 ? album : png).toString("base64"));
   const fake = stub(`const a=process.argv.slice(2), input=await Bun.stdin.text();
     const frame=input.startsWith('{"type":"user"')?JSON.parse(input):null;
     const prompt=frame?frame.message.content.find(p=>p.type==='text').text:input;
@@ -5466,13 +5485,14 @@ test.each([
       const results=JSON.parse(prompt.match(/<tool_results>\\n([^]*?)\\n<\\/tool_results>/)[1]);
       if(${JSON.stringify(mode)}==='bad-type'&&!results[0].media_notes.join(' ').includes('unsupported_media_type'))process.exit(8);
       const paths=[];for(let i=0;i<a.length;i++)if(a[i]==='--image')paths.push(a[i+1]);
+      const previews=${JSON.stringify(previews)};
       if(${JSON.stringify(engine)}==='codex'){
-        if(paths.length!==${expected})process.exit(3);
-        for(const file of paths)if(Buffer.from(await Bun.file(file).arrayBuffer()).toString('base64')!==${JSON.stringify(png.toString("base64"))})process.exit(4);
+        if(paths.length!==previews.length)process.exit(3);
+        for(const [i,file] of paths.entries())if(Buffer.from(await Bun.file(file).arrayBuffer()).toString('base64')!==previews[i])process.exit(4);
       }else{
         const images=frame?.message.content.filter(p=>p.type==='image')??[];
-        if(images.length!==${expected})process.exit(5);
-        for(const image of images)if(image.source.data!==${JSON.stringify(png.toString("base64"))})process.exit(6);
+        if(images.length!==previews.length)process.exit(5);
+        for(const [i,image] of images.entries())if(image.source.data!==previews[i])process.exit(6);
       }
       await Bun.write(${JSON.stringify(marker)},JSON.stringify(paths));
     }
@@ -5484,8 +5504,8 @@ test.each([
   try {
     const result = await runClaimedRequest(paired, request, undefined, { command: fake });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Photo inspected" } });
-    expect(downloads).toBe(expected);
-    expect(seeds).toEqual(mode === "avatar" ? [{ seed_media_refs: descriptors.map((media: { ref: string }) => media.ref) }] : []);
+    expect(downloads).toBe(album ? 11 : expected);
+    expect(seeds).toEqual(mode === "avatar" || album ? [{ seed_media_refs: descriptors.map((media: { ref: string }) => media.ref) }] : []);
     expect(fs.existsSync(marker)).toBe(true);
     for (const file of JSON.parse(fs.readFileSync(marker, "utf8"))) expect(fs.existsSync(file)).toBe(false);
   } finally { await server.close(); }
@@ -5524,6 +5544,58 @@ for (const scenario of ["public", "loopback-dns", "private-redirect"] as const) 
     expect(readAnswerRecord(paired.id, "target_1", `page_${engine}_${scenario}`)?.profile).toMatchObject({ pageRead: true });
     expect(readAnswerRecord(paired.id, "target_1", `page_${engine}_${scenario}`)?.toolCalls?.[0]).toMatchObject({ local: true, status: scenario === "public" ? "ok" : "denied" });
   } finally { await service.close(); page.closeAllConnections(); await new Promise<void>(resolve => page.close(() => resolve())); }
+});
+
+test.each(["codex", "claude"] as const)("%s answers a large chained group request using the advertised local reader", async engine => {
+  setRelaySwitch("chain_conversations", true);
+  const completions: unknown[] = [], reads: string[] = [];
+  const service = await startTestRelay((req, body) => {
+    if (req.url?.endsWith("/complete")) completions.push(body);
+    return { body: { status: completions.length ? "accepted" : "ok" } };
+  });
+  const paired = relay(`${service.origin}/v1`);
+  paired.targets[0]!.engine = engine;
+  updateRelayStore(store => ({ ...store, relays: [paired] }));
+  const request = { ...sampleRequest, request_id: `group_page_${engine}`, chat: { key: "group-page-fixture", type: "group" },
+    input: { ...sampleRequest.input, requester: { ...contextRequest.input.requester, is_admin: false, can_restrict_members: false },
+      documents: Array.from({ length: 5 }, (_, i) => ({ title: String(i), text: "x".repeat(13600) })) } };
+  // Select a reader from the structured catalogue and the actual CLI schema.
+  // Without a matching reader the native open cannot prove its URL.
+  const script = stub(`
+    const p = await Bun.stdin.text(), args = process.argv;
+    const arg = name => args[args.indexOf(name) + 1];
+    const codex = args.includes('--output-schema');
+    const emit = event => console.log(JSON.stringify(event));
+    if (!codex) emit({type:'system',subtype:'init',session_id:arg(args.includes('--resume')?'--resume':'--session-id'),
+      tools:['StructuredOutput','WebSearch'],mcp_servers:[]});
+    const schema = codex ? await Bun.file(arg('--output-schema')).json() : JSON.parse(arg('--json-schema'));
+    const section = name => JSON.parse(p.split('<'+name+'>\\n')[1]?.split('\\n</'+name+'>')[0] ?? '[]');
+    const [page] = section('tool_results');
+    let answer = {action:'reply',text:page?.output ?? 'unchecked',reply_to:null,calls:[]};
+    if (!page) {
+      const reader = section('tools').find(t => t.mode==='direct' && t.effect==='read' &&
+        t.parameters?.properties?.url && schema.properties.calls.items.properties.tool.enum.includes(t.name));
+      if (reader) answer = {action:'call',text:'',reply_to:null,calls:[
+        {tool:reader.name,arguments:JSON.stringify({url:'https://example.org/page'}),cursor:null}]};
+      else if (codex) emit({type:'item.completed',item:{type:'web_search',action:{type:'open_page'}}});
+      else emit({type:'assistant',message:{content:[{type:'tool_use',name:'WebFetch'}]}});
+    }
+    if (codex) await Bun.write(arg('--output-last-message'),JSON.stringify(answer));
+    else emit({type:'result',subtype:'success',structured_output:answer});
+  `);
+  try {
+    const completion = await runClaimedRequest(paired, request, undefined, { command: script,
+      pageReader: { ...createPageReader(), async readPublicPage(url) {
+        reads.push(url);
+        return { status: "ok", output: "Checked", truncated: false };
+      } } });
+    expect(completion).toMatchObject({ outcome: "answered", answer: { text: "Checked" } });
+    expect(completions).toHaveLength(1);
+    expect(reads).toEqual(["https://example.org/page"]);
+    const record = readAnswerRecord(paired.id, request.target_id, request.request_id);
+    expect(record?.chain?.promptBytes).toBeGreaterThan(68000);
+    expect(record?.toolCalls).toMatchObject([{ tool: "read_page", local: true, status: "ok" }]);
+  } finally { setRelaySwitch("chain_conversations", false); await service.close(); }
 });
 
 for (const engine of ["codex", "codex-cloud"] as const)

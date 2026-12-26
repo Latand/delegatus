@@ -1,13 +1,20 @@
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import { afterEach, beforeEach, describe, setSystemTime } from "bun:test";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
-import { RegistryReadError, type AgentRegistry as AgentRegistryInstance } from "@/lib/agent/registry";
+import { REGISTRY_WRITER_BUSY, RegistryReadError, type AgentRegistry as AgentRegistryInstance } from "@/lib/agent/registry";
+import type { SendReceipt } from "@/lib/runtime/sendSettlement";
+import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { renderCutRetryInput } from "./prompts";
+import { DELIVERED_RELEASE_REASON } from "./engine";
+import { buildManifest, descriptorDigest, digest, physical, identitySchema } from "@/lib/recordedChecks/wire";
+import { RecordedCheckStore, rowSchema, type CheckRow } from "@/lib/recordedChecks/store";
 import { spawn } from "node:child_process";
 import { supervisedRuntimeHostUnavailableReason } from "@/lib/runtime/flags";
 import { Database } from "bun:sqlite";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { fixtureReport, ownFixtureTree, stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { expect, test, crypto, AgentRegistry, fs, path, setAgentRegistryForTests, loadPipelines, savePipelines,
-  patchPipeline, tickPipelines, reserveActivationOnly, spyOn, defaultPipelinePorts } from "./engine.fixture";
+  patchPipeline, tickPipelines, reserveActivationOnly, spyOn, defaultPipelinePorts, harness, create, failedReceipt } from "./engine.fixture";
 
 async function unreservedPark(replacement = true, engine?: "codex" | "claude") {
   const h = await reserveActivationOnly(engine ? [
@@ -804,6 +811,16 @@ test.each(["engine", "worktree", "role"] as const)("reconciliation refuses a for
   } finally { f.close(); }
 });
 
+function recoveryClient(journal: import("@/runtime-host/journal").RuntimeJournal) {
+  return {
+    operationStatus: async (id: string) => journal.operationResult(id),
+    launchDispatchEvidence: async (conversationId: string, launchId: string, messageId: string) =>
+      journal.launchDispatchEvidence(conversationId, launchId, messageId),
+    snapshot: async () => journal.snapshot(),
+    events: async (after: number) => journal.replay(after),
+  } as import("@/lib/runtime/client").RuntimeHostClient;
+}
+
 test.each(["prepublication", "first-message", "first-message-fence"] as const)
 ("receipt lookup failure preserves original %s custody before the reservation callback", async mode => {
   const h = await reserveActivationOnly([
@@ -828,9 +845,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
     if (unavailable) throw new RegistryReadError("agent registry read unavailable");
     return read(key);
   });
-  const client = { operationStatus: async (id: string) => journal.operationResult(id),
-    snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
-  } as import("@/lib/runtime/client").RuntimeHostClient;
+  const client = recoveryClient(journal);
   const durable = defaultPipelinePorts({ spawnRecoveryClient: () => client,
     termination: { terminateOwnedHost: async () => false } });
   h.ports.spawnReceipt = durable.spawnReceipt;
@@ -890,6 +905,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
       const journal = new RuntimeJournal(process.env.LLV_TEST_RETRY_JOURNAL, { structuredHosts: true });
       setAgentRegistryForTests(registry); registerPipelineTick(async () => {});
       const client = { operationStatus: async id => journal.operationResult(id),
+        launchDispatchEvidence: async (...args) => journal.launchDispatchEvidence(...args),
         snapshot: async () => journal.snapshot(), events: async after => journal.replay(after) };
       const result = await patchPipeline(loadPipelines()[0].id, { action: "retry-stage" }, {
         ...defaultPipelinePorts({ spawnRecoveryClient: () => client }),
@@ -901,7 +917,7 @@ test.each(["prepublication", "first-message", "first-message-fence"] as const)
       LLV_TEST_RETRY_JOURNAL: path.join(process.env.LLV_STATE_DIR!, "lookup-runtime.sqlite") },
     stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(20_000) });
     const [exit, stdout, stderr] = await Promise.all([retry.exited, new Response(retry.stdout).text(), new Response(retry.stderr).text()]);
-    expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+    assertStateChildSuccess(exit, stderr);
     expect(JSON.parse(stdout)).toMatchObject({ status: 409 });
     expect(held.error).toContain(reason);
     expect(held.error).toContain("agent registry read unavailable");
@@ -967,10 +983,7 @@ test.each(["pre-host", "fenced-first-message"].flatMap(mode => [false, true].map
   const { SEND_LOST_REASON } = await import("@/lib/runtime/sendSettlement");
   const reason = mode === "pre-host" ? "structured spawn interrupted before identity staging: capability writer refused"
     : DELIVERY_UNVERIFIED_BY_EARLIER_EXECUTOR;
-  const client = {
-    operationStatus: async (id: string) => journal.operationResult(id),
-    snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
-  } as import("@/lib/runtime/client").RuntimeHostClient;
+  const client = recoveryClient(journal);
   try {
     journal.executeOperation({ kind: "spawn", operationId: receipt.launchId, idempotencyKey: receipt.launchId,
       conversationId: receipt.conversationId, engine: receipt.engine, cwd: f.lane.worktreeDir!, prompt: "Review" });
@@ -1063,9 +1076,7 @@ async function retainedClaimedPark(mode: "prepublication" | "first-message", cou
       receipts.push(f.registry.spawnReceipt(receipt.launchId)!);
     }
     savePipelines([f.lane]);
-    const client = { operationStatus: async (id: string) => journal.operationResult(id),
-      snapshot: async () => journal.snapshot(), events: async (after: number) => journal.replay(after),
-    } as import("@/lib/runtime/client").RuntimeHostClient;
+    const client = recoveryClient(journal);
     const ports = defaultPipelinePorts({ spawnRecoveryClient: () => client });
     f.h.ports.spawnReceipt = ports.spawnReceipt;
     f.h.ports.claimSpawnRetry = ports.claimSpawnRetry;
@@ -1239,7 +1250,7 @@ test("missing spawn request count is reconciled durably before retry across a co
       process.exit(0);
     `], { cwd: process.cwd(), env: process.env, stdin: "ignore", stdout: "pipe", stderr: "pipe", signal: AbortSignal.timeout(20_000) });
     const [stdout, stderr, exit] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
-    expect({ exit, stderr }).toEqual({ exit: 0, stderr: "" });
+    assertStateChildSuccess(exit, stderr);
     const recovered = JSON.parse(stdout);
     expect(recovered.status).toBeUndefined();
     expect(recovered.error).toBeUndefined();
@@ -1386,4 +1397,417 @@ test("retry retains original hosts when cleared launch fields have an ordinary e
     expect(f.h.spawnInputs).toHaveLength(1);
     expect(processIdentityStatus(f.identity)).toBe("dead");
   } finally { await f.close(); }
+});
+
+/* A stage launch whose spawn receipt failed on write-lock contention after its
+   first message had already been delivered. The spawn receipt reads `failed`;
+   only the delivery record (the record message_receipt answers from) says
+   the agent received its brief. */
+describe("delivered first message", () => {
+  const CONTENTION = `${REGISTRY_WRITER_BUSY} (registry.staged-recovery); holder=inventory.reconcile pid=4242 age=2443ms`;
+  const LAUNCH = "launch-delivered";
+  const CONVERSATION = "conversation_delivered";
+  const TRANSCRIPT = "/codex/delivered.jsonl";
+  const BUILD_STAGE = [{ id: "build", kind: "run", role: { roleId: "builder" }, engine: "codex", access: "read-write", prompt: "Build", next: null }] as const;
+
+  function record(launchId: string, state: SendReceipt["state"], duplicateRisk = false): SendReceipt {
+    return { operationId: `spawn_message_${launchId}`, kind: "send", conversationId: CONVERSATION, clientMessageId: null, state,
+      reason: state === "failed" ? "first message outcome is unverified" : null, acceptedAt: "1970-01-01T00:16:40.000Z",
+      settledAt: state === "in-flight" ? null : "1970-01-01T00:16:41.000Z", duplicateRisk,
+      resend: state === "delivered" ? "not-needed" : state === "in-flight" ? null : duplicateRisk ? "verify-first" : "safe",
+      evidence: "delivery-record" };
+  }
+
+  /* The lane's first spawn reserves LAUNCH, its first message lands at
+     `deliverAt` and the spawn then fails on writer contention. */
+  async function contendedLaunch(options: { stages?: typeof BUILD_STAGE; deliverAt?: "spawn" | "claim" | "stop" | "never";
+    state?: SendReceipt["state"]; duplicateRisk?: boolean } = {}) {
+    const h = harness();
+    await create(h.ports, options.stages as never);
+    const records = new Map<string, SendReceipt>();
+    const deliver = () => records.set(LAUNCH, record(LAUNCH, options.state ?? "delivered", options.duplicateRisk));
+    const harnessSpawn = h.ports.spawnAgent;
+    let calls = 0;
+    h.ports.spawnAgent = async (input, onReserved, prepare) => {
+      calls++;
+      if (calls > 1) return harnessSpawn(input, onReserved, prepare);
+      await onReserved({ launchId: LAUNCH, conversationId: CONVERSATION });
+      if ((options.deliverAt ?? "spawn") === "spawn") deliver();
+      throw new Error(CONTENTION);
+    };
+    h.ports.spawnReceipt = id => id === LAUNCH ? { ...failedReceipt(id, CONVERSATION, CONTENTION), staged: true,
+      currentGeneration: true, generationMatches: true, writerClaimReleased: true, stagedTranscript: TRANSCRIPT } : null;
+    h.ports.firstMessageDelivery = id => records.get(id) ?? null;
+    const claim = h.ports.claimSpawnRetry;
+    h.ports.claimSpawnRetry = (id, claimId) => {
+      if (options.deliverAt === "claim") deliver();
+      return claim(id, claimId);
+    };
+    const stop = h.ports.stopStageAgent;
+    h.ports.stopStageAgent = async (target, stopOptions) => {
+      if (options.deliverAt === "stop") deliver();
+      return stop(target, stopOptions);
+    };
+    // Provisioning takes a tick before the first launch; stop at that launch.
+    for (let tick = 0; tick < 3 && calls === 0; tick++) await tickPipelines([], h.ports);
+    expect(calls).toBe(1);
+    return { h, records, calls: () => calls };
+  }
+
+  /** The project's seat is conversation_seat. The seat file outlives one
+      test, so a later case replays the same activated intent. */
+  function seatProject(project: string, now: string) {
+    const begun = beginOrchestratorSeatIntent({ project, clientRequestId: "seat-release", mode: "spawn", mandate: "Run the project", now });
+    if (begun.kind === "begun") {
+      expect(completeOrchestratorSeatIntent({ project, clientRequestId: "seat-release", conversationId: "conversation_seat", path: null, now }).kind).toBe("activated");
+    } else expect(begun.kind).toBe("completed");
+  }
+
+  /** The agent of the delivered launch is gone and its transcript is quiet. */
+  function deadAgent(h: ReturnType<typeof harness>, transcriptAt = 0) {
+    h.ports.conversationDeliveryOutstanding = () => false;
+    h.ports.conversationHostProcess = async () => ({ state: "gone", pid: null });
+    h.ports.stageHostTreeStillRunning = () => null;
+    h.ports.withRetryRegistryWriter = (_stateFilename, validate, commit) => { validate(); commit(); return true; };
+    h.durableTurns.set(TRANSCRIPT, { turn: "busy", message: null, lastRecordAt: transcriptAt });
+  }
+
+  test.each([
+    { state: "delivered" as const, duplicateRisk: false },
+    { state: "in-flight" as const, duplicateRisk: false },
+    { state: "failed" as const, duplicateRisk: true },
+  ])("a launch whose delivery record answers $state is kept, never stopped, retired or relaunched", async ({ state, duplicateRisk }) => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE, state, duplicateRisk });
+    await tickPipelines([], f.h.ports);
+    let lane = loadPipelines()[0]!;
+    expect(lane.state).toBe("needs_decision");
+    expect(lane.stateDetail).toContain(`delivery record for spawn_message_${LAUNCH} answers`);
+    expect(lane.runs[0]!.attempts[0]).toMatchObject({ launchId: LAUNCH, conversationId: CONVERSATION });
+    expect(lane.runs[0]!.attempts[0]!.retiredLaunches).toBeUndefined();
+    expect(f.h.calls.filter(call => call.startsWith("stop-host:"))).toEqual([]);
+    f.h.advanceWallClock(60 * 60_000);
+    await tickPipelines([], f.h.ports);
+    lane = loadPipelines()[0]!;
+    expect(lane.runs[0]!.attempts).toHaveLength(1);
+    expect(f.calls()).toBe(1);
+  });
+
+  test("control: a record that proves the first message never executed still retires and relaunches", async () => {
+    const f = await contendedLaunch({ state: "failed", duplicateRisk: false });
+    await tickPipelines([], f.h.ports);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.retiredLaunches?.map(row => row.launchId)).toEqual([LAUNCH]);
+  });
+
+  test.each(["claim", "stop"] as const)("a delivery that lands during the %s await keeps the launch", async deliverAt => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE, deliverAt });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    expect(f.records.get(LAUNCH)?.state).toBe("delivered");
+    expect(lane).toMatchObject({ state: "needs_decision" });
+    expect(lane.stateDetail).toContain("answers delivered");
+    expect(lane.runs[0]!.attempts[0]).toMatchObject({ launchId: LAUNCH });
+    expect(lane.runs[0]!.attempts[0]!.retiredLaunches).toBeUndefined();
+    expect(f.calls()).toBe(1);
+  });
+
+  test("retry-stage releases a dead delivered launch into one fresh attempt on the preserved worktree", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    const result = await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports);
+    expect(result.error).toBeUndefined();
+    let attempts = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempts).toHaveLength(2);
+    expect(attempts[0]).toMatchObject({ state: "failed", launchId: LAUNCH, conversationId: CONVERSATION,
+      error: expect.stringContaining("released by retry-stage") });
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    attempts = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempts[1]).toMatchObject({ n: 2, state: "running", launchId: "launch-1" });
+    expect(f.calls()).toBe(2);
+    expect(f.h.spawnInputs.map(input => input.clientAttemptId)).toEqual([`pipeline_${lane.id}_build_2`]);
+    // The fresh attempt continues from the released attempt's work: its input
+    // is the cut-retry input of attempt 1, and no reset touched the worktree.
+    expect(attempts[1]!.input).toBe(renderCutRetryInput(attempts[0]!.input ?? null, 1, DELIVERED_RELEASE_REASON));
+    expect(f.h.calls.filter(call => /reset --hard|clean -/.test(call))).toEqual([]);
+    // Replaying the same retry cannot start a third attempt.
+    expect((await patchPipeline(lane.id, { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, f.h.ports)).error).toBeDefined();
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+  });
+
+  test.each([
+    { name: "the agent is still running", setup: (h: ReturnType<typeof harness>) => { h.ports.conversationHostProcess = async () => ({ state: "alive", pid: 4242 }); }, error: "is still running" },
+    { name: "host death is unproven", setup: (h: ReturnType<typeof harness>) => { h.ports.conversationHostProcess = async () => ({ state: "unknown", pid: null }); }, error: "not proven stopped" },
+    { name: "a host process survives", setup: (h: ReturnType<typeof harness>) => { h.ports.stageHostTreeStillRunning = () => "engine pid 4243"; }, error: "is still running" },
+    { name: "a delivery is pending", setup: (h: ReturnType<typeof harness>) => { h.ports.conversationDeliveryOutstanding = () => true; }, error: "pending delivery" },
+    { name: "the transcript moved recently", setup: (h: ReturnType<typeof harness>) => { h.durableTurns.set(TRANSCRIPT, { turn: "busy", message: null, lastRecordAt: Date.parse(h.ports.now()) - 60_000 }); }, error: "not idle yet" },
+    { name: "the transcript is unreadable", setup: (h: ReturnType<typeof harness>) => { h.durableTurns.delete(TRANSCRIPT); }, error: "could not be read" },
+    { name: "the worktree is gone", setup: (h: ReturnType<typeof harness>) => { h.setWorktreePresent(false); }, error: "worktree is not present" },
+    { name: "the native writer claim is held", setup: (h: ReturnType<typeof harness>) => {
+      const receipt = h.ports.spawnReceipt;
+      h.ports.spawnReceipt = id => { const row = receipt(id); return row && { ...row, writerClaimReleased: false }; };
+    }, error: "writer custody" },
+  ])("retry-stage keeps a delivered launch when $name", async ({ setup, error }) => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    setup(f.h);
+    const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+    const message = String(result.error);
+    expect(result.status).toBe(409);
+    expect(message.startsWith("delivered stage launch release refused: ")).toBe(true);
+    expect(message).toContain(error);
+    const current = loadPipelines()[0]!;
+    expect(current.state).toBe("needs_decision");
+    expect(current.runs[0]!.attempts).toHaveLength(1);
+    expect(current.runs[0]!.attempts[0]).toMatchObject({ launchId: LAUNCH });
+    await tickPipelines([], f.h.ports);
+    expect(f.calls()).toBe(1);
+  });
+
+  test("a launch that becomes alive while the release reads its transcript keeps the attempt", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    deadAgent(f.h);
+    const read = f.h.ports.durableTurnEvidence;
+    f.h.ports.durableTurnEvidence = async (...args) => {
+      f.h.ports.stageHostTreeStillRunning = () => "resumed engine pid 4244";
+      return read(...args);
+    };
+    const result = await patchPipeline(loadPipelines()[0]!.id, { action: "retry-stage" }, f.h.ports);
+    expect(result).toMatchObject({ status: 409, error: expect.stringContaining("evidence changed") });
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+  });
+
+  test("only the lane creator, the project seat or the operator may release a delivered launch", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    const worker = { kind: "agent" as const, conversationId: "conversation_worker", role: "builder" };
+    const refused = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports, worker);
+    expect(refused).toMatchObject({ status: 403, error: expect.stringContaining("only the lane creator") });
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+    seatProject(lane.project, f.h.ports.now());
+    const seat = { kind: "agent" as const, conversationId: "conversation_seat", role: "orchestrator" };
+    expect((await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports, seat)).error).toBeUndefined();
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(2);
+    expect(loadPipelines()[0]!.runs[0]!.attempts[1]!.launchedBy?.actor).toMatchObject({ conversationId: "conversation_seat" });
+  });
+
+  /* Lanes parked by the release before this change: the delivered launch was
+     retired, and the relaunch or recovery then parked the attempt. */
+  test.each([
+    { name: "spawn evidence conflict after a relaunch", relaunch: true,
+      error: "stage spawn evidence conflicts: reserved launch does not match the current registry generation and native owner; original launch retained" },
+    { name: "no-dispatch refusal citing the stale failed copy", relaunch: false,
+      error: `stage launch recovery cannot prove no dispatch began: a reserved receipt is not recorded on the attempt as safely retired; reconcile original operation spawn_message_${LAUNCH} (failed; ${CONTENTION}), then retry-stage; original launch retained, no resend` },
+  ])("a lane stuck before the change becomes retryable: $name", async ({ relaunch, error }) => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lanes = loadPipelines();
+    const lane = lanes[0]!;
+    const attempt = lane.runs[0]!.attempts[0]!;
+    attempt.retiredLaunches = [{ launchId: LAUNCH, conversationId: CONVERSATION, error: CONTENTION, retiredAt: f.h.ports.now() }];
+    Object.assign(attempt, relaunch
+      ? { launchId: "launch-relaunch", conversationId: "conversation_relaunch", error }
+      : { launchId: null, conversationId: null, error });
+    lane.stateDetail = error;
+    savePipelines(lanes);
+    const spawnReceipt = f.h.ports.spawnReceipt;
+    f.h.ports.spawnReceipt = id => id === "launch-relaunch"
+      ? { ...failedReceipt(id, "conversation_relaunch", CONTENTION), staged: true, currentGeneration: false, writerClaimReleased: true }
+      : spawnReceipt(id);
+    deadAgent(f.h);
+    const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+    expect(result.error).toBeUndefined();
+    await tickPipelines([], f.h.ports);
+    await tickPipelines([], f.h.ports);
+    const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+    expect(attempts.map(row => row.state)).toEqual(["failed", "running"]);
+    expect(f.h.spawnInputs.map(input => input.clientAttemptId)).toEqual([`pipeline_${lane.id}_build_2`]);
+  });
+
+  /** A recorded check the delivered agent handed off, bound to CONVERSATION
+      and owned by this live test process, so it still holds custody. */
+  async function recordedHold(laneId: string, project: string) {
+    const root = fs.mkdtempSync(path.join(process.env.TMPDIR!, "delivered-recorded-check-"));
+    fs.writeFileSync(path.join(root, "source.ts"), "export const check = true;\n");
+    const manifest = await buildManifest({ cwd: root, deadline: Date.now() + 3_600_000, executionMs: 1000,
+      executionEnvironment: {}, selection: ["delivered-check"], configurationDigest: digest("delivered-check"),
+      roots: [{ directory: root, purpose: "evidence" }], inputs: [{ root, file: "source.ts" }],
+      outputs: [{ root, file: "output.log" }], completion: { root, file: "complete.json" } });
+    const owner = identitySchema.parse(captureProcessIdentity(process.pid));
+    const body = { version: 1 as const, runId: digest(["delivered-check", laneId]), manifest, argv: ["fixture"], recorder: owner,
+      directoryIdentity: physical(root), startedAt: Date.now(), startedUptimeMs: 1, deadlineUptimeMs: manifest.deadlineUptimeMs };
+    const row: CheckRow = rowSchema.parse({ id: body.runId, request: digest(["delivered-check-request", laneId]), binding: {
+      project, pipeline: laneId, stage: "build", attempt: 1, launch: LAUNCH, conversation: CONVERSATION, session: "session-delivered",
+      runtimeFence: "fixture-fence", endpoint: "fixture", host: owner,
+    }, log: path.join(root, "check.log"), descriptor: { ...body, wrapper: owner, descriptorDigest: descriptorDigest(body) },
+      revision: 1, admission: "preparing", reason: "handed off by the delivered agent", result: null, notification: null, acknowledgement: null });
+    const store = new RecordedCheckStore();
+    try { await store.write(row, null); } finally { store.close(); }
+    return {
+      /** The check settles: its admission was refused, so it holds nothing. */
+      clear: async () => {
+        const settle = new RecordedCheckStore();
+        try { await settle.write({ ...row, revision: 2, admission: "refused", reason: "settled" }, 1); } finally { settle.close(); }
+      },
+    };
+  }
+
+  test("a recorded check of the delivered agent keeps the attempt until it settles", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    const hold = await recordedHold(lane.id, lane.project);
+    let cleared = false;
+    try {
+      const refused = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+      expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("recorded check of launch") });
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+      expect(loadPipelines()[0]!.runs[0]!.attempts[0]).toMatchObject({ launchId: LAUNCH });
+      await tickPipelines([], f.h.ports);
+      expect(f.calls()).toBe(1);
+      await hold.clear();
+      cleared = true;
+      expect((await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports)).error).toBeUndefined();
+      await tickPipelines([], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      expect(loadPipelines()[0]!.runs[0]!.attempts.map(row => row.state)).toEqual(["failed", "running"]);
+      expect(f.calls()).toBe(2);
+    } finally { if (!cleared) await hold.clear(); }
+  });
+
+  test("a recorded check handed off while the release reads the transcript keeps the attempt", async () => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const lane = loadPipelines()[0]!;
+    deadAgent(f.h);
+    const read = f.h.ports.durableTurnEvidence;
+    let hold: Awaited<ReturnType<typeof recordedHold>> | null = null;
+    f.h.ports.durableTurnEvidence = async (...args) => {
+      hold ??= await recordedHold(lane.id, lane.project);
+      return read(...args);
+    };
+    try {
+      const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports);
+      expect(hold).not.toBeNull();
+      expect(result).toMatchObject({ status: 409, error: expect.stringContaining("evidence changed") });
+      expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+      await tickPipelines([], f.h.ports);
+      expect(f.calls()).toBe(1);
+    } finally { await (hold as Awaited<ReturnType<typeof recordedHold>> | null)?.clear(); }
+  });
+
+  /* Lane a1fd951c's shape: beside the delivered launch, the attempt reserved
+     a relaunch whose spawn failed on the writer lock before any host, session
+     or registry generation existed. Its evidence comes from the production
+     registry and ports; only the delivered launch's dead host is stubbed. */
+  test.each([
+    { name: "a relaunch that failed before staging is released by its creator", stage: false, place: "retired" as const },
+    { name: "an unbound reservation that failed before staging is released by its creator", stage: false, place: "history" as const },
+    { name: "a staged relaunch whose host evidence is unknown still refuses", stage: true, place: "retired" as const },
+  ])("$name", async ({ stage, place }) => {
+    const f = await contendedLaunch({ stages: BUILD_STAGE });
+    await tickPipelines([], f.h.ports);
+    const root = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "unstaged-relaunch-"));
+    const registry = new AgentRegistry(path.join(root, "agent-registry.json"));
+    setAgentRegistryForTests(registry);
+    try {
+      const lanes = loadPipelines();
+      const lane = lanes[0]!;
+      const begun = registry.beginSpawnRequest({ engine: "codex", cwd: root, transport: "structured", role: "builder",
+        launchProfile: { title: "Relaunch" }, clientAttemptId: `pipeline_${lane.id}_build_1`,
+        conversationId: `conversation_${crypto.randomUUID()}` });
+      if (begun.kind !== "created") throw new Error("failed to reserve the relaunch fixture");
+      const { launchId: relaunch, conversationId: relaunchConversation } = begun.receipt;
+      if (stage) {
+        const artifactPath = path.join(root, "relaunch.jsonl");
+        fs.writeFileSync(artifactPath, "");
+        expect(registry.stageStructuredSpawn(relaunch, { key: { engine: "codex", sessionId: crypto.randomUUID() }, artifactPath,
+          cwd: root, accountId: "account-a", launchProfile: begun.receipt.launchProfile, status: "dead", host: null,
+          structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null }).kind).toBe("settled");
+      }
+      const lockFailure = `${REGISTRY_WRITER_BUSY} (spawn.setup-custody); holder=inventory.reconcile pid=4243 age=1200ms`;
+      expect(registry.failStructuredSpawn(relaunch, lockFailure).claimed).toBe(true);
+      const production = defaultPipelinePorts();
+      expect(production.spawnReceipt(relaunch)).toMatchObject({ state: "failed", conversationId: relaunchConversation, staged: stage });
+      expect(production.conversationRegistered!(relaunchConversation)).toBe(stage);
+      expect(await production.conversationHostProcess!(relaunchConversation, { requireProcessEvidence: true })).toMatchObject({ state: "unknown" });
+      expect(production.conversationHostExited!(relaunchConversation, relaunch)).toBe(false);
+
+      const attempt = lane.runs[0]!.attempts[0]!;
+      const error = "stage spawn evidence conflicts: reserved launch does not match the current registry generation and native owner; original launch retained";
+      attempt.retiredLaunches = [{ launchId: LAUNCH, conversationId: CONVERSATION, error: CONTENTION, retiredAt: f.h.ports.now() },
+        ...place === "retired" ? [{ launchId: relaunch, conversationId: relaunchConversation, error: lockFailure, retiredAt: f.h.ports.now() }] : []];
+      Object.assign(attempt, { launchId: null, conversationId: null, error });
+      lane.stateDetail = error;
+      savePipelines(lanes);
+
+      deadAgent(f.h);
+      const own = (conversationId: string) => conversationId === relaunchConversation;
+      const receipt = f.h.ports.spawnReceipt;
+      const records = f.h.ports.firstMessageDelivery!;
+      f.h.ports.spawnReceipt = id => id === relaunch ? production.spawnReceipt(id) : receipt(id);
+      f.h.ports.firstMessageDelivery = id => id === relaunch ? production.firstMessageDelivery!(id) : records(id);
+      f.h.ports.conversationRegistered = id => own(id) ? production.conversationRegistered!(id) : true;
+      f.h.ports.conversationDeliveryOutstanding = id => own(id) ? production.conversationDeliveryOutstanding!(id) : false;
+      f.h.ports.conversationHostProcess = async (id, options) => own(id) ? production.conversationHostProcess!(id, options) : { state: "gone", pid: null };
+      f.h.ports.conversationHostExited = (id, launchId) => own(id) ? production.conversationHostExited!(id, launchId) : false;
+      f.h.ports.stageHostTreeStillRunning = ids => production.stageHostTreeStillRunning!(ids.filter(own));
+
+      seatProject(lane.project, f.h.ports.now());
+      const creator = { kind: "agent" as const, conversationId: "conversation_creator", role: "builder" };
+      const result = await patchPipeline(lane.id, { action: "retry-stage" }, f.h.ports, creator);
+      if (stage) {
+        expect(result).toMatchObject({ status: 409, error: expect.stringContaining(`the host of launch ${relaunch} is not proven stopped`) });
+        await tickPipelines([], f.h.ports);
+        expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+        expect(f.h.spawnInputs).toEqual([]);
+        return;
+      }
+      expect(result.error).toBeUndefined();
+      await tickPipelines([], f.h.ports);
+      await tickPipelines([], f.h.ports);
+      const attempts = loadPipelines()[0]!.runs[0]!.attempts;
+      expect(attempts.map(row => row.state)).toEqual(["failed", "running"]);
+      expect(attempts[1]!.launchedBy?.actor).toMatchObject({ conversationId: "conversation_creator" });
+      expect(f.h.spawnInputs.map(input => input.clientAttemptId)).toEqual([`pipeline_${lane.id}_build_2`]);
+      // The released relaunch stays failed and unregistered: nothing reused it.
+      expect(production.spawnReceipt(relaunch)).toMatchObject({ state: "failed", staged: false });
+      expect(production.conversationRegistered!(relaunchConversation)).toBe(false);
+    } finally { registry.close(); setAgentRegistryForTests(null); }
+  });
+
+  test("the production reader answers from the delivery record after the spawn receipt failed", async () => {
+    const root = fs.mkdtempSync(path.join(process.env.LLV_STATE_DIR!, "delivered-first-message-"));
+    const registry = new AgentRegistry(path.join(root, "agent-registry.json"));
+    setAgentRegistryForTests(registry);
+    try {
+      const begun = registry.beginSpawnRequest({ engine: "codex", cwd: root, transport: "structured", role: "builder",
+        launchProfile: { title: "Delivered first message" }, clientAttemptId: "delivered-first-message",
+        conversationId: `conversation_${crypto.randomUUID()}` });
+      if (begun.kind !== "created") throw new Error("failed to reserve the delivered launch fixture");
+      const { launchId, conversationId } = begun.receipt;
+      const artifactPath = path.join(root, "stage.jsonl");
+      fs.writeFileSync(artifactPath, "");
+      expect(registry.stageStructuredSpawn(launchId, { key: { engine: "codex", sessionId: crypto.randomUUID() }, artifactPath,
+        cwd: root, accountId: "account-a", launchProfile: begun.receipt.launchProfile, status: "dead", host: null,
+        structuredHost: null, claimEpoch: 1, claimOwner: null, pendingAction: null }).kind).toBe("settled");
+      const operationId = `spawn_message_${launchId}`;
+      const held = registry.holdDelivery(conversationId as never, "Build", `spawn_${launchId}`, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      const ports = defaultPipelinePorts();
+      expect(ports.firstMessageDelivery!(launchId)).toMatchObject({ operationId, state: "in-flight" });
+      registry.recordDeliveryOutcome(held.id, "delivered");
+      expect(registry.failStructuredSpawn(launchId, CONTENTION).claimed).toBe(true);
+      expect(ports.spawnReceipt(launchId)).toMatchObject({ state: "failed", error: CONTENTION });
+      expect(ports.firstMessageDelivery!(launchId)).toMatchObject({ operationId, state: "delivered", resend: "not-needed" });
+      expect(ports.firstMessageDelivery!("launch-never-sent")).toBeNull();
+    } finally { registry.close(); setAgentRegistryForTests(null); }
+  });
 });

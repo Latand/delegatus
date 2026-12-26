@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { agentCodexPublicationPolicy, agentPublicationIdentityEnv } from "./agentPublicationIdentity";
+import { REPOSITORY_IDENTITY } from "./repositoryCommitIdentity";
 import os from "node:os";
 import path from "node:path";
 
@@ -56,10 +57,11 @@ test.each([{ include_only: ["PATH"] }, { filters: { PATH: "include" } }])("Codex
 });
 
 test("Codex shell inclusion filters preserve shared package cache pins", () => {
-  const source = { NODE_ENV: "test", BUN_INSTALL_CACHE_DIR: "/machine/bun", UV_CACHE_DIR: "/machine/uv", GOMODCACHE: "/machine/go" };
+  const source = { NODE_ENV: "test", BUN_INSTALL_CACHE_DIR: "/machine/bun", UV_CACHE_DIR: "/machine/uv",
+    PIP_CACHE_DIR: "/machine/pip", GOMODCACHE: "/machine/go" };
   const result = agentCodexPublicationPolicy({ include_only: ["PATH", "HOME"] }, source);
   expect(result.set).toMatchObject({ BUN_INSTALL_CACHE_DIR: source.BUN_INSTALL_CACHE_DIR,
-    UV_CACHE_DIR: source.UV_CACHE_DIR, GOMODCACHE: source.GOMODCACHE });
+    UV_CACHE_DIR: source.UV_CACHE_DIR, PIP_CACHE_DIR: source.PIP_CACHE_DIR, GOMODCACHE: source.GOMODCACHE });
   expect(result.include_only).toEqual(expect.arrayContaining(Object.keys(source).filter(key => key !== "NODE_ENV")));
 });
 
@@ -80,6 +82,22 @@ test("Codex filtered shell resolves Bun and uv caches after HOME and XDG isolati
       expect(result.exitCode).toBe(0);
       expect(result.stdout.toString().trim()).toBe(access.env.UV_CACHE_DIR!);
     }
-    expect(policy.include_only).toEqual(expect.arrayContaining(["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "GOMODCACHE"]));
+    expect(policy.include_only).toEqual(expect.arrayContaining(["BUN_INSTALL_CACHE_DIR", "UV_CACHE_DIR", "PIP_CACHE_DIR", "GOMODCACHE"]));
   } finally { access.cleanup(); }
+});
+
+test.each([
+  ["a personal mailbox without the configured mark", {}, false],
+  ["a personal mailbox marked configured", { configured: true }, true],
+  ["a mark that is not true", { configured: "yes" }, false],
+  ["a mark beside a refusal", { configured: true, refusal: "GitHub commit identity is unavailable. Sign in with gh auth login --hostname github.com and retry." }, false],
+  ["an unknown refusal", { refusal: "other" }, false],
+  ["a mailbox with a line break", { configured: true, break: true }, false],
+] as const)("a launch binding with %s is checked without showing the mailbox", (_shape, extra, admitted) => {
+  const { break: broken, ...fields } = extra as { break?: boolean };
+  const email = ["fixture", "example.invalid"].join("@") + (broken ? "\nspoofed" : "");
+  const env = { GIT_AUTHOR_NAME: "Repository Fixture", GIT_AUTHOR_EMAIL: email, GIT_COMMITTER_NAME: "Repository Fixture", GIT_COMMITTER_EMAIL: email };
+  const bind = () => agentPublicationIdentityEnv({ HOME: process.env.HOME, PATH: process.env.PATH, [REPOSITORY_IDENTITY]: JSON.stringify({ policy: "repository", env, ...fields }) });
+  if (admitted) expect(bind()).toMatchObject(env);
+  else expect(bind).toThrow(new Error("Invalid repository Git identity (values withheld)"));
 });

@@ -11,16 +11,17 @@ import { statePath } from "@/lib/configDir";
 import { staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { canonicalProject, projectAliasKeys, projectAliasSnapshot } from "@/lib/projects/aliases";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
+import { waitForStateLock } from "@/lib/state/lockWait";
 import { effectiveCurationSetting, readSeatTickSettings, seatTickSettingsPath } from "@/lib/monitor/seatTickSettings";
 import { initializeStateCollections, SqliteStateCollection, stateCollectionsInitialized, stateDatabaseSignature, StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 
-import { appendRule as appendWithPolicy, archivedRule, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
+import { appendRule as appendWithPolicy, archivedRule, isPrinciple, isRuleParent, lessonPatternSource, retainRules as retainWithPolicy, leavingOrder, mergedDecisionProvenance, withDecisionAncestry, operatorAccepted, pendingCorrection, sameRule, scopeChars } from "./roleConsolidate";
 import { roleMemoryEnabled, roleMemorySelectorEnabled, swarmRulesEnabled } from "./settings";
 import { swarmRulesForRole, swarmScope, SWARM_ROLE_IDS, SWARM_ROLE_BOUND, publicSwarmTextMatcher } from "./swarmPack";
 import { engineMemoryOff } from "./source";
 import { curationRevision, curationView, machinePassAuthority, passIsLive } from "./curation/store";
 import { holdsMergedProjectForm, recoverDecisionAncestry, activeProfileBasis, privacyRuleRevision, profileScopeKeys, projectViewRows, projectViewRowsCooperatively, projectViewUnaffectedByChanges, roleScopeKeys, roleViewVersion, rowsWithScopeHistory, scopeRowForRewrite, hasCuratorRewrite, revertedCuratorRewrites } from "./roleViewSource";
-import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeKind, scopeProject, scopeRole } from "./roleScopes";
+import { crossProjectRoleScope, isCrossProjectRoleScope, MACHINE_SCOPE, scopeBound, scopeKind, scopeProject, scopeRole } from "./roleScopes";
 import type { ProfileRulesView } from "./profile";
 import { keepHistory, scopeRowWithEntry } from "./roleHistoryRows";
 import { renderLearnedRulesSelection } from "./roleRender";
@@ -29,7 +30,7 @@ import { buildLessonIndex, lessonPatternsIn, type LessonIndex } from "./lessonMa
 import { roleRowsWithPrefix, scopeMembershipRows, storedRuleTexts, retainedRuleWording, ruleWordingHash } from "./roleViewSource";
 import { deliveredRuleIds } from "./deliveryLedger";
 import {
-  MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_BOUND, ROLE_MEMORY_HISTORY_LIMIT,
+  MAX_LESSONS_PER_ATTEMPT, ROLE_MEMORY_HISTORY_LIMIT,
   type LessonInput, type LessonRequestRow, type RoleMemoryProjectView, type RoleMemoryRow,
   type RoleMemoryRule, type RoleMemoryScopeRow, type RuleSource, type StageRuleSource, type SeatRuleSource, type OperatorRuleSource, type RuleView, type ScopeView, type StageLessonView,
   type RewriteInput, type RuleRevision, type RuleRevisionView, type RulePrivacyHint, type ProblemInput,
@@ -219,7 +220,7 @@ export function joinMovedScopes(now = new Date().toISOString(), scopeKeys: () =>
         tx.put({ ...rule, state: "merged", reason: "duplicate", mergedInto: earlier.id, mergedAt: now, changedAt: now });
         merged.push({ from: rule.id, into: earlier.id });
       }
-      const retained = retainWithPolicy(joined, now, new Set(joined.length ? [joined.reduce((latest, rule) => rule.changedAt > latest.changedAt ? rule : latest).id] : []), ROLE_MEMORY_BOUND, policies.get(from));
+      const retained = retainWithPolicy(joined, now, new Set(joined.length ? [joined.reduce((latest, rule) => rule.changedAt > latest.changedAt ? rule : latest).id] : []), scopeBound(into), policies.get(from));
       for (const changed of retained.changed) tx.put(changed);
       const archived = retained.archived;
       const revision = Math.max(current.revision, source.revision) + 1;
@@ -416,7 +417,7 @@ export function recoverCuratorWording(tx: Pick<RuleTransaction, "get">, row: Rol
   }
 }
 
-export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
+export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text: Pick<RoleMemoryRule, "rule" | "why" | "hints" | "wordingRevision" | "revisedBy" | "layer" | "parent">, revisedBy: RuleRevision): { updated: RoleMemoryRule; version: string } {
   const version = newRuleId(tx);
   const prior: RoleMemoryRule = { ...recoverCuratorWording(tx, current), id: version, state: "archived", reason: "rewritten", versionOf: current.id, changedAt: revisedBy.at };
   prior.snapshotHash = ruleWordingHash(prior.rule);
@@ -426,9 +427,23 @@ export function versionedRule(tx: RuleTransaction, current: RoleMemoryRule, text
   const wordingRevision = revisedBy.revertedTo
     ? text.wordingRevision ?? (text.revisedBy?.by === "agent" ? text.revisedBy : undefined)
     : revisedBy;
-  const updated = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
+  // A layer is the curator's word about one text. An agent's new wording of a
+  // principle is selected like any practice until a pass layers it again, and
+  // a revert to the layered text brings its layer back.
+  const updated: RoleMemoryRule = { ...current, rule: text.rule, why: text.why, hints: text.hints, changedAt: revisedBy.at,
     ...(current.operatorCorrection ? { correctionAt: current.correctionAt ?? current.changedAt } : {}),
     revisedBy, wordingRevision, versions: [...(current.versions ?? []), version] };
+  if (revisedBy.revertedTo) {
+    // Restore the saved wording's own metadata, including absence. Its scope
+    // may have changed and a former parent may have been withdrawn.
+    delete updated.layer;
+    delete updated.parent;
+    if (text.layer && (text.layer !== "principle" || isPrinciple({ ...updated, layer: text.layer }))) updated.layer = text.layer;
+    if (text.parent && text.layer !== "principle" && isRuleParent(tx.get(`r:${text.parent}`), updated)) updated.parent = text.parent;
+  } else if (revisedBy.by === "agent" && current.layer === "principle") {
+    delete updated.layer;
+    delete updated.parent;
+  }
   tx.put(updated);
   return { updated, version };
 }
@@ -519,7 +534,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
         || !held.active.includes(target.id) || (!rewriteScopes.includes(scope) && !operatorForm)) {
         // Suggestions use the very same active-scope authority as the write.
         // A miss never resolves implicitly or consumes the lesson request.
-        const candidates = rewriteScopes.flatMap(scope => {
+        const candidates = rewriteScopes.filter(scope => !isCrossProjectRoleScope(scope)).flatMap(scope => {
           const held = tx.get(`s:${scope}`);
           return held?.kind === "scope" ? held.active.flatMap(id => {
             const row = tx.get(`r:${id}`);
@@ -532,12 +547,17 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
       if ((operatorAccepted(target) || target.keptByOperatorAt) && input.source.origin !== "operator") {
         throw new RoleMemoryRefusal("RULE_OPERATOR_DECISION", "only the operator can amend this guidance");
       }
+      // A stage or seat may read a curator's role-wide rule without having
+      // authority to change it. Preserve the operator's own form amendments.
+      if (isCrossProjectRoleScope(scope) && !operatorForm) {
+        throw new RoleMemoryRefusal("RULE_NOT_READABLE", "only the curator can rewrite a role rule for every project. Leave a role lesson for this project");
+      }
       if (sameRule(target.rule, input.rewrite.rule)) throw new RoleMemoryRefusal("LESSON_INVALID", "rewrite must change the rule text");
       const by = input.source.origin === "operator" ? "operator" : "agent";
       const { updated, version } = versionedRule(tx, target, { rule: input.rewrite.rule, why: input.rewrite.why, hints: rulePrivacyHints(`${input.rewrite.rule}\n${input.rewrite.why}`) }, { by, at: now, source: { ...input.source, project } });
       const order = !target.curatedAt && !target.keptByOperatorAt ? [...held.active.filter(id => id !== target.id), target.id] : held.active;
       const active = order.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
-      const retained = retainWithPolicy(active, now, new Set([target.id]), ROLE_MEMORY_BOUND, policyFor(scope));
+      const retained = retainWithPolicy(active, now, new Set([target.id]), scopeBound(scope), policyFor(scope));
       for (const changed of retained.changed) tx.put(changed);
       const revision = held.revision + 1;
       tx.put(scopeRowWithEntry(held, { revision, active: retained.active.map(rule => rule.id) }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by, added: [], merged: [], archived: retained.archived, rewritten: [{ id: target.id, version }] }));
@@ -555,7 +575,7 @@ function writeLessonAnswer(input: LessonWriteInput & { request?: Pick<LessonRequ
         state: "active", hints, source: { ...input.source, project }, createdAt: now, changedAt: now,
         ...(input.correction ? { operatorCorrection: true as const, correctionAt: now } : {}),
       };
-      const outcome = appendWithPolicy(active, incoming, now, ROLE_MEMORY_BOUND, policyFor(scope));
+      const outcome = appendWithPolicy(active, incoming, now, scopeBound(scope), policyFor(scope));
       for (const changed of outcome.changed) tx.put(changed);
       const revision = current.revision + 1;
       const merged = outcome.merged.map(edge => ({ ...edge, operatorCorrection: !!incoming.operatorCorrection }));
@@ -650,7 +670,7 @@ export function restoreRule(ruleId: string, now = new Date().toISOString()): Rol
     delete restored.where;
     const next = [...current.active.flatMap((id) => { const row = readRuleForWrite(tx, id); return row ? [row] : []; }), restored];
     tx.put(restored);
-    const retained = retainWithPolicy(next, now, new Set([ruleId]), ROLE_MEMORY_BOUND, policy);
+    const retained = retainWithPolicy(next, now, new Set([ruleId]), scopeBound(scope), policy);
     for (const changed of retained.changed) tx.put(changed);
     const archived = retained.archived;
     const revision = current.revision + 1;
@@ -678,7 +698,7 @@ export function revertRule(versionId: string, now = new Date().toISOString()): R
     const saved = recoverCuratorWording(tx, version, current.versions, index);
     const { updated, version: replaced } = versionedRule(tx, current, saved, { by: "operator", at: now, revertedTo: versionId });
     const active = held.active.flatMap(id => { const row = readRuleForWrite(tx, id); return row ? [row] : []; });
-    const retained = retainWithPolicy(active, now, new Set([current.id]), ROLE_MEMORY_BOUND, policy);
+    const retained = retainWithPolicy(active, now, new Set([current.id]), scopeBound(scope), policy);
     for (const changed of retained.changed) tx.put(changed);
     const revision = held.revision + 1;
     tx.put(scopeRowWithEntry(held, { revision, active: retained.active.map(rule => rule.id) }, { revision, revisionScope: held.revisionScope ?? scope, at: now, by: "operator" as const, added: [], merged: [], archived: retained.archived, rewritten: [{ id: current.id, version: replaced }] }));
@@ -825,6 +845,7 @@ export function ruleViewDetails(row: RoleMemoryRule, now: number): RuleView {
     ...ruleVersionView(row), state: row.state,
     ...(row.operatorCorrection ? { operatorCorrection: true as const } : {}),
     ...(row.reason ? { reason: row.reason } : {}), ...(row.mergedInto ? { mergedInto: row.mergedInto } : {}),
+    ...(row.layer ? { layer: row.layer } : {}), ...(row.parent ? { parent: row.parent } : {}),
     roleId: row.source.roleId, fixRound: row.source.fixRound, stageId: row.source.origin === "seat" ? "seat" : row.source.origin === "operator" ? "operator" : row.source.origin === "import" ? "import" : row.source.origin === "conversation" ? "conversation" : row.source.origin === "decision" ? "decision" : row.source.stageId,
     ...(row.source.origin === "import" ? { importSource: { candidate: row.source.candidate, occurrences: row.source.occurrences, engine: row.source.engine, sha256: row.source.sha256, importId: row.source.importId } } : {}),
     fresh: now - Date.parse(row.createdAt) < DAY_MS, changedAt: row.changedAt,
@@ -840,7 +861,7 @@ export function projectView(project: string, now = Date.now()): RoleMemoryProjec
   return withViewerOperation("role-memory.view", () => performanceSpans.sync("memory.project-view", () => projectViewMemo(project, now)));
 }
 
-/** Read the saved profile against current active ids without constructing the
+/** Read the profile's rules, for its state and for a new summary, without constructing the
  * rule window's provenance, retired rules, task counts or curator history. */
 export function projectProfileView(project: string, now = Date.now()): ProfileRulesView {
   // The full view memo and its reader can belong to an in-flight history
@@ -859,7 +880,7 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
   const scopes: ProfileRulesView["scopes"] = wanted.map(scope => ({ scope, kind: scopeKind(scope), roleId: scopeRole(scope), active: basis.get(scope)! }));
   if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role,
-      active: swarmRulesForRole(role).map(({ id, changedAt }) => ({ id, changedAt })) });
+      active: swarmRulesForRole(role).map(({ id, changedAt, rule, why }) => ({ id, changedAt, rule, why })) });
   }
   if (context.version().stamp !== before) throw new StateSnapshotChangedError();
   const value = freezeProjectView({ project: context.canonical, enabled: context.enabled, scopes });
@@ -877,6 +898,12 @@ export function projectProfileView(project: string, now = Date.now()): ProfileRu
 /** Production readers yield between bounded history slices on cold and revised views. */
 export async function projectViewAsync(project: string, now = Date.now()): Promise<RoleMemoryProjectView> {
   return withViewerOperation("role-memory.view", () => projectViewAsyncMemo(project, now));
+}
+
+/** A curator needs the rule evidence and scope revision independently of the
+ * operator panel's retained passes, sweep counts and scheduling state. */
+export async function curatorScopeViews(project: string, scope: string | null, now: number, signal?: AbortSignal): Promise<ScopeView[]> {
+  return (await projectViewAsyncMemo(project, now, scope, signal)).scopes;
 }
 
 type ProfileBasisMemo = { stamp: string; bytes: number; value: ProfileRulesView };
@@ -902,13 +929,13 @@ function timedProjectView(value: RoleMemoryProjectView, now: number): RoleMemory
     nextAt: curation.nextAt && Date.parse(curation.nextAt) < now ? new Date(now).toISOString() : curation.nextAt } } : {}) };
 }
 type ProjectViewVersion = { stamp: string; other: string; memoryRevision: number | undefined };
-function projectViewContext(project: string, now: number, allowCachedView = true): {
+function projectViewContext(project: string, now: number, allowCachedView = true, curatorScope?: string | null): {
   canonical: string; file: string; memoKey: string; guard: string; enabled: boolean;
   version: () => ProjectViewVersion; hit: RoleMemoryProjectView | null;
 } {
   const canonical = canonicalProject(project);
   const file = statePath("state.sqlite");
-  const memoKey = `${file}:${canonical}`;
+  const memoKey = curatorScope === undefined ? `${file}:${canonical}` : JSON.stringify([file, canonical, curatorScope]);
   const settingsFile = seatTickSettingsPath();
   const fileStamp = (filename: string) => {
     try { const stat = fs.statSync(filename, { bigint: true }); return `${filename}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`; }
@@ -930,7 +957,9 @@ function projectViewContext(project: string, now: number, allowCachedView = true
   const selector = roleMemorySelectorEnabled();
   const version = (): ProjectViewVersion => {
     const memoryRevision = roleMemoryCollection()?.revision();
-    const other = `${databaseFileIdentity(file)}:${curationRevision()}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}`;
+    const ruleInputs = `${databaseFileIdentity(file)}:${enabled}:${selector}:${swarmRulesEnabled()}:${JSON.stringify(projectAliasSnapshot().aliases)}`;
+    const other = curatorScope === undefined
+      ? `${ruleInputs}:${curationRevision()}:${JSON.stringify(effectiveCurationSetting(readSeatTickSettings(canonical)))}` : ruleInputs;
     return { memoryRevision, other, stamp: `${other}|memory:${memoryRevision}` };
   };
   const revision = version().stamp;
@@ -951,16 +980,18 @@ function projectViewMemo(project: string, now: number): RoleMemoryProjectView {
   return buildProjectView(context, now, buildRevision, all);
 }
 
-async function projectViewAsyncMemo(project: string, now: number): Promise<RoleMemoryProjectView> {
-  const context = projectViewContext(project, now);
+async function projectViewAsyncMemo(project: string, now: number, curatorScope?: string | null, signal?: AbortSignal): Promise<RoleMemoryProjectView> {
+  signal?.throwIfAborted();
+  const context = projectViewContext(project, now, true, curatorScope);
   if (context.hit) return context.hit;
-  joinMovedScopes();
+  if (curatorScope === undefined) joinMovedScopes();
+  else await waitForStateLock("memory.curation-scope-succession", joinMovedScopes, { signal });
   const buildRevision = context.version();
-  const all = await projectViewRowsCooperatively(context.canonical);
-  return performanceSpans.sync("memory.project-view", () => buildProjectView(context, now, buildRevision, all));
+  const all = await projectViewRowsCooperatively(context.canonical, curatorScope, signal);
+  return performanceSpans.sync("memory.project-view", () => buildProjectView(context, now, buildRevision, all, curatorScope));
 }
 
-function buildProjectView(context: ReturnType<typeof projectViewContext>, now: number, buildRevision: ProjectViewVersion, all: RoleMemoryRow[]): RoleMemoryProjectView {
+function buildProjectView(context: ReturnType<typeof projectViewContext>, now: number, buildRevision: ProjectViewVersion, all: RoleMemoryRow[], curatorScope?: string | null): RoleMemoryProjectView {
   const { canonical, file, memoKey, guard, enabled, version } = context;
   const resolve = scopeResolver();
   const rulesById = new Map<string, RoleMemoryRule>();
@@ -978,8 +1009,8 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
       list.push(row); leftByScope.set(scope, list);
     }
   }
-  const ruleTasks = taskCounter(all, rulesById);
-  const wanted = [...all.flatMap((row) => row.kind === "scope" && (scopeProject(row.scope) === canonical || isCrossProjectRoleScope(row.scope)) && scopeKind(row.scope) === "role" ? [row.scope] : []).sort(),
+  const ruleTasks = curatorScope === null ? () => 0 : taskCounter(all, rulesById);
+  const wanted = curatorScope ? [curatorScope] : [...all.flatMap((row) => row.kind === "scope" && (scopeProject(row.scope) === canonical || isCrossProjectRoleScope(row.scope)) && scopeKind(row.scope) === "role" ? [row.scope] : []).sort(),
     projectScope(canonical), MACHINE_SCOPE];
   const scopes: ScopeView[] = wanted.map((scope) => {
     const held = scopesByKey.get(scope);
@@ -994,21 +1025,23 @@ function buildProjectView(context: ReturnType<typeof projectViewContext>, now: n
     };
     return {
       scope, kind: scopeKind(scope), roleId: scopeRole(scope), revision: held?.revision ?? 0,
-      chars: scopeChars(active), bound: ROLE_MEMORY_BOUND,
+      ...(curatorScope !== undefined && held?.curationCheckpoint ? { curationCheckpoint: held.curationCheckpoint } : {}),
+      chars: scopeChars(active), bound: scopeBound(scope),
       addedToday: active.filter((row) => now - Date.parse(row.createdAt) < DAY_MS).length,
       active: active.map(render), left: left.map(render),
     };
   });
-  if (swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
+  if (curatorScope === undefined && swarmRulesEnabled()) for (const role of SWARM_ROLE_IDS) {
     const active = swarmRulesForRole(role);
     scopes.push({ scope: swarmScope(role), kind: "swarm", roleId: role, revision: 0, chars: scopeChars(active), bound: SWARM_ROLE_BOUND, addedToday: 0,
       active: active.map(row => ({ ...view(row, now, rulesById, 0), fresh: false, awaitingCuration: false })), left: [] });
   }
-  const value = { project: canonical, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}), scopes, curation: curationView(canonical, now, all.flatMap(row => row.kind === "scope" ? [row] : []), false) };
+  const value = { project: canonical, enabled, ...(!enabled && roleMemorySelectorEnabled() ? { pausedBy: "memorySource" as const } : {}), scopes,
+    ...(curatorScope === undefined ? { curation: curationView(canonical, now, all.flatMap(row => row.kind === "scope" ? [row] : []), false) } : {}) };
   const completed = version();
   if (completed.stamp !== buildRevision.stamp) {
     if (completed.other !== buildRevision.other
-      || !projectViewUnaffectedByChanges(canonical, buildRevision.memoryRevision, completed.memoryRevision, all)
+      || !projectViewUnaffectedByChanges(canonical, buildRevision.memoryRevision, completed.memoryRevision, all, curatorScope)
       || version().stamp !== completed.stamp) throw new StateSnapshotChangedError();
   }
   const bytes = Buffer.byteLength(JSON.stringify(value));

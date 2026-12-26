@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef, useState, type CSSProperties } from "react";
 
 import { useLocale, type MessageKey } from "@/lib/i18n";
 
+import { TimelineBox } from "./feed/timeline/surface";
 import { kanbanColumnTracks, kanbanLayoutModeBeside, type KanbanLayoutMode } from "./kanban/kanbanLayout";
 import { useKanbanSeat } from "./kanban/kanbanSeatStore";
 
@@ -42,18 +43,28 @@ function Status({ label, className, style, children, testId }: { label: string; 
   );
 }
 
+/** One placeholder row of the sidebar's project list: flat, 28 px, a dot and a name (`navigation/ProjectRow.tsx`). */
+export function SkeletonRailRow({ index }: { index: number }) {
+  return (
+    <div aria-hidden data-skeleton-row="" className="flex h-7 w-full shrink-0 items-center gap-2 pl-[13px] pr-1">
+      <span className="h-2 w-2 shrink-0 rounded-full bg-sunken" />
+      <Bar width={`${TITLE_WIDTHS[index % TITLE_WIDTHS.length]! - 14}%`} height={12} />
+    </div>
+  );
+}
+
 /** One placeholder row of the phone board (`MobileBoard`'s CARD at min-h-14). */
-export function SkeletonRow({ index, quiet = false, dot = true, compact = false }: { index: number; quiet?: boolean; dot?: boolean; compact?: boolean }) {
+export function SkeletonRow({ index, quiet = false }: { index: number; quiet?: boolean }) {
   return (
     <div
       aria-hidden
       data-skeleton-row=""
-      className={`flex w-full items-center gap-2.5 rounded-[12px] py-2 pl-3 pr-2.5 ${compact ? "min-h-11" : "min-h-14"} ${quiet ? "bg-quiet ring-1 ring-inset ring-border" : "bg-card shadow-1"}`}
+      className={`flex w-full items-center gap-2.5 rounded-[12px] min-h-14 py-2 pl-3 pr-2.5 ${quiet ? "bg-quiet ring-1 ring-inset ring-border" : "bg-card shadow-1"}`}
     >
-      {dot ? <span className="h-2 w-2 shrink-0 rounded-full bg-sunken" /> : null}
+      <span className="h-2 w-2 shrink-0 rounded-full bg-sunken" />
       <span className="flex min-w-0 flex-1 flex-col gap-1.5">
         <Bar width={`${TITLE_WIDTHS[index % TITLE_WIDTHS.length]}%`} height={12} />
-        {compact ? null : <Bar width={`${META_WIDTHS[index % META_WIDTHS.length]}%`} height={10} />}
+        <Bar width={`${META_WIDTHS[index % META_WIDTHS.length]}%`} height={10} />
       </span>
     </div>
   );
@@ -91,19 +102,19 @@ export type BoardRowsVariant = "board" | "list" | "rail";
  *   exactly where `MobileBoard` draws them;
  * - `list`: quiet rows only (the conversation list, the focus view's leaf,
  *   the project sheet);
- * - `rail`: 44 px rows without the state dot (the desktop rail).
+ * - `rail`: the flat rows of the sidebar's project list.
  * The column runs to the bottom of its box; what does not fit is clipped.
  */
 export function BoardRowsSkeleton({ variant = "board", rows = 10, className = "" }: { variant?: BoardRowsVariant; rows?: number; className?: string }) {
   const { t } = useLocale();
   const list = Array.from({ length: rows }, (_, index) => (
-    <SkeletonRow key={index} index={index} quiet={variant === "list"} dot={variant !== "rail"} compact={variant === "rail"} />
+    variant === "rail" ? <SkeletonRailRow key={index} index={index} /> : <SkeletonRow key={index} index={index} quiet={variant === "list"} />
   ));
   return (
     <Status
       testId={`rows-${variant}`}
       label={t(variant === "board" ? "dash.loadingBoard" : "common.loadingCap")}
-      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${variant === "board" ? "pb-3" : variant === "rail" ? "gap-1 px-1.5 py-1" : "gap-1.5 px-3 py-2"} ${className}`}
+      className={`flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${variant === "board" ? "pb-3" : variant === "rail" ? "" : "gap-1.5 px-3 py-2"} ${className}`}
     >
       {variant === "board" ? (
         <>
@@ -228,14 +239,13 @@ export function KanbanColumnsSkeleton({ mode, style, status = true }: { mode: Ka
  * sits where the seat will be (at this browser's height, fold state and
  * placement), the columns take the tracks `kanbanColumnTracks` gives the real
  * board at this width, and the heads carry their real names. The bar above is
- * the dashboard's own and is not drawn here.
- *
- * `overview` leaves the seat out, as the cross-project board does.
+ * the dashboard's own and is not drawn here. The Overview has a shape of its own
+ * (`navigation/OverviewSkeleton.tsx`).
  */
-export function KanbanSkeleton({ project = null, overview = false }: { project?: string | null; overview?: boolean }) {
+export function KanbanSkeleton({ project = null }: { project?: string | null }) {
   const { t } = useLocale();
   const seat = useKanbanSeat(project ?? "");
-  const withSeat = !overview && project !== null;
+  const withSeat = project !== null;
   const side = withSeat && seat.placement === "side";
   const rootRef = useRef<HTMLDivElement>(null);
   /* The real board picks its mode from its measured width; so does this one,
@@ -251,7 +261,7 @@ export function KanbanSkeleton({ project = null, overview = false }: { project?:
     observer.observe(node);
     return () => observer.disconnect();
   }, [side, seat.width]);
-  const tracks = kanbanColumnTracks(mode, { overview, wide: null, reading: new Set() });
+  const tracks = kanbanColumnTracks(mode, { wide: null, reading: new Set() });
   const seatStyle = side
     ? (seat.collapsed ? undefined : ({ "--seat-w": `${seat.width}px` } as CSSProperties))
     : seat.height !== null && !seat.collapsed ? ({ "--seat-h": `${seat.height}px` } as CSSProperties) : undefined;
@@ -280,29 +290,36 @@ export function KanbanSkeleton({ project = null, overview = false }: { project?:
 }
 
 /**
- * A conversation feed with nothing cached yet, bottom-anchored like the feed:
- * from the bottom up, an assistant block of three lines, the operator's bubble
- * on the right, and one more assistant block. The bar and the composer around
- * it are the real ones.
+ * A conversation feed with nothing cached yet, bottom-anchored like the feed
+ * and drawn on its line (timeline.css): from the bottom up, an answer of three
+ * lines beside its picture, the operator's own message as the full-width block,
+ * and one more answer. The bar and the composer around it are the real ones.
  */
 export function FeedSkeleton({ className = "", latestOnly = false }: { className?: string; latestOnly?: boolean }) {
   const { t } = useLocale();
-  const block = (key: string, widths: string[]) => (
-    <div key={key} aria-hidden className="flex flex-col gap-2">
-      {widths.map((width, index) => <Bar key={index} width={width} height={11} />)}
+  const answer = (key: string, widths: string[]) => (
+    <div key={key} aria-hidden data-skeleton-answer="" className="tl-point">
+      <span className="tl-node"><span className={`h-5 w-5 !rounded-full ${SKELETON_BAR}`} /></span>
+      <div className="tl-body flex flex-col gap-2 pb-3 pt-2.5">
+        {widths.map((width, index) => <Bar key={index} width={width} height={11} />)}
+      </div>
     </div>
   );
   return (
-    <Status testId="feed" label={t("common.loadingCap")} className={`flex min-h-0 flex-1 flex-col justify-end gap-5 overflow-hidden px-4 pb-4 pt-6 ${className}`}>
-      {/* A conversation that is only now starting has no earlier history: just where the first answer will be. */}
-      {latestOnly ? null : block("earlier", ["92%", "84%", "48%"])}
-      {latestOnly ? null : (
-        <div aria-hidden data-skeleton-bubble="" className="ml-auto flex w-[55%] flex-col gap-2 rounded-[12px] bg-card p-3 shadow-1">
-          <Bar width="90%" height={11} />
-          <Bar width="60%" height={11} />
-        </div>
-      )}
-      {block("latest", ["100%", "100%", "60%"])}
+    <Status testId="feed" label={t("common.loadingCap")} className={`flex min-h-0 flex-1 flex-col justify-end overflow-hidden pb-4 pt-6 ${className}`}>
+      <TimelineBox>
+        {/* A conversation that is only now starting has no earlier history: just where the first answer will be. */}
+        {latestOnly ? null : answer("earlier", ["92%", "84%", "48%"])}
+        {latestOnly ? null : (
+          <div aria-hidden className="tl-own-root">
+            <div data-skeleton-bubble="" className="tl-own flex flex-col gap-2 !py-3 !pr-3">
+              <Bar width="90%" height={11} />
+              <Bar width="60%" height={11} />
+            </div>
+          </div>
+        )}
+        {answer("latest", ["100%", "100%", "60%"])}
+      </TimelineBox>
     </Status>
   );
 }

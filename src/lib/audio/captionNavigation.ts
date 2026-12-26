@@ -6,19 +6,18 @@ import type { CaptionTarget } from "./captions";
  * conversation behind it. The shell hands in its own navigation, so the rule
  * lives here and can be exercised without mounting the shell.
  */
-export interface CaptionNavigation<Entry extends { id: string }, File extends { path: string; conversationId?: string | null }> {
+export interface CaptionNavigation<Entry extends { id: string }> {
   needsYou: readonly Entry[];
-  files: readonly File[];
   jumpToEntry(entry: Entry): void;
   focusLane(pipelineId: string, project: string): void;
   selectProject(project: string): void;
-  /** Opens the conversation, switching to its project when it is in another. */
-  openFile(file: File): void;
+  /** The Viewer resolves this link even if the summary has no row yet. */
+  openConversation(target: Extract<CaptionTarget, { kind: "conversation" }>): void;
 }
 
-export function openCaptionTarget<Entry extends { id: string }, File extends { path: string; conversationId?: string | null }>(
+export function openCaptionTarget<Entry extends { id: string }>(
   first: CaptionTarget,
-  navigation: CaptionNavigation<Entry, File>,
+  navigation: CaptionNavigation<Entry>,
 ): void {
   let target: CaptionTarget | null = first;
   if (target.kind === "needs-you") {
@@ -39,7 +38,5 @@ export function openCaptionTarget<Entry extends { id: string }, File extends { p
     navigation.selectProject(target.project);
     return;
   }
-  const { path, conversationId } = target;
-  const file = navigation.files.find((candidate) => (path && candidate.path === path) || (conversationId && candidate.conversationId === conversationId));
-  if (file) navigation.openFile(file);
+  if (target.path || target.conversationId) navigation.openConversation(target);
 }

@@ -11,6 +11,8 @@ import { useEngineAccounts } from "@/hooks/useEngineAccounts";
 import { useLocale } from "@/lib/i18n";
 import type { RoleEngine } from "@/lib/roles/types";
 
+import { ChoiceRow } from "./settingsRows";
+
 /*
  * «Agent mapping» as a page of Settings' «Roles and workers» section
  * (docs/design/settings-redo/build-brief.md §2: a row's page opens in the
@@ -25,9 +27,12 @@ import type { RoleEngine } from "@/lib/roles/types";
     takes the sheet down and brings it back: the window outlives the page. */
 export const MappingMemoryContext = createContext<MappingMemory | undefined>(undefined);
 
-export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConnect: (engine: RoleEngine, row?: string) => void }) {
+export function AgentMappingPage({ phone, project = null, onConnect }: { phone: boolean; project?: string | null; onConnect: (engine: RoleEngine, row?: string) => void }) {
   const { t } = useLocale();
   const memory = useContext(MappingMemoryContext);
+  /* Whose rows the table writes: the machine's, or the open project's own over them. The scope left for the Accounts page is the one returned to. */
+  const [scope, setScope] = useState<"machine" | "project">(() => project && memory?.read()?.project === project ? "project" : "machine");
+  const own = project && scope === "project" ? project : null;
   const claude = useEngineAccounts("claude");
   const codex = useEngineAccounts("codex");
   /* What was known of Antigravity when the page was left. It stays until the read made on return answers, so the page
@@ -46,8 +51,19 @@ export function AgentMappingPage({ phone, onConnect }: { phone: boolean; onConne
   const retry = () => Promise.all([claude.refresh(), codex.refresh(), antigravity.reload()]);
   return (
     <div data-header-menu-page="agent-mapping" className={phone ? "px-4 pb-4 pt-3" : "px-5 pb-4 pt-3"}>
-      <p data-settings-unit="" className="mb-3 text-body leading-[1.45] text-secondary">{t("onboarding.agents.leadStandalone")}</p>
-      <AgentMappingTable statuses={statuses} layout={phone ? "card" : "table"} onConnect={onConnect} onRetry={retry} framed={false} memory={memory} />
+      {project ? (
+        <div className={phone ? "-mx-4 -mt-1 mb-1" : "-mx-5 -mt-1 mb-1"}>
+          <ChoiceRow
+            label={t("onboarding.agents.scope")}
+            value={own ? "project" : "machine"}
+            options={[{ value: "machine", label: t("onboarding.agents.scopeMachine") }, { value: "project", label: t("onboarding.agents.scopeProject") }]}
+            onChange={(value) => setScope(value === "project" ? "project" : "machine")}
+            attrs={{ "data-mapping-scope": own ? "project" : "machine" }}
+          />
+        </div>
+      ) : null}
+      <p data-settings-unit="" className="mb-3 text-body leading-[1.45] text-secondary">{t(own ? "onboarding.agents.leadProject" : "onboarding.agents.leadStandalone")}</p>
+      <AgentMappingTable key={own ?? ""} project={own} statuses={statuses} layout={phone ? "card" : "table"} onConnect={onConnect} onRetry={retry} framed={false} memory={memory} />
     </div>
   );
 }

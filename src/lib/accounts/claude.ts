@@ -7,7 +7,7 @@ import path from "node:path";
 
 import { stateDir, statePath } from "@/lib/configDir";
 import { hotStateSqliteWriterReady } from "@/lib/state/hotStateAuthority";
-import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, readAccountSource, writeAccountSource } from "./accountsStore";
+import { CLAUDE_ACCOUNTS_SOURCE, CLAUDE_LOGIN_SOURCE, inactiveIdsOf, readAccountSource, writeAccountSource } from "./accountsStore";
 import { claudeCredentialFileState, readClaudeCredentials, readClaudeCredentialsAsync, type ClaudeCredentialRead } from "./claudeCredentials";
 import { AccountMutationBusyError, withAccountMutationLock } from "./accountMutation";
 import { providerSecretsAtHome, retainProviderRedactionSecrets } from "./providerSecretRedaction";
@@ -44,8 +44,11 @@ type StoredAccount = { id: string; label: string; kind: "managed"; createdAt: nu
 type RetiredAccount = { id: string; label: string; retiredAt: number; archived?: true };
 /** `removals` journals account removals in flight (issue #1857).
     `legacyHidden`: the operator removed Main; it is neither listed nor
-    picked, and its home stays untouched on disk. */
-type Registry = { version: number; active: string; accounts: StoredAccount[]; retired: RetiredAccount[]; removals: AccountRemovalJournalEntry[]; legacyHidden?: true };
+    picked, and its home stays untouched on disk.
+    `inactive`: accounts the operator hid from work. They stay listed in the
+    accounts panel's «Неактивні» group with their home, sign-in and project
+    bindings intact; no launch picks or names them. */
+type Registry = { version: number; active: string; accounts: StoredAccount[]; retired: RetiredAccount[]; removals: AccountRemovalJournalEntry[]; legacyHidden?: true; inactive?: string[] };
 type Loaded = { registry: Registry; corrupt: boolean };
 
 export class UnknownClaudeAccountError extends Error { constructor(id: string) { super(`unknown Claude account: ${id}`); this.name = "UnknownClaudeAccountError"; } }
@@ -246,7 +249,10 @@ function normalize(value: unknown): Loaded {
   }
   const removals = normalizeAccountRemovalJournal(raw.removals, (id) => ACCOUNT_ID.test(id) && id !== DEFAULT_ID);
   if (!removals) return { registry: defaults(), corrupt: true };
-  return { registry: { version: VERSION, active: raw.active, accounts, retired, removals, ...(raw.legacyHidden === true ? { legacyHidden: true as const } : {}) }, corrupt };
+  /* Only an account still listed can be hidden; a removed one leaves the list with its row. */
+  const inactive = inactiveIdsOf(raw).filter((id) => id === DEFAULT_ID ? raw.legacyHidden !== true
+    : accounts.some((item) => item.id === id) && !removals.some((item) => item.id === id));
+  return { registry: { version: VERSION, active: raw.active, accounts, retired, removals, ...(raw.legacyHidden === true ? { legacyHidden: true as const } : {}), ...(inactive.length ? { inactive } : {}) }, corrupt };
 }
 
 /* The registry is the `accounts` collection of state.sqlite (#1870, slice 7).
@@ -395,6 +401,22 @@ export function activeClaudeAccountId(): string {
   /* With Main removed, the first managed account stands in; with none left
      the id resolves to no account and a launch says so. */
   return fallbackAccountId(registry, DEFAULT_ID) ?? DEFAULT_ID;
+}
+/** Accounts the operator hid from work, from persisted membership only. */
+export function claudeInactiveAccountIds(): Set<string> { return new Set(readRegistry().registry.inactive ?? []); }
+/** Hides a listed account from work, or shows it again. Bindings, home and
+    sign-in are untouched. The caller decides whether the engine default may be
+    hidden; this only refuses an id the registry does not list. */
+export function setClaudeAccountInactive(id: string, inactive: boolean): void {
+  withAccountMutationLock(() => {
+    const registry = mutable();
+    if (id === DEFAULT_ID ? registry.legacyHidden : !registry.accounts.some((item) => item.id === id)) throw new UnknownClaudeAccountError(id);
+    if (registry.removals.some((item) => item.id === id)) throw new UnknownClaudeAccountError(id);
+    const current = registry.inactive ?? [];
+    if (current.includes(id) === inactive) return;
+    const next = inactive ? [...current, id] : current.filter((item) => item !== id);
+    write({ ...registry, inactive: next });
+  });
 }
 export function claudeAccountsMutationLocked(): boolean { return readRegistry().corrupt; }
 export function claudeAccountForSpawn(requested?: string | null): Pick<ClaudeAccount, "id" | "kind" | "home" | "projectsDir" | "provider"> {

@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 
 import { describe, expect, test } from "bun:test";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { Database } from "bun:sqlite";
 import { NextRequest } from "next/server";
 
@@ -260,6 +262,12 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
     let store: import("@/lib/agent/registry").AgentRegistry | null = null;
     let journal: import("@/runtime-host/journal").RuntimeJournal | null = null;
     let trackedPids = new Set<number>();
+    // Each PID's start identity is captured when it is first seen; cleanup signals only those.
+    const trackedIdentities = new Map<number, ProcessIdentity>();
+    const trackPid = (pid: number) => {
+      trackedPids.add(pid);
+      if (!trackedIdentities.has(pid)) trackedIdentities.set(pid, captureProcessIdentity(pid));
+    };
     const copiedLoginPaths: string[] = [];
 
     try {
@@ -311,7 +319,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
 
       // 1. In-process GET & PUT /api/roles
       const tRoles = performance.now();
-      const getRolesRes = await getRoles();
+      const getRolesRes = await getRoles(new NextRequest("http://127.0.0.1/api/roles"));
       expect(getRolesRes.status).toBe(200);
       const rolesPayload = await getRolesRes.json() as {
         launchChoices: Array<{ engine: string; models: Array<{ id: string; efforts: string[] }> }>;
@@ -331,7 +339,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
         }),
       }));
       expect(putRolesRes.status).toBe(200);
-      const getRolesAfter = await (await getRoles()).json() as typeof rolesPayload;
+      const getRolesAfter = await (await getRoles(new NextRequest("http://127.0.0.1/api/roles"))).json() as typeof rolesPayload;
       expect(getRolesAfter.roles.find((role) => role.id === "builder")?.config).toEqual({
         engine: "antigravity",
         model: "gemini-3.8-flash",
@@ -437,7 +445,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
               });
               liveHost = host;
               const health = await host.health();
-              if (health.pid) trackedPids = collectDescendantPids(health.pid);
+              if (health.pid) { trackedPids = new Set(); for (const pid of collectDescendantPids(health.pid)) trackPid(pid); }
               return host;
             },
             publishHost: async () => async () => {},
@@ -465,7 +473,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
       // Capture any additional descendants spawned while active.
       const hostStateAfterSpawn = await host.health();
       expect(hostStateAfterSpawn.pid).toBeGreaterThan(0);
-      for (const pid of collectDescendantPids(hostStateAfterSpawn.pid!)) trackedPids.add(pid);
+      for (const pid of collectDescendantPids(hostStateAfterSpawn.pid!)) trackPid(pid);
 
       // Wait for the first real agy turn to complete (`assistant.turn_end` -> idle).
       const waitIdle = async (timeoutMs: number) => {
@@ -601,7 +609,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
       // 9. Release and adopt the real session inside bwrap, then verify idempotent resend of secondDeliveryId.
       const tAdopt = performance.now();
       const sessionId = host.identity.sessionId;
-      for (const pid of collectDescendantPids(hostStateAfterSpawn.pid!)) trackedPids.add(pid);
+      for (const pid of collectDescendantPids(hostStateAfterSpawn.pid!)) trackPid(pid);
       await host.release();
       liveHost = null;
 
@@ -620,7 +628,7 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
       });
       liveHost = adopted;
       const adoptedHealth = await adopted.health();
-      if (adoptedHealth.pid) for (const pid of collectDescendantPids(adoptedHealth.pid)) trackedPids.add(pid);
+      if (adoptedHealth.pid) for (const pid of collectDescendantPids(adoptedHealth.pid)) trackPid(pid);
 
       expect(await adopted.sessionMaterializationEvidence(`spawn_message_${spawnLaunchId}`)).toEqual({ state: "materialized" });
       expect(await adopted.sessionMaterializationEvidence(secondDeliveryId)).toEqual({ state: "materialized" });
@@ -654,11 +662,12 @@ describe.skipIf(!RUN_REAL_AGY_E2E)("in-process Antigravity E2E with real agy (AG
       if (liveHost) {
         try { await liveHost.release(); } catch { /* best effort */ }
       }
-      for (const pid of trackedPids) {
-        if (isPidAlive(pid)) {
-          try { process.kill(-pid, "SIGKILL"); } catch { /* ignore */ }
-          try { process.kill(pid, "SIGKILL"); } catch { /* ignore */ }
+      for (const identity of trackedIdentities.values()) {
+        // A group named by a tracked leader is signalled only while that leader is the recorded process.
+        if (processIdentityStatus(identity) === "alive") {
+          try { process.kill(-identity.pid, "SIGKILL"); } catch { /* not a group leader or already gone */ }
         }
+        signalFixtureIdentity(identity, "SIGKILL");
       }
       try { store?.close(); } catch { /* best effort */ }
       try { journal?.close(); } catch { /* best effort */ }

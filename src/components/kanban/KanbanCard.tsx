@@ -17,7 +17,7 @@ import { workLinkUrl, type ResolvedWorkLinks } from "@/lib/forge/workLinks";
 import { EngineMark } from "@/components/EngineMark";
 import { cleanTitle, fmtAge } from "@/components/utils";
 import { taskChipTitle } from "@/lib/selection/selectedContext";
-import { latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
+import { attemptConversation, latestAttempt, stageAttemptPlace, stageCardLabel, stageCardLabelParts, stageLabelTitle } from "@/components/pipelines/pipelineModel";
 import { PipelineBlock, PipelineCreationBlock } from "@/components/pipelines/PipelineBlock";
 import type { ConversationDrafts } from "@/components/pipelines/conversationDraftClient";
 import { conversationDraftLane, DraftStartButton, DraftStartNote } from "@/components/pipelines/DraftStageControls";
@@ -44,6 +44,8 @@ import { TaskStatusNote } from "@/components/tasks/TaskStatusNote";
 import { noteShownBesideSummary, TaskSummaryPanel } from "@/components/tasks/TaskSummaryPanel";
 import { CardInlineText, withinEdit, type CardEditField } from "./CardInlineText";
 import { CardDrafts } from "./KanbanDrafts";
+import { TaskReadNotice } from "./FullRecordReader";
+import { useTaskRecord } from "@/hooks/useFiles";
 import { engineWord } from "./identityMarks";
 import { ChevronDown, ChevronRight, CloseGlyph, MoreGlyph, svgProps } from "./kanbanGlyphs";
 import { cardAnswers, cardCheckLane, cardState, laneState, type CardState } from "./cardState";
@@ -119,7 +121,8 @@ function selectedStages(pipeline: Pipeline, readerKeys: readonly string[], draft
   const selected = new Set<string>(drafts.filter((draft) => draft.pipelineId === pipeline.id).map((draft) => draft.stageId));
   for (const run of pipeline.runs) {
     const attempt = latestAttempt(pipeline, run.stageId);
-    const identity = attempt?.conversationId ?? attempt?.agentPath;
+    const target = attemptConversation(pipeline, run.stageId, attempt);
+    const identity = target?.conversationId ?? target?.agentPath;
     if (identity && open.has(identity)) selected.add(run.stageId);
   }
   return selected;
@@ -246,13 +249,6 @@ export interface KanbanCardProps {
   onAddAgent?: (card: KanbanCardModel) => void;
   /** «Ask» attached this task's chip: the board confirms it where the press was. */
   onAsked?: (project: string, chip: TaskChip) => void;
-  /** Cross-project Overview (#1820): display name per project key. Cards from
-      several projects share the columns there, so each one says which project
-      it belongs to. Absent on a project's own board, where every card on
-      screen is already that project's. */
-  projectNames?: Readonly<Record<string, string>> | null;
-  /** The card's project label opens that project's own board. */
-  onOpenProject?: (project: string) => void;
   /** Every PR and issue link of the task or one of its pipelines, with the
       attach form (#2059). */
   onWorkLinks?: (target: WorkLinkTarget, anchor: HTMLElement) => void;
@@ -515,6 +511,14 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   const [detailsOpen, setDetailsOpen] = useState(false);
   const editingDetails = editing?.field === "details";
   const detailsShown = detailsOpen || editingDetails;
+  /* The board summary leaves `details` out (docs/design/board-cold-load-summary.md):
+     an opened card reads its full record, and until it arrives the row says
+     it is loading and takes no edit, so a save can never start from an empty
+     draft. */
+  const partialRefs = Boolean(card.task?.omitted?.recorded);
+  const fullTask = useTaskRecord(card.task?.id, !collapsed && Boolean(card.task?.omitted));
+  const detailsOmitted = Boolean(card.task?.omitted?.details);
+  const readingDetails = detailsOpen && detailsOmitted;
   /* A completed lane whose merge still moves or stopped on the operator is
      not folded with the finished ones (#2187 §6). */
   const folds = (summary: KanbanPipeline) => ENDED_PIPELINE_STATES.has(summary.pipeline.state) && !laneMergeUnsettled(summary.pipeline);
@@ -567,6 +571,9 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   /* The closed card's one chain row (§6.1): the lane on top, the PR at its
      end, and how many other lanes are still open. */
   const topLane = livePipelines[0] ?? endedPipelines[0] ?? null;
+  const subjectLane = state?.subject.kind === "lane" ? state.subject.lane.pipeline : null;
+  const laneVisible = !!subjectLane && (collapsed ? topLane?.pipeline.id === subjectLane.id
+    : drawnLanes.some(row => row.pipeline.id === subjectLane.id));
   const otherOpen = Math.max(0, livePipelines.length - (topLane && livePipelines[0] === topLane ? 1 : 0));
   /* A summary written after the agent's note says more: the note shows only when newer. */
   const shownNote = noteShownBesideSummary(card.task?.note, card.task?.summary);
@@ -592,7 +599,6 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
   );
   /* A motion line that links somewhere stays a link: the state line around it is then no toggle. */
   const motionLinks = state?.subject.kind === "motion" && Boolean(openHoldTask || motionReference);
-  const projectName = props.projectNames?.[card.project] ?? null;
   const hex = card.color ? TASK_COLOR_HEX[card.color] : null;
   const style = hex ? ({ "--label": hex, "--label-strong": hex } as React.CSSProperties) : undefined;
   return (
@@ -614,20 +620,6 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
     >
       <span className="label" aria-hidden="true" />
       <span className="saving" aria-hidden="true" />
-      {projectName ? (
-        /* #699's lesson holds: the card itself is inert, so this is one
-           explicit target with its own bounds and nothing nests inside it. */
-        <button
-          type="button"
-          className="project-chip"
-          data-project-chip={card.project}
-          aria-label={t("kanban.openProjectBoard", { project: projectName })}
-          title={t("kanban.openProjectBoard", { project: projectName })}
-          onClick={() => props.onOpenProject?.(card.project)}
-        >
-          <span className="clamp">{projectName}</span>
-        </button>
-      ) : null}
       <div className="head">
         {/* The icon leads the title in a fixed box and never takes the
             title's room (#2102): stored, else suggested by the title, else a
@@ -720,6 +712,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {state ? (
         <CardStateLine
           state={state}
+          laneVisible={laneVisible}
           nowMs={nowMs}
           title={title}
           motion={motionLine(!motionLinks)}
@@ -815,7 +808,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
       {/* The agent's context, folded away: one row while closed, the whole text
           scrolling inside itself while open, and nothing at all when the task
           has no details (#1834). */}
-      {!collapsed && (card.details || editingDetails) ? (
+      {!collapsed && (card.details || editingDetails || detailsOmitted) ? (
         <div className="details" data-details={card.id}>
           <button
             type="button"
@@ -828,6 +821,7 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             {detailsShown ? <ChevronDown /> : <ChevronRight />}
             <span>{t("kanban.details")}</span>
           </button>
+          {editingDetails && detailsOmitted ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
           {editingDetails ? (
             <CardInlineText
               field="details"
@@ -836,6 +830,8 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
               onCommit={() => props.onCommitEdit(card.id)}
               onCancel={() => props.onCancelEdit(card.id)}
             />
+          ) : readingDetails ? (
+            <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} />
           ) : detailsShown ? (
             <button
               type="button"
@@ -947,10 +943,11 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
 
       {/* Attempts and review rounds are the timeline's; the section keeps the
           helper conversations and those this board did not load (§2.3). */}
-      {!collapsed && (card.past.some((row) => row.kind === "helper") || card.notLoadedRefs.length) ? (
+      {!collapsed && partialRefs && !readingDetails ? <TaskReadNotice failed={fullTask.read === "failed"} retry={fullTask.retry} /> : null}
+      {!collapsed && (card.past.some((row) => row.kind === "helper") || (!partialRefs && card.notLoadedRefs.length)) ? (
         <PastAttempts
           rows={card.past.filter((row) => row.kind === "helper")}
-          elsewhere={card.notLoadedRefs}
+          elsewhere={partialRefs ? [] : card.notLoadedRefs}
           names={new Map(card.pipelines.map((summary) => [summary.pipeline.id, stageNames(t, summary.pipeline)] as const))}
           nowMs={nowMs}
           onOpen={props.onOpenAttempt}
@@ -997,19 +994,16 @@ export const KanbanCard = memo(function KanbanCard(props: KanbanCardProps) {
             filesAvailable={!remote && card.pipelines.length > 0}
           />
           {/* The orchestrator's composer takes a reference to this task as a chip
-              (never text in the input). Not on the Overview, where cards of
-              several projects stand and no seat is on screen to take it. */}
+              (never text in the input). */}
           {/* «Ask» and «+ Agent» wrap together: neither is left alone on a line. */}
-          {!props.projectNames || (!remote && props.onAddAgent) ? (
-            <span className="foot-acts">
-              {!props.projectNames ? <AskOrchestratorButton onAsked={props.onAsked} cardId={card.id} project={card.project} taskId={card.task.id} title={title} color={card.color} icon={card.icon} /> : null}
-              {!remote && props.onAddAgent ? (
-                <button type="button" className="add" data-add-agent={card.id} aria-label={t("kanban.addAgentAria", { title })} onClick={() => props.onAddAgent!(card)}>
-                  <span className="plus" aria-hidden="true">+</span> {t("kanban.addAgent")}
-                </button>
-              ) : null}
-            </span>
-          ) : null}
+          <span className="foot-acts">
+            <AskOrchestratorButton onAsked={props.onAsked} cardId={card.id} project={card.project} taskId={card.task.id} title={title} color={card.color} icon={card.icon} />
+            {!remote && props.onAddAgent ? (
+              <button type="button" className="add" data-add-agent={card.id} aria-label={t("kanban.addAgentAria", { title })} onClick={() => props.onAddAgent!(card)}>
+                <span className="plus" aria-hidden="true">+</span> {t("kanban.addAgent")}
+              </button>
+            ) : null}
+          </span>
           {remote ? <HostChip remote={remote} /> : null}
         </div>
       ) : (

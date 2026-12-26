@@ -459,6 +459,11 @@ export function diffFromGitFilePatch(path: string, op: Exclude<FileOp, "move">, 
   const hunks: RawFile["hunks"] = [];
   let hunk: RawFile["hunks"][number] | null = null;
   for (const line of patch.split("\n")) {
+    // A type change prints a deletion and an addition, each with its own header.
+    if (line.startsWith("diff --git ")) {
+      hunk = null;
+      continue;
+    }
     const header = line.match(/^@@(.*)$/);
     if (header) {
       hunk = { header: header[1].trim(), lines: [] };

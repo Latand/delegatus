@@ -106,7 +106,9 @@ function CommitAttributionRow() {
         <TextRow tone="muted" attrs={{ "data-commit-account": account.state }}>
           {account.state === "resolved"
             ? t("settings.privacy.commitAccountResolved", { login: account.login })
-            : t("settings.privacy.commitAccountUnresolved")}
+            : account.signedOut === true
+              ? t("settings.privacy.commitAccountSignedOut")
+              : t("settings.privacy.commitAccountUnresolved")}
         </TextRow>
       ) : null}
       {failed ? <RefusalLine>{t("settings.privacy.commitAttributionError")}</RefusalLine> : null}

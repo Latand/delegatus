@@ -99,6 +99,24 @@ function runNextBuild() {
   });
 }
 
+/* The diagram render frame's renderer is a public asset: built into public/
+   before Next copies the public tree into the standalone output. */
+function runDiagramFrameBuild() {
+  return new Promise((resolve, reject) => {
+    const bun = process.env.LLV_BUN_EXECUTABLE || "bun";
+    const child = spawn(bun, ["run", "build:diagram-frame"], viewerChildProcessOptions({
+      cwd: root,
+      env: withoutUnsupportedApiCredentials(process.env),
+      stdio: "inherit",
+    }));
+    child.on("error", (error) => reject(new Error(`Failed to start ${bun}: ${error.message}`)));
+    child.on("exit", (code, signal) => {
+      if (code === 0) resolve();
+      else reject(new Error(signal ? `Diagram frame build stopped after signal ${signal}.` : `Diagram frame build failed with exit code ${code}.`));
+    });
+  });
+}
+
 function runMcpBuild() {
   return new Promise((resolve, reject) => {
     const bun = process.env.LLV_BUN_EXECUTABLE || "bun";
@@ -168,6 +186,7 @@ async function findStandaloneServer(dir) {
 }
 
 async function buildPackage() {
+  await runDiagramFrameBuild();
   await runNextBuild();
 
   const appStandaloneDir = await findStandaloneServer(standaloneDir);

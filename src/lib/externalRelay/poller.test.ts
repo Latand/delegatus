@@ -25,7 +25,7 @@ import { contextRequest, sampleRequest } from "./request.fixture";
 import { clonePairing, cloneReceipt } from "./clone.fixture";
 import { cloneClientKey, type CloneSendInput } from "./cloneSend";
 import { ownerTierFor } from "./profile";
-import { requestSchema } from "./protocol";
+import { RELAY_INVOCATION, RELAY_SERVICE_MESSAGES, requestSchema } from "./protocol";
 import { ownerTurnDiagnostic } from "./diagnostic";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
 import { ownerRequestTimeoutText } from "./requestTimeout";
@@ -671,6 +671,33 @@ test("429 waits for Retry-After before another claim", async () => {
     expect(claims).toBe(1);
     await Bun.sleep(850);
     expect(claims).toBeGreaterThanOrEqual(2);
+  } finally {
+    stopExternalRelayPollers();
+    await server.close();
+  }
+});
+test("invocation reports and service messages are claimed only when the service descriptor offers them", () => {
+  for (const feature of [RELAY_INVOCATION, RELAY_SERVICE_MESSAGES]) {
+    expect(relayClaimCapabilities({ features: [feature] }).features).toContain(feature);
+    expect(relayClaimCapabilities({ features: [] }).features).not.toContain(feature);
+    expect(relayClaimCapabilities().features).not.toContain(feature);
+  }
+});
+test("a service that answers every claim at once with nothing gets paced claims, not a tight loop", async () => {
+  let claims = 0;
+  const server = await startTestRelay((req) => (req.url?.endsWith("/requests/claim") && claims++, { status: 204 }));
+  try {
+    updateRelayStore((store) => ({
+      ...store,
+      relays: store.relays.map((relay) => ({ ...relay, api_base: `${server.origin}/v1`, paused: false })),
+    }));
+    ensureExternalRelayPollers();
+    for (let i = 0; i < 100 && claims < 3; i++) await Bun.sleep(10);
+    // Three immediate empty answers in a row, then the loop waits a second before the next claim.
+    await Bun.sleep(500);
+    expect(claims).toBe(3);
+    await Bun.sleep(800);
+    expect(claims).toBe(4);
   } finally {
     stopExternalRelayPollers();
     await server.close();

@@ -6,7 +6,7 @@ import { automaticMemoryExcluded, roleIsClean } from "./eligibility";
 import { LESSON_MATCH_MIN_CHARS, lettersAndDigits } from "./roleConsolidate";
 import { lessonRequestLines, type HandedFindings } from "./roleRender";
 import { leaveCorrectionLessons, leaveOperatorLessons, leaveSeatLessons, leaveLessons, lessonRequest, recordLessonRequest, roleMemoryCollection, RoleMemoryRefusal, type LeftLesson } from "./roleStore";
-import { assertGenericRule, problemInput } from "./roleProblems";
+import { assertGenericRule, problemInput, WORKING_WAY_STEER } from "./roleProblems";
 import { scopeKind } from "./roleScopes";
 import { roleMemoryEnabled, roleMemorySelectorEnabled } from "./settings";
 import { operatorMemoryEnabled } from "./operatorMemory";
@@ -203,7 +203,7 @@ export function leaveLessonForSeat(seat: { project: string | null; conversationI
     const result = leaveSeatLessons({ ...(args.correction ? { correction: true as const } : {}), source: { origin: "seat", project: seat.project, roleId, fixRound: false, conversationId: seat.conversationId }, lessons: parsed.lessons, rewrite: parsed.rewrite, now });
     return { project: seat.project, roleId, ...result };
   } catch (error) {
-    if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, "this names a defect: find or create its board task with create_task. Tell the operator in chat when it is critical. For a practice that holds on other tasks, express the generic check without the project's fact");
+    if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, `this names a defect: find or create its board task with create_task. Tell the operator in chat when it is critical. For a practice that holds on other tasks, express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
     if (error instanceof RoleMemoryRefusal && error.code === "LESSON_ABOUT_ONE_TASK") throw new RoleMemoryRefusal(error.code, "the rule names one task or run; it belongs on that task's card. If it holds elsewhere, say it without the identifier");
     throw error;
   }
@@ -240,7 +240,7 @@ export function leaveLessonForOperator(caller: { project: string | null; convers
     const result = leaveOperatorLessons({ ...(args.correction ? { correction: true as const } : {}), source: { origin: "operator", project: caller.project, roleId: null, fixRound: false, conversationId: caller.conversationId }, lessons: parsed.lessons, rewrite: parsed.rewrite, now });
     return { project: caller.project, roleId: null, ...result };
   } catch (error) {
-    if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, "this names a defect: find or create its board task with create_task, or tell the operator in chat. For a practice that holds on other tasks, express the generic check without the project's fact");
+    if (error instanceof RoleMemoryRefusal && error.code === "LESSON_IS_PROBLEM") throw new RoleMemoryRefusal(error.code, `this names a defect: find or create its board task with create_task, or tell the operator in chat. For a practice that holds on other tasks, express the generic check without the project's fact. ${WORKING_WAY_STEER}`);
     if (error instanceof RoleMemoryRefusal && error.code === "LESSON_ABOUT_ONE_TASK") throw new RoleMemoryRefusal(error.code, "the rule names one task or run; it belongs on that task's card. If it holds elsewhere, say it without the identifier");
     throw error;
   }

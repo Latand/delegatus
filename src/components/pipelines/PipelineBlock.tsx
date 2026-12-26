@@ -37,10 +37,10 @@ import {
   type StageNavTarget,
   attemptStateLabel,
   stageAgentRowModel,
-  stageCloudTaskUrl,
+  attemptConversation,
 } from "./pipelineModel";
 import {
-  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
+  blockAgeSeconds, cardChain, chainSteps, cardChainLevels, laneMergeWord, mergeHoldText, pendingCheckNames, mergeNeedsYou, mergeReasonText, parkedStage, pipelineAnswers, pipelineEnded, pipelineMovedAtMs, pipelineNeedsYou, pipelineReason, reviewStopFindings, reviewStopReason, sameTitle, screenCurrentStageId, STAGE_MARK, stageFindings,
   type ChainItem, type PipelineAnswers, type PipelineBlockDensity, type ReviewStop,
 } from "./pipelineBlockModel";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
@@ -144,7 +144,7 @@ function StagePill({ pipeline, chip, name, suffix, interactive, selected, onOpen
   const { t } = useLocale();
   const state = graphStateWord(t, chip.state);
   const attempt = latestAttempt(pipeline, chip.stage.id);
-  const conversation = Boolean(attempt?.agentPath || attempt?.conversationId);
+  const conversation = Boolean(attemptConversation(pipeline, chip.stage.id, attempt));
   const openable = interactive && Boolean(onOpen) && (conversation || (!onCard && stageDraftable(pipeline, chip.stage.id)));
   const who = whoRuns(t, pipeline, chip.stage);
   const rework = chip.rework ? t("kanban.graph.workingAgain") : null;
@@ -272,7 +272,7 @@ function CardLine({ summary, nameOf, suffixes, age, tail, opens, onOpenStage }: 
   const { t } = useLocale();
   const levels = useMemo(() => cardChainLevels(cardChain(summary), currentProviderWait(summary.pipeline) ? summary.pipeline.cursor?.stageId : undefined), [summary]);
   /* A chain that changed starts the fold over, as a new width does. */
-  const key = `${summary.pipeline.id}|${levels.map((level) => level.map((item) => (item.kind === "stage" ? `${item.chip.stage.id}:${item.chip.state}` : `${item.kind}${item.n}`)).join(",")).join("/")}`;
+  const key = `${summary.pipeline.id}|${summary.pipeline.mergeHeldBy ?? ""}|${levels.map((level) => level.map((item) => (item.kind === "stage" ? `${item.chip.stage.id}:${item.chip.state}` : `${item.kind}${item.n}`)).join(",")).join("/")}`;
   const [fit, setFit] = useState({ key, width: 0, level: 0, alone: false, wrap: false });
   const current = fit.key === key ? fit : { key, width: fit.width, level: 0, alone: false, wrap: false };
   /* The current stage alone waits for a line of its own: beside the age and
@@ -515,6 +515,7 @@ function FinishWaitNote({ pipeline, taskId }: { pipeline: Pipeline; taskId: stri
 export function laneMergeText(t: TFunction, pipeline: Pipeline, nowMs: number): string | null {
   const word = laneMergeWord(pipeline);
   if (!word) return null;
+  if (word === "held") return mergeHoldText(t, pipeline.mergeHeldBy);
   if (word !== "waiting") return t(`pipelineBlock.merge.${word}`);
   const since = Date.parse(pipeline.merge?.requestedAt ?? "");
   const age = Number.isFinite(since) ? humanizeDuration(blockAgeSeconds((nowMs - since) / 1000)) : "";
@@ -689,13 +690,14 @@ export function PipelineBlock(props: PipelineBlockProps) {
   const selected = props.selected ?? NO_STAGES;
   const title = pipelineTitle(t, pipeline);
   const providerReason = currentProviderWait(pipeline)?.condition.kind === "transient" ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
-  const progress = providerReason ?? pipelineProgress(t, summary, nameOf);
+  const progress = providerReason && !pipeline.mergeHeldBy ? providerReason : pipelineProgress(t, summary, nameOf);
   const cpuWaiting = waitingForWorker(pipeline) || !!parseCpuQueueDetail(pipeline.stateDetail);
   const answers = props.managedOn ? null : pipelineAnswers(pipeline, nameOf);
   const root = {
     "data-pipeline": pipeline.id,
     "data-density": density,
     "data-lane-state": pipeline.state,
+    "data-merge-held": pipeline.mergeHeldBy ? "" : undefined,
     "data-needs": owner === "you" ? "1" : undefined,
     "data-seat-stop": seatStop ? "1" : undefined,
     /* A stop nobody is asked about (an automatic retry, a cleared wait) waits in grey. */
@@ -724,8 +726,9 @@ export function PipelineBlock(props: PipelineBlockProps) {
     /* Running says itself in the live pill; any other state that is not the
        operator's to answer says its word beside the age. */
     const word = needs || seatStop || pipeline.state === "running" ? null : pipelineStateLabel(t, pipeline.state);
-    const ageNode = reason ? null : <span className="pb-age">{[word, age].filter(Boolean).join(" · ")}</span>;
-    const reasonLine = reason ? <span className="pb-reason" data-pipeline-reason={pipeline.id}>{pipeline.provisioningStep ? reason : [reason, age].filter(Boolean).join(" · ")}</span> : null;
+    const hold = cpuWaiting ? null : mergeHoldText(t, pipeline.mergeHeldBy);
+    const ageNode = reason ? null : <span className="pb-age">{[word, hold, age].filter(Boolean).join(" · ")}</span>;
+    const reasonLine = reason ? <span className="pb-reason" data-pipeline-reason={pipeline.id}>{[reason, hold, pipeline.provisioningStep ? null : age].filter(Boolean).join(" · ")}</span> : null;
     const aside = props.aside ? <span className="pb-aside" data-pipeline-aside={pipeline.id}>{props.aside}</span> : null;
     return (
       <span className="pblock" {...root} data-managed={props.managedOn ? "" : undefined}>
@@ -761,7 +764,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
       {showTitle ? <span className="pb-title" data-pipeline-title={pipeline.id}>{title}</span> : null}
       <span className="pb-meta">
         {word ? <span className="pstate-word" data-pstate={pipeline.state}>{word}</span> : null}
-        <MergeWord pipeline={pipeline} nowMs={nowMs} />
+        {cpuWaiting && pipeline.mergeHeldBy ? null : <MergeWord pipeline={pipeline} nowMs={nowMs} />}
         {word && age ? <span className="pb-sep" aria-hidden="true">·</span> : null}
         {age ? <span className="pb-when">{age}</span> : null}
       </span>
@@ -965,7 +968,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   const conversationOf = (stage: PipelineStage): StageConversation => {
     if (props.stageConversation) return props.stageConversation(stage);
     const attempt = latestAttempt(pipeline, stage.id);
-    return { openable: Boolean(attempt?.agentPath || attempt?.conversationId) || stageDraftable(pipeline, stage.id), latest: null };
+    return { openable: Boolean(attemptConversation(pipeline, stage.id, attempt)) || stageDraftable(pipeline, stage.id), latest: null };
   };
 
   /* The fail edges this stage stands in, in the loop words: the work it runs
@@ -1015,7 +1018,6 @@ function ScreenBlock(props: PipelineBlockProps & {
     const { stage } = chip;
     const isCurrent = stage.id === currentId;
     const agent = stageAgentRowModel(pipeline, stage.id);
-    const cloudUrl = stageCloudTaskUrl(pipeline, stage.id);
     const conversation = conversationOf(stage);
     const openable = Boolean(props.onOpenStage) && conversation.openable;
     const configurable = !conversation.openable && Boolean(props.onConfigureStage) && stageConfigurable(pipeline, stage.id);
@@ -1097,7 +1099,7 @@ function ScreenBlock(props: PipelineBlockProps & {
       >
         {control}
         <AgentMemoryCapNote cap={latestAttempt(pipeline, stage.id)?.memoryCap} />
-        {isCurrent || agent.target || cloudUrl || agent.earlier.length ? (
+        {isCurrent || agent.target || agent.earlier.length ? (
           <div className="pb-stage-body">
             {agent.question && !(isCurrent && askedId === stage.id) ? <p className="pb-latest whitespace-pre-wrap" data-stage-question={stage.id}>{agent.question}</p> : null}
             {isCurrent && answers ? (
@@ -1118,12 +1120,6 @@ function ScreenBlock(props: PipelineBlockProps & {
                 <span>{t("pipelineStage.openAgent")}</span>
                 <ChevronRight />
               </button>
-            ) : null}
-            {cloudUrl ? (
-              <a className="pb-open-conv" data-open-cloud={stage.id} href={cloudUrl} target="_blank" rel="noopener noreferrer" aria-label={t("pipelineStage.openCloudTaskAria", { stage: name })}>
-                <span>{t("pipelineStage.openCloudTask")}</span>
-                <ChevronRight />
-              </a>
             ) : null}
             {agent.earlier.length && props.onOpenAttempt ? (
               <details data-stage-attempts={stage.id}>

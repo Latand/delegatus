@@ -46,9 +46,11 @@ test("reconstructs primary/secondary curves across events with window metadata",
   ]);
   const series = collectCodexRateLimitSeries(root, 0, "fixture");
   expect(series.session).toEqual([
-    { t: Math.round(Date.parse("2026-07-08T15:00:00.000Z") / 1000), remaining: 90 },
-    { t: Math.round(Date.parse("2026-07-08T17:28:49.000Z") / 1000), remaining: 65 },
+    { t: Math.round(Date.parse("2026-07-08T15:00:00.000Z") / 1000), remaining: 90, resetsAt: reset5h },
+    { t: Math.round(Date.parse("2026-07-08T17:28:49.000Z") / 1000), remaining: 65, resetsAt: reset5h },
   ]);
+  expect(series.weekly.map((s) => s.resetsAt)).toEqual([resetWeek, resetWeek]);
+  expect(series.limitEvents).toEqual([]);
   expect(series.weekly.map((s) => s.remaining)).toEqual([60, 42]);
   // Newest event fixes each window definition.
   expect(series.sessionWindowSeconds).toBe(300 * 60);
@@ -83,7 +85,26 @@ test("drops events older than the cutoff and dedupes identical timestamps", () =
   ]);
   const cutoff = Math.round(Date.parse("2026-07-08T11:00:00.000Z") / 1000);
   const series = collectCodexRateLimitSeries(root, cutoff, "fixture");
-  expect(series.session).toEqual([{ t: Math.round(Date.parse("2026-07-08T12:00:00.000Z") / 1000), remaining: 80 }]);
+  expect(series.session).toEqual([{ t: Math.round(Date.parse("2026-07-08T12:00:00.000Z") / 1000), remaining: 80, resetsAt: reset }]);
+});
+
+test("owned usage_limit refusals become limit events; a foreign account's refusal does not", () => {
+  const day = "2026-07-08";
+  const refused = `${day}T13:00:00.000Z`, refusedNested = `${day}T13:30:00.000Z`;
+  writeSession("refused.jsonl", day, [{ ts: `${day}T12:00:00.000Z`, primary: [97, 300, 1_783_544_991] }]);
+  const file = path.join(root, "2026", "07", "08", "refused.jsonl");
+  fs.appendFileSync(file, [
+    JSON.stringify({ timestamp: refused, payload: { type: "error", codex_error_info: "usage_limit_exceeded" } }),
+    JSON.stringify({ timestamp: refusedNested, payload: { type: "error", error: { codex_error_info: "usage_limit" } } }),
+    // An event before the cutoff is not this window's history.
+    JSON.stringify({ timestamp: `${day}T01:00:00.000Z`, payload: { type: "error", codex_error_info: "usage_limit" } }),
+  ].join("\n") + "\n");
+  const cutoff = Date.parse(`${day}T02:00:00.000Z`) / 1000;
+  expect(collectCodexRateLimitSeries(root, cutoff, "fixture").limitEvents).toEqual([Date.parse(refused) / 1000, Date.parse(refusedNested) / 1000]);
+  // The same transcript belongs to account "fixture" only: account "b" sees no refusal in it.
+  expect(collectCodexRateLimitSeries(root, cutoff, "b").limitEvents).toEqual([]);
+  // A refusal never becomes a reading sample.
+  expect(collectCodexRateLimitSeries(root, cutoff, "fixture").session.map((s) => s.remaining)).toEqual([3]);
 });
 
 test("returns empty series for a sessions dir with no transcripts", () => {
@@ -112,8 +133,8 @@ test("mixed-store backfill drops foreign, unknown and ambiguous account readings
       });
     });
   }
-  expect(collectCodexRateLimitSeries(root, 0, "a").weekly).toEqual([{ t: Date.parse(ts) / 1000, remaining: 85 }]);
-  expect(collectCodexRateLimitSeries(root, 0, "b").weekly).toEqual([{ t: Date.parse(ts) / 1000, remaining: 4 }]);
+  expect(collectCodexRateLimitSeries(root, 0, "a").weekly).toEqual([{ t: Date.parse(ts) / 1000, remaining: 85, resetsAt: 1_783_994_379 }]);
+  expect(collectCodexRateLimitSeries(root, 0, "b").weekly).toEqual([{ t: Date.parse(ts) / 1000, remaining: 4, resetsAt: 1_783_994_379 }]);
 });
 
 test.each(["unverified", "before-start", "host-after-event", "archived", "continuity", "wrong-engine", "conflict", "unavailable"])("%s custody cannot enter backfill, live reconciliation or offline fallback", async kind => {

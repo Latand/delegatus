@@ -1,7 +1,10 @@
 # Role memory curation: rules rewritten in place, merged and generalized per level
 
-Implementation update, 2026-11-03: every scope now has a 15 000-code-point
-target from `ROLE_MEMORY_BOUND` in `src/lib/memory/roleTypes.ts`. Earlier
+Implementation update, 2026-12-22: a scope's target now depends on its kind,
+from `ROLE_MEMORY_BOUNDS` in `src/lib/memory/roleTypes.ts`: 20 000 code points
+for a role on one project, 30 000 for a role on every project, 15 000 for a
+project and for the machine. One start receives at most 24 000 bytes of them
+([role memory layers](role-memory-layers.md)). Earlier
 10 000-point measurements and decisions below describe their recorded dates.
 The curator rewrites compressed rules as plain sentences and archives the
 least valuable rules with reason `budget` when complete wording cannot fit.

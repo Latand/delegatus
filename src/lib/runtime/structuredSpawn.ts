@@ -2,6 +2,7 @@ import { reconcileWorkerHosts } from "./workerCustody";
 import { admitQueuedWorker, assertWorkerDestination } from "@/lib/agent/workerAdmission";
 import { activeWorker } from "@/lib/state/workerIdentity";
 import { runtimeControlFacts } from "@/lib/agentState/control";
+import { describeProcesses } from "./agentScopeLeftovers";
 import { agentScopeCommand, differentKernelBoot, normalizeAgentScope, recordedAgentScope } from "./agentScope";
 import { recoverMemberAdoption } from "./memberAdoptionRecovery";
 import { captureSetupScope } from "@/lib/agent/setupTreeProof";
@@ -15,22 +16,27 @@ import { FileTransactionAdmissionError } from "@/lib/state/fileTransaction";
 import { nextBuildPhase, stateMutationActivationOpen } from "@/lib/state/stateMutationBarrier";
 import { BACKUP_DIRECTORY, listBackups } from "@/lib/state/durability";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
-import { findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
+import { findPipelineLaunchOwner, findPipelineRecord, withPipelineStartupAdmission } from "@/lib/pipelines/store";
 import { runtimeJournalPath } from "./deploymentLedger";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { operatorDecisionFormsRequired } from "@/lib/orchestrator/operatorDecisionForms";
 import { guardedDiskCleanerProfile, type CleanerSandboxObservation } from "@/lib/agent/cleanerLaunchPolicy";
 import { assertCleanerSandboxAvailable } from "./cleanerSandboxProbe";
 import { assertStageGitRehostProvable, stageGitEnvironment } from "./stageGitEnvironment";
 import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { ownerRelaySpawnAuthorized } from "@/lib/externalRelay/ownerAuthority";
-import { DEPLOY_ADMISSION_BUDGET_MS, structuredSetupStartedAt } from "./admissionBudget";
+import { DEPLOY_ADMISSION_BUDGET_MS, STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS, structuredSetupStartedAt } from "./admissionBudget";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { assertSpawnMemoryAvailable } from "@/lib/agent/spawnMemory";
 import { spawnDiagnosticErrorFor } from "@/lib/agent/spawnDiagnostics";
 import { AgentMemoryCell, planAgentMemory } from "./agentMemory";
 import { agentMemoryScopes, agentMemoryCapForPlan, PIPELINE_MEMORY_DEFAULT_ROLE } from "./agentMemorySettings";
 import { planAgentCpu, workloadForMemberships } from "./cpuPlacement";
+import { requestAttemptTempSweep } from "@/lib/tempSweep";
 import { attemptTempConfigParent } from "./attemptTempPaths";
+import { PACKAGE_CACHE_KEYS, packageCacheDefaults } from "@/lib/packageCacheEnv";
+import { resolveSignalTooling } from "./agentSignalSandbox";
+import { releaseStageCheckouts } from "@/lib/checkouts/stageCheckouts";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -73,6 +79,7 @@ import { hasUserAuthoredMessage } from "@/lib/session/reader";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { withoutOperationLease } from "@/lib/operationLease";
+import { recordBlockingWait } from "@/lib/blockingWaits";
 
 import { ClaudeStreamBrokerHost, type ClaudeStreamBrokerHostOptions } from "./claudeStreamBrokerHost";
 import { CodexAppServerHost, type CodexAppServerHostOptions } from "./codexAppServerHost";
@@ -81,16 +88,19 @@ import { supervisedRuntimeHostUnavailableReason } from "./flags";
 import { StructuredHostAdoptionCleanupError, StructuredSessionMaterializationError, type EngineHost, type HostState, type SessionMaterializationEvidence } from "./engineHost";
 import type { MessageOrigin } from "./messageOrigin";
 import { agentMessageOrigin, delegatusMessageOrigin } from "./agentMessageAuthor";
-import { isStructuredHostKind, runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeOperationResult, type RuntimeSession, type RuntimeSnapshot } from "./contracts";
-import { bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence, stopTerminalStructuredOrphan, type StructuredOrphanStopDependencies } from "./registry";
+import { DELIVERY_REASON_LIMIT, isStructuredHostKind, runtimeHostKindForEngine, runtimeSettingsCapability, runtimeSteerCapability, type RuntimeOperationResult, type RuntimeSession, type RuntimeSnapshot } from "./contracts";
+import { bindAntigravityHostPersistence, bindClaudeHostPersistence, bindCodexHostPersistence, bindCopilotHostPersistence, stopTerminalStructuredOrphan, structuredClaimRefusalDetail, type StructuredOrphanStopDependencies } from "./registry";
 import { AntigravityAcpHost, type AntigravityAcpHostOptions } from "./antigravityAcpHost";
 import { CopilotAcpHost, type CopilotAcpHostOptions } from "./copilotAcpHost";
 import { publishStructuredDeliveryHost, releaseStructuredDeliveryHost, settleHostlessSessionProjections, structuredDeliveryLastError, structuredDeliveryHostForConversation, retainUnpublishedStructuredLaunchHost, StructuredDeliveryControllerUnavailableError } from "./structuredDeliveryController";
 import { enqueueStructuredMessage } from "./structuredMessageDelivery";
+import { assertProjectStartLaunch } from "@/lib/projects/startAuthority";
+import { projectStartSeatOperation } from "@/lib/projects/startContract";
 import { runtimeImageCapability } from "./runtimeImageStore";
 import { publishFilesRevision } from "./filesRevision";
 import { parseStructuredImageRefs, structuredContent, type StructuredImageRef } from "./structuredContent";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "./telegramConnectorEnv";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH, type TelegramGrantCheck } from "./telegramConnectorEnv";
+import { telegramWithheld } from "./telegramAuthority";
 import { STAGED_RECOVERY_PREFIX, stagedLaunchRecovery, type StagedLaunchRecovery } from "./stagedRecovery";
 import type { SeatTickSources } from "@/lib/monitor/seatTickSources";
 import { roleMemoryDeferralReason, RoleMemoryChanged, RoleMemoryPreparationDeferred, withCurrentRoleMemory, withoutStoredLessonsAsync } from "@/lib/memory/privacy";
@@ -124,9 +134,12 @@ const ADMISSION_RETRY_MAX_BACKOFF_MS = 2_000;
  * lifetime, then hands cleanup to durable reconciliation. Engine evidence can
  * establish a concrete failure earlier; this bound supplies no causal claim.
  */
-export const STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS = 5 * 60_000;
-const SETUP_WRITER_RETRY_MS = 2_000;
-const PRE_EXEC_WRITER_RETRY_MS = 5_000;
+export { STRUCTURED_SPAWN_DURABLE_SETUP_TIMEOUT_MS } from "./admissionBudget";
+/** How long one setup custody write waits, off the event loop, for another
+ * registry writer: the same before and after native exec. */
+const SPAWN_CUSTODY_WRITER_DEADLINE_MS = 5_000;
+/** Ends a custody refusal raised before any engine process. */
+export const SPAWN_NOTHING_STARTED = "no engine process was started, so launching again as a new request is safe";
 export const READ_ONLY_STAGE_PERMISSION_PROFILE = "llv-read-only-stage";
 const PINNED_SPAWN_HEALTH_TIMEOUT_MS = 600;
 
@@ -232,6 +245,8 @@ export function materializeStructuredHostAccess(
   }
 
   const resolvedScratchParent = scratchParent ?? statePath("scratch");
+  const caches = packageCacheDefaults(sourceEnv, resolvedScratchParent);
+  for (const name of PACKAGE_CACHE_KEYS) baseEnv[name] ||= caches[name];
   fs.mkdirSync(resolvedScratchParent, { recursive: true, mode: 0o700 });
   const scratchDirectory = fs.mkdtempSync(path.join(resolvedScratchParent, restricted ? "llv-read-only-stage-" : "llv-stage-"));
   let configDirectory: string | undefined;
@@ -259,26 +274,19 @@ export function materializeStructuredHostAccess(
         store.register({ ...owner, directory: scratchDirectory, createdAt }, { ...owner, directory: configDirectory, createdAt });
       } finally { store.close(); }
     }
+    const releaseCheckouts = () => releaseStageCheckouts(scratchDirectory,
+      () => path.join(path.dirname(resolveSignalTooling().gate), "stage-checkout.ts"));
     const cleanup = owner ? () => {
+      releaseCheckouts();
       try {
         const store = new AttemptTempStore();
         try { for (const directory of [scratchDirectory, configDirectory!]) store.release(directory); }
         finally { store.close(); }
+        if (owner.pipelineId) requestAttemptTempSweep();
       } catch { console.error("[attempt temp] release checkpoint deferred to settlement tick"); }
-    } : () => fs.rmSync(scratchDirectory, { recursive: true, force: true });
+    } : () => { releaseCheckouts(); fs.rmSync(scratchDirectory, { recursive: true, force: true }); };
     if (configDirectory) baseEnv.LLV_AGENT_SANDBOX_ROOT = configDirectory;
     if (!restricted) {
-      if (owner?.pipelineId) {
-        const home = sourceEnv.HOME || os.homedir();
-        const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-        const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-          ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-          : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-        baseEnv.BUN_INSTALL_CACHE_DIR = sourceEnv.BUN_INSTALL_CACHE_DIR || path.join(bunRoot, "install", "cache");
-        baseEnv.UV_CACHE_DIR = sourceEnv.UV_CACHE_DIR || uvRoot;
-        const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-        baseEnv.GOMODCACHE = sourceEnv.GOMODCACHE || path.join(goPath, "pkg", "mod");
-      }
       return {
         env: {
           ...baseEnv,
@@ -297,15 +305,6 @@ export function materializeStructuredHostAccess(
     // Restricted stages may read the shared caches. The sandbox still denies
     // writes outside its granted roots, so package-manager cache paths do not
     // silently fall back beneath this attempt's isolated HOME/XDG roots.
-    const home = sourceEnv.HOME || os.homedir();
-    const bunRoot = sourceEnv.BUN_INSTALL || path.join(sourceEnv.XDG_CACHE_HOME || home, ".bun");
-    const uvRoot = process.platform === "win32" && sourceEnv.LOCALAPPDATA
-      ? path.join(sourceEnv.LOCALAPPDATA, "uv", "cache")
-      : path.join(sourceEnv.XDG_CACHE_HOME || path.join(home, ".cache"), "uv");
-    baseEnv.BUN_INSTALL_CACHE_DIR ||= path.join(bunRoot, "install", "cache");
-    baseEnv.UV_CACHE_DIR ||= uvRoot;
-    const goPath = sourceEnv.GOPATH?.split(path.delimiter).find(Boolean) || path.join(home, "go");
-    baseEnv.GOMODCACHE ||= path.join(goPath, "pkg", "mod");
     const codex = ownerRelayHandoffOnly
       ? { permissionProfile: READ_ONLY_STAGE_PERMISSION_PROFILE,
           permissionProfileConfig: `permissions.${READ_ONLY_STAGE_PERMISSION_PROFILE}={extends=":read-only",filesystem={${JSON.stringify(scratchDirectory)}="write",${JSON.stringify(evidenceDirectory)}="write"}}` }
@@ -341,7 +340,15 @@ export function tempOwnerForConversation(registry: AgentRegistry, conversationId
   const id = conversationId?.startsWith("conversation_") ? registry.canonicalConversationId(conversationId as ViewerConversationId) : null;
   const owners = (id ? registry.conversationMemberships(id) : []).filter(member => member.kind === "pipeline");
   const lanes = new Set(owners.map(owner => owner.containerId));
-  const pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  let pipelineId = lanes.size === 1 ? owners[0]!.containerId : null;
+  // A reserved launch can already be in the lane before membership is visible.
+  // Never infer ownership from a checkout or resolve conflicting memberships.
+  if (!lanes.size && id && launchId) {
+    const lane = findPipelineLaunchOwner(launchId);
+    const matches = lane?.runs.flatMap(run => run.attempts.filter(attempt => attempt.launchId === launchId));
+    const conversation = matches?.length === 1 && matches[0]!.conversationId;
+    if (lane && conversation && registry.canonicalConversationId(conversation as ViewerConversationId) === id) pipelineId = lane.id;
+  }
   if (stageReceipt && pipelineId && id) {
     // A restarted host has its own operation or session id. Only the
     // restored stage guard and the matching conversation may bind that
@@ -601,7 +608,7 @@ function structuredSpawnFailureReason(error: unknown): string {
     return supervisedRuntimeHostUnavailableReason("structured spawn runtime host");
   }
   const message = error instanceof Error ? error.message : "structured spawn failed";
-  return hardenedRedact(message).replace(/\s+/g, " ").trim().slice(0, 500) || "structured spawn failed";
+  return hardenedRedact(message).replace(/\s+/g, " ").trim().slice(0, DELIVERY_REASON_LIMIT) || "structured spawn failed";
 }
 
 function admissionTransportReason(error: unknown): string {
@@ -986,10 +993,16 @@ export async function reconcileStructuredSpawnReplay(
   let operation = initialOperation;
   let effectHistoryUnavailable = false;
   if (!operation && current.state === "path-pending" && current.artifactPath) {
+    const projectStartCurrent = projectStartSeatOperation(current.clientAttemptId)
+      ? () => { assertActive(); assertProjectStartLaunch(current, registry); } : undefined;
+    if (projectStartCurrent) {
+      try { projectStartCurrent(); }
+      catch { return { ...current, initialMessage: "pending" }; }
+    }
     /* Effect history can be unavailable during the same runtime-journal outage
        this replay is meant to bound. Missing evidence remains unconfirmed so
        the normal deadline path can settle the placeholder retry-safely. */
-    const effect = await evidenceOrNull(structuredSpawnEffectForLaunch(client, launchId, assertActive).catch(error => {
+    const effect = await evidenceOrNull(structuredSpawnEffectForLaunch(client, launchId, projectStartCurrent ?? assertActive).catch(error => {
       assertActive();
       effectHistoryUnavailable = true;
       throw error;
@@ -1013,12 +1026,13 @@ export async function reconcileStructuredSpawnReplay(
         launchId,
         text: prompt,
         imageRefs,
-        admissionGuard: assertActive,
+        admissionGuard: projectStartCurrent ?? assertActive,
         ...(readmittedOrigin ? { origin: readmittedOrigin } : {}),
       }, {
         client: () => client,
         registry: () => registry,
         enabled: () => true,
+        ...(projectStartCurrent ? { authorizeBeforeWrite: projectStartCurrent } : {}),
       });
       assertActive();
       if (readmitted?.ok && readmitted.outcome !== "held") {
@@ -1969,6 +1983,7 @@ function admittedStructuredLaunchInput(input: StructuredSpawnInput): StructuredS
   const receipt = input.registry.spawnReceipt(input.receipt.launchId);
   if (!receipt) throw new Error("structured spawn receipt is unavailable before launch");
   assertMemberLaunchAllowed(receipt);
+  assertProjectStartLaunch(receipt, input.registry);
   if (!receipt.key && input.receipt.admissionOwner && (!receipt.admissionOwner
     || !sameRecordedProcessIdentity(input.receipt.admissionOwner, receipt.admissionOwner))) {
     throw new Error("structured spawn admission ownership changed");
@@ -2500,6 +2515,10 @@ async function recoverPendingStructuredSpawnPass(
     }
     if (prompt.trim() || imageRefs.length) {
       const origin = spawnMessageOrigin(receipt, registry);
+      const projectStartCurrent = projectStartSeatOperation(receipt.clientAttemptId)
+        ? () => { assertActive(); assertProjectStartLaunch(receipt, registry); } : undefined;
+      try { projectStartCurrent?.(); }
+      catch { continue; }
       const delivered = await enqueueStructuredMessage({
         path: receipt.artifactPath,
         conversationId: receipt.conversationId,
@@ -2509,12 +2528,13 @@ async function recoverPendingStructuredSpawnPass(
         text: prompt,
         imageRefs,
         ...(typeof roleMemoryRevision === "string" ? { roleMemoryRevision } : {}),
-        admissionGuard: assertActive,
+        admissionGuard: projectStartCurrent ?? assertActive,
         ...(origin ? { origin } : {}),
       }, {
         client: () => client,
         registry: () => registry,
         enabled: () => true,
+        ...(projectStartCurrent ? { authorizeBeforeWrite: projectStartCurrent } : {}),
       });
       assertActive();
       if (!delivered?.ok) throw new Error(delivered?.error ?? `structured spawn recovery could not admit ${receipt.launchId}`);
@@ -2748,7 +2768,7 @@ export async function claudeStructuredHostOptions(
   input: Pick<StructuredSpawnInput, "spec" | "account"> & Partial<Pick<StructuredSpawnInput, "receipt" | "registry">>,
   access: Pick<StructuredHostAccessMaterialization, "env" | "host">,
   initialEventCursor?: number,
-  validateTelegramGrant?: () => void,
+  validateTelegramGrant?: TelegramGrantCheck,
   agentRole?: string | null,
   onMemoryPrepared?: (receipt: MemoryDeliveryReceipt) => void,
 ) {
@@ -2834,8 +2854,11 @@ export async function defaultStartHost(
     ...(memoryCell ? { memoryCell } : {}),
   }, onMemoryPrepared);
   const profile = input.spec.launchProfile ?? {} as LaunchProfile;
-  const validateTelegramGrant = profile.mcpServers.includes("telegram")
-    ? () => { admittedStructuredLaunchInput(input); }
+  const validateTelegramGrant: TelegramGrantCheck | undefined = profile.mcpServers.includes("telegram")
+    ? () => {
+      const { receipt } = admittedStructuredLaunchInput(input);
+      if (telegramWithheld(id => input.registry.conversation(id as ViewerConversationId), receipt.conversationId)) return "withheld";
+    }
     : undefined;
   const resumeSessionId = structuredResumeSessionId(input);
   const initialEventCursor = resumeSessionId
@@ -2859,6 +2882,7 @@ export async function defaultStartHost(
       effort: profile.effort ?? undefined,
       allowSubagents: profile.allowSubagents,
       operatorDecisionForms: operatorDecisionFormsRequired(input.receipt.agentRole, input.receipt.artifactPath ?? input.spec.transcript),
+      launchedWorker: launchedWorkerFromRecords(input.registry.conversation(input.receipt.conversationId), input.receipt, input.receipt.artifactPath ?? input.spec.transcript),
       cleanMemory: profile.cleanMemory === true,
       nativeMemoryEnabled,
       ...(profile.ownerRelayHandoffOnly ? { ownerRelayHandoffOnly: true } : {}),
@@ -2973,7 +2997,10 @@ async function defaultDeliverFirst(input: StructuredSpawnInput, artifactPath: st
     ...(input.firstMessageAdmissionGuard ? { admissionGuard: input.firstMessageAdmissionGuard } : {}),
     ...(input.firstMessageAdmissionGuardAsync ? { admissionGuardAsync: input.firstMessageAdmissionGuardAsync } : {}),
     authorizeDispatch: input.authorize,
-    authorizeBeforeWrite: input.firstMessageBeforeWrite,
+    authorizeBeforeWrite: projectStartSeatOperation(input.receipt.clientAttemptId) ? () => {
+      input.firstMessageBeforeWrite?.();
+      assertProjectStartLaunch(input.receipt, input.registry);
+    } : input.firstMessageBeforeWrite,
     admissionDeadline: input.firstMessageAdmissionDeadline,
   });
   if (!delivered?.ok) {
@@ -3060,7 +3087,7 @@ function processKey(identity: ProcessIdentity): string {
 /** Merge one cleanup observation into another without discarding identities. */
 export function mergeStructuredSetupCleanupEvidence(into: StructuredSetupCleanupEvidence,
   from: Partial<StructuredSetupCleanupEvidence>): void {
-  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld"] as const) {
+  for (const field of ["cleanupSurvivors", "cleanupCovered", "startWithheld", "execAckWithheld"] as const) {
     const incoming = from[field];
     if (!incoming?.length) continue;
     const known = new Set((into[field] ?? []).map(processKey));
@@ -3092,8 +3119,10 @@ function captureUnprovenSetupRoots(registry: AgentRegistry, launchId: string, ev
   }
   const proven = new Set([...(setup?.startWithheld ?? []), ...(setup?.cleanupCovered ?? []),
     ...(evidence.startWithheld ?? []), ...(evidence.cleanupCovered ?? [])].map(processKey));
+  const withheldExec = [...(setup?.execAckWithheld ?? []), ...(evidence.execAckWithheld ?? [])];
   mergeStructuredSetupCleanupEvidence(evidence,
-    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root)))));
+    captureStructuredSetupCleanupTree(roots.filter(root => !proven.has(processKey(root))
+      && !withheldExec.some(known => known.bootEpoch === root.bootEpoch && sameRecordedProcessIdentity(known, root)))));
 }
 
 /** Replay the original owner's failure write within the foreground budget.
@@ -3376,6 +3405,15 @@ export async function recoverStagedStructuredLaunch(
     if (!options.eligible && pipelineMember) return receipt;
     if (!recovery || receipt.state !== "path-pending" || recovery.stopped || now() < recovery.nextTryAt
       || options.eligible?.() === false) return receipt;
+    if (projectStartSeatOperation(receipt.clientAttemptId)) {
+      try { assertProjectStartLaunch(receipt, registry); }
+      catch { return receipt; }
+      const assertActive = options.assertActive;
+      options = { ...options, assertActive: () => {
+        assertActive?.();
+        assertProjectStartLaunch(receipt, registry);
+      } };
+    }
     const host = continuation?.host ?? structuredDeliveryHostForConversation(receipt.conversationId);
     const writer = receipt.key ? startupHostSnapshot(registry, receipt.key).entries[sessionKeyId(receipt.key)] : null;
     // A successor with no local host still observes the original operations.
@@ -3758,8 +3796,10 @@ export async function spawnStructuredConversation(
     const assertResumeSurvivorsRetired = () => {
       if (!resumeKey) return;
       const entry = startupHostSnapshot(input.registry, resumeKey).entries[sessionKeyId(resumeKey)];
-      if ((entry?.structuredTerminationSurvivors?.length ?? 0) > 0) {
-        throw new Error("structured resume host termination still has live survivors");
+      const survivors = entry?.structuredTerminationSurvivors ?? [];
+      if (survivors.length > 0) {
+        throw new Error(`structured resume host termination still has live survivors: termination-survivors; ${
+          describeProcesses(survivors.filter(identity => processIdentityStatus(identity) !== "dead").map(identity => identity.pid))}`);
       }
     };
     /* Refuse before runtime admission, and repeat after its async boundary.
@@ -3810,8 +3850,10 @@ export async function spawnStructuredConversation(
          here, while the recorded process is still running (#3811): stopping
          it first left a parked attempt with neither its host nor a resume. */
       if (!adoptionClaim?.claimOwner) await assertStageGitRehostProvable(input.registry, input.receipt.conversationId, input.spec.cwd);
+      const cleanup: { refusal: string | null } = { refusal: null };
       if (!adoptionClaim?.claimOwner
-        && await stopTerminalStructuredOrphan(input.registry, resumeKey, dependencies.orphanStop, claimDecision)) {
+        && await stopTerminalStructuredOrphan(input.registry, resumeKey,
+          { ...dependencies.orphanStop, onRefused: error => { cleanup.refusal = error; } }, claimDecision)) {
         assertResumeSurvivorsRetired();
         adoptionClaim = await claimResume();
       }
@@ -3828,7 +3870,9 @@ export async function spawnStructuredConversation(
       }
       if (!adoptionClaim?.claimOwner) {
         adoptionClaimContended = true;
-        throw new Error("structured resume host claim is unavailable");
+        const detail = await structuredClaimRefusalDetail(input.registry, resumeKey, claimDecision.refusal, cleanup.refusal, dependencies.orphanStop);
+        console.error(`[structured spawn] resume of ${sessionKeyId(resumeKey)} refused: ${detail}`);
+        throw new Error(`structured resume host claim is unavailable: ${detail}`);
       }
       input.resumeAdmission?.claimed(adoptionClaim);
     }
@@ -3929,18 +3973,33 @@ export async function spawnStructuredConversation(
     });
     hostStartRequested = true;
     nativeSetupPending = true;
-    let writerBudgetMs = 0;
-    let writerDeadline: number | undefined;
-    let writerRefusal: RegistryWriterBusyError | undefined;
-    let writerBackedOff = 0;
-    let writerBackoff = 25;
-    const writerRemaining = () => Math.min(
-      writerDeadline === undefined ? Infinity : writerDeadline - now(),
-      writerBudgetMs - writerBackedOff,
-      durableSetupDeadline - now(),
-      admissionDeadline === null ? Infinity : admissionDeadline - now(),
-    );
+    /* Only a waiter held at its start gate can precede the first process
+       record, so a custody refusal until then means no engine ran. */
+    let engineRecorded = false;
     const writeSetupCustodyOffLoop = async (native?: ProcessIdentity, waiter = false) => {
+      if (native && !waiter) engineRecorded = true;
+      /* Each write gets the whole deadline, from its own first refusal: an
+         earlier wait, or the time the engine took to start, costs it nothing. */
+      let contention: { holder: string | undefined; since: number; deadline: number } | undefined;
+      const budgetMs = Math.min(SPAWN_CUSTODY_WRITER_DEADLINE_MS, input.setupCustodyRetryMs ?? Infinity);
+      let backedOff = 0;
+      let backoff = 25;
+      const remaining = () => Math.min(
+        contention ? contention.deadline - now() : Infinity,
+        budgetMs - backedOff,
+        durableSetupDeadline - now(),
+        admissionDeadline === null ? Infinity : admissionDeadline - now(),
+      );
+      const waitedMs = () => Math.round(Math.max(0, now() - contention!.since));
+      const refusedPastDeadline = () => new RegistryWriterBusyError("spawn.setup-custody",
+        [contention!.holder, `waited ${waitedMs()}ms`, ...(engineRecorded ? [] : [SPAWN_NOTHING_STARTED])].filter(Boolean).join("; "));
+      const recordWait = (written: boolean) => {
+        if (!contention) return;
+        recordBlockingWait({ site: "registry-lock-async", synchronous: false, durationMs: waitedMs(),
+          correlation: { label: "spawn.setup-custody", operationId }, subject: "agent-registry", refused: !written });
+        console.warn(`[registry] spawn.setup-custody for ${operationId} waited ${waitedMs()}ms for the write lock and `
+          + `${written ? "wrote" : "wrote nothing"}; ${contention.holder ?? "holder unknown"}`);
+      };
       try {
         for (;;) {
           // Native evidence grants no publication. Keep recording cleanup custody
@@ -3953,38 +4012,30 @@ export async function spawnStructuredConversation(
           }
           if ((!native && (durableSetupTimedOut || now() >= durableSetupDeadline
             || admissionDeadline !== null && now() >= admissionDeadline))
-            || (writerRefusal && writerRemaining() <= 0))
-            throw writerRefusal ?? new Error("structured spawn setup deadline expired before native exec");
+            || (contention && remaining() <= 0))
+            throw contention ? refusedPastDeadline() : new Error("structured spawn setup deadline expired before native exec");
           try {
             if (waiter && native) input.registry.recordStructuredHostSetupWaiter(operationId, foregroundAdmissionOwner!, native);
             else input.registry.recordStructuredHostSetup(operationId, foregroundAdmissionOwner!, native);
-            writerRefusal = undefined;
+            recordWait(true);
             return;
           } catch (error) {
             // Replay only this custody write: tryWriter refused before its
             // mutation. Never recreate the host or resend its first message.
-            // The pipeline controller can retry after this in-place budget ends.
+            // The pipeline controller can retry after this in-place deadline.
             if (!(error instanceof RegistryWriterBusyError)
               || error.label !== "spawn.setup-custody") throw error;
-            writerRefusal = error;
-            if (writerDeadline === undefined) {
-              // Before exec the same admission can wait through a full writer
-              // window. After native setup begins, keep cleanup custody prompt.
-              const setup = input.registry.spawnReceipt(operationId)?.hostSetup;
-              const preparing = input.receipt.purpose === "launch"
-                && setup?.phase === "preparing" && setup.execPermitGranted !== true;
-              const budgetMs = preparing ? PRE_EXEC_WRITER_RETRY_MS : SETUP_WRITER_RETRY_MS;
-              writerBudgetMs = Math.min(budgetMs, input.setupCustodyRetryMs ?? Infinity);
-              writerDeadline = now() + writerBudgetMs;
-            }
-            const delay = Math.min(writerBackoff, writerRemaining());
-            if (delay <= 0) throw error;
-            writerBackedOff += delay;
-            writerBackoff = Math.min(250, writerBackoff * 2);
+            contention ??= { holder: error.holder, since: now(), deadline: now() + budgetMs };
+            contention.holder = error.holder;
+            const delay = Math.min(backoff, remaining());
+            if (delay <= 0) throw refusedPastDeadline();
+            backedOff += delay;
+            backoff = Math.min(250, backoff * 2);
             await (dependencies.sleep ?? (ms => new Promise<void>(resolve => setTimeout(resolve, ms))))(delay);
           }
         }
       } catch (error) {
+        recordWait(false);
         if (native) (setupCleanupEvidence.refused ??= []).push({ identity: native, engine: !waiter });
         throw error;
       }
@@ -4010,6 +4061,9 @@ export async function spawnStructuredConversation(
           setupWaiter = native;
         },
         startWithheld: (waiter: ProcessIdentity) => { (setupCleanupEvidence.startWithheld ??= []).push(waiter); },
+        execAckWithheld: (roots: readonly ProcessIdentity[]) => {
+          mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { execAckWithheld: [...roots] });
+        },
         cleanupCovered: (roots: readonly ProcessIdentity[]) => {
           mergeStructuredSetupCleanupEvidence(setupCleanupEvidence, { cleanupCovered: [...roots] });
         } }

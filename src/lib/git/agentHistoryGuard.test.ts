@@ -814,3 +814,126 @@ test.each(["missing", "self symlink"])("a self-configured guard tolerates a %s f
     expect(f.ok(["rev-parse", "HEAD"])).toBe(before);
   } finally { f.close(); }
 });
+
+/* Git 2.46 and later run reference-transaction while `git init` names HEAD, before the
+   repository can be opened; 2.54 adds the `preparing` phase. The hook calls below
+   replay that exchange, so an older Git here still covers it. */
+const namesHead = `${"0".repeat(40)} ref:refs/heads/main HEAD\n`;
+function hook(f: ReturnType<typeof fixture>, phase: string, input: string, cwd: string, gitDir: string) {
+  return Bun.spawnSync([path.join(f.env.LLV_AGENT_GIT_GUARD_DIR!, "reference-transaction"), phase], {
+    cwd, env: { ...f.env, GIT_DIR: gitDir }, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe" });
+}
+/** What an aborted `git init` leaves: template files and empty ref directories. */
+function unfinishedRepository(root: string, name: string) {
+  const cwd = path.join(root, name);
+  const gitDir = path.join(cwd, ".git");
+  for (const directory of ["info", "hooks", "refs/heads", "refs/tags"]) fs.mkdirSync(path.join(gitDir, directory), { recursive: true });
+  fs.writeFileSync(path.join(gitDir, "config"), "[core]\n\trepositoryformatversion = 0\n");
+  return { cwd, gitDir };
+}
+function bindStage(f: ReturnType<typeof fixture>) {
+  const receipt = path.join(f.root, "stage-receipt");
+  fs.mkdirSync(receipt);
+  const owner = path.join(f.root, ".git", "delegatus-stage-owner");
+  fs.writeFileSync(path.join(receipt, "base"), f.ok(["rev-parse", "HEAD"]));
+  fs.writeFileSync(path.join(receipt, "owner"), owner);
+  fs.writeFileSync(owner, receipt);
+  Object.assign(f.env, agentPublicationIdentityEnv({ ...f.env, LLV_STAGE_GIT_RECEIPT: receipt, LLV_STAGE_GIT_WORKTREE: f.root }));
+  return receipt;
+}
+
+test.each([false, true])("a fresh folder takes git init and a first commit under the guard (stage binding=%p)", (bound) => {
+  const f = fixture();
+  try {
+    const receipt = bound ? bindStage(f) : null;
+    const fresh = path.join(f.root, "fresh");
+    f.ok(["init", "-b", "main", fresh]);
+    f.ok(["-C", fresh, "commit", "--allow-empty", "-m", "first"]);
+    expect(f.ok(["-C", fresh, "rev-list", "--count", "main"])).toBe("1");
+    // An attempt that already failed left this behind; the same command finishes it.
+    const { cwd } = unfinishedRepository(f.root, "retried");
+    f.ok(["init", "-b", "main", cwd]);
+    f.ok(["-C", cwd, "commit", "--allow-empty", "-m", "first"]);
+    f.ok(["init", "--bare", "-b", "main", path.join(f.root, "bare.git")]);
+    if (receipt) expect(fs.existsSync(path.join(receipt, "refused"))).toBe(false);
+  } finally { f.close(); }
+});
+
+test.each([false, true])("the guard lets a repository being created name HEAD in every phase (stage binding=%p)", (bound) => {
+  const f = fixture();
+  try {
+    const receipt = bound ? bindStage(f) : null;
+    const { cwd, gitDir } = unfinishedRepository(f.root, "creating");
+    for (const phase of ["preparing", "prepared", "committed", "aborted"]) {
+      if (phase === "committed") fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/main\n");
+      const result = hook(f, phase, namesHead, cwd, gitDir);
+      expect(result.exitCode, `${phase}: ${result.stderr}`).toBe(0);
+      expect(result.stderr.toString()).toBe("");
+    }
+    if (receipt) expect(fs.existsSync(path.join(receipt, "refused"))).toBe(false);
+  } finally { f.close(); }
+});
+
+test("a repository being created still runs the hook its template installed", () => {
+  const f = fixture();
+  try {
+    const { cwd, gitDir } = unfinishedRepository(f.root, "templated");
+    fs.writeFileSync(path.join(gitDir, "hooks", "reference-transaction"), "#!/bin/sh\necho template refused >&2\nexit 3\n", { mode: 0o700 });
+    const result = hook(f, "prepared", namesHead, cwd, gitDir);
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("template refused");
+  } finally { f.close(); }
+});
+
+test("only naming HEAD in a repository being created passes unchecked", () => {
+  const f = fixture();
+  try {
+    const receipt = bindStage(f);
+    const { cwd, gitDir } = unfinishedRepository(f.root, "other");
+    const branch = `${"0".repeat(40)} ${f.ok(["rev-parse", "HEAD"])} refs/heads/main\n`;
+    expect(hook(f, "prepared", branch, cwd, gitDir).exitCode).not.toBe(0);
+    expect(hook(f, "prepared", namesHead + branch, cwd, gitDir).exitCode).not.toBe(0);
+    // A complete repository Git cannot open is broken, not new.
+    const broken = path.join(f.root, "broken");
+    f.ok(["init", "-b", "main", broken]);
+    fs.writeFileSync(path.join(broken, ".git", "HEAD"), "broken\n");
+    expect(hook(f, "prepared", namesHead, broken, path.join(broken, ".git")).exitCode).not.toBe(0);
+    // The lane's own repository keeps its fence even after losing HEAD.
+    fs.rmSync(path.join(receipt, "refused"), { force: true });
+    fs.rmSync(path.join(f.root, ".git", "HEAD"));
+    expect(hook(f, "prepared", namesHead, f.root, path.join(f.root, ".git")).exitCode).not.toBe(0);
+  } finally { f.close(); }
+});
+
+/* Git 2.46 added `symref-update`; an older Git here still covers it through the hook. */
+test.each([["a branch", false], ["a detached HEAD", true]] as const)("pointing %s at an older branch cannot drop another author's commits", (_name, detached) => {
+  const f = fixture();
+  try {
+    f.ok(["branch", "old"]);
+    const other = { ...f.machine, GIT_AUTHOR_DATE: "2020-01-01T00:00:00Z", GIT_COMMITTER_DATE: "2020-01-01T00:00:00Z",
+      GIT_AUTHOR_NAME: "Fixture Author", GIT_AUTHOR_EMAIL: ["fixture", "example.invalid"].join("@") };
+    f.ok(["commit", "--allow-empty", "-m", "second"], other);
+    f.ok(["commit", "--allow-empty", "-m", "third"], other);
+    if (detached) f.ok(["checkout", "-q", "--detach"]);
+    const tip = f.ok(["rev-parse", "HEAD"]);
+    const ref = detached ? "HEAD" : "refs/heads/main";
+    const result = hook(f, "prepared", `${tip} ref:refs/heads/old ${ref}\n`, f.root, path.join(f.root, ".git"));
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stderr.toString()).toContain("refusing to rewrite a commit");
+    const update = Bun.spawnSync(["git", "update-ref", "--no-deref", "--stdin"], { cwd: f.root, env: f.env,
+      stdin: Buffer.from(`symref-update ${ref} refs/heads/old oid ${tip}\n`), stdout: "pipe", stderr: "pipe" });
+    expect(update.exitCode).not.toBe(0);
+    expect(f.ok(["rev-parse", ref])).toBe(tip);
+    expect(f.ok(["rev-list", "--count", ref])).toBe("3");
+  } finally { f.close(); }
+});
+
+test("leaving a detached HEAD for a branch is not a history rewrite", () => {
+  const f = fixture();
+  try {
+    f.ok(["commit", "--allow-empty", "-m", "second"]);
+    f.ok(["checkout", "-q", "--detach", "HEAD~1"]);
+    f.ok(["checkout", "-q", "main"]);
+    expect(f.ok(["symbolic-ref", "HEAD"])).toBe("refs/heads/main");
+  } finally { f.close(); }
+});

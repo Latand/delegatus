@@ -16,6 +16,7 @@ import { AttentionCard } from "@/components/runtime/AttentionCard";
 import { codexAttentionActions, projectCodexAttentionActions } from "@/lib/runtime/codexAttentionActions";
 import { questionsResolution } from "@/components/runtime/ConversationAttention";
 import type { RuntimeAttention } from "@/components/runtime/runtimeModel";
+import { SystemBlock } from "@/components/navigation/SystemBlock";
 import { useState } from "react";
 import { nativeAssociationForm } from "@/lib/attention/nativeAssociationForm";
 import { issueReportApprovalForm } from "@/lib/issueReports/approvalForm";
@@ -48,11 +49,14 @@ import { SETTINGS_SCENE, settingsEvidenceRoute } from "@/components/settings/set
 import { OrchestratorDock } from "@/components/orchestrator/OrchestratorDock";
 import { LearnedRulesRow, LearnedRulesWindowHost, RulesWindow } from "@/components/roleMemory/LearnedRules";
 import type { AttentionDismissalMark, DismissalTarget } from "@/lib/attention/dismissalTypes";
-import { COMPANION_HEAD, COMPANION_OVER, COMPANION_PROTECT, COMPANION_ROWS, companionReserved, companionShellReady } from "@/components/voiceCompanion/hostSurfaces";
+import { applyAttentionEvent, offerStatusForDevice, returnControlIsLive, type AttentionEvent } from "@/lib/attention/machine";
+import type { AttentionOrigin, AttentionRequestV1 } from "@/lib/attention/types";
+import { COMPANION_HEAD, COMPANION_KEEP_OFF, COMPANION_OVER, COMPANION_PROTECT, COMPANION_ROWS, companionReserved, companionShellReady } from "@/components/voiceCompanion/hostSurfaces";
 import { VoiceConversationPanel } from "@/components/VoiceConversation";
 import { VoiceCompanion } from "@/components/voiceCompanion/VoiceCompanion";
 import { sampleCallHistory, sampleTranscript, sampleOrchestratorMessage } from "@/components/voiceCompanion/transcriptSample.fixture";
 import type { CompanionEvent, CompanionPlan } from "@/lib/voiceCompanion/contract";
+import { fleetMessages, overviewFleet } from "./overviewFleet.fixture";
 import { buildStageShapes } from "./stageShapes.fixture";
 import { DEMO_IDS, SCENARIO_PLAYBACK_PAUSE, demoAnswer, demoInstruction, isScenario, scenarioScript } from "@/lib/voiceCompanion/scenarios";
 import { attachVoiceOutput, openVoiceMicrophone, type VoiceMicrophone } from "@/lib/audio/voiceDevices";
@@ -86,15 +90,18 @@ import { prototypeReviewSummary, prototypeRoundsSuperseded } from "@/lib/prototy
 import type { PrototypeAnswer, PrototypeQuestion, PrototypeDeliveryPhase, PrototypeDeliveryState, PrototypeMediaView, PrototypeReviewSummary, PrototypeRoundView } from "@/lib/prototypeReview/types";
 import { fireTasksChanged } from "@/components/tasks/taskApi";
 import type { BoardTask, TaskStatus } from "@/lib/tasks/types";
+import { TaskSpendMarks } from "./TaskSpend";
 import type { TaskSpendAccount, TaskSpendProvider, TaskSpendSummary } from "@/lib/activity/taskLimitSpendTypes";
 import type { FileEntry } from "@/lib/types";
 import type { BoardProjectStateV1 } from "@/lib/view/types";
+import { YearDeck } from "@/components/activity/YearDeck";
 import { refreshTeamView } from "@/components/team/teamClient";
 import { TeamPage } from "@/components/team/TeamPage";
 import { WorkspacePage } from "@/components/team/WorkspacePage";
 import { FIXTURE_WORKSPACE_IDS, workspacesFixture } from "@/components/team/workspacesEvidence.fixture";
 import { WORKSPACE_STORAGE_KEY } from "@/components/team/workspacesClient";
 import { pushSoundCaption } from "@/lib/audio/captions";
+import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { secretTarget } from "@/lib/secretRequests/view";
 import { readObstacles } from "@/components/soundCaptionPlacement";
 
@@ -170,6 +177,8 @@ const ACCOUNTS = SCENARIO === "accounts" || TIER_LIMITS || NEXT_CHOICE_FIXTURE;
 /* `&overlay-links`: the running verifier's last answer links one file of each preview kind, so a driver opens
    the document preview from the feed the way an operator does. */
 const OVERLAY_LINKS = new URLSearchParams(location.search).has("overlay-links");
+/* `&made-files=1`: one message links what an agent made, and the driver's own server answers for those files and for the lane that made them. */
+const MADE_FILES = new URLSearchParams(location.search).has("made-files");
 /* The orchestrator's long report (#2179): a status answer with a heading,
    lists, a code block and a table, the shape of reply the seat wrapped into a
    narrow ribbon, so its measure can be read beside the operator's bubble. It
@@ -428,6 +437,7 @@ const STAGE_CHAIN = SCENARIO === "stage-chain";
    `spawn:` projection, the scanned transcript), for the layout shifts of creating an orchestrator. */
 const SEAT_CLS = SCENARIO === "seat-create-cls";
 const ORCH_FIRST = SCENARIO === "orchestrator-first" || SEAT_CLS;
+const TOUR_ENTRY = ORCH_FIRST ? new URLSearchParams(location.search).get("tour") : null;
 const ORCH_FIRST_OVERVIEW = SCENARIO === "orchestrator-first-overview";
 /* The setup guide on a fresh install that still runs on linked earlier state
    (`guide=installer`): the guide opens by itself with the old-state notice, no
@@ -507,6 +517,9 @@ const REVIEW_SPENT = SCENARIO === "issue1938" || FLAT;
    fixing, a reviewer that failed again after its last fix round, and an older
    review loop at its round limit — with the words at their longest. */
 const REVIEW_STOPS = SCENARIO === "review-stops";
+/* A stage pinned to an account the operator hid: the lane parks with the
+   status-first reason as its task note and waits to be reassigned. */
+const ACCOUNT_HIDDEN = SCENARIO === "account-hidden";
 /* #2187 §4.6, §6: a completed lane in each state of its automatic merge —
    waiting for checks, updating from main, merge stopped with its two answers,
    merged by Delegatus — and the project's merge setting in the board's ⋯,
@@ -644,7 +657,7 @@ const flowOf = (id: string) => (PIPELINES ? { flowId: id } : {});
 const now = Math.floor(Date.now() / 1000);
 const iso = (secondsAgo: number) => new Date((now - secondsAgo) * 1_000).toISOString();
 const MIN = 60;
-const INSTALLER_PROJECTS = INSTALLER_GUIDE ? [
+const INSTALLER_PROJECTS = INSTALLER_GUIDE || TOUR_ENTRY === "picker" || TOUR_ENTRY === "single" ? [
   { project: `repo-${"1".repeat(32)}`, displayName: "atlas-api", projectRoot: "/repo/atlas-api", conversations: 4, smt: now - 30 * MIN },
   { project: `repo-${"2".repeat(32)}`, displayName: "harbor-docs", projectRoot: "/repo/harbor-docs", conversations: 2, smt: now - 2 * 60 * MIN },
   { project: `repo-${"3".repeat(32)}`, displayName: "ledger-export", projectRoot: "/repo/ledger-export", conversations: 1, smt: now - 26 * 60 * MIN },
@@ -1027,7 +1040,8 @@ const ledgerBuild = OVERVIEW_SCOPE ? add(conversation("ledger-build", "Reconcili
 const ledgerQuiet = OVERVIEW_SCOPE ? add(conversation("ledger-quiet", "Archived last quarter", { project: LEDGER, mtime: now - 4 * 60 * MIN, lastTurn: { startedAt: (now - 5 * 60 * MIN) * 1_000, endedAt: (now - 4 * 60 * MIN) * 1_000 } })) : null;
 const meshAsk = OVERVIEW_SCOPE ? add(conversation("mesh-ask", "Which of the two meshes keeps the old ids?", { project: MESH, engine: "codex", model: "gpt-5.6", mtime: now - 11 * MIN, waitingInput: { since: now - 11 * MIN } })) : null;
 const meshQuiet = OVERVIEW_SCOPE ? add(conversation("mesh-quiet", "Wrote the migration notes", { project: MESH, mtime: now - 6 * 60 * MIN })) : null;
-/* The left sidebar (docs/design/sidebar-redesign.md): `?rail=few|many` fills the project list with invented
+/* The left sidebar (docs/design/navigation-rewrite/README.md): `?rail=fleet` is the approved prototype's own fleet
+   (`overviewFleet.fixture.ts`), and `?rail=few|many` fills the project list with invented
    projects in every state a row has (waiting on the operator, working, quiet, known to the catalog only, crowned,
    archived, a name longer than the row). */
 const RAIL = new URLSearchParams(location.search).get("rail");
@@ -1036,7 +1050,8 @@ const RAIL = new URLSearchParams(location.search).get("rail");
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
 const railCatalog: { project: string; displayName: string; conversations: number; smt: number }[] = [];
 const RAIL_LONG = "northwind-customer-data-platform-migration";
-if (RAIL) {
+const FLEET = RAIL === "fleet";
+if (RAIL && !FLEET) {
   const named = (project: string, displayName: string, conversations: number, age: number) => railCatalog.push({ project, displayName, conversations, smt: now - age });
   const talk = (id: string, project: string, title: string, over: Record<string, unknown> = {}) => add(conversation(`rail-${id}`, title, { project, projectName: railCatalog.find((entry) => entry.project === project)?.displayName, ...over }));
   named(MESH, "River Mesh", 9, 11 * MIN);
@@ -1063,7 +1078,7 @@ if (RAIL) {
     talk("lantern-ask", "lantern-api", L("Keep the v1 routes for another release?", "Залишити маршрути v1 ще на один випуск?"), { engine: "codex", model: "gpt-5.6", mtime: now - 95 * MIN, waitingInput: { since: now - 95 * MIN } });
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
   } else if (new URLSearchParams(location.search).has("railarchive")) {
-    /* `&railarchive`: the short list with two archived projects under it, so the archive fold is inside the frame. */
+    /* `&railarchive`: the short list with two archived projects under it, so the filter offers the archive. */
     named("quiet-orchard", "Quiet Orchard", 3, 20 * 24 * 60 * MIN);
     named("birch-notes", "Birch Notes", 7, 31 * 24 * 60 * MIN);
     localStorage.setItem("llvArchivedProjects", JSON.stringify(["quiet-orchard", "birch-notes"]));
@@ -1434,6 +1449,12 @@ const reviewSpentPipelines: Pipeline[] = REVIEW_SPENT ? (() => {
     })];
 })() : [];
 
+const accountHiddenPipelines: Pipeline[] = ACCOUNT_HIDDEN ? [pipeline("p-account-hidden", L("Keep the filter after a reload", "Зберегти фільтр після перезавантаження"), "t-account-hidden", "needs_decision",
+  [stage("build", "builder", "review", { account: "account-b" }), stage("review", "reviewer", null)],
+  [{ stageId: "build", attempts: [attempt(1, "needs_decision", null, { startedAt: iso(14 * MIN), completedAt: iso(14 * MIN) })] }],
+  { stageId: "build", state: "needs_decision", input: null, activatedBy: null },
+  { stateDetail: "account hidden: claude account account-b is hidden by the operator; reassign the stage or show the account again" })] : [];
+
 const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
   const readOnly = { ...role("reviewer", "codex"), access: "read-only" };
   const reviewer = (next: string | null, onFail: Record<string, unknown> | null, over: Record<string, unknown> = {}) =>
@@ -1476,7 +1497,7 @@ const reviewStopPipelines: Pipeline[] = REVIEW_STOPS ? (() => {
       ], { stageId: "review", state: "running", input: null, activatedBy: { stageId: "build", attempt: 3, edge: "pass" } }, { stateDetail: parkDetail }),
     /* Row 3: the once-per-stage rule. Verify sent the work back through the
        review, which had already handed its last findings on, and it failed again. */
-    pipeline("p-stop-once", L("Deploy failure notifies the seat and the phone", "Невдалий деплой сповіщає сесію і телефон"), "t-stop-once", "needs_decision",
+    pipeline("p-stop-once", MADE_FILES ? L("Improve search results", "Покращити результати пошуку") : L("Deploy failure notifies the seat and the phone", "Невдалий деплой сповіщає сесію і телефон"), "t-stop-once", "needs_decision",
       [stage("build", "builder", "review"), reviewer("verify", { to: "build", maxRounds: 1 }), stage("verify", "verifier", null, { onFail: { to: "build", maxRounds: 1 } })],
       [
         { stageId: "build", attempts: builds("once", 3, [null, { stageId: "review", attempt: 1, edge: "fail", budgetSpent: true }, { stageId: "verify", attempt: 1, edge: "fail" }], 160 * MIN) },
@@ -1544,6 +1565,12 @@ const mergeStatePipelines: Pipeline[] = MERGE_STATES ? (() => {
       merge("blocked", 30 * MIN, { reason: `${MERGE_REASONS.draft}: ${detail}`, blockedAt: iso(20 * MIN) }))),
   ];
 })() : [];
+
+if (MERGE_STATES && new URLSearchParams(location.search).has("hold")) {
+  const held = mergeStatePipelines[0]!;
+  held.mergeHeldBy = "project seat";
+  delete held.merge;
+}
 
 if (AUTO_REFRESH) {
   const parent = mergeStatePipelines[0]!;
@@ -1993,6 +2020,41 @@ const stagePlacePipelines: Pipeline[] = STAGE_PLACE ? [pipeline("lane-stage-plac
     { stageId: "review", attempts: [attempt(1, "running", null, { definition: { runtime: "claude-cloud" }, cloud: { phase: "failed", fallback: { at: iso(5 * MIN), reason: "Claude Cloud session can write to GitHub; read-only access was not proven, so no assignment was sent. Connect GitHub read-only for this account (docs/design/claude-code-cloud.md, setup step 2)" } } })] },
   ],
   { stageId: "review", state: "running", input: null, activatedBy: null })] : [];
+/* `?scenario=cloud-pair&side=local|cloud&runtime=<runtime>&state=<state>&last=<seconds>`: one lane whose builder
+   ran here or in the cloud, with the same role, state and account, so the two conversations can be framed side by
+   side. The driver answers the log read and the transcript read with the same steps; `last` is the newest one's age. */
+const CLOUD_PAIR = SCENARIO === "cloud-pair";
+const PAIR = new URLSearchParams(location.search);
+const PAIR_RUNTIME = PAIR.get("runtime") === "codex-cloud" ? "codex-cloud" : "claude-cloud";
+const PAIR_STATE = PAIR.get("state") ?? "running";
+/* `&long=1`: a title and a model name far wider than a phone's header. */
+const PAIR_LONG = PAIR.has("long");
+const PAIR_TASK = PAIR_LONG
+  ? L("Export finished lanes with every column in the old order and a row for each empty lane", "Експорт завершених смуг з усіма стовпцями в старому порядку та рядком для кожної порожньої")
+  : L("Export finished lanes", "Експорт завершених смуг");
+const cloudPairPipelines: Pipeline[] = CLOUD_PAIR ? (() => {
+  const engine = PAIR_RUNTIME === "codex-cloud" ? "codex" : "claude";
+  const running = PAIR_STATE === "running";
+  /* `failed`: the turn itself failed. `unresolved`: the stage was given up with the turn's end unknown.
+     `saving`: the turn completed and the lane is still saving it, so the attempt has no end yet. */
+  const unresolved = PAIR_STATE === "unresolved", saving = PAIR_STATE === "saving";
+  const state = running ? "running" : PAIR_STATE === "failed" || unresolved ? "failed" : saving ? "committing" : "passed";
+  const effectiveRole = { ...role("builder", engine), model: PAIR_LONG ? (engine === "claude" ? "claude-opus-5-5-extended-preview-20261224" : "gpt-5.6-codex-max-extended-preview") : engine === "claude" ? "opus" : "gpt-5.6" };
+  const over = { effectiveRole, startedAt: iso(4 * MIN), completedAt: running || saving ? null : iso(Number(PAIR.get("last") ?? 60)), accountId: "default",
+    ...(state === "passed" ? { verdict: { status: "pass", findings: [] } } : {}) };
+  const file = PAIR.get("side") === "local" ? add(conversation("pair-build", `Implement · ${PAIR_TASK}`, {
+    engine, fmt: engine, root: engine === "claude" ? "claude-projects" : "codex-sessions", model: effectiveRole.model, effort: "high", mtime: now - Number(PAIR.get("last") ?? 60),
+    ...(running ? { activity: "live", proc: "running", pid: 4_402, authoritativeTurn: { state: "busy", source: "lifecycle", terminalAt: null }, lastTurn: { startedAt: (now - 4 * MIN) * 1_000, endedAt: null } }
+      : { activity: "idle", proc: state === "failed" ? "killed" : null, pid: null, lastTurn: { startedAt: (now - 4 * MIN) * 1_000, endedAt: state === "failed" ? null : (now - Number(PAIR.get("last") ?? 60)) * 1_000 } }),
+  })) : null;
+  const cloud = { definition: { runtime: PAIR_RUNTIME }, cloud: { phase: running || saving ? "polling" : state === "failed" ? "failed" : "completed", taskId: "session_fixture",
+    ...(PAIR_STATE === "failed" ? { failureConfirmed: true } : {}), ...(saving ? { save: { completed: true, failures: 0, nextAt: iso(0) } } : {}),
+    taskUrl: "https://example.com/cloud/session_fixture", thread: { threadId: "session_fixture", turnId: "turn_fixture" }, accountId: "default", model: null } };
+  return [pipeline("lane-cloud-pair", PAIR_TASK, "t-cloud-pair", running || saving ? "running" : state === "failed" ? "needs_decision" : "completed",
+    [stage("implement", "builder", "review", file ? {} : { runtime: PAIR_RUNTIME, effectiveRole }), stage("review", "reviewer", null)],
+    [{ stageId: "implement", attempts: [attempt(1, state, file, { ...over, ...(file ? {} : cloud) })] }],
+    { stageId: "implement", state, input: null, activatedBy: null })];
+})() : [];
 /* `?scenario=codex-refusal-move`: Codex refused the review stage twice as a cybersecurity risk, so the
    controller moved the stage to Claude Opus; its third attempt runs there and the card says why. */
 const CODEX_REFUSAL_MOVE = SCENARIO === "codex-refusal-move";
@@ -2047,6 +2109,7 @@ const shapeTasks = (): BoardTask[] => stageShapeLanes.map((entry, index) => task
 const pipelines: Pipeline[] = [
   ...shapePipelines,
   ...stagePlacePipelines,
+  ...cloudPairPipelines,
   ...codexRefusalPipelines,
   ...laneQuestionPipelines,
   ...cloudChecksPipelines,
@@ -2056,6 +2119,7 @@ const pipelines: Pipeline[] = [
   ...flatPipelines,
   ...reviewSpentPipelines,
   ...reviewStopPipelines,
+  ...accountHiddenPipelines,
   ...mergeStatePipelines,
   ...soundCaptionPipelines,
   ...engineNextPipelines,
@@ -2199,7 +2263,7 @@ const accountsBody = {
     mutationLocked: false, migration: null, autoBalance: null,
   },
 };
-/* `?railaccounts=N` (the compact footer, one line per account): each engine knows N accounts, the active one
+/* `?railaccounts=N` (the system block, one line per account): each engine knows N accounts, the active one
    first. From the third on the readings are the states a line has to draw: an aged reading, and no reading at all. */
 const RAIL_ACCOUNTS = Number(new URLSearchParams(location.search).get("railaccounts")) || 0;
 if (RAIL_ACCOUNTS) {
@@ -2419,10 +2483,13 @@ const tasks: BoardTask[] = [
       ] as unknown as BoardTask["assignments"],
     } as Partial<BoardTask>),
   ] : []),
+  ...(ACCOUNT_HIDDEN ? [task("t-account-hidden", "assigned", L("Keep the filter after a reload", "Зберегти фільтр після перезавантаження"), "", 14 * MIN, [], { note: {
+    text: L("Account hidden — reassign the stage.", "Акаунт схований — перепризначте етап."), author: { kind: "orchestrator" }, updatedAt: iso(14 * MIN),
+  } })] : []),
   ...(REVIEW_STOPS ? [
     task("t-stop-fix", "assigned", L("Composer model pills: one width at 390", "Кнопки моделі в композері однієї ширини"), L("At 390 px the model and effort pills drift apart. The operator wants to look before the merge.", "На 390 px кнопки моделі й зусилля розʼїжджаються. Оператор хоче подивитися перед мерджем."), 12 * MIN),
     task("t-stop-park", "assigned", L("Per-feature screenshot catalog and one capture command", "Каталог скриншотів по фічах і одна команда зйомки"), "", 6 * MIN),
-    task("t-stop-once", "assigned", L("Deploy failure notifies the seat and the phone", "Сповіщення, коли деплой падає"), "", 4 * MIN),
+    task("t-stop-once", "assigned", MADE_FILES ? L("Improve search results", "Покращити результати пошуку") : L("Deploy failure notifies the seat and the phone", "Сповіщення, коли деплой падає"), "", 4 * MIN),
     task("t-stop-done", "done", L("Conversation: wider agent replies", "Ширші відповіді агентів"), "", 170 * MIN),
     task("t-stop-legacy", "assigned", L("Screenshot catalog: one capture command for every feature", "Каталог скриншотів: одна команда зйомки для кожної фічі"), "", 2 * MIN),
   ] : []),
@@ -2440,6 +2507,7 @@ const tasks: BoardTask[] = [
   ] : []),
   ...(LANE_QUESTION ? [task("t-lane-question", "assigned", L("Build the macOS installer", "Зібрати інсталятор для macOS"), "", 12 * MIN)] : []),
   ...(CODEX_REFUSAL_MOVE ? [task("t-codex-refusal", "assigned", L("Harden the upload token check", "Посилити перевірку токена завантаження"), "", 5 * MIN)] : []),
+  ...(CLOUD_PAIR ? [task("t-cloud-pair", "assigned", PAIR_TASK, "", 5 * MIN)] : []),
   ...(STAGE_PLACE ? [task("t-stage-place", "assigned", L("Run a stage in Claude Code cloud", "Запустити етап у хмарі Claude Code"), "", 5 * MIN)] : []),
   ...(CLOUD_CHECKS ? [task("t-cloud-checks", "assigned", L("Run heavy checks in Codex Cloud", "Важкі перевірки в Codex Cloud"), "", 5 * MIN)] : []),
   ...(ARCS ? [task("t-arcs", "assigned", "Draw a fail edge as a return arc under the row", "An edge at rest, one fired once, a spent budget in flight, a lane parked on a spent budget, and two edges into one stage.", 3 * MIN)] : []),
@@ -2964,6 +3032,11 @@ function roleAvatarSeat(): string {
 function transcriptOf(pathname: string): string {
   const file = files.find((entry) => entry.path === pathname);
   if (!file || file === pendingWorker) return "";
+  if (FLEET) return `${[
+    asked(16 * MIN, file.title),
+    said(12 * MIN, L("I read the current code and the task's notes. The change touches one module and its tests.", "Прочитав поточний код і нотатки задачі. Зміна стосується одного модуля і його тестів.")),
+    said(4 * MIN, L("The first half is done and its tests pass. I am starting on the second half.", "Перша половина готова, її тести проходять. Беруся за другу.")),
+  ].join("\n")}\n`;
   if (ROLE_MEMORY && (file as { conversationId?: string }).conversationId === "conversation_md-impl") return roleMemoryStageTranscript();
   /* A launch the transcript has not appeared for reads nothing. */
   if ((LAUNCH_CLS || SEAT_CLS || NEW_AGENT) && file.path.startsWith("spawn:")) return "";
@@ -3005,6 +3078,9 @@ function transcriptOf(pathname: string): string {
     const long = [asked(90 * MIN, `${file.title} — pick it up from the task text.`)];
     for (let step = 0; step < 24; step += 1) long.push(said((88 - step * 3) * MIN, `Step ${step + 1}: re-ran the rebuild against live traffic and checked the alias swap window.`));
     if (OVERLAY_LINKS) long.push(said(2 * MIN, "Files from this run: [plan](/repo/notes/plan.md), [page](/repo/notes/page.html), [log](/repo/notes/run.txt), [shot](/repo/notes/shot.png), [report](/repo/notes/report.pdf), [gone](/repo/notes/gone.md)."));
+    if (MADE_FILES) long.push(said(2 * MIN, L(
+      "The empty search is ready. What to look at:\n\n- [What a person sees](/repo/docs/search/empty-search-en.md)\n- [The screen on a computer](/repo/evidence/search-empty-1440-en-dark.png)\n- [The screen on a phone](/repo/evidence/search-empty-390-en-light.png)\n- [The whole page](/repo/evidence/search-whole-page.png)\n- [All widths side by side](/repo/evidence/search-side-by-side.png)\n- [Timings](/repo/docs/search/timings-of-every-recorded-query-before-and-after-the-change.pdf)\n- [The result list](/repo/src/components/search/SearchResults.tsx:14)\n- [Report](/repo/docs/search/timings.html)\n- [Notes](/repo/docs/search/notes.md)\n- [Accounts](/private/accounts.md)\n- [Recording](/repo/evidence/recording.txt)\n- [Every recorded query](/repo/evidence/queries.log)",
+      "Порожній пошук готовий. Що подивитися:\n\n- [Що бачить людина](/repo/docs/search/empty-search-uk.md)\n- [Екран на комп'ютері](/repo/evidence/search-empty-1440-uk-dark.png)\n- [Екран на телефоні](/repo/evidence/search-empty-390-uk-light.png)\n- [Уся сторінка](/repo/evidence/search-whole-page.png)\n- [Усі ширини поруч](/repo/evidence/search-side-by-side.png)\n- [Заміри](/repo/docs/search/timings-of-every-recorded-query-before-and-after-the-change.pdf)\n- [Список результатів](/repo/src/components/search/SearchResults.tsx:14)\n- [Звіт](/repo/docs/search/timings.html)\n- [Нотатки](/repo/docs/search/notes.md)\n- [Акаунти](/private/accounts.md)\n- [Запис](/repo/evidence/recording.txt)\n- [Усі записані запити](/repo/evidence/queries.log)")));
     return `${long.join("\n")}\n`;
   }
   if (FIRST_MESSAGE && file === orchestrator) {
@@ -3355,7 +3431,7 @@ let board = {
   schemaVersion: 1, revision: 1, updatedAt: new Date(0).toISOString(), pathAliases: {},
   prefs: {
     manual: [], hidden: oldSpike ? [oldSpike.path] : [], expanded: [], favorites: [], foldedEngineChildIds: [], expandedEngineTrayParentIds: [],
-    viewMode: "scheme", desktopBoard: params.get("face") === "scheme" ? null : "kanban", taskPanelOpen: false,
+    viewMode: TOUR_ENTRY && params.get("face") === "list" ? "list" : "scheme", desktopBoard: params.get("face") === "scheme" ? null : "kanban", taskPanelOpen: false,
   },
 } as unknown as BoardProjectStateV1;
 
@@ -3589,6 +3665,22 @@ const evidence = {
   admitted: null as { pipeline: Pipeline; task: BoardTask } | null,
   /* Every `/api/attention` call, as the page made it. */
   attentionCalls: [] as Array<{ url: string; method: string }>,
+  /* `request_attention` as the server keeps it: an agent's request waits as a
+     notice, the operator's own command moves this screen. Events answer
+     through the real state machine. */
+  ask: null as AttentionRequestV1 | null,
+  askEvents: [] as string[],
+  raiseAsk(path: string, reason: string, origin: AttentionOrigin = "root-agent") {
+    const at = new Date();
+    const file = files.find((entry) => entry.path === path)!;
+    evidence.ask = {
+      id: `attention_${at.getTime()}`, createdAt: at.toISOString(), requestedBy: { rootId: "root-fixture" }, origin,
+      target: { kind: "conversation", path }, frameAtCreation: { project: file.project!, rect: { x: 0, y: 0, w: 0, h: 0 }, boardRevision: null },
+      intent: "open", zoom: "inspect", reason, state: "pending", stateChangedAt: at.toISOString(),
+      expiresAt: new Date(at.getTime() + 600_000).toISOString(), offeredTo: [], ...(origin === "root-agent" ? { delivery: "notice" as const } : {}), returnPoints: [], revision: 1,
+    };
+    document.dispatchEvent(new Event("visibilitychange"));
+  },
   admitLane(title: string, stateDetail: string | null = null) {
     evidence.admitted = {
       pipeline: pipeline("p-admitted", title, "t-admitted", "provisioning",
@@ -3727,15 +3819,17 @@ function pollResponse(body: string, init?: RequestInit): Response {
 /* A production-shaped, invented catalog for the landing board's poll cost.
    Keep inactive history: the Overview still projects it before filtering. */
 if (OVERVIEW_PERFORMANCE) {
+  /* `&size=40x300`: another number of projects and of tasks, a conversation for each task. */
+  const [projectCount, taskCount] = (params.get("size") ?? "194x1331").split("x").map(Number) as [number, number];
   files.length = 0; tasks.length = 0; pipelines.length = 0; flows.length = 0;
-  for (let i = 0; i < 1071; i++) {
-    const project = `catalog-${i % 194}`;
+  for (let i = 0; i < Math.min(1071, taskCount); i++) {
+    const project = `catalog-${i % projectCount}`;
     files.push(conversation(`catalog-${i}`, `Catalog worker ${i}`, {
       project, ...(i < 12 ? working() : {}),
     }));
   }
-  for (let i = 0; i < 1331; i++) {
-    const project = `catalog-${i % 194}`;
+  for (let i = 0; i < taskCount; i++) {
+    const project = `catalog-${i % projectCount}`;
     const member = files[i];
     tasks.push(task(`catalog-${i}`, i < 12 ? "assigned" : "done", `Catalog task ${i}`, "", 60 + i, member ? [member] : [], { project }));
     if (member) pipelines.push(pipeline(`catalog-${i}`, `Catalog task ${i}`, `catalog-${i}`, i < 12 ? "running" : "completed",
@@ -3748,6 +3842,16 @@ if (OVERVIEW_PERFORMANCE) {
     performance.mark("overview-poll");
     fireTasksChanged();
   } });
+}
+
+const fleetForms: PrototypeReviewNotice[] = [];
+const fleetRoots: Record<string, string> = {};
+if (FLEET) {
+  const fleet = overviewFleet({ now, uk: UK, scene: params.get("fleet"), conversation, working, task, stage, attempt, pipeline });
+  files.length = 0; tasks.length = 0; pipelines.length = 0; flows.length = 0;
+  files.push(...fleet.files); tasks.push(...fleet.tasks); pipelines.push(...fleet.pipelines); fleetForms.push(...fleet.forms);
+  for (const { projectRoot, ...entry } of fleet.catalog) { railCatalog.push(entry); fleetRoots[entry.project] = projectRoot; }
+  localStorage.removeItem("llvArchivedProjects");
 }
 
 /* The task album (`&album=1`): the search task's pictures across its stages
@@ -3862,10 +3966,35 @@ const SPEND_CRITIC: Record<string, TaskSpendSummary> = {
     ]),
   ] },
 };
+const SPEND_PAIR: Record<string, TaskSpendSummary> = {};
+if (SPEND === "pair") {
+  const phone = innerWidth <= 440;
+  const keep = new Set(["t-search", phone ? "t-upload" : "t-interrupt"]);
+  tasks.splice(0, tasks.length, ...tasks.filter(t => keep.has(t.id)));
+  pipelines.splice(0, pipelines.length, ...pipelines.filter(p => p.taskIds.some(id => keep.has(id))));
+  for (const [id, engine, model, tokens, apiUsd] of [
+    ["t-search", "claude", "claude-opus-5-5", 18_000_000, 72],
+    [phone ? "t-upload" : "t-interrupt", "codex", "gpt-6.3-astra", 29_800_000, 238.4],
+  ] as const) {
+    if (id === "t-upload") Object.assign(uploadUi, { engine, model, fmt: "codex", root: "codex-sessions" });
+    SPEND_PAIR[id] = { providers: [criticProvider(engine, [], {
+      tokens, apiUsd, apiPricedTokens: tokens, models: [{ model, tokens, apiUsd, apiPricedTokens: tokens }],
+    })] };
+  }
+}
 function spendAnswer(ids: readonly string[]): { generatedAt: number; tasks: Record<string, TaskSpendSummary> } {
   const tasks: Record<string, TaskSpendSummary> = {};
   for (const id of ids) {
-    const summary = (SPEND === "critic" || SPEND === "criticguest" ? SPEND_CRITIC : SPEND_TASKS)[id];
+    const summary = (SPEND === "pair" ? SPEND_PAIR : SPEND === "critic" || SPEND === "criticguest" ? SPEND_CRITIC : SPEND_TASKS)[id];
+    if (summary && SPEND !== "pair") {
+      for (const p of summary.providers) {
+        const model = p.engine === "claude" ? "claude-opus-5-5" : "gpt-6.3-astra";
+        p.models = [
+          ...(p.apiPricedTokens ? [{ model, tokens: p.apiPricedTokens, apiUsd: p.apiUsd, apiPricedTokens: p.apiPricedTokens }] : []),
+          ...p.unpricedModels.map(name => ({ model: name, tokens: p.unpricedTokens, apiUsd: null, apiPricedTokens: 0 })),
+        ];
+      }
+    }
     if (summary) tasks[id] = SPEND === "guest" || SPEND === "criticguest" ? { providers: summary.providers.map((provider) => ({ ...provider, accounts: null })) } : summary;
   }
   return { generatedAt: Date.now(), tasks };
@@ -4465,7 +4594,7 @@ if (LAUNCH_CLS) for (const file of files) Object.assign(file, { waitingInput: nu
 Object.assign(window, { launchRun });
 
 /* The account picker's driver block (kanbanBoard.browser.test.tsx, "account chips with the weekly limit left"):
-   `&accountpicker=1` gives any scenario the accounts the build's brief names. The sidebar footer's line and the
+   `&accountpicker=1` gives any scenario the accounts the build's brief names. The sidebar's account line and the
    chip both name the weekly window. */
 const ACCOUNT_PICKER = new URLSearchParams(location.search).has("accountpicker");
 const pickerReading = (weeklyUsed: number | null, sessionUsed: number | null) => ({
@@ -4829,11 +4958,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (answer) return answer;
   }
   const url = new URL(String(input), location.origin);
+  if (url.pathname === "/api/activity/year") return serverFetch(input, init);
+  if (CLOUD_PAIR && (url.pathname === "/api/logs" || url.pathname.endsWith("/transcript"))) return serverFetch(input, init);
   if (SCENARIO === "accepted-creation" && (url.pathname.startsWith("/api/pipelines") || url.pathname.startsWith("/fixture/")
     || ["/api/files", "/api/team", "/api/tasks", "/api/tasks/accepted-control-task"].includes(url.pathname))) return serverFetch(input, init);
   // The driver supplies the real server projection for the liveness case, and the task summary case's records.
   if (["stale-working", "finished-work", "task-summary", "board-timeline"].includes(new URLSearchParams(location.search).get("scenario") ?? "")
-    && ["/api/files", "/api/tasks", "/api/board/work-time"].includes(url.pathname)) return serverFetch(input, init);
+    && ["/api/files", "/api/tasks", "/api/board/work-time", "/api/pipelines/summary-lane"].includes(url.pathname)) return serverFetch(input, init);
 
   /* The project-names case answers with a real scan, so the board, its seat and its lists come from there too. */
   if (SCENARIO === "project-names" && ["/api/files", "/api/tasks", "/api/conversations", "/api/orchestrator/seat"].includes(url.pathname)) return serverFetch(input, init);
@@ -4859,10 +4990,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (new URLSearchParams(location.search).has("background") && ["/api/resources", "/api/operator/settings"].includes(url.pathname)) {
     return serverFetch(url.pathname + url.search, init);
   }
-  /* The lane review case answers these from the driver's own server, through
-     the real route handlers over a real repository (docs/design/lane-diff-comments.md). */
+  if (MADE_FILES && (url.pathname.startsWith("/api/artifact") || /^\/api\/pipelines\/p-stop-once(?:\/changes)?$/.test(url.pathname)
+    || /^\/api\/tasks\/t-stop-once\/(?:files(?:\/content)?|album)$/.test(url.pathname))) return serverFetch(url.pathname + url.search, init);
+  /* The lane review case answers this from the driver's own server, through
+     the real route handler over a real repository (docs/design/lane-diff-comments.md). */
   if (new URLSearchParams(location.search).has("laneReview")
-    && (/^\/api\/pipelines\/[^/]+\/(?:changes|review)$/.test(url.pathname) || url.pathname.startsWith("/api/runtime/operations/"))) {
+    && /^\/api\/pipelines\/[^/]+\/changes$/.test(url.pathname)) {
     return serverFetch(url.pathname + url.search, init);
   }
   /* The task album's Files view reads the driver's own server: real route handlers over a real repository. */
@@ -5203,8 +5336,10 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     } as unknown as FileEntry)) : [];
     if (RAIL_STATE === "unreachable") return json({ error: "the catalog is unreachable in the evidence fixture" }, 503);
     if (RAIL_STATE === "loading") await new Promise(() => {});
-    const scoped = OVERVIEW_EMPTY || RAIL_STATE === "empty"
+    const scoped = OVERVIEW_EMPTY || RAIL_STATE === "empty" || TOUR_ENTRY === "empty"
       ? { files: [], projectCatalog: [], flows: [], pipelines: [], tasks: [] }
+      : TOUR_ENTRY === "single" || TOUR_ENTRY === "picker"
+      ? { files: [], projectCatalog: INSTALLER_PROJECTS.slice(0, TOUR_ENTRY === "single" ? 1 : 3), flows: [], pipelines: [], tasks: [] }
       : ORCH_WALK
       ? { files: seatOnly, projectCatalog: [{ project: PROJECT, conversations: 1, smt: now }], projectCwds: { [PROJECT]: "/repo/atlas" }, flows: [], pipelines: [], tasks: [] }
       : NEEDS_FILTER
@@ -5217,13 +5352,13 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
           const own = shown.filter((file) => file.project === project);
           return { project, conversations: own.length, smt: Math.max(...own.map((file) => file.mtime)) };
         }).concat(railCatalog.map((entry) => ({ ...entry, displayName: railNamed(entry.project, entry.displayName)!, ...(WORKSPACES ? { projectRoot: `/srv/projects/${entry.project}` } : {}) })), TELEGRAM_STEP ? [TELEGRAM_REPOSITORY] : []),
-        ...(RAIL ? { crownedProjects: [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
+        ...(RAIL ? { crownedProjects: FLEET ? ["parts", "harbor"] : [LEDGER, "harbor-docs"], archivedProjects: [...railShelf] } : {}),
         flows: OVERVIEW_QUIET ? [] : flows,
         pipelines: OVERVIEW_QUIET ? [] : pipelines,
         tasks,
         /* The Telegram step is chosen per project, so the guide needs one with a folder; the seat's first message keeps the
            folder it had before Confirm, since a seat read keyed on another folder answers from its own older cache. */
-        ...(TELEGRAM_STEP || FM_SEAT ? { projectCwds: { [PROJECT]: "/repo/atlas" } } : {}),
+        ...(FLEET ? { projectCwds: fleetRoots } : TELEGRAM_STEP || FM_SEAT || RAIL ? { projectCwds: { [PROJECT]: "/repo/atlas" } } : {}),
       };
     const retiredBoard = SCENARIO === "retired-review" && params.get("surface") === "direct-board"
       ? { files: [orchestrator, ...directFiles], flows: [], pipelines: [], tasks: [], conversationAliases: { "old-direct-subject": "direct-subject" },
@@ -5232,6 +5367,9 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     const body = JSON.stringify({ ...scoped, ...retiredBoard,
       ...(isolationStream ? { boardProtocol: 2, boardScope: "fixture.global" } : {}),
       ...((DECISIONS || REPORT_PREVIEW || FIRST_RUN_FORM) && seatDecisionNotices().length ? { seatDecisions: seatDecisionNotices() } : {}),
+      ...(fleetForms.length ? { seatDecisions: fleetForms } : {}),
+      /* `&railforms`: a form waits for the operator in River Mesh and in Lantern API. */
+      ...(RAIL && params.has("railforms") ? { secretRequestNotices: [MESH, "lantern-api"].map((project, index) => ({ id: `sr_${String(index + 5).repeat(32)}`, project, createdAt: Date.parse(iso((index + 2) * MIN)), expiresAt: Date.parse(iso(-55 * MIN)), target: secretTarget("/workspace/report-token.txt", undefined) })) } : {}),
       ...(SECRETS ? { secretRequestNotices: secretRequests.map(({ id, project, createdAt, expiresAt, destination }) => ({ id, project, createdAt, expiresAt, target: secretTarget(destination.path, destination.key) })) } : {}), workflows: [], systemHealth: { ...(new URLSearchParams(location.search).has("state-disk-full") ? { storage: { incidents: [], writes: { state: "disk-full", freeBytes: 32 * 1024 * 1024, since: "2026-10-01T12:00:00Z" } } } : {}) }, ...(workLinks ? { workLinks } : {}) });
     if (COLD_BOARD) {
       const headers = new Headers(init?.headers);
@@ -5260,9 +5398,23 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     if (pollTransport) return pollResponse(body, init);
     return new Response(body, { status: 200, headers: { "content-type": "application/json" } });
   }
+  if (evidence.ask && method === "POST" && url.pathname === `/api/attention/${evidence.ask.id}`) {
+    const event = JSON.parse(String(init?.body)) as AttentionEvent;
+    const outcome = applyAttentionEvent(evidence.ask, event, { now: new Date() });
+    evidence.askEvents.push(event.kind);
+    if (!outcome.ok) return json({ error: outcome.reason, state: evidence.ask.state }, 409);
+    evidence.ask = outcome.request;
+    return json({ ok: true, request: evidence.ask });
+  }
   if (url.pathname === "/api/attention") {
     evidence.attentionCalls.push({ url: url.pathname + url.search, method });
     if (method !== "GET") return json({ error: "unsupported in the evidence fixture" }, 400);
+    const ask = evidence.ask, device = url.searchParams.get("deviceId");
+    if (ask && device) {
+      const entry = { request: ask, status: offerStatusForDevice(ask, device), returnAvailable: returnControlIsLive(ask, device, new Date()) };
+      return json({ ok: true, rootId: "root-fixture", offer: entry.status === "actionable" || entry.status === "following" ? entry : null, live: [entry], expired: [], records: null });
+    }
+    if (ask) return json({ ok: true, records: null, notices: [{ id: ask.id, reason: ask.reason, target: ask.target, contextLabel: null, raisedBy: null, createdAt: ask.createdAt }] });
     const echoed = (url.searchParams.get("echoes") ?? "").split(",").filter(Boolean);
     const admitted = evidence.admitted;
     const withdrawn = echoed.filter((id) => id !== admitted?.pipeline.id).map((id) => ({ id, reason: "never-materialized" }));
@@ -5299,7 +5451,8 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     evidence.presence.push({ mode: body.mode, visiblePaths: body.visiblePaths, focusedPath: body.focusedPath ?? null });
     return json({ ok: true, ...(SELF_UPDATE_RELOAD ? { serving: ++presenceAnswers === 1 ? "aaaaaaa" : "bbbbbbb" } : {}) });
   }
-  if (TELEGRAM_STEP && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
+  if ((TELEGRAM_STEP || RAIL) && url.pathname === "/api/telegram/bot") return json({ bot: TELEGRAM_BOT_STATUS });
+  if (RAIL && url.pathname === "/api/telegram") return json({ telegram: { phase: "disconnected", login: null, identity: null, credentialRef: null, lastHealthCheckAt: null, error: null, credentialsConfigured: true } });
   if (TELEGRAM_STEP && url.pathname === "/api/onboarding") {
     return json({ marker: { schemaVersion: 1, completedAt: iso(2 * MIN), dismissedAt: null, reason: null, steps: { engines: "done", project: "done" }, lastHealth: null, walk: "done" }, seatTickCheckMinutes: 5 });
   }
@@ -5354,7 +5507,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   }
   if (url.pathname === "/api/tasks" && method === "GET") launchAdvance();
   if (url.pathname === "/api/tasks" && method === "GET") return json({ tasks: OVERVIEW_EMPTY || ORCH_FIRST || (FM_SEAT && !fm.confirmed) || ORCH_WALK ? [] : tasks });
-  if (ORCH_WALK && url.pathname === "/api/onboarding") {
+  if ((ORCH_WALK || TOUR_ENTRY) && url.pathname === "/api/onboarding") {
     const existing = params.get("install") === "existing";
     const stored = sessionStorage.getItem("evidence-walk");
     const marker = {
@@ -5847,11 +6000,22 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
     fmApply();
     return json({ ok: true, launched: true, transport: "structured", launchId: FM_LAUNCH_ID, conversationId: FM_CONVERSATION_ID, state: "path-pending", initialMessage: "queued", path: null });
   }
+  if (FLEET && url.pathname === "/api/search/transcripts") {
+    if (params.get("found") === "error") return json({ error: "the index is unreachable in the evidence fixture" }, 503);
+    const items = fleetMessages(url.searchParams.get("q") ?? "", now, UK);
+    return json({ items, nextCursor: null, total: items.length ? 38 : 0, stats: null });
+  }
+  /* The fleet had an orchestrator before, so nothing offers the first one. */
+  if (url.pathname === "/api/orchestrator/seat" && FLEET) {
+    const all = { conversationIds: [], paths: [], previous: { conversationIds: ["conversation_retired"], paths: [] } };
+    return json(url.searchParams.get("scope") === "all" ? { all } : { seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: false, previous: [], currentTask: null, all });
+  }
   if (url.pathname === "/api/orchestrator/seat" && NO_SEAT && !(FM_SEAT && fm.confirmed)) {
     evidence.seatReads += 1;
     evidence.seatReadsByScope[url.searchParams.get("scope") === "all" ? "all" : "project"] += 1;
     const all = { conversationIds: [], paths: [], previous: { conversationIds: [], paths: [] } };
     if (url.searchParams.get("scope") === "all") return json({ all });
+    if (TOUR_ENTRY === "unreadable") return json({}, 503);
     return json({ seat: null, pending: null, lastFailure: null, exists: true, viewerMcpRegistered: false, previous: [], currentTask: null, all });
   }
   if (url.pathname === "/api/orchestrator/seat") {
@@ -6015,6 +6179,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       ...(RAIL_STATE === "stale" ? { sessionsStale: true, sessionsCapturedAt: iso(40 * MIN) } : {}),
     });
   }
+  if ((RAIL_STATE === "antigravity" || RAIL_STATE === "connected") && url.pathname === "/api/accounts/antigravity") {
+    return json({ cli: "found", accounts: [{ auth: "signed_in", plan: "Pro" }] });
+  }
+  if (RAIL && SIDEBAR_WEEKLY && url.pathname === "/api/accounts/antigravity") {
+    return json({ cli: "found", accounts: [{ auth: "signed_out", plan: null }] });
+  }
   if (RAIL_STATE === "copilot" && url.pathname === "/api/accounts/copilot") {
     return json({ cli: { present: true, reason: null }, active: "copilot-main", accounts: [{ id: "copilot-main", label: "Account H", kind: "managed", active: true, auth: "signed_in", user: null, loginCommand: null, login: null }] });
   }
@@ -6047,6 +6217,7 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
       codex: { session: { usedPercent: 40, resetsAt: now + 3_600, windowMinutes: 300 }, weekly: { usedPercent: 10, resetsAt: now + 172_800, windowMinutes: 10_080 }, plan: "pro", capturedAt: now },
       claudeAccountId: TIER_LIMITS ? "default" : null,
       codexAccountId: null,
+      ...(RAIL_STATE === "antigravity" ? { antigravity: { session: { usedPercent: 100, resetsAt: now + 7_200, windowMinutes: 300 }, plan: "Pro", capturedAt: now }, antigravityAccountId: "default" } : {}),
       ...(RAIL_STATE === "copilot" ? { copilot: { session: null, weekly: { usedPercent: 35, resetsAt: now + 12 * 86_400, windowMinutes: 43_200 }, plan: "pro", capturedAt: now }, copilotAccountId: "copilot-main" } : {}),
       provenance: { claude: { source: TIER_LIMITS ? "live" : "unavailable", reason: null, staleSince: null }, codex: { source: "live", reason: null, staleSince: null }, ...(RAIL_STATE === "copilot" ? { copilot: { source: "live", reason: null, staleSince: null } } : {}) },
       staleSince: null,
@@ -6070,13 +6241,13 @@ if (REPLY_DELAY > 0) {
    selected; every other scenario opens on `atlas`'s own board. */
 const OVERVIEW_VIEW = OVERVIEW_SCOPE || OVERVIEW_EMPTY || OVERVIEW_PERFORMANCE || new URLSearchParams(location.search).get("railview") === "overview";
 if (OVERVIEW_VIEW) localStorage.removeItem("llvProject");
-else localStorage.setItem("llvProject", PROJECT);
+else localStorage.setItem("llvProject", FLEET ? "parts" : PROJECT);
 /* The harness may seed a language before this module runs (`openFixture`), so
    English is only the DEFAULT here — writing it unconditionally turned every
    requested Ukrainian frame back into an English render (#1743). */
 if (!localStorage.getItem("llv_lang")) localStorage.setItem("llv_lang", "en");
 /* The welcome belongs to a guide that opens by itself, which a page opened on a project never does: it keeps the bare address a first run lands on. */
-if (!location.hash && !OVERVIEW_VIEW && !FIRST_RUN_WELCOME) location.hash = `#p=${PROJECT}`;
+if (!location.hash && !OVERVIEW_VIEW && !FIRST_RUN_WELCOME) location.hash = `#p=${FLEET ? "parts" : PROJECT}`;
 const queueTask = { id: "task_native", title: "Fix __init__.py (#42)" };
 const queueTaskText = taskReferencePrelude([queueTask]) + "\nstart this one";
 const taskDeputy: SeatDeputyView = { askId: "deputy_task", seatConversationId: "conversation_seat_task", deputyConversationId: "conversation_parallel_task",
@@ -6219,7 +6390,7 @@ function voiceCompanionScene() {
           ))}
         </div>
       ) : <Viewer />}
-      {VOICE_PRODUCT ? null : <VoiceCompanion adapter={reconnect?.adapter ?? shown} project={PROJECT} defaultCollapsed={params.get("collapsed") === "1"} seat={params.get("seat") === "none" ? false : undefined} preflight={failure ? () => failure : undefined} onOpenSettings={() => { voice.settingsOpened += 1; }} protect={COMPANION_PROTECT} over={COMPANION_OVER} head={COMPANION_HEAD} rows={COMPANION_ROWS} reserve={companionReserved} ready={companionShellReady} />}
+      {VOICE_PRODUCT ? null : <VoiceCompanion adapter={reconnect?.adapter ?? shown} project={PROJECT} defaultCollapsed={params.get("collapsed") === "1"} seat={params.get("seat") === "none" ? false : undefined} preflight={failure ? () => failure : undefined} onOpenSettings={() => { voice.settingsOpened += 1; }} protect={COMPANION_PROTECT} over={COMPANION_OVER} keepOff={COMPANION_KEEP_OFF} head={COMPANION_HEAD} rows={COMPANION_ROWS} reserve={companionReserved} ready={companionShellReady} />}
     </>
   );
 }
@@ -6357,7 +6528,7 @@ function SpendCreditsScene() {
   </main>;
 }
 
-/* The account row on the surface the case names (`surface=dialog|phone`, `engine=claude|codex`): the real panel or the real
+/* The account row on the surface the case names (`surface=dialog|phone|footer`, `engine=claude|codex`): the real panel or the real
    phone screen over the real store, answered by the case's own routes (`accountRowFrames.ts`). */
 function AccountRowScene() {
   const params = new URLSearchParams(location.search);
@@ -6365,6 +6536,9 @@ function AccountRowScene() {
   const codex = useEngineAccounts("codex");
   /* `next=<id>`: the project's next pick, which the row names in its status popover. */
   const next = params.get("next");
+  if (params.get("surface") === "footer") {
+    return <main className="h-dvh bg-canvas text-primary"><aside className="flex h-full w-[240px] flex-col justify-end border-r border-border bg-card"><SystemBlock /></aside></main>;
+  }
   if (params.get("surface") === "phone") {
     return <main data-account-row-scene="phone" className="flex min-h-0 flex-1 flex-col overflow-y-auto bg-canvas text-primary"><MobileAccountsPanel project={next ? "atlas" : null} /></main>;
   }
@@ -6386,7 +6560,7 @@ if (SCENARIO === "accepted-creation") Object.assign(window, {
   refreshAcceptedEvidence: () => acceptedFilesCache.retryPipelineCreationRead?.(),
 });
 
-createRoot(document.getElementById("root")!).render(SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
+createRoot(document.getElementById("root")!).render(location.pathname === "/year" ? <YearDeck /> : SCENARIO === "link-authorize" ? <LinkAuthorize /> : SCENARIO === "account-row" ? <AccountRowScene /> : SCENARIO === "spend-credits" ? <SpendCreditsScene /> : SCENARIO === "retired-review" && new URLSearchParams(location.search).has("surface") ? <RetiredReviewScene /> : SCENARIO === "workspaces-team" ? <TeamPage initialTab={WORKSPACE_PARAMS.has("members") ? "members" : "workspaces"} initialCreate={WORKSPACE_PARAMS.has("create")} />
   : SCENARIO === "workspaces-page" ? <WorkspacePage id={FIXTURE_WORKSPACE_IDS[(WORKSPACE_PARAMS.get("page") ?? "client") as keyof typeof FIXTURE_WORKSPACE_IDS]} />
   /* `attach`: the draft is created and attaching its issue fails, so the picker keeps it with the reason. */
   : PIPELINE_LINK ? <PipelineTemplatePicker repoDir="/project" onCreate={async () => (PIPELINE_LINK === "attach" ? { pipeline: linkDraft, warning: "the pipeline store is busy; retry" } : {})} onCreated={() => {}} onClose={() => {}} />
@@ -6396,8 +6570,18 @@ createRoot(document.getElementById("root")!).render(SCENARIO === "link-authorize
     <div className="min-w-0 flex-1"><Viewer /></div>
   </div>
 ) : SCENARIO === "codex-callbacks" ? <CodexCallbacksScene /> : SCENARIO === "memory-profile" ? (new URLSearchParams(location.search).get("via") === "row" ? <><LearnedRulesRow project="garden" size="menu" /><LearnedRulesWindowHost /></> : <RulesWindow project={new URLSearchParams(location.search).get("project") ?? "garden"} projectNames={{ orchard: "Orchard" }} focusRule={new URLSearchParams(location.search).get("focus") ?? undefined} onClose={() => {}} />) : SCENARIO === "voice-panel" ? <VoicePanelScene /> : VOICE ? voiceCompanionScene() : diskDensity ? (
-  <div className="bg-panel" style={{ width: diskDensity === "full" ? "100%" : 248, marginTop: "auto" }}>
-    <ResourcesFooter density={diskDensity === "full" ? "full" : diskDensity === "detail" ? "detail" : "line"} />
+  /* `full`: the phone's block; anything else: the sidebar's, alone at the foot of a column as high as the window, because the block takes a share of that height. */
+  diskDensity === "full"
+    ? <div className="bg-panel" style={{ marginTop: "auto" }}><ResourcesFooter /></div>
+    : <div className="flex flex-col justify-end bg-card" style={{ width: 240, height: "100vh" }}><SystemBlock /></div>
+) : SPEND === "pair" && params.has("narrowPair") ? (
+  /* A narrow pointer preview exercises both interactive badges together.
+     Touch devices use the Viewer's passive faces and task screen below. */
+  <div className="kb gap-2 p-2" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", alignContent: "center" }}>
+    {tasks.map(item => <article key={item.id} className="card" data-kanban-card={`task:${item.id}`}>
+      <h3 className="title">{item.text.split("\n")[0]}</h3>
+      <div className="card-state"><TaskSpendMarks taskId={item.id} interactive /></div>
+    </article>)}
   </div>
 ) : SCENARIO === "task-queue-preview" ? queueTaskPreview : SCENARIO === "native-queue-proof" ? queueProofPreview : SCENARIO === "service-tier" || SCENARIO === "role-defaults" ? (
   SPEED_PARAMS.has("draft") ? <div className="p-6"><SpeedDraftScene mode={SPEED_PARAMS.get("draft")!} /></div>

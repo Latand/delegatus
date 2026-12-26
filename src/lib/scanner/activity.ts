@@ -51,6 +51,16 @@ const tailCache = globalCache<CachedTailRecords>(
   "source-utf16",
 );
 const TAIL_CACHE_CAP = 64;
+/* The weight is `sourceBytes`, the decoded tail's UTF-16 size. It is a payload
+   estimate for the budget and telemetry, not a resident-memory measurement.
+   A default 128 KiB window decodes to at most 131 072 code units, so it weighs
+   at most 256 KiB; 64 of them fit in 16 MiB. The widest production read (the
+   spawn notice's 8 MiB + 128 KiB tail) weighs at most 16.25 MiB, the per-entry
+   cap, so one settled child polled repeatedly still hits. The total leaves room
+   for two such windows beside a full set of default ones. */
+const TAIL_NORMAL_ENTRY_BYTES = 2 * 131_072;
+const TAIL_ENTRY_BYTE_CAP = 2 * (8 * 1_048_576 + 128 * 1_024);
+const TAIL_CACHE_BYTE_CAP = TAIL_CACHE_CAP * TAIL_NORMAL_ENTRY_BYTES + 2 * TAIL_ENTRY_BYTE_CAP;
 type CachedHeadRecords = {
   size: number;
   mtimeMs: number;
@@ -285,8 +295,10 @@ export function recordTranscriptComposerRelease(
   storeTurnEvidence(pathname, { ...cached, composerReleased: true });
 }
 
+export type TailBackfill = { before: number; size: number };
+
 export type StableTailRead =
-  | { integrity: "complete"; prefixTruncated: boolean; records: Record<string, unknown>[] }
+  | { integrity: "complete"; prefixTruncated: boolean; records: Record<string, unknown>[]; backfill?: TailBackfill }
   | { integrity: "uncertain"; records: [] };
 
 function sameFileState(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
@@ -301,8 +313,10 @@ function sameFileState(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
  * The scanner's permissive, size-keyed cache serves display derivations; this
  * uncached path verifies every row and the open file's identity around I/O.
  * `strict` keeps a missing file and a torn tail `uncertain` and throws every
- * other I/O failure, for a caller to which a failed read is no reading. */
-export async function readStableTailRecords(pathname: string, nbytes = 131_072, options: { strict?: boolean } = {}): Promise<StableTailRead> {
+ * other I/O failure, for a caller to which a failed read is no reading.
+ * Pass null to begin a backward scan, then pass the returned cursor. This
+ * mode returns overlapping pages for existence checks, not event replay. */
+export async function readStableTailRecords(pathname: string, nbytes = 131_072, options: { strict?: boolean; backfill?: TailBackfill | null } = {}): Promise<StableTailRead> {
   let handle: fs.promises.FileHandle | null = null;
   try {
     handle = await fs.promises.open(pathname, "r");
@@ -310,16 +324,48 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
     if (!before.isFile()) return { integrity: "uncertain", records: [] };
     const size = Number(before.size);
     if (!Number.isSafeInteger(size)) return { integrity: "uncertain", records: [] };
-    const length = Math.min(size, nbytes);
-    const seek = size - length;
-    const boundaryBytes = seek > 0 ? 1 : 0;
-    const readSeek = seek - boundaryBytes;
-    const buffer = Buffer.alloc(length + boundaryBytes);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const read = await handle.read(buffer, offset, buffer.length - offset, readSeek + offset);
-      if (read.bytesRead === 0) return { integrity: "uncertain", records: [] };
-      offset += read.bytesRead;
+    const file = handle;
+    // Keep checking the live tail while walking one older page per sample.
+    // An older page includes one page of lookahead. Every row starting
+    // in the older page and fitting in nbytes then has its end in view.
+    const page = async (boundary: number) => {
+      const end = Math.min(size, boundary + nbytes);
+      const seek = Math.max(0, boundary - nbytes);
+      const readSeek = Math.max(0, seek - 1);
+      const buffer = Buffer.alloc(end - readSeek);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const read = await file.read(buffer, offset, buffer.length - offset, readSeek + offset);
+        if (!read.bytesRead) return null;
+        offset += read.bytesRead;
+      }
+      const start = seek ? buffer.indexOf(0x0a) + 1 : 0;
+      const limit = end === size ? buffer.length : buffer.lastIndexOf(0x0a) + 1;
+      if (seek && !start) {
+        // A tail entirely inside one record cannot confirm a clean EOF.
+        if (end === size && options.backfill !== undefined) return null;
+        return Buffer.alloc(0);
+      }
+      return buffer.subarray(start, limit);
+    };
+    const tail = await page(size);
+    if (!tail) return { integrity: "uncertain", records: [] };
+    const cursor = options.backfill;
+    let backfill: TailBackfill | undefined;
+    let jsonBuffer = tail;
+    if (cursor !== undefined && size > nbytes) {
+      const resume = cursor && Number.isSafeInteger(cursor.size) && cursor.size <= size
+        && Number.isSafeInteger(cursor.before) && cursor.before >= 0 && cursor.before < cursor.size
+        && (cursor.before > 0 || cursor.size === size);
+      const before = resume ? cursor.before : size;
+      if (before && before < size) {
+        const earlier = await page(before);
+        if (!earlier) return { integrity: "uncertain", records: [] };
+        jsonBuffer = Buffer.concat([earlier, Buffer.from("\n"), tail]);
+      }
+      // If the file grew during the walk, start another pass from its new
+      // end after reaching the beginning of this snapshot.
+      backfill = { size: resume ? cursor.size : size, before: before > nbytes ? before - nbytes : 0 };
     }
     const after = await handle.stat({ bigint: true });
     const pathAfter = await fs.promises.stat(pathname, { bigint: true });
@@ -327,15 +373,6 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
       return { integrity: "uncertain", records: [] };
     }
 
-    let jsonBuffer = buffer;
-    if (seek > 0) {
-      if (buffer[0] === 0x0a) jsonBuffer = buffer.subarray(1);
-      else {
-        const firstNewline = buffer.indexOf(0x0a);
-        if (firstNewline < 0) return { integrity: "complete", prefixTruncated: true, records: [] };
-        jsonBuffer = buffer.subarray(firstNewline + 1);
-      }
-    }
     let data: string;
     try {
       data = new TextDecoder("utf-8", { fatal: true }).decode(jsonBuffer);
@@ -358,7 +395,7 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
       }
       records.push(parsed as Record<string, unknown>);
     }
-    return { integrity: "complete", prefixTruncated: seek > 0, records };
+    return { integrity: "complete", prefixTruncated: size > nbytes, records, ...(backfill && { backfill }) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (options.strict && code !== "ENOENT" && code !== "ENOTDIR") throw error;
@@ -375,9 +412,11 @@ export function tailRecordsResult(pathname: string, size: number, mtimeMs: numbe
   }
   const result = readTail(pathname, size, nbytes);
   if (!result.complete) return result;
-  if (tailCache.size >= TAIL_CACHE_CAP && !tailCache.has(pathname)) {
-    const oldest = tailCache.keys().next().value;
-    if (oldest !== undefined) tailCache.delete(oldest);
+  if (result.sourceBytes === undefined || !admitTailEntry(pathname, result.sourceBytes)) {
+    /* Returned whole and never retained. An entry of an older revision of this
+       file can never hit again, so it goes; another window of this revision stays. */
+    if (cached && (cached.size !== size || cached.mtimeMs !== mtimeMs)) tailCache.delete(pathname);
+    return { records: result.records, complete: true, prefixTruncated: result.prefixTruncated };
   }
   tailCache.set(pathname, {
     size,
@@ -390,6 +429,41 @@ export function tailRecordsResult(pathname: string, size: number, mtimeMs: numbe
   /* Hand out a fresh copy every call: consumers reverse() the result in place,
      which must never reorder the shared cached array under the next consumer. */
   return { records: result.records.slice(), complete: true, prefixTruncated: result.prefixTruncated };
+}
+
+/** Makes room for `pathname` at `weight` and says whether it may be cached.
+    The count and the total weight are both bounded. Pressure evicts the oldest
+    entries above the default-window weight first, so a wide read never pushes
+    out a default window of another file; a wide read that would need to is
+    refused instead. A default window may then evict the oldest default window,
+    as the count-only cache did. The entry being replaced is not charged. */
+function admitTailEntry(pathname: string, weight: number): boolean {
+  if (!(weight >= 0 && weight <= TAIL_ENTRY_BYTE_CAP)) return false;
+  const isNormal = (bytes: number) => bytes <= TAIL_NORMAL_ENTRY_BYTES;
+  // An entry a hot reload kept from before weights were recorded counts as the widest.
+  const weightOf = (entry: CachedTailRecords) => Number.isFinite(entry.sourceBytes) ? entry.sourceBytes : TAIL_ENTRY_BYTE_CAP;
+  let count = 1;
+  let bytes = weight;
+  let normalCount = 0;
+  for (const [key, entry] of tailCache) {
+    if (key === pathname) continue;
+    count++;
+    bytes += weightOf(entry);
+    if (isNormal(weightOf(entry))) normalCount++;
+  }
+  const wide = !isNormal(weight);
+  if (wide && normalCount >= TAIL_CACHE_CAP) return false;
+  const over = () => count > TAIL_CACHE_CAP || bytes > TAIL_CACHE_BYTE_CAP;
+  for (const evictNormal of wide ? [false] : [false, true]) {
+    for (const [key, entry] of tailCache) {
+      if (!over()) return true;
+      if (key === pathname || isNormal(weightOf(entry)) !== evictNormal) continue;
+      tailCache.delete(key);
+      count--;
+      bytes -= weightOf(entry);
+    }
+  }
+  return !over();
 }
 
 export function tailRecords(pathname: string, size: number, mtimeMs: number, nbytes = 131_072): Record<string, unknown>[] {

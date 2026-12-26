@@ -1030,8 +1030,7 @@ const relaySubagent = {
 } as FileEntry;
 
 const openSendMenu = async (host: HTMLElement) => {
-  const send = host.querySelector('button[type="submit"]') as HTMLButtonElement;
-  await settle(() => send.dispatchEvent(new dom.MouseEvent("contextmenu", { bubbles: true }) as unknown as Event));
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
 };
 /* The send menu renders through a portal into the document the composer is in
    — the composer's own box is bounded and scrolls, and an in-flow menu was
@@ -1054,8 +1053,6 @@ test("a dead-host composer exposes no quick-ack action (finding: dead composer)"
   globalThis.fetch = (async () => ({ ok: true, json: async () => ({ targets: {} }) } as Response)) as unknown as typeof fetch;
   const { host, root } = await renderInto(<ConversationComposer file={relaySubagent} deadHost />);
   await openSendMenu(host);
-  // the menu never opens (no actions) and no quick-ack item exists anywhere
-  expect(host.ownerDocument.querySelector('[role="menu"]')).toBeNull();
   expect(quickAckItems(host).length).toBe(0);
   await act(async () => root.unmount());
 });
@@ -1064,7 +1061,6 @@ test("an unresolved-host composer exposes no quick-ack action (finding: unresolv
   globalThis.fetch = (async () => ({ ok: true, json: async () => ({ targets: {} }) } as Response)) as unknown as typeof fetch;
   const { host, root } = await renderInto(<ConversationComposer file={relaySubagent} sendBlockedReason="resolving the agent host…" />);
   await openSendMenu(host);
-  expect(host.ownerDocument.querySelector('[role="menu"]')).toBeNull();
   expect(quickAckItems(host).length).toBe(0);
   await act(async () => root.unmount());
 });

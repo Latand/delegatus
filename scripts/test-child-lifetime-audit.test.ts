@@ -86,10 +86,23 @@ function discoveredHelpers(): string[] {
 }
 
 /** Observe-only probes and deliberate self-death do not authorize teardown.
- * The two injected product signal ports are exercised behind their product
- * ownership checks. Every other direct destructive PID call needs a visible
- * original-identity fence; teardown uses the shared helpers or child handles.
+ * Injected product signal ports, `(pid, signal) => process.kill(pid, signal)`,
+ * are exercised behind their product ownership checks: each listed file hands
+ * its port to the structured host termination ladder, which rechecks the
+ * recorded identity before every signal. Every other direct destructive PID
+ * call needs a visible original-identity fence; a process-group signal is
+ * fenced by its recorded leader. Teardown uses the shared helpers or child handles.
  */
+const PRODUCT_SIGNAL_PORTS = [
+  "src/lib/resources.test.ts",
+  "src/lib/runtime/structuredHostControl.test.ts",
+  "src/lib/runtime/hostExit.test.ts",
+  "src/lib/runtime/structuredHostRetirement.lifecycle.test.ts",
+  "src/lib/runtime/structuredHostRetirement.abandoned.lifecycle.test.ts",
+  "src/lib/runtime/startup.test.ts",
+  "src/lib/pipelines/severedStageRetry.test.ts",
+];
+
 function unfencedSignals(file: string, source: string): string[] {
   // Most tests contain no signal call. Avoid parsing their full syntax trees
   // so the repository-wide guard stays cheap under the gate's CPU cap.
@@ -104,13 +117,15 @@ function unfencedSignals(file: string, source: string): string[] {
       const pid = target?.getText(tree);
       const kind = signal?.getText(tree);
       if (kind === "0" || pid === "process.pid" || node.arguments.length === 0) return;
-      if (kind === "signal" && ["src/lib/resources.test.ts", "src/lib/runtime/structuredHostControl.test.ts"].includes(file)) return;
+      if (kind === "signal" && PRODUCT_SIGNAL_PORTS.includes(file)) return;
+      // A group target names its leader: `-leader.pid` needs the leader's own fence.
+      const leader = pid?.replace(/^-\s*/, "");
       let fenced = false;
       for (let parent = node.parent; parent; parent = parent.parent) {
         if (!ts.isIfStatement(parent) || node.pos < parent.thenStatement.pos || node.end > parent.thenStatement.end) continue;
         const condition = parent.expression.getText(tree);
-        if (!condition.includes("||") && !condition.trim().startsWith("!") && pid?.endsWith(".pid") && (condition.includes(`processIdentityStatus(${pid.slice(0, -4)}) === "alive"`)
-          || condition.includes(`procBackend.processIdentity(${pid}) === ${pid.slice(0, -4)}.startIdentity`))) fenced = true;
+        if (!condition.includes("||") && !condition.trim().startsWith("!") && leader?.endsWith(".pid") && (condition.includes(`processIdentityStatus(${leader.slice(0, -4)}) === "alive"`)
+          || condition.includes(`procBackend.processIdentity(${leader}) === ${leader.slice(0, -4)}.startIdentity`))) fenced = true;
       }
       if (!fenced) unsafe.push(`${file}:${tree.getLineAndCharacterOfPosition(node.getStart(tree)).line + 1}: destructive PID signal requires the recorded PID/start identity fence or an owned fixture cleanup helper`);
     }
@@ -129,6 +144,13 @@ test("teardown signal audit rejects historical PIDs independently of the launch 
   expect(unfencedSignals("helper.test.ts", 'if (processIdentityStatus(identity) === "alive") process.kill(identity.pid, "SIGTERM");')).toEqual([]);
   expect(unfencedSignals("helper.test.ts", 'if (processIdentityStatus(identity) === "alive") {} else process.kill(identity.pid, "SIGKILL");')).toHaveLength(1);
   expect(unfencedSignals("helper.test.ts", 'if (processIdentityStatus(identity) === "alive" || stale) process.kill(identity.pid, "SIGKILL");')).toHaveLength(1);
+  expect(unfencedSignals("helper.test.ts", 'if (processIdentityStatus(leader) === "alive") process.kill(-leader.pid, "SIGKILL");')).toEqual([]);
+  expect(unfencedSignals("helper.test.ts", 'if (processIdentityStatus(other) === "alive") process.kill(-leader.pid, "SIGKILL");')).toHaveLength(1);
+  expect(unfencedSignals("helper.test.ts", 'try { process.kill(-child.pid, "SIGKILL"); } catch {}')).toHaveLength(1);
+  expect(unfencedSignals("helper.test.ts", 'if (procBackend.processIdentity(entry.pid) === entry.startIdentity) process.kill(entry.pid, "SIGKILL");')).toEqual([]);
+  const port = 'run({ signal: (pid, signal) => { process.kill(pid, signal); } });';
+  expect(unfencedSignals("src/lib/runtime/hostExit.test.ts", port)).toEqual([]);
+  expect(unfencedSignals("helper.test.ts", port)).toHaveLength(1);
   const root = path.resolve(import.meta.dir, "..");
   const unsafe: string[] = [];
   const walk = (directory: string) => {
@@ -160,7 +182,19 @@ test("the launch audit discovers JavaScript helpers rather than relying on exist
   expect(missing(removed)).toContain("scripts/npm-package-smoke.mjs");
   expect(missingCensusRow("scripts/npm-package-smoke.mjs", read("scripts/npm-package-smoke.mjs")))
     .toMatch(/^scripts\/npm-package-smoke\.mjs:\d+: process launch requires a census row/);
-}, 10_000);
+  // The same repository-wide walk as the signal audit, which has the same budget:
+  // on a two-CPU runner slot it took 16.7 s against the former 10 s.
+}, 30_000);
+
+test("the launch audit distinguishes the owned journal vacuum fixture from its production launcher", () => {
+  const [census, companions] = audit.split("| File | Exclusion / test ownership |");
+  const asyncTable = census.split("| File | Async launch sites |")[1].split("| File | Synchronous launch sites |")[0];
+  const fixture = asyncTable.split("\n").find(line => line.startsWith("| `src/runtime-host/journalVacuum.test.ts` |"));
+  expect(fixture?.split("|")[3].trim()).toMatch(/^owned\b/);
+  const launcher = "| `src/runtime-host/journalVacuum.ts` |";
+  expect(census).not.toContain(launcher);
+  expect(companions).toContain(launcher);
+});
 
 test("the child audit includes dynamically imported synchronous Git launches", () => {
   const source = read("src/lib/boardMaintenance/run.test.ts");

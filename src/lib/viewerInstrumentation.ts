@@ -115,6 +115,10 @@ interface CurrentReleaseControllerLoaders {
       is switched off. Optional so a test supplies only what it exercises;
       production always passes it. */
   loadHeldDeliveryDrain?: () => Promise<{ startHeldDeliveryDrain: () => Promise<unknown> }>;
+  /** The account quota observer alone, started when automatic account
+      migration is switched off: the switch stops switching, never the
+      per-account usage readings. Optional for the same reason. */
+  loadAccountQuotaObserver?: () => Promise<{ startAccountQuotaObserver: () => void }>;
   /** Optional so a test can supply the two controllers it exercises and get
       nothing else. Production always passes it. */
   loadTelegramReportScheduler?: () => Promise<{ ensureTelegramReportScheduler: () => void }>;
@@ -142,15 +146,20 @@ interface CurrentReleaseControllerLoaders {
   loadLinkedBoardSync?: () => Promise<{ startLinkedBoardSync: () => void }>;
   /** Optional for the same reason. */
   loadDoneSweep?: () => Promise<{ startDoneSweep: () => void }>;
+  /** Optional for the same reason. */
+  loadMcpReceiptRetention?: () => Promise<{ startMcpReceiptRetention: () => void }>;
   loadSeatChannel?: () => Promise<{ startSeatChannel: () => void }>;
   loadPrototypeDelivery?: () => Promise<{ startPrototypeDeliveryWorker: () => void }>;
   /** Optional for the same reason. */
   loadFormDeadlineClock?: () => Promise<{ startFormDeadlineClock: () => void }>;
   loadSecretRequestSweep?: () => Promise<{ startSecretRequestSweep: () => void }>;
   loadAppConnect?: () => Promise<{ startAppConnectPoller: () => void }>;
+  /** Decision forms for Claude work that waits on its own account. */
+  loadClaudeAccountDecisions?: () => Promise<{ startClaudeAccountDecisionPoller: () => void }>;
   loadVoiceTimers?: () => Promise<{ startVoiceTimers: () => void }>;
   loadSelfUpdateAuto?: () => Promise<{ startSelfUpdateAuto: () => Promise<void> | void }>;
   loadCloudEnvironmentController?: () => Promise<{ startCloudEnvironmentController: () => void }>;
+  loadProjectStart?: () => Promise<{ startProjectController: () => void }>;
 }
 
 interface ViewerRuntimeActivationSteps {
@@ -487,6 +496,7 @@ export async function startCurrentReleaseControllers(
     loadFlowPipelineController: () => import("@/lib/pipelines/controller"),
     loadAccountMigrationController: () => import("@/lib/accounts/migration/controller"),
     loadHeldDeliveryDrain: () => import("@/lib/accounts/migration/heldDeliveryDrain"),
+    loadAccountQuotaObserver: () => import("@/lib/accounts/migration/controller"),
     loadTelegramReportScheduler: () => import("@/lib/telegram/reportRunner"),
     loadTelegramBotPoller: () => import("@/lib/telegram/bot/service"),
     loadExternalRelayPollers: () => import("@/lib/externalRelay/poller"),
@@ -503,15 +513,18 @@ export async function startCurrentReleaseControllers(
     loadAttentionReconcile: () => import("@/lib/attention/reconcileController"),
     loadLinkedBoardSync: () => import("@/lib/links/schedule"),
     loadDoneSweep: () => import("@/lib/done/sweep"),
+    loadMcpReceiptRetention: () => import("@/lib/mcp/receiptRetention"),
     loadSeatChannel: () => import("@/lib/orchestrator/seatChannel"),
     loadPrototypeDelivery: () => import("@/lib/prototypeReview/deliveryWorker"),
     loadFormDeadlineClock: () => import("@/lib/prototypeReview/formDeadlineClock"),
     loadSecretRequestSweep: () => import("@/lib/secretRequests/outcome"),
     loadMemberRevocations: () => import("@/lib/team/memberRevocation"),
     loadAppConnect: () => import("@/lib/forge/appConnect"),
+    loadClaudeAccountDecisions: () => import("@/lib/accounts/claudeAccountDecisionForms"),
     loadVoiceTimers: () => import("@/lib/voiceCompanion/voiceTimersServer"),
     loadSelfUpdateAuto: () => import("@/lib/selfUpdate/auto"),
     loadCloudEnvironmentController: () => import("@/lib/projects/cloudEnvironmentController"),
+    loadProjectStart: () => import("@/lib/projects/start"),
   },
   options: { beforeSeatTick?: Promise<unknown>; onStep?: () => void } = {},
 ): Promise<void> {
@@ -545,6 +558,8 @@ export async function startCurrentReleaseControllers(
   }
   const { startFlowPipelineController } = await loaded(loaders.loadFlowPipelineController());
   startFlowPipelineController();
+  try { (await loaded(loaders.loadProjectStart?.()))?.startProjectController(); }
+  catch { console.error("[project start] controller unavailable"); }
   try { (await loaded(loaders.loadCloudEnvironmentController?.()))?.startCloudEnvironmentController(); }
   catch { console.error("[cloud environments] preparation controller unavailable"); }
   /* The shared Telegram connector dies with the viewer container it is a child
@@ -709,6 +724,13 @@ export async function startCurrentReleaseControllers(
   } catch (error) {
     console.error("[done] sweep start failed", error instanceof Error ? error.name : "unknown");
   }
+  /* Settled MCP receipts expire after their replay window and their pages go
+     back to the filesystem (src/lib/mcp/receiptRetention.ts). */
+  try {
+    (await loaded(loaders.loadMcpReceiptRetention?.()))?.startMcpReceiptRetention();
+  } catch (error) {
+    console.error("[mcp-receipts] retention start failed", error instanceof Error ? error.name : "unknown");
+  }
   /* The operator's prototype decisions answer as soon as they are saved, and
      their messages go to the seat from here (docs/design/prototype-review-server.md).
      The first sweep attempts every decision still owed, so a decision saved
@@ -739,6 +761,8 @@ export async function startCurrentReleaseControllers(
   catch { console.error("[team revocation] recovery worker unavailable"); }
   try { (await loaded(loaders.loadAppConnect?.()))?.startAppConnectPoller(); }
   catch (error) { console.error("[forge app connect] start failed", error instanceof Error ? error.name : "unknown"); }
+  try { (await loaded(loaders.loadClaudeAccountDecisions?.()))?.startClaudeAccountDecisionPoller(); }
+  catch (error) { console.error("[claude account decisions] start failed", error instanceof Error ? error.name : "unknown"); }
   /* Voice timers fire whether or not a page is open, and one that came due during a restart fires now. */
   try {
     const voiceTimers = await loaded(loaders.loadVoiceTimers?.());
@@ -754,6 +778,17 @@ export async function startCurrentReleaseControllers(
        behind it until each was fenced (2026-12-16). */
     const drain = await loaded(loaders.loadHeldDeliveryDrain?.());
     if (drain) scheduleAccountMigrationController(async () => { await drain.startHeldDeliveryDrain(); }, accountControllerDelayMs(env));
+    /* Nor may it take the usage readings. The quota sidecar was the only
+       thing that read every account on a cadence; with the switch on from
+       2026-12-15 only the account the footer read kept a fresh reading, and
+       when that one stopped answering every Claude account went stale.
+       A harness that wants no provider probes at all says so separately. */
+    if (env.LLV_ACCOUNT_QUOTA_DISABLED !== "1") try {
+      const observer = await loaded(loaders.loadAccountQuotaObserver?.());
+      if (observer) scheduleAccountMigrationController(async () => { observer.startAccountQuotaObserver(); }, accountControllerDelayMs(env));
+    } catch (error) {
+      console.error("[account quota] observer start failed", error instanceof Error ? error.name : "unknown");
+    }
     return;
   }
   const { startAccountMigrationController } = await loaded(loaders.loadAccountMigrationController());
@@ -1316,8 +1351,9 @@ export async function registerViewerRuntime(): Promise<void> {
     let stateTotal = 0;
     const stateStep = () => startup.progress(++stateSteps, stateTotal);
     const durability = await startupBarrier.run(() => checkStateDatabasesBeforeStores(hotStateDirectory, (done, total) => {
-      // Ledger, role stores, four hot-state steps, legacy imports, transfers.
-      stateTotal = total + 8;
+      // Ledger, role stores, four hot-state steps, receipt retention, legacy
+      // imports, transfers.
+      stateTotal = total + 9;
       stateSteps = done;
       startup.progress(done, stateTotal);
     }));
@@ -1336,6 +1372,13 @@ export async function registerViewerRuntime(): Promise<void> {
     startRoleHistoryDrain();
     stateStep();
     const authority = await initializeHotStateStoresAtStartup(boundary, { signal: startupAbort.signal, onStep: stateStep });
+    /* Kept out of initializeHotStateStoresAtStartup, which the candidate
+       rehearsal times against a five-second line: the one-time compaction of
+       an older receipts file can take longer and belongs to the release that
+       is about to serve, before its first MCP call. */
+    const { runMcpReceiptRetentionAtStartup } = await import("@/lib/mcp/receiptRetention");
+    await startupBarrier.run(() => runMcpReceiptRetentionAtStartup(startupAbort.signal));
+    stateStep();
     const { startServingHeapSeries } = await import("./heapSeries");
     startServingHeapSeries(viewerReleaseOwnsTraffic);
     const { ensureLegacyCollectionsImported } = await import("@/lib/state/legacyCollections");
@@ -1397,6 +1440,9 @@ export async function registerViewerRuntime(): Promise<void> {
                 () => adoptStructuredHostsAtStartup({ assertActive: assertStartupActive, signal: startupAbort.signal, deploymentHandoff: handoff }),
                 console.error, { waitUntilReady: true, signal: startupAbort.signal },
               );
+              void import("@/lib/runtime/structuredDeliveryController")
+                .then(({ reconcileOlderFailedDeliveries }) => reconcileOlderFailedDeliveries(assertStartupActive))
+                .catch(error => console.error("[structured hosts] historical delivery reconciliation failed", error));
             });
             void startup.catch((error) => console.error("[structured hosts] background startup aborted", error));
           }

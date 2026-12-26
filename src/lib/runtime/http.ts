@@ -17,10 +17,11 @@ import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type PriorSubmission } from "@/lib/team";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { limitedImageReach } from "@/lib/team/workspaceRoute";
 import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { admitAgentInput } from "./telegramAuthority";
 import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
@@ -357,6 +358,14 @@ async function dispatchRuntimeCommand(
     if (["send", "steer", "inject", "answer"].includes(command.kind)) {
       admitConversationMember(person, command.conversationId);
     }
+    /* An answer is not enqueued, so its author is admitted here. The origin
+       stays on it: the owner may write before the answer reaches the host. */
+    if (command.kind === "answer") {
+      const registry = dependencies.registry ?? agentRegistry;
+      const origin = person.kind === "agent" ? { kind: "agent" as const, conversationId: person.conversationId }
+        : person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : API_CLIENT_ORIGIN;
+      command = { ...command, origin: admitAgentInput(id => registry().conversation(id as `conversation_${string}`), origin, command.conversationId) };
+    }
   } catch {
     attachments.outcome = "refused";
     return stopped(refusedBeforeDispatch("conversation authority could not be recorded"), "authority", "authority-unrecorded");
@@ -364,7 +373,9 @@ async function dispatchRuntimeCommand(
   try {
     const byOperator = operatorBrowserRequest(request);
     if (command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "interrupt" || command.kind === "kill") {
-      const origin = byOperator ? { kind: "operator" as const }
+      /* A signed-in person is named by their session, never by a request
+         header they write, so a teammate's mark cannot be left out. */
+      const origin = byOperator || person.kind === "member" ? personMessageOrigin(person)
         : person.kind === "agent" ? (() => {
           try { return agentMessageOrigin((dependencies.registry ?? agentRegistry)().readOnlySnapshot(), person.conversationId); }
           catch { return { kind: "agent" as const, role: "agent", conversationId: person.conversationId }; }

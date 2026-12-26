@@ -160,7 +160,16 @@ nothing (`src/lib/orchestrator/health.ts`).
 Two things rotate a seat without you. **Auto-rotation** in the seat tick panel,
 off by default and set between 50 and 90 percent, hands over to a fresh seat at
 the next idle point once the context reaches the percentage
-(`src/lib/monitor/seatAutoRotation.ts`). An expired login moves the seat to
+(`src/lib/monitor/seatAutoRotation.ts`). Claude Code compacts a seat at its own
+auto-compact window, which can sit well below the model's window (an Opus seat
+with a 1,000,000-token window compacts at about 367,000 tokens), and each
+compaction resets the measured context. So a seat Claude has already compacted
+on its own is due at its next idle point, and the point it compacted at is kept:
+on the next seat with that model the trigger moves to 90 percent of it whenever
+that is below the percentage, and the panel says so in one line
+(`src/lib/orchestrator/compactionScan.ts`). With auto-rotation on, a seat
+conversation older than the age limit (6 hours by default, 0 turns it off) also
+rotates at its next idle point, through the same rotation, cooldown and notices. An expired login moves the seat to
 another allowed account, or pauses its wakes when none has room
 (`src/lib/monitor/seatAuthRecovery.ts`).
 
@@ -227,7 +236,10 @@ the mandate at delivery is the one the seat follows. A pipeline stage or a role
 reference resolves through the registry, and an explicit `engine`, `model` or
 `effort` on the stage overrides it. Every launch surface offers the same effort
 scale: `low`, `medium`, `high`, `xhigh`, plus `max` and `ultra` where the model
-has them.
+has them. A row can also belong to one project, with or without an end date
+(**This project** under **Agent mapping**, or `role_presets` with `project`);
+the seat writes your order about an engine, model or effort there, so the next
+seat reads it from the same table.
 
 ## Where to read more
 

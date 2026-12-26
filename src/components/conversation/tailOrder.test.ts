@@ -11,23 +11,23 @@ import { CONVERSATION_TAIL_ORDER, orderedConversationTail } from "./tailOrder";
 
 describe("orderedConversationTail", () => {
   test("the streaming assistant delta always renders AFTER the operator's pending prompt", () => {
-    const order = orderedConversationTail({ launch: false, outbox: true, delta: true });
+    const order = orderedConversationTail({ launch: false, outbox: true, delta: true, waiting: false });
     expect(order).toEqual(["outbox", "delta"]);
     expect(order.indexOf("outbox")).toBeLessThan(order.indexOf("delta"));
   });
 
   test("during launch the status chips lead, then the prompt, then the reply", () => {
-    expect(orderedConversationTail({ launch: true, outbox: true, delta: true }))
+    expect(orderedConversationTail({ launch: true, outbox: true, delta: true, waiting: false }))
       .toEqual(["launch", "outbox", "delta"]);
   });
 
   test("only present sections render, in canonical order", () => {
-    expect(orderedConversationTail({ launch: true, outbox: false, delta: false })).toEqual(["launch"]);
-    expect(orderedConversationTail({ launch: false, outbox: false, delta: true })).toEqual(["delta"]);
-    expect(orderedConversationTail({ launch: false, outbox: false, delta: false })).toEqual([]);
+    expect(orderedConversationTail({ launch: true, outbox: false, delta: false, waiting: false })).toEqual(["launch"]);
+    expect(orderedConversationTail({ launch: false, outbox: false, delta: true, waiting: false })).toEqual(["delta"]);
+    expect(orderedConversationTail({ launch: false, outbox: false, delta: false, waiting: false })).toEqual([]);
   });
 
-  test("the canonical order is launch → outbox → delta", () => {
-    expect(CONVERSATION_TAIL_ORDER).toEqual(["launch", "outbox", "delta"]);
+  test("a message waiting for the running turn stands under the work it waits for", () => {
+    expect(CONVERSATION_TAIL_ORDER).toEqual(["launch", "outbox", "delta", "waiting"]);
   });
 });

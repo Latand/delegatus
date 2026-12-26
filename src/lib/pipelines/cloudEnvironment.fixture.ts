@@ -6,7 +6,9 @@ import type { CloudEnvironmentDependencies } from "@/lib/projects/codexCloudEnvi
 type Row = Record<string, unknown>;
 /** HTTP and WebSocket provider substitute. Only the injected transport can
  * reach it; every HTTP request is remapped to this owned loopback listener. */
-export function stubCloudBackend(options: { create?: boolean; missingConnector?: boolean; pending?: boolean; failedApprovals?: number; operationPhaseFailed?: boolean;
+export function stubCloudBackend(options: { create?: boolean;
+  /** A created configuration already reports its first version ready, before any approval ran. */
+  readyOnCreate?: boolean; missingConnector?: boolean; pending?: boolean; failedApprovals?: number; operationPhaseFailed?: boolean;
   runtimeStatus?: "missing" | "error" | "invalid" | "foreign"; repository?: string; ref?: string;
   setupFiles?: RepositorySetupFiles; installScript?: string; draftInstallScript?: string;
   /** Whole reply frames (`{ error }` or `{ result }`) replacing the default answer. */
@@ -14,6 +16,9 @@ export function stubCloudBackend(options: { create?: boolean; missingConnector?:
   const calls: { method: string; path: string; account: string; body: Row }[] = [];
   const configs = new Map<string, Row>();
   const approvals = new Map<string, { id: string; failed: boolean }>();
+  /** Drafts that answer 404, even while their configuration still names them. */
+  const missingDrafts = new Set<string>();
+  const draftCounts = new Map<string, number>();
   const setupFiles = options.setupFiles ?? { ".bun-version": "1.4.0", "bun.lock": "" };
   const defaultScript = options.installScript ?? deriveRepositorySetup(setupFiles).installScript;
   let approved = !options.create;
@@ -49,14 +54,20 @@ export function stubCloudBackend(options: { create?: boolean; missingConnector?:
         value.name = body.name;
         value.repositories = body.repositories;
         for (const key of ["install_script", "start_skill", "network_policy"]) if (body[key] !== undefined) value[key] = body[key];
-        Object.assign(value, { version_id: "version-one", latest_ready_version_id: null, version_revision: 1 });
+        Object.assign(value, { version_id: "version-one", latest_ready_version_id: options.readyOnCreate ? "version-one" : null, version_revision: 1 });
         return Response.json(value);
       }
       const targetId = url.pathname.split("/")[3] ?? "";
+      const draftId = /\/drafts\/([^/]+)/.exec(url.pathname)?.[1];
+      if (draftId && (missingDrafts.has(draftId) || (configs.get(targetId)?.draft as Row | undefined)?.id !== draftId)) {
+        return Response.json({ error: { code: "not_found" } }, { status: 404 });
+      }
       if (/\/drafts$/.test(url.pathname)) {
-        const value = config(account, targetId);
-        Object.assign(value, { draft: { id: "draft-fixture", revision: 1, base_version_id: value.version_id, install_script: value.install_script }, environment_id: "ccarenv_setup" });
-        return Response.json({ draft_id: "draft-fixture", environment_id: "ccarenv_setup", thread_id: null });
+        const value = config(account, targetId), count = (draftCounts.get(targetId) ?? 0) + 1;
+        draftCounts.set(targetId, count);
+        const id = count === 1 ? "draft-fixture" : `draft-fixture-${count}`;
+        Object.assign(value, { draft: { id, revision: 1, base_version_id: value.version_id, install_script: value.install_script }, environment_id: "ccarenv_setup" });
+        return Response.json({ draft_id: id, environment_id: "ccarenv_setup", thread_id: null });
       }
       if (/\/approve\/begin$/.test(url.pathname)) {
         const key = `${account}:${body.idempotency_key}`;
@@ -73,7 +84,7 @@ export function stubCloudBackend(options: { create?: boolean; missingConnector?:
         value.install_script = (value.draft as Row).install_script;
         return Response.json(value);
       }
-      if (/\/drafts\/draft-fixture$/.test(url.pathname)) {
+      if (/\/drafts\/[^/]+$/.test(url.pathname)) {
         const value = config(account, targetId), draft = value.draft as Row;
         if (request.method === "PATCH") {
           if (body.expected_revision !== draft.revision || body.base_version_id !== draft.base_version_id) return Response.json({}, { status: 409 });
@@ -127,5 +138,5 @@ export function stubCloudBackend(options: { create?: boolean; missingConnector?:
     },
     uuid: () => "command-fixture",
   };
-  return { url, dependencies, calls, configs, setHead: (value: string) => { head = value; }, stop: () => server.stop(true) };
+  return { url, dependencies, calls, configs, missingDrafts, setHead: (value: string) => { head = value; }, stop: () => server.stop(true) };
 }

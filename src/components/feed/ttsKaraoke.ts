@@ -234,8 +234,8 @@ export function karaokeRoots(trigger: Element): HTMLElement[] {
   const roots = [own];
   const answer = message!.getAttribute("data-tts-message");
   if (!answer) return roots;
-  let wrapper = message!.closest('[data-feed-kind="prose"]')?.nextElementSibling ?? null;
-  while (wrapper?.getAttribute("data-feed-kind") === "prose") {
+  let wrapper = message!.closest('[data-feed-kind="answer"]')?.nextElementSibling ?? null;
+  while (wrapper?.getAttribute("data-feed-kind") === "answer") {
     const nextMessage = wrapper.querySelector<HTMLElement>("[data-tts-message]");
     if (nextMessage?.getAttribute("data-tts-message") !== answer) break;
     const body = nextMessage.querySelector<HTMLElement>("[data-tts-body]");

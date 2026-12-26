@@ -348,8 +348,8 @@ receives only that secret.
 The speaker button on an assistant answer reads it out. Its provider is chosen
 the same way, one selector over:
 
-1. **Environment variable `LLV_TTS_BACKEND`** — accepts `openai`, `elevenlabs`,
-   `soniox`, or `fishaudio`. When set it wins and locks the in-app picker.
+1. **Environment variable `LLV_TTS_BACKEND`** — accepts `openai`, `elevenlabs`
+   or `soniox`. When set it wins and locks the in-app picker.
 2. **Override file `~/.config/delegatus/tts-backend`**, written by that
    picker or by hand.
 3. **Default: `openai`.**
@@ -380,8 +380,7 @@ provider. Filter its own voice list by name or id, choose a row, or type an id
 and press Enter. OpenAI accepts a typed voice name. Each choice is saved in
 `tts-voice-<provider>` and applies to the next read, including after a restart.
 `LLV_TTS_<PROVIDER>_VOICE` overrides that file and locks the voice controls.
-ElevenLabs includes account-generated voices; Fish lists owned voices and
-resolves a saved public id; Soniox lists shared voices for its configured model
+ElevenLabs includes account-generated voices; Soniox lists shared voices for its configured model
 and cloned voices. A failed list offers Retry while manual entry remains
 available. An unknown voice produces a visible error; no substitute is chosen.
 One provider serves every message, with no message-language routing.
@@ -390,22 +389,12 @@ Without a readable key the button reports text-to-speech as unavailable and
 names the file to drop the key into — the same degradation as the other
 providers.
 
-Fish Audio reads `FISH_AUDIO_API_KEY` or `fishaudio-api-key` in the same config
-folder; **Settings → Keys** writes the file. Select it in the read-aloud right-click menu, which also offers
-**S2.1 Pro Free** (the default, free through 30 November 2026) and **S2.1 Pro**
-(paid). The model is saved in `tts-model-fishaudio`; `LLV_TTS_FISHAUDIO_MODEL`
-overrides and locks it. `LLV_TTS_FISHAUDIO_VOICE` or `tts-voice-fishaudio` can
-set a reference voice; otherwise Fish uses its default voice. The server calls
-`https://api.fish.audio/v1/tts` with streamed 24 kHz PCM. Fish detects the
-language automatically. It returns no timestamps on this endpoint, so the
-client estimates word positions from the audio duration.
-
-The free model is refused locally from 1 December 2026 UTC and never switched
-to the paid model automatically. Provider refusals also point to the paid
-choice. Free requests may be used by Fish Audio to improve its models. Paid
-synthesis costs $15 per million UTF-8 bytes: a Cyrillic letter uses two bytes.
-The [research record](design/fish-audio-tts.md) links the official sources and
-lists the transport and voice quality checks still awaiting a key.
+Fish Audio is no longer offered: its free model ended on 30 November 2026, and
+it was taken off the provider list on 11 December 2026. A `fishaudio` value
+left in `tts-backend` or `LLV_TTS_BACKEND` is ignored, so the default provider
+reads aloud; the saved files and the key in **Settings → Keys** are kept as
+they are. The [research record](design/fish-audio-tts.md) describes the
+integration that would come back with it.
 
 ### Long answers, replay, and following along
 
@@ -451,23 +440,33 @@ the whole board.
 | Symptom (message in the UI)                              | Cause                                                            | Fix                                                                 |
 | -------------------------------------------------------- | --------------------------------------------------------------- | ------------------------------------------------------------------- |
 | "no microphone access"                                   | Browser denied microphone permission.                           | Grant mic permission for the site and retry.                        |
-| "Final words were not received…"                         | The live drain deadline expired or batch recovery failed.      | Review the preserved draft and inspect the server diagnostics.      |
-| "Dictation stopped: the audio buffer filled…"             | Uncommitted audio reached the bounded recovery limit.          | Review the recovered text and start another dictation to continue.  |
-| "silence — nothing recognized"                           | Recording contained no recognisable speech.                     | Speak up / check the mic; the input-level meter should move.        |
-| "audio too large (16 MB limit)"                          | Upload exceeded the 16 MB cap.                                  | Record a shorter clip; the one-hour auto-stop and the byte limit apply independently. |
-| Error mentioning `scripts/setup-whisper.sh`              | Local backend selected but the whisper venv/Python is missing.  | Run `scripts/setup-whisper.sh`.                                     |
-| "faster-whisper missing…"                                | The venv exists but `faster-whisper` is not installed in it.    | Re-run `scripts/setup-whisper.sh`.                                  |
-| `open() got an unexpected keyword argument 'metadata_errors'` | faster-whisper 1.2.1 passes an argument removed in PyAV 19. | Re-run `scripts/setup-whisper.sh` to install the committed pins, including PyAV 18.1.0, and pass the transcription smoke step. |
-| "no Codex ChatGPT token (~/.codex/auth.json)…"           | ChatGPT backend selected but no Codex login found.              | Log in with Codex, then retry.                                      |
-| "ChatGPT token expired…"                                 | The stored Codex token is stale.                                | Open Codex so it refreshes the token, then retry.                   |
-| "no ElevenLabs key…"                                     | ElevenLabs backend selected but no key found.                   | Add it in Settings → Keys, or set `ELEVENLABS_API_KEY`.             |
-| "missing Soniox key…"                                    | Soniox backend selected but no key found.                       | Add it in Settings → Keys, or set `SONIOX_API_KEY`.                 |
+| "Transcription failed (HTTP 429)." | The service is rate limiting requests. | Wait before retrying the saved recording. |
+| "Transcription failed (HTTP 502)." | A backend failed without a more specific safe reason. | Check backend availability. For local dictation, verify the Whisper installation with `scripts/setup-whisper.sh`. |
+| "The transcription service returned an invalid response." | The response contained an error or lacked valid transcript text. | Review the draft and retry the saved recording. |
+| "Dictation stopped: the audio buffer filled…" | Uncommitted audio reached the bounded recovery limit. | Review the recovered text and start another dictation. |
+| "No speech was recognized." | The service returned no words for the recording or an outstanding partial. | Check the microphone level. Saved audio stays available for retry or deletion. |
+| "Transcription failed (HTTP 413)." | Upload exceeded the 16 MB cap. | Record a shorter clip. The one-hour auto-stop and the byte limit apply independently. |
+| "Sign in to ChatGPT again." | The Codex login is missing or expired. | Sign in with Codex, then retry. |
+| "The transcription API key is missing." | The selected service requires a key. | Add the key in Settings → Keys. |
 | "Soniox token: HTTP 401"                                 | The key was rejected when minting the temporary key.            | Check the key; live mode stays off and dictation falls back to batch. |
 | "live transcription is only available with the elevenlabs or soniox backend" | Live token requested while another backend is active. | Expected — the client falls back to batch automatically.            |
 | "OpenAI live transcription unavailable"                  | The client secret could not be minted (key rejected, network).  | Dictation records and transcribes through batch; check the key in Settings → Keys. |
 
-The batch HTTP API returns provider errors such as `ElevenLabs STT: HTTP 401 …`
-and `Soniox STT: upload: HTTP 402 …`. The composer reports a missing tail on a
-failed recovery and preserves the confirmed draft. The server's bounded
+ChatGPT and local transcription use a temporary file with an extension chosen
+from the resolved audio MIME type. The composer records PCM16 WAV, which gets
+a `.wav` file. If the multipart parser drops the type, the server looks up
+the filename extension among known audio formats. It removes the temporary
+file after the attempt.
+
+The batch route keeps provider diagnostics private. On failure, the composer
+shows a localized reason or HTTP status, keeps the displayed words in the draft
+and cancels voice send. The newest saved recording is offered first. Retry
+replaces an unchanged partial at its original position. If the position is
+unknown or an edit disturbed the original span, it appends the recovered text.
+While a partial still awaits review, a later voice send adds the new words to
+the draft and leaves it for manual sending. If the browser cannot read saved
+audio, the notice explains the read failure and keeps retry and delete available.
+
+The server's bounded
 [diagnostic records](design/dictation-recovery.md) distinguish token, connection,
 drain and batch outcomes without retaining audio or recognized text.

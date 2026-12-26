@@ -5,13 +5,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { afterEach, expect, test, spyOn } from "bun:test";
+import { afterEach, expect, setSystemTime, test, spyOn } from "bun:test";
 
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { readReaperReport } from "@/lib/reaperRuntime";
 
 import { SqliteHandoffQueueStore } from "@/lib/runtime/handoffQueueStore";
-import { loadTasks } from "@/lib/tasks/store";
+import { loadTasks, mutateTasks } from "@/lib/tasks/store";
 import { checkStateDatabasesBeforeStores } from "@/lib/viewerInstrumentation";
 
 import {
@@ -21,6 +21,7 @@ import {
   checkDatabaseAtActivation,
   checkStateDatabasesAtActivation,
   checkpointHotStateRollbackMirrorsInWorker,
+  listBackups,
   pruneBackups,
   raiseStorageIncidentCard,
   readStorageIncidents,
@@ -306,6 +307,74 @@ test("agent registry schema repair rechecks with its activation pragma", () => {
   expect(checks).toEqual(["quick_check", "quick_check"]);
 });
 
+test.skipIf(process.platform !== "linux")("task preparation publishes a readable backup at a 400-byte state path", () => {
+  const root = fs.realpathSync(sandbox());
+  const padding = 400 - Buffer.byteLength(root) - 2;
+  const directory = path.join(root, "x".repeat(Math.floor(padding / 2)), "y".repeat(Math.ceil(padding / 2)));
+  fs.mkdirSync(directory, { recursive: true });
+  const child = Bun.spawnSync([process.execPath, "-e", `
+    import { prepareTaskRows } from ${JSON.stringify(path.join(import.meta.dir, "../tasks/store.ts"))};
+    console.log(prepareTaskRows());
+  `], { env: { ...process.env, LLV_STATE_DIR: directory }, timeout: 15000 });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(child.stdout.toString().trim()).toBe("0");
+  expect(fs.existsSync(path.join(directory, "tasks-row-preparation.json"))).toBe(true);
+  const backups = listBackups(backupDirectory(directory), "state.sqlite");
+  expect(backups).toHaveLength(1);
+  using copy = new Database(backups[0]!.file, { readonly: true });
+  expect(copy.query("PRAGMA integrity_check").get()).toEqual({ integrity_check: "ok" });
+});
+
+test("startup gives VACUUM INTO a missing file in a private directory", () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  probeDatabase(database.filename, ["before"]);
+  const query = Database.prototype.query;
+  const backups = backupDirectory(directory);
+  fs.mkdirSync(backups, { recursive: true, mode: 0o755 });
+  let directoryMode: number | undefined;
+  const guard = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+    const statement = query.call(this, sql);
+    if (sql === "VACUUM INTO ?") {
+      const run = statement.run.bind(statement);
+      statement.run = (...args) => {
+        const file = String(args[0]);
+        directoryMode = fs.statSync(path.dirname(file)).mode & 0o777;
+        if (fs.existsSync(file)) throw new Error("output file already exists");
+        return run(...args);
+      };
+    }
+    return statement;
+  } as typeof query);
+  try {
+    const result = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:00:00Z") });
+    if (result.state !== "taken") throw new Error(JSON.stringify(result));
+    expect(probeLabels(result.file)).toEqual(["before"]);
+    expect(directoryMode).toBeDefined();
+    if (process.platform !== "win32") {
+      expect(directoryMode).toBe(0o700);
+      expect(fs.statSync(result.file).mode & 0o777).toBe(0o600);
+    }
+  } finally { guard.mockRestore(); }
+});
+
+test("startup refuses a partial name collision without removing the other copy", () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  probeDatabase(database.filename, ["before"]);
+  const backups = backupDirectory(directory);
+  fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
+  const partial = `state.sqlite.${NONCE}.partial`;
+  fs.writeFileSync(path.join(backups, partial), "other copy");
+  const uuid = spyOn(crypto, "randomUUID").mockReturnValue(NONCE as ReturnType<typeof crypto.randomUUID>);
+  try {
+    const result = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:00:00Z") });
+    expect(result).toMatchObject({ state: "failed", detail: expect.stringContaining("EEXIST") });
+    expect(fs.readdirSync(backups)).toEqual([partial]);
+    expect(fs.readFileSync(path.join(backups, partial), "utf8")).toBe("other copy");
+  } finally { uuid.mockRestore(); }
+});
+
 test("a backup is skipped when nothing changed or it is not due, and taken after a change", () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
@@ -378,7 +447,7 @@ test("retention keeps the newest three, one per four hours for a day and one per
   expect(new Set(windows).size).toBe(7);
 });
 
-test("the size budget evicts the oldest generations first and never the newest three", () => {
+test("the size budget evicts the oldest generations first and never the newest two", () => {
   const directory = sandbox();
   const backups = backupDirectory(directory);
   const now = new Date("2026-09-19T12:00:00Z");
@@ -386,8 +455,8 @@ test("the size budget evicts the oldest generations first and never the newest t
   for (let hours = 0; hours < 72; hours += 1) {
     names.push(fakeBackup(backups, "state.sqlite", new Date(now.getTime() - hours * HOUR), 100));
   }
-  pruneBackups(backups, stateDatabases(directory), { now, budgetBytes: 250 });
-  expect(fs.readdirSync(backups).sort().reverse()).toEqual(names.slice(0, 3));
+  pruneBackups(backups, stateDatabases(directory), { now, budgetBytes: 150 });
+  expect(fs.readdirSync(backups).sort().reverse()).toEqual(names.slice(0, 2));
 });
 
 test("temp files of dead writers are swept; a live or young writer's temp file stays", () => {
@@ -440,7 +509,7 @@ test("the activation hook restores before the stores open, and the incident card
   const directory = sandbox();
   const database = stateDatabase(directory);
   seedTasks(directory, ["kept"]);
-  const pass = runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
+  const pass = await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
   expect(pass.get("state.sqlite")?.state).toBe("taken");
   seedTasks(directory, ["kept", "after-backup"]);
   checkpoint(database.filename);
@@ -610,11 +679,11 @@ test("a connection held across the restore never writes into the set-aside files
   expect(fs.existsSync(`${database.filename}.swapping`)).toBe(false);
 });
 
-test("a failure after the damaged files move aside records an incident and a card, and keeps the damaged files", () => {
+test("a failure after the damaged files move aside records an incident and a card, and keeps the damaged files", async () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
   seedTasks(directory, ["kept"]);
-  expect(runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") }).get("state.sqlite")?.state).toBe("taken");
+  expect((await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") })).get("state.sqlite")?.state).toBe("taken");
   checkpoint(database.filename);
   fs.writeFileSync(database.filename, Buffer.alloc(fs.statSync(database.filename).size, 0x5a));
   const damaged = fs.readFileSync(database.filename);
@@ -651,18 +720,294 @@ test("an unreadable incident record is kept aside, never discarded", () => {
   expect(fs.readFileSync(path.join(directory, kept[0]!), "utf8")).toContain("database-res");
 });
 
-test("a failing backup records an incident, once a day", () => {
+test("a failing backup records an incident, once a day", async () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
   fs.writeFileSync(database.filename, Buffer.alloc(8192, 0));
-  const first = runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
+  const first = await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z") });
   expect(first.get("state.sqlite")?.state).toBe("failed");
-  runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:10:00Z") });
+  await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:10:00Z") });
   const recorded = readStorageIncidents(directory, { now: new Date("2026-09-19T10:11:00Z") }).filter((incident) => incident.kind === "backup-failed");
   expect(recorded.map((incident) => incident.database)).toEqual(["state.sqlite"]);
   expect(recorded[0]?.message).toContain("There is no backup yet");
-  runBackupPass(directory, new Map(), { now: new Date("2026-09-20T10:00:01Z") });
+  await runBackupPass(directory, new Map(), { now: new Date("2026-09-20T10:00:01Z") });
   expect(readStorageIncidents(directory, { now: new Date("2026-09-20T10:01:00Z") }).filter((incident) => incident.kind === "backup-failed")).toHaveLength(2);
+});
+
+test("task preparation takes its own checked backup during a paced snapshot", async () => {
+  const directory = sandbox();
+  const tasks = path.join(directory, "tasks.json");
+  seedTasks(directory, ["before"]);
+  const { filename, name } = stateDatabase(directory);
+  const writer = new Database(filename);
+  try {
+    writer.exec("CREATE TABLE filler(body); INSERT INTO filler VALUES(zeroblob(19000000))");
+    setSystemTime(new Date("2026-09-19T10:00:01Z"));
+    const sync = fs.fsyncSync;
+    let during: string[] = [];
+    const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      sync(fd);
+      const size = fs.fstatSync(fd).size;
+      if (size < 1024 ** 2 || size >= 19000000) return;
+      flush.mockRestore();
+      mutateTasks(rows => {
+        rows[0]!.text = "written during copy";
+        return { tasks: rows, result: undefined };
+      }, tasks);
+      during = fs.readdirSync(backupDirectory(directory)).filter(file => file.endsWith(".sqlite"));
+    });
+    const pass = await runBackupPass(directory, new Map(), { now: new Date("2026-09-19T10:00:00Z"), budgetBytes: 1 })
+      .finally(() => flush.mockRestore());
+    const paced = pass.get(name);
+    if (paced?.state !== "taken") throw new Error(JSON.stringify(paced));
+    expect(during).toHaveLength(1);
+    expect(loadTasks(tasks)[0]?.text).toBe("written during copy");
+    const files = [during[0]!, path.basename(paced.file)].sort();
+    expect(fs.readdirSync(backupDirectory(directory)).sort()).toEqual(files);
+    for (const file of files) {
+      const copy = new Database(path.join(backupDirectory(directory), file), { readonly: true });
+      try {
+        expect(copy.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+        expect(copy.query("SELECT json_extract(value_json, '$.text') AS text FROM state_rows WHERE row_key='t:before'").get())
+          .toEqual({ text: "task before" });
+      } finally { copy.close(); }
+    }
+  } finally { setSystemTime(); writer.close(); }
+});
+
+test("a paced sweep leaves an active synchronous partial in place", async () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  seedTasks(directory, ["before"]);
+  const sync = fs.fsyncSync;
+  let pass: ReturnType<typeof runBackupPass> | undefined;
+  const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    sync(fd);
+    if (!fs.fstatSync(fd).isFile()) return;
+    flush.mockRestore();
+    pass = runBackupPass(directory, new Map(), { now: new Date("2026-09-19T11:00:00Z") });
+  });
+  const snapshot = backupDatabase(database, { backupDirectory: backupDirectory(directory), now: new Date("2026-09-19T10:00:00Z") });
+  flush.mockRestore();
+  const paced = (await pass)?.get(database.name);
+  expect(snapshot.state).toBe("taken");
+  expect(paced?.state).toBe("taken");
+});
+
+test("overlapping passes cannot replace a checked snapshot or overwrite its final name", async () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  const now = new Date("2026-09-19T10:00:00Z");
+  const writer = new Database(database.filename, { create: true });
+  try {
+    writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE state_collections(revision CHECK(revision > 0)); INSERT INTO state_collections VALUES(1)");
+    let other: ReturnType<typeof runBackupPass> | undefined;
+    const rename = fs.renameSync;
+    const publish = spyOn(fs, "renameSync").mockImplementation((from, to) => {
+      if (String(from).endsWith(".partial")) {
+        publish.mockRestore();
+        writer.exec("PRAGMA ignore_check_constraints=ON; UPDATE state_collections SET revision=-1");
+        other = runBackupPass(directory, new Map(), { now });
+      }
+      rename(from, to);
+    });
+    const first = await runBackupPass(directory, new Map(), { now }).finally(() => publish.mockRestore());
+    const winner = first.get(database.name);
+    expect((await other)?.get(database.name)?.state).toBe("failed");
+    if (winner?.state !== "taken") throw new Error("expected the first snapshot");
+    const copy = new Database(winner.file, { readonly: true });
+    try {
+      expect(copy.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+      expect(copy.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
+      expect(copy.query("SELECT revision FROM state_collections").get()).toEqual({ revision: 1 });
+    } finally { copy.close(); }
+
+    // Startup migrations force a backup even at the same timestamp.
+    const saved = fs.readFileSync(winner.file);
+    writer.exec("UPDATE state_collections SET revision=2");
+    const forced = { ...database, backup: { ...database.backup!, intervalMs: 0 } };
+    expect(backupDatabase(forced, { backupDirectory: backupDirectory(directory), now }).state).toBe("failed");
+    expect(fs.readFileSync(winner.file)).toEqual(saved);
+    expect(fs.readdirSync(backupDirectory(directory))).toEqual([path.basename(winner.file)]);
+  } finally { writer.close(); }
+});
+
+test.skipIf(process.platform === "win32")("directory sync failure preserves both protected generations and leaves a retry due", async () => {
+  const directory = sandbox();
+  const { filename, name } = stateDatabase(directory);
+  const backups = backupDirectory(directory);
+  const revisions = new Map<string, string>();
+  const writer = new Database(filename, { create: true });
+  const start = Date.parse("2026-09-19T10:00:00Z");
+  async function take(hour: number) {
+    writer.exec("UPDATE state_collections SET revision=revision+1");
+    return (await runBackupPass(directory, revisions, { now: new Date(start + hour * HOUR), budgetBytes: 1 })).get(name);
+  }
+  try {
+    writer.exec("CREATE TABLE state_collections(revision); INSERT INTO state_collections VALUES(0)");
+    const first = await take(0), second = await take(1);
+    if (first?.state !== "taken" || second?.state !== "taken") throw new Error("expected two initial snapshots");
+    const saved = [first, second].map(copy => fs.readFileSync(copy.file));
+    const sync = fs.fsyncSync;
+    const inode = fs.statSync(backups).ino;
+    let visible = 0;
+    const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      const file = fs.fstatSync(fd);
+      if (file.isDirectory() && file.ino === inode && !visible) {
+        visible = fs.readdirSync(backups).filter(entry => entry.endsWith(".sqlite")).length;
+        throw new Error("EIO syncing backup directory");
+      }
+      sync(fd);
+    });
+    expect(await take(2).finally(() => flush.mockRestore())).toEqual({ state: "failed", detail: "EIO syncing backup directory" });
+    expect(visible).toBe(3);
+    expect(fs.readdirSync(backups).sort()).toEqual([first, second].map(copy => path.basename(copy.file)));
+    expect([first, second].map(copy => fs.readFileSync(copy.file))).toEqual(saved);
+    expect(revisions.get(name)).toBe(second.revision);
+    const retry = new Date(start + 2 * HOUR + 60_000);
+    expect(readStorageIncidents(directory, { now: retry })[0]?.backup).toBe(path.basename(second.file));
+    expect(backupsDue(directory, revisions, retry)).toEqual([name]);
+    expect((await runBackupPass(directory, revisions, { now: retry })).get(name)?.state).toBe("taken");
+  } finally { writer.close(); }
+});
+
+test.skipIf(process.platform === "win32").each(["startup", "paced"])("a killed %s copy leaves only its own unfinished files for the next pass to reclaim", async kind => {
+  const directory = sandbox();
+  const { filename, name } = stateDatabase(directory);
+  const backups = backupDirectory(directory);
+  const writer = new Database(filename, { create: true });
+  const now = new Date("2026-09-19T10:00:00Z");
+  const revisions = new Map<string, string>();
+  try {
+    writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE state_collections(revision); INSERT INTO state_collections VALUES(1)");
+    const previous = (await runBackupPass(directory, revisions, { now })).get(name);
+    if (previous?.state !== "taken") throw new Error("expected a previous snapshot");
+    const saved = fs.readFileSync(previous.file);
+    writer.exec("CREATE TABLE filler(body); INSERT INTO filler VALUES(zeroblob(19000000)); UPDATE state_collections SET revision=2");
+    const child = path.join(directory, "interrupt.ts");
+    fs.writeFileSync(child, `import fs from "node:fs";
+      import { backupDatabase, runBackupPass, stateDatabases } from ${JSON.stringify(path.join(import.meta.dir, "durability.ts"))};
+      const sync = fs.fsyncSync;
+      fs.fsyncSync = fd => {
+        sync(fd);
+        if (fs.fstatSync(fd).size > 1024 ** 2) process.kill(process.pid, "SIGKILL");
+      };
+      const directory = process.env.LLV_STATE_DIR;
+      const now = new Date("2026-09-19T11:00:00Z");
+      if (${JSON.stringify(kind)} === "startup") {
+        backupDatabase(stateDatabases(directory).find(db => db.name === "state.sqlite"), { backupDirectory: ${JSON.stringify(backups)}, now });
+      } else await runBackupPass(directory, new Map(), { now });
+    `);
+    const killed = Bun.spawnSync([process.execPath, child], { timeout: 15000 });
+    expect(killed.signalCode).toBe("SIGKILL");
+    expect(fs.readdirSync(backups).some(file => file.endsWith(".partial"))).toBe(true);
+    const retry = new Date(now.getTime() + HOUR + 60_000);
+    // Start another process while the retry owns its partial and journal.
+    const sync = fs.fsyncSync;
+    let contender: string | undefined;
+    const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      sync(fd);
+      if (contender || fs.fstatSync(fd).size < 1024 ** 2) return;
+      const worker = Bun.spawnSync([process.execPath, path.join(import.meta.dir, "../stateBackup.worker.ts")], {
+        stdin: Buffer.from(JSON.stringify({ stateDirectory: directory, lastRevisions: [] })), timeout: 15000,
+      });
+      const { outcomes } = JSON.parse(worker.stdout.toString());
+      contender = new Map<string, { state: string }>(outcomes).get(name)?.state;
+    });
+    const pass = await runBackupPass(directory, revisions, { now: retry }).finally(() => flush.mockRestore());
+    const taken = pass.get(name);
+    expect(contender).toBe("failed");
+    if (taken?.state !== "taken") throw new Error("expected a successful retry");
+    expect(fs.readdirSync(backups).sort()).toEqual([previous, taken].map(copy => path.basename(copy.file)));
+    expect(fs.readFileSync(previous.file)).toEqual(saved);
+    expect(writer.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+  } finally { writer.close(); }
+}, 30_000);
+
+test.each(["success", "slow flush", "flush failure", "WAL growth", ...(process.platform === "win32" ? [] : ["linked WAL growth"])])("paced worker snapshot with %s", async (scenario) => {
+  const directory = sandbox();
+  const { filename, name } = stateDatabase(directory);
+  const backups = backupDirectory(directory);
+  const revisions = new Map<string, string>();
+  const linked = scenario === "linked WAL growth";
+  const source = linked ? path.join(directory, "actual.sqlite") : filename;
+  const writer = new Database(source, { create: true });
+  if (linked) fs.symlinkSync(source, filename);
+  const mib = 1024 ** 2;
+  try {
+    writer.exec("PRAGMA page_size = 8192; PRAGMA journal_mode = WAL; CREATE TABLE data(body BLOB)");
+    const previous = (await runBackupPass(directory, revisions, { now: new Date("2026-09-19T10:00:00Z") })).get(name);
+    if (previous?.state !== "taken") throw new Error("expected an initial snapshot");
+    const saved = fs.readFileSync(previous.file);
+    const revision = revisions.get(name);
+    writer.exec("INSERT INTO data VALUES (zeroblob(40000000)); CREATE TABLE tail(value); INSERT INTO tail VALUES (1)");
+
+    const sizes: number[] = [];
+    let clock = 0;
+    const waits: [number, number][] = [];
+    const time = spyOn(performance, "now").mockImplementation(() => clock);
+    const sleep = spyOn(Bun, "sleepSync").mockImplementation(ms => {
+      waits.push([sizes.length, Number(ms)]);
+      clock += Number(ms);
+    });
+    const sync = fs.fsyncSync;
+    const flush = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+      const file = fs.fstatSync(fd);
+      if (file.isFile() && file.size > mib) {
+        sizes.push(file.size);
+        if (sizes.length === 1) {
+          writer.exec("UPDATE tail SET value = 2");
+          if (scenario === "slow flush") clock += 420;
+        }
+        if (sizes.length === 4) clock += 420; // Slow publication cannot pay for earlier steps.
+        if (sizes.length === 2 && scenario === "flush failure") throw new Error("step flush failed");
+      }
+      sync(fd);
+    });
+    const wal = `${fs.realpathSync(source)}-wal`;
+    const stat = fs.statSync;
+    const growth = spyOn(fs, "statSync").mockImplementation(((file: fs.PathLike, options?: fs.StatSyncOptions) => {
+      const info = stat(file, options);
+      if (info && file === wal && scenario.endsWith("WAL growth") && sizes.length >= 2) {
+        return { ...info, size: Number(info.size) + 257 * mib };
+      }
+      return info;
+    }) as typeof fs.statSync);
+    const pass = await runBackupPass(directory, revisions, { now: new Date("2026-09-19T11:00:00Z") })
+      .finally(() => { growth.mockRestore(); flush.mockRestore(); sleep.mockRestore(); time.mockRestore(); });
+    const outcome = pass.get(name);
+    expect(sizes[0]).toBeGreaterThan(0);
+    expect(sizes[1]).toBeGreaterThan(sizes[0]);
+    expect(sizes[1]).toBeLessThanOrEqual(32 * mib);
+    expect(fs.readFileSync(previous.file)).toEqual(saved);
+    const files = fs.readdirSync(backups).sort();
+    if (scenario !== "success" && scenario !== "slow flush") {
+      expect(outcome).toMatchObject({ state: "failed" });
+      if (outcome?.state === "failed") expect(outcome.detail).toContain(scenario.endsWith("WAL growth") ? "WAL grew" : "step flush failed");
+      expect(revisions.get(name)).toBe(revision);
+      expect(files).toEqual([path.basename(previous.file)]);
+    } else {
+      if (outcome?.state !== "taken") throw new Error("expected a completed snapshot");
+      const full = 16 * mib;
+      const delay = (bytes: number) => Math.ceil(bytes * 1000 / (96 * mib));
+      const expected: [number, number][] = [
+        [1, delay(full)],
+        [2, delay(full)],
+        [3, delay(outcome.bytes - 2 * full)],
+      ];
+      expect(waits).toEqual(scenario === "slow flush" ? expected.slice(1) : expected);
+      expect(sizes.slice(2)).toEqual([outcome.bytes, outcome.bytes]);
+      expect(files).toEqual([path.basename(previous.file), path.basename(outcome.file)]);
+      if (process.platform !== "win32") expect(fs.statSync(outcome.file).mode & 0o777).toBe(0o600);
+      const copy = new Database(outcome.file, { readonly: true });
+      try {
+        expect(copy.query("SELECT value FROM tail").get()).toEqual({ value: 1 });
+        expect(writer.query("SELECT value FROM tail").get()).toEqual({ value: 2 });
+        expect(copy.query("PRAGMA journal_mode").get()).toEqual({ journal_mode: "delete" });
+      } finally { copy.close(); }
+    }
+    expect(writer.query("PRAGMA wal_checkpoint(TRUNCATE)").get()).toMatchObject({ busy: 0 });
+  } finally { writer.close(); }
 });
 
 test("a backup pass of a realistic database runs in the worker and leaves the Viewer's event loop free", async () => {

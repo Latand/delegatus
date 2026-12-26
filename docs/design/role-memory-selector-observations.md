@@ -2,34 +2,17 @@
 
 Learned rules reach each eligible engine start through the selected block.
 The role scaffold and working principles keep their existing instruction
-channel. Operator-kept learned rules retain their reserved 3,000 code points;
-ordinary selections use at most 9,000 code points. Every rendered block,
-including whole fallback, has a hard 24,000-byte ceiling.
+channel. Operator-kept learned rules retain their reserved 3,000 code points,
+principles have 3,000 of their own, and ordinary selections use at most 9,000
+code points. Every rendered block, including whole fallback, has a hard
+24,000-byte ceiling. A block that leaves rules out says how many and how to
+read them.
 
-With no saved choice, the `rules` provider follows connected credentials:
-OpenAI first, then OpenRouter, then BM25 when neither key exists. A saved
-choice wins. An unavailable explicitly selected provider falls back to BM25.
-Select it in **Settings → Keys → OpenAI → Learned rules**. The corresponding
-API is `PUT /api/openai-services` with
-`{"feature":"rules","provider":"openai"}` or `"openrouter"`. Saving or
-importing a key changes no live preference. Legacy OpenAI opt-ins remain
-explicit; older OpenRouter choices had no durable distinction from a missing
-choice. New OpenRouter choices persist that distinction in `rulesProvider`.
-
-The provider uses the role, bounded task brief and each redacted candidate.
-`src/lib/memory/roleSelectionPrompt.ts` holds both evaluated prompt versions.
-Version 2 asks whether any concrete precaution can prevent an error in the
-upcoming work and rejects unrelated work. It ships with a 0.02 probability
-cutoff, selected by replaying the saved probabilities. The provider adapters
-share the batch builder; OpenAI translates it through the existing Decisions
-adapter. Batches contain at most 32 named predicates.
-
-BM25 is prepared locally so a refused, unpriced, timed-out, revoked or
-unavailable Decisions request can return a completed fallback. Whole delivery
-is used when the local selection cannot complete either. `reason`, provider,
-scores, phase timings and accounting accompany the durable selection and
-delivery. The three-second selection deadline and independent USD 5 monthly
-reservation survive. No live settings are changed by this implementation.
+At launch, BM25 ranks rules locally by the words of the brief. Launches
+make no provider requests, even with a saved provider and connected keys.
+If scoring cannot finish within the three-second deadline, the renderer
+fits the available rules into the same byte limit. The selection and
+delivery retain the reason, scores, timings and cost.
 
 `LLV_ROLE_MEMORY_SHADOW` has no effect. New rows have `shadow:false`; existing
 shadow rows convert to their saved selected ids on the next engine start,

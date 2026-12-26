@@ -114,7 +114,10 @@ export async function migrateWaitingFormRefsAtStartup(now = new Date().toISOStri
     const backup = backupDatabase({ ...database, backup: { ...database.backup, intervalMs: 0 } }, {
       backupDirectory: path.join(directory, BACKUP_DIRECTORY),
     });
-    if (backup.state !== "taken") throw new Error(`${operation} backup refused: ${backup.state}`);
+    if (backup.state !== "taken") {
+      const reason = backup.state === "failed" ? `failed: ${backup.detail}` : backup.state;
+      throw new Error(`${operation} backup refused: ${reason}`);
+    }
   }
 
   const applied = await waitForStateLock("tasks.waiting-form-refs", () => {

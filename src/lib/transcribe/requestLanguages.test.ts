@@ -24,7 +24,8 @@ test.each(choices)("ChatGPT sends an allowed explicit language for %j", async (i
     return { stdin: { end(value: string) { config = value; queueMicrotask(() => callback(null, '{"text":"speech"}\n200')); } } };
   }) as typeof childProcess.execFile);
   restores.push(() => run.mockRestore());
-  await callTranscribe({ accessToken: "fixture", accountId: "fixture" }, "audio.webm", "audio/webm", input!);
+  await callTranscribe({ accessToken: "fixture", accountId: "fixture" }, "./audio.wav", "audio/wav", input!);
+  expect(config).toContain('form = "file=@./audio.wav;type=audio/wav"');
   expect(config).toContain(`form = "language=${expected}"`);
 });
 
@@ -39,6 +40,11 @@ test.each(choices)("ElevenLabs batch sends an allowed explicit language for %j",
   expect(result).toEqual({ text: "speech", language: expected });
 });
 
+test.each([{ error: "failure" }, { status: "error" }, { error_message: "failure" }])("ElevenLabs rejects %j alongside transcript text", async failure => {
+  globalThis.fetch = (async () => Response.json({ ...failure, text: "private diagnostic" })) as unknown as typeof fetch;
+  await expect(elevenLabsTranscribe("fixture", new File(["audio"], "audio.wav"), "uk")).rejects.toThrow("Invalid transcript");
+});
+
 test.each(choices)("local Whisper gets an allowed explicit language for %j", async (input, expected) => {
   let argv: string[] = [];
   const run = spyOn(lease, "spawnLeasedHelper").mockImplementation(((_kind: unknown, spec: { args: string[] }) => {
@@ -50,6 +56,16 @@ test.each(choices)("local Whisper gets an allowed explicit language for %j", asy
   restores.push(() => run.mockRestore());
   expect(await localTranscribe("audio.webm", input!)).toEqual({ text: "speech", language: expected });
   expect(argv.at(-1)).toBe(expected);
+});
+
+test("local transcription rejects failure markers before normalizing the language", async () => {
+  const run = spyOn(lease, "spawnLeasedHelper").mockImplementation((() => {
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough() });
+    queueMicrotask(() => { child.stdout.end('{"text":"private diagnostic","status":"failed"}'); child.emit("close", 0, null); });
+    return child;
+  }) as unknown as typeof lease.spawnLeasedHelper);
+  restores.push(() => run.mockRestore());
+  await expect(localTranscribe("audio.wav", "uk")).rejects.toThrow("local STT returned invalid output");
 });
 
 const roots: string[] = [];

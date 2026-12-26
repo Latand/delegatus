@@ -138,6 +138,25 @@ export interface TaskAssignment {
   engine?: "claude" | "codex" | null;
 }
 
+/** A cloud stage that started work on this task. It opens no launch, so no
+    assignment stands for it (`src/lib/pipelines/cloudTaskStart.ts`). Written in
+    the same transaction as the status it moved, and dropped only when that
+    submission proved it never started. Local; never crosses. */
+export interface TaskCloudStart {
+  /** The stage attempt: pipeline id, stage id and attempt number. */
+  key: string;
+  /** Task status before this start, as an assignment's `statusBeforeLink`. */
+  from: TaskStatus;
+}
+
+const LIVE_ASSIGNMENT_STATES: ReadonlySet<AssignmentState> = new Set(["delivered", "spawning", "handoff", "linked"]);
+
+/** Whether work holds the task in Assigned: a live assignment or a cloud start.
+    Every writer that picks a column from the task's own state asks this. */
+export function taskHasOwner(task: Pick<BoardTask, "assignments" | "cloudStarts">): boolean {
+  return task.assignments.some((assignment) => LIVE_ASSIGNMENT_STATES.has(assignment.state)) || !!task.cloudStarts?.length;
+}
+
 /** Stable assignment identity used when transcript attribution is incomplete or
  * a conversation has moved to a newer path. Matching uses launch id,
  * conversation id, path, and pane pid in that order — the launch id exists from
@@ -223,6 +242,8 @@ export interface BoardTask {
   status: TaskStatus;
   /** The named writer of the current status; absent when nobody named one. Local; never crosses. */
   statusBy?: TaskStatusBy;
+  /** Cloud stages that started work here. Local; never crosses. */
+  cloudStarts?: TaskCloudStart[];
   /** Local estimate and trusted attribution; never inferred from status. */
   progress?: TaskProgress;
   hold?: TaskHold;
@@ -316,6 +337,19 @@ export interface BoardTask {
   chosen?: true;
   createdAt: string;
   updatedAt: string; // bumped by every PATCH
+  /** Set only on a board summary row: what the projection left out. The full
+      record comes from `/api/tasks?id=`. Never stored. */
+  omitted?: {
+    details?: true;
+    /** Assignment rows left out. */
+    assignments?: number;
+    /** Positions before pruning. Reconciliation preserves order and appends handoffs. */
+    positions?: number[];
+    /** Conversations those rows add to the card's count, none of them loaded. */
+    recorded?: number;
+    /** `note` or `summary` text was clipped. */
+    texts?: true;
+  };
 }
 
 export const TASK_NOTE_LIMIT = 280;

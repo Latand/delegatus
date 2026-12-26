@@ -39,6 +39,7 @@ import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { mintSession } from "@/lib/team/sessions";
 import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
+import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
 const routeSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-spawn-route-tests-"));
@@ -1784,7 +1785,7 @@ test("a queued payload write failure terminalizes without publishing a deadline-
   }
 });
 
-test("a pinned account without a retry deadline falls back and records the degraded pin on the card", async () => {
+test("a named Claude pin whose sign-in expired is refused with a decision form and never starts on another account", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "account-pin-fallback-"));
   const store = registry();
   const deferred: Array<() => Promise<void>> = [];
@@ -1866,32 +1867,17 @@ test("a pinned account without a retry deadline falls back and records the degra
       }),
     }), dependencies);
 
-    expect(response.status).toBe(202);
+    // Operator decision, 2026-12-19: a named Claude account is never swapped.
+    expect(response.status).toBe(200);
+    const body = await response.json() as { launched: boolean; retrySafe: boolean; error?: string };
+    expect(body).toMatchObject({ launched: false, retrySafe: true });
+    expect(body.error).toContain("never starts it on another Claude account");
     const receipt = store.spawnReceiptForClientAttempt("account_pin_fallback_20260823")!;
-    expect(receipt).toMatchObject({ accountId: "account-a", accountPin: true, state: "starting" });
-    expect(receipt.launchProfile.title).toBe("Запущено на іншому акаунті — pin недоступний");
-    expect(projectLaunchConversations([], store.snapshot(), Date.now()).cards[0]).toMatchObject({
-      title: "Запущено на іншому акаунті — pin недоступний",
-      spawn: { accountId: "account-a", accountPin: true },
-    });
-
-    expect(deferred).toHaveLength(1);
-    await deferred[0]!();
-    expect(spawnedAccounts).toEqual(["account-b"]);
-    const settledReceipt = store.spawnReceiptForClientAttempt("account_pin_fallback_20260823")!;
-    const conversation = store.conversation(settledReceipt.conversationId)!;
-    expect(conversation).toMatchObject({
-      pinnedAccountId: "account-a",
-      migration: null,
-      generations: [expect.objectContaining({ accountId: "account-b" })],
-    });
-    expect(store.snapshot().entries[`claude:${settledReceipt.key!.sessionId}`]).toMatchObject({ accountId: "account-b" });
-    store.setEngineRouting("claude", "account-c");
-    expect(store.requestConversationMigrationToActiveAccount(conversation.id)).toMatchObject({
-      pinnedAccountId: "account-a",
-      migration: null,
-      generations: [expect.objectContaining({ accountId: "account-b" })],
-    });
+    expect(receipt).toMatchObject({ accountId: "account-a", state: "failed" });
+    await Promise.all(deferred.map(work => work()));
+    expect(spawnedAccounts).toEqual([]);
+    expect(readClaudeAccountDecisions().filter(row => row.work.kind === "launch" && row.work.title === "Continue on available account")).toMatchObject([{ accountId: "account-a", problem: "login", state: "requested",
+      work: { kind: "launch", title: "Continue on available account", requesterConversationId: null } }]);
   } finally {
     if (previous.transport === undefined) delete process.env.LLV_SPAWN_TRANSPORT;
     else process.env.LLV_SPAWN_TRANSPORT = previous.transport;
@@ -1950,7 +1936,7 @@ test("a pinned spawn still refuses when no account is admissible", async () => w
   });
 }));
 
-test("a legacy resolver mismatch also degrades the pin to a durable fallback", async () => {
+test("a legacy resolver mismatch refuses a named Claude pin and replays the refusal", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "unusable-account-pin-"));
   const store = registry();
   const previous = {
@@ -2006,17 +1992,15 @@ test("a legacy resolver mismatch also degrades the pin to a durable fallback", a
       }),
     }), dependencies);
 
+    // Operator decision, 2026-12-19: a named Claude account is never swapped for another.
     const response = await post();
-    const responseBody = await response.json();
-    expect(response.status).toBe(202);
-    expect(responseBody).toMatchObject({
-      state: "starting",
-      initialMessage: "pending",
-      retrySafe: false,
-    });
+    const responseBody = await response.json() as { launchId: string; error?: string };
+    expect(response.status).toBe(200);
+    expect(responseBody).toMatchObject({ launched: false, retrySafe: true });
+    expect(responseBody.error).toContain("never starts it on another Claude account");
     const replay = await post();
-    expect(replay.status).toBe(202);
-    expect(await replay.json()).toMatchObject({ launchId: responseBody.launchId, state: "starting" });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ launchId: responseBody.launchId, launched: false });
 
     const parent = store.ensureConversation("claude", path.join(cwd, "parent.jsonl"), "parent-account");
     const conflicts = [
@@ -2033,22 +2017,9 @@ test("a legacy resolver mismatch also degrades the pin to a durable fallback", a
     }
 
     const receipt = store.spawnReceiptForClientAttempt("unusable_pin_20260731");
-    expect(receipt).toMatchObject({
-      accountId: "unusable-pin",
-      accountPin: true,
-      requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-      state: "starting",
-      error: null,
-      launchProfile: { title: "Launched on another account — pin unavailable" },
-    });
-    const card = projectLaunchConversations([], store.snapshot(), Date.now()).cards[0]?.spawn;
-    expect(card).toMatchObject({
-      accountId: "unusable-pin",
-      accountPin: true,
-      state: "starting",
-      retrySafe: false,
-      error: null,
-    });
+    expect(receipt).toMatchObject({ accountId: "unusable-pin", state: "failed" });
+    // No limit or sign-in evidence names a problem the operator could answer, so no form is raised.
+    expect(readClaudeAccountDecisions().filter(row => row.accountId === "unusable-pin")).toEqual([]);
   } finally {
     if (previous.transport === undefined) delete process.env.LLV_SPAWN_TRANSPORT;
     else process.env.LLV_SPAWN_TRANSPORT = previous.transport;

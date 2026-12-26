@@ -32,6 +32,7 @@ mock.module("@/hooks/useConversationCatalog", () => ({
 }));
 
 const { OverviewBoard } = await import("@/components/OverviewBoard");
+const { readFleet } = await import("@/components/navigation/fleet");
 const { ProjectDashboard } = await import("@/components/ProjectDashboard");
 
 const dom = new Window({ url: "http://localhost/" });
@@ -100,11 +101,12 @@ function overview(): HTMLElement {
   return mount(
     <OverviewBoard
       files={[]}
-      projectCatalog={[]}
+      projectCatalog={[{ project: "atlas", smt: 900, conversations: 1 }]}
       pipelines={[]}
       workflows={[]}
       archivedProjects={new Set()}
       now={1_000}
+      fleet={readFleet([], 1_000, [])}
       onSelectProject={() => {}}
       onOpenSearch={() => { opened += 1; }}
     />,
@@ -136,13 +138,13 @@ function dashboard(): HTMLElement {
 const search = (host: HTMLElement, testId: string) =>
   host.querySelector(`[data-testid="${testId}"]`) as unknown as HTMLElement | null;
 
-test("the overview header carries the search button and names its shortcut", () => {
-  const host = overview();
-  const button = search(host, "overview-search")!;
+test("the desktop Overview has its own search field, and the phone's keeps the button", () => {
+  const desk = overview();
+  expect(desk.querySelectorAll("[data-overview-search]")).toHaveLength(1);
+  expect(search(desk, "overview-search")).toBeNull();
 
-  expect(button).not.toBeNull();
-  expect(button.getAttribute("title")).toBe(en["search.open"]);
-  expect(button.className).toContain("h-7");
+  mobile = true;
+  const button = search(overview(), "overview-search")!;
   flushSync(() => button.click());
   expect(opened).toBe(1);
 });
@@ -165,6 +167,7 @@ test("on a phone both buttons are 44px targets", () => {
 });
 
 test("a shell that offers no search renders no button rather than a dead one", () => {
+  mobile = true;
   const host = mount(
     <OverviewBoard
       files={[]}
@@ -173,6 +176,7 @@ test("a shell that offers no search renders no button rather than a dead one", (
       workflows={[]}
       archivedProjects={new Set()}
       now={1_000}
+      fleet={readFleet([], 1_000, [])}
       onSelectProject={() => {}}
     />,
   );

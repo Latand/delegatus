@@ -12,7 +12,7 @@ setLocale("en");
 const inputs: Record<string, string[]> = { seams: codexHistorySeams(), corpus: codexHistoryCorpus(533) };
 const digests = oracle.rows.map(row => {
   const lines = inputs[row.name] ??= readFileSync(path.join(import.meta.dir, "../fixtures", row.name), "utf8").trim().split("\n");
-  const snapshot = parser.createFeedSession({ engine: "codex", fmt: "codex", showSvc: row.showSvc, lineFilter: "" }).feed(lines, row.offset, false);
+  const snapshot = parser.createFeedSession({ engine: "codex", fmt: "codex", showSvc: row.showSvc, lineFilter: "" }).feed(lines, row.offset);
   return createHash("sha256").update(JSON.stringify(comparableHistory(snapshot, parser, realHistoryIds(lines)))).digest("hex");
 });
 process.stdout.write(JSON.stringify(digests));

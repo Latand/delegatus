@@ -741,15 +741,15 @@ export function attemptProcessReferencesClear(original: string, current: string,
       if (roots.some(root => value.includes(root))) return true;
       // A cmdline token can be a whole path (including spaces), a flag value
       // or a shell command containing quoted/embedded absolute inputs. Keep
-      // components in kernel order when expanding relative paths from cwd,
-      // which scanProcesses records first in paths.
+      // components in kernel order when expanding relative paths from the
+      // cwd the scan recorded.
       const assignment = /^--?[^=\s]+=([\s\S]*)$/.exec(value)?.[1];
       const candidates = [value, ...(assignment === undefined ? [] : [assignment]),
         ...[...value.matchAll(/["'](\/[^"']+)["']|\/(?:[^\s\x00'"`=;|&<>])+/g)].map(match => match[1] ?? match[0])];
       return candidates.some(candidate => {
         if (path.isAbsolute(candidate)) return processPathWithinLimits(candidate) && referenced(candidate);
         // A process that refuses inspection has no working directory to read.
-        const cwd = process.uninspectable === undefined ? process.paths[0] : undefined;
+        const cwd = process.uninspectable === undefined ? process.cwd : undefined;
         return !!cwd && candidate.length > 0 && !candidate.startsWith("-")
           && (!/\s/.test(candidate) || candidate === assignment)
           && processPathWithinLimits(cwd + path.sep + candidate)
@@ -758,13 +758,17 @@ export function attemptProcessReferencesClear(original: string, current: string,
     }));
 }
 /** The working directory of every live process in the scan, and the processes
- * holding each, which tell whether a directory's holders have all exited. */
+ * holding each, which tell whether a directory's holders have all exited.
+ * Only the cwd the scan recorded counts. A row without one names no cwd: the
+ * disk cleaner adds rows from the release observer that carry only the paths
+ * under its root, so the first of their paths can be an open log or database,
+ * and reading that as a cwd refused every root of the pass. */
 function processWorkingDirectories(scan: ProcessScan) {
   const cwds: string[] = [];
   const holders = new Map<string, (number | null)[]>();
   for (const process of scan.processes) {
     checkAttemptTempDeadline();
-    const cwd = process.uninspectable === undefined ? process.paths[0] : undefined;
+    const cwd = process.uninspectable === undefined ? process.cwd : undefined;
     if (!cwd?.startsWith(path.sep)) continue;
     cwds.push(cwd);
     holders.set(cwd, [...holders.get(cwd) ?? [], process.namespace ? process.pid : null]);

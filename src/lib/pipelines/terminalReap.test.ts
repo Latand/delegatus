@@ -709,6 +709,18 @@ test("finished attempts are swept as the pipeline advances and later rounds reop
   h.active.set("conversation_running", false);
   savePipelines([parked]);
 
+  // A decision still belongs to the current attempt even while its host is idle.
+  await tickPipelines([], h.ports);
+  expect(h.stops).toEqual(["implement:1:conversation_finished"]);
+  expect(loadPipelines()[0]!.terminalReap!.settledAttempts).toEqual(["implement:1"]);
+
+  const resolved = loadPipelines()[0]!;
+  const finished = resolved.runs[0]!.attempts[1]!;
+  finished.state = "passed";
+  finished.verdict = { status: "pass" };
+  resolved.cursor = null;
+  resolved.state = "completed";
+  savePipelines([resolved]);
   await tickPipelines([], h.ports);
 
   expect(h.stops).toEqual([
@@ -911,6 +923,9 @@ async function socketScenario(named: string, failure?: SetupFailure, ownership: 
     }
     if (failure === "readiness") throw new Error("injected readiness failure");
     process.kill = ((pid: number, signal?: NodeJS.Signals | number) => {
+      // Signal 0 only asks whether a process exists. The host fence asks it of
+      // this test process, whose own lock ticket would otherwise read as stale.
+      if (signal === 0) return originalKill.call(process, pid, signal);
       signals.push(pid);
       if (pid !== recordedPid && pid !== helperPid) throw new Error("fixture refused a signal to an unrecorded process");
       return originalKill.call(process, pid, signal);

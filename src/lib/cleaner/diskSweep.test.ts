@@ -58,7 +58,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
   delete process.env.LLV_CLEANER;
   const now = Date.UTC(2031, 10, 23), closed = new Date(now - 5 * 3600_000).toISOString();
   const id = createHash("sha256").update("cleaner scratch fixture").digest("hex").slice(0, 36);
-  const scan = { ownNamespace: "fixture", processes: [] as Array<{ pid: number; namespace: string; stamped: boolean; paths: string[] }> };
+  const scan = { ownNamespace: "fixture", processes: [] as Array<{ pid: number; namespace: string; stamped: boolean; cwd?: string; paths: string[] }> };
   let openFd: number | undefined;
   try {
     const repo = path.join(root, "repo");
@@ -71,7 +71,9 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
     }] }];
     const parked = { ...closedLane, ...pipelineIdentity("parked-fixture", closedLane.task, repo),
       id: "parked-fixture", state: "paused", pausedState: "running", closedAt: null } as const;
-    fs.mkdirSync(path.join(parked.worktreeDir!, ".git"), { recursive: true });
+    // Both the terminal producer and an established paused consumer lost their checkouts.
+    expect(fs.existsSync(parked.worktreeDir!)).toBeFalse();
+    expect(fs.existsSync(closedLane.worktreeDir!)).toBeFalse();
     const foreign = { ...closedLane, ...pipelineIdentity("foreign-fixture", closedLane.task, repo),
       id: "foreign-fixture", project: "foreign-project" };
     const alias = { ...closedLane, ...pipelineIdentity("alias-fixture", closedLane.task, repo),
@@ -98,7 +100,7 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
         if (name === "open-fd") {
           openFd = fs.openSync(file, "r");
           scan.processes.push({ pid: process.pid, namespace: "fixture", stamped: false,
-            paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
+            cwd: repo, paths: [repo, fs.readlinkSync(`/proc/self/fd/${openFd}`)] });
         }
         const lane = lanes[name] ?? closedLane;
         store.register({ directory, pipelineId: lane.id,
@@ -122,6 +124,8 @@ test.skipIf(process.platform !== "linux")("guarded scratch sweep removes only qu
       },
     });
     expect(result.errors, JSON.stringify(result.kept)).toBe(0);
+    // Progress counts the roots this page removed, never a refused attempt.
+    expect(result.removed).toBe(2);
     expect(reboundWhileQuarantined).toBeTrue();
     expect(fs.lstatSync(movingRoot).ino).toBe(inode);
     expect(fs.existsSync(dirs.get("clear")!), JSON.stringify(result.kept)).toBe(false);

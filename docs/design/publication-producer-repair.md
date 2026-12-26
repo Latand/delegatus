@@ -50,7 +50,40 @@ through `commitPipelineStage` and the repository hooks. Changed content requires
 fresh review when the repairing producer differs from the accepting attempt,
 or when the accepting attempt is a reviewer. The review cursor retains its
 original activation and budget metadata; the original approval stays in history.
-A metadata-only rewrite keeps the existing content comparison rule.
+
+A producer that answers in time can have moved the branch itself. Before the
+controller commits anything on top, that head takes the proof a late commit
+takes: it descends from the accepted commit, and this launch's own receipts name
+every commit above it. One rewrite passes: new commit metadata over the
+unchanged accepted tree, on the published or base commit, also with receipts.
+Any other head parks the lane. The reason names it, the branch stays where it
+is, and both that head and the accepted commit get a ref. The proof runs again
+on the settled head, so a restart with a saved commit intent adopts only the
+controller's own commit or another commit with a receipt. The controller's
+commit is the one directly on the saved head with a `Stage-Settlement` line;
+its subject proves nothing, because a repository hook may rewrite it.
+
+The pass retires the producer's Git commit binding. Sending a read-write
+producer its repair message reopens that binding (`reopenStageGitGuard`), only
+while the worktree still names the same launch, and settling the repair retires
+it again. A controller that starts in between leaves it open. When the binding
+cannot be reopened, the message asks for uncommitted work inside the window.
+
+A clean commit the producer made on the refused head outlives the
+twenty-minute window, a repair message recorded as failed, and a producer that
+died with no review stage after it. `settleTimedPublicationRepairCommit`
+requires the launch's own creation receipt for every commit above the refused
+head, the lane branch and a clean checkout. It writes
+`refs/delegatus/publication-repairs/<pipeline>/<commit>`, then records the
+commit as `publicationRepair.retainedHead`. A producer still waiting for a
+check slot keeps the checkout; a later clean commit gets its own ref and
+replaces the recorded one. Publication starts once the producer has released
+the checkout, and `retry-stage` resumes a repair that already holds a commit
+instead of starting another producer. A producer that is still working past the
+window with uncommitted changes is judged when it stops. A dirty checkout, a
+commit without a receipt or one that does not descend from the refused head is
+refused, and the reason names the commit. Rolling the branch back writes the
+same kind of ref first. Releases without `retainedHead` read and keep the field.
 
 An explicit refusal first records its reason, then restores the clean branch
 and head proved before delivery. Cleanup snapshots the index and working tree
@@ -104,6 +137,28 @@ counters remain unchanged, including through takeover and restart. The controlle
 reserves a replacement only through its current ownership checks and admission
 fence. Supersession after a remote write begins retains the existing uncertain
 publication recovery.
+
+## What the next attempt is told
+
+A refusal is redacted whole, then `src/lib/pipelines/publicationRefusal.ts`
+takes the comparator's NEW and FLAKY entries out of it before anything is
+clipped. The lane record keeps at most 4,000 characters: the hook phases, every
+such failure's name, their first diagnostics, then what else fits.
+PRE-EXISTING entries go first. A line that only looks like Git or test-runner
+output never ends a NEW or FLAKY entry, because diagnostics quote such lines. When the names alone exceed the bound, the record
+says how many are missing and names the file that holds them.
+
+That file is `pipelines/<lane>/publication-refusal-<operation>.md` in the state
+directory. Its first line names the operation and the accepted head, and a
+reader that expects another operation or head ignores it. A lane keeps its last
+eight. The repair turn, the fresh producer, `retry-stage` and an answered
+publication park all read the newest settled refusal through
+`publicationRefusalHandoff`. An attempt's input holds a refusal between two marks
+that carry the digest of its text. The next request replaces that block and
+keeps what was appended after it, such as an operator's answer. The recorded
+decision keeps the bounded question. Text too long for one message
+goes through the protected worktree file that oversized previous output uses.
+`publicationRefusal.test.ts` and `publicationRefusalHandoff.test.ts` cover this.
 
 The regression cases in `stagePublicationRepair.test.ts` cover dirty refusals,
 restart during cleanup, concurrent changes, superseded admission and takeover.

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { statePath } from "@/lib/configDir";
@@ -9,6 +10,44 @@ import { FORGE_PUSH_BASE, parseRepository } from "../../../bin/forge-app-token.m
 
 export function stageGitReceiptDirectory(launchId: string): string {
   return statePath("pipeline-git-attempts", crypto.createHash("sha256").update(launchId).digest("hex"));
+}
+
+/** Where the work sends its commits: a remote name or URL, null when it
+ * publishes nothing, undefined when the caller cannot tell. */
+export type CommitDestination = string | null | undefined;
+
+const DESTINATION_FILE = "commit-destination";
+
+/** The lane's destination, recorded at launch beside the attempt's receipts so
+ * a runtime host in another process, or after a restart, reads the same one.
+ * An unreadable record is unknown, which counts every remote. */
+export async function stageCommitDestination(receipt: string): Promise<CommitDestination> {
+  try {
+    const { destination } = JSON.parse(await fs.readFile(path.join(receipt, DESTINATION_FILE), "utf8"));
+    return destination === null || typeof destination === "string" ? destination : undefined;
+  } catch { return undefined; }
+}
+
+/** One merge batch whose gate passed inside this attempt: the branch it may be
+ * pushed to, the main it was built on and its members in commit order. */
+export type StageBatchGate = { branch: string; main: string; tip: string; members: { number: number; head: string }[] };
+
+const stageBatchGateFile = (directory: string, tip: string) => path.join(directory, "batches", tip);
+
+/** Written by scripts/merge-batch.ts when a gate passes, or when that same
+ * membership is rebuilt on a newer main. The pre-push guard below reads it and
+ * recomputes the batch from the remote; the receipt alone admits nothing. */
+export function recordStageBatchGate(directory: string, batch: StageBatchGate): void {
+  const file = stageBatchGateFile(directory, batch.tip);
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const pending = `${file}.${crypto.randomUUID()}`;
+  writeFileSync(pending, [`branch ${batch.branch}`, `main ${batch.main}`,
+    ...batch.members.map(({ number, head }) => `member ${number} ${head}`)].join("\n") + "\n", { flag: "wx", mode: 0o600 });
+  renameSync(pending, file);
+}
+
+export function stageBatchGateRecorded(directory: string, tip: string): boolean {
+  return existsSync(stageBatchGateFile(directory, tip));
 }
 
 // Already installed hooks read this backpointer. Keep it present and make
@@ -33,6 +72,30 @@ export async function retireStageGitGuard(launchId: string | null | undefined): 
     await fs.writeFile(pending, RETIRED_STAGE_OWNER, { flag: "wx", mode: 0o600 });
     await fs.rename(pending, owner);
   } finally { await fs.rm(pending, { force: true }); }
+}
+
+/** A publication repair asks a finished producer for one more turn. Its receipt
+ * takes commits again until that repair settles, and only while the worktree
+ * still names this launch: a later attempt's binding is never taken back.
+ * False means a commit by this launch would be refused or leave no receipt. */
+export async function reopenStageGitGuard(launchId: string, worktree: string, exec: ExecPort): Promise<boolean> {
+  const directory = stageGitReceiptDirectory(launchId);
+  let start: { launchId?: string; worktree?: string };
+  try { start = JSON.parse(await fs.readFile(path.join(directory, "start.json"), "utf8")); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
+  if (start.launchId !== launchId || start.worktree !== worktree
+    || gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) return false;
+  const ownerFile = path.join(gitDirectory.stdout.trim(), "delegatus-stage-owner");
+  try { if (await fs.readFile(ownerFile, "utf8") !== directory) return false; }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return false; throw error; }
+  if (!await stageGitGuardIsRetired(launchId)) return true;
+  const pending = path.join(directory, `owner-reopening-${crypto.randomUUID()}`);
+  try {
+    await fs.writeFile(pending, ownerFile, { flag: "wx", mode: 0o600 });
+    await fs.rename(pending, path.join(directory, "owner"));
+  } finally { await fs.rm(pending, { force: true }); }
+  return true;
 }
 
 export async function stageGitGuardIsRetired(launchId: string): Promise<boolean> {
@@ -60,7 +123,7 @@ export async function restoreStageGitGuard(launchId: string | null | undefined, 
   return { LLV_STAGE_GIT_RECEIPT: directory, LLV_STAGE_GIT_WORKTREE: worktree };
 }
 
-export async function prepareStageGitGuard(launchId: string, worktree: string, exec: ExecPort, now: string, assertActivation: () => void | Promise<void>, releasePolicy: ReleaseTagPolicy | null = null): Promise<Record<string, string>> {
+export async function prepareStageGitGuard(launchId: string, worktree: string, exec: ExecPort, now: string, assertActivation: () => void | Promise<void>, releasePolicy: ReleaseTagPolicy | null = null, destination?: CommitDestination): Promise<Record<string, string>> {
   const directory = stageGitReceiptDirectory(launchId);
   const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
   if (gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) throw new Error("stage Git guard cannot read the worktree Git directory");
@@ -105,6 +168,7 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
   }
   // Plain files let the native hooks run without starting another interpreter.
   await fs.writeFile(path.join(directory, "base"), start.head, { mode: 0o600 });
+  await fs.writeFile(path.join(directory, DESTINATION_FILE), JSON.stringify({ destination }), { mode: 0o600 });
   if (start.releaseTag) {
     const binding = start.releaseTag;
     await fs.writeFile(path.join(directory, "release-mode"), "refused" in binding ? binding.refused : "", { mode: 0o600 });
@@ -195,6 +259,70 @@ stage_refuse() {
   cat "$receipt/refused" >&2
   exit 1
 }
+# The branch, main and members come from the gate receipt. Everything a remote
+# or an object can answer is recomputed here: main and every PR head are read
+# from origin, and each commit must hold the exact tree Git produces by merging
+# that PR head into its parent. The receipt is still a file of the same user,
+# so "the gate passed" is attested by it and proved by the hosted checks.
+stage_batch_refuse() {
+  printf '%s\\n' "stage push refused: commit $new is not a gated merge batch of this attempt: $1" > "$receipt/refused"
+  cat "$receipt/refused" >&2
+  exit 1
+}
+# The remote moved or could not be read. That proves nothing against the batch,
+# so the push stops without marking the attempt refused.
+stage_batch_retry() {
+  echo "stage batch push stopped: $1; run land again to rebuild and retry" >&2
+  exit 1
+}
+stage_batch_check() {
+  batch_file=$receipt/batches/$new
+  [ "$1" = "$lane_url" ] || stage_batch_refuse 'the destination is not the lane repository'
+  [ -f "$batch_file" ] || stage_batch_refuse 'no passing gate receipt for this tip; build it with scripts/merge-batch.ts in this stage, pass gate --local, then land'
+  batch_branch=$(sed -n 's/^branch //p' "$batch_file")
+  batch_main=$(sed -n 's/^main //p' "$batch_file")
+  batch_members=$(sed -n 's/^member //p' "$batch_file")
+  [ "$remote_ref" = "refs/heads/$batch_branch" ] || stage_batch_refuse 'its gate receipt names another branch'
+  printf '%s\\n' "$batch_branch" | grep -Eqx 'merge-batch/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}' || stage_batch_refuse 'the branch is not merge-batch/<uuid>'
+  printf '%s\\n' "$batch_main" | grep -Eqx '[0-9a-f]{40}' || stage_batch_refuse 'its gate receipt is malformed'
+  if [ -z "$batch_members" ] || printf '%s\\n' "$batch_members" | grep -Evqx '[1-9][0-9]* [0-9a-f]{40}'; then stage_batch_refuse 'its gate receipt is malformed'; fi
+  set -- refs/heads/main
+  for number in $(printf '%s\\n' "$batch_members" | cut -d' ' -f1); do set -- "$@" "refs/pull/$number/head"; done
+  # A transport can read stdin, which here still holds the other pushed refs.
+  batch_remote=$(lane_git ls-remote --refs origin "$@" </dev/null) || stage_batch_retry 'origin cannot be read'
+  printf '%s\\n' "$batch_remote" | grep -qxF "$(printf '%s\\t%s' "$batch_main" refs/heads/main)" || stage_batch_retry 'main moved after this tip was built'
+  set -- $(git --no-replace-objects rev-list --topo-order --reverse "$batch_main..$new")
+  batch_parent=$batch_main
+  while read -r number head; do
+    printf '%s\\n' "$batch_remote" | grep -qxF "$(printf '%s\\t%s' "$head" "refs/pull/$number/head")" || stage_batch_retry "the head of #$number moved"
+    [ "$#" -gt 0 ] || stage_batch_refuse "it has no commit for #$number"
+    made=$1
+    shift
+    [ "$(git --no-replace-objects rev-list --parents -n 1 "$made")" = "$made $batch_parent" ] || stage_batch_refuse 'it is not one commit per member on top of main'
+    [ -f "$receipt/commits/$made" ] || stage_batch_refuse "commit $made was not created in this attempt"
+    squashed=$(git --no-replace-objects merge-tree --write-tree --name-only --no-messages "$batch_parent" "$head") || stage_batch_refuse "#$number does not merge cleanly at $made"
+    [ "$squashed" = "$(git --no-replace-objects rev-parse "$made^{tree}")" ] || stage_batch_refuse "commit $made differs from the reviewed head of #$number"
+    batch_parent=$made
+  done <<EOF
+$batch_members
+EOF
+  [ "$#" = 0 ] && [ "$batch_parent" = "$new" ] || stage_batch_refuse 'it carries commits outside its members'
+}
+# The same mailboxes the controller's own publication admits, read in one pass
+# over every commit of $1 that the remaining arguments do not already reach.
+stage_public_mailboxes() {
+  tip=$1
+  shift
+  newly=$(git --no-replace-objects log --no-use-mailmap --no-show-signature --format='%P%x09%ae%x09%ce%x09%an%x09%cn' "$tip" --not --ignore-missing "$@" --) || return 1
+  [ -n "$newly" ] || return 0
+  printf '%s\\n' "$newly" | LC_ALL=C awk -F '\\t' '
+    function admitted(mailbox, merged) {
+      if (mailbox == ("noreply" "@" "github.com")) return merged
+      return mailbox ~ /^[^@ "<>]+@users[.]noreply[.]github[.]com$/ || mailbox ~ /^(noreply|no-reply)@([a-z0-9-]+[.])+[a-z0-9-]+$/
+    }
+    !admitted(tolower($2), 0) || !admitted(tolower($3), $1 ~ / /) || tolower($4 " " $5) ~ /[^ ]@[a-z0-9-]+[.][a-z0-9]/ { unsafe = 1 }
+    END { exit unsafe }'
+}
 stage_tag_refuse() {
   printf '%s\\n' "stage tag push refused: $1" > "$receipt/refused"
   cat "$receipt/refused" >&2
@@ -208,6 +336,9 @@ stage_binding_retired() {
   [ "$(cat "$receipt/owner" 2>/dev/null)" = '${RETIRED_STAGE_OWNER}' ]
 }
 stage_owner_check() {
+  # The history guard proved this directory is not a repository yet, so it
+  # cannot be the lane this stage owns.
+  [ -z "\${unfinished_git_dir:-}" ] || return 0
   # Only lane mutations need the fence. Fetches and unrelated fixture repos
   # retain their repository hooks and ordinary argv/stdin.
   if [ "$hook" = pre-push ] || { [ "$hook" = reference-transaction ] && [ "\${1:-}" = prepared ] && printf '%s\\n' "$input" | grep -Eq ' (HEAD|refs/heads/[^ ]+)$'; }; then
@@ -416,19 +547,34 @@ if [ "$hook" = pre-push ]; then
       active_owner_email="\${active_owner_account}@\${active_owner_domain}"
       [ "$active_owner_email" = "$expected_author_email" ] || stage_refuse 'installation owner account changed after stage launch'
       [ "$expected_committer_email" = "$active_owner_email" ] || stage_refuse 'installation owner committer identity changed after stage launch'
-      case "$old" in *[!0]*) introduced=$(git rev-list "$new" --not "$old" "$base") || stage_refuse ;;
-        *) introduced=$(git rev-list "$new" --not "$base") || stage_refuse ;; esac
+      # Git supplies the actual push URL in $2. A tracking ref can belong
+      # to a different fetch URL. Refuse a second rewrite on the read path.
+      resolved=$(git ls-remote --get-url -- "$2" 2>/dev/null) || stage_refuse
+      [ "$resolved" = "$2" ] || stage_refuse 'push destination could not be verified'
+      heads=$(git ls-remote --heads -- "$2" 2>/dev/null </dev/null) || stage_refuse 'push destination history unavailable'
+      tips=$(printf '%s\\n' "$heads" | awk 'NF {
+        if (length($1) != 40 || $1 ~ /[^0-9a-f]/ || $2 !~ /^refs\\/heads\\//) exit 1
+        print $1
+      }') || stage_refuse
+      case "$old" in *[!0]*) tips="$old $tips" ;; esac
+      # Ignore unfetched remote tips only. They prove no local ancestry.
+      introduced=$(git --no-replace-objects rev-list "$new" --not "$base" --ignore-missing $tips --) || stage_refuse
       for made in $introduced; do
-        # A stage may merge current origin history after launch. Its commits
-        # remain subject to the imported-history receipt check below, but their
-        # authorship is not owned by this stage.
-        published=$(git for-each-ref --contains="$made" --count=1 --format='%(refname)' refs/remotes/origin/) || stage_refuse "$made"
-        [ -z "$published" ] || continue
-        [ "$(git show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
+        [ "$(git --no-replace-objects show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
 $expected_committer_email" ] || stage_refuse 'unpublished commit identity must match the installation owner noreply address'
       done
+      # The attempt's base covers commits of earlier stages, which may carry the
+      # Git settings' mailbox from before the account was connected. Whatever
+      # this push newly publishes must hold a noreply address.
+      stage_public_mailboxes "$new" $tips || stage_refuse 'unpublished commit identity must be a noreply address'
     fi
-    if [ "$new" != "$lane_head" ]; then
+    batch_ref=false
+    case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac
+    if [ "$batch_ref" = true ]; then
+      stage_batch_check "$2"
+    elif [ -f "$receipt/batches/$new" ]; then
+      stage_batch_refuse 'a batch tip may be pushed only to its own merge-batch branch'
+    elif [ "$new" != "$lane_head" ]; then
       git merge-base --is-ancestor "$base" "$new" || stage_refuse
       commits=$(git rev-list "$base..$new") || stage_refuse
       count=0
