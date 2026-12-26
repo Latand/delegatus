@@ -13,6 +13,7 @@ import {
   runtimeEventsAfter,
   releaseHostEventWindow,
   HostEventWindow,
+  HostEventSync,
   HOST_EVENT_WINDOW_BYTES,
   hostEventWindowByteLimit,
   type RuntimeEventSubscriber,
@@ -51,6 +52,20 @@ async function take(iterator: AsyncIterator<RuntimeEvent>, count: number): Promi
   }
   return seqs;
 }
+
+test("returning a replay reader releases its seat during an outstanding sync", async () => {
+  const host = source(1);
+  const batch = Promise.withResolvers<void>();
+  const sync = new HostEventSync(() => batch.promise, error => { throw error; });
+  sync.appended();
+  const stream = attachRuntimeEvents(0, { ...host.events, sync })[Symbol.asyncIterator]();
+  const read = stream.next();
+  try {
+    expect((await stream.return!()).done).toBe(true);
+    expect((await read).done).toBe(true);
+    expect(host.subscribers.size).toBe(0);
+  } finally { batch.resolve(); }
+});
 
 test("the in-memory window stays bounded however many events a host emits", () => {
   const host = source(HOST_EVENT_WINDOW * 5);

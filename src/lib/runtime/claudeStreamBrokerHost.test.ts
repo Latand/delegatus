@@ -2165,15 +2165,17 @@ describe("ClaudeStreamBrokerHost", () => {
     const append = events.append.bind(events);
     const write = fs.writeSync.bind(fs);
     const refused = mode === "write failure" || mode === "sync failure";
-    const sync = fs.fsyncSync.bind(fs);
+    await events.pendingSync(sessionId);
+    const sync = fs.fsync.bind(fs);
     let refuseSync: number | undefined;
-    const syncs = spyOn(fs, "fsyncSync").mockImplementation(fd => {
+    const syncs = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
       if (fd === refuseSync) {
         refuseSync = undefined;
-        throw new Error("fixture sync refused");
+        queueMicrotask(() => done(new Error("fixture sync refused")));
+        return;
       }
-      sync(fd);
-    });
+      sync(fd, done);
+    }) as typeof fs.fsync);
     const writes = spyOn(fs, "writeSync").mockImplementation(((...args: unknown[]) => {
       if (refused && String(args[1]).includes('"task_id":"second"')) {
         if (mode === "write failure") throw new Error("fixture write refused");

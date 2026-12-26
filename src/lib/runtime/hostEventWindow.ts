@@ -1,5 +1,5 @@
 import type { RuntimeEventStore } from "./eventStore";
-import { RuntimeReplayGapError, type RuntimeEvent } from "./engineHost";
+import { RuntimeReplayGapError, type HostState, type RuntimeEvent } from "./engineHost";
 
 /**
  * How many of its newest events an engine host keeps in memory. Every event
@@ -258,8 +258,60 @@ export interface RuntimeEventSubscriber {
   closed: boolean;
 }
 
+/** Protocol handlers keep reducing incoming frames synchronously. Capture
+ * the exact prefix owed at each publication, so later traffic cannot starve
+ * an earlier receipt. A failed writer never publishes another checkpoint. */
+export class HostEventSync {
+  private latest?: Promise<void>;
+  private failed = false;
+
+  constructor(private readonly pending: (seq?: number) => Promise<void> | undefined,
+    private readonly fail: (error: Error) => void) {}
+
+  appended(): void {
+    const sync = this.pending();
+    if (!sync || this.latest === sync || this.failed) return;
+    this.latest = sync;
+    void sync.then(() => {
+      if (this.latest === sync && !this.failed) this.latest = undefined;
+    }, error => {
+      if (this.failed) return;
+      this.failed = true;
+      this.latest = sync;
+      this.fail(new Error("runtime event ledger failed: " + (error instanceof Error ? error.message : String(error)), { cause: error }));
+    });
+  }
+
+  get waiting(): boolean { return !!this.latest; }
+
+  through(seq?: number): Promise<void> | undefined {
+    return this.failed ? this.latest : this.pending(seq);
+  }
+
+  async acknowledge<T>(value: T): Promise<T> {
+    const sync = this.through();
+    if (sync) await sync;
+    return value;
+  }
+
+  publishState(listeners: Set<(state: HostState) => void>, state: HostState, initial?: (state: HostState) => void): void {
+    if (!listeners.size || this.failed) return;
+    const sync = this.through(state.eventCursor);
+    if (!sync) {
+      if (initial) initial(state);
+      else for (const listener of listeners) listener(state);
+      return;
+    }
+    const captured = initial ? [initial] : [...listeners];
+    void sync.then(() => {
+      for (const listener of captured) if (listeners.has(listener)) listener(state);
+    }, () => { /* appended owns the failure */ });
+  }
+}
+
 /** What `attach` reads from its host. */
 export interface RuntimeEventSource {
+  sync?: HostEventSync;
   window(): readonly RuntimeEvent[];
   ledger(): readonly RuntimeEvent[];
   readonly subscribers: Set<RuntimeEventSubscriber>;
@@ -333,6 +385,15 @@ export function attachRuntimeEvents(afterSeq: number, source: RuntimeEventSource
         const event = subscriber.queue.shift();
         if (event) {
           if (event.seq > subscriber.afterSeq) {
+            const sync = source.sync?.through(event.seq);
+            if (sync) {
+              // Cancellation releases this read even when the kernel stalls.
+              // Use a fresh cancellation promise per wait to avoid retaining
+              // every completed race for the life of a stream.
+              const cancelSync = new Promise<void>(resolve => { cancelRead = resolve; });
+              await Promise.race([sync, cancelSync]);
+              if (cancelled) return;
+            }
             subscriber.afterSeq = event.seq;
             yield event;
           }

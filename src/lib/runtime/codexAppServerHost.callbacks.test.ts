@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { AgentRegistry } from "@/lib/agent/registry";
 import { procBackend } from "@/lib/proc";
 import { captureProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
@@ -159,6 +159,7 @@ describe("durable Codex callbacks", () => {
       const first = host.answer(id, response);
       const second = host.answer(id, response);
       await expect(host.answer(id, { decision: "decline" })).rejects.toThrow("different answer");
+      await store.pendingSync("durable-identity");
       const persisted = new FileRuntimeEventStore(metadataState).load("durable-identity").findLast(event => event.kind === "attention");
       expect(persisted).toMatchObject({ codexReceipt: { identity: { requestId: 17, threadId: "durable-identity", turnId: "turn-1", itemId: "item-17", approvalId: "approval-one", method }, dispatch: { digest: expect.any(String) } } });
       server.request(17, method, { approvalId: "approval-one", availableDecisions: ["accept", "decline"] });
@@ -278,6 +279,40 @@ describe("durable Codex callbacks", () => {
       expect(server.requests.filter(message => message.id === "bad")).toEqual([]);
       expect(rows(store, "bad-ingress").at(-1)?.codexReceipt?.protocolError).toContain("server-params");
     } finally { await host.release(); }
+  });
+
+  test.each(["failed sync", "lost owner", "server resolution"])("dispatch does not write after %s during sync", async reason => {
+    const thread = "pending-dispatch";
+    const server = new FakeAppServer(thread);
+    const store = new FileRuntimeEventStore(metadataState);
+    const host = await CodexAppServerHost.start({ cwd: "/repo", eventStore: store, spawnProcess: fakeSpawn(server) });
+    let owned = true;
+    host.setWriterFence(() => owned);
+    server.request("held", method, {});
+    const id = (await host.health()).pendingAttention[0]!;
+    const sync = fs.fsync.bind(fs);
+    let finish!: (error: Error | null) => void;
+    const held = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+      if (fs.fstatSync(fd).ino !== fs.statSync(store.ledgerPath(thread)).ino) return sync(fd, done);
+      finish = done;
+    }) as typeof fs.fsync);
+    try {
+      const answering = host.answer(id, response);
+      held.mockRestore();
+      expect(server.requests.some(row => row.id === "held")).toBe(false);
+      if (reason === "lost owner") owned = false;
+      if (reason === "server resolution") server.notify("serverRequest/resolved", { threadId: thread, requestId: "held" });
+      finish(reason === "failed sync" ? new Error("sync refused") : null);
+      await expect(answering).rejects.toThrow(reason === "failed sync" ? /sync refused/ :
+        reason === "lost owner" ? /current owner/ : /resolved before dispatch/);
+      expect(server.requests.some(row => row.id === "held")).toBe(false);
+      if (reason === "failed sync") await expect(host.health()).rejects.toThrow("sync refused");
+    } finally {
+      held.mockRestore();
+      owned = true;
+      if (reason === "failed sync") await expect(host.release()).rejects.toThrow("sync refused");
+      else await host.release();
+    }
   });
 
   test("a failed dispatch journal write prevents stdin delivery", async () => {

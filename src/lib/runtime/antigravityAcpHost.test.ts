@@ -6,11 +6,12 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcessWithoutNullStreams, SpawnOptionsWithoutStdio } from "node:child_process";
 
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 
 import { antigravityModelCatalog } from "@/lib/agent/antigravityModels";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import {
+  readAntigravityConfirmedDelivery,
   antigravityChildEnv,
   antigravityLaunchArgs,
   antigravityMcpServers,
@@ -22,7 +23,7 @@ import {
 } from "./antigravityAcpHost";
 import { readAntigravityAuthState } from "@/lib/accounts/antigravity";
 import type { DeliveryReceipt } from "./engineHost";
-import { FileRuntimeEventStore } from "./eventStore";
+import { FileRuntimeEventStore, reconcileRuntimeEventCursor } from "./eventStore";
 import { materializeStructuredHostAccess } from "./structuredSpawn";
 
 interface ScriptedAcpServer {
@@ -757,6 +758,102 @@ describe("AntigravityAcpHost", () => {
     const movedContent = fs.readFileSync(movedPath, "utf8");
     expect(movedContent).toContain("\"user.message\"");
     expect(movedContent).toContain("\"session.shutdown\"");
+  });
+
+  it("keeps dispatch, delivery, turn end and release behind their synced prefix across power loss", async () => {
+    const sessionId = "power-cut";
+    const store = new FileRuntimeEventStore(path.join(root, "events"));
+    const fake = makeFakeAcpChild((message, api) => {
+      if (message.method === "session/prompt") return;
+      api.sendToHost({ jsonrpc: "2.0", id: message.id, result: message.method === "initialize"
+        ? { protocolVersion: 1 } : { sessionId } });
+    });
+    const host = await AntigravityAcpHost.start({
+      cwd, antigravityHome, eventStore: store, allowAll: true, viewerMcpServer: null,
+      spawnProcess: () => fake.child, shutdownGraceMs: 50, processIdentity: () => "fixture-start",
+      signalProcess: (() => { fake.closeChild(); return true; }) as typeof process.kill,
+    });
+    const pathOnDisk = store.ledgerPath(sessionId);
+    let durable = fs.readFileSync(pathOnDisk);
+    const calls: (() => void)[] = [];
+    let onSync: (() => void) | undefined;
+    const sync = fs.fsync.bind(fs);
+    const hold = spyOn(fs, "fsync").mockImplementation(((fd, done) => {
+      if (fs.fstatSync(fd).ino !== fs.statSync(pathOnDisk).ino) return sync(fd, done);
+      const bytes = fs.readFileSync(pathOnDisk);
+      calls.push(() => { durable = bytes; done(null); });
+      onSync?.();
+    }) as typeof fs.fsync);
+    const tick = () => new Promise<void>(resolve => setImmediate(resolve));
+    const states: number[] = [];
+    const stop = host.onStateChange(state => states.push(state.eventCursor));
+    const stream = host.attach(states[0]!)[Symbol.asyncIterator]();
+    const seen: number[] = [];
+    let accepted = false;
+    let released = false;
+    const prompts = () => fake.received.filter(msg => msg.method === "session/prompt");
+    const cut = async () => {
+      const reboot = new FileRuntimeEventStore(root);
+      // Discard the unsynced suffix, leaving the live writer untouched for the next cut.
+      fs.writeFileSync(reboot.ledgerPath(sessionId), durable);
+      const rows = reboot.load(sessionId);
+      const tail = rows.at(-1)!.seq;
+      expect(Math.max(...states, ...seen)).toBeLessThanOrEqual(tail);
+      expect(reconcileRuntimeEventCursor(sessionId, tail, states.at(-1)!, () => {}) + 1).toBe(rows.length + 1);
+      const proof = await readAntigravityConfirmedDelivery(sessionId, "operation", { eventStore: reboot, antigravityHome });
+      if (accepted) expect(proof).toMatchObject({ turnId: expect.any(String) });
+      if (prompts().length) expect(rows.some(e => e.kind === "item" && e.phase === "started")).toBe(true);
+      if (released) expect(rows.at(-1)).toMatchObject({ kind: "session-status", status: "unhosted" });
+      return rows;
+    };
+    const complete = async () => {
+      expect(calls).toHaveLength(1);
+      calls.shift()!();
+      await cut();
+      await tick();
+      return cut();
+    };
+    try {
+      const sending = host.send({ id: "operation", text: "work" });
+      const first = stream.next().then(result => { seen.push(result.value!.seq); });
+      await tick();
+      expect(store.load(sessionId)).toHaveLength(3);
+      expect(prompts()).toHaveLength(0);
+      expect(await cut()).toHaveLength(1);
+      await complete();
+      await first;
+      if (calls.length) await complete();
+      const receipt = await sending;
+      if (receipt.outcome !== "turn-started" || !receipt.observeAcceptance) throw new Error("expected pending receipt");
+      const confirmation = receipt.observeAcceptance().then(result => { accepted = result.outcome === "accepted"; });
+      expect(prompts()).toHaveLength(1);
+      fake.sendToHost({ jsonrpc: "2.0", id: prompts()[0]!.id, result: { stopReason: "end_turn" } });
+      await tick();
+      expect(accepted).toBe(false);
+      expect(await cut()).toHaveLength(3);
+      const projected = stream.next().then(async () => {
+        for (let i = 0; i < 3; i++) seen.push((await stream.next()).value!.seq);
+      });
+      while (calls.length) await complete();
+      await Promise.all([confirmation, projected]);
+      expect(accepted).toBe(true);
+      expect(await cut()).toContainEqual(expect.objectContaining({ kind: "turn-ended", status: "completed" }));
+      await host.send({ id: "operation", text: "work" });
+      expect(prompts()).toHaveLength(1);
+      const finalSync = new Promise<void>(resolve => { onSync = resolve; });
+      const release = host.release().then(() => { released = true; });
+      await Promise.race([finalSync, release]);
+      expect(released).toBe(false);
+      while (calls.length) await complete();
+      await release;
+      await cut();
+    } finally {
+      hold.mockRestore();
+      stop();
+      for (const complete of calls) complete();
+      await stream.return?.();
+      await host.release();
+    }
   });
 
   it("deduplicates accepted delivery ids across adopt() and reports consistent unavailable state on ledger EIO", async () => {

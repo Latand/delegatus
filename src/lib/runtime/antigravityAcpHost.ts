@@ -68,7 +68,7 @@ import {
   type RuntimeEventCursorRecoveryReporter,
   type RuntimeEventStore,
 } from "./eventStore";
-import { attachRuntimeEvents, boundMap, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
+import { attachRuntimeEvents, boundMap, HostEventSync, HostEventWindow, refillBeforeSend, type RuntimeEventSubscriber } from "./hostEventWindow";
 import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin } from "./hostExit";
 import { releaseIdleHostEventWindow } from "./idleHostEventWindow";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
@@ -124,6 +124,7 @@ type PendingRequest = {
   timer: ReturnType<typeof setTimeout> | null;
 };
 type RunningPrompt = {
+  sent: boolean;
   turnId: string;
   entryId: string;
   promptText: string;
@@ -736,8 +737,20 @@ export async function readAntigravityConfirmedDelivery(
   if (!ANTIGRAVITY_SESSION_ID_PATTERN.test(sessionId) || sessionId.includes("..") || !deliveryId) return null;
   const store = options?.eventStore ?? new FileRuntimeEventStore();
   const ledgerFile = typeof store.ledgerPath === "function" ? store.ledgerPath(sessionId) : null;
-  if (ledgerFile) {
-    const stat = statLedgerFingerprint(ledgerFile);
+  // An MCP reader can run outside the writer process. A matching index or
+  // scan proves the content, including bytes still in the page cache.
+  const before = ledgerFile && statLedgerFingerprint(ledgerFile);
+  const confirm = async (record: DeliveryAcceptanceRecord | null | undefined) => {
+    if (record?.state !== "accepted") return null;
+    await store.syncExisting?.(sessionId);
+    if (ledgerFile) {
+      const after = statLedgerFingerprint(ledgerFile);
+      if (!before || !before.exists || !after.exists || !sameLedgerFingerprint(before.fingerprint, after.fingerprint)) return null;
+    }
+    return { turnId: record.turnId, acceptedAt: record.acceptedAt };
+  };
+  if (before) {
+    const stat = before;
     if (!stat.exists && stat.enoent) return null;
     if (stat.exists) {
       const candidateHomes = new Set<string>();
@@ -753,9 +766,7 @@ export async function readAntigravityConfirmedDelivery(
           index = AntigravityDeliveryIndex.open(home, true);
           if (index && index.matchesFingerprint(sessionId, stat.fingerprint)) {
             const rec = index.get(sessionId, deliveryId);
-            return rec?.state === "accepted"
-              ? { turnId: rec.turnId, acceptedAt: rec.acceptedAt }
-              : null;
+            return confirm(rec);
           }
         } catch {
           // Busy DB or unreadable index: fall through to next candidate or canonical JSONL ledger.
@@ -775,9 +786,7 @@ export async function readAntigravityConfirmedDelivery(
       current = reduceDeliveryAcceptanceEvent(current, event, deliveryId);
     }
   }
-  return current?.state === "accepted"
-    ? { turnId: current.turnId, acceptedAt: current.acceptedAt }
-    : null;
+  return confirm(current);
 }
 
 export function antigravityNativeHome(antigravityHome: string): string {
@@ -967,6 +976,13 @@ export class AntigravityAcpHost implements EngineHost {
   private readonly options: AntigravityAcpHostOptions;
   private readonly mcpServersPayload: JsonObject[];
   private readonly eventStore: RuntimeEventStore;
+  private readonly eventSync = new HostEventSync(
+    seq => this.eventStore.pendingSync?.(this.identity.sessionId, seq),
+    error => {
+      this.ledgerFailed = true;
+      this.fail(error);
+    },
+  );
   private readonly turnSilence: TurnSilence;
   private readonly readImage: (ref: StructuredImageRef) => Buffer;
   private readonly requestTimeoutMs: number;
@@ -1202,6 +1218,8 @@ export class AntigravityAcpHost implements EngineHost {
     const host = new AntigravityAcpHost(child, { ...options, releaseCleanup }, mcpServersPayload);
     try {
       await host.handshake(resumeSessionId);
+      await host.eventSync.through();
+      options.assertCurrent?.();
       return host;
     } catch (error) {
       try {
@@ -1627,6 +1645,7 @@ export class AntigravityAcpHost implements EngineHost {
     return attachRuntimeEvents(afterSeq, {
       window: () => this.events,
       ledger: () => this.eventStore.load(this.identity.sessionId),
+      sync: this.eventSync,
       subscribers: this.subscribers,
     }, () => this.refillEventWindow());
   }
@@ -1650,7 +1669,7 @@ export class AntigravityAcpHost implements EngineHost {
       }
       const mutationBefore = this.deliveryMutationSeq;
       const already = this.sentEntries.get(normalized.id);
-      if (already) return { outcome: "turn-started", turnId: already };
+      if (already) return this.eventSync.acknowledge({ outcome: "turn-started", turnId: already } as const);
       const cached = this.deliveryAcceptance.get(normalized.id);
       if (cached) {
         priorAcceptance = cached;
@@ -1673,7 +1692,7 @@ export class AntigravityAcpHost implements EngineHost {
     if (priorAcceptance?.state === "accepted") {
       const restoredTurnId = priorAcceptance.turnId || `restored:${normalized.id}`;
       this.recordSentEntry(normalized.id, restoredTurnId);
-      return { outcome: "turn-started", turnId: restoredTurnId };
+      return this.eventSync.acknowledge({ outcome: "turn-started", turnId: restoredTurnId } as const);
     }
     if (priorAcceptance?.state === "pending") {
       const inFlight = this.running?.entryId === normalized.id
@@ -1681,6 +1700,7 @@ export class AntigravityAcpHost implements EngineHost {
         : this.outstandingPrompt?.entryId === normalized.id
           ? this.outstandingPrompt
           : null;
+      await this.eventSync.through();
       return {
         outcome: "turn-started",
         turnId: priorAcceptance.turnId,
@@ -1718,6 +1738,7 @@ export class AntigravityAcpHost implements EngineHost {
     let resolveConfirmationRaw!: (result: DeliveryAcceptanceObservation) => void;
     const confirmation = new Promise<DeliveryAcceptanceObservation>((resolve) => { resolveConfirmationRaw = resolve; });
     const running: RunningPrompt = {
+      sent: false,
       turnId,
       entryId: normalized.id,
       promptText: normalized.content.text,
@@ -1729,7 +1750,8 @@ export class AntigravityAcpHost implements EngineHost {
       resolveConfirmation: (result) => {
         if (running.confirmationResult !== null) return;
         running.confirmationResult = result;
-        resolveConfirmationRaw(result);
+        void this.eventSync.acknowledge(result).then(resolveConfirmationRaw, () =>
+          resolveConfirmationRaw({ outcome: "uncertain", reason: "Antigravity delivery ledger sync failed" }));
       },
     };
     this.recordDeliveryAcceptance(normalized.id, { state: "pending", turnId });
@@ -1759,6 +1781,34 @@ export class AntigravityAcpHost implements EngineHost {
       return { outcome: "rejected", reason: "dead-host", refusal: "Antigravity runtime event ledger failed before prompt dispatch" };
     }
 
+    // Reserve this turn through sync. Revalidate the original idle route
+    // and writer immediately before crossing the native dispatch boundary.
+    const sync = this.eventSync.through();
+    try {
+      if (sync) await sync;
+      if (this.unavailable() || this.ledgerFailed || this.running !== running || this.outstandingPrompt !== running) {
+        throw new Error("ACP prompt lost its writer before dispatch");
+      }
+      if (sync) authorizeDispatch?.();
+    } catch (error) {
+      if (this.outstandingPrompt === running) this.outstandingPrompt = null;
+      settle();
+      if (this.running !== running || this.releasing || this.ledgerFailed) throw error;
+      if (this.unavailable()) {
+        this.running = null;
+        running.resolveConfirmation({ outcome: "uncertain", reason: "Antigravity writer changed before dispatch" });
+        throw error;
+      }
+      const reason = "Delivery was refused before prompt dispatch";
+      this.emit({ kind: "item", turnId, phase: "completed",
+        item: { type: "antigravity.delivery_failed", entryId: normalized.id, turnId, reason } });
+      this.recordDeliveryAcceptance(normalized.id, { state: "failed", turnId, reason });
+      running.resolveConfirmation({ outcome: "rejected", reason });
+      this.finishTurn(running, "interrupted");
+      await this.eventSync.through();
+      throw error;
+    }
+    running.sent = true;
     const request = this.request("session/prompt", { sessionId: this.identity.sessionId, prompt }, null);
     void request.then(
       (result) => {
@@ -1903,6 +1953,7 @@ export class AntigravityAcpHost implements EngineHost {
       },
     );
     if (running.confirmationResult?.outcome === "accepted") {
+      await this.eventSync.through();
       return { outcome: "turn-started", turnId };
     }
     return {
@@ -1914,7 +1965,7 @@ export class AntigravityAcpHost implements EngineHost {
 
   async interrupt(turnRef: string): Promise<void> {
     const running = this.running;
-    if (!running || running.turnId !== turnRef) return;
+    if (!running?.sent || running.turnId !== turnRef) return;
     if (this.unavailable()) throw new Error("Antigravity host is unavailable");
     this.cancelledTurns.add(running.turnId);
     this.notify("session/cancel", { sessionId: this.identity.sessionId });
@@ -1940,6 +1991,7 @@ export class AntigravityAcpHost implements EngineHost {
       throw new Error(`Antigravity turn did not stop within ${this.interruptTimeoutMs}ms of session/cancel`);
     }
     this.failedInterrupts.delete(running.turnId);
+    await this.eventSync.through();
   }
 
   async answer(attentionRef: string, value: unknown): Promise<void> {
@@ -1965,13 +2017,16 @@ export class AntigravityAcpHost implements EngineHost {
     this.write({ jsonrpc: "2.0", id: open.rpcId, result: { outcome: { outcome: "selected", optionId: chosen } } });
     this.attentions.delete(attentionRef);
     this.emit({ kind: "attention-resolved", id: attentionRef, resolution: "answered" });
+    await this.eventSync.through();
   }
 
-  async health(): Promise<HostState> { return this.currentState(); }
+  async health(): Promise<HostState> { return this.eventSync.acknowledge(this.currentState()); }
+
+  pendingEventSync(): Promise<void> | undefined { return this.eventSync.through(); }
 
   onStateChange(listener: (state: HostState) => void): () => void {
     this.stateListeners.add(listener);
-    listener(this.currentState());
+    this.eventSync.publishState(this.stateListeners, this.currentState(), listener);
     return () => this.stateListeners.delete(listener);
   }
 
@@ -1991,9 +2046,9 @@ export class AntigravityAcpHost implements EngineHost {
       const lookedUp = await this.lookupDurableDeliveryAcceptance(deliveryId);
       acceptance = this.deliveryAcceptance.get(deliveryId) ?? lookedUp ?? undefined;
     }
-    if (acceptance?.state === "accepted") return { state: "materialized" };
+    if (acceptance?.state === "accepted") return this.eventSync.acknowledge({ state: "materialized" } as const);
     if (acceptance?.state === "unavailable") return { state: "unavailable", reason: acceptance.reason };
-    if (acceptance?.state === "failed") return { state: "failed", reason: acceptance.reason };
+    if (acceptance?.state === "failed") return this.eventSync.acknowledge({ state: "failed", reason: acceptance.reason } as const);
     if (this.dead || this.released) {
       if (acceptance?.state === "pending") {
         return {
@@ -2016,7 +2071,7 @@ export class AntigravityAcpHost implements EngineHost {
 
   async release(): Promise<void> {
     this.turnSilence.stop();
-    if (this.released) return;
+    if (this.released) return this.eventSync.through();
     if (!this.releasePromise) {
       const attempt = this.releaseAndReap();
       this.releasePromise = attempt;
@@ -2024,7 +2079,8 @@ export class AntigravityAcpHost implements EngineHost {
         if (this.releasePromise === attempt) this.releasePromise = null;
       });
     }
-    return this.releasePromise;
+    await this.releasePromise;
+    await this.eventSync.through();
   }
 
   async releaseIfOwned(expected: Readonly<ProcessIdentity>): Promise<boolean> {
@@ -2073,7 +2129,7 @@ export class AntigravityAcpHost implements EngineHost {
     outcome: "completed" | "interrupted" | "error" = "completed",
   ): boolean {
     const running = this.running;
-    if (!running || running.turnId !== turnRef || this.writerFence?.() === false) return false;
+    if (!running?.sent || running.turnId !== turnRef || this.writerFence?.() === false) return false;
     this.finishTurn(running, outcome);
     return this.running !== running;
   }
@@ -2082,16 +2138,20 @@ export class AntigravityAcpHost implements EngineHost {
     return {
       activeTurnRef: this.running?.turnId ?? null,
       pendingAttention: [...this.attentions.keys()],
-      eventCursor: this.cursor,
+      terminalPending: this.eventSync.waiting, eventCursor: this.cursor,
       promptOrdinal: this.agentStateNativePromptAnchor === null ? null : this.confirmedPromptOrdinal,
       startedAt: this.agentStateTurnStartedAt,
     };
   }
 
   agentControlState() {
+    return this.controlState(this.running?.sent ? this.running.turnId : null);
+  }
+
+  private controlState(turnId: string | null) {
     const facts = hostControlFacts(this.identity.sessionId,
       this.dead ? "dead" : this.released ? "unhosted" : "idle",
-      this.running?.turnId ?? null, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
+      turnId, this.attentions.size > 0, this.attentions.size > 0, this.launchFlags);
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
     return { ...facts, transport: pid ? { pid, startIdentity: this.childStartIdentity, endpoint: `stdio:${pid}` } : null };
   }
@@ -2102,7 +2162,7 @@ export class AntigravityAcpHost implements EngineHost {
 
   private currentState(): HostState {
     const pid = this.reaped || this.released ? null : nativeProcessId(this.child) ?? null;
-    const { status, turnId } = this.agentControlState();
+    const { status, turnId } = this.controlState(this.running?.turnId ?? null);
     return {
       status,
       sessionKey: this.identity.sessionId,
@@ -2321,6 +2381,7 @@ export class AntigravityAcpHost implements EngineHost {
       this.fail(new Error(`runtime event ledger failed: ${safeError(error)}`));
       return false;
     }
+    this.eventSync.appended();
     if (!this.ledgerReconciliationPending) {
       const afterFp = this.currentLedgerFingerprint();
       if (this.deliveryIndex && this.deliveryIndexHealthy) {
@@ -2425,7 +2486,7 @@ export class AntigravityAcpHost implements EngineHost {
     if (method === "session/request_permission" && id !== undefined) {
       const params = record(message.params) ?? {};
       if (this.writerFence?.() === false) return;
-      if (this.replaying || !this.running || params.sessionId !== this.identity.sessionId) {
+      if (this.replaying || !this.running?.sent || params.sessionId !== this.identity.sessionId) {
         this.write({ jsonrpc: "2.0", id, result: { outcome: { outcome: "cancelled" } } });
         return;
       }
@@ -2466,6 +2527,7 @@ export class AntigravityAcpHost implements EngineHost {
       this.captureModelCatalog(update.configOptions);
       return;
     }
+    if (running && !running.sent) return;
     if (running && (
       kind === "user_message_chunk"
       || kind === "agent_thought_chunk"
@@ -2597,9 +2659,8 @@ export class AntigravityAcpHost implements EngineHost {
     this.attentions.clear();
     if (running && !this.dead) {
       if (!running.accepted) {
-        // Do NOT emit `antigravity.delivery_failed` on host release: ACP
-        // already received `session/prompt` after durable `delivery_dispatched`,
-        // so release without an explicit ACP rejection leaves delivery `unavailable`.
+        // The release can race dispatch. Keep delivery uncertain until
+        // there is a positive receipt or an explicit rejection.
         const reason = `Antigravity host released before ACP confirmed delivery ${running.entryId}`;
         this.recordDeliveryAcceptance(running.entryId, {
           state: "unavailable",
@@ -2742,7 +2803,6 @@ export class AntigravityAcpHost implements EngineHost {
   }
 
   private notifyStateListeners(): void {
-    const state = this.currentState();
-    for (const listener of this.stateListeners) listener(state);
+    this.eventSync.publishState(this.stateListeners, this.currentState());
   }
 }

@@ -50,6 +50,10 @@ export async function recoverClaudeTurnEnd(
       status: "completed" as const, accountingAt: new Date(terminalAt).toISOString() };
     if (!turn.end) eventStore.append(sessionId, ended, { identity, lastSeq });
     const written = hostTurnRecordIdentity(sessionId, directory);
+    // A previous process can have died after writing this end but before
+    // completing its sync. The retry owes the same proof as a new append.
+    await eventStore.syncExisting(sessionId);
+    if (!current(false) || hostTurnRecordIdentity(sessionId, directory) !== written) return false;
     return written !== "absent" && written !== "unreadable" && { ended, identity: written };
   }, { waitMs: 0 });
   if (ledger === null) return current;
