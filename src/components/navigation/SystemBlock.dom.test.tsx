@@ -399,6 +399,7 @@ test.each(["en", "uk"] as const)("a first refusal keeps live values and shows th
   const notice = translate(locale, "limits.rateLimitedRetry", { time: "09:34" });
   expect(left(host, "main")).toBe("85%");
   expect(words(host, "main")).toContain(notice);
+  expect(words(host, "main")).toContain("09:22");
   expect(words(host, "work")).not.toContain(notice);
   expect(line(host, "main").className).not.toContain("opacity-60");
   expect(line(host, "main").querySelector("[data-limits-stale-dot]")?.getAttribute("title")).toContain(notice);

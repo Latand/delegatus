@@ -100,6 +100,14 @@ export async function recordLiveObservationOffLoop(
     : write();
 }
 
+/** The catalog and the credential backend have separate identities. A
+ * presence hint (for example an inconclusive Keychain lookup) identifies
+ * neither. Check the actual credential through the probe port. */
+function claudeOwner({ id, kind, home, projectsDir, createdAt, provider }: ClaudeAccount) {
+  const owner = { id, kind, home, projectsDir, createdAt, provider };
+  return accountProbeIdentity(owner);
+}
+
 export async function refreshAccountLimits(engine: MigrationEngine, accountId: string, deps: LiveLimitsDeps = {}): Promise<LimitsRefreshResult> {
   const probe = deps.probe ?? liveQuotaProbe;
   const now = deps.now ?? Date.now();
@@ -116,7 +124,7 @@ export async function refreshAccountLimits(engine: MigrationEngine, accountId: s
     kind: "probe_failed", detail: redactAppServerDetail(error instanceof Error ? error.message : String(error)),
   });
   const claude = engine === "claude";
-  const identity = claude ? accountProbeIdentity(account) : undefined;
+  const identity = claude ? claudeOwner(account as ClaudeAccount) : undefined;
   let publish: (() => void) | undefined;
   try {
     const credential = claude ? await probe.credentialIdentity?.(engine, account) : undefined;
@@ -150,7 +158,7 @@ export async function refreshAccountLimits(engine: MigrationEngine, accountId: s
     const checked = await probe.credentialIdentity?.(engine, account);
     const write = (): LimitsRefreshResult => {
       if (!current || revision !== accountsCollectionRevision()) return failed("account-changed");
-      const changed = identity !== accountProbeIdentity(current) || checked !== credential
+      const changed = identity !== claudeOwner(current as ClaudeAccount) || checked !== credential
         || observation.accountId !== accountId || observation.engine !== engine;
       const attempt = changed ? { engine, accountId, observedAt: now, authenticated: false, limits: null,
         provenance: { source: "unavailable" as const, reason: "credential-identity-changed", staleSince: null } } : observation;
