@@ -131,7 +131,7 @@ test("a pull request address counts only in this project's repository", () => {
   round.source = { conversationId: null };
   store();
   const linked = (href: string) => formPublicationReference({ ...round, questions: [{ id: "fix", text: "Take the fix?",
-    options: [{ id: "yes", label: "Yes", recommended: true }, { id: "no", label: "No" }], links: [{ label: "Fix", href }] }] }, task).pr?.number;
+    options: [{ label: "Yes", recommended: true }, { label: "No" }], links: [{ label: "Fix", href }] }] }, task).pr?.number;
   for (const foreign of ["https://github.com/elsewhere/library/pull/31", "https://github.com/example/orchard-fork/pull/31",
     "https://code.example/example/orchard/pull/31", "https://code.example/github.com/example/orchard/pull/31",
     "https://github.com/elsewhere/library/issues/5/#31"]) {

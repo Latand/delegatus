@@ -893,7 +893,7 @@ test("rich rendering labels slides, recommendations and bounded copy buttons and
 test("a form shows its pull request and the checked revision in every rendering", () => {
   const round = telegramRound("form-subject");
   const pr = { number: 27, url: "https://github.com/example/orchard/pull/27", state: null };
-  const reference = { taskId: round.taskId, pipelineId: null, pr, link: null, revision: "fd".repeat(20) };
+  const reference = { pr, revision: "fd".repeat(20) };
   const commit = `${pr.url}/commits/${reference.revision}`;
   for (const rendered of [renderPrototypeTelegram(round, [], "Task", false, reference), renderPrototypeTelegramSummary(round, [], "Task", reference)]) {
     for (const text of [rendered.markdown, rendered.plainText ?? ""]) {
@@ -906,7 +906,7 @@ test("a form shows its pull request and the checked revision in every rendering"
   const unreviewed = renderPrototypeTelegram(round, [], "Task", false, { ...reference, revision: null });
   expect(unreviewed.markdown).toContain(pr.url);
   expect(unreviewed.markdown).not.toContain("/commits/");
-  const pageOnly = renderPrototypeTelegram(round, [], "Task", false, { ...reference, pr: null, revision: null, link: prototypeTelegramLink(round) });
+  const pageOnly = renderPrototypeTelegram(round, [], "Task", false, { pr: null, revision: null });
   expect(pageOnly.markdown).toContain(prototypeTelegramLink(round));
   expect(pageOnly.markdown).not.toContain("github.com");
 });
