@@ -10,6 +10,7 @@ import type { OwnerBridgeContext } from "./ownerBridgeContext";
 import type { OwnerTurnDiagnostic } from "./diagnostic";
 import { ACTION_VERIFICATION_READS } from "./actionOutcome";
 import { ExternalRelayError } from "./errors";
+import { recordRelayPrincipals } from "./relayPrincipals";
 import { canonicalRelayProject, requesterEntries, type RelayRunEntry, type TrustedRequesterEntry, type TrustedRequesterSettings } from "./trustedRequesters";
 import type { RelayGrantStatus } from "./settingsView";
 
@@ -451,7 +452,10 @@ export function updateRunLedger(
   return withFileLock(file, () => {
     const current = readRunLedger();
     const next = change(current);
-    if (next !== current) writeRelayFile(file, next, custodyChange);
+    if (next !== current) {
+      recordRelayPrincipals(next.runs);
+      writeRelayFile(file, next, custodyChange);
+    }
     return next;
   }, waitMs);
 }
@@ -565,7 +569,10 @@ async function updateRunLedgerAsync(change: (ledger: RunLedger) => RunLedger, un
     const ledger: RunLedger = before ? JSON.parse(await fs.promises.readFile(file, "utf8")) : { v: 1, runs: [] };
     if (ledger.v !== 1 || !Array.isArray(ledger.runs)) throw new Error("invalid run ledger");
     const next = change(ledger);
-    if (next !== ledger) await publishChangedRun(file, next, custodyChange, before, until);
+    if (next !== ledger) {
+      recordRelayPrincipals(next.runs);
+      await publishChangedRun(file, next, custodyChange, before, until);
+    }
     return next;
   }, until);
 }

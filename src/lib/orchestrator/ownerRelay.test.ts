@@ -1165,12 +1165,14 @@ test("a designated seat keeps seat authorship even if it also holds an owner rel
   expect(delivered[0].text).toContain("carries no operator authority");
 });
 
-test("owner relay cannot send remotely as a shared project's seat or forge a voice proposal", async () => {
+test("owner relay reaches only linked machines and cannot forge a voice proposal", async () => {
   const sender = actor(); actor("project-b"); ownerRun(sender);
-  for (const extra of [{ machine: "Remote install" }, { voiceDelegatus: { sessionId: "voice", proposalId: "proposal" } }]) {
-    const response = await orchestratorPOST(request(sender.capability, { ...relayArgs(), clientMessageId: "owner-restricted", ...extra }));
-    expect(response.status).toBe(403);
-  }
+  // D5 admits the owner run over a link; a machine this install never linked stays unreachable.
+  const remote = await orchestratorPOST(request(sender.capability, { ...relayArgs(), clientMessageId: "owner-restricted", machine: "Remote install" }));
+  expect(remote.status).toBe(409);
+  expect(await remote.json()).toMatchObject({ code: "machine_unknown", admission: "refused" });
+  const voice = await orchestratorPOST(request(sender.capability, { ...relayArgs(), clientMessageId: "owner-restricted", voiceDelegatus: { sessionId: "voice", proposalId: "proposal" } }));
+  expect(voice.status).toBe(403);
   expect(delivered).toEqual([]);
 });
 
