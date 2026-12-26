@@ -161,8 +161,8 @@ import { boardFor } from "@/lib/board/store";
 import { conversationDeliverabilityWithQueue } from "@/lib/conversation/deliverability";
 import { backoffDelayMs, DeadlineExceededError, deadlineSignal, systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
 import { getFlowsWithPresets } from "@/lib/flows/store";
-import { pollLifecycleDigest, type LifecycleDigestRequest } from "@/lib/lifecycle/digest";
-import { queryLifecycleEvents, type LifecycleEventQuery } from "@/lib/lifecycle/journal";
+import type { LifecycleDigestRequest } from "@/lib/lifecycle/digest";
+import type { LifecycleEventQuery } from "@/lib/lifecycle/journal";
 import type { CompletedGenerationRead } from "@/lib/lifecycle/inventorySelection";
 import {
   agentLivenessSnapshot,
@@ -1099,10 +1099,9 @@ export interface ViewerMcpDomainDependencies {
       `board_snapshot` reads instead of forcing a private whole-corpus sweep.
       Partial harnesses that build fixed sources may ignore the argument. */
   livenessSources(catalog?: { completedFileScan?: CompletedGenerationRead; catalogBudgetMs?: number }): AgentLivenessSources;
-  queryLifecycleEvents: typeof queryLifecycleEvents;
-  pollLifecycleDigest: typeof pollLifecycleDigest;
   refreshLifecycleJournal: typeof refreshLifecycleJournal;
-  readLifecycle?: typeof readLifecycleInWorker;
+  /** Project the durable sources and read the resulting page in one worker request. */
+  readLifecycle: typeof readLifecycleInWorker;
   /** #688 D5: fold the live root session into the rollover chain, so a request
       references the root by an identity that survives the session it was raised
       from. Called on the raise path, which is the moment that identity matters. */
@@ -1709,8 +1708,6 @@ export const productionDomainDependencies: ViewerMcpDomainDependencies = {
   readResourcesWithDiagnostic,
   readFleetSessions: readCachedResourceSessions,
   livenessSources: productionLivenessSources,
-  queryLifecycleEvents,
-  pollLifecycleDigest,
   refreshLifecycleJournal,
   readLifecycle: readLifecycleInWorker,
   adoptRootSession: () => { adoptLiveRootSession(rootSessionSource()); },
@@ -8653,12 +8650,6 @@ async function lifecycleEvents(
   if (mode !== "query" && mode !== "digest") throw new Error('mode must be "query" or "digest"');
   const deploymentProjection = await deploymentsForProjection(control);
   const { deployments } = deploymentProjection;
-  // Only an injected snapshot adapter lacks the production worker port.
-  const refresh = () => dependencies.refreshLifecycleJournal({
-    pipelines: dependencies.getPipelines().pipelines,
-    deliveries: Object.values(dependencies.registrySnapshot().heldDeliveries),
-    deployments,
-  }).appended;
   const deploymentEvidence = deploymentProjection.error
     ? {
         deploymentsError: deploymentProjection.error,
@@ -8676,8 +8667,7 @@ async function lifecycleEvents(
       maxItems: typeof args.maxItems === "number" ? args.maxItems : undefined,
       acknowledge: args.acknowledge !== false,
     };
-    const result = dependencies.readLifecycle ? await dependencies.readLifecycle({ mode, deployments, request })
-      : { journaled: refresh(), ...dependencies.pollLifecycleDigest(request) };
+    const result = await dependencies.readLifecycle({ mode, deployments, request });
     return redactPayload({ mode, ...deploymentEvidence, ...result });
   }
   const query: LifecycleEventQuery = {
@@ -8689,8 +8679,7 @@ async function lifecycleEvents(
     afterSeq: typeof args.afterSeq === "number" ? args.afterSeq : undefined,
     limit: typeof args.limit === "number" ? args.limit : undefined,
   };
-  const page = dependencies.readLifecycle ? await dependencies.readLifecycle({ mode, deployments, query })
-    : { journaled: refresh(), ...dependencies.queryLifecycleEvents(query) };
+  const page = await dependencies.readLifecycle({ mode, deployments, query });
   return redactPayload({ mode, ...deploymentEvidence, ...page });
 }
 
