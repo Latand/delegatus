@@ -52,7 +52,29 @@ type Ticket = Base & { kind: "poll" | "ready" | "owner-poll" | "running"; target
 export type TicketPosition = "head" | "tail";
 type Legacy = Base & { kind: "legacy"; conversationId: string; reconciled: boolean };
 export type AccountingRow = AccountingProject | AccountingOwner | AccountingChild | AccountingSource | AccountingOutcome | Ticket | Legacy;
-type Transaction = Parameters<Parameters<SqliteStateCollection<AccountingRow>["boundedPatch"]>[1]>[0];
+type Transaction = Pick<Parameters<Parameters<SqliteStateCollection<AccountingRow>["boundedPatch"]>[1]>[0], "get" | "put" | "delete">;
+/** What queue bookkeeping may move on the project row. The wake state is not
+    part of it, so a queue move can never carry a stale wake over a newer one. */
+type QueueRow = Pick<AccountingProject, "sequence" | "ownerScan"> & { readonly revision: number };
+/** One check's queue moves, held in memory until {@link SeatTickAccounting.commitPass}.
+    `queue.revision` is the project's revision from before the pass read
+    anything, `base` a stored row as read when it was first moved, `value` what
+    it becomes. */
+type QueuePass = { queue: QueueRow; rows: Map<string, { base: string | null; value: AccountingRow | null }>; since: number | null };
+/** Another writer changed this project while a pass was open. Nothing of the
+    pass was written, and every ticket and row it handed out may name what no
+    longer exists: a caller drops them and reads again. */
+export class SeatTickPassConflictError extends Error {
+  constructor() { super("seat tick rows changed during this pass"); this.name = "SeatTickPassConflictError"; }
+}
+/** How long a pass may hold a move before the check commits it, so a check cut
+    by its deadline or a stopped process repeats at most this much work. */
+export const PASS_HOLD_MS = 1000;
+/** How many rows a pass may hold before the check commits it. The commit keeps
+    every other writer of the database waiting for as long as it writes them.
+    An ordinary check stays below this line; the visit that crosses it is not
+    split and may add a full ledger page: 256 outcomes with their tickets. */
+export const PASS_ROWS = 256;
 /** How a prepared attempt ends (#1465). `landed` acknowledges what it named
     and stamps the wake; `unsent` is proven non-delivery and releases it with
     no stamp, so the next check may raise it again. Nothing else ends one. */
@@ -274,6 +296,8 @@ function readJsonDocument(file: string, limit: number): { kind: "parsed"; value:
  * All changes use the shared store's authority fence, lease and transaction. */
 export class SeatTickAccounting {
   readonly collection: SqliteStateCollection<AccountingRow>;
+  private pass: QueuePass | null = null;
+  private passes = false;
   constructor(readonly filename: string, readonly project: string) {
     const cached = collections.get(filename);
     if (cached) {
@@ -289,7 +313,33 @@ export class SeatTickAccounting {
     collections.set(filename, { identity: databaseIdentity(filename), collection: this.collection });
   }
   private base(kind: string, id = ""): Base { return { key: key(kind, this.project, id), project: this.project, schemaVersion: 1 }; }
-  get(id: string): AccountingRow | null { return this.collection.get(id); }
+  /** Note the project's revision before the first read of a pass. Every writer
+      moves it in the transaction that changes any row of the project, so an
+      unmoved one at the commit proves that all the pass read still stands,
+      rows it found absent included. */
+  private open(): QueuePass {
+    if (this.pass) return this.pass;
+    const row = this.collection.get(key("project", this.project));
+    if (!row || row.kind !== "project") throw new Error("accounting migration has not completed");
+    const { sequence, ownerScan, revision } = row;
+    return this.pass = { queue: { sequence, ownerScan, revision }, rows: new Map(), since: null };
+  }
+  get(id: string): AccountingRow | null {
+    if (this.passes) this.open();
+    const held = this.pass?.rows.get(id);
+    return held ? structuredClone(held.value) : this.collection.get(id);
+  }
+  /** Ordered rows of a key range as this pass left them. */
+  private range(after: string, through: string, limit: number): AccountingRow[] {
+    if (this.passes) this.open();
+    const held = [...this.pass?.rows ?? []].filter(([id]) => id > after && id <= through);
+    if (!held.length) return this.collection.keyRange(after, through, limit);
+    // Only a held deletion can shorten the stored page; the store refuses one over 512 rows.
+    const removed = held.filter(([, { value }]) => value === null).length;
+    const rows = new Map(this.collection.keyRange(after, through, limit + removed).map(row => [row.key, row]));
+    for (const [id, { value }] of held) if (value) rows.set(id, structuredClone(value)); else rows.delete(id);
+    return [...rows.values()].sort((a, b) => a.key < b.key ? -1 : 1).slice(0, limit);
+  }
   row(): AccountingProject | null {
     const row = this.get(key("project", this.project));
     if (row && row.kind !== "project") throw new Error("invalid project accounting row");
@@ -297,11 +347,11 @@ export class SeatTickAccounting {
   }
   page(kind: AccountingRow["kind"], limit: number, after?: string): AccountingRow[] {
     const prefix = key(kind, this.project);
-    return this.collection.keyRange(after ? `${after}\0` : prefix, `${prefix}~`, limit);
+    return this.range(after ? `${after}\0` : prefix, `${prefix}~`, limit);
   }
   /** Reserve cold visits even while priority ledgers keep arriving. */
   pollPage(limit: number): AccountingRow[] {
-    const cold = this.collection.keyRange(`${key("poll", this.project)}0`, `${key("poll", this.project)}~`, 8);
+    const cold = this.range(`${key("poll", this.project)}0`, `${key("poll", this.project)}~`, 8);
     const priority = this.page("poll", limit);
     const seen = new Set(cold.map((ticket) => ticket.key));
     return [...cold, ...priority.filter((ticket) => !seen.has(ticket.key))].slice(0, limit);
@@ -309,18 +359,25 @@ export class SeatTickAccounting {
   /** A FIFO ticket at the tail of its queue, or at its head (see
       {@link TicketPosition}); the key is returned so a row can remember which
       ticket is its own. */
-  private ticket(tx: Transaction, row: AccountingProject, kind: Ticket["kind"], target: string, position: TicketPosition = "tail"): string {
+  private ticket(tx: Transaction, row: QueueRow, kind: Ticket["kind"], target: string, position: TicketPosition = "tail"): string {
     if (!Number.isSafeInteger(++row.sequence)) throw new Error("accounting sequence exhausted");
     const ticket = { ...this.base(kind, `${position === "head" ? "!" : ""}${String(row.sequence).padStart(16, "0")}`), kind, target };
     tx.put(ticket);
     return ticket.key;
+  }
+  /** Whether the ticket stands and is still this target's. A key alone does not
+      say so: a pass that was refused handed out keys another writer has since
+      given to other rows. */
+  private holds(tx: Transaction, kind: Ticket["kind"], ticketKey: string | null, target: string): boolean {
+    const ticket = ticketKey ? tx.get(ticketKey) : null;
+    return ticket?.kind === kind && ticket.target === target;
   }
   private atHead(ticketKey: string, kind: Ticket["kind"]): boolean {
     return ticketKey.startsWith(key(kind, this.project, "!"));
   }
   /** Keep the child's running ticket in step with its status: a running child
       holds exactly one, and a child that stopped running holds none. */
-  private trackRunning(tx: Transaction, row: AccountingProject, child: AccountingChild): void {
+  private trackRunning(tx: Transaction, row: QueueRow, child: AccountingChild): void {
     if (child.input.status === "running") {
       if (!child.runningKey) child.runningKey = this.ticket(tx, row, "running", child.key);
     } else if (child.runningKey) {
@@ -329,14 +386,93 @@ export class SeatTickAccounting {
     }
   }
   private mutate<R>(operation: (tx: Transaction, project: AccountingProject) => R): R {
-    return this.collection.boundedPatch(4096, (tx) => {
-      const row = tx.get(key("project", this.project));
+    if (this.pass && this.pass.since !== null) throw new Error("commit the open queue pass before another accounting write");
+    this.pass = null;
+    return this.collection.boundedPatch(4096, (stored) => {
+      const row = stored.get(key("project", this.project));
       if (!row || row.kind !== "project") throw new Error("accounting migration has not completed");
-      const result = operation(tx, row);
+      const before = JSON.stringify(row);
+      let moved = false;
+      const result = operation({
+        get: id => stored.get(id),
+        put: value => { moved = true; stored.put(value); },
+        delete: id => { moved = true; stored.delete(id); },
+      }, row);
+      /* The row compared is the one this transaction read, so an equal row
+         proves nothing is lost: another process's change is in that read, and
+         a writer that held an older revision was refused above. */
+      if (!moved && JSON.stringify(row) === before) return result;
       row.revision++;
-      tx.put(row);
+      stored.put(row);
       return result;
     });
+  }
+  /**
+   * Hold this instance's queue moves in memory and write them together.
+   *
+   * One check polls dozens of children. Each poll in its own transaction
+   * rewrites the whole project row and waits for the disk. The moves are
+   * derived from the registry and the children's ledgers, so a pass lost to a
+   * crash is read again by the next check, from the cursors the last commit
+   * left. Reads on this instance see the held moves; no other instance does
+   * before {@link commitPass}.
+   */
+  openPass(): void { this.passes = true; }
+  /** Milliseconds since the oldest uncommitted move, or null when none waits. */
+  passAge(now = performance.now()): number | null {
+    return this.pass?.since == null ? null : now - this.pass.since;
+  }
+  /** Whether the held moves have waited long enough, or grown large enough,
+      that the check should commit them before its next visit. */
+  passDue(): boolean {
+    const age = this.passAge();
+    return age !== null && (age >= PASS_HOLD_MS || this.pass!.rows.size >= PASS_ROWS);
+  }
+  /**
+   * Write the held moves in one transaction, or refuse them whole.
+   *
+   * They are refused when the project moved past the revision the pass opened
+   * on ({@link open}). That one comparison is all this transaction reads: other
+   * writers of the database wait while it is open. A busy database leaves the
+   * pass in place for the caller's retry.
+   */
+  commitPass(): void {
+    const pass = this.pass;
+    if (!pass) return;
+    if (pass.since !== null) this.collection.boundedPatch(4096, (tx) => {
+      const row = tx.get(key("project", this.project));
+      if (!row || row.kind !== "project") throw new Error("accounting migration has not completed");
+      if (row.revision !== pass.queue.revision) { this.pass = null; throw new SeatTickPassConflictError(); }
+      for (const [id, { base, value }] of pass.rows) {
+        if (value) { if (JSON.stringify(value) !== base) tx.put(value); }
+        else if (base !== null) tx.delete(id);
+      }
+      const { sequence, ownerScan } = pass.queue;
+      tx.put({ ...row, sequence, ...(ownerScan ? { ownerScan } : {}), revision: row.revision + 1 });
+    });
+    this.pass = null;
+  }
+  /** A move of the queues: held while a pass is open, written at once otherwise. */
+  private queue<R>(operation: (tx: Transaction, project: QueueRow) => R): R {
+    if (!this.passes) return this.mutate(operation);
+    const pass = this.open();
+    // An operation that throws leaves the pass as it was before it.
+    const staged = new Map<string, { base: string | null; value: AccountingRow | null }>();
+    const queue = { ...pass.queue };
+    const stage = (id: string, value: AccountingRow | null) => {
+      const seen = staged.get(id) ?? pass.rows.get(id);
+      const stored = seen ? null : this.collection.get(id);
+      staged.set(id, { base: seen ? seen.base : stored ? JSON.stringify(stored) : null, value });
+    };
+    const result = operation({
+      get: id => { const held = staged.get(id); return held ? structuredClone(held.value) : this.get(id); },
+      put: value => stage(value.key, structuredClone(value)),
+      delete: id => stage(id, null),
+    }, queue);
+    for (const [id, row] of staged) pass.rows.set(id, row);
+    if (staged.size || queue.sequence !== pass.queue.sequence || JSON.stringify(queue.ownerScan) !== JSON.stringify(pass.queue.ownerScan)) pass.since ??= performance.now();
+    pass.queue = queue;
+    return result;
   }
   initialize(state: SeatTickProjectState, gap: string | null): void {
     this.collection.boundedPatch(4096, (tx) => {
@@ -434,7 +570,7 @@ export class SeatTickAccounting {
     const id = key("owner", this.project, String(epoch));
     const existing = this.get(id);
     if (existing?.kind === "owner" && existing.conversationId === conversationId && existing.pollKey) return existing;
-    this.mutate((tx, row) => {
+    this.queue((tx, row) => {
       const held = tx.get(id);
       if (held) {
         if (held.kind !== "owner" || held.conversationId !== conversationId) throw new Error("contradictory seat ownership");
@@ -484,7 +620,7 @@ export class SeatTickAccounting {
       }
     }
     let raced = false;
-    this.mutate((tx, row) => {
+    this.queue((tx, row) => {
       // Another controller may have progressed while the file was read.
       if (row.revision !== opening.revision) { raced = true; return; }
       for (const owner of owners) {
@@ -509,8 +645,8 @@ export class SeatTickAccounting {
       terminal, so its ledger is read this check rather than behind every cold
       child before it. A turn another controller already took is skipped. */
   discovery(owner: AccountingOwner, children: readonly { child: AccountingChild; position?: TicketPosition }[]): void {
-    this.mutate((tx, row) => {
-      if (!tx.get(owner.pollKey)) return;
+    this.queue((tx, row) => {
+      if (!this.holds(tx, "owner-poll", owner.pollKey, owner.key)) return;
       for (const { child, position } of children) {
         const existing = tx.get(child.key);
         if (existing) {
@@ -529,7 +665,7 @@ export class SeatTickAccounting {
   /** Adopt an old FIFO ticket by key, without scanning or rebuilding history. */
   adoptPoll(child: AccountingChild, ticketKey: string): AccountingChild {
     if (child.pollKey) return child;
-    this.mutate((tx) => {
+    this.queue((tx) => {
       const current = tx.get(child.key);
       const ticket = tx.get(ticketKey);
       if (current?.kind === "child" && !current.pollKey && ticket?.kind === "poll" && ticket.target === child.key) {
@@ -557,8 +693,8 @@ export class SeatTickAccounting {
       cut the read, so the next check resumes it first. A poll another
       controller already recorded is skipped. */
   ingest(child: AccountingChild, source: AccountingSource | null, outcomes: LedgerOutcome[], failure: boolean | "launch-unmaterialized" | "host-gone-no-transcript" = false, position: TicketPosition = "tail"): void {
-    this.mutate((tx, row) => {
-      if (!child.pollKey || !tx.get(child.pollKey)) return;
+    this.queue((tx, row) => {
+      if (!this.holds(tx, "poll", child.pollKey, child.key)) return;
       if (source?.cursor.identity && source.legacyBoundary?.identity !== source.cursor.identity) {
         source.legacyBoundary = { identity: source.cursor.identity, bytes: source.cursor.initialSize };
       }
@@ -601,8 +737,8 @@ export class SeatTickAccounting {
       reach is read first by the next check, not after every cold child. */
   promote(child: AccountingChild): void {
     if (!child.pollKey || this.atHead(child.pollKey, "poll")) return;
-    this.mutate((tx, row) => {
-      if (!tx.get(child.pollKey!)) return;
+    this.queue((tx, row) => {
+      if (!this.holds(tx, "poll", child.pollKey, child.key)) return;
       tx.delete(child.pollKey!);
       child.pollKey = this.ticket(tx, row, "poll", child.key, "head");
       tx.put(child);
@@ -612,28 +748,35 @@ export class SeatTickAccounting {
       bounded visit batch in one transaction, preserving all evidence rows. */
   rotateCold(children: readonly AccountingChild[]): void {
     if (!children.length) return;
-    this.mutate((tx, row) => {
+    this.queue((tx, row) => {
       for (const child of children) {
         const current = tx.get(child.key);
-        if (current?.kind !== "child" || !child.pollKey || current.pollKey !== child.pollKey || !tx.get(child.pollKey)) continue;
+        if (current?.kind !== "child" || !child.pollKey || current.pollKey !== child.pollKey || !this.holds(tx, "poll", child.pollKey, child.key)) continue;
         tx.delete(child.pollKey);
         tx.put({ ...current, pollKey: this.ticket(tx, row, "poll", child.key) });
       }
     });
   }
-  /** Remove a ticket its target no longer claims, so a stale one cannot be
-      re-queued for ever beside the ticket the row does claim. */
+  /** Remove a poll ticket its target no longer claims, so a stale one cannot
+      be re-queued for ever beside the ticket the row does claim. The stored
+      ticket and target decide, not the caller's copy: a claimed ticket stays. */
   drop(ticket: AccountingRow): void {
-    this.mutate((tx) => { if (tx.get(ticket.key)) tx.delete(ticket.key); });
+    if (ticket.kind !== "poll" && ticket.kind !== "owner-poll") throw new Error("invalid poll ticket");
+    this.queue((tx) => {
+      if (!this.holds(tx, ticket.kind, ticket.key, ticket.target)) return;
+      const target = tx.get(ticket.target);
+      if ((target?.kind === "child" || target?.kind === "owner") && target.pollKey === ticket.key) return;
+      tx.delete(ticket.key);
+    });
   }
   /** Move observed running tickets to the tail of their queue, so the next
       check observes the children behind them. A ticket its child no longer
       claims is stale and is dropped. */
   rotateRunning(tickets: readonly AccountingRow[]): void {
     if (tickets.length === 0) return;
-    this.mutate((tx, row) => {
+    this.queue((tx, row) => {
       for (const ticket of tickets) {
-        if (ticket.kind !== "running" || !tx.get(ticket.key)) continue;
+        if (ticket.kind !== "running" || !this.holds(tx, "running", ticket.key, ticket.target)) continue;
         tx.delete(ticket.key);
         const child = tx.get(ticket.target);
         if (!child || child.kind !== "child" || child.runningKey !== ticket.key) continue;
@@ -653,7 +796,7 @@ export class SeatTickAccounting {
   }
   /** Move owed outcomes to the tail of the ready queue, still owed. */
   defer(...outcomes: AccountingOutcome[]): void {
-    this.mutate((tx, row) => {
+    this.queue((tx, row) => {
       for (const outcome of outcomes) {
         const held = tx.get(outcome.key);
         if (!held || held.kind !== "outcome" || held.status !== "owed" || held.readyKey !== outcome.readyKey) continue;

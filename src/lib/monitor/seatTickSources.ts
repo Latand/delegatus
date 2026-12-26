@@ -51,7 +51,7 @@ import type { SeatAgendaPauses } from "@/lib/attention/seatAgenda";
 import type { DurableQuotaObservation } from "@/lib/accounts/migration/contracts";
 import fs from "node:fs";
 import path from "node:path";
-import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
+import { RUNNING_PAGE, RUNNING_ROTATE, SeatTickAccounting, SeatTickPassConflictError, missingLedgerWarning, type AccountingChild, type AccountingOutcome, type AccountingOwner, type TicketPosition } from "./seatTickAccounting";
 import { OUTCOME_LIMIT, readChildLedger } from "./seatTickChildLedger";
 
 import {
@@ -2773,7 +2773,8 @@ async function childWork(
   if (!seat) return { children: [], unavailable: null, catchUpPending: false, ledgerWarnings: [] };
   if (!state.accounting) return { children: [], unavailable: "registry-unreadable", catchUpPending: false, ledgerWarnings: [] };
   assertSeatTickWork();
-  const accounting = guardedSeatTickPort(new SeatTickAccounting(state.accounting.filename, project), "accounting.children");
+  const queues = new SeatTickAccounting(state.accounting.filename, project);
+  const accounting = guardedSeatTickPort(queues, "accounting.children");
   const registry = sources.registry();
   const now = sources.now();
   const catchingUp = !!seatTickCatchUp({ state, now, settings: effectiveSeatTickSettings(sources.settings(project), now, SEAT_TICK_WAKE_INTERVAL_MS), seat });
@@ -2802,6 +2803,23 @@ async function childWork(
     for (const id of page?.keys ?? []) pages.set(`${owner}/${id}`, page!);
     if (!page) { gaps.add("children-unindexed"); return null; }
     return page;
+  };
+  /* The queue moves of this check are written together: once the polls are
+     done, once more for what the ready page moved, and earlier only when the
+     pass is due by its age or its size. A pass another writer overtook is
+     dropped whole. The tickets and children read from it are void with it, so
+     the visits end there and the check says its ledgers are still to be read. */
+  queues.openPass();
+  let overtaken = false;
+  const commitPass = async (when: "now" | "due" = "now") => {
+    // Asked before every visit, so outside the port that times each call.
+    if (when === "due" && !queues.passDue()) return;
+    try { await seatTickMutation("children", () => accounting.commitPass()); }
+    catch (error) {
+      if (!(error instanceof SeatTickPassConflictError)) throw error;
+      overtaken = true;
+      gaps.add("ledger-pending");
+    }
   };
   let bytesLeft = TICK_LEDGER_BYTES;
   const coldVisits: AccountingChild[] = [];
@@ -2963,6 +2981,8 @@ async function childWork(
     const running = accounting.page("running", RUNNING_PAGE);
     for (const ticket of running) {
       await yieldToRuntime();
+      await commitPass("due");
+      if (overtaken) break;
       if (ticket.kind !== "running") continue;
       const child = accounting.get(ticket.target);
       if (!child || child.kind !== "child") throw new Error("missing running child");
@@ -2989,10 +3009,12 @@ async function childWork(
       children.push(input);
       observedRunning.add(child.key);
     }
-    await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
+    if (!overtaken) await seatTickMutation("rotateRunning", () => accounting.rotateRunning(running.slice(0, RUNNING_ROTATE)));
     let unvisited = catchingUp ? accounting.page("poll", POLL_VISITS + 1).length : 0;
-    for (const ticket of accounting.pollPage(POLL_VISITS)) {
+    for (const ticket of overtaken ? [] : accounting.pollPage(POLL_VISITS)) {
       await yieldToRuntime();
+      await commitPass("due");
+      if (overtaken) break;
       if (bytesLeft <= 0) break;
       if (ticket.kind !== "poll") throw new Error("invalid poll ticket");
       let child = accounting.get(ticket.target);
@@ -3015,7 +3037,9 @@ async function childWork(
         observedRunning.add(child.key);
       }
     }
-    await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
+    if (!overtaken) await seatTickMutation("rotateCold", () => accounting.rotateCold(coldVisits));
+    // An outcome is on disk before the decision below can name it.
+    await commitPass();
     // One page of the persisted ready queue. Deliveries acknowledge its exact
     // ids; whatever waits behind it is the next check's.
     const readyPage = catchingUp ? CATCH_UP_READY_PAGE : READY_PAGE;
@@ -3066,8 +3090,13 @@ async function childWork(
     // No wake to this seat can acknowledge these, so at the head of the queue
     // they would hold back every outcome behind them for good.
     if (readyMore && passedOver.length) await seatTickMutation("defer", () => accounting.defer(...passedOver));
+    await commitPass();
     catchUpPending = catchingUp && (readyMore || readablePageLimited || unvisited > 0);
-  } catch { gaps.add("registry-unreadable"); }
+  } catch {
+    gaps.add("registry-unreadable");
+    // What was read before the failure still counts, unless the check is over.
+    try { await commitPass(); } catch { /* The next check reads it again. */ }
+  }
   return { children, unavailable: worstChildrenGap(gaps), catchUpPending, ledgerWarnings: [...ledgerWarnings.values()] };
 }
 
