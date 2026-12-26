@@ -157,6 +157,13 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
   let profiler: ReturnType<typeof createLoopProfiler> | undefined;
   let sampledAt = last;
   const samples: MemorySample[] = [];
+  // Request readers share the first poll, so a pause already in progress
+  // at dispatch is clipped at dispatch. No history or active request list.
+  let paused = 0, poll: { paused: boolean } | undefined;
+  // Admission happens before registration. A poll stays undecided for at
+  // most 500 ms, so each route can retain at most its two burst tokens.
+  const pendingLines: Array<(late: boolean) => void> = [];
+  const gapLimit = () => process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500;
   let gapCount = 0, gapTotalMs = 0, maxGapMs = 0, omittedLabels = 0, droppedOperations = 0;
   const gapLabels = new Set<ViewerOperation>();
   const gapSites = new Set<string>();
@@ -179,9 +186,15 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     const gapMs = Math.max(0, at - last - intervalMs);
     const memory = heapSignals.sample(last, at, gapMs);
     // Snapshot bounded scalar counters once, shared by a gap and history sample.
-    const sizes = gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)
+    const late = gapMs > gapLimit();
+    // Readers clip this poll at their saved end, before it joins the total.
+    if (pendingLines.length) for (const emit of pendingLines.splice(0)) emit(late);
+    if (poll) poll.paused = late;
+    poll = undefined;
+    if (late) paused += gapMs;
+    const sizes = late
       || at - sampledAt >= LOOP_MEMORY_RETENTION.intervalMs ? loopCacheSizes(heapSignals.memoryUsage().heapUsed) : undefined;
-    if (gapMs > (process.env.LLV_STATE_OWNER === "runtime-host" ? 250 : 500)) {
+    if (late) {
       const named = new Map<ViewerOperation, { name: ViewerOperation; durationMs: number; completed: boolean; count: number }>();
       for (const op of [...completed, ...active]) {
         if ((op.end ?? at) < last) continue;
@@ -335,6 +348,21 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
     timer.unref();
   }
   return {
+    resolvePause(end: number, emit: (late: boolean) => void) {
+      const pending = end - last - intervalMs;
+      if (timer && pending > 0 && pending <= gapLimit()) pendingLines.push(emit);
+      else emit(pending > gapLimit());
+    },
+    pauseReader() {
+      if (!timer) return () => null;
+      const start = now(), before = paused, deadline = last + intervalMs;
+      const first = poll ??= { paused: false };
+      return (end = now(), late = end - last - intervalMs > gapLimit()) => {
+        if (!timer) return null;
+        const prefix = first.paused || (first === poll && late) ? Math.max(0, start - deadline) : 0;
+        return Math.max(0, paused - before + (late ? end - last - intervalMs : 0) - prefix);
+      };
+    },
     pendingOperations() {
       const at = now();
       const byName = new Map<string, { name: string; count: number; oldestAgeMs: number }>();
@@ -421,7 +449,11 @@ export function createViewerLoopMonitor(log?: (line: string) => void, now = () =
       requestWorkload.forgetOpening(opening);
       profiler?.stop(); profiler = undefined;
       if (timer) clearTimeout(timer);
-      timer = undefined; heapSignals.stop(); completed = []; spans.observeSite();
+      const late = now() - last - intervalMs > gapLimit();
+      for (const emit of pendingLines.splice(0)) emit(late);
+      timer = undefined;
+      poll = undefined;
+      heapSignals.stop(); completed = []; spans.observeSite();
       void watchdog?.stop().catch(() => {}); watchdog = undefined;
     },
   };

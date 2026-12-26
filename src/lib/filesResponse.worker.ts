@@ -5,7 +5,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import { buildFilesResponse } from "@/app/api/files/response";
+import { buildFilesResponse, type FilesBuildTiming } from "@/app/api/files/response";
 import { writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { stateDir, statePath } from "@/lib/configDir";
@@ -191,9 +191,11 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   let plain: ({ body: string; etag: string; stateWrites: unknown } & Partial<ReturnType<typeof encodeFilesBody>>) | undefined;
   const liveness = newLivenessWitness();
   let health: FilesResponse["systemHealth"] | undefined;
+  const buildTiming: FilesBuildTiming = {};
   const response = await buildFilesResponse(new Request(request.url, {
     headers: new Headers(request.headers),
   }), {
+    buildTiming,
     listFilesWithProjectCatalog: async () => snapshot,
     secretRequestNotices: request.secretRequestNotices,
     liveness,
@@ -218,7 +220,12 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   /* Every reader of this body gets these bytes, so the Viewer compresses no
      board. They are made on the zlib pool while the files below are written.
      A body the parent already holds keeps the bytes made for it. */
-  const compressing = summary && certified?.etag !== etag ? gzipBody(body) : undefined;
+  const compressionStart = performance.now();
+  let gzipMs: string | undefined;
+  const compressing = summary && certified?.etag !== etag ? gzipBody(body).then(bytes => {
+    gzipMs = (performance.now() - compressionStart).toFixed(1);
+    return bytes;
+  }) : undefined;
   compressing?.catch(() => undefined); // awaited below, after work that may throw first
   const bodyFile = writeHandoverSync(resultDirectory, `${process.pid}-${crypto.randomUUID()}.json`, body);
   let delta: Record<string, string> = {};
@@ -252,6 +259,8 @@ async function build(request: FilesResponseWorkerRequest): Promise<Record<string
   return {
     bodyFile,
     ...(gzipFile ? { gzipFile } : {}),
+    ...buildTiming,
+    ...(gzipMs ? { gzipMs } : {}),
     stateWritesJson: JSON.stringify(stateWrites),
     livenessJson: JSON.stringify(liveness),
     contentType: response.headers.get("content-type") ?? "application/json",
