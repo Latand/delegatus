@@ -1626,7 +1626,7 @@ test("a process first seen by retirement scan reports its live reference", async
   let scans = 0;
   try {
     const report = await runAttemptTempSweep({ ...workPorts, references,
-      scan: () => ++scans < 4 ? emptyScan() : ({ ownNamespace: null, processes: [
+      scan: () => ++scans < 3 ? emptyScan() : ({ ownNamespace: null, processes: [
         { pid: 41, namespace: null, stamped: false, cwd: directory!, paths: [directory!] },
       ] }),
     }, workMode);
@@ -1683,14 +1683,14 @@ test.each([false, true])("a process first seen by the quarantine scan reports it
       },
       scan: () => {
         // Fresh retirement runs one quarantine eligibility check and replay
-        // runs two. Each check observes references twice before the scan.
-        if (!quarantine || !injected && quarantineReads !== (replay ? 4 : 2)) return emptyScan();
+        // runs two. Each check observes references once before the scan.
+        if (!quarantine || !injected && quarantineReads !== (replay ? 2 : 1)) return emptyScan();
         injected = true;
         return { ownNamespace: null, processes: [{ pid: 41, namespace: null, stamped: false, paths: [quarantine] }] };
       },
     }, workMode);
     expect(injected).toBeTrue();
-    expect(quarantineReads).toBe(replay ? 4 : 2);
+    expect(quarantineReads).toBe(replay ? 2 : 1);
     expect(fs.readFileSync(path.join(trash ?? directory!, "payload"), "utf8")).toBe("fixture");
     expect(report).toMatchObject({ removed: 0, errors: 0, liveHeld: 1, outcomes: [expect.objectContaining({
       directory, disposition: "live", reasonCode: "process_reference",
@@ -2201,8 +2201,9 @@ test.each([0, 1, 2, 3, 4])("a restored checkout holds scratch across consumer aw
       expect(restored).toBeTrue();
       expect(report.removed).toBe(0);
       // Absence now refuses the inventory. The earlier presence mismatch
-      // still returns unknown; both paths must preserve the same payload.
-      expect(report.held + report.errors).toBe(1);
+      // still returns unknown, and a change found once the root is quarantined
+      // defers it; every path must preserve the same payload.
+      expect(report.held + report.errors + report.deferred).toBe(1);
       if (report.errors) expect(report.outcomes[0]!.reason).toContain("ENOENT");
       expect(fs.readFileSync(path.join(directory, "data"), "utf8")).toBe("retained payload");
       expect(fs.readlinkSync(path.join(repository, "dependency"))).toBe(directory);
