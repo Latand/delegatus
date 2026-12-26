@@ -24,7 +24,7 @@ test("fresh build marks exclude totals and overlap only the late portion of a mo
   let at = 0;
   const now = () => at;
   const monitor = createViewerLoopMonitor(() => {}, now, undefined, undefined, () => ({
-    ready: Promise.resolve(), heartbeat() {}, site() {}, latestRss: () => null,
+    ready: Promise.resolve(), heartbeat: () => BigInt(0), site() {}, latestRss: () => null,
     snapshot: () => ({ available: false, samples: [], stall: null }), stop: async () => {},
   }));
   try {
