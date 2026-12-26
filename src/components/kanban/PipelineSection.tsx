@@ -13,7 +13,7 @@ import { attemptConversation, attemptStateLabel, latestAttempt, pipelineReviewHe
 /* The stage-name rule lives beside `stageChipLabel` so the phone reads it
    without pulling a kanban component (#1865). */
 export { stageDisplayName, stageNames } from "@/components/pipelines/pipelineModel";
-import { StageLessonLine } from "@/components/roleMemory/LearnedRules";
+import { StageLessonLine } from "@/components/roleMemory/rulesEntry";
 import { currentProviderWait } from "@/lib/pipelines/stageChip";
 import { mergeHoldText, pipelineReason } from "@/components/pipelines/pipelineBlockModel";
 import { fmtAge } from "@/components/utils";
@@ -92,7 +92,7 @@ export function StageReportLine({ pipeline, entry, names, shown = SHOWN_STAGE_FI
   const findings: StageFinding[] = attempt?.report?.verdict.rankedFindings
     ?? attempt?.verdict?.rankedFindings
     ?? (attempt?.report?.verdict.findings ?? attempt?.verdict?.findings ?? []).map((text) => ({ severity: null, text }));
-  if (pipeline.omitted && (findings.length || entry.summary)) return <LaneReadNotice id={pipeline.id} />;
+  if (pipeline.omitted && (findings.length || entry.summary != null)) return <LaneReadNotice id={pipeline.id} />;
   const at = Date.parse(entry.at);
   return (
     <>

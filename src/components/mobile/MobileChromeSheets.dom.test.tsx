@@ -45,7 +45,11 @@ mock.module("@/hooks/useRuntime", () => ({
   useRuntimeFlow: () => null,
 }));
 /* The output feed is the feed's own business; here it only has to be mounted. */
-mock.module("../LogFeed", () => ({ LogFeed: ({ file }: { file: FileEntry }) => <div data-fake-log-feed={file.path} /> }));
+const conversationView = { ...await import("../onDemand/conversation") };
+mock.module("../onDemand/conversation", () => ({
+  ...conversationView,
+  LogFeed: ({ file }: { file: FileEntry }) => <div data-fake-log-feed={file.path} />,
+}));
 
 const { MobileConversationMenu } = await import("./MobileConversationMenu");
 const { MobileBackgroundSheet, MobilePinnedSheet } = await import("./MobileChromeSheets");
@@ -126,6 +130,7 @@ afterEach(async () => {
 });
 afterAll(() => {
   globalThis.fetch = realFetch;
+  mock.module("../onDemand/conversation", () => conversationView);
   mock.module("@/hooks/useRuntime", () => actualRuntimeHooks);
 });
 

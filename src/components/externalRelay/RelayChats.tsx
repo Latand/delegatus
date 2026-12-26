@@ -20,7 +20,7 @@ import { relayChatsProject, shortChatKey, type RelayAnswerRow, type RelayChatRow
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 
-import { outcomeText, relayErrorText } from "./ExternalRelaySection";
+import { outcomeText, relayErrorText } from "./relayWords";
 import { SidebarRestore } from "@/components/navigation/SidebarRestore";
 
 /*

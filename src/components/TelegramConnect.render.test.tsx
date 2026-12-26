@@ -4,7 +4,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { TelegramConnectionState } from "@/hooks/useTelegramConnection";
 import type { TelegramStatusPayload } from "@/lib/telegram/contracts";
 
-import { TelegramPanel } from "./TelegramConnect";
+import { TelegramPanel } from "./TelegramPanel";
 
 function stateFor(status: Partial<TelegramStatusPayload>, failure: { code: string } | null = null): TelegramConnectionState {
   return {

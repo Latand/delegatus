@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 
+import { LanguageGate } from "@/components/LanguageGate";
 import { ActivityDashboard } from "@/components/activity/ActivityDashboard";
 import { byFromSearch, rangeFromSearch, viewFromSearch } from "@/components/activity/pageParams";
 import { PRODUCT_NAME } from "@/lib/brand";
@@ -32,12 +33,14 @@ export default async function ActivityPage({
   const project = first(params.project)?.trim();
   const member = first(params.member)?.trim();
   return (
-    <ActivityDashboard
-      initialRange={rangeFromSearch(search)}
-      initialView={viewFromSearch(search)}
-      initialBy={byFromSearch(search)}
-      initialProject={project ? project : null}
-      initialMember={member ? member : null}
-    />
+    <LanguageGate>
+      <ActivityDashboard
+        initialRange={rangeFromSearch(search)}
+        initialView={viewFromSearch(search)}
+        initialBy={byFromSearch(search)}
+        initialProject={project ? project : null}
+        initialMember={member ? member : null}
+      />
+    </LanguageGate>
   );
 }

@@ -2,7 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 
-import { LogFeed, type FeedNotice } from "@/components/LogFeed";
+import { LogFeed } from "@/components/onDemand/conversation";
+import type { FeedNotice } from "@/components/LogFeed";
 import { publishCloudRead } from "@/hooks/cloudReadStatus";
 import { useCloudTail, type CloudTailState } from "@/hooks/useCloudTail";
 import { useLocale, type Locale, type TFunction } from "@/lib/i18n";

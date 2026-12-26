@@ -4,7 +4,7 @@ import { LogIn } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { Z } from "@/components/layers";
-import { useLocale } from "@/lib/i18n";
+import { useLanguage, useLocale } from "@/lib/i18n";
 
 import { useSignInRequired } from "./teamClient";
 import { BUTTON } from "./ui";
@@ -20,11 +20,12 @@ import { BUTTON } from "./ui";
 export function TeamSessionGuard() {
   const required = useSignInRequired();
   const { t } = useLocale();
+  const { ready } = useLanguage();
   const [path, setPath] = useState<string | null>(null);
   useEffect(() => {
     setPath(window.location.pathname);
   }, []);
-  if (!required || path === null || path.startsWith("/sign-in") || path.startsWith("/join/")) return null;
+  if (!required || !ready || path === null || path.startsWith("/sign-in") || path.startsWith("/join/")) return null;
   const next = `${window.location.pathname}${window.location.search}${window.location.hash}`;
   return (
     <div className={`fixed inset-0 ${Z.overlay} flex items-center justify-center bg-canvas/80 p-4 backdrop-blur-[2px]`} data-team-sign-in-required="">

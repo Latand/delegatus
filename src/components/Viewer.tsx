@@ -26,7 +26,7 @@ import { OVERVIEW_CONTEXT, OVERVIEW_SLICE, viewBus } from "@/hooks/viewPresenceB
 import { projectDisplayName, projectTitle } from "@/lib/displayNames";
 import { cachedProjectName, rememberProjectNames } from "@/lib/client/projectNameCache";
 import { canonicalClientProject } from "@/lib/projects/clientAliases";
-import { syncOperatorLocale, useLocale } from "@/lib/i18n";
+import { syncOperatorLocale, useLanguage, useLocale } from "@/lib/i18n";
 import type { AttentionNotice } from "@/lib/attention/types";
 import type { FileEntry } from "@/lib/types";
 
@@ -39,6 +39,7 @@ import type { PrototypeReviewNotice } from "@/lib/prototypeReview/types";
 import { useDismissalOverlay, usePrototypeDismissalOverlay } from "./attention/dismissalOverlay";
 import { useDoneItems, useDoneItemsLoaded } from "./attention/doneItems";
 import { clearNotice, markNoticesSeen, usePhoneNotices } from "./attention/phoneNotices";
+import { openConversationView } from "./onDemand/conversation";
 import { BootShell } from "./BootShell";
 import { AttentionIsland } from "./attention/AttentionIsland";
 import { AttentionToast } from "./attention/AttentionToast";
@@ -62,21 +63,20 @@ import { roleNameById } from "./builderCopy";
 import { purgeLegacyOperatorCredential } from "./operatorCredential";
 import { ArtifactPreviewHost } from "./preview/ArtifactPreviewHost";
 import { ConversationTaskContext, useConversationTaskIndex } from "./feed/fileGrant";
-import { OnboardingHost } from "./onboarding/OnboardingDialog";
+import { OnboardingHost } from "./onboarding/OnboardingHost";
 import { OnboardingWalk } from "./onboarding/OnboardingWalk";
 import { publishBlockerNames, useWantedBlockerNames } from "./selfUpdate/blockerNames";
 import { useSelfUpdateFeed } from "./selfUpdate/useSelfUpdateFeed";
 import { openSelfUpdate } from "./selfUpdate/openSelfUpdate";
-import { SelfUpdateHost } from "./selfUpdate/SelfUpdateDialog";
+import { SelfUpdateHost } from "./selfUpdate/SelfUpdateHost";
 import { useDrainDecisionsLeaving } from "./selfUpdate/AutoDrainDecision";
-import { SettingsWindowHost } from "./settings/SettingsWindow";
+import { LateSettingsWindow } from "./settings/LateSettingsWindow";
 import { TelemetrySettingsHost } from "./telemetry/TelemetrySettings";
-import { LearnedRulesWindowHost } from "./roleMemory/LearnedRules";
-import { LinkedSettingsHost } from "./links/LinkedSettingsDialog";
-import { ExternalRelaySettingsHost } from "./externalRelay/ExternalRelaySettingsDialog";
-import { VoiceBridgeRelayHost } from "./voice/VoiceBridgeRelayHost";
+import { LearnedRulesWindowHost } from "./roleMemory/rulesEntry";
+import { LinkedSettingsHost } from "./links/LinkedSettingsHost";
+import { ExternalRelaySettingsHost } from "./externalRelay/ExternalRelaySettingsHost";
+import { LateCallHosts } from "./voice/LateCallHosts";
 import { VoiceComposerHost } from "./voice/VoiceComposerHost";
-import { VoicePipHost } from "./voice/VoicePipHost";
 import { VoiceCompanionHost } from "./voiceCompanion/VoiceCompanionHost";
 import { focusHandoffBus } from "./attention/focusHandoffBus";
 import { expandKanbanSeat } from "./kanban/kanbanSeatStore";
@@ -255,16 +255,6 @@ const LEGATUS_ENTRY = "llvLegatus";
     put lands the tab back on the silent default view this fix exists to kill. */
 const UNKNOWN_FRAGMENT_NOTICE_MS = 6_000;
 
-const noSubscription = () => () => {};
-
-/* Client-mount gate for everything that reads the browser (#2071, D1). The
-   server and the hydration render agree on `false` and draw the boot shell;
-   the client re-renders with `true` right after hydrating and mounts the app,
-   whose state then starts from the hash and storage instead of from a guess. */
-function useMounted(): boolean {
-  return useSyncExternalStore(noSubscription, () => true, () => false);
-}
-
 /** The storage the first frame reads, or null in private mode. */
 function readStored(key: string): string | null {
   try {
@@ -275,8 +265,12 @@ function readStored(key: string): string | null {
 }
 
 
+/* Client-mount gate for everything that reads the browser (#2071, D1). The
+   server and the hydration render agree on "not ready" and draw the boot shell;
+   the client mounts the app once the reader's language is here, and its state
+   then starts from the hash and storage instead of from a guess. */
 export function Viewer() {
-  return useMounted() ? <ViewerApp /> : <BootShell />;
+  return useLanguage().ready ? <ViewerApp /> : <BootShell />;
 }
 
 function ViewerApp() {
@@ -665,6 +659,7 @@ function ViewerApp() {
       setStaleFocusNotice(false);
       const next = readHash();
       if (next.filePath || next.conversationId) {
+        openConversationView();
         dispatchCatalogPin({ kind: "release" });
         setFocusRequest(null);
         setPendingHash(next);
@@ -1022,6 +1017,7 @@ function ViewerApp() {
      screen it left. */
   const openFile = useCallback(
     (file: FileEntry) => {
+      openConversationView();
       const key = projectKey(file);
       /* An agent's conversation opened from its stage writes no entry of its
          own: the one the tab stands on takes its name before it is left. The
@@ -2249,18 +2245,17 @@ function ViewerApp() {
         />
       )}
       {/* The one Settings window: the header menu's Settings, «Open Keys» and the install notice open it. */}
-      <SettingsWindowHost project={project === OVERVIEW ? null : project} />
+      <LateSettingsWindow project={project === OVERVIEW ? null : project} />
       {/* Role memory's rules window, opened from the board's ⋯ and from a stage report's rule line. */}
       <LearnedRulesWindowHost projectNames={projectDisplayNames} />
       <ExternalRelaySettingsHost />
       {/* #691: the ONE voice conversation panel, portalled into the card's dock
           slot or the floating PiP window. Mounted here rather than in the card
           because the card unmounts on board navigation while the call keeps
-          running. Renders nothing until a call starts. */}
-      <VoicePipHost mobile={isMobile} />
-      {/* #691 §4: the manager→call report relay, on its own mount because its
-          lifetime is the call's, never the floating window's. */}
-      <VoiceBridgeRelayHost />
+          running. With it, #691 §4: the manager→call report relay, on its own
+          mount because its lifetime is the call's, never the floating window's.
+          Neither is downloaded before a call starts. */}
+      <LateCallHosts mobile={isMobile} />
       {/* #691 hoist: the owner of every conversation card's composer machinery.
           Cards publish a place; the composer's lifetimes (dictation, attachment
           object URLs, outbox) live here and survive the card unmounting mid-call. */}

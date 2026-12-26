@@ -261,12 +261,17 @@ test("an expired task's admissions are filtered to its kept rows, so resurfacing
 test("lanes keep attempt skeletons, the latest report per stage and their stored revision", () => {
   const summary = boardSummary(input());
   const running = summary.pipelines.find(row => row.id === "running")!;
-  expect(running.spec).toBe(LONG);
-  expect(summary.pipelines.find(row => row.id === "recent-done")).not.toHaveProperty("spec");
+  // Frozen prompts, the specification and report prose are read with the lane.
+  for (const row of summary.pipelines) {
+    expect(row).not.toHaveProperty("spec");
+    for (const stage of row.stages) {
+      const frozen = row.state === "completed" || row.state === "closed" || row.runs.some(run => run.stageId === stage.id && run.attempts.length);
+      expect(stage.prompt).toBe(frozen ? "" : pipelines.find(lane => lane.id === row.id)!.stages.find(full => full.id === stage.id)!.prompt);
+    }
+  }
   expect(running.boardRevision).toBe("revision-running");
   expect(running.omitted).toEqual({ texts: true });
   expect(running.cursor!.input).toBeNull();
-  expect(running.stages[0]!.prompt).toBe("Editable prompt");
   expect(running.stages[0]!.effectiveRole!.promptScaffold).toBeNull();
   const [older, , latest] = running.runs[0]!.attempts;
   expect(older!.input).toBeNull();
@@ -276,17 +281,19 @@ test("lanes keep attempt skeletons, the latest report per stage and their stored
   expect(older!.report!.summary).toBeNull();
   expect(older!.report!.result).toBe("Visible result");
   expect(older!.report).not.toHaveProperty("taskSummary");
+  expect(older!.report).not.toHaveProperty("provenance");
   expect(latest!.state).toBe("running");
   expect(running.stageReports!.map(entry => entry.seq)).toEqual([3]);
-  expect(running.stageReports![0]!.summary!.length).toBe(BOARD_TEXT_CLIP);
+  // Empty text says there is one to read; null says the stage wrote none.
+  expect(running.stageReports![0]!.summary).toBe("");
+  const silent = boardSummaryLanes([], [{ ...pipelines[0]!, stageReports: [{ ...pipelines[0]!.stageReports![0]!, summary: null }] }]).pipelines[0]!;
+  expect(silent.stageReports![0]!.summary).toBeNull();
   expect(running.delivery!.journal).toEqual([]);
   expect(running.delivery!.operation).toEqual({ id: "publication-1", epoch: 1, sha: "a".repeat(40), state: "pending" });
   expect(running.decisionAnswers![0]!.question.length).toBe(BOARD_TEXT_CLIP);
   // A question the lane asks keeps the author's whole text.
   const parked = summary.pipelines.find(row => row.id === "parked")!;
   expect(parked.runs[1]!.attempts[0]!.report!.summary).toBe(LONG);
-  // A completed lane takes no prompt edit, so its prompts are not carried.
-  expect(summary.pipelines.find(row => row.id === "recent-done")!.stages.map(stage => stage.prompt)).toEqual(["", ""]);
   // The stored lanes are untouched.
   expect(pipelines[0]!.runs[0]!.attempts[0]!.input).toBe(LONG);
 });
@@ -317,6 +324,9 @@ test("stage previews use the revision-matched lane for the complete prompt", asy
     await cache.revalidate();
     expect(await cache.readPipelineRecord(source.id)).toBe(true);
     const full = cache.read().pipelines[0]!;
+    expect(full.stages).toEqual(source.stages);
+    expect(full.spec).toBe(source.spec);
+    expect(full.stageReports).toEqual(source.stageReports);
     expect(renderStagePrompt(full, full.stages[0]!, full.stages[0]!.effectiveRole, "Relay")).toBe(renderStagePrompt(source, source.stages[0]!, source.stages[0]!.effectiveRole, "Relay"));
     expect(full.runs[0]!.attempts[0]!.report).toEqual(source.runs[0]!.attempts[0]!.report);
   } finally { cache.dispose(); }
@@ -497,9 +507,9 @@ test("a lane's question reads whole from the summary, whichever record holds its
     expect(laneQuestion(full)!.text).toBe(LONG.trim());
     expect(laneQuestion(projected[index]!)).toEqual({ ...laneQuestion(full)!, stage: projected[index]!.stages[1]! });
   }
-  /* The same entry on a lane that moved on is history and stays clipped. */
+  /* The same entry on a lane that moved on is history: its text is read with the lane. */
   const [moved] = boardSummary(input({ pipelines: [{ ...lanes[1]!, state: "running" } as Pipeline] })).pipelines;
-  expect(moved!.stageReports![0]!.summary!.length).toBe(BOARD_TEXT_CLIP);
+  expect(moved!.stageReports![0]!.summary).toBe("");
 });
 
 test("an accepted answer waiting for its launch reads the same from the summary", () => {

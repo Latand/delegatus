@@ -1,5 +1,4 @@
-import { en } from "@/lib/i18n/en";
-import { translate, getLocale, type MessageKey } from "@/lib/i18n";
+import { translate, getLocale, hasMessage } from "@/lib/i18n";
 import type { FileEntry } from "@/lib/types";
 
 import { effortTint, effortTitle } from "./utils";
@@ -62,7 +61,7 @@ export function EffortScale({ effort, className, color, title }: {
   const locale = getLocale();
   const tier = (effort ?? "").trim().toLowerCase();
   const tierKey = `effortTier.${tier}`;
-  const word = tierKey in en ? translate(locale, tierKey as MessageKey) : (effort ?? "");
+  const word = hasMessage(tierKey) ? translate(locale, tierKey) : (effort ?? "");
   const label = title ?? translate(locale, "util.effortTitle", { effort: word });
   return (
     <span

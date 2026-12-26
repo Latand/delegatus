@@ -5,7 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { useCoarsePointer } from "@/hooks/useCoarsePointer";
 
 import { Check, Copy } from "../icons";
-import { tr } from "./parse";
+import { tr } from "./tr";
 
 /** Clipboard write with a hidden-textarea fallback: the viewer is also opened
     over plain-http LAN origins where navigator.clipboard does not exist. */

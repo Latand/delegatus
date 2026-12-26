@@ -4,7 +4,7 @@ import { useEffect, useSyncExternalStore } from "react";
 
 import { indexedConversationFile } from "@/lib/accounts/identity";
 import type { FileEntry } from "@/lib/types";
-import { ConversationComposerCore } from "@/components/ConversationComposer";
+import { ConversationComposerCore } from "@/components/onDemand/conversation";
 import {
   getLiveCall,
   getServerLiveCall,

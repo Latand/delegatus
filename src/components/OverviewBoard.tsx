@@ -33,6 +33,7 @@ import { projectRoots } from "./navigation/useSidebarProjects";
 import { OverviewColumnsSkeleton } from "./navigation/OverviewSkeleton";
 import type { Fleet } from "./navigation/fleet";
 import type { OverviewTarget } from "./navigation/useOverviewWork";
+import { OVERVIEW } from "@/lib/client/projectNameCache";
 import { PhoneKanbanSkeleton } from "./skeletons";
 import { attentionEntryProject, needsYouHolds, type MobileAttentionEntry } from "./attention/attentionQueue";
 
@@ -216,7 +217,7 @@ export function OverviewBoard({ files, projectCatalog, projectDisplayNames = {},
   ) : degraded || allSummaries.length ? null : !loaded ? (
     /* Not answered yet (#2071): the shape of the board, never the first
        run, which is a claim that nothing exists. */
-    isMobile ? <PhoneKanbanSkeleton seat={false} /> : <LoadingColumns />
+    isMobile ? <PhoneKanbanSkeleton project={OVERVIEW} seat={false} /> : <LoadingColumns />
   ) : (
     /* First run (issue #1162). A board with nothing on it used to state
        the fact and stop there; it now says where sessions come from and

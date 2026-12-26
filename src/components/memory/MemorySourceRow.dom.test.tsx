@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Window } from "happy-dom";
-import { act } from "react";
+import { act, useEffect } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { setLocale, translate } from "@/lib/i18n";
@@ -338,4 +338,13 @@ for (const lang of ["en", "uk"] as const) test(`${lang}: without an orchestrator
   await act(async () => { switchOf(second).click(); });
   await settle();
   expect(puts).toEqual([{ source: "delegatus" }]);
+});
+
+test("a host hears a state before the frame that shows it is painted, so what it offers never lags the line", async () => {
+  serve(() => VIEWS.engines);
+  const order: string[] = [];
+  const Painted = () => { useEffect(() => { order.push("painted"); }, []); return null; };
+  const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host);
+  await act(async () => { root!.render(<><Painted /><MemorySourceRow onState={(state) => order.push(state)} /></>); });
+  expect(order.slice(0, 2)).toEqual(["loading", "painted"]);
 });

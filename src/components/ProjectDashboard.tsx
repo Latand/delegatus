@@ -51,7 +51,7 @@ import { openProjectReviewHistory } from "./flows/ReviewHistory";
 import { isDirectReviewFlow } from "./flows/directReviewGroups";
 import { claimedReviewerDescendantPaths, isActiveFlow, resolveFlowMemberPaths } from "./flows/flowModel";
 import { compactPipelineArtifactPaths, compactPipelineLayoutFlows, createDraftPipeline, excludeCompactPipelineArtifacts, patchPipeline, pipelineFullPanePaths, pipelinesForProject, replaceCompactPipelineEphemeral, resolvePipelineMemberPaths, type PipelineDraftSource, type PipelineTemplate } from "./pipelines/pipelineModel";
-import { PipelineTemplatePicker } from "./pipelines/PipelineTemplatePicker";
+import { PipelineTemplatePicker } from "./onDemand/dialogs";
 import { createProjectDashboardDerivation } from "./projectDashboardDerivation";
 import { buildSubagentTrays, subagentTraySignature } from "./scheme/subagentTray";
 import type { SubagentTrayApi } from "./scheme/subagentTray";
@@ -120,7 +120,7 @@ import { BridgeReportsRow } from "./BridgeReportsRow";
 import { MergeOnReviewRow } from "./MergeOnReviewRow";
 import { PipelineStageRuntimeRow } from "./PipelineStageRuntimeRow";
 import { ShareProjectRow } from "./links/ShareProjectRow";
-import { LearnedRulesRow } from "./roleMemory/LearnedRules";
+import { LearnedRulesRow } from "./roleMemory/rulesEntry";
 import { SoundToggle } from "./SoundToggle";
 import { BAR_MENU_ROW, BarMenuGroup, BarMenuSection, BarMoreMenu, BarPanelToggles, DashboardBar, type BarFitStep } from "./ProjectBar";
 
@@ -2512,7 +2512,7 @@ function ProjectDashboardView({
               {!boardReady ? (
                 /* The shape of what is coming: the board's tabs and cards, or
                    a conversation's feed when one is on top. */
-                catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton /> : <FeedSkeleton />
+                catalogFailures > 0 ? <CatalogFailureNotice failures={catalogFailures} className="mt-[12vh]" /> : mobileConversationKey === null ? <PhoneKanbanSkeleton project={project} /> : <FeedSkeleton />
               ) : mobileBoardLeaf ? (
                 /* The phone's board is the desktop's status columns (#2072
                    slice 4): the same bands, the same model and counts, one
