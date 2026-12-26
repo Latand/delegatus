@@ -10,7 +10,8 @@
  *   ?look=1|2|3
  *   &state=opened|clean|role|contents|started   the five states
  *          bare                                 a clean start in the home folder
- *   &repo                                       the repository's file switched on
+ *          usual                                the usual mode with a project picked
+ *   &repo                                       the repository's instructions switched on
  *   &engine=claude|codex   &theme=light|dark
  */
 import { useCallback, useState } from "react";

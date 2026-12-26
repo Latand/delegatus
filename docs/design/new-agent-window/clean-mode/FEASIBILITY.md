@@ -9,6 +9,8 @@ Code 2.1.358 and `codex app-server` 0.180.0, run on 2026-12-26. Each CLI ran in
 a throw-away home with marked instruction files, against a stand-in model on a
 loopback port with every other address blocked. No account was used and nothing
 was paid for. The marks that arrived in the model's request are the evidence.
+Claude's launches with the repository's files were then run a second time, to see
+whether the files of parent folders can stay out.
 
 ## What puts our memory and rules in today
 
@@ -64,7 +66,8 @@ repository. The start request has no field for it
 | Account skills, commands, hooks | ● | ● | · | · | · |
 | Automatic memory | ● | · | · | · | · |
 | Delegatus rules | ● | · | · | · | · |
-| Repository `CLAUDE.md`, `AGENTS.md` by import, `.claude/rules`, a subfolder's and a parent folder's `CLAUDE.md` | ● | ● | · | ● | · |
+| Repository `CLAUDE.md`, `AGENTS.md` by import, `.claude/rules`, a subfolder's `CLAUDE.md` | ● | ● | · | ● | · |
+| A parent folder's `CLAUDE.md` | ● | ● | · | ●, and · with `claudeMdExcludes` | · |
 | Repository skills and hooks | ● | ● | · | ● | · |
 | `CLAUDE.local.md` | ● | ● | · | · | · |
 | **Delegatus tools and their introduction** | ● | ● | ● | ● | **·** |
@@ -73,8 +76,16 @@ repository. The start request has no field for it
 - **Clean** is `cleanMemory` with `--setting-sources ""`. The flag is in use
   already for provider accounts (`claudeStreamBrokerHost.ts:1642`).
 - **With the repository's files** it is `--setting-sources project`. That one
-  value brings the repository's skills, its hooks and a parent folder's
-  `CLAUDE.md` along; the CLI has no value that brings the file alone.
+  value brings the repository's file, its skills and its hooks together; the CLI
+  has no value for the file alone. The switch in the window names all three.
+- **Parent folders** come along with `project`, and they lie outside the
+  repository. The setting `claudeMdExcludes` in the launch's own `--settings`
+  file keeps them out: it lists `CLAUDE.md`, `.claude/CLAUDE.md` and
+  `.claude/rules/**` of every folder above the repository. With it the marks of
+  the parent folders were gone and every mark of the repository still arrived.
+  The home folder is one of those parents, so its `.claude/CLAUDE.md` is on the
+  list as well: the CLI skipped it under the real `HOME` and read it under
+  another one.
 - `--safe-mode` drops the Delegatus tools, so it cannot serve here.
 
 **Permission rules must be copied, or they are lost.** The CLI reads
@@ -114,7 +125,8 @@ add text (`SessionStart`, `UserPromptSubmit`).
 - **With the repository's files** `project_doc_max_bytes` keeps its default.
 - Codex reads `AGENTS.md` up to the repository's root. It never read
   `CLAUDE.md`, and Claude reads `AGENTS.md` only where `CLAUDE.md` imports it.
-  The window therefore names the file of the chosen engine.
+  The window therefore names the load of the chosen engine: `AGENTS.md` for
+  Codex; `CLAUDE.md`, skills and hooks for Claude.
 
 What the clean home has to hold:
 
@@ -154,8 +166,9 @@ maintainer and Legatus belong to seats.
 - **Before the start** the rules are read from `/api/role-memory`
   (`src/app/api/role-memory/route.ts:21`). With many rules a selector may leave
   some out at the start (`src/lib/memory/roleSelect.ts:86`), so the list shows
-  what may go in.
-- **After the start** Delegatus knows what it sent. Codex also answers which
+  what may go in and the window writes «до 14 правил».
+- **After the start** Delegatus knows what it sent, so the window writes the
+  exact number. Codex also answers which
   instruction files it loaded (`instructionSources` of `thread/start`). Claude's
   first event names tools, skills and agents and says nothing about instruction
   files.

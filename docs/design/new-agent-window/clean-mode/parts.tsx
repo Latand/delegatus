@@ -4,8 +4,8 @@
  * that takes the window over. Product components are used where they exist;
  * what is new is drawn with the product's tokens.
  */
-import { Check, ChevronDown, FileText, Folder, Layers, Package, PenLine, Plus, Wrench, X } from "lucide-react";
-import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { Check, ChevronDown, FileText, Folder, Layers, PenLine, Plus, Wrench, X } from "lucide-react";
+import { useEffect, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { BranchPane } from "@/components/BranchPane";
@@ -24,7 +24,7 @@ import { CLEAN_ROLE_IDS } from "@/lib/memory/eligibility";
 import type { FrameRole } from "@/lib/roleFrames";
 import { ROLE_IDS } from "@/lib/roles/types";
 
-import { PROJECT_KEYS, rulesOf, started, t, TITLE, WORDS, type Change, type Start } from "./data";
+import { PROJECT_KEYS, rulesOf, started, t, TITLE, WORDS, type Change, type RoleRules, type Start } from "./data";
 
 export const FOCUS = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40";
 
@@ -40,9 +40,6 @@ export interface LookProps {
 const SEATS: readonly string[] = ["orchestrator", "legatus", "maintainer"];
 export const ROLES = ROLE_IDS.filter((role) => !SEATS.includes(role) && !(CLEAN_ROLE_IDS as readonly string[]).includes(role)) as readonly FrameRole[];
 export const nameOf = (role: FrameRole) => roleNameById(t as never, role);
-export const countOf = (role: FrameRole) => t("roleMemory.total", { count: rulesOf(role).count });
-/** The file the chosen engine reads in a repository. */
-export const repoFile = (start: Start) => (start.engine === "claude" ? "CLAUDE.md" : "AGENTS.md");
 /** The role that goes in: only a clean start takes one. */
 export const roleOf = (start: Start) => (start.mode === "clean" ? start.role : null);
 
@@ -140,7 +137,7 @@ export function StartButton({ start, change, phone = false }: { start: Start; ch
       type="button"
       data-start-agent=""
       disabled={!start.text.trim()}
-      onClick={() => change({ started: true, open: false })}
+      onClick={() => change({ started: true, open: false, read: false })}
       className={`shrink-0 rounded-control bg-brand font-semibold text-on-brand hover:opacity-90 disabled:opacity-50 ${phone ? "h-11 w-full text-body" : "h-8 px-3.5 text-ui"} ${FOCUS}`}
     >
       {t("nav.start.send")}
@@ -171,19 +168,24 @@ export function Question({ start, change, className }: { start: Start; change: C
     />
   );
 }
+/** Whether the page is lower than `px`: a small window, or the phone with its keyboard open. */
+export function useLowerThan(px: number) {
+  const query = window.matchMedia(`(max-height: ${px}px)`);
+  return useSyncExternalStore((tell) => { query.addEventListener("change", tell); return () => query.removeEventListener("change", tell); }, () => query.matches);
+}
 export const FIELD = "rounded-control border border-border bg-canvas px-3 py-2 focus:border-accent max-sm:bg-card";
 
 /** A list that drops from the control that names the current choice; on the phone, the product's sheet. */
 export function useDrop(phone: boolean) {
   const [open, setOpen] = useState<{ of: string; anchor: HTMLElement } | null>(null);
-  const drop = (of: string, choices: readonly DropChoice[], onPick: (id: string) => void, label: string, width?: number) => (open?.of !== of ? null : phone ? (
+  const drop = (of: string, choices: readonly DropChoice[], onPick: (id: string) => void, label: string, width?: number, align?: "left" | "right") => (open?.of !== of ? null : phone ? (
     <PhoneSheet title={label} onClose={() => setOpen(null)}>
       {choices.map((choice) => (
         <MobileSheetRow key={choice.id} icon={choice.lead} label={choice.label} checked={choice.checked} trailing={choice.checked ? <Check className="h-[18px] w-[18px] text-accent" aria-hidden /> : null} onSelect={() => { setOpen(null); onPick(choice.id); }} />
       ))}
     </PhoneSheet>
   ) : (
-    <DropMenu anchor={open.anchor} label={label} width={width ?? Math.max(220, open.anchor.offsetWidth)} of={of === "project" ? "project" : "agent"} choices={choices}
+    <DropMenu anchor={open.anchor} label={label} align={align} width={width ?? Math.max(220, open.anchor.offsetWidth)} of={of === "project" ? "project" : "agent"} choices={choices}
       onClose={(back) => { if (back) open.anchor.focus(); setOpen(null); }}
       onPick={(id) => { open.anchor.focus(); setOpen(null); onPick(id); }} />
   ));
@@ -205,8 +207,8 @@ export const modelName = (start: Start) => {
 };
 export const projectName = (start: Start) => start.project || t("nav.start.home");
 
-/** The project and the agent, as the built window has them (`labelled`), or as two bare controls in one line. */
-export function Pickers({ start, change, phone, labelled }: { start: Start; change: Change; phone: boolean; labelled: boolean }) {
+/** The project and the agent, as the built window has them (`labelled`), or as two bare controls in one line. `boxed`: without their names, still drawn as fields. */
+export function Pickers({ start, change, phone, labelled, boxed = labelled }: { start: Start; change: Change; phone: boolean; labelled: boolean; boxed?: boolean }) {
   const { drop, of, toggle } = useDrop(phone);
   const pick = (key: "project" | "agent", label: string, value: string, lead: ReactNode) => {
     const control = (
@@ -217,10 +219,10 @@ export function Pickers({ start, change, phone, labelled }: { start: Start; chan
         aria-expanded={of === key}
         aria-label={`${label}: ${value}`}
         onClick={(event) => toggle(key, event.currentTarget)}
-        className={`flex min-w-0 items-center gap-2 rounded-control text-left text-ui ${labelled ? "flex-1 border border-border bg-canvas px-2.5 hover:border-strong max-sm:bg-card" : "px-2 hover:bg-canvas"} ${phone ? "min-h-11" : "min-h-8"} ${FOCUS}`}
+        className={`flex min-w-0 items-center gap-2 rounded-control text-left text-ui ${boxed ? "flex-1 border border-border bg-canvas px-2.5 hover:border-strong max-sm:bg-card" : "px-2 hover:bg-canvas"} ${phone ? "min-h-11" : "min-h-8"} ${FOCUS}`}
       >
         {lead}
-        <span className={`min-w-0 py-1 leading-4 [overflow-wrap:anywhere] ${labelled ? "flex-1" : ""}`}>{value}</span>
+        <span className={`min-w-0 py-1 leading-4 [overflow-wrap:anywhere] ${boxed ? "flex-1" : ""}`}>{value}</span>
         <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted" aria-hidden />
       </button>
     );
@@ -250,27 +252,50 @@ export interface Part {
   icon: ReactNode;
   label: string;
   note?: string;
-  /** Goes in now. The repository's file is listed while it is off, with its switch. */
+  /** Goes in now. What a clean start leaves out keeps its place, struck out; the repository's part keeps its switch. */
   on: boolean;
-  /** The rules that can be read. */
-  rules?: { count: number; first: string[] };
+  /** The role's rules that can be read. */
+  rules?: RoleRules;
   /** Which of the person's own rules it is. */
   index?: number;
 }
-const glyph = (Icon: typeof FileText, size: number) => <Icon style={{ width: Math.min(18, size * 0.8), height: Math.min(18, size * 0.8) }} className="text-secondary" aria-hidden />;
+export const glyphOf = (Icon: typeof FileText, size: number) => <Icon style={{ width: size, height: size }} className="text-secondary" aria-hidden />;
 
-/** What the agent receives, in one order everywhere. */
+/** What the agent receives, in one order everywhere; `size` is its icons'. */
 export function partsOf(start: Start, size: number): Part[] {
   const role = roleOf(start);
   const clean = start.mode === "clean";
   return [
-    { id: "tools", icon: glyph(Wrench, size), label: WORDS.tools, on: true },
-    ...(clean ? [] : [{ id: "memory" as const, icon: glyph(Layers, size), label: WORDS.memory, on: true }]),
-    ...(role ? [{ id: "role" as const, icon: <RoleAvatar role={role} size={size} />, label: nameOf(role), note: countOf(role), on: true, rules: rulesOf(role) }] : []),
+    { id: "tools", icon: glyphOf(Wrench, size), label: WORDS.tools, on: true },
+    { id: "memory", icon: glyphOf(Layers, size), label: WORDS.memory, on: !clean },
+    ...(role ? [{ id: "role" as const, icon: glyphOf(Layers, size), label: WORDS.roleMemory, on: true, rules: rulesOf(role) }] : []),
     /* The home folder holds no repository, so there is nothing to switch. */
-    ...(start.project ? [{ id: "repo" as const, icon: glyph(FileText, size), label: WORDS.repo, note: repoFile(start), on: !clean || start.repo }] : []),
-    ...start.rules.map((rule, index) => ({ id: "rule" as const, icon: glyph(PenLine, size), label: rule, on: true, index })),
+    ...(start.project ? [{ id: "repo" as const, icon: glyphOf(FileText, size), label: WORDS.repo, note: WORDS.repoLoad[start.engine], on: !clean || start.repo }] : []),
+    ...start.rules.map((rule, index) => ({ id: "rule" as const, icon: glyphOf(PenLine, size), label: rule, on: true, index })),
   ];
+}
+
+/** A part that stays out: struck through, so its colour is not the only sign. */
+export const OUT = "text-secondary line-through decoration-1";
+
+const lower = (text: string) => text.charAt(0).toLocaleLowerCase("uk") + text.slice(1);
+/** What goes in, as one sentence. Look 1 shows the repository's part beside its switch and leaves it out here. */
+export function summary(start: Start, withRepo = true): string {
+  const parts = partsOf(start, 14).filter((part) => part.on && (withRepo || part.id !== "repo"));
+  if (parts.length === 1 && !(start.project && start.repo)) return `Лише ${lower(parts[0]!.label)}`;
+  const own = start.rules.length;
+  const words = parts.filter(({ id }) => id !== "rule").map((part) => (part.id === "tools" ? part.label : lower(part.label)));
+  return [...words, ...(own ? [lower(own === 1 ? WORDS.yourRule : t("roleMemory.total", { count: own }))] : [])].join(", ");
+}
+
+/** The way into the role's rules. Before the start it says how many can go in, after it how many went. */
+export function ReadRules({ start, change, rules, phone, className = "" }: { start: Start; change: Change; rules: RoleRules; phone: boolean; className?: string }) {
+  return (
+    <button type="button" data-read-rules="" aria-expanded={start.read} onClick={() => change({ read: !start.read })}
+      className={`shrink-0 rounded-control text-ui font-semibold text-accent hover:underline ${phone ? "min-h-11" : "min-h-7"} ${className} ${FOCUS}`}>
+      {start.started ? t("roleMemory.total", { count: rules.sent }) : WORDS.upTo(rules.count)}
+    </button>
+  );
 }
 
 export function RepoSwitch({ start, change, phone }: { start: Start; change: Change; phone: boolean }) {
@@ -278,24 +303,24 @@ export function RepoSwitch({ start, change, phone }: { start: Start; change: Cha
 }
 
 /** The first rules of a role and how many are left; pressed, the rest would follow. */
-export function RuleList({ rules, phone }: { rules: { count: number; first: string[] }; phone: boolean }) {
+export function RuleList({ start, rules, phone }: { start: Start; rules: RoleRules; phone: boolean }) {
   return (
     <div data-role-rules="" className="flex flex-col items-start text-ui leading-[18px] text-secondary">
       <ul className="flex list-disc flex-col gap-1 pl-4">
         {rules.first.map((rule) => <li key={rule}>{rule}</li>)}
       </ul>
-      <button type="button" className={`rounded-control pl-4 font-semibold text-accent hover:underline ${phone ? "min-h-11" : "min-h-7"} ${FOCUS}`}>{WORDS.more(rules.count - rules.first.length)}</button>
+      <button type="button" className={`rounded-control pl-4 font-semibold text-accent hover:underline ${phone ? "min-h-11" : "min-h-7"} ${FOCUS}`}>{WORDS.more((start.started ? rules.sent : rules.count) - rules.first.length)}</button>
     </div>
   );
 }
 
 /** A rule of the person's own: one line, added with Enter. */
-export function AddRule({ start, change, phone, iconWidth, className = "" }: { start: Start; change: Change; phone: boolean; /** The icon column of the rows above. */ iconWidth: string; className?: string }) {
+export function AddRule({ start, change, phone, iconWidth, tall = false, className = "" }: { start: Start; change: Change; phone: boolean; /** The icon column of the rows above. */ iconWidth: string; /** As tall as the rows above, where they are 40 px. */ tall?: boolean; className?: string }) {
   const [writing, setWriting] = useState(false);
   if (!writing) {
     return (
-      <button type="button" data-add-rule="" onClick={() => setWriting(true)} className={`flex items-center rounded-control text-ui font-semibold text-secondary hover:text-primary ${phone ? "min-h-11" : "min-h-8"} ${className || "gap-2"} ${FOCUS}`}>
-        <span className={`grid shrink-0 place-items-center ${iconWidth}`}><Plus className="h-4 w-4" aria-hidden /></span>
+      <button type="button" data-add-rule="" onClick={() => setWriting(true)} className={`flex items-center rounded-control text-ui font-semibold text-secondary hover:text-primary ${phone ? "min-h-11" : tall ? "min-h-10" : "min-h-8"} ${className || "gap-2"} ${FOCUS}`}>
+        <span className={`grid shrink-0 place-items-center ${iconWidth}`}><Plus className={iconWidth === "w-3.5" ? "h-3.5 w-3.5" : "h-4 w-4"} aria-hidden /></span>
         {WORDS.addRule}
       </button>
     );
@@ -329,9 +354,9 @@ export function RemoveRule({ start, change, index, phone }: { start: Start; chan
 
 /* ---------- the conversation ---------- */
 
-/** The mode, the model and the project, in the header's quiet line. */
+/** The mode and the project, in the header's quiet line; the composer names the model. */
 export function Identity({ start, plain = false }: { start: Start; plain?: boolean }) {
-  const words = [start.mode === "clean" ? WORDS.clean : WORDS.usual, modelName(start), projectName(start)];
+  const words = [start.mode === "clean" ? WORDS.clean : WORDS.usual, projectName(start)];
   if (plain) return words.join(" · ");
   return <span className="min-w-0 truncate text-label text-muted">{words.join(" · ")}</span>;
 }
@@ -359,17 +384,6 @@ export function StartedHeader({ start, onClose, children }: { start: Start; onCl
       {children}
       <IconButton label={t("common.close")} onClick={onClose}><X className="h-4 w-4" aria-hidden /></IconButton>
     </div>
-  );
-}
-
-/** What a started agent got, on the phone: one press in the bar. */
-export function PhoneGot({ children }: { children: ReactNode }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <IconButton label={WORDS.agentGot} phone onClick={() => setOpen(true)}><Package className="h-5 w-5" aria-hidden /></IconButton>
-      {open ? <PhoneSheet title={WORDS.agentGot} onClose={() => setOpen(false)}><div className="px-4 pb-4">{children}</div></PhoneSheet> : null}
-    </>
   );
 }
 

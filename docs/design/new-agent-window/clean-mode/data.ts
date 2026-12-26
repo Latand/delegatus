@@ -19,8 +19,8 @@ import type { FileEntry, ProjectCatalogEntry } from "@/lib/types";
 const params = new URLSearchParams(location.search);
 const one = <T extends string>(name: string, values: readonly T[]): T => values.find((value) => value === params.get(name)) ?? values[0]!;
 export const LOOK = one("look", ["1", "2", "3"]);
-/** `bare`: a clean start in the home folder with no role. */
-export const STATE = one("state", ["opened", "clean", "role", "contents", "started", "bare"]);
+/** `bare`: a clean start in the home folder with no role. `usual`: the usual mode with a project picked. */
+export const STATE = one("state", ["opened", "clean", "role", "contents", "started", "bare", "usual"]);
 export const ENGINE = one("engine", ["claude", "codex"]);
 const THEME = one("theme", ["light", "dark"]);
 
@@ -50,14 +50,19 @@ export const WORDS = {
   addRole: "Додати роль",
   noRole: "Без ролі",
   tools: "Інструменти Delegatus",
-  memory: "Пам’ять і правила",
+  memory: "Пам’ять і\u00a0правила",
+  roleMemory: "Пам’ять ролі",
   repo: "Інструкції репозиторію",
+  /** Everything the switch brings: Claude has no way to take the file alone (FEASIBILITY.md). */
+  repoLoad: { claude: "CLAUDE.md, навички, хуки", codex: "AGENTS.md" },
   addRule: "Додати правило",
   yourRule: "Ваше правило",
   ruleField: "Ваше правило для цього агента",
   remove: "Прибрати",
   rules: "Правила",
   more: (count: number) => `Ще ${count}`,
+  /** Before the start a selector may still leave some out, so the count is a ceiling. */
+  upTo: (count: number) => `до ${count} ${count % 10 === 1 && count % 100 !== 11 ? "правила" : "правил"}`,
 };
 
 /* ---------- the start ---------- */
@@ -75,8 +80,10 @@ export interface Start {
   /** The repository's own instruction file goes in with a clean start. */
   repo: boolean;
   rules: string[];
-  /** What goes in is opened. */
+  /** Look 1's list of what goes in is opened. */
   open: boolean;
+  /** The role's rules are unfolded. */
+  read: boolean;
   started: boolean;
 }
 export type Change = (next: Partial<Start>) => void;
@@ -85,7 +92,7 @@ const QUESTION = "Як скоротити запис до лікаря? Поди
 export const TITLE = "Скоротити запис";
 const OWN_RULE = "Показуй два варіанти, перш ніж радити.";
 export const FIRST: Start = {
-  mode: STATE === "opened" ? "usual" : "clean",
+  mode: STATE === "opened" || STATE === "usual" ? "usual" : "clean",
   engine: ENGINE,
   model: ENGINE === "claude" ? "claude-opus-5-6" : "gpt-6.2-sol",
   project: STATE === "opened" || STATE === "bare" ? "" : "clinic-site",
@@ -94,15 +101,27 @@ export const FIRST: Start = {
   repo: params.has("repo"),
   rules: STATE === "contents" || STATE === "started" ? [OWN_RULE] : [],
   open: STATE === "contents",
+  read: STATE === "contents",
   started: STATE === "started",
 };
 
-/** Invented rules: how many a role has, and the three read first. */
-export const ROLE_RULES: Partial<Record<FrameRole, { count: number; first: string[] }>> = {
-  architect: { count: 14, first: ["Спершу знайди в коді, де це вже вирішено.", "Показуй варіанти разом із ціною кожного.", "Перевіряй здогад на запущеній системі."] },
+export interface RoleRules {
+  /** How many the role has: the most that can go in. */
+  count: number;
+  /** How many the selector sent at the start. */
+  sent: number;
+  /** The three read first. */
+  first: string[];
+}
+/** Invented rules. */
+const ROLE_RULES: Partial<Record<FrameRole, RoleRules>> = {
+  architect: { count: 14, sent: 12, first: ["Спершу знайди в коді, де це вже вирішено.", "Показуй варіанти разом із ціною кожного.", "Перевіряй здогад на запущеній системі."] },
 };
 const OTHER_COUNTS: Partial<Record<FrameRole, number>> = { builder: 22, "visual-critic": 9, cleaner: 6, "prod-auditor": 5, deployer: 11, merger: 8 };
-export const rulesOf = (role: FrameRole) => ROLE_RULES[role] ?? { count: OTHER_COUNTS[role] ?? 3, first: ["Перевір результат, перш ніж казати «готово».", "Чуже не чіпай без дозволу."] };
+export const rulesOf = (role: FrameRole): RoleRules => {
+  const count = OTHER_COUNTS[role] ?? 3;
+  return ROLE_RULES[role] ?? { count, sent: count, first: ["Перевір результат, перш ніж казати «готово».", "Чуже не чіпай без дозволу."] };
+};
 
 /* ---------- invented projects and work ---------- */
 

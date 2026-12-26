@@ -25,23 +25,45 @@ product code changes here.
 | | 1. Faces | 2. Two halves | 3. One field |
 |---|---|---|---|
 | First thing seen | who will answer | the question and the load, side by side | the message |
-| Mode | two figures, the chosen one steps forward | a switch at the head of the load | a switch in the message's foot; on the phone in the bar |
-| Role | a row of costumes that dresses the figure | an empty place in the load, filled from a menu | the figure at the left opens a menu |
-| What goes in | a line of the form that opens in place | the right half, always open | attachments on the message; a role's opens under them |
-| Started | the header, with «Отримав» behind a press | the half stays beside the conversation | the attachments stay above the conversation |
+| Mode | two figures, the chosen one steps forward | a switch at the head of the load, beside the figure | a switch in the message's foot; on the phone in the bar |
+| Role | a row of costumes that dresses the figure | a field under the switch, dashed while empty | «Додати роль» among the attachments, then an attachment |
+| What goes in | one line of the form that opens in place | the right half, always open | attachments on the message |
+| Repository switch | under that line, always in sight | a row of the load | on its attachment |
+| Started, desktop | «Отримав» in the header opens the list | the half stays beside the conversation | the attachments stay above the conversation |
+| Started, phone | «Отримав» in the bar opens a sheet | a strip under the bar names the load and unfolds | the attachments stay above the conversation |
 | Window | 560 px | 880 px | 680 px |
 
 The figure means the same thing everywhere. Delegatus in the tuxedo is the usual
 agent. The engine's own mark is a clean one: the feed already draws an answer so
 when a conversation has no costume. A costume with the engine's mark at its foot
-is a clean agent with that role's memory.
+is a clean agent with that role's memory. Where the figure shrinks (a low window,
+an open list, the phone's keyboard) it stays whole.
+
+The signs mean one thing each:
+
+| Sign | Meaning |
+|---|---|
+| struck through | stays out: «Пам’ять і правила» of a clean start |
+| dashed | empty or switched off |
+| ⌄ | choose or open |
+| coloured «до 14 правил» | read the rules |
+| + | add |
 
 Shared behaviour:
 
 - The window opens in the usual mode with the home folder. A role chosen in
   clean mode is kept, unused, while the mode is usual.
+- «Пам’ять і правила» keeps its place in both modes and is struck through in
+  the clean one, so the switch shows what the agent loses. The closed line of
+  look 1 says it in words: «Лише інструменти Delegatus».
 - The home folder has no repository, so its row is absent there.
-- The row names the file the chosen engine reads: `CLAUDE.md` or `AGENTS.md`.
+- The repository's row names all that its switch brings: «CLAUDE.md, навички,
+  хуки» for Claude, «AGENTS.md» for Codex. Its switch is drawn in clean mode
+  alone; the usual mode always takes the repository's files.
+- The number of rules is a ceiling before the start («до 14 правил») and exact
+  after it («12 правил»).
+- The started header holds the mode and the project. The composer names the
+  model.
 - The window keeps its top edge and its width when the agent starts and grows
   downwards.
 - Permissions and review are as for every agent, so the window says nothing
@@ -74,13 +96,14 @@ Two things differ from the product today, in every look:
 
 1. **Clean launch.** One field in the start request and the launch profile, kept
    for every resume. Claude: `--setting-sources`, permissions copied, hooks that
-   add text left out. Codex: a clean home per account. A test with marked files
-   against a stand-in model, both CLIs, both states of the repository switch.
+   add text left out, the files of parent folders excluded. Codex: a clean home
+   per account. A test with marked files against a stand-in model, both CLIs,
+   both states of the repository switch.
 2. **Role memory alone.** Separate switches for the engine's memory and the
    role's rules, the role's scopes only, the message sent without the role's
    instructions.
 3. **What goes in.** One answer from the server for the window before the start,
-   and the launch's own record after it.
+   and the launch's own record after it, with the number of rules it sent.
 4. **The window** in the chosen look, the conversation in it, the phone's screen.
 
 Slices 1 to 3 are the same for every look. Each can ship alone behind the start
@@ -116,15 +139,40 @@ Frames stay out of the repository. Each look has five states, at 1440×900 and
 | `4-contents` | what goes in, opened, with a rule of the person's own |
 | `5-started` | the conversation in the same window |
 
-More frames: the role menu, what a started agent got, Codex with the
-repository's file on, a rule being written, the home folder, a 1000×700 window,
-and the phone with its keyboard open.
+More frames, for the looks and widths where the state exists:
 
-Read on every frame before it was kept: no text cut or outside its box, no
-sideways scroll, text at 4.5:1 or better, controls at least 24 px high on the
-desktop and 44 px on the phone, «Запустити» on the first screen. Each look was
-also walked by clicks at both widths: usual to clean, a role, another engine, the
-repository switch, an own rule, back and forth between the modes, the start.
+| Frame | State |
+|---|---|
+| `6-roles` | the role menu, looks 2 and 3 |
+| `6-got` | what the started agent got, opened: look 1, and look 2 on the phone |
+| `7-codex-repo-on` | Codex with the repository switch on |
+| `8-keyboard` | the phone with its keyboard open |
+| `9-between` | the opened list in a 1000×700 window |
+| `10-writing-rule` | a rule being written |
+| `11-home-folder` | clean mode in the home folder |
+| `12-usual-project` | the usual mode with a project picked |
+| `13-claude-repo-on` | Claude with the repository switch on |
+| `14-change-role` | another role in place of the chosen one, looks 2 and 3 |
+
+That makes 142 frames. Read on every one before it was kept:
+
+- no text cut or outside its box, no sideways scroll, nothing cut in half by a
+  scrolling area, no line that ends in a one-letter word;
+- text at 4.5:1 or better, controls at least 24 px high on the desktop and 44 px
+  on the phone, «Запустити» on the first screen;
+- in clean mode with a project one repository switch in sight, and in looks 2
+  and 3 «Пам’ять і правила» struck through in sight;
+- «до 14 правил» before the start and no «до» after it, the model and the role
+  each written once, two facts in the started header;
+- in the 1000×700 window the question and the project in sight with the list
+  open;
+- a menu covers no part of a word and stays off «Запустити».
+
+The phone with its keyboard open keeps the question, the project, the mode and
+«Запустити» in sight; in look 2 the load is a scroll below. Each look was also
+walked by clicks at both widths: usual to clean, a role, another role, another
+engine, the repository switch, an own rule, back and forth between the modes, the
+start.
 
 ## Deferred, not currently justified
 
