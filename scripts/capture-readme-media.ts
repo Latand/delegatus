@@ -87,13 +87,14 @@ const DESKTOP = { width: 1440, height: 896 };
 /* In progress holds the wide share, so a whole Done column and a stage chain
    on one line need more room. */
 const WIDE = { width: 1728, height: 944 };
-/* A phone frame at 416 × 848 px: Chrome printed a 390 × 844 px page as
+/* A phone frame at 416 × 896 px: Chrome printed a 390 × 844 px page as
    293.04 × 633.12 pt instead of 292.5 × 633, so its vector drew the frame a
    fraction smaller than its PNG. Sizes in multiples of 8 px print exact. At
    392 px the conversation bar's meta line («done · 30m ago · Opus 5.5 · high»)
    ran 16 px past its cell and the bar cut the reasoning tier to «h». 416 px,
-   the nearest multiple of 8 above a common 412 px phone, draws it whole. */
-const PHONE = { width: 416, height: 848 };
+   the nearest multiple of 8 above a common 412 px phone, draws it whole.
+   896 px holds a test run and the answer after it together. */
+const PHONE = { width: 416, height: 896 };
 
 /* The card the seat-tick monitor files in Inbox when it finds the demo seat's
    Viewer MCP unavailable. A board that shows it has a second Inbox task the
@@ -101,7 +102,21 @@ const PHONE = { width: 416, height: 848 };
 const MONITOR_ALARM_TEXT = ["Orchestrator seat cannot use its", "Viewer MCP"];
 
 const clickLabel = (page: Page, label: string) => page.locator(`[aria-label="${label}"]`).first().click();
-const clickText = (page: Page, text: string) => page.getByText(text, { exact: false }).first().click();
+/** Unfold every finished block of calls, then open the calls named. */
+async function openCalls(page: Page, titles: string[]): Promise<void> {
+  const folded = page.locator('[data-block="folded"] [data-block-line]');
+  await folded.first().waitFor();
+  while (await folded.count()) {
+    await folded.first().click();
+    await page.waitForTimeout(300);
+  }
+  for (const title of titles) {
+    const call = page.locator("[data-call]", { hasText: title }).first();
+    await call.locator(".tl-line").click();
+    await call.locator("[data-call-detail]").waitFor();
+  }
+  await page.waitForTimeout(500);
+}
 /* A project without an orchestrator opens with the create draft unfolded;
    the board shots fold it to its one-line bar. A screen too short for the
    chat opens with it folded already. */
@@ -192,7 +207,7 @@ async function alignReadersToMessages(page: Page, scope: string): Promise<void> 
 async function restFeedOnStep(page: Page, scope: string, label: string): Promise<void> {
   const rested = await page.evaluate(({ scope, label }) => {
     for (const scroller of document.querySelectorAll<HTMLElement>(`${scope} [data-log-feed-scroller]`)) {
-      const row = [...scroller.querySelectorAll<HTMLElement>("li")].find((item) => item.textContent?.includes(label));
+      const row = [...scroller.querySelectorAll<HTMLElement>("[data-call]")].find((item) => item.textContent?.includes(label));
       if (!row) continue;
       const bottom = scroller.scrollHeight - scroller.clientHeight;
       const start = Math.round(row.getBoundingClientRect().top - (scroller.getBoundingClientRect().top - scroller.scrollTop));
@@ -200,6 +215,8 @@ async function restFeedOnStep(page: Page, scope: string, label: string): Promise
         const padding = Number.parseFloat(getComputedStyle(scroller).paddingBottom) || 0;
         scroller.style.setProperty("padding-bottom", `${padding + start - bottom}px`, "important");
       }
+      /* The reader's own hand: a feed puts back a move nobody made. */
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
       scroller.scrollTop = scroller.scrollHeight;
       return true;
     }
@@ -234,6 +251,7 @@ export async function alignFeedsToWholeLines(page: Page, scope: string): Promise
       if (Number.isFinite(next) && !cuts(edge + Math.floor(next - edge))) shift = Math.floor(next - edge);
       const padding = Number.parseFloat(getComputedStyle(scroller).paddingBottom) || 0;
       scroller.style.setProperty("padding-bottom", `${padding + shift}px`, "important");
+      scroller.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
       scroller.scrollTop = scroller.scrollHeight;
     }
   }, scope);
@@ -364,15 +382,11 @@ export const SHOTS: ReadmeShot[] = [
     subjects: [".reader.conv"],
     target: { kind: "conversation", key: "refunds-builder" },
     viewport: { width: 1440, height: 1080 },
-    requiredText: ["Idempotency-Key", "4 pass", "UPDATE"],
+    requiredText: ["Idempotency-Key", "4 pass", "idempotency.lookup"],
     /* A conversation opens in the agent window; the frame is its reader. */
     prepare: async (page) => {
-      await clickText(page, "1 search");
-      await page.waitForTimeout(500);
-      await clickText(page, "wrote 1 file");
-      await page.waitForTimeout(500);
-      /* The reader rests on the second step, whole: its top edge would
-         otherwise cut the first step's diff box under the pinned bar. */
+      await openCalls(page, ["Edit handler.ts", "Run the refunds tests"]);
+      /* The reader rests on the edit, whole. */
       await restFeedOnStep(page, ".reader.conv", "Edit handler.ts");
       await alignFeedsToWholeLines(page, ".reader.conv");
     },
@@ -443,7 +457,8 @@ export const SHOTS: ReadmeShot[] = [
     prepare: async (page) => {
       await foldOrchestrator(page);
       await page.waitForTimeout(500);
-      await clickLabel(page, "Claude accounts — switch or add");
+      /* Every account has a line of its own in the sidebar, and any of them opens the engine's panel. */
+      await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
       await page.waitForSelector('[role="dialog"][aria-label="Claude accounts"]');
     },
     crop: cropTo('[role="dialog"][aria-label="Claude accounts"]'),
@@ -451,16 +466,20 @@ export const SHOTS: ReadmeShot[] = [
   },
   {
     id: "phone-conversation",
-    subjects: ['li:has-text("bun test src/refunds")'],
+    subjects: ['[data-call]:has-text("bun test src/refunds")'],
     target: { kind: "conversation", key: "refunds-builder" },
     viewport: PHONE,
     requiredText: ["Idempotency-Key", "4 pass"],
     prepare: async (page) => {
-      await clickText(page, "wrote 1 file");
-      await page.waitForTimeout(800);
-      /* The shot is the test run: scroll its call to the top of the feed, as
-         a reader would; the phone then rests the call on the feed's edge. */
-      await page.getByText("bun test src/refunds", { exact: false }).first().evaluate((element) => element.closest("li")?.scrollIntoView({ block: "start" }));
+      await openCalls(page, ["Run the refunds tests"]);
+      /* The shot is the test run and the answer after it: press the way back
+         to the feed's end, as a reader would. Away from the end the feed fades
+         its last lines under that button with a CSS mask, which Chrome's print
+         drops. */
+      const wayBack = page.locator("[data-feed-jump-pill]").first();
+      if (await wayBack.isVisible()) await wayBack.click();
+      await wayBack.waitFor({ state: "hidden" });
+      await page.waitForTimeout(500);
     },
     description: "The same conversation on a phone screen, its test run expanded.",
   },
@@ -508,6 +527,7 @@ export function buildCaptureEnvironment(root: string, source = process.env): Nod
     /* A stub that exits, so nothing the page triggers reaches a real engine. */
     LLV_CODEX_BINARY: path.join(root, "bin", "codex"),
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     /* The seat-tick monitor sweeps once as the server boots and again every
        few minutes. The demo seat's conversation is not in the agent registry,
@@ -521,6 +541,7 @@ export function buildCaptureEnvironment(root: string, source = process.env): Nod
     NEXT_TELEMETRY_DISABLED: "1",
     /* A production server: without this it would send the install ping. */
     DELEGATUS_TELEMETRY: "0",
+    DELEGATUS_AGENT_CPU: source.DELEGATUS_AGENT_CPU,
     /* One multiplexed stream is a request that never ends, so a page using
        it never reaches network idle; each stream on its own connection
        draws the same page and lets the capture wait for it. */
@@ -968,6 +989,34 @@ function forbiddenHostText(): string[] {
 
 /* ── run ────────────────────────────────────────────────────────────────── */
 
+export function readmeCaptureInputs(repoRoot: string) {
+  const generator = "scripts/capture-readme-media.ts";
+  const seed = "scripts/readme-demo-state.ts";
+  return {
+    generator, generatorSha256: sha256(fs.readFileSync(path.join(repoRoot, generator))),
+    seed, seedSha256: sha256(fs.readFileSync(path.join(repoRoot, seed))),
+  };
+}
+
+export function writeReadmeCaptureRecord(
+  evidenceDir: string, outputDir: string, runId: string, startedAt: number,
+  inputs: ReturnType<typeof readmeCaptureInputs>, assets: readonly { path: string; sha256: string }[],
+): void {
+  const record = {
+    schemaVersion: 2,
+    classification: "synthetic",
+    runId,
+    capturedAt: new Date(startedAt).toISOString(),
+    ...inputs,
+    command: "bun run build && bun scripts/capture-readme-media.ts",
+    assets,
+  };
+  const original = path.join(evidenceDir, `${runId}.json`);
+  fs.writeFileSync(original, `${JSON.stringify(record, null, 2)}\n`, { flag: "wx" });
+  fs.copyFileSync(original, path.join(outputDir, "capture-run.json"));
+  fs.copyFileSync(original, path.join(outputDir, "provenance.json"));
+}
+
 async function main(): Promise<void> {
   const repoRoot = path.resolve(import.meta.dir, "..");
   const checkOnly = process.argv.includes("--seed-only") || process.argv.includes("--check-layout");
@@ -982,6 +1031,7 @@ async function main(): Promise<void> {
   process.stdout.write(`capture root ${captureRoot}\n`);
   const env = buildCaptureEnvironment(captureRoot);
   const now = process.argv.includes("--seed-only") ? Date.parse("2026-10-19T12:00:00Z") : Date.now();
+  const inputs = readmeCaptureInputs(repoRoot);
   const layout = await materialize(env, now);
   if (process.argv.includes("--seed-only")) {
     process.stdout.write("README seed completed\n");
@@ -1020,7 +1070,7 @@ async function main(): Promise<void> {
       await new Promise(() => {});
       return;
     }
-    await captureShots(repoRoot, baseUrl, layout, captureRoot, now);
+    await captureShots(repoRoot, baseUrl, layout, captureRoot, now, inputs);
   } finally {
     fs.closeSync(seatHold);
     stop();
@@ -1125,7 +1175,10 @@ export async function assertFrameLayout(page: Page, shot: ReadmeShot, crop: Crop
     minute on both boards, so rounded and floored ages name the same minute. */
 export const FRAME_MOMENT_AFTER_SEED_MS = 82_000;
 
-async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, captureRoot: string, seededAt: number): Promise<void> {
+async function captureShots(
+  repoRoot: string, baseUrl: string, layout: Layout, captureRoot: string,
+  seededAt: number, inputs: ReturnType<typeof readmeCaptureInputs>,
+): Promise<void> {
   const { chromium } = await import("playwright-core");
   const browser = await chromium.launch({
     executablePath: process.env.CHROME_BIN ?? "/usr/bin/google-chrome-stable",
@@ -1137,7 +1190,7 @@ async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, c
   const only = process.argv.find((arg) => arg.startsWith("--only="))?.slice("--only=".length).split(",");
   const checkLayout = process.argv.includes("--check-layout");
   const evidenceDir = checkLayout ? path.join(captureRoot, "layout") : EVIDENCE_DIR;
-  const manifest: unknown[] = [];
+  const manifest = [];
   try {
     fs.mkdirSync(evidenceDir, { recursive: true });
     for (const shot of SHOTS) {
@@ -1296,21 +1349,8 @@ async function captureShots(repoRoot: string, baseUrl: string, layout: Layout, c
     await browser.close();
   }
   if (!checkLayout) {
-    const driver = fs.readFileSync(path.join(repoRoot, "scripts/capture-readme-media.ts"));
-    const seed = fs.readFileSync(path.join(repoRoot, "scripts/readme-demo-state.ts"));
-    fs.writeFileSync(
-      path.join(only ? evidenceDir : path.join(repoRoot, README_MEDIA_DIR), "provenance.json"),
-      `${JSON.stringify({
-        schemaVersion: 1,
-        classification: "synthetic",
-        generator: "scripts/capture-readme-media.ts",
-        generatorSha256: sha256(driver),
-        seed: "scripts/readme-demo-state.ts",
-        seedSha256: sha256(seed),
-        command: "bun run build && bun scripts/capture-readme-media.ts",
-        assets: manifest,
-      }, null, 2)}\n`,
-    );
+    const outputDir = only ? evidenceDir : path.join(repoRoot, README_MEDIA_DIR);
+    writeReadmeCaptureRecord(evidenceDir, outputDir, path.basename(captureRoot), seededAt, inputs, manifest);
   }
 }
 

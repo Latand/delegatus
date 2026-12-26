@@ -241,6 +241,20 @@ identity-bound stop helper. The executable source audit scans test files
 independently of the launch inventory, rejects an unfenced destructive PID
 call, and includes a synthetic historical-PID negative control.
 
+Reconciliation on 2026-12-17: the audit flagged 56 direct signal calls in
+test files written since it last passed, because the pre-push hook runs this
+audit only when the audit file itself changes. Seven of them already had an
+identity check in a form the audit did not read. Each site now signals only a
+recorded identity.
+Tests capture the start identity when a PID is first reported, while the
+process still runs, and stop it through `signalFixtureIdentity` or a
+`processIdentityStatus(identity) === "alive"` fence. Children with a handle are
+stopped through that handle. A process-group signal is fenced by its recorded
+leader, and the audit accepts `-leader.pid` under the leader's own fence. Five
+further test files hand an injected `(pid, signal)` port to the structured host
+termination ladder (`terminateStructuredHostTree`), which rechecks the recorded
+identity before every signal. They join the two listed product signal ports.
+
 Bounded executable regressions recycle a real PID under `unshare -Urpf
 --mount-proc` without changing host PID allocation. Identical-argv bystanders
 survive the real resource absence helper, both identity signals, bounded identity
@@ -296,9 +310,23 @@ readiness report to establish ownership. Disposition **synchronous**: the
 caller waits for the command; the runner contains any descendants if the
 synchronous call or its parent is interrupted.
 
-The recorded census contains 273 files: 179 with asynchronous primitives and
-94 with only synchronous primitives. These dispositions describe the verified
+The recorded census contains 925 files: 652 with asynchronous primitives and
+273 with only synchronous primitives. These dispositions describe the verified
 Linux path.
+
+Reconciliation on 2026-12-17: the census had drifted to 714 unrecorded launch
+files and 11 rows for files that were deleted or no longer launch anything; those
+rows were removed. `scripts/privacy-test-process.ts` keeps its row: it still
+launches, but the discovery scan misses it because its four privacy tests import
+it without the file extension, so the scan cannot force that row. The
+pre-push hook runs this audit only when the audit file changes, so new launch
+sites were never checked against the census. The rows added then carry the
+disposition the shared mechanism gives each kind of file. A test file's
+asynchronous launches are **owned** through the preload, and a fixture helper's
+asynchronous launches are a **contained helper**. A file with only synchronous
+primitives is **synchronous**. Product and operational modules found only because
+a test names them join the exclusion table. Their line numbers are the scan's
+at that date. Nobody reviewed these rows one by one beyond that classification.
 
 The executable AST primitive-reference scan reconciles the helper census and
 explicit companion exclusions below. It covers JavaScript imports and Bun
@@ -348,7 +376,7 @@ repeated for this inventory correction.
 | `scripts/owned-runner.integration.test.ts` | 56, 59, 64, 106, 108 | owned |
 | `scripts/owned-runner.ts` | 33, 59, 64, 106, 131, 141, 159, 169 | contained helper; immediate original handles, private service capability, finite command and service deadlines, two-second cgroup TERM/KILL bound; portable limitations stated below |
 | `scripts/privacy-publication-gate.test.ts` | 448, 955, 2175, 2282, 2559, 2572, 2587, 2608, 2682, 2970, 3603, 3778, 3822, 3872, 3922, 3971, 4018, 4065, 4112, 4158, 4203, 4745 | owned |
-| `scripts/privacy-test-process.ts` | 22 | owned helper; existing 20-second deadline and finally join retained |
+| `scripts/privacy-test-process.ts` | 51; synchronous `getconf` probe at 14 | owned helper; existing 20-second deadline and finally join retained |
 | `scripts/probe-realtime-v3.ts` | 230, 276 | contained helper |
 | `scripts/rebuild.test.ts` | 104 | owned |
 | `scripts/runtime-host-viewer-adapter.test.ts` | 105, 256, 518, 596, 698, 976, 1049, 1261, 1338 | owned |
@@ -389,9 +417,6 @@ repeated for this inventory correction.
 | `src/lib/board/store.test.ts` | 77, 135, 221 | owned |
 | `src/lib/boardMaintenance/store.test.ts` | 18, 23 | owned |
 | `src/lib/externalRelay/store.test.ts` | 54, 96 | owned |
-| `src/lib/flows/decisions.test.ts` | 17, 132 | owned |
-| `src/lib/flows/engine.test.ts` | 29, 1090, 1184, 1272 | owned |
-| `src/lib/flows/exec.test.ts` | 219, 257 | owned |
 | `src/lib/flows/store.test.ts` | 190 | owned |
 | `src/lib/links/boardSync.test.ts` | 50, 120, 122, 133, 135, 168 | owned |
 | `src/lib/links/pairing.test.ts` | 25 | owned |
@@ -408,7 +433,6 @@ repeated for this inventory correction.
 | `src/lib/memory/hook.test.ts` | 33, 47, 72, 91, 113, 150, 198 | owned |
 | `src/lib/memory/index.test.ts` | 248 | owned; fresh-process memory queries retain the Bun handle and await output and exit |
 | `src/lib/monitor/seatTickController.test.ts` | 826 | owned |
-| `src/lib/pipelines/engine.test.ts` | 4026, 4056, 5096, 5450, 5452, 7622, 7623, 7624, 7626, 7627, 7628, 9436, 10521, 13682, 13702, 13733, 13754, 13802, 16616, 16653, 16708, 16818, 16863, 17003, 17033, 17158, 17328, 17355, 17515, 18278, 19189, 19206, 20520 | owned |
 | `src/lib/pipelines/fixtures/generationParent.ts` | 7 | contained helper |
 | `src/lib/pipelines/fixtures/stageHostGeneration.ts` | 63, 76 | contained helper |
 | `src/lib/pipelines/git.test.ts` | 110, 864, 2378, 2436 | owned |
@@ -439,6 +463,7 @@ repeated for this inventory correction.
 | `src/lib/runtime/codexHistoryReader.test.ts` | 402, 502, 505 | owned |
 | `src/lib/runtime/codexSteerDelivery.integration.test.ts` | 62 | owned |
 | `src/lib/runtime/fixtures/nativeCodexRuntime.ts` | 167 | contained helper |
+| `src/lib/runtime/fixtures/nativeCodexToolHost.ts` | 72 | owned. The fixture returns the child handle to the Codex host and awaits host release after each turn. |
 | `src/lib/runtime/fixtures/ownedHostProcess.ts` | 11 | contained helper; identity before spawn event, named deadline, bounded handle cleanup and parent binding |
 | `src/lib/runtime/fixtures/releaseHandoverIncumbent.ts` | 50 | contained helper |
 | `src/lib/runtime/fixtures/seatSuccessorHost.ts` | 30 | contained helper |
@@ -448,6 +473,7 @@ repeated for this inventory correction.
 | `src/lib/runtime/nativeQueueCompaction.integration.test.ts` | 221 | owned |
 | `src/lib/runtime/nativeQueueHost.integration.test.ts` | 82 | owned |
 | `src/lib/runtime/permissionGuard.test.ts` | 82 | owned |
+| `src/lib/runtime/recoveryScopeMembers.test.ts` | 31, 32 | owned |
 | `src/lib/runtime/releaseInterruption.test.ts` | 415 | owned |
 | `src/lib/runtime/runtimeImageStore.test.ts` | 453, 489 | owned |
 | `src/lib/runtime/sandboxGateRunner.integration.test.ts` | 57, 58, 116, 135 | owned; synchronous private-slice revert and stop; host gate handles awaited in finally, namespaced callers ended through their recorded signal domain |
@@ -458,7 +484,6 @@ repeated for this inventory correction.
 | `src/lib/runtime/structuredDeliveryRebind.test.ts` | 189, 648 | owned |
 | `src/lib/runtime/structuredHostControl.test.ts` | 80, 90 | owned |
 | `src/lib/runtime/structuredHostRetirement.test.ts` | 231 | owned |
-| `src/lib/runtime/structuredMessageDelivery.sqlite.test.ts` | 148 | owned; preload records the original Bun lock-holder handle before return, its 500-millisecond release and exit are awaited in finally, and helper-based cases await holder.close before deleting their private databases; the runner service contains interrupted children |
 | `src/lib/runtime/structuredMessageDelivery.test.ts` | 562 | owned |
 | `src/lib/runtime/structuredSpawn.integration.test.ts` | 4685, 4778, 4903, 5148 | owned |
 | `src/lib/scanner/discover.test.ts` | 40 | owned |
@@ -481,6 +506,7 @@ repeated for this inventory correction.
 | `src/lib/telegram/connector.test.ts` | 241, 609 | owned |
 | `src/lib/telemetry/sender.test.ts` | 67, 96, 119, 158, 235, 239 | owned |
 | `src/lib/tempSweep.test.ts` | 100, 101, 102, 213 | owned |
+| `src/lib/toolCacheRetention.test.ts` | 58 | owned; the restarted prune process's original handle is read and its exit awaited in each iteration |
 | `src/lib/testing/fixtureProcess.test.ts` | Node spawn and private-namespace spawnSync | owned; original-handle, start/boot, real PID reuse, descendant and stalled-report regressions preserve same-argv bystanders within three/seven-second deadlines |
 | `src/lib/testing/testChildren.test.ts` | 11, 12, 13, 42, 44 | owned |
 | `src/lib/testing/testHomeIsolation.test.ts` | 48; synchronous launches at 149 | owned; preload records original handles, supervisor TERM/KILL cases await child shutdown, and synchronous isolated runners are awaited |
@@ -490,12 +516,487 @@ repeated for this inventory correction.
 | `src/runtime-host/hostRollback.test.ts` | 253, 279 | owned |
 | `src/runtime-host/journal.test.ts` | 2201, 2306, 2371, 3957 | owned |
 | `src/runtime-host/journalStartup.test.ts` | 78 | owned; preload records the original Bun handle before return, the interrupted backfill child deliberately signals itself and its exit is awaited inside the private runner service |
+| `src/runtime-host/journalVacuum.test.ts` | 126, 240 | owned. The test stops the bundled host and the simulated parent through their Bun handles and awaits exit. It observes the worker by process identity while SQLite is locked. The runner contains descendants. Synchronous builds and probes at 82, 173 and 221 have timeouts. |
 | `src/runtime-host/mcpProbeStdioTransport.ts` | 70 | contained helper |
 | `src/runtime-host/mcpRuntimeRelease.test.ts` | 78, 120, 175, 280, 318 | owned |
 | `src/runtime-host/runtimeHostFence.test.ts` | 60, 115, 124 | owned |
 | `src/runtime-host/runtimeHostStartup.test.ts` | 176 | owned |
 | `src/runtime-host/runtimeHostSuccession.process.test.ts` | 36 | owned; original host handles are retained before readiness, finally cleanup awaits TERM with three-second KILL escalation, and the private runner service contains interrupted succession |
 | `test-preload.ts` | 46, 66; forwarded Node spawn at 151 | contained helper; startup-home and admission re-entry use the owned runner with the supervisor identity, and exits are awaited before temporary-root cleanup |
+| `bin/cli.loginService.integration.test.ts` | 18 | owned |
+| `bin/cli.selfUpdate.deadline.integration.test.ts` | 47, 61, 96, 135, 147, 193, 339, 534 | owned |
+| `bin/cli.selfUpdate.terminal.integration.test.ts` | 113, 117, 142, 153, 201, 230, 311, 330, 339, 417, 454, 565, 568, 577, 620, 828, 847, 926, 999, 1037, 1154, 1209 | owned |
+| `bin/cli.selfUpdate.webRestart.integration.test.ts` | 497 | owned |
+| `bin/doctor.test.ts` | 65, 363, 431 | owned |
+| `bin/forge-app-connect.test.ts` | 104, 115, 121, 128 | owned |
+| `bin/helper-lease-windows.test.ts` | 71 | owned |
+| `bin/launcher-adoption.test.ts` | 16, 26 | owned |
+| `bin/launcher-relaunch.children.test.ts` | 68, 127 | owned |
+| `bin/launcher-rollback-guard.test.ts` | 11, 23, 25, 49 | owned |
+| `bin/login-service.test.ts` | 775 | owned |
+| `bin/runtime-host-readiness.test.ts` | 152, 306 | owned |
+| `bin/stop-all.test.ts` | 77, 129 | owned |
+| `bin/telegram-connector-retire.test.ts` | 21, 27, 55 | owned |
+| `bin/viewer-helpers-retire.test.ts` | 53, 158, 207, 239 | owned |
+| `scripts/capture-mobile-v2.test.ts` | 49, 72, 95 | owned |
+| `scripts/check-admission.test.ts` | 17, 123, 138, 259, 305, 350, 413, 452, 453, 456, 537, 568, 575 | owned |
+| `scripts/check-legacy-admission.test.ts` | 67 | owned |
+| `scripts/check-publication-admission.test.ts` | 24 | owned |
+| `scripts/check-source.test.ts` | 52, 100, 183, 220, 273 | owned |
+| `scripts/check-worker-broker.test.ts` | 42, 43, 101, 186, 227, 261, 291, 316, 318, 330, 344, 345, 355, 366, 368, 386, 387, 402, 419 | owned |
+| `scripts/ci-test.test.ts` | 17, 56 | owned |
+| `scripts/cloud-checks.test.ts` | 1071 | owned |
+| `scripts/compiler-admission.fixture.ts` | 59, 63 | contained helper |
+| `scripts/cpu-admission-lock.test.ts` | 61, 96, 220, 357, 361, 394, 427, 462, 488 | owned |
+| `scripts/gate-completion.native.test.ts` | 106 | owned |
+| `scripts/gate-fixture-admission.test.ts` | 22, 46 | owned |
+| `scripts/gate-plan.test.ts` | 534 | owned |
+| `scripts/gate-runner/load.test.ts` | 105 | owned |
+| `scripts/gate-runner/remoteLifecycle.test.ts` | 57, 119, 169 | owned |
+| `scripts/gate-runner/remoteScanReuse.test.ts` | 26 | owned |
+| `scripts/gate-runner/remoteScanStop.test.ts` | 52 | owned |
+| `scripts/gate-runner/remoteShip.test.ts` | 42 | owned |
+| `scripts/gate-slot.fifoPublication.fixture.ts` | 221, 280 | contained helper |
+| `scripts/gate-slot.queue.test.ts` | 602, 695, 782 | owned |
+| `scripts/gate-tasks.integration.test.ts` | 36 | owned |
+| `scripts/gate-wait.test.ts` | 165, 191, 219, 410, 425 | owned |
+| `scripts/gateSandboxRecords.test.ts` | 43, 74, 99, 132 | owned |
+| `scripts/local-gate-tests.cpuQueue.test.ts` | 149, 161, 176 | owned |
+| `scripts/local-gate-tests.fixture.ts` | 71 | contained helper |
+| `scripts/local-gate.checkpoints.hook.test.ts` | 117 | owned |
+| `scripts/local-gate.groups.test.ts` | 203, 246, 346, 388 | owned |
+| `scripts/local-gate.hooks.test.ts` | 233, 260, 365, 387 | owned |
+| `scripts/mac-app/manifest.test.ts` | 364, 437 | owned |
+| `scripts/memory-weekly-metrics.test.ts` | 58 | owned |
+| `scripts/dg-run-step.test.ts` | 27, 53, 99, 102 | owned. The transport records its PID and start ticks before readiness. The fixture checks that identity before signalling it. |
+| `scripts/merge-batch.recording.test.ts` | 109 | owned |
+| `scripts/owned-runner.cleanup.test.ts` | 10, 59 | owned |
+| `scripts/owned-runner.environment.test.ts` | 47 | owned |
+| `scripts/owned-runner.fallback.test.ts` | 29, 43, 47 | owned |
+| `scripts/owned-runner.integration.fixture.ts` | 129, 131, 137 | contained helper |
+| `scripts/owned-runner.portable.test.ts` | 25, 49, 67, 120, 142, 173 | owned |
+| `scripts/owned-runner.watchdog.test.ts` | 57 | owned |
+| `scripts/privacy-fingerprint-cache.test.ts` | 13, 44 | owned |
+| `scripts/privacy-large-file.test.ts` | 62 | owned |
+| `scripts/publicationHook.fixture.ts` | 145 | contained helper |
+| `scripts/registry-archive-retirement.test.ts` | 30 | owned |
+| `scripts/role-selection-eval.test.ts` | 94 | owned |
+| `scripts/sqlite-observer.test.ts` | 15 | owned |
+| `scripts/stage-checkout.test.ts` | 18, 96, 118, 190, 207, 230, 291, 314, 333 | owned |
+| `scripts/test-child-guardian.test.ts` | 31, 79, 109, 113, 128, 148, 163, 166, 183, 208, 210, 223, 229, 250, 261 | owned |
+| `src/app/api/accounts/claude/route.test.ts` | 790 | owned |
+| `src/app/api/artifact/frame/[...rest]/route.test.ts` | 304 | owned |
+| `src/app/api/conversation-host/antigravity.e2e.test.ts` | 115, 366 | owned |
+| `src/app/api/proc/route.test.ts` | 14 | owned |
+| `src/app/api/resources/worktrees/route.test.ts` | 33 | owned |
+| `src/app/api/spawn/antigravity.e2e.test.ts` | 226 | owned |
+| `src/app/api/tts/backend/route.wait.test.ts` | 19, 211 | owned |
+| `src/components/feed/codexHistory.parse.test.ts` | 45 | owned |
+| `src/instrumentation.fence.test.ts` | 174 | owned |
+| `src/lib/accounts/claudeLogin.entryPoints.test.ts` | 45, 66 | owned |
+| `src/lib/accounts/claudeLogin.test.ts` | 20, 46, 63, 85, 325, 449, 461 | owned |
+| `src/lib/accounts/codexRuntime.test.ts` | 135 | owned |
+| `src/lib/accounts/migration/controller.cycleBudget.test.ts` | 118 | owned |
+| `src/lib/accounts/migration/coordinator.budget.test.ts` | 199, 258 | owned |
+| `src/lib/accounts/migration/coordinator.writerWait.test.ts` | 111 | owned |
+| `src/lib/accounts/removal.writerWait.test.ts` | 30, 156 | owned |
+| `src/lib/accounts/subscriptionApiConsent.test.ts` | 45 | owned |
+| `src/lib/activity/pull.test.ts` | 220 | owned |
+| `src/lib/activity/taskLimitSpend.test.ts` | 173 | owned |
+| `src/lib/activity/tokenIngest.test.ts` | 63, 102, 125, 145, 201, 225 | owned |
+| `src/lib/activity/tokenReport.test.ts` | 237, 375 | owned |
+| `src/lib/agent/claudeHeadless.test.ts` | 80, 92 | owned |
+| `src/lib/agent/headless.test.ts` | 217 | owned |
+| `src/lib/agent/operatorAuthority.test.ts` | 213, 349 | owned |
+| `src/lib/agent/operatorQuestionPolicy.native.test.ts` | 55 | owned |
+| `src/lib/agent/processCleanupPolicy.native.test.ts` | 17, 54 | owned |
+| `src/lib/agent/processCleanupPolicy.test.ts` | 112, 140, 150, 154, 173 | owned |
+| `src/lib/agent/registry.deliveryCompaction.test.ts` | 116 | owned |
+| `src/lib/agent/registry.migrationStop.incident.fixture.ts` | 41 | contained helper |
+| `src/lib/agent/registry.open.test.ts` | 9 | owned |
+| `src/lib/agent/registry.spawnAdmission.fixture.ts` | 34 | contained helper |
+| `src/lib/agent/registry.spawnAdmission.test.ts` | 23, 52 | owned |
+| `src/lib/agent/registryArchiveRetirement.test.ts` | 41 | owned |
+| `src/lib/agent/setupTreeProof.test.ts` | 121, 159, 204 | owned |
+| `src/lib/agent/spawnCommand.cleaner.test.ts` | 157, 537 | owned |
+| `src/lib/agent/spawnCommand.registryLock.test.ts` | 16 | owned |
+| `src/lib/agent/sqliteRegistryStore.history.test.ts` | 809 | owned |
+| `src/lib/agent/sqliteRegistryStore.keyedWrites.test.ts` | 289 | owned |
+| `src/lib/agent/sqliteRegistryStore.readOnlyView.test.ts` | 373 | owned |
+| `src/lib/agentInstall/job.test.ts` | 91, 378 | owned |
+| `src/lib/agentState/restart.fixture.ts` | 38 | contained helper |
+| `src/lib/agentState/restart.test.ts` | 30 | owned |
+| `src/lib/attention/finishedWorkCleanup.test.ts` | 51, 97 | owned |
+| `src/lib/attention/service.test.ts` | 631 | owned |
+| `src/lib/blockingWaits.test.ts` | 149 | owned |
+| `src/lib/cleaner/diskController.test.ts` | 52, 74, 108, 145, 193, 235, 328 | owned |
+| `src/lib/cleaner/run.test.ts` | 59, 69 | owned |
+| `src/lib/codexUpdate/request.test.ts` | 38 | owned |
+| `src/lib/codexUpdate/scheduler.test.ts` | 171, 180 | owned |
+| `src/lib/codexUpdate/update.test.ts` | 84, 113, 150, 196, 396, 419, 454, 465, 492 | owned |
+| `src/lib/composerUploads.test.ts` | 132 | owned |
+| `src/lib/conversation/deliverability.test.ts` | 21 | owned |
+| `src/lib/cooperative.test.ts` | 187 | owned |
+| `src/lib/dockerCacheRetention.test.ts` | 41, 68, 77 | owned |
+| `src/lib/done/media.test.ts` | 34 | owned |
+| `src/lib/done/project.test.ts` | 177, 239 | owned |
+| `src/lib/done/source.test.ts` | 23, 48 | owned |
+| `src/lib/externalRelay/actionFinality.test.ts` | 190 | owned |
+| `src/lib/externalRelay/actionOutcome.test.ts` | 15, 110 | owned |
+| `src/lib/externalRelay/cloneCapabilities.test.ts` | 127 | owned |
+| `src/lib/externalRelay/cloneDirectory.test.ts` | 172 | owned |
+| `src/lib/externalRelay/cloneSend.test.ts` | 244 | owned |
+| `src/lib/externalRelay/cloud.test.ts` | 151, 832, 834 | owned |
+| `src/lib/externalRelay/conversations.test.ts` | 425 | owned |
+| `src/lib/externalRelay/dmTask.test.ts` | 322, 516 | owned |
+| `src/lib/externalRelay/httpDiagnostics.test.ts` | 35 | owned |
+| `src/lib/externalRelay/leaseRecovery.test.ts` | 50, 71 | owned |
+| `src/lib/externalRelay/mediaInput.test.ts` | 437, 751 | owned |
+| `src/lib/externalRelay/ownerAnswer.render.test.ts` | 21 | owned |
+| `src/lib/externalRelay/ownerAnswer.test.ts` | 49 | owned |
+| `src/lib/externalRelay/ownerContinuation.test.ts` | 162, 284, 316, 419 | owned |
+| `src/lib/externalRelay/ownerEnvelope.test.ts` | 324 | owned |
+| `src/lib/externalRelay/ownerLateDelivery.test.ts` | 170 | owned |
+| `src/lib/externalRelay/ownerLifecycle.test.ts` | 338, 435, 908 | owned |
+| `src/lib/externalRelay/ownerMedia.test.ts` | 573 | owned |
+| `src/lib/externalRelay/ownerOutboundContext.test.ts` | 150, 196 | owned |
+| `src/lib/externalRelay/ownerReply.native.test.ts` | 103 | owned |
+| `src/lib/externalRelay/ownerServiceTools.test.ts` | 325 | owned |
+| `src/lib/externalRelay/ownerStop.test.ts` | 72, 127, 348, 375 | owned |
+| `src/lib/externalRelay/ownerTier.test.ts` | 1243 | owned |
+| `src/lib/externalRelay/poller.observation.test.ts` | 27 | owned |
+| `src/lib/externalRelay/relayLeaseTransport.observation.test.ts` | 12 | owned |
+| `src/lib/externalRelay/requestWindow.test.ts` | 228, 372 | owned |
+| `src/lib/externalRelay/runner.contention.test.ts` | 241 | owned |
+| `src/lib/externalRelay/runner.test.ts` | 3735 | owned |
+| `src/lib/forge/appConnect.test.ts` | 124, 232, 640, 737 | owned |
+| `src/lib/forge/autoMergeStore.test.ts` | 233, 793, 1020, 1099, 1792, 1868, 1940, 1981, 2056, 2129, 2306 | owned |
+| `src/lib/forge/autoRefresh.test.ts` | 329, 351, 470, 1208, 1214, 1902, 2131, 2163, 2436, 2454, 2685, 3166 | owned |
+| `src/lib/forge/issueDelivery.app.test.ts` | 213 | owned |
+| `src/lib/forge/issueDeliveryStore.test.ts` | 98 | owned |
+| `src/lib/forge/sweep.test.ts` | 153 | owned |
+| `src/lib/helperLease.test.ts` | 83, 313, 415, 436 | owned |
+| `src/lib/lifecycle/digest.persistence.test.ts` | 43 | owned |
+| `src/lib/lifecycle/liveness.projects.test.ts` | 401 | owned |
+| `src/lib/limits/antigravity.slice4.e2e.test.ts` | 106 | owned |
+| `src/lib/limitsHistoryStore.test.ts` | 131 | owned |
+| `src/lib/links/taskFeed.test.ts` | 99, 163 | owned |
+| `src/lib/links/telegramPublication.test.ts` | 271 | owned |
+| `src/lib/loopHeapSignals.test.ts` | 161 | owned |
+| `src/lib/loopOpening.test.ts` | 312 | owned |
+| `src/lib/loopProfiler.test.ts` | 314 | owned |
+| `src/lib/loopProfilerServing.recovery.test.ts` | 65, 178 | owned |
+| `src/lib/loopProfilerSupervisor.test.ts` | 39 | owned |
+| `src/lib/loopWatchdog.test.ts` | 14 | owned |
+| `src/lib/maintenance/backgroundPriority.test.ts` | 121, 150, 178, 219 | owned |
+| `src/lib/maintenance/passLedger.test.ts` | 91 | owned |
+| `src/lib/maintenance/processUsage.test.ts` | 11 | owned |
+| `src/lib/maintenance/storageRetention.test.ts` | 308, 363 | owned; each restarted retention run's original handle is read to its end and its exit awaited before the assertions |
+| `src/lib/mcp/agentBrowserAccess.integration.test.ts` | 200 | owned |
+| `src/lib/mcp/agentFleet.binding.test.ts` | 135 | owned |
+| `src/lib/mcp/bindings.deploy.replay.test.ts` | 83, 92 | owned |
+| `src/lib/mcp/bindings.deploy.test.ts` | 431 | owned |
+| `src/lib/mcp/bridgeReportDelivery.integration.test.ts` | 496 | owned |
+| `src/lib/mcp/callRecovery.http.test.ts` | 91 | owned |
+| `src/lib/mcp/callerIdentification.test.ts` | 72, 212 | owned |
+| `src/lib/mcp/callerResolution.test.ts` | 806 | owned |
+| `src/lib/mcp/curateRules.test.ts` | 312, 371, 398, 701 | owned |
+| `src/lib/mcp/deployerGrant.integration.test.ts` | 197 | owned |
+| `src/lib/mcp/formWithdrawal.test.ts` | 140 | owned |
+| `src/lib/mcp/http.test.ts` | 304, 401, 423, 486 | owned |
+| `src/lib/mcp/httpAccess.test.ts` | 174 | owned |
+| `src/lib/mcp/inputLimits.test.ts` | 303 | owned |
+| `src/lib/mcp/interruptedCall.test.ts` | 47, 233, 358 | owned |
+| `src/lib/mcp/linkedSeatTools.test.ts` | 456, 606 | owned |
+| `src/lib/mcp/modelInput.native.test.ts` | 100 | owned |
+| `src/lib/mcp/pageCursors.test.ts` | 67 | owned |
+| `src/lib/mcp/prototypeAcknowledgement.integration.test.ts` | 271 | owned |
+| `src/lib/mcp/receiptsStartup.test.ts` | 27, 181 | owned |
+| `src/lib/mcp/relaunch.integration.test.ts` | 27 | owned |
+| `src/lib/mcp/relayClones.integration.test.ts` | 421, 532 | owned |
+| `src/lib/mcp/relayServiceTools.test.ts` | 282 | owned |
+| `src/lib/mcp/reportAndLessonAdmission.integration.test.ts` | 148 | owned |
+| `src/lib/mcp/retryStageLaunch.integration.test.ts` | 262 | owned |
+| `src/lib/mcp/spawnProtocol.integration.test.ts` | 308 | owned |
+| `src/lib/memory/curation/cleanup.test.ts` | 54 | owned |
+| `src/lib/memory/curation/curation.test.ts` | 460, 837, 1752, 1861, 1874, 1897, 2003, 2204, 2215, 2230, 2267, 2295, 2396, 2471, 2534, 2590, 2608 | owned |
+| `src/lib/memory/curation/curator.eval.test.ts` | 101 | owned |
+| `src/lib/memory/curation/decisionEvidence.test.ts` | 398, 427, 532, 594, 666 | owned |
+| `src/lib/memory/curation/import.test.ts` | 298 | owned |
+| `src/lib/memory/deliveryEvidence.test.ts` | 51 | owned |
+| `src/lib/memory/deliveryLedger.test.ts` | 23, 200 | owned |
+| `src/lib/memory/hook.credentials.test.ts` | 36, 47, 55, 74, 100 | owned |
+| `src/lib/memory/hook.migration.test.ts` | 123 | owned |
+| `src/lib/memory/hook.native.test.ts` | 54 | owned |
+| `src/lib/memory/importLifecycle.test.ts` | 76, 113, 295, 353 | owned |
+| `src/lib/memory/importSync.test.ts` | 230, 336 | owned |
+| `src/lib/memory/importWriter.test.ts` | 59 | owned |
+| `src/lib/memory/localProfile/remote.test.ts` | 21 | owned |
+| `src/lib/memory/localProfile/service.test.ts` | 292 | owned |
+| `src/lib/memory/privacy.test.ts` | 432 | owned |
+| `src/lib/memory/privacyCorrelation.test.ts` | 234 | owned |
+| `src/lib/memory/privacyRetry.test.ts` | 170, 283 | owned |
+| `src/lib/memory/roleSelect.test.ts` | 129, 362 | owned |
+| `src/lib/memory/roleSelection.test.ts` | 104, 114 | owned |
+| `src/lib/memory/roleSelectionProvider.test.ts` | 62 | owned |
+| `src/lib/memory/roleStore.privacyRevision.test.ts` | 45, 133, 177 | owned |
+| `src/lib/memory/roleStore.test.ts` | 22 | owned |
+| `src/lib/memory/roleView.test.ts` | 268 | owned |
+| `src/lib/memory/source.test.ts` | 85 | owned |
+| `src/lib/memory/swarm.test.ts` | 61 | owned |
+| `src/lib/monitor/seatQuotaRecovery.test.ts` | 384, 399, 476, 496, 526 | owned |
+| `src/lib/monitor/seatTick.test.ts` | 259, 2751 | owned |
+| `src/lib/monitor/seatTickAccounting.test.ts` | 66 | owned |
+| `src/lib/monitor/seatTickController.agenda.test.ts` | 273, 2466 | owned |
+| `src/lib/monitor/seatTickController.fixture.ts` | 660, 727, 998, 1327 | contained helper |
+| `src/lib/monitor/seatTickController.idleDelivery.test.ts` | 58 | owned |
+| `src/lib/monitor/seatTickController.scheduling.test.ts` | 172, 329, 342, 348, 376, 397 | owned |
+| `src/lib/monitor/seatTickController.stoppedLanes.test.ts` | 166 | owned |
+| `src/lib/monitor/seatTickReports.test.ts` | 582 | owned |
+| `src/lib/monitor/seatTickSettings.test.ts` | 127 | owned |
+| `src/lib/monitor/turbo.test.ts` | 90, 186 | owned |
+| `src/lib/openaiServices/decisions.test.ts` | 272 | owned |
+| `src/lib/openaiServices/policy.test.ts` | 79 | owned |
+| `src/lib/operator/workerLimit.test.ts` | 86 | owned |
+| `src/lib/orchestrator/nativeRelayHandoff.test.ts` | 100 | owned |
+| `src/lib/orchestrator/ownerRelay.test.ts` | 270 | owned |
+| `src/lib/orchestrator/seatChannel.test.ts` | 265, 400, 801, 856 | owned |
+| `src/lib/pipelines/accountingReport.test.ts` | 75 | owned |
+| `src/lib/pipelines/controller.test.ts` | 612 | owned |
+| `src/lib/pipelines/engine.capacity.test.ts` | 262 | owned |
+| `src/lib/pipelines/engine.claudeLimit.test.ts` | 146 | owned |
+| `src/lib/pipelines/engine.cloud.lifecycle.test.ts` | 372 | owned |
+| `src/lib/pipelines/engine.cloud.test.ts` | 358, 359, 575, 576 | owned |
+| `src/lib/pipelines/engine.controllerPass.coldProvisioning.test.ts` | 256, 400, 612 | owned |
+| `src/lib/pipelines/engine.controllerPass.test.ts` | 2266, 2462 | owned |
+| `src/lib/pipelines/engine.fencedMessage.test.ts` | 144, 241, 394, 690 | owned |
+| `src/lib/pipelines/engine.fixture.ts` | 133, 222, 228, 229, 1717, 1955, 2291 | contained helper |
+| `src/lib/pipelines/engine.launchLease.test.ts` | 32 | owned |
+| `src/lib/pipelines/engine.proactive.part2.test.ts` | 80 | owned |
+| `src/lib/pipelines/engine.proactive.test.ts` | 360 | owned |
+| `src/lib/pipelines/engine.proactive.workerCapacity.test.ts` | 106, 165 | owned |
+| `src/lib/pipelines/engine.provisioning.test.ts` | 240, 242, 2211 | owned |
+| `src/lib/pipelines/engine.recoveredPending.test.ts` | 401, 450, 654 | owned |
+| `src/lib/pipelines/engine.recovery.part2.test.ts` | 512, 602, 945, 1017, 1134, 1250 | owned |
+| `src/lib/pipelines/engine.recovery.test.ts` | 247 | owned |
+| `src/lib/pipelines/engine.roleMemoryDispatch.custody.test.ts` | 112 | owned |
+| `src/lib/pipelines/engine.roleMemoryDispatch.fixture.ts` | 32, 123 | contained helper |
+| `src/lib/pipelines/engine.rolePrivacyEffects.fixture.ts` | 66, 251, 440, 525 | contained helper |
+| `src/lib/pipelines/engine.routing.test.ts` | 112, 210, 255, 395, 425, 544, 1984, 1986 | owned |
+| `src/lib/pipelines/engine.settlement.test.ts` | 307 | owned |
+| `src/lib/pipelines/engine.spawnRetry.test.ts` | 100, 172, 400, 661, 823, 883, 1026, 1226 | owned |
+| `src/lib/pipelines/engine.spawnSilence.test.ts` | 292 | owned |
+| `src/lib/pipelines/engine.suspendedRetry.test.ts` | 239 | owned |
+| `src/lib/pipelines/fixtures/cloudDeadline.ts` | 34 | contained helper |
+| `src/lib/pipelines/fixtures/generationCloseHost.ts` | 64, 77 | contained helper |
+| `src/lib/pipelines/fixtures/lockedDependencies.ts` | 56 | contained helper |
+| `src/lib/pipelines/fixtures/ownedStageControl.ts` | 26 | contained helper |
+| `src/lib/pipelines/fixtures/ownedStageControlRestart.ts` | 50 | contained helper |
+| `src/lib/pipelines/fixtures/provisionControllerProcess.ts` | 158 | contained helper |
+| `src/lib/pipelines/fixtures/provisioningJob.fixture.ts` | 21 | contained helper |
+| `src/lib/pipelines/fromConversation.test.ts` | 97 | owned |
+| `src/lib/pipelines/legacyReviewConversion.test.ts` | 345 | owned |
+| `src/lib/pipelines/prototypeCriticSkip.test.ts` | 106 | owned |
+| `src/lib/pipelines/providerRecovery.test.ts` | 228, 522, 603 | owned |
+| `src/lib/pipelines/provisionPrivateDependencies.test.ts` | 150 | owned |
+| `src/lib/pipelines/provisioningJob.checkoutCustody.integration.test.ts` | 101, 129, 163, 181 | owned |
+| `src/lib/pipelines/provisioningJob.integration.test.ts` | 383, 611, 762, 964, 1108 | owned |
+| `src/lib/pipelines/provisioningJob.recovery.integration.test.ts` | 57, 544, 584, 696, 809, 964, 1125, 1217, 1236, 1375, 1426 | owned |
+| `src/lib/pipelines/publicationRepairRecovery.test.ts` | 222 | owned |
+| `src/lib/pipelines/publicationWatchdog.test.ts` | 19 | owned |
+| `src/lib/pipelines/releaseTagPolicy.test.ts` | 151, 718 | owned |
+| `src/lib/pipelines/repositoryInitialization.test.ts` | 330, 379, 397, 440, 441 | owned |
+| `src/lib/pipelines/retirementEvidence.test.ts` | 227 | owned |
+| `src/lib/pipelines/runtimeSwitch.test.ts` | 336, 581, 603 | owned |
+| `src/lib/pipelines/setupExecution.test.ts` | 87, 239 | owned |
+| `src/lib/pipelines/spawnAdmissionAudit.test.ts` | 19, 634 | owned |
+| `src/lib/pipelines/spawnCustodyRecovery.test.ts` | 108, 152, 153, 609, 627, 723, 732, 733, 1178 | owned |
+| `src/lib/pipelines/stageAttemptPush.fixture.ts` | 105 | contained helper |
+| `src/lib/pipelines/stageAttemptPush.test.ts` | 207 | owned |
+| `src/lib/pipelines/stageInputRetry.test.ts` | 226, 289 | owned |
+| `src/lib/pipelines/stagePullRequest.refresh.test.ts` | 531 | owned |
+| `src/lib/pipelines/startupResponsiveness.test.ts` | 380, 819, 868, 998, 1002, 1026, 1090 | owned |
+| `src/lib/pipelines/store.cooperativeFreeze.test.ts` | 52 | owned |
+| `src/lib/pipelines/testGuidance.test.ts` | 76, 97 | owned |
+| `src/lib/pipelines/unconfirmedHosts.test.ts` | 132, 217, 284, 478, 804, 824, 836, 878, 988, 1014 | owned |
+| `src/lib/pipelines/worktreeDependencies.test.ts` | 71, 1197, 1502 | owned |
+| `src/lib/pipelines/worktreeDrilldown.test.ts` | 49 | owned |
+| `src/lib/pipelines/worktreeSweepWorker.test.ts` | 202, 225, 328, 346, 354, 911, 1021 | owned |
+| `src/lib/processAttribution.test.ts` | 13, 18, 20, 26, 27, 44, 46, 50, 53, 55, 70, 103 | owned |
+| `src/lib/projects/claudeCloudTasks.test.ts` | 31 | owned |
+| `src/lib/projects/codexCloudEnvironments.fixture.ts` | 22 | contained helper |
+| `src/lib/projects/codexCloudEnvironments.recovery.test.ts` | 185 | owned |
+| `src/lib/projects/codexCloudEnvironments.test.ts` | 89, 107 | owned |
+| `src/lib/projects/createByName.test.ts` | 301 | owned |
+| `src/lib/projects/shortIds.test.ts` | 15 | owned |
+| `src/lib/prototypeReview/answerDelivery.integration.test.ts` | 197 | owned |
+| `src/lib/prototypeReview/answerDelivery.test.ts` | 91, 294, 411, 671 | owned |
+| `src/lib/prototypeReview/formDeadlineClock.process.test.ts` | 30 | owned |
+| `src/lib/prototypeReview/formDeadlines.test.ts` | 678 | owned |
+| `src/lib/prototypeReview/mcpReceipts.test.ts` | 434 | owned |
+| `src/lib/push.test.ts` | 109, 170, 303 | owned |
+| `src/lib/recordedChecks/capacity.test.ts` | 35 | owned |
+| `src/lib/recordedChecks/commandTiming.test.ts` | 7, 17, 40, 48 | owned |
+| `src/lib/recordedChecks/lifecycle.integration.test.ts` | 138, 230 | owned |
+| `src/lib/recordedChecks/timing.test.ts` | 32 | owned |
+| `src/lib/release/production.lifecycle.test.ts` | 270, 688, 763 | owned |
+| `src/lib/release/production.test.ts` | 33, 192 | owned |
+| `src/lib/release/run.test.ts` | 339, 581, 840 | owned |
+| `src/lib/release/tools.test.ts` | 25 | owned |
+| `src/lib/reviewHistory/redaction.test.ts` | 26 | owned |
+| `src/lib/runtime/accountCreditGuard.reseat.test.ts` | 92 | owned |
+| `src/lib/runtime/accountCreditGuard.test.ts` | 169 | owned |
+| `src/lib/runtime/accountCreditGuard.tick.test.ts` | 141, 159 | owned |
+| `src/lib/runtime/agentEnvironment.test.ts` | 72 | owned |
+| `src/lib/runtime/agentMemorySettings.test.ts` | 43 | owned |
+| `src/lib/runtime/agentScope.test.ts` | 31, 433 | owned |
+| `src/lib/runtime/agentSignalSandbox.integration.test.ts` | 67, 191, 248, 293, 353, 415, 437, 468, 469, 507, 561 | owned |
+| `src/lib/runtime/agentSignalSandbox.native.test.ts` | 101, 212, 301 | owned |
+| `src/lib/runtime/agentSignalSandbox.performance.test.ts` | 20, 136, 173 | owned |
+| `src/lib/runtime/agentSignalSandbox.test.ts` | 31, 917, 924 | owned |
+| `src/lib/runtime/attemptCopyDiscovery.test.ts` | 13 | owned |
+| `src/lib/runtime/attemptTempFilesystem.permissions.test.ts` | 12 | owned |
+| `src/lib/runtime/attemptTempFilesystem.test.ts` | 22, 711, 1297 | owned |
+| `src/lib/runtime/attemptTempOverCap.test.ts` | 317, 340 | owned |
+| `src/lib/runtime/attemptTempProduction.backfill.test.ts` | 335, 461, 512 | owned |
+| `src/lib/runtime/attemptTempProduction.test.ts` | 128, 200, 232, 360, 382, 661, 1190, 1261, 1303, 1748, 2303, 2429, 2561 | owned |
+| `src/lib/runtime/attemptTempRetention.permissions.test.ts` | 339 | owned |
+| `src/lib/runtime/attemptTempRetention.pressure.test.ts` | 51, 111, 155 | owned |
+| `src/lib/runtime/attemptTempRetention.pressurePass.test.ts` | 281 | owned |
+| `src/lib/runtime/attemptTempRetention.removalFences.test.ts` | 477, 545 | owned |
+| `src/lib/runtime/attemptTempRetention.safety.test.ts` | 61, 109 | owned |
+| `src/lib/runtime/attemptTempRetention.test.ts` | 463, 633, 729, 1480, 1606, 1747, 1846, 1907, 1930, 1956 | owned |
+| `src/lib/runtime/attemptTiming.test.ts` | 39 | owned |
+| `src/lib/runtime/claudeStreamBrokerHost.nativeQueue.test.ts` | 317, 408, 582, 1117, 1646, 1792 | owned |
+| `src/lib/runtime/claudeSuccession.test.ts` | 55, 94 | owned |
+| `src/lib/runtime/client.connection.test.ts` | 159 | owned |
+| `src/lib/runtime/codexAppServerHost.callbacks.test.ts` | 277, 281, 340, 342 | owned |
+| `src/lib/runtime/codexAppServerHost.gateCheck.test.ts` | 42, 44, 212, 216 | owned |
+| `src/lib/runtime/codexAppServerHost.mcpRecovery.test.ts` | 216, 235 | owned |
+| `src/lib/runtime/codexSocketTransport.fixture.ts` | 21 | contained helper |
+| `src/lib/runtime/codexSocketTransport.native.test.ts` | 14, 47, 86, 176, 232 | owned |
+| `src/lib/runtime/cpuAdmission.test.ts` | 326, 344, 647, 758, 825, 1020, 1383 | owned |
+| `src/lib/runtime/cpuAdmissionScope.test.ts` | 42 | owned |
+| `src/lib/runtime/deliveryLongTurn.native.test.ts` | 82 | owned |
+| `src/lib/runtime/deliveryProgress.test.ts` | 797, 1111 | owned |
+| `src/lib/runtime/fixtures/claudeBackgroundSuccessionChild.ts` | 39 | contained helper |
+| `src/lib/runtime/fixtures/claudeNativeAdmission.ts` | 12, 33 | contained helper |
+| `src/lib/runtime/fixtures/claudeNativeRuntime.ts` | 33, 122 | contained helper |
+| `src/lib/runtime/fixtures/claudeSuccession.ts` | 20 | contained helper |
+| `src/lib/runtime/fixtures/codexCallbackProcess.ts` | 215 | contained helper |
+| `src/lib/runtime/fixtures/orphanWriterTree.ts` | 48 | contained helper |
+| `src/lib/runtime/fixtures/startupRollout.ts` | 106 | contained helper |
+| `src/lib/runtime/hostExit.test.ts` | 45, 132, 165, 344, 345, 368, 413, 434, 481 | owned |
+| `src/lib/runtime/nativeQueueRuntime.test.ts` | 1153 | owned |
+| `src/lib/runtime/orphanedHost.test.ts` | 21 | owned |
+| `src/lib/runtime/orphanedHostRecovery.test.ts` | 34, 63 | owned |
+| `src/lib/runtime/publicationLaunch.test.ts` | 28, 33 | owned |
+| `src/lib/runtime/registryTerminationDecision.test.ts` | 41 | owned |
+| `src/lib/runtime/retiredSeatOperation.lifecycle.test.ts` | 20 | owned |
+| `src/lib/runtime/reviewImageQuarantineRecovery.test.ts` | 16 | owned |
+| `src/lib/runtime/sendSettlement.extended.test.ts` | 1861, 2000, 2102, 2222, 2391, 2986 | owned |
+| `src/lib/runtime/sendSettlement.persistedAlarms.test.ts` | 533 | owned |
+| `src/lib/runtime/sendSettlement.warningRecovery.test.ts` | 494 | owned |
+| `src/lib/runtime/servicePriority.test.ts` | 11 | owned |
+| `src/lib/runtime/startup.adoptionMemory.test.ts` | 92 | owned |
+| `src/lib/runtime/startup.interruptionAdmission.fixture.ts` | 41 | contained helper |
+| `src/lib/runtime/startup.orphanAlarm.test.ts` | 38, 433 | owned |
+| `src/lib/runtime/startup.quarantine.test.ts` | 751 | owned |
+| `src/lib/runtime/startupHistory.integration.test.ts` | 62 | owned |
+| `src/lib/runtime/startupIdleHosts.test.ts` | 7 | owned |
+| `src/lib/runtime/startupRecipient.fixture.ts` | 259, 408 | contained helper |
+| `src/lib/runtime/startupRowRetries.test.ts` | 18 | owned |
+| `src/lib/runtime/structuredDelivery.freshAdmission.test.ts` | 424 | owned |
+| `src/lib/runtime/structuredDeliveryQueue.context.test.ts` | 234 | owned |
+| `src/lib/runtime/structuredDeliveryQueue.progressFailure.test.ts` | 87 | owned |
+| `src/lib/runtime/structuredHostRetirement.abandoned.lifecycle.test.ts` | 81, 297, 530, 652 | owned |
+| `src/lib/runtime/structuredHostRetirement.lifecycle.test.ts` | 53, 152, 219, 373, 484, 612 | owned |
+| `src/lib/runtime/structuredHostRetirement.paging.test.ts` | 14, 249 | owned |
+| `src/lib/runtime/structuredRecovery.test.ts` | 68, 145, 230, 263, 304, 532, 687, 808, 955, 1077, 1145, 1185, 1232, 1309, 1374, 1460, 1552, 1643, 1718, 1837, 1932, 1990, 2042, 2130, 2162, 2197 | owned |
+| `src/lib/runtime/structuredSpawn.coldInitialize.native.test.ts` | 111 | owned |
+| `src/lib/runtime/structuredSpawn.contention.test.ts` | 47, 321, 697, 872 | owned |
+| `src/lib/runtime/structuredSpawnSettlement.test.ts` | 194 | owned |
+| `src/lib/runtime/temporaryDataProduction.recovery.test.ts` | 31 | owned |
+| `src/lib/runtime/temporaryDataProduction.test.ts` | 258, 395 | owned |
+| `src/lib/runtime/temporaryDataRetention.test.ts` | 121, 659, 671, 695, 706 | owned |
+| `src/lib/runtime/turnSilence.test.ts` | 169, 194, 292, 380 | owned |
+| `src/lib/runtime/unregisteredAgentProcesses.lifecycle.test.ts` | 64 | owned |
+| `src/lib/runtime/unregisteredScratch.test.ts` | 166, 676, 715, 734, 877, 888 | owned |
+| `src/lib/scanner/antigravity.slice3.e2e.test.ts` | 116 | owned |
+| `src/lib/scanner/conversationSearchProjection.test.ts` | 264 | owned |
+| `src/lib/scanner/fileScanMemory.test.ts` | 40 | owned |
+| `src/lib/scanner/fileScanWorker.test.ts` | 215, 330 | owned |
+| `src/lib/scanner/filesResponseWorker.lock.test.ts` | 32 | owned |
+| `src/lib/scanner/links.performance.test.ts` | 223 | owned |
+| `src/lib/scanner/opencodeNative.test.ts` | 226 | owned |
+| `src/lib/search/transcriptAppend.test.ts` | 65 | owned |
+| `src/lib/search/transcriptSearch.test.ts` | 301 | owned |
+| `src/lib/search/transcriptSearchWorker.test.ts` | 262, 319 | owned |
+| `src/lib/secretRequests/envFile.test.ts` | 52, 72 | owned |
+| `src/lib/secretRequests/write.test.ts` | 280 | owned |
+| `src/lib/selection/structuredUserMetadata.test.ts` | 102 | owned |
+| `src/lib/selection/structuredUserMetadataRetention.test.ts` | 232, 253, 298, 418 | owned |
+| `src/lib/selfUpdate/deploymentAdmission.test.ts` | 34, 64, 103 | owned |
+| `src/lib/selfUpdate/outputFingerprint.test.ts` | 46, 47, 147, 154, 161, 169, 181, 252 | owned |
+| `src/lib/selfUpdate/quietDecisive.test.ts` | 69, 134, 151, 165 | owned |
+| `src/lib/selfUpdate/quietFallback.test.ts` | 71, 109, 157, 158, 239, 270, 300, 728, 744, 836, 857 | owned |
+| `src/lib/selfUpdate/quietOwners.test.ts` | 276 | owned |
+| `src/lib/selfUpdate/retention.test.ts` | 48, 381, 413, 448, 524, 556, 1613, 1788 | owned |
+| `src/lib/selfUpdate/retentionPass.test.ts` | 187 | owned |
+| `src/lib/selfUpdate/routes.test.ts` | 193, 2112, 2447 | owned |
+| `src/lib/selfUpdate/steps.generatedOutputs.test.ts` | 38, 80, 173, 191, 251, 278, 294 | owned |
+| `src/lib/selfUpdate/steps.test.ts` | 487, 578 | owned |
+| `src/lib/session/titleStore.test.ts` | 329 | owned |
+| `src/lib/sqliteMemoryDiagnostics.test.ts` | 129, 161, 226 | owned |
+| `src/lib/sqliteReadAttribution.test.ts` | 264, 285 | owned |
+| `src/lib/state/cachedJsonFile.test.ts` | 199 | owned |
+| `src/lib/state/collectionReadCache.test.ts` | 58 | owned |
+| `src/lib/state/diskPressureActions.test.ts` | 16 | owned |
+| `src/lib/state/fileTransaction.wait.test.ts` | 205, 302, 441, 517, 592 | owned |
+| `src/lib/state/histories.test.ts` | 91 | owned |
+| `src/lib/state/historyProjection.test.ts` | 186, 522, 531, 866, 880, 1058 | owned |
+| `src/lib/state/lockWait.test.ts` | 76 | owned |
+| `src/lib/state/minimumSqlite.test.ts` | 13 | owned |
+| `src/lib/state/slice5b.test.ts` | 105, 121, 205, 248, 276 | owned |
+| `src/lib/state/slice6.test.ts` | 24, 140, 154 | owned |
+| `src/lib/state/sqliteStateStore.bounded.test.ts` | 67, 162 | owned |
+| `src/lib/state/stateChildResult.test.ts` | 32, 116, 143, 168 | owned |
+| `src/lib/tasks/accounting.test.ts` | 67 | owned |
+| `src/lib/tasks/proactive.test.ts` | 25 | owned |
+| `src/lib/tasks/proactiveExecution.test.ts` | 101, 202 | owned |
+| `src/lib/tasks/seatRecoveryCleanup.test.ts` | 73 | owned |
+| `src/lib/tasks/store.keyed.test.ts` | 561, 576, 583, 667 | owned |
+| `src/lib/tasks/systemRun.test.ts` | 67 | owned |
+| `src/lib/team/memberLaunchAuthority.lifecycle.test.ts` | 105 | owned |
+| `src/lib/team/memberRevocation.lifecycle.test.ts` | 81, 152, 245, 646, 666, 690, 713, 756, 810, 906, 1067 | owned |
+| `src/lib/team/sessions.restart.test.ts` | 49 | owned |
+| `src/lib/telegram/bot/cloneMethods.test.ts` | 143, 160 | owned |
+| `src/lib/telegram/bot/multiBot.test.ts` | 202 | owned |
+| `src/lib/transcribe/dictationDiagnostics.test.ts` | 64 | owned |
+| `src/lib/transfer/accounts.test.ts` | 61 | owned |
+| `src/lib/transfer/transfer.test.ts` | 58 | owned |
+| `src/lib/transfer/transferExits.test.ts` | 56, 406, 452 | owned |
+| `src/lib/viewerLoopMonitor.test.ts` | 118 | owned |
+| `src/lib/voiceCompanion/callResume.test.ts` | 164 | owned |
+| `src/lib/voiceCompanion/codexProvider.fixture.mjs` | 41 | contained helper |
+| `src/lib/voiceCompanion/codexProvider.test.ts` | 623 | owned |
+| `src/lib/voiceCompanion/codexVoiceSchema.test.ts` | 94 | owned |
+| `src/lib/voiceCompanion/liveSession.test.ts` | 2660, 3472, 3487, 3676 | owned |
+| `src/lib/voiceCompanion/readLock.fixture.ts` | 7 | contained helper |
+| `src/lib/voiceCompanion/voiceTimers.test.ts` | 225, 591 | owned |
+| `src/lib/voiceTools/hub.test.ts` | 346, 450, 606, 782, 819, 843, 862, 921 | owned |
+| `src/lib/voiceTools/store.test.ts` | 38, 69, 219, 470 | owned |
+| `src/lib/workflows/execAsync.test.ts` | 32 | owned |
+| `src/runtime-host/candidateBrowserRun.test.ts` | 82 | owned |
+| `src/runtime-host/candidatePerformanceRun.test.ts` | 21 | owned |
+| `src/runtime-host/candidateRuntimeHost.test.ts` | 21, 44 | owned |
+| `src/runtime-host/candidateStateRehearsal.test.ts` | 21 | owned |
+| `src/runtime-host/deliveryTerminalization.test.ts` | 483 | owned |
+| `src/runtime-host/deployment.test.ts` | 83, 735 | owned |
+| `src/runtime-host/journalOpenContention.test.ts` | 20, 28 | owned |
+| `src/runtime-host/main.hotState.test.ts` | 45 | owned |
+| `src/runtime-host/nativeQueueJournal.test.ts` | 126 | owned |
+| `src/test-helpers/domInspect.dom.test.tsx` | 37 | owned |
 
 | File | Synchronous launch sites | Disposition |
 | --- | --- | --- |
@@ -511,7 +1012,6 @@ repeated for this inventory correction.
 | `docs/screenshots/issue-499/evidence.test.ts` | 93, 108 | synchronous |
 | `evals/roles/controls.test.ts` | 16 | synchronous |
 | `evals/roles/graders/behavior.ts` | 14 | synchronous; credential-free sandbox evaluator has a 10-second command timeout; the owning service contains interrupted descendants |
-| `evals/roles/lifecycle.test.ts` | 116 | synchronous |
 | `evals/roles/runner.ts` | 26, 50, 352, 353, 360 | synchronous; eval subprocesses have a 240-second timeout; Git/archive operations run in the owning service when exercised by tests |
 | `next.config.test.ts` | 31, 76, 85 | synchronous; build-heap and type-check probes return through their original spawnSync result before fixture deletion; interrupted descendants remain in the owning test service |
 | `scripts/ci-platform-scope.test.ts` | 120 | synchronous |
@@ -521,13 +1021,15 @@ repeated for this inventory correction.
 | `scripts/eslint-changes.test.ts` | 13 | synchronous |
 | `scripts/harness-ledger.ts` | 673, 796 | synchronous |
 | `scripts/local-gate-tests.ts` | 158, 198 | synchronous |
-| `scripts/merge-batch.test.ts` | 222, 303 | synchronous |
 | `scripts/package-revision.mjs` | 17 | synchronous; finite Git HEAD probe used by package verification; the calling test service supplies interruption and the outer deadline |
 | `scripts/privacy-media-workflow.test.ts` | 46, 77 | synchronous |
 | `scripts/publish-workflow.test.ts` | 189, 328 | synchronous |
+| `scripts/publication-memory.test.ts` | 57 | synchronous |
 | `scripts/setup-whisper.test.ts` | 18, 62 | synchronous; original Python probe and setup-command results are consumed before afterEach removes the private fixture root; the setup command has a 30-second deadline, and the runner service contains interrupted installer and transcription descendants |
 | `scripts/supply-chain-check.test.ts` | 14 | synchronous |
 | `scripts/verify-bun-runtime-controls.ts` | 14 | synchronous; negative-control launches remain contained, synthetic build links verifier dependencies |
+| `scripts/verify-installed-updater.test.ts` | 22, 29 | synchronous Git fixture and verifier, runner contains the test |
+| `scripts/verify-installed-updater.ts` | 16 | synchronous Git commands, release inventory workers awaited by the released updater |
 | `scripts/verify-native-codex-delivery.mjs` | 132 | synchronous; installed Codex version probe has a five-second timeout. The separately imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-injection-races.mjs` | 96 | synchronous; installed Codex version probe has a five-second timeout. Imported native runtime fixture owns its handle; browser/runtime close in finally, 30-second scenario waits, owning verification service supplies interruption and the outer deadline |
 | `scripts/verify-native-codex-runtime.test.ts` | 33 | synchronous |
@@ -536,7 +1038,6 @@ repeated for this inventory correction.
 | `src/components/Viewer.switching.dom.test.tsx` | 299 | synchronous |
 | `src/components/kanban/issue1695BrowserHarness.ts` | 26, 320, 324 | synchronous |
 | `src/components/kanban/kanbanBoard.browser.test.tsx` | 6709, 11921, 12068 | synchronous |
-| `src/components/mobile/issue1671Evidence.browser.test.tsx` | 8387 | synchronous; ffmpeg fixture generation is awaited, browser handles are owned by the shared browser harness and test service |
 | `src/lib/accounts/claudeCredentials.test.ts` | 97, 127 | synchronous |
 | `src/lib/agent/spawnCommand.contention.test.ts` | 92, 155, 226 | synchronous |
 | `src/lib/agent/transcript.test.ts` | 36, 40 | synchronous |
@@ -573,7 +1074,6 @@ repeated for this inventory correction.
 | `src/lib/runtime/codexSubagentDetection.test.ts` | 484 | synchronous |
 | `src/lib/runtime/integrationTestHome.ts` | 73, 101, 102 | synchronous |
 | `src/lib/runtime/pipelineStageHostAccess.integration.test.ts` | 36 | synchronous |
-| `src/lib/runtime/sendSettlement.test.ts` | 1558, 1666 | synchronous |
 | `src/lib/scanner/describe.test.ts` | 661, 701, 726 | synchronous |
 | `src/lib/scanner/filesResponseWorker.test.ts` | Private-namespace spawnSync | synchronous; each seven-second probe retains original worker and bystander handles, awaits bounded cleanup, and the runner contains namespace descendants on interruption |
 | `src/lib/search/projectScope.test.ts` | 30, 31 | synchronous |
@@ -587,12 +1087,192 @@ repeated for this inventory correction.
 | `src/lib/telegram/packaging.test.ts` | 72, 149, 183, 213, 302, 369, 447, 468 | synchronous |
 | `src/lib/telegram/vendorPagination.test.ts` | 64 | synchronous |
 | `src/lib/tempDirs.test.ts` | 88 | synchronous |
-| `src/lib/tmux.test.ts` | 647, 647, 663, 691, 759, 783 | synchronous |
-| `src/lib/workflows/engine.test.ts` | 169, 580, 602 | synchronous |
 | `src/lib/workflows/provision.test.ts` | 68, 96 | synchronous |
 | `src/runtime-host/candidateContainer.test.ts` | 94, 204, 344 | synchronous |
 | `src/runtime-host/canonicalMirror.test.ts` | 109 | synchronous |
 | `src/runtime-host/deploymentAdapter.test.ts` | 48 | synchronous |
+| `benchmarks/delegatus/run.test.ts` | 80, 136, 171, 769 | synchronous |
+| `bin/telegram-mcp-server.test.ts` | 6 | synchronous |
+| `scripts/bootstrap-release-tools.test.ts` | 16, 22, 45, 66, 68, 75, 76 | synchronous |
+| `scripts/bun-runtime-workflow.test.ts` | 146, 163, 248, 279, 324 | synchronous |
+| `scripts/capture-readme-media.test.ts` | 157 | synchronous |
+| `scripts/check-worker-entry.test.ts` | 25, 60, 71, 94, 111, 132, 137, 191, 246, 311 | synchronous |
+| `scripts/cloud-check-dependencies.test.ts` | 66, 111, 149, 164, 182, 196 | synchronous |
+| `scripts/cloud-check-settings.test.ts` | 11, 27, 31, 47, 48 | synchronous |
+| `scripts/delivery-phase-report.test.ts` | 27, 40, 57, 80 | synchronous |
+| `scripts/deploy-checkout.systemd.test.ts` | 15, 160, 295, 296 | synchronous |
+| `scripts/gate-cache.test.ts` | 163, 224, 262, 268 | synchronous |
+| `scripts/gate-properties.test.ts` | 9, 26 | synchronous |
+| `scripts/gate-runner/client.test.ts` | 37, 38, 54, 493 | synchronous |
+| `scripts/gate-runner/harness.fixture.ts` | 21, 172, 178 | synchronous |
+| `scripts/gate-runner/provision.test.ts` | 35, 45, 130 | synchronous |
+| `scripts/gate-runner/remoteCheckout.test.ts` | 50, 51 | synchronous |
+| `scripts/gate-runner/remoteEntry.test.ts` | 18 | synchronous |
+| `scripts/gate-slot.hooks.test.ts` | 17, 24, 26, 67, 87, 135, 152, 181, 327 | synchronous |
+| `scripts/gate-slot.queue.fixture.ts` | 17, 21, 22, 23, 25 | synchronous |
+| `scripts/gate-tooling.test.ts` | 26 | synchronous |
+| `scripts/linux-app/build.test.ts` | 20, 30, 35, 36, 38, 43, 44, 46, 50 | synchronous |
+| `scripts/local-gate.checkpoints.fixture.ts` | 13, 28, 42 | synchronous |
+| `scripts/local-gate.checkpoints.refusal.test.ts` | 54, 103, 150 | synchronous |
+| `scripts/local-gate.checkpoints.retry.test.ts` | 37, 68 | synchronous |
+| `scripts/local-gate.checkpoints.stepPasses.test.ts` | 12, 48, 112 | synchronous |
+| `scripts/local-gate.cpuQueue.test.ts` | 18, 43 | synchronous |
+| `scripts/local-gate.execution.test.ts` | 189 | synchronous |
+| `scripts/local-gate.fixture.ts` | 94 | synchronous |
+| `scripts/local-gate.git.test.ts` | 18, 24, 36, 37, 38, 40, 50, 51, 54, 65, 75, 76, 81, 82, 83, 84, 86, 112, 114, 118, 127, 130 | synchronous |
+| `scripts/local-gate.invalidation.test.ts` | 22 | synchronous |
+| `scripts/local-gate.lint.test.ts` | 21, 25, 56, 64, 80 | synchronous |
+| `scripts/local-gate.lint.merge.test.ts` | 30, 38, 54 | synchronous |
+| `scripts/local-gate.native.test.ts` | 96, 142 | synchronous |
+| `scripts/local-gate.publication.test.ts` | 90, 204, 213 | synchronous |
+| `scripts/local-gate.receipts.test.ts` | 23, 50, 74, 119, 122, 184, 216 | synchronous |
+| `scripts/local-gate.runtime.test.ts` | 27, 152, 219, 229 | synchronous |
+| `scripts/local-gate.runner.test.ts` | 106, 548 | synchronous; the routed step has a 60-second timeout |
+| `scripts/local-gate.transport.budget.test.ts` | 73 | synchronous |
+| `scripts/local-gate.transport.native.test.ts` | 42, 61, 171 | synchronous |
+| `scripts/local-gate.transport.test.ts` | 137, 156, 252, 310, 313, 371 | synchronous |
+| `scripts/local-gate.workflows.test.ts` | 97 | synchronous |
+| `scripts/memory-replay.test.ts` | 15, 17, 18, 91, 125 | synchronous |
+| `scripts/merge-batch.fixture.ts` | 212, 316 | synchronous |
+| `scripts/newcomer-install.test.ts` | 322 | synchronous |
+| `scripts/package-standalone.test.ts` | 19 | synchronous |
+| `scripts/pipeline-park-proof.test.ts` | 15, 123, 127 | synchronous |
+| `scripts/prepack.test.ts` | 10, 14, 35 | synchronous |
+| `scripts/prepare-stage-dependencies.test.ts` | 21, 49, 126, 145, 157 | synchronous |
+| `scripts/privacy-commit-input.test.ts` | 31, 166 | synchronous |
+| `scripts/privacy-known-plaintext.test.ts` | 105 | synchronous |
+| `scripts/protected-host-census.test.ts` | 146, 212, 596, 635, 647, 763 | synchronous |
+| `scripts/release-verify.test.ts` | 237, 401 | synchronous |
+| `scripts/release-workflow.test.ts` | 82, 122, 140 | synchronous |
+| `scripts/review-export.test.ts` | 19 | synchronous |
+| `scripts/source-nuls.test.ts` | 15, 19, 22, 27 | synchronous |
+| `src/app/api/pipelines/[id]/checks/route.test.ts` | 11 | synchronous |
+| `src/app/api/pipelines/route.busy.test.ts` | 27 | synchronous |
+| `src/app/api/projects/settings/presentation.test.ts` | 46 | synchronous |
+| `src/app/api/spawn/route.admission.test.ts` | 373 | synchronous |
+| `src/app/api/tasks/[id]/proactive/route.test.ts` | 119 | synchronous |
+| `src/components/conversation/conversationWindow.browser.test.tsx` | 6434, 6439, 6464, 7469 | synchronous |
+| `src/lib/accounts/accountMutation.bodies.test.ts` | 44 | synchronous |
+| `src/lib/accounts/codexProtocolAssets.test.ts` | 17, 34 | synchronous |
+| `src/lib/accounts/migration/controller.performance.test.ts` | 318 | synchronous |
+| `src/lib/agent/cli.mcp.test.ts` | 103, 117, 192 | synchronous |
+| `src/lib/agent/identityWaveMigration.completed.test.ts` | 24 | synchronous |
+| `src/lib/agent/registry.retentionRead.test.ts` | 120 | synchronous |
+| `src/lib/agent/registryArchive.test.ts` | 167 | synchronous |
+| `src/lib/agentState/store.test.ts` | 274 | synchronous |
+| `src/lib/artifact/localFile.fixture.ts` | 21, 22, 23 | synchronous |
+| `src/lib/artifact/localFile.toolHomes.test.ts` | 310, 312, 313, 315 | synchronous |
+| `src/lib/asks/store.test.ts` | 112 | synchronous |
+| `src/lib/boardMaintenance/triage.test.ts` | 37 | synchronous |
+| `src/lib/cleaner/diskSweep.test.ts` | 300, 301 | synchronous |
+| `src/lib/done/recover.test.ts` | 37 | synchronous |
+| `src/lib/externalRelay/answers.test.ts` | 46 | synchronous |
+| `src/lib/externalRelay/cloudDeadline.fixture.ts` | 28 | synchronous |
+| `src/lib/externalRelay/pageReader.test.ts` | 115 | synchronous |
+| `src/lib/externalRelay/poller.test.ts` | 558 | synchronous |
+| `src/lib/forge/baseUpdate.test.ts` | 30 | synchronous |
+| `src/lib/forge/batchLanding.fixture.ts` | 9 | synchronous |
+| `src/lib/forge/batchLanding.test.ts` | 58 | synchronous |
+| `src/lib/forge/cacheStore.test.ts` | 101 | synchronous |
+| `src/lib/forge/postMerge.test.ts` | 123 | synchronous |
+| `src/lib/git/agentPublicationIdentity.test.ts` | 74, 79 | synchronous |
+| `src/lib/laneReview/gitFixture.ts` | 39 | synchronous |
+| `src/lib/lifecycle/journal.store.test.ts` | 131 | synchronous |
+| `src/lib/links/taskExport.test.ts` | 11 | synchronous |
+| `src/lib/mcp/boardProjectReads.integration.test.ts` | 754 | synchronous |
+| `src/lib/mcp/claudeCloudRuntime.integration.test.ts` | 33 | synchronous |
+| `src/lib/mcp/controlEvidence.test.ts` | 69, 86, 159 | synchronous |
+| `src/lib/mcp/pipelineCreatorSource.test.ts` | 63, 186, 225 | synchronous |
+| `src/lib/mcp/pipelineSource.integration.test.ts` | 137 | synchronous |
+| `src/lib/mcp/schemaParity.test.ts` | 1246, 1248 | synchronous |
+| `src/lib/mcp/stageReportRecordedChecks.integration.test.ts` | 114, 118, 198, 306 | synchronous |
+| `src/lib/mcp/workspaceFence.test.ts` | 71, 220, 791, 857, 964, 1016, 1049, 1180, 1510, 1608 | synchronous |
+| `src/lib/memory/publication/service.test.ts` | 22 | synchronous |
+| `src/lib/monitor/githubEvidence.test.ts` | 396, 473, 474, 573 | synchronous |
+| `src/lib/monitor/journalStore.test.ts` | 170, 320 | synchronous |
+| `src/lib/monitor/localFinishedLaneSignals.test.ts` | 11 | synchronous |
+| `src/lib/monitor/seatTickSettings.sqlite.test.ts` | 199 | synchronous |
+| `src/lib/monitor/seatTickState.test.ts` | 538 | synchronous |
+| `src/lib/onboarding/legacyState.test.ts` | 63 | synchronous |
+| `src/lib/operationLease.test.ts` | 143 | synchronous |
+| `src/lib/orchestrator/seatStore.test.ts` | 165 | synchronous |
+| `src/lib/performanceSpans.test.ts` | 189 | synchronous |
+| `src/lib/pipelines/claudeCloud.fixture.ts` | 142 | synchronous |
+| `src/lib/pipelines/cloudClaudeClient.test.ts` | 518 | synchronous |
+| `src/lib/pipelines/cloudStageInput.test.ts` | 25, 46, 63, 143, 150, 182 | synchronous |
+| `src/lib/pipelines/cloudStagePatch.test.ts` | 44 | synchronous |
+| `src/lib/pipelines/engine.claudeCloud.test.ts` | 106, 147, 359 | synchronous |
+| `src/lib/pipelines/engine.pauseMetadata.test.ts` | 29, 52 | synchronous |
+| `src/lib/pipelines/engine.rolePrivacy.test.ts` | 314, 327, 342, 353, 371 | synchronous |
+| `src/lib/pipelines/packageInstalls.test.ts` | 20, 88 | synchronous |
+| `src/lib/pipelines/parkedPublication.fixture.ts` | 8 | synchronous |
+| `src/lib/pipelines/repairDelivery.test.ts` | 109 | synchronous |
+| `src/lib/pipelines/revalidation.test.ts` | 55, 159 | synchronous |
+| `src/lib/pipelines/setupRecipe.test.ts` | 163 | synchronous |
+| `src/lib/pipelines/stageAccountBinding.test.ts` | 39, 40 | synchronous |
+| `src/lib/pipelines/stageAttemptPush.receipts.test.ts` | 36 | synchronous |
+| `src/lib/pipelines/stageCommitRepairRepo.fixture.ts` | 30 | synchronous |
+| `src/lib/pipelines/stageInputExec.test.ts` | 17, 57 | synchronous |
+| `src/lib/pipelines/stagePromptLaunch.test.ts` | 56, 57 | synchronous |
+| `src/lib/pipelines/stagePublicationRepair.custody.test.ts` | 28, 123, 172, 399 | synchronous |
+| `src/lib/pipelines/stagePublicationRepair.fixture.ts` | 46 | synchronous |
+| `src/lib/pipelines/stagePublicationRepair.test.ts` | 231, 437 | synchronous |
+| `src/lib/pipelines/stageSizing.test.ts` | 28, 29 | synchronous |
+| `src/lib/pipelines/store.schemaCompatibility.test.ts` | 155 | synchronous |
+| `src/lib/pipelines/worktreeBackup.test.ts` | 20 | synchronous |
+| `src/lib/pipelines/worktreeSweepDiscovery.test.ts` | 181 | synchronous |
+| `src/lib/projects/cloudEnvironmentSetup.test.ts` | 200, 204, 533, 547 | synchronous |
+| `src/lib/projects/worktreeRecovery.test.ts` | 129, 430, 433, 436 | synchronous |
+| `src/lib/prototypeReview/deliveryWorker.test.ts` | 340 | synchronous |
+| `src/lib/prototypeReview/stateReads.test.ts` | 151, 219 | synchronous |
+| `src/lib/recordedChecks/wire.test.ts` | 193, 195, 216 | synchronous |
+| `src/lib/release/stages.test.ts` | 30, 45, 56, 67 | synchronous |
+| `src/lib/runtime/agentSignalSandbox.terminal.test.ts` | 37 | synchronous |
+| `src/lib/runtime/antigravityAcpHost.test.ts` | 141 | synchronous |
+| `src/lib/runtime/attemptMutationFence.test.ts` | 25, 52 | synchronous |
+| `src/lib/runtime/attemptTempEvidence.test.ts` | 21, 60, 63 | synchronous |
+| `src/lib/runtime/codexAppServerHost.video.test.ts` | 17, 32 | synchronous |
+| `src/lib/runtime/codexSkillsInstructions.test.ts` | 56 | synchronous |
+| `src/lib/runtime/copilotAcpHost.test.ts` | 190, 216 | synchronous |
+| `src/lib/runtime/cpuAdmission.fairness.test.ts` | 275 | synchronous |
+| `src/lib/runtime/cpuAdmission.urgentStage.test.ts` | 120, 125, 129 | synchronous |
+| `src/lib/runtime/dockerBridge.fixture.ts` | 15 | synchronous |
+| `src/lib/runtime/fixtures/startupPipelineContender.ts` | 8 | synchronous |
+| `src/lib/runtime/fixtures/structuredAdmissionCutoffWriter.ts` | 31 | synchronous |
+| `src/lib/runtime/gateAdmissionLauncher.test.ts` | 60, 112 | synchronous |
+| `src/lib/runtime/hostEventWindow.test.ts` | 417 | synchronous |
+| `src/lib/runtime/interruptionObligations.test.ts` | 86, 142, 230, 250, 294, 428, 458, 491, 561, 604 | synchronous |
+| `src/lib/runtime/keepMarker.guard.test.ts` | 46 | synchronous |
+| `src/lib/runtime/settledStageSend.test.ts` | 49 | synchronous |
+| `src/lib/runtime/structuredDeliveryQueue.recoveryContention.test.ts` | 685 | synchronous |
+| `src/lib/runtime/structuredHostAccess.test.ts` | 152 | synchronous |
+| `src/lib/runtime/temporaryDataRetention.preservation.test.ts` | 59 | synchronous |
+| `src/lib/scanner/projectCatalog.test.ts` | 53, 80 | synchronous |
+| `src/lib/scanner/projectCatalogStore.test.ts` | 149, 182 | synchronous |
+| `src/lib/secretRequests/destination.test.ts` | 186, 284 | synchronous |
+| `src/lib/secretRequests/outcome.test.ts` | 167 | synchronous |
+| `src/lib/selfUpdate/gatedTrash.test.ts` | 12, 25 | synchronous |
+| `src/lib/selfUpdate/managedAuto.test.ts` | 25 | synchronous |
+| `src/lib/selfUpdate/protectedWork.test.ts` | 309 | synchronous |
+| `src/lib/selfUpdate/releaseHold.test.ts` | 27, 39 | synchronous |
+| `src/lib/selfUpdate/releaseObserver.test.ts` | 33, 34, 35, 44 | synchronous |
+| `src/lib/selfUpdate/retentionWorker.test.ts` | 329 | synchronous |
+| `src/lib/state/declaredIndexes.test.ts` | 447, 514, 609 | synchronous |
+| `src/lib/state/memoryPressure.test.ts` | 92 | synchronous |
+| `src/lib/state/minimumSqlite.fixture.ts` | 65, 66, 72 | synchronous |
+| `src/lib/state/minimumSqliteCases.fixture.ts` | 55 | synchronous |
+| `src/lib/state/sqliteStateStore.lifecycle.test.ts` | 20, 46, 214 | synchronous |
+| `src/lib/tasks/taskDue.test.ts` | 80 | synchronous |
+| `src/lib/tasks/taskOverdue.test.ts` | 166 | synchronous |
+| `src/lib/tasks/taskProgress.test.ts` | 40 | synchronous |
+| `src/lib/team/workspaceAccess.test.ts` | 428 | synchronous |
+| `src/lib/testing/testGitIsolation.test.ts` | 44, 111 | synchronous |
+| `src/lib/transcribe/requestLanguages.test.ts` | 69 | synchronous |
+| `src/lib/transfer/importBoundary.test.ts` | 38 | synchronous |
+| `src/lib/videoInput.test.ts` | 184, 189, 200 | synchronous |
+| `src/lib/voiceTools/sessions.test.ts` | 17 | synchronous |
+| `src/runtime-host/journalLiveTurnHandoff.test.ts` | 377 | synchronous |
+| `src/runtime-host/journalProjection.test.ts` | 60, 141 | synchronous |
 
 Additional launch wiring checked by text and imports:
 
@@ -637,18 +1317,22 @@ this disposition does not change their production process contract.
 | `bin/tailscale.mjs` | Operator tunnel utility; test queries contained, live networking outside the fixture audit |
 | `bin/windows-process-identity.mjs` | Production kernel identity probes; bounded synchronous PowerShell commands, native execution outside this Linux run |
 | `scripts/bootstrap-runtime-host.ts` | Operator bootstrap command; real test invocation contained by runner, deployment is outside fixture cleanup |
+| `scripts/check-worker-broker.ts` | Publication CPU admission broker; its bounded process queries run inside the owning gate or test service |
 | `scripts/ci-platform-scope.ts` | CI scope query; synchronous Git calls exercised by tests in their service |
 | `scripts/cutover-shared-claude-projects.ts` | Operator cutover command referenced in tests; live migration outside the fixture audit |
+| `scripts/dg-run-step.ts` | Publication step client for the test machine; its dg-run child and bounded synchronous probes run inside the owning gate service |
 | `scripts/docker-image-scope.cjs` | CI image scope query; synchronous Git commands contained when called by tests |
 | `scripts/eslint-changes.ts` | Publication lint tool; original bounded process handles inside gate service |
 | `scripts/local-gate.ts` | Publication entry point; launches the shared gate-slot runner, isolated per-file tests and bounded checks |
 | `scripts/merge-batch.ts` | Operational merge command; test-invoked tools contained, live forge writes outside fixture cleanup |
 | `scripts/prepack.mjs` | Package builder; its async build handles are operational packaging, excluded from the test/helper census. Package smoke uses npm pack with scripts disabled; an explicit prepack campaign runs under the gate deadline |
 | `scripts/privacy-publication-gate.ts` | Publication scanner; bounded synchronous tools contained by the gate, no long-lived fixture |
+| `scripts/stage-checkout.ts` | Lends repository checkouts to stages; its synchronous Git calls end with the request, and `--job` waits for its dg-run and forwards a stop to it |
 | `scripts/rollback-runtime-host.ts` | Operator rollback command; contained rehearsal calls, deployment outside fixture cleanup |
 | `scripts/runtime-host-viewer-adapter.ts` | Production deployment adapter; real regression invocation contained by runner, live deployment outside fixture cleanup |
 | `scripts/supply-chain-check.ts` | Publication dependency checks; synchronous bounded audit commands inside gate service |
 | `src/lib/accounts/claudeCredentials.ts` | Product credential helpers exercised by tests; actual process primitive calls contained by preload/service |
+| `src/lib/toolCacheRetention.ts` | Product tool-cache maintenance; its prune commands carry timeouts and refuse the real runner under test |
 | `src/lib/agent/cli.ts` | Product CLI queries exercised by tests; bounded calls contained by preload/service |
 | `src/lib/proc/windows.ts` | Product process backend; bounded synchronous probes, native Windows execution outside this Linux run |
 | `src/lib/pipelines/worktreeSweep.ts` | Product worktree-maintenance Git port; awaited commands have a 120-second timeout and test executions stay in the owning service; live worktree maintenance is outside fixture cleanup |
@@ -661,7 +1345,71 @@ this disposition does not change their production process contract.
 | `src/lib/runtime/copilotAcpHost.ts` | Product structured host launch port; test calls captured before spawn returns and service owns descendants |
 | `src/lib/selfUpdate/git.ts` | Product revision queries; synchronous test calls contained, no long-lived fixture |
 | `src/lib/workflows/provision.ts` | Product workflow provisioning; real test primitive calls contained by preload/service |
+| `src/runtime-host/journalVacuum.ts` | Production journal maintenance launcher at 133. The launcher awaits the worker's exit and drains stderr. A parent-death signal configured by `setpriv` or an IPC disconnect stops the worker when the host exits. Test invocations stay in the owning test service. |
 | `src/runtime-host/main.ts` | Production runtime-host entry point; fixture/rehearsal/test launches contained by owning service |
+| `bin/helper-lease-windows.mjs` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `bin/helper-lease.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `bin/service-manager.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `bin/stop-all.mjs` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `docs/media/issue-419-chat-first/capture.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `next.config.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/bootstrap-release-tools.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/capture-readme-media.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/ci-test.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/cloud-check-dependencies.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/cloud-checks.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/cpu-admission.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/gate-cache.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/gate-plan.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/gate-runner/client.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/gate-runner/serve.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/gate-wait.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/generate-codex-protocol.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/mac-app/installer-checks.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/mac-app/smoke-platform.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/mac-app/smoke.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/memory-replay.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/prepare-stage-dependencies.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/probe-loop-profiler.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/readme-demo-state.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/release-verify.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `scripts/review-export.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/source-nuls.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `scripts/verify-provisioning-release.mjs` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/accounts/antigravityAuthProbe.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/accounts/codexAppServer.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/accounts/codexPinnedProtocol.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/agent/headless.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/agentInstall/runner.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/boardMaintenance/run.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/codexUpdate/production.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/dockerCacheRetention.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/done/recover.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/externalRelay/mediaInput.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/forge/appConnect.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/helperLease.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/issueReports/publish.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/memory/publication/output.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/memory/publication/privacy.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/pipelines/dependencyScratch.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/pipelines/lockedDependencies.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/pipelines/provisionToolchain.worker.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/pipelines/setupExecution.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/release/production.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/runtime/agentSignalSandbox.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/runtime/attemptTempFilesystem.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/runtime/attemptTempRemoval.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/runtime/cleanerSandboxProbe.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/runtime/cpuAdmission.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `src/lib/runtime/servicePriority.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/runtime/structuredHostRetirement.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/selfUpdate/pid.ts` | Product or operational module named by a test; synchronous commands made while a test exercises it are contained by the owning test service |
+| `src/lib/selfUpdate/steps.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/stopAll.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/telegram/adapter.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/telegram/connector.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/lib/voiceTools/probe.worker.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
+| `src/runtime-host/candidatePerformanceRun.ts` | Product or operational module named by a test; asynchronous launches made while a test exercises it stay in the owning test service; production supervision is outside the fixture audit |
 
 Long-lived fixture entry points with no spawn call of their own also bind to the recorded originating runner: `stageHostGeneration.ts`, `stateLeaseOwner.fixture.ts`, `releaseHandoverIncumbent.ts`, `seatSuccessorHost.ts`, `codexSeatSuccessor.ts`, `nativeCodexRuntime.ts`, `packagedRollback.ts`, `fakeClaudePermissionCli.ts`, and the three `claude-stream-json-*` fixtures. The runtime image writer and structured image admission writer check that identity inside their bounded blocking barriers. MCP fixtures inherit it through their shared barrier helper. Intended adoption can outlast an intermediate generation while the originating test run is alive. A zombie runner has already ended and cannot retain fixture ownership.
 
@@ -672,6 +1420,12 @@ Two independent reviews reproduced a detached descendant escaping the portable g
 The accepted contract keeps the strong lifetime guarantee for Linux systemd runs. Linux without a reachable user manager, macOS, and Windows use the portable guardian as best effort, with one warning per owning run that a detached descendant can escape between guardian polls. Both the slot wrapper and direct test preload use the same policy; nested runners inherit the warning marker. Linux portable admission binds the command PID explicitly, so the preload does not re-enter the runner, and its teardown uses the ledger instead of reading an unavailable cgroup.
 
 Parameterized Linux, macOS and Windows policy tests check permitted admission and a single explicit warning. `scripts/owned-runner.integration.test.ts` exercises missing systemd executables and an unreachable private bus through direct tests, the owned runner and the slot wrapper. It checks private roots, inherited native admission, deadlines, TERM, INT, hard owner death, test death and supervising-process death while preserving a recorded bystander. The portable runner keeps automatic fallback in the owning process and watches its recorded supervisor. A guardian interrupted by an enclosing guardian finishes its ledger cleanup before exiting. `scripts/verify-viewer-runtime.test.ts` also drives the direct CLI through portable admission and verifies that its served process and detached worker have ended. Native macOS and Windows execution was unavailable on the verification machine; policy coverage does not establish native execution coverage.
+
+Every owned-process check now gives recorded processes the same bounded drain before it reports them: the preload's cgroup check, both portable guardians, the service runner and the worker entry's subreaper verdict (`OWNED_PROCESS_DRAIN_MS` in `src/lib/testing/ownedDrain.ts`, three seconds). Before this, only the cgroup check waited. The remote test runner has no user manager, so its runs use the portable guardians and the worker entry, which judged at the instant the command finished. A process still acting on its teardown signal, or ending because it saw its owner go, then failed clean runs under load. A process still running after the drain is reported and ended as before. A stop, a deadline, a supervisor refusal or a cancelled entry skips the drain. `scripts/owned-runner.portable.test.ts` and `scripts/check-worker-entry.test.ts` each run one grandchild that ends within the drain and one that would run on. The second still fails its run.
+
+The preload's own check of the test process's direct children has the same drain. Bun sends SIGTERM to a timed-out test's children, and when that test is the file's last one the teardown follows at once, so a child already ending was refused as a survivor. Every process a check still finds running is named on its own line, `owned process still running: <pid>: <command>; <origin>`, where the origin is the test or product line that started it or the parent it was seen under. The per-file comparison copies those lines beside the refusal. A guardian that its enclosing runner stops, at the file's deadline or on a cancellation, prints `run stopped; ending its processes:` for whatever the test was still using. The run already fails for its own cause, and the comparison no longer reads that deadline as an ownership refusal. `src/lib/testing/testChildren.test.ts` holds a leaving and a staying child against the timed-out case, and `scripts/owned-runner.portable.test.ts` holds a file that reaches its deadline against one that finishes with a live child. The staying child and the finished file are still refused.
+
+A nested `bun test` needs its own machine test permit. At saturation the broker stops the parent run and lends its permit. The lent permit goes straight to the waiting relative, and a stopped run is resumed before any run that has not started. Earlier the permit returned to the queue, an unrelated file could keep it for its whole run, and the stopped parent's test timers expired meanwhile. A nested run whose launcher is the one waiting keeps the permit for 500 ms at a time, because each handover costs up to two polls in which neither side runs.
 
 
 Before Linux portable admission, fresh isolated runs passed all six slot/admission
@@ -778,3 +1532,12 @@ results before fixture cleanup and caps the setup command at 30 seconds.
 Its mocked installer and transcription helpers inherit the enclosing runner's
 containment. The additional synchronous census row keeps the current-tree
 audit complete with the same rejection rules.
+
+The merge of current main on 2026-12-18 adds eight launch files. The test
+files follow the same classification as the 2026-12-17 reconciliation:
+`storageRetention.test.ts` and `toolCacheRetention.test.ts` own their restarted
+Bun handles and await each exit. `local-gate.lint.merge.test.ts`,
+`local-gate.runner.test.ts` and `publication-memory.test.ts` launch only
+synchronously. `check-worker-broker.ts`, `dg-run-step.ts` and
+`toolCacheRetention.ts` are publication or product modules that tests name, so
+they join the exclusion table. The audit rules are unchanged.

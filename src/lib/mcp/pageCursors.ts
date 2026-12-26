@@ -1,6 +1,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { CURATION_TURN_LIMIT_MS } from "@/lib/memory/roleTypes";
 import { currentMcpHttpCaller } from "./callerContext";
 import type { McpToolArgs, McpToolResult, McpToolService } from "./server";
 
@@ -12,7 +13,10 @@ export const MCP_PAGE_CURSOR_TOOLS = new Set([
   "deployment_status", "agent_fleet", "agent_activity", "dismiss_attention", "curate_rules",
   "telegram_bot_messages", "relay_owner_history", "relay_service_tools",
 ]);
-export const MCP_PAGE_CURSOR_DESCRIPTION = "Page cursors are opaque 22-character handles, bound to this tool, caller and query/options. They expire after five minutes or eviction; a serving-process restart invalidates them. cursorReset:true means restart without cursor.";
+export function mcpPageCursorDescription(tool: string): string {
+  const lifetime = tool === "curate_rules" ? "one hour" : "five minutes";
+  return `Page cursors are opaque 22-character handles, bound to this tool, caller and query/options. They expire after ${lifetime} or eviction. A serving-process restart invalidates them. cursorReset:true means restart without cursor.`;
+}
 export const MCP_PAGE_CURSOR_RAW_RELAY_RESULTS: unique symbol = Symbol.for("delegatus.mcp.pageCursors.rawRelayResults") as never;
 
 type Held = { key: string; scope: string; state: string; expires: number; bytes: number };
@@ -42,7 +46,7 @@ export class McpPageCursorStore {
     return entry.scope === scope ? entry.state : null;
   }
 
-  issue(scope: string, state: string): string | null {
+  issue(scope: string, state: string, ttlMs = MCP_CURSOR_TTL_MS): string | null {
     const key = hash([scope, state]);
     const previous = this.keys.get(key);
     if (previous && this.resolve(previous, scope) !== null) return previous;
@@ -55,7 +59,7 @@ export class McpPageCursorStore {
     }
     let handle: string;
     do { handle = this.options.token?.() ?? randomBytes(16).toString("base64url"); } while (this.entries.has(handle));
-    this.entries.set(handle, { key, scope, state, expires: this.now() + MCP_CURSOR_TTL_MS, bytes });
+    this.entries.set(handle, { key, scope, state, expires: this.now() + ttlMs, bytes });
     this.keys.set(key, handle);
     this.bytes += bytes;
     return handle;
@@ -79,6 +83,7 @@ function filters(args: McpToolArgs) {
 export function mcpPageCursorCaller(): string | null {
   const caller = currentMcpHttpCaller();
   if (caller) return caller.capability ? hash(["capability", caller.capability])
+    : caller.oauthMember ? hash(["oauth-grant", caller.oauthMember.grantId, caller.oauthMember.memberId])
     : caller.nativePeer?.startIdentity && caller.nativePeer.bootEpoch ? hash(["native", caller.nativePeer])
       : hash(["unidentified-http-adapter", caller.paginationIdentity ?? unidentifiedCallerIdentity(caller)]);
   // Candidate probes and local stdio services have one caller per process.
@@ -180,7 +185,8 @@ export function withMcpPageCursors(service: McpToolService, store = mcpPageCurso
         || (result.replayed && hasPageCursor(result) && owner === undefined)) return invalidInput(toolName, args);
       const answer = { ...result };
       delete answer[RECEIPT_OWNER];
-      const issue = (state: string, query: Record<string, unknown>) => store.issue(scope, JSON.stringify({ filters: query, cursor: state }));
+      const ttlMs = toolName === "curate_rules" ? CURATION_TURN_LIMIT_MS : MCP_CURSOR_TTL_MS;
+      const issue = (state: string, query: Record<string, unknown>) => store.issue(scope, JSON.stringify({ filters: query, cursor: state }), ttlMs);
       for (const field of ["cursor", "nextCursor"] as const) {
         const state = result[field];
         if (typeof state !== "string" || !state) continue;

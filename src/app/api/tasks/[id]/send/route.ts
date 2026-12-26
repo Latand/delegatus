@@ -8,7 +8,7 @@ import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { agentMessageOrigin, delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { recordTeamEvent, refuseAnonymous, teamActor } from "@/lib/team";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { taskForResponse } from "@/lib/prototypeReview/read";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { listFiles } from "@/lib/scanner";
@@ -135,7 +135,7 @@ async function postTaskSend(
      old post-send base64 hop that silently dropped image-only tasks is gone. */
   const attachmentPaths = (task.attachments ?? []).map((att) => attachmentPath(att));
   const text = [taskDeliveryText(task.id, task.text), ...attachmentPaths].join("\n");
-  let origin: MessageOrigin = { kind: "operator" };
+  let origin: MessageOrigin = personMessageOrigin(actor);
   if (actor.kind === "agent") {
     try {
       origin = agentMessageOrigin(agentRegistry().readOnlySnapshot(), actor.conversationId);

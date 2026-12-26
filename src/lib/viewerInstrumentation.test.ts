@@ -7,6 +7,7 @@ import { expect, test, spyOn } from "bun:test";
 import { normalizeRegistry } from "./agent/registry";
 import { loopProgressProbe } from "./agent/registryLockHolderFixture";
 import { activateViewerRuntimeWhenCurrent, checkStateDatabasesBeforeStores, completeViewerRuntimeActivation, createViewerStartupBarrier, createViewerWorktreeRecovery, prepareRegistryForNativeCallers, registerViewerRuntime, retryWorktreeRecoveryUntilCommitted, settleInterruptedTransfers, startCurrentReleaseControllers } from "./viewerInstrumentation";
+import { markViewerHttpReady, viewerReadinessResponse } from "./viewerReadiness";
 import { acknowledgeHotStateFence, publishHotStateAuthority, readHotStateAuthority, restoreHotStateAuthority } from "./state/hotStateAuthority";
 
 test("legacy worktree catalog refinement cannot delay controller activation or release readiness", async () => {
@@ -30,6 +31,30 @@ test("legacy worktree catalog refinement cannot delay controller activation or r
   expect(refinementStarted).toBeTrue();
   finishRefinement();
   await refinement;
+});
+
+test.each(["hung", "failed"])("a %s board warm-up leaves the deploy's readiness check answering", async (kind) => {
+  const revision = "a".repeat(40);
+  const ready = process as typeof process & { __llvReadyRevision?: string };
+  const previous = ready.__llvReadyRevision;
+  const error = spyOn(console, "error").mockImplementation(() => undefined);
+  const probe = () => viewerReadinessResponse(new Request(`http://127.0.0.1/api/ready?revision=${revision}`)).status;
+  try {
+    ready.__llvReadyRevision = undefined;
+    expect(probe()).toBe(503);
+    await completeViewerRuntimeActivation({
+      initializeOperatorCapability: async () => {},
+      publishHotStateActivation: () => {},
+      startStructuredHosts: null,
+      startControllers: async () => {},
+      publishViewerReleaseReady: () => { markViewerHttpReady(revision); },
+      refineBoard: () => kind === "hung" ? new Promise(() => {}) : Promise.reject(new Error("fixture board build failed")),
+    });
+    expect(probe()).toBe(200);
+  } finally {
+    ready.__llvReadyRevision = previous;
+    error.mockRestore();
+  }
 });
 
 test("seat tick actions wait for committed worktree recovery without blocking controller activation", async () => {
@@ -324,6 +349,43 @@ test("a seat-channel startup failure leaves saved-answer delivery running", asyn
     loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }),
   });
   expect(started).toEqual(["pipeline", "answers"]);
+});
+
+test("the answer-timer clock starts at boot beside saved-answer delivery, and its failure stops neither", async () => {
+  const started: string[] = [];
+  const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }),
+    loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+    loadFormDeadlineClock: async () => ({ startFormDeadlineClock: () => { started.push("deadlines"); } }) });
+  expect(started).toEqual(["pipeline", "answers", "deadlines", "secrets"]);
+  started.length = 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+      loadFormDeadlineClock: async () => ({ startFormDeadlineClock: () => { throw new Error("deadline store refused"); } }) });
+    expect(errors.mock.calls.some(call => String(call[0]).includes("[form deadline] clock start failed"))).toBe(true);
+  } finally { errors.mockRestore(); }
+  expect(started).toEqual(["pipeline", "answers", "secrets"]);
+});
+
+test("the secret request sweep starts at boot, and its failure stops no other controller", async () => {
+  const started: string[] = [];
+  const controllers = { loadFlowPipelineController: async () => ({ startFlowPipelineController: () => { started.push("pipeline"); } }),
+    loadAccountMigrationController: async () => ({ startAccountMigrationController: async () => {} }),
+    loadPrototypeDelivery: async () => ({ startPrototypeDeliveryWorker: () => { started.push("answers"); } }) };
+  await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+    loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { started.push("secrets"); } }) });
+  expect(started).toEqual(["pipeline", "answers", "secrets"]);
+  started.length = 0;
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    await startCurrentReleaseControllers({ LLV_ACCOUNT_CONTROLLER_DISABLED: "1" }, { ...controllers,
+      loadSecretRequestSweep: async () => ({ startSecretRequestSweep: () => { throw new Error("collection refused"); } }),
+      loadVoiceTimers: async () => ({ startVoiceTimers: () => { started.push("timers"); } }) });
+  } finally { errors.mockRestore(); }
+  expect(started).toEqual(["pipeline", "answers", "timers"]);
 });
 
 test("voice timers start at boot, and their failure stops no other controller", async () => {

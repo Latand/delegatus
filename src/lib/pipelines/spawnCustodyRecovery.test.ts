@@ -36,14 +36,14 @@ function retainFirstMessage(journal: RuntimeJournal, launchId: string, conversat
   journal.transitionOperation(operationId, "uncertain");
 }
 
-async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "completed-turn-then-failure" | "status-running-then-failure" | "status-running-then-failure-compacted" | "unrelated-volume" | "cleanup-write-refused" | "cleanup-incomplete" | "failure-write-refused" | "both-writes-refused" | "tree-unverified") {
+async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "following-stage" = "resume", outcome?: "first-message" | "second-refusal" | "native-turn" | "older-native-turn" | "completed-turn-then-failure" | "status-running-then-failure" | "status-running-then-failure-compacted" | "unrelated-volume" | "cleanup-write-refused" | "cleanup-incomplete" | "failure-write-refused" | "both-writes-refused" | "tree-unverified", shortWriterDeadline = false) {
   let sequence = 0;
   const ids = spyOn(crypto, "randomUUID").mockImplementation(() =>
     `00007000-0000-4000-8000-${String(++sequence).padStart(12, "0")}`);
   const h = harness();
   h.ports.now = () => NOW;
   const advance = frozenWallClock(h);
-  const storage = sqliteRegistryFixture("spawn-custody", outcome === "both-writes-refused"
+  const storage = sqliteRegistryFixture("spawn-custody", shortWriterDeadline || outcome === "both-writes-refused"
     ? { sqliteWriterDeadlineMs: 100 } : {});
   const registry = storage.registry;
   setAgentRegistryForTests(registry);
@@ -172,7 +172,7 @@ async function fixture(trigger: "resume" | "takeover" | "retry-stage" | "followi
         await holder.release();
       }
       expect(failure).toBeInstanceOf(Error);
-      expect((failure as Error).message).toBe(FAILURE);
+      expect((failure as Error).message).toStartWith(`${FAILURE}; holder=migration.stop.sweep pid=`);
       const cleanupEvidence = { refused: withheldIdentity ? [{ identity: withheldIdentity, engine: false }] : [],
         startWithheld: withheldIdentity ? [withheldIdentity] : [],
         ...(outcome === "cleanup-incomplete" ? captureStructuredSetupCleanupTree([withheldIdentity!]) : {}),
@@ -674,6 +674,14 @@ test.each([
   { explicit: true, delivery: "waiter-permitted", cut: "killed-setup" },
   { explicit: true, delivery: "legacy-waiter", cut: "killed-setup" },
   { explicit: true, delivery: "late-first-message", cut: "killed-setup" },
+  // The runtime journal keeps a bounded tail. A launch killed during setup
+  // must stay retryable after its launch operation ages out, while any
+  // retained session, turn or first-message evidence still refuses.
+  { explicit: true, delivery: "compacted", cut: "killed-setup" },
+  { explicit: false, delivery: "compacted", cut: "killed-setup" },
+  { explicit: true, delivery: "killed-owner-compacted", cut: "killed-setup" },
+  { explicit: true, delivery: "killed-owner-compacted-turn", cut: "killed-setup" },
+  { explicit: true, delivery: "killed-owner-compacted-message", cut: "killed-setup" },
 ])
 ("MCP retry-stage reconciles a stuck replacement: %j", async ({ explicit, delivery, cut }) => {
   const f = await fixture();
@@ -702,7 +710,8 @@ test.each([
     const active = replacement.receipt;
     const interruptedRetirement = delivery === "retirement-interrupted" || delivery === "release-interrupted";
     const interruptedOwner = interruptedRetirement
-      || ["killed-owner", "killed-owner-starting", "legacy-waiter", "live-setup-process", "setup-owner-change"].includes(delivery);
+      || ["killed-owner", "killed-owner-starting", "killed-owner-compacted", "killed-owner-compacted-turn",
+        "killed-owner-compacted-message", "legacy-waiter", "live-setup-process", "setup-owner-change"].includes(delivery);
     const ownerIdentity = active.admissionOwner!;
     const preHost = ["pre-host-writer", "compacted-prehost", "native-turn"].includes(delivery);
     const failure = cut === "before-admission" ? `structured spawn interrupted before runtime admission: ${active.launchId}`
@@ -760,6 +769,7 @@ test.each([
     Object.assign(attempt, { launchId: active.launchId, conversationId: active.conversationId, spawnCalls: 1, error: failure });
     if (delivery === "unbound-reservation") Object.assign(attempt, { launchId: null, conversationId: null });
     lane.runs[0]!.attempts.push(attempt);
+    delete lane.stages[0]!.effort; // Taken from the role table, not named.
     lane.state = "needs_decision"; lane.stateDetail = failure; lane.cursor!.state = "spawning";
     savePipelines([lane]);
     expect(f.registry.conversation(active.conversationId)).toBeNull();
@@ -769,14 +779,19 @@ test.each([
       expect(f.journal.readSession({ conversationId: active.conversationId })).toBeNull();
     }
     expect(receipt.state).toBe("failed");
-    if (delivery === "compacted" || delivery === "compacted-executing-setup") {
+    const compactedKilledSetup = cut === "killed-setup" && delivery.includes("compacted");
+    if (delivery === "compacted" || delivery === "compacted-executing-setup" || compactedKilledSetup) {
       for (let n = 0; n < 4; n++) f.journal.append({ scope: { type: "operation", id: "compaction-fixture" },
         kind: "fixture-marker", payload: { n } });
       f.journal.compact(1, 0);
       expect(f.journal.snapshot().retentionFloorSeq).toBeGreaterThan(0);
       expect(f.journal.operationResult(active.launchId)).toBeNull();
     }
-    if (delivery === "uncertain") {
+    if (delivery === "killed-owner-compacted-turn") {
+      f.journal.append({ scope: { type: "session", id: active.conversationId }, kind: "turn-started",
+        payload: { conversationId: active.conversationId, turnId: "retained-turn" } });
+    }
+    if (delivery === "uncertain" || delivery === "killed-owner-compacted-message") {
       retainFirstMessage(f.journal, active.launchId, active.conversationId, "Review");
       expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
     }
@@ -821,7 +836,9 @@ test.each([
     if (cut === "killed-setup" && delivery === "waiter-permitted") {
       expect(f.registry.spawnReceipt(active.launchId)?.hostSetup?.execPermitGranted).toBe(true);
     }
-    if (delivery !== "uncertain") expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
+    if (delivery !== "uncertain" && delivery !== "killed-owner-compacted-message") {
+      expect(f.journal.operationResult(`spawn_message_${active.launchId}`)).toBeNull();
+    }
     if (["waiter-permitted", "waiter-unconfirmed"].includes(delivery)) {
       expect(await f.h.ports.unpublishedLaunchRetrySafe!(active.launchId)).toBe(false);
     }
@@ -848,7 +865,8 @@ test.each([
     const answer = await sdk.retry(explicit, requestId);
     expect(sdk.calls()).toBe(retryCalls);
     if (interruptedRetirement || ["absent", "pending-reservation", "unbound-reservation", "killed-owner", "killed-owner-starting",
-      "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused"].includes(delivery)) {
+      "killed-owner-compacted", "pre-host-writer", "compacted-prehost", "compacted-executing-setup", "waiter-refused"].includes(delivery)
+      || cut === "killed-setup" && delivery === "compacted") {
       expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
       expect(f.row().cursor!.state).toBe("pending");
       expect(f.row().runs[0]!.attempts[1]).toMatchObject({ n: 2, state: "failed", launchId: active.launchId });
@@ -863,9 +881,12 @@ test.each([
         expect((await sdk.retry(true, "custody-stale-launch")).isError).toBe(true);
         expect(f.row().runs[0]!.attempts).toHaveLength(3);
       }
+      /* Nothing of the cut launch ran, so its retry is a fresh start: it reads the role table. */
+      const planned = f.h.ports.roleLookup!;
+      f.h.ports.roleLookup = (...args) => ({ ...planned(...args)!, effort: "low" });
       await tickPipelines([], f.h.ports);
       await tickPipelines([], f.h.ports);
-      expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "running" });
+      expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "running", effectiveRole: { effort: "low" } });
       expect(f.tries()).toBe(2);
     } else {
       expect(answer.isError).toBe(true);
@@ -895,6 +916,10 @@ test.each([
         expect(f.row().runs[0]!.attempts.at(-1)).toMatchObject({ n: 3, state: "pending", launchId: null });
       }
       if (delivery === "different-journal-failure") expect(JSON.stringify(answer)).toContain("first-message journal");
+      if (delivery === "killed-owner-compacted-turn" || delivery === "killed-owner-compacted-message") {
+        expect(JSON.stringify(answer)).toContain("never started");
+        expect(f.registry.spawnReceipt(active.launchId)?.admissionOwner).not.toBeNull();
+      }
       if (delivery === "late-first-message") {
         expect(f.journal.operationResult(`spawn_message_${active.launchId}`)?.receipt.status).toBe("uncertain");
         expect(JSON.stringify(answer)).toContain("first-message journal");
@@ -921,17 +946,32 @@ type CustodySeat = "waiter" | "gate" | "engine" | "health";
 
 async function followingStage({
   seat = "health", socket = false, refusals = 1, evidence, probeDetached = false, exitDuringCapture = false, exitBeforeCapture = false,
+  exhaustSettlement = false,
 }: {
   seat?: CustodySeat; socket?: boolean; refusals?: number; evidence?: "first-message" | "turn" | "live"; probeDetached?: boolean;
-  exitDuringCapture?: boolean; exitBeforeCapture?: boolean;
+  exitDuringCapture?: boolean; exitBeforeCapture?: boolean; exhaustSettlement?: boolean;
 } = {}) {
-  const f = await fixture("following-stage");
+  const f = await fixture("following-stage", undefined, exhaustSettlement);
   const { registry, storage, h, journal, holder } = f;
   const { root, sqliteFilename } = storage;
   let processes: ReturnType<typeof captureProcessIdentity>[] = [];
   const closeHosts: Array<() => Promise<void>> = [];
   const launches: string[] = [];
   const delays: number[] = [];
+  let writeRefusals = 0;
+  let beforeWriterRelease: SpawnReceipt | null = null;
+  let settlementObservationError: unknown;
+  const fail = registry.failStructuredSpawnOffLoop.bind(registry);
+  const failureWrites = exhaustSettlement ? spyOn(registry, "failStructuredSpawnOffLoop").mockImplementation(async (...args) => {
+    const result = await fail(...args);
+    if (writer && args[0] === launches[0]) {
+      expect(result.claimed).toBe(false);
+      writeRefusals++;
+      // Drive the foreground deadline with six real SQLite refusals.
+      setSystemTime(new Date(Date.parse(NOW) + writeRefusals * 5_000));
+    }
+    return result;
+  }) : undefined;
   const detachedMarker = path.join(root, "detached-probe-pid");
   let detachedIdentity: ReturnType<typeof captureProcessIdentity> | undefined;
   // Make the engine root exit inside the Codex transport's own tree census, so
@@ -1015,6 +1055,7 @@ async function followingStage({
     return record(id, owner, native);
   });
   const close = async () => {
+    failureWrites?.mockRestore();
     censusSpy?.mockRestore();
     permits.mockRestore();
     waiters.mockRestore();
@@ -1067,7 +1108,7 @@ async function followingStage({
             ...(probeDetached && contended() ? { CUSTODY_DETACHED_MARKER: detachedMarker } : {}),
             ...((exitDuringCapture || exitBeforeCapture) && contended() ? { CUSTODY_EXIT_MARKER: exitMarker } : {}) },
             launchId: receipt.launchId, nativeProcesses: processes }); }
-          catch (error) { releaseWriter(); throw error; }
+          catch (error) { if (!exhaustSettlement) releaseWriter(); throw error; }
           const identity = captureProcessIdentity(retained.child.pid!);
           processes.push(identity);
           closeHosts.push(retained.close);
@@ -1103,6 +1144,25 @@ async function followingStage({
       return { launchId: receipt.launchId, conversationId: receipt.conversationId, sessionId: completed.key?.sessionId ?? null,
         "transcript": result.path, paneId: null, accountId: "fixture" };
     } catch (error) {
+      if (exhaustSettlement && contended()) {
+        try {
+          expect(String(error)).toContain(FAILURE);
+          expect(writer?.inTransaction).toBe(true);
+          expect(writeRefusals).toBe(6);
+          beforeWriterRelease = registry.spawnReceipt(receipt.launchId);
+          expect(beforeWriterRelease).toMatchObject({ state: "starting", admissionOwner: receipt.admissionOwner,
+            hostSetup: { processes: [] } });
+          expect(beforeWriterRelease!.hostSetup?.cleanupConfirmed).toBeUndefined();
+          expect(beforeWriterRelease!.hostSetup?.startWithheld).toBeUndefined();
+          expect(processes).toHaveLength(1);
+          expect(processIdentityStatus(processes[0]!)).toBe("dead");
+        } catch (observationError) {
+          settlementObservationError = observationError;
+        } finally {
+          releaseWriter();
+          setSystemTime(new Date(NOW));
+        }
+      }
       if (evidence === "first-message") retainFirstMessage(journal, receipt.launchId, receipt.conversationId, input.prompt);
       if (evidence === "turn") journal.append({ scope: { type: "session", id: receipt.conversationId }, kind: "turn-started",
         payload: { conversationId: receipt.conversationId, turnId: "fixture-turn" } });
@@ -1127,7 +1187,9 @@ async function followingStage({
     for (let n = 0; n < 4 && launches.length === 0; n++) await tick();
     expect(f.row().runs[0]!.attempts[0]!.state, JSON.stringify({ detail: f.row().stateDetail, cursor: f.row().cursor })).toBe("passed");
     expect(launches).toHaveLength(1);
+    if (settlementObservationError) throw settlementObservationError;
     return { ...f, close, tick, build, delays, launches, launch: () => launches.at(-1)!, detached: () => detachedIdentity, exitTriggered: () => exitTriggered,
+      beforeWriterRelease: () => beforeWriterRelease!, refusedWaiter: () => processes[0]!,
       counts: () => ({ starts, sends }), advanceRetry: () => {
         const retryAfter = build().controllerWait?.retryAfter;
         expect(retryAfter, f.row().stateDetail ?? "").toBeDefined();
@@ -1135,6 +1197,74 @@ async function followingStage({
       },
     };
   } catch (error) { await close(); throw error; }
+}
+
+async function recoverExhaustedSettlement(f: Awaited<ReturnType<typeof followingStage>>) {
+  const recovery = Bun.spawn([process.execPath, "-e", `
+    const { AgentRegistry } = await import(process.argv[1]);
+    const { RuntimeJournal } = await import(process.argv[2]);
+    const { terminalizeStaleStructuredSpawns } = await import(process.argv[3]);
+    const [registryPath, sqliteFilename, journalPath, now] = process.argv.slice(4);
+    const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "sqlite", sqliteFilename });
+    const journal = new RuntimeJournal(journalPath, { structuredHosts: true, now: () => Number(now) });
+    try {
+      await terminalizeStaleStructuredSpawns(registry, {
+        operationStatus: async id => journal.operationResult(id),
+        readSession: async identity => journal.readSession(identity),
+        snapshot: async () => journal.snapshot(),
+      }, { now: () => Number(now), repairFailures: false });
+    } finally { journal.close(); registry.close(); }
+  `, new URL("../agent/registry.ts", import.meta.url).href, new URL("../../runtime-host/journal.ts", import.meta.url).href,
+  new URL("../runtime/structuredSpawn.ts", import.meta.url).href, f.registry.filename, f.storage.sqliteFilename,
+  path.join(f.storage.root, "runtime.sqlite"), String(Date.parse(NOW) + 600_000)], { stdout: "ignore", stderr: "pipe" });
+  const stderr = await new Response(recovery.stderr).text();
+  expect(await recovery.exited, stderr).toBe(0);
+  return f.registry.spawnReceipt(f.launch());
+}
+
+for (const explicit of [false, true]) {
+  test(`foreground settlement exhaustion recovers before retry-stage (explicit=${explicit})`, async () => {
+    const f = await followingStage({ seat: "waiter", exhaustSettlement: true });
+    try {
+      const original = f.beforeWriterRelease();
+      expect(f.counts()).toEqual({ starts: 0, sends: 0 });
+      expect(await recoverExhaustedSettlement(f)).toMatchObject({
+        launchId: original.launchId, state: "failed", error: expect.stringContaining(FAILURE), admissionOwner: null,
+        hostSetup: { cleanupConfirmed: true, processes: [f.refusedWaiter()], startWithheld: [f.refusedWaiter()] },
+      });
+      expect(f.journal.operationResult(`spawn_message_${original.launchId}`)).toBeNull();
+      const sdk = await connect({ ...f, launch: () => original.launchId }, "build");
+      try {
+        const answer = await sdk.retry(explicit);
+        expect(answer.isError, JSON.stringify(answer)).not.toBe(true);
+        await f.tick();
+        expect(f.launches).toHaveLength(2);
+        expect(f.registry.spawnReceipt(f.launch())?.state).toBe("completed");
+        expect(f.counts()).toEqual({ starts: 1, sends: 1 });
+        expect((await sdk.retry(explicit)).isError).not.toBe(true);
+        expect(sdk.calls()).toBe(1);
+        await f.tick();
+        expect(f.launches).toHaveLength(2);
+        expect(f.counts()).toEqual({ starts: 1, sends: 1 });
+      } finally { await sdk.close(); }
+    } finally { await f.close(); }
+  }, 30_000);
+}
+
+for (const authority of ["foreign", "revoked"] as const) {
+  test(`foreground settlement exhaustion cannot confirm cleanup with ${authority} authority`, async () => {
+    const f = await followingStage({ seat: "waiter", exhaustSettlement: true });
+    try {
+      const original = f.beforeWriterRelease();
+      const owner = authority === "foreign" ? { ...original.admissionOwner!, startIdentity: "different-start" } : null;
+      f.registry.agentStateWrite(file => { file.receipts[original.launchId]!.admissionOwner = owner; });
+      const after = await recoverExhaustedSettlement(f);
+      expect(after?.admissionOwner).toEqual(owner);
+      expect(after?.hostSetup).toEqual(original.hostSetup);
+      expect(f.launches).toHaveLength(1);
+      expect(f.counts()).toEqual({ starts: 0, sends: 0 });
+    } finally { await f.close(); }
+  }, 30_000);
 }
 
 for (const socket of [false, true]) {

@@ -25,7 +25,7 @@ import { contextRequest, sampleRequest } from "./request.fixture";
 import { clonePairing, cloneReceipt } from "./clone.fixture";
 import { cloneClientKey, type CloneSendInput } from "./cloneSend";
 import { ownerTierFor } from "./profile";
-import { requestSchema } from "./protocol";
+import { RELAY_INVOCATION, RELAY_SERVICE_MESSAGES, requestSchema } from "./protocol";
 import { ownerTurnDiagnostic } from "./diagnostic";
 import { deliverOwnerLateAnswer } from "./ownerLateDelivery";
 import { ownerRequestTimeoutText } from "./requestTimeout";
@@ -676,6 +676,33 @@ test("429 waits for Retry-After before another claim", async () => {
     await server.close();
   }
 });
+test("invocation reports and service messages are claimed only when the service descriptor offers them", () => {
+  for (const feature of [RELAY_INVOCATION, RELAY_SERVICE_MESSAGES]) {
+    expect(relayClaimCapabilities({ features: [feature] }).features).toContain(feature);
+    expect(relayClaimCapabilities({ features: [] }).features).not.toContain(feature);
+    expect(relayClaimCapabilities().features).not.toContain(feature);
+  }
+});
+test("a service that answers every claim at once with nothing gets paced claims, not a tight loop", async () => {
+  let claims = 0;
+  const server = await startTestRelay((req) => (req.url?.endsWith("/requests/claim") && claims++, { status: 204 }));
+  try {
+    updateRelayStore((store) => ({
+      ...store,
+      relays: store.relays.map((relay) => ({ ...relay, api_base: `${server.origin}/v1`, paused: false })),
+    }));
+    ensureExternalRelayPollers();
+    for (let i = 0; i < 100 && claims < 3; i++) await Bun.sleep(10);
+    // Three immediate empty answers in a row, then the loop waits a second before the next claim.
+    await Bun.sleep(500);
+    expect(claims).toBe(3);
+    await Bun.sleep(800);
+    expect(claims).toBe(4);
+  } finally {
+    stopExternalRelayPollers();
+    await server.close();
+  }
+});
 test("a refresh after receiving a claim completes its lease as declined", async () => {
   let claimAnswered = false;
   let refreshed = false;
@@ -1291,4 +1318,12 @@ test("history media claims require both history and inbound capabilities in the 
   for (const features of [[], ["relay_media_in"], ["relay_history_media"]]) {
     expect(relayClaimCapabilities({ features }).features).not.toContain("relay_history_media");
   }
+});
+
+test("the install claims relay_reply_targets only when the paired service offers it", () => {
+  const relay = (features: string[]) => ({ features }) as Pick<PairedRelay, "features">;
+  expect(relayClaimCapabilities(relay(["relay_reply_targets"])).features).toContain("relay_reply_targets");
+  for (const features of [[], ["requester_context"], ["relay_reply_target"]])
+    expect(relayClaimCapabilities(relay(features)).features).not.toContain("relay_reply_targets");
+  expect(relayClaimCapabilities().features).not.toContain("relay_reply_targets");
 });

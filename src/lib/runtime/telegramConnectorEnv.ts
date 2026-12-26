@@ -20,6 +20,10 @@ export function operatorTelegramCodexEntry() {
   return { url: telegramMcpUrl(), bearer_token_env_var: TELEGRAM_CONNECTOR_TOKEN_ENV };
 }
 
+/** Throws when the durable grant is gone. `withheld` keeps the grant and starts
+    this run without the tool, because a teammate is driving the conversation. */
+export type TelegramGrantCheck = () => "withheld" | void;
+
 export interface TelegramLaunchGrant {
   env: NodeJS.ProcessEnv;
   /** The servers this run materializes. The durable grant is never edited
@@ -47,18 +51,19 @@ export interface TelegramLaunchGrant {
 export async function resolveTelegramLaunchGrant(
   environment: NodeJS.ProcessEnv,
   mcpServers: readonly string[] | undefined,
-  options: { validateGrant?: () => void } = {},
+  options: { validateGrant?: TelegramGrantCheck } = {},
 ): Promise<TelegramLaunchGrant> {
   const env = { ...environment };
   delete env[TELEGRAM_CONNECTOR_TOKEN_ENV];
   const servers = mcpServers ? [...mcpServers] : undefined;
   if (!servers?.includes("telegram")) return { env, mcpServers: servers, unavailable: false };
-  options.validateGrant?.();
+  const without = servers.filter((name) => name !== "telegram");
+  if (options.validateGrant?.() === "withheld") return { env, mcpServers: without, unavailable: false };
   const state = await repairTelegramConnection();
-  options.validateGrant?.();
+  if (options.validateGrant?.() === "withheld") return { env, mcpServers: without, unavailable: false };
   if (state.kind === "ready") {
     env[TELEGRAM_CONNECTOR_TOKEN_ENV] = state.token;
     return { env, mcpServers: servers, unavailable: false };
   }
-  return { env, mcpServers: servers.filter((name) => name !== "telegram"), unavailable: true };
+  return { env, mcpServers: without, unavailable: true };
 }

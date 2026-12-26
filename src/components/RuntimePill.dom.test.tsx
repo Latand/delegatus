@@ -173,7 +173,7 @@ test("the pill face reads shortLabel · tier and opens a menu with the active ti
     <RuntimePill file={codexFile} surface="structured" runtimeSettings={CODEX_STRUCTURED} />,
   );
   const pill = host.querySelector("[data-runtime-pill]") as HTMLButtonElement;
-  expect(pill.textContent).toContain("5.6-Sol · High");
+  expect(pill.title).toContain("5.6-Sol · High");
   expect(pill.getAttribute("aria-haspopup")).toBe("menu");
   expect(pill.getAttribute("aria-expanded")).toBe("false");
   expect(pill.getAttribute("aria-label")).toContain("Model and reasoning — applies to your next message");
@@ -206,7 +206,7 @@ test("selecting a tier persists the sparse profile, announces, and closes (auto-
   expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ effort: "ultra" });
   // Desktop popover closes on selection; the face re-reads the profile.
   expect(host.querySelector("[data-runtime-popover]")).toBeNull();
-  expect(pill.textContent).toContain("5.6-Sol · Ultra");
+  expect(pill.title).toContain("5.6-Sol · Ultra");
   const status = host.querySelector("[data-runtime-pill-status]")!;
   expect(status.textContent).toBe("Next message: GPT-5.6-Sol · Ultra");
   expect(host.querySelector("[data-runtime-switch-pending]")?.textContent).toBe("switch pending");
@@ -259,7 +259,7 @@ test("a failed structured reconfigure restores the browser profile before future
   const remounted = await renderPill(
     <RuntimePill file={codexFile} surface="structured" runtimeSettings={CODEX_STRUCTURED} />,
   );
-  expect(remounted.host.querySelector("[data-runtime-pill]")?.textContent).toContain("5.6-Sol · High");
+  expect(remounted.host.querySelector("[data-runtime-pill]")?.getAttribute("title")).toContain("5.6-Sol · High");
   await act(async () => remounted.root.unmount());
 });
 
@@ -451,7 +451,7 @@ test("the model drill-down keeps model rows available for turn-boundary reconfig
   await click(submenu[0]!);
   // One anchored surface — the root panel is gone, the model panel is in place.
   const modelRows = [...host.ownerDocument.querySelectorAll('[data-runtime-row="model"]')];
-  expect(modelRows.map((row) => row.textContent)).toEqual(["GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna", "GPT-5.6-Sol"]);
+  expect(modelRows.map((row) => row.textContent)).toEqual(["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna", "GPT-5.6-Sol"]);
   // The conversation runs on the retired 5.6 Sol, so its row stays, checked,
   // after the current choices; the others stay selectable.
   expect(modelRows.find(row => row.getAttribute("data-runtime-value") === "gpt-5.6-sol")!.getAttribute("aria-checked")).toBe("true");
@@ -482,7 +482,7 @@ test("a conversation on a retired model can move to Terra 6.1 and back, and a cu
   await openModels();
   // The drafted Terra is checked; the model the transcript still reports stays listed to go back to.
   expect(modelRows().map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([
-    ["GPT-6.2-Sol", "false"], ["GPT-6.2-Astra", "false"], ["GPT-6-Astra", "false"], ["GPT-6.1-Sol", "false"], ["GPT-6.1-Terra", "true"], ["GPT-6-Luna", "false"], ["GPT-5.6-Sol", "false"],
+    ["GPT-6.3-Astra", "false"], ["GPT-6.2-Sol", "false"], ["GPT-6.2-Astra", "false"], ["GPT-6-Astra", "false"], ["GPT-6.1-Sol", "false"], ["GPT-6.1-Terra", "true"], ["GPT-6-Luna", "false"], ["GPT-5.6-Sol", "false"],
   ]);
   await act(async () => root.unmount());
 
@@ -490,7 +490,7 @@ test("a conversation on a retired model can move to Terra 6.1 and back, and a cu
   await click(current.host.querySelector("[data-runtime-pill]")!);
   await click([...current.host.ownerDocument.querySelectorAll('[data-runtime-row="submenu"]')].find((row) => row.getAttribute("data-runtime-value") === "model")!);
   expect([...current.host.ownerDocument.querySelectorAll('[data-runtime-row="model"]')].map((row) => row.textContent))
-    .toEqual(["GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna"]);
+    .toEqual(["GPT-6.3-Astra", "GPT-6.2-Sol", "GPT-6.2-Astra", "GPT-6-Astra", "GPT-6.1-Sol", "GPT-6.1-Terra", "GPT-6-Luna"]);
   await act(async () => current.root.unmount());
 });
 
@@ -601,7 +601,7 @@ test("a resume profile saved on a retired model stays listed and checked while t
   await click(host.querySelector("[data-runtime-pill]")!);
   await click([...host.ownerDocument.querySelectorAll('[data-runtime-row="submenu"]')].find((row) => row.getAttribute("data-runtime-value") === "model")!);
   expect([...host.ownerDocument.querySelectorAll('[data-runtime-row="model"]')].map((row) => [row.textContent, row.getAttribute("aria-checked")])).toEqual([
-    ["GPT-6.2-Sol", "false"], ["GPT-6.2-Astra", "false"], ["GPT-6-Astra", "false"], ["GPT-6.1-Sol", "false"], ["GPT-6.1-Terra", "false"], ["GPT-6-Luna", "false"], ["GPT-5.6-Terra", "true"],
+    ["GPT-6.3-Astra", "false"], ["GPT-6.2-Sol", "false"], ["GPT-6.2-Astra", "false"], ["GPT-6-Astra", "false"], ["GPT-6.1-Sol", "false"], ["GPT-6.1-Terra", "false"], ["GPT-6-Luna", "false"], ["GPT-5.6-Terra", "true"],
   ]);
   // Opening the list rewrites nothing that was saved.
   expect(JSON.parse(localStorage.getItem(key + ":resume")!)).toEqual({ model: "gpt-5.6-terra", effort: "ultra", fast: false });
@@ -641,16 +641,16 @@ test("at 390px the chip opens the «Next message» sheet, which stays open acros
   expect(sheet.getAttribute("data-mobile2-sheet")).toBe("model");
   /* It says what it applies to, and in the operator's own tier words (§7 Q5). */
   expect(document.querySelector("[data-mobile2-next-message]")!.textContent)
-    .toBe("Applies to your next message: 5.6-Sol · high");
+    .toBe("Applies to your next message: 5.6-Sol · High");
   const sections = [...sheet.querySelectorAll('[role="radiogroup"]')];
   expect(sections.map((section) => section.getAttribute("aria-label"))).toEqual(["Model", "Reasoning", "Speed"]);
   const rows = [...sheet.querySelectorAll("[data-runtime-sheet-row]")];
   expect(rows.every((row) => row.className.includes("min-h-11"))).toBe(true);
-  /* One vocabulary: the rows are the tier ids, never a third spelling of them. */
+  /* One vocabulary: the rows are the desktop list's words, never a third spelling of them. */
   const reasoning = [...sections[1]!.querySelectorAll("[data-runtime-sheet-row]")].map((row) => row.textContent);
-  expect(reasoning).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+  expect(reasoning).toEqual(["Light", "Medium", "High", "Extra High", "Max", "Ultra"]);
   // Selecting a tier commits but keeps the sheet open (model + reasoning in one visit).
-  const ultra = rows.find((row) => row.textContent === "ultra")!;
+  const ultra = rows.find((row) => row.textContent === "Ultra")!;
   await click(ultra);
   expect(JSON.parse(localStorage.getItem(key + ":profile")!)).toEqual({ effort: "ultra" });
   expect(document.querySelector("[data-runtime-sheet]")).not.toBeNull();
@@ -674,7 +674,7 @@ test("re-selecting the tier, the model or the speed the conversation already run
   const rowFor = (sheet: Element, label: string) =>
     [...sheet.querySelectorAll("[data-runtime-sheet-row]")].find((row) => row.textContent === label)!;
 
-  const tier = rowFor(await openSheet(), "high");
+  const tier = rowFor(await openSheet(), "High");
   expect(tier.getAttribute("aria-checked")).toBe("true");
   await click(tier);
   expect(requests).toHaveLength(0);
@@ -697,7 +697,7 @@ test("re-selecting the tier, the model or the speed the conversation already run
 
   /* And a row that IS a change still goes out, so the guard is about equality
      and nothing else. */
-  await click(rowFor(await openSheet(), "low"));
+  await click(rowFor(await openSheet(), "Light"));
   expect(requests).toHaveLength(1);
   expect(requests[0]).toMatchObject({ action: "reconfigure", effort: "low" });
   await act(async () => root.unmount());
@@ -728,7 +728,7 @@ test("no pill renders for engines without a runtime dial or on surfaces outside 
 });
 
 const claudeSeat: FileEntry = { ...claudeFile, model: "opus", effort: "high" };
-const faceOf = (host: HTMLElement) => host.querySelector("[data-runtime-pill]")?.textContent ?? "";
+const faceOf = (host: HTMLElement) => host.querySelector("[data-runtime-pill]")?.getAttribute("title") ?? "";
 const rerender = async (root: Root, node: React.ReactElement) => {
   await act(async () => {
     root.render(node);
@@ -810,7 +810,7 @@ test("a model or account pick is built on what the conversation runs, never a st
   await click([...host.ownerDocument.querySelectorAll('[data-runtime-row="submenu"]')]
     .find((row) => row.getAttribute("data-runtime-value") === "model")!);
   await click([...host.ownerDocument.querySelectorAll('[data-runtime-row="model"]')]
-    .find((row) => row.getAttribute("data-runtime-value") === "sonnet")!);
+    .find((row) => row.getAttribute("data-runtime-value") === "claude-sonnet-5-6")!);
   expect(requests.at(-1)).toMatchObject({ action: "reconfigure", effort: "high" });
   await act(async () => root.unmount());
 });
@@ -1073,18 +1073,18 @@ test("on the phone an applied Ultrafast is named on the face and in the sheet's 
   codexCatalogAnswer = MAIN;
   const applied = { ...solFile, fast: true, serviceTier: "ultrafast" };
   const { host, root } = await renderPill(<RuntimePill file={applied} surface="structured" runtimeSettings={CODEX_STRUCTURED} />);
-  expect(faceOf(host)).toBe("6.1-Sol · high · Ultrafast");
+  expect(faceOf(host)).toBe("6.1-Sol · High · Ultrafast");
   await click(host.querySelector("[data-runtime-pill]")!);
   await settle();
-  expect(document.querySelector("[data-mobile2-next-message]")!.textContent).toBe("Applies to your next message: 6.1-Sol · high · Ultrafast");
+  expect(document.querySelector("[data-mobile2-next-message]")!.textContent).toBe("Applies to your next message: 6.1-Sol · High · Ultrafast");
   await act(async () => root.unmount());
 
   /* At the standard tier neither says a speed. */
   const plain = await renderPill(<RuntimePill file={solFile} surface="structured" runtimeSettings={CODEX_STRUCTURED} />);
-  expect(faceOf(plain.host)).toBe("6.1-Sol · high");
+  expect(faceOf(plain.host)).toBe("6.1-Sol · High");
   await click(plain.host.querySelector("[data-runtime-pill]")!);
   await settle();
-  expect(document.querySelector("[data-mobile2-next-message]")!.textContent).toBe("Applies to your next message: 6.1-Sol · high");
+  expect(document.querySelector("[data-mobile2-next-message]")!.textContent).toBe("Applies to your next message: 6.1-Sol · High");
   await act(async () => plain.root.unmount());
 });
 
@@ -1122,7 +1122,7 @@ test("a later change that supersedes a speed choice takes its pending mark off t
   expect(document.querySelector("[data-runtime-sheet-pending]")).not.toBeNull();
   const reconfigure = deferred();
   reconfigureGate = reconfigure.gate;
-  const low = [...document.querySelectorAll('[data-runtime-sheet] [role="radiogroup"][aria-label="Reasoning"] [data-runtime-sheet-row]')].find((row) => row.textContent === "low")!;
+  const low = [...document.querySelectorAll('[data-runtime-sheet] [role="radiogroup"][aria-label="Reasoning"] [data-runtime-sheet-row]')].find((row) => row.textContent === "Light")!;
   await click(low);
   expect(requests.at(-1)).toMatchObject({ action: "reconfigure", effort: "low" });
   /* The reconfigure is still saving: nothing says the superseded speed is. */
@@ -1190,7 +1190,7 @@ test("the transcript's model wins over the launch's, in the face and on the phon
   const file: FileEntry = { ...codexFile, model: "gpt-6-astra", launchModel: "gpt-6-luna" };
   mobile = true;
   const { host, root } = await renderPill(<RuntimePill file={file} surface="structured" runtimeSettings={CODEX_STRUCTURED} />);
-  expect(faceOf(host)).toContain("6-Astra · high");
+  expect(faceOf(host)).toContain("6-Astra · High");
   await click(host.querySelector("[data-runtime-pill]")!);
   expect(host.ownerDocument.querySelector("[data-mobile2-next-message]")?.textContent).toContain("6-Astra");
   await act(async () => root.unmount());

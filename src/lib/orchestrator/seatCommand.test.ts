@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { randomBytes } from "node:crypto";
 
 import { AccountAdmissionChangedError, AccountMutationBusyError, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
 import { foreignAccountHolder } from "@/lib/accounts/accountMutation.fixture";
@@ -10,8 +11,8 @@ import { defaultModelFor } from "@/lib/agent/models";
 import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { spawnAdmissionBodyDigest } from "@/lib/agent/spawnIdentity";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS } from "@/lib/roles/defaults";
-import { resolveSpawnRole } from "@/lib/roles/registry";
-import { saveRoleOverrides } from "@/lib/roles/store";
+import { resolveSpawnRole, roleFenceBlock, roleSpawnPrompt } from "@/lib/roles/registry";
+import { changeProjectRoleMapping, loadRoleDefinitionsOrDefaults, saveRoleOverrides } from "@/lib/roles/store";
 import { procBackend } from "@/lib/proc";
 import { drainFile, writeDrain } from "@/lib/selfUpdate/drain";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
@@ -44,15 +45,31 @@ import {
   ORCHESTRATOR_ROLE_TABLE_HEADING,
 } from "./prompt";
 import {
+  closeStuckSeatIntent,
+  seatTransitionBlocker,
   executeOrchestratorRotation,
   executeOrchestratorSeatRequest,
+  executeLegatusSeatRequest,
   productionSeatCommandDependencies,
   reconcileOrchestratorSeatLaunch,
   SEAT_STORE_BUSY_REASON,
   type SeatCommandDependencies,
 } from "./seatCommand";
+import { NextRequest } from "next/server";
+import { POST as startLegatus } from "@/app/api/legatus/route";
+import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
+import { teamStore } from "@/lib/team/store";
+import { setOrchestratorSeatWriteHookForTests } from "./seatStore";
+import { handoffTextPath, readSeatText } from "./seatText";
+import * as seatCommand from "./seatCommand";
+import { localLegatusProject } from "./legatusSeat";
+import { readSelf } from "@/lib/links/self";
+import { boardFor, mutateBoard } from "@/lib/board/store";
+import { canonicalProject, persistProjectAliases, projectAliasKeys } from "@/lib/projects/aliases";
 import { activeOrchestratorSeats, beginOrchestratorSeatIntent, completeOrchestratorSeatIntent, failOrchestratorSeatIntent, orchestratorRevocations, orchestratorSeatFor, readOrchestratorSeatFile, type OrchestratorSeat } from "./seats";
 import { clearStoredSeatRecord, damageStoredSeatRecord, writeStoredSeatRecord } from "./seatStoreFixture";
+import { SEAT_LAUNCH_STRANDED_REASON, seatLaunchNeverDispatched } from "./seatRecords";
+import { parseSeatStatus, stuckSeatIntent } from "@/components/orchestrator/seatState";
 
 let sandbox = "";
 let previousStateDir: string | undefined;
@@ -72,6 +89,95 @@ afterEach(() => {
 const AT = "2026-07-29T00:00:00.000Z";
 const NEW_ID = "conversation_33333333-3333-4333-8333-333333333333";
 const OLD_ID = "conversation_44444444-4444-4444-8444-444444444444";
+
+test("Legatus uses a local service key and replays the designation without launching again", async () => {
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  expect(localLegatusProject()).toBeNull();
+  expect(activeOrchestratorSeats()).toEqual([]);
+  const request = { cwd: sandbox, clientRequestId: "legatus-designation" };
+  const first = await executeLegatusSeatRequest(request, () => true, deps);
+  const project = `legatus:${readSelf()?.installId}`;
+  expect(first.status, JSON.stringify(first.body)).toBe(200);
+  expect(first.body).toMatchObject({ project, seat: { project, path: "/tmp/new.jsonl" } });
+  expect(recorded.spawns).toHaveLength(1);
+  expect(recorded.spawns[0]).toMatchObject({ project, role: "legatus", engine: "codex" });
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ project, replayed: true });
+  expect(recorded.spawns).toHaveLength(1);
+  expect(persistProjectAliases([{ source: project, target: "other-project", displayName: "Other project" }])).toBe(false);
+  expect(persistProjectAliases([{ source: "other-project", target: project, displayName: "Legatus" }])).toBe(false);
+  expect(canonicalProject(project)).toBe(project);
+  expect(projectAliasKeys(project)).toEqual([project]);
+  expect(mutateBoard(project, 0, []).ok).toBe(false);
+  expect(boardFor(project).revision).toBe(0);
+});
+
+test("Legatus start and rotation deliver the seat mandate without worker completion", async () => {
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  const start = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-start-prompt" }, () => true, deps);
+  expect(start.status, JSON.stringify(start.body)).toBe(200);
+  const rotation = await executeOrchestratorRotation({
+    project: start.body.project, cwd: sandbox, clientRequestId: "legatus-rotate-prompt",
+  }, { ...deps, spawn: async (body) => {
+    recorded.spawns.push(body);
+    return { status: 200, body: { ok: true, conversationId: OLD_ID } };
+  } });
+  expect(rotation.status, JSON.stringify(rotation.body)).toBe(200);
+  expect(recorded.spawns).toHaveLength(2);
+  expect(recorded.spawns[1]!.prompt).toContain(HANDOFF_HEADING);
+  for (const body of recorded.spawns) {
+    const role = resolveSpawnRole(body);
+    if (!role.ok || role.value?.role !== "legatus") throw new Error("Legatus spawn did not resolve");
+    if (typeof body.prompt !== "string") throw new Error("Seat mandate missing from spawn");
+    const prompt = roleSpawnPrompt(role.value, body.prompt);
+    expect(prompt).toBe(`${role.value.scaffold}\n\n${body.prompt}`);
+    expect(body.prompt).toStartWith(ROLE_DEFAULTS.find(role => role.id === "legatus")!.promptScaffold);
+    expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  }
+});
+
+test("Legatus start checks the owner inside intent admission and accepts a live session", async () => {
+  const store = teamStore();
+  const ownerId = "m_owner_start";
+  store.insertMember({ id: ownerId, name: "Owner", role: "owner", status: "active", color: "teal",
+    telegram: null, createdAt: AT, createdBy: "claim", revokedAt: null });
+  const session = () => mintSession(store, ownerId, "claim", { surface: "desktop", browser: "chrome" });
+  const first = session();
+  const start = (value: string) => startLegatus(new NextRequest("http://localhost/api/legatus", {
+    method: "POST", headers: { host: "localhost", cookie: `${MEMBER_COOKIE}=${value}` },
+    body: JSON.stringify({ clientRequestId: "start-with-owner" }),
+  }));
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  setOrchestratorSeatWriteHookForTests(() => {
+    setOrchestratorSeatWriteHookForTests(null);
+    expect(store.revokeSession(first.session.id, AT)).toBe(true);
+  });
+  const execute = seatCommand.executeLegatusSeatRequest;
+  const command = spyOn(seatCommand, "executeLegatusSeatRequest").mockImplementation((body, current) => execute(body, current, deps));
+  try {
+    expect((await start(first.value)).status).toBe(403);
+    expect(recorded.spawns).toHaveLength(0);
+    expect(orchestratorSeatFor(localLegatusProject()!)).toMatchObject({ active: null, pending: null });
+    expect(readOrchestratorSeatFile().history).toHaveLength(0);
+    expect((await start(session().value)).status).toBe(200);
+    expect(recorded.spawns).toHaveLength(1);
+    expect(orchestratorSeatFor(localLegatusProject()!).active?.intent.clientRequestId).toBe("start-with-owner");
+  } finally { command.mockRestore(); setOrchestratorSeatWriteHookForTests(null); }
+});
+
+test("Legatus designation and same-key replay leave a connected Telegram grant with the orchestrator seat", async () => {
+  const session = saveTelegramSession(randomBytes(32).toString("hex"));
+  writeTelegramConnection({ version: 1, status: "connected", credentialRef: session.credentialRef,
+    identity: null, lastHealthCheckAt: AT, errorCode: null, identityIdUpgradedAt: null });
+  const { deps, recorded } = dependencies({ resolveProject: undefined });
+  const request = { cwd: sandbox, clientRequestId: "legatus-designation-telegram" };
+  const first = await executeLegatusSeatRequest(request, () => true, deps);
+  expect(first.status, JSON.stringify(first.body)).toBe(200);
+  expect(recorded.spawns).toHaveLength(1);
+  expect(recorded.spawns[0]).not.toHaveProperty("mcpServers");
+  expect(orchestratorSeatFor(first.body.project as string).active?.telegramGrant).toBe(false);
+  expect((await executeLegatusSeatRequest(request, () => true, deps)).body).toMatchObject({ project: first.body.project, replayed: true });
+  expect(recorded.spawns).toHaveLength(1);
+});
 
 for (const shared of [false, true]) test(`completed seat replay awaits registry identity publication without blocking the Viewer (shared=${shared})`, async () => {
   const { registryLockHolder } = await import("@/lib/agent/registryLockHolderFixture");
@@ -473,6 +579,18 @@ test("a new default seat is spawned with the current routing policy and its vers
   const delivered = String(recorded.spawns[0]!.prompt);
   expect(delivered).toStartWith(ORCHESTRATOR_SYSTEM_PROMPT);
   expect(orchestratorSeatFor("proj-a").active).toMatchObject({ mandate: expect.stringContaining(ORCHESTRATOR_SYSTEM_PROMPT), promptVersion: ORCHESTRATOR_PROMPT_VERSION });
+});
+
+test("a new seat is handed the roles its own project runs", async () => {
+  const config = { engine: "codex" as const, model: "gpt-6-astra", effort: "medium" };
+  changeProjectRoleMapping("proj-a", { reviewer: { config } }, {});
+  changeProjectRoleMapping("proj-b", { verifier: { config } }, {});
+  const { deps, recorded } = dependencies();
+  const result = await executeOrchestratorSeatRequest({ ...spawnRequest("req_00000043"), mandate: ORCHESTRATOR_SYSTEM_PROMPT, promptVersion: ORCHESTRATOR_PROMPT_VERSION }, deps);
+  expect(result.status).toBe(200);
+  const row = (role: string) => String(recorded.spawns[0]!.prompt).split("\n").find((line) => line.startsWith(`| ${role} |`))!;
+  expect(row("reviewer")).toContain(config.model);
+  expect(row("verifier")).not.toContain(config.model);
 });
 
 for (const version of [64, 65]) test(`a stored v${version} default is delivered the current policy without rewriting its recorded version`, async () => {
@@ -927,6 +1045,7 @@ test("rotation composes a bounded handoff, switches designation atomically, and 
   expect(spawnedPrompt).toContain(HANDOFF_BOARD_REPORT_POINTER);
   expect(spawnedPrompt).not.toContain("Open board tasks for this project");
   expect(spawnedPrompt).toContain("Prioritize the review queue.");
+  expect(spawnedPrompt).not.toContain("full text: ");
 
   const { active } = orchestratorSeatFor("proj-a");
   /* The successor's epoch starts one report, and only the successor's. */
@@ -1024,9 +1143,11 @@ test("a no-mandate rotation refreshes the version and retains bounded handoff hi
   expect(active).toMatchObject({ conversationId: successor, promptVersion: ORCHESTRATOR_PROMPT_VERSION });
   expect(result.body.mandateDisposition).toBe("replaced");
   expect(recorded.digests).toHaveLength(1);
-  expect(active!.mandate).toContain("merged the exporter lane");
-  expect(active!.mandate).toContain("digest lane parked on review");
   expect(recorded.spawns).toHaveLength(1);
+  const prompt = String(recorded.spawns[0]!.prompt);
+  const delivered = [prompt, ...await readHandoffFiles("proj-a", prompt)].join("\n\n");
+  expect(delivered).toContain("merged the exporter lane");
+  expect(delivered).toContain("digest lane parked on review");
 });
 
 test("an EDITED mandate over a stale seat records no version, so the successor is neither flagged stale nor prefilled over on the next rotation (#1452)", async () => {
@@ -1982,7 +2103,7 @@ async function seatIncumbent(mandate: string, clientRequestId: string): Promise<
 
 /* Keep a minimal nonempty digest and drop oversized digests within the
    delivered envelope. The default mandate's own text also consumes room. */
-test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: true }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
+test.each([{ historyBytes: 1, dropped: false }, { historyBytes: 900, dropped: false }, { historyBytes: 2_000, dropped: true }])("a default mandate rotation bounds $historyBytes bytes of history", async ({ historyBytes, dropped }) => {
   await seatIncumbent(stackedMandate(ORCHESTRATOR_SYSTEM_PROMPT, 1), "req_00002301");
   const prompts: string[] = [];
   const { deps } = dependencies({
@@ -2196,7 +2317,277 @@ test("AC4: an oversized mandate is refused with an actionable 413 before any int
   expect(orchestratorSeatFor("proj-a").pending).toBeNull();
 });
 
-test("AC4: rotation drops the history, then trims the notes, and refuses only when the core alone cannot be delivered", async () => {
+test("rotation delivers the inline boundary verbatim and links the first longer note", async () => {
+  await seatIncumbent("own the board", "req_notes_inline_seed");
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(710 + recorded.spawns.length), path: null } };
+    },
+  });
+  const rotate = (handoffNotes: string, clientRequestId: string) =>
+    executeOrchestratorRotation({ project: "proj-a", mandate: "own the board", clientRequestId, handoffNotes }, deps);
+  const notes = "  First line\r\n".padEnd(1_996, "ї") + "end ";
+  expect((await rotate(notes, "req_notes_inline")).status).toBe(200);
+  const inline = String(recorded.spawns[0]!.prompt);
+  expect(inline).toContain(notes);
+  expect(inline).not.toContain("full text: ");
+  expect((await rotate(notes + "!", "req_notes_linked")).status).toBe(200);
+  const file = /^full text: (.+)$/m.exec(String(recorded.spawns[1]!.prompt))![1]!;
+  expect(fs.readFileSync(file)).toEqual(Buffer.from(notes + "!"));
+});
+
+test("rotation preserves the original notes beyond the launch envelope and across the next epoch", async () => {
+  await seatIncumbent("own the board", "req_notes_seed");
+  const notes = "  Read this first.\r\n## Next\n" + "🧭ї ".repeat(10_000) + "end  \n";
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(700 + recorded.spawns.length), path: null } };
+    },
+  });
+  const rotate = (handoffNotes: string, clientRequestId: string) =>
+    executeOrchestratorRotation({ project: "proj-a", clientRequestId, handoffNotes }, deps);
+  expect((await rotate(notes, "req_notes_long")).status).toBe(200);
+  const prompt = String(recorded.spawns[0]!.prompt);
+  expect(prompt).toContain(notes.slice(0, 20));
+  expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  const file = /^full text: (.+)$/m.exec(prompt)?.[1];
+  expect(path.dirname(file!)).toBe(path.join(sandbox, "seat-text"));
+  expect(fs.readFileSync(file!)).toEqual(Buffer.from(notes));
+  const short = "  Follow up\r\n## Rotation history\nKeep this heading.  ";
+  expect((await rotate(short, "req_notes_short")).status).toBe(200);
+  expect(String(recorded.spawns[1]!.prompt)).toContain(short);
+  expect(fs.readFileSync(file!)).toEqual(Buffer.from(notes));
+});
+
+test("rotation cannot publish a link when the original cannot be saved", async () => {
+  await seatIncumbent("own the board", "req_notes_seed");
+  fs.writeFileSync(path.join(sandbox, "seat-text"), "blocked");
+  const { deps, recorded } = dependencies();
+  const result = await executeOrchestratorRotation({ project: "proj-a", clientRequestId: "req_notes_blocked",
+    handoffNotes: "long".repeat(900) }, deps);
+  expect(result.body.code).toBe("rotation_failed");
+  expect(recorded.spawns).toHaveLength(0);
+  expect(orchestratorSeatFor("proj-a").pending).toBeNull();
+});
+
+test("rotation freezes the linked role table before launch and replays it after a registry edit", async () => {
+  const project = "proj-a";
+  await seatIncumbent("own the board", "req_rules_seed");
+  const roles = loadRoleDefinitionsOrDefaults(project);
+  const table = orchestratorRoleTable(roles);
+  const room = MAX_STRUCTURED_TEXT_BYTES - launchBytes(orchestratorMandateForDelivery("", roles));
+  const core = "c".repeat(room + 1);
+  expect(launchBytes(orchestratorMandateForDelivery(core, roles))).toBe(MAX_STRUCTURED_TEXT_BYTES + 1);
+  const request = { project, clientRequestId: "req_rules_rotation", mandate: core };
+  const prompts: string[] = [];
+  const { deps } = dependencies({
+    spawn: async body => {
+      prompts.push(String(body.prompt));
+      if (prompts.length === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+      return { status: 200, body: { ok: true, conversationId: successorId(81) } };
+    },
+  });
+  expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
+  const pending = orchestratorSeatFor(project).pending!;
+  const file = handoffTextPath(project, table);
+  expect(pending.roleTable).toContain(file);
+  expect(prompts[0]).toContain(file);
+  expect(prompts[0]).toStartWith(core);
+  expect(launchBytes(prompts[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  expect(fs.readFileSync(file, "utf8")).toBe(table);
+  expect(await readSeatText("proj-b", file, 0)).toBeNull();
+  const builder = ROLE_DEFAULTS.find(role => role.id === "builder")!;
+  saveRoleOverrides({ builder: { config: { ...builder.config, effort: builder.config.effort === "low" ? "high" : "low" } } });
+  expect(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project))).not.toBe(table);
+  expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
+  expect(prompts).toEqual([prompts[0]!, prompts[0]!]);
+  expect(orchestratorSeatFor(project).active?.roleTable).toBe(pending.roleTable);
+});
+
+async function readLinkedText(project: string, file: string): Promise<string> {
+  let full = "";
+  let offset: number | null = 0;
+  while (offset !== null) {
+    const page = await readSeatText(project, file, offset);
+    if (!page) throw new Error("unreadable linked rotation");
+    full += page.text;
+    offset = page.nextByteOffset;
+  }
+  return full;
+}
+
+function readHandoffFiles(project: string, prompt: string): Promise<string[]> {
+  return Promise.all([...prompt.matchAll(/^full text: (.+)$/gm)].map(match => readLinkedText(project, match[1]!)));
+}
+
+test("rotation budgets only the core when reporting excess bytes with a large scaffold", async () => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_scaffold_seed");
+  saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(11_000) } });
+  const { deps, recorded } = dependencies();
+  const refused = await executeOrchestratorRotation({ project, clientRequestId: "req_scaffold_refuse",
+    mandate: "界".repeat(10_667) }, deps);
+  expect(refused.status).toBe(413);
+  expect(refused.body).toMatchObject({ code: "mandate_too_large", bytes: 32_001, overhead: 0, excess: 1 });
+  expect(refused.body.error).toContain("core mandate");
+  expect(recorded.spawns).toHaveLength(0);
+  expect(orchestratorSeatFor(project).pending).toBeNull();
+});
+
+test.each([
+  { count: 10_000, automatic: true },
+  { count: 11_000, automatic: false },
+  { count: 10_000, automatic: false },
+])("rotation budgets a $count-character scaffold and replays the frozen file (automatic $automatic)", async ({ count, automatic }) => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_scaffold_seed");
+  saveRoleOverrides({ orchestrator: { promptScaffold: "界".repeat(count) } });
+  const request = { project, clientRequestId: "req_scaffold_rotate", ...(automatic ? {} : { mandate: "own the board" }) };
+  const roles = loadRoleDefinitionsOrDefaults(project);
+  const role = resolveSpawnRole({ role: "orchestrator", roleParams: { mode: "standard" }, project });
+  if (!role.ok || !role.value) throw new Error("missing spawn role");
+  const rules = roleSpawnPrompt(role.value, "");
+  const fences = roleFenceBlock(roles.find(row => row.id === "orchestrator")!).trimStart();
+  const launches: string[] = [];
+  const { deps } = dependencies({
+    spawn: async (body, _, admission) => {
+      const current = resolveSpawnRole(body);
+      if (!current.ok || !current.value) throw new Error("missing replay role");
+      launches.push(roleSpawnPrompt(current.value, String(body.prompt), admission?.seatRulesInFile));
+      if (launches.length === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+      return { status: 200, body: { ok: true, conversationId: successorId(83) } };
+    },
+  });
+  expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
+  expect(orchestratorSeatFor(project).pending?.linkedRotation).toBe("file");
+  expect(Buffer.byteLength(launches[0]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  expect(launches[0]).toStartWith(fences);
+  const file = /^full text: (.+)$/m.exec(launches[0]!)![1]!;
+  const full = await readLinkedText(project, file);
+  expect(full).toContain(rules);
+  expect(full).toContain(orchestratorMandateForDelivery(request.mandate ?? ORCHESTRATOR_SYSTEM_PROMPT, roles));
+  saveRoleOverrides({ orchestrator: { promptScaffold: "replacement" } });
+  expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
+  expect(launches).toEqual([launches[0]!, launches[0]!]);
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe("file");
+  expect(await readLinkedText(project, file)).toBe(full);
+});
+
+test("rotation with long notes and a full digest retains the complete readable predecessor instructions", async () => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_header_seed");
+  const history = "d".repeat(HISTORY_BUDGET_BYTES);
+  const notes = "n".repeat(2_001);
+  const prompts: string[] = [];
+  const { deps } = dependencies({
+    spawn: async body => {
+      prompts.push(String(body.prompt));
+      return { status: 200, body: { ok: true, conversationId: successorId(84 + prompts.length) } };
+    },
+    summarizeHandoffs: async () => ({ kind: "digest", text: history }),
+  });
+  expect((await executeOrchestratorRotation({ project, clientRequestId: "req_header_reference" }, deps)).status).toBe(200);
+  const header = prompts[0]!.split(HANDOFF_HEADING)[1]!.split(HANDOFF_BOARD_REPORT_POINTER)[0]!.trim()
+    .replaceAll(NEW_ID, successorId(85));
+  expect(header).toContain(successorId(85));
+  const result = await executeOrchestratorRotation({ project, clientRequestId: "req_header_overflow", handoffNotes: notes }, deps);
+  expect(result.status).toBe(200);
+  expect(launchBytes(prompts[1]!)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+  const files = await readHandoffFiles(project, prompts[1]!);
+  expect(files).toContain(notes);
+  expect(files).toContain(history);
+  expect([prompts[1], ...files].some(text => text?.includes(header))).toBe(true);
+});
+
+test.each([
+  { padding: 0, mode: undefined },
+  { padding: 20_000, mode: "with-core" },
+  { padding: 26_000, mode: "link-only" },
+])("rotation keeps the order immediately after a stale role table with $padding bytes of padding", async ({ padding, mode }) => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_adjacent_seed");
+  const order = "- Hold the release until the checks finish.";
+  const stale = orchestratorRoleTable([]);
+  const current = orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project));
+  const mandate = "c".repeat(padding) + "Own the board.\n\n" + stale + "\n" + order;
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(88) } };
+    },
+  });
+  const result = await executeOrchestratorRotation({ project, clientRequestId: "req_adjacent", mandate }, deps);
+  expect(result.status).toBe(200);
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe(mode);
+  const prompt = String(recorded.spawns[0]!.prompt);
+  const files = await readHandoffFiles(project, prompt);
+  expect(files).toHaveLength(mode ? 1 : 0);
+  if (mode !== "link-only") expect(prompt).toContain(order);
+  const complete = files[0] ?? prompt;
+  expect(complete).toContain(order);
+  expect(complete).toContain(current);
+  const delivery = [prompt, ...files].join("\n");
+  expect(delivery).not.toContain(stale);
+  expect(delivery.split(ORCHESTRATOR_ROLE_TABLE_HEADING)).toHaveLength(2);
+});
+
+test("link-only rotation preserves an inline role-table quotation through paged reads", async () => {
+  const project = "proj-a";
+  await seatIncumbent("seed", "req_quotation_seed");
+  const order = `When you see "${ORCHESTRATOR_ROLE_TABLE_HEADING}", check prior order before proceeding.\n\n`;
+  const core = order + "c".repeat(MAX_STRUCTURED_TEXT_BYTES - launchOverheadBytes("spawn", undefined, project) - Buffer.byteLength(order));
+  const { deps, recorded } = dependencies({
+    spawn: async body => {
+      recorded.spawns.push(body);
+      return { status: 200, body: { ok: true, conversationId: successorId(87) } };
+    },
+  });
+  const result = await executeOrchestratorRotation({ project, clientRequestId: "req_quotation", mandate: core }, deps);
+  expect(result.status).toBe(200);
+  expect(orchestratorSeatFor(project).active?.linkedRotation).toBe("link-only");
+  const file = /^full text: (.+)$/m.exec(String(recorded.spawns[0]!.prompt))![1]!;
+  const full = await readLinkedText(project, file);
+  expect(full).toStartWith(core);
+  expect(full).toContain(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)));
+});
+
+const fallbackBytes = Buffer.byteLength(roleSpawnPrompt({ role: "orchestrator", scaffold: "" }, "x")) - 1;
+for (const room of [0, fallbackBytes + 1_000]) {
+  test(`linked rotation keeps the full core with ${room} bytes left for delivery`, async () => {
+    const project = "proj-a";
+    await seatIncumbent("own the board", "req_core_seed");
+    const core = "c".repeat(MAX_STRUCTURED_TEXT_BYTES - room);
+    const notes = "🧭".repeat(4_000) + " end";
+    const request = { project, clientRequestId: "req_core_rotation", mandate: core, handoffNotes: notes };
+    const prompts: string[] = [];
+    const { deps } = dependencies({
+      spawn: async body => {
+        prompts.push(String(body.prompt));
+        if (prompts.length === 1) return { status: 409, body: { code: "AUTO_UPDATE_DRAIN" } };
+        return { status: 200, body: { ok: true, conversationId: successorId(82) } };
+      },
+    });
+    expect((await executeOrchestratorRotation(request, deps)).body.code).toBe("launch_held_for_update");
+    const pending = orchestratorSeatFor(project).pending!;
+    expect(pending.mandate).toStartWith(core);
+    expect(pending.linkedRotation).toBe(room ? "with-core" : "link-only");
+    const file = /^full text: (.+)$/m.exec(prompts[0]!)![1]!;
+    const full = await readLinkedText(project, file);
+    expect(full).toStartWith(core);
+    expect(full).toContain(orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)));
+    expect(full).toContain(notes);
+    expect(full).toContain(HANDOFF_BOARD_REPORT_POINTER);
+    const role = resolveSpawnRole({ role: "orchestrator", roleParams: { mode: "standard" }, project });
+    if (!role.ok || !role.value) throw new Error("missing spawn role");
+    expect(Buffer.byteLength(roleSpawnPrompt(role.value, prompts[0]!))).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES - 128);
+    expect((await executeOrchestratorRotation(request, deps)).status).toBe(200);
+    expect(prompts).toEqual([prompts[0]!, prompts[0]!]);
+  });
+}
+
+test("rotation links notes that fit the inline cap but exceed the remaining launch space", async () => {
   await seatIncumbent("own the board", "req_00001035");
 
   const { deps, recorded } = dependencies({
@@ -2218,29 +2609,34 @@ test("AC4: rotation drops the history, then trims the notes, and refuses only wh
        reserve left over is enough for a TRIMMED handoff and not enough for the
        history, which is the band this case has to land in; the assertions
        below fail loudly in either direction if it does not. */
-    mandate: stackedMandate("c".repeat(trimBandCoreBytes(1_400)), 2),
+    // Include the new history pointer and reserve in the preview band.
+    mandate: stackedMandate("c".repeat(trimBandCoreBytes(1_950)), 2),
     handoffNotes: "n".repeat(2_000),
   }, deps);
 
   expect(trimmed.status).toBe(200);
   const prompt = String(recorded.spawns[0]!.prompt);
   expect(prompt).not.toContain(HISTORY_HEADING);
-  expect(prompt).toContain("…[truncated]");
+  expect(prompt).toContain("nnnn…\nfull text: ");
+  expect(fs.readFileSync(/^full text: (.+)$/m.exec(prompt)![1]!, "utf8")).toBe("n".repeat(2_000));
   expect(launchBytes(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
+  const historyFile = handoffTextPath("proj-a", "d".repeat(4_000));
+  expect(prompt).toContain(historyFile);
+  expect(fs.readFileSync(historyFile, "utf8")).toBe("d".repeat(4_000));
   expect(trimmed.body.handoff).toMatchObject({ history: "digest", historyDropped: true });
   expect(Number((trimmed.body.handoff as Record<string, unknown>).notesTruncatedTo)).toBeLessThan(2_000);
 
-  /* A core that leaves no room for even a minimal handoff is refused outright
-     — with the incumbent still seated and nothing pending. */
+  // The core alone exceeds the hard limit by one byte.
   const seatedBefore = orchestratorSeatFor("proj-a").active?.conversationId;
   const refused = await executeOrchestratorRotation({
     project: "proj-a",
     clientRequestId: "req_00001037",
-    mandate: "c".repeat(31_000),
+    mandate: "c".repeat(MAX_STRUCTURED_TEXT_BYTES + 1),
   }, deps);
 
   expect(refused.status).toBe(413);
-  expect(refused.body).toMatchObject({ code: "mandate_too_large", bound: MAX_STRUCTURED_TEXT_BYTES });
+  expect(refused.body).toMatchObject({ code: "mandate_too_large", bound: MAX_STRUCTURED_TEXT_BYTES, excess: 1 });
+  expect(refused.body.error).toContain("core mandate");
   expect(refused.body.rotatedFrom).toMatchObject({ conversationId: seatedBefore });
   expect(recorded.spawns).toHaveLength(1);
   const { active, pending } = orchestratorSeatFor("proj-a");
@@ -2885,6 +3281,76 @@ test("lost response, then the launch settles: the read seats the orchestrator wi
   expect(recorded.spawns).toEqual([]);
 });
 
+test("a reserved headroom successor at 97% survives a lost response and busy incumbent without admitting another key", async () => {
+  const previousCodexHome = process.env.LLV_CODEX_HOME;
+  process.env.LLV_CODEX_HOME = path.join(sandbox, "legacy-codex");
+  // The reserved account is a real catalog account, so activation reads its own capacity.
+  const { createManagedCodexAccount } = await import("@/lib/accounts/codex");
+  const reserved = createManagedCodexAccount("account-b", { id: "account-b" });
+  fs.writeFileSync(path.join(reserved.home, "auth.json"), "{}", { mode: 0o600 });
+  const file = path.join(sandbox, "quota-reservations.json");
+  let registry = new AgentRegistry(file);
+  const old = registry.ensureConversation("codex", path.join(sandbox, "incumbent.jsonl"), "account-a");
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "quota-incumbent",
+    mode: "existing", engine: "codex", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "quota-incumbent",
+    conversationId: old.id, path: old.generations[0]!.path, now: AT });
+  if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+  const automaticReplacement = { conversationId: old.id, seatEpoch: activated.seat.seatEpoch,
+    recheckCapacity: true as const, capacityPolicy: "headroom" as const };
+  const clientRequestId = "seat-autorotate-reserved-successor";
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId,
+    mode: "spawn", engine: "codex", model: "gpt-5.6-sol", automaticReplacement, now: AT });
+  try {
+    const { receipt } = await registry.beginSpawnRequestAsync({ engine: "codex", cwd: sandbox,
+      clientAttemptId: clientRequestId, transport: "structured", accountId: "account-b",
+      explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Quota successor", model: "gpt-5.6-sol" } });
+    expect(receipt.membershipAdmitted).toBe(true);
+    registry.recordQuotaObservations([{
+      engine: "codex", accountId: "account-b", authenticated: true, observedAt: AT, authCheckedAt: AT,
+      limits: { session: { usedPercent: 97, resetsAt: null }, weekly: null, plan: null, capturedAt: Date.parse(AT) / 1000 },
+      provenance: { source: "live", reason: null, staleSince: null }, bootId: "fixture",
+    }]);
+    registry.close();
+    registry = new AgentRegistry(file);
+    setAgentRegistryForTests(registry);
+    let busy = true;
+    const { deps, recorded } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      automaticReplacementHold: () => busy ? { status: 409, body: { code: "rotation_turn_unsettled" } } : null,
+      resolvedConversation: () => null,
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      active: { conversationId: old.id }, pending: { intent: { clientRequestId } }, history: [],
+    });
+    const retry = await executeOrchestratorRotation({ project: "proj-a", cwd: sandbox, engine: "codex", model: "gpt-5.6-sol", accountId: "account-c",
+      clientRequestId: "quota-competing-successor", expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps);
+    expect(retry).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress" } });
+    expect(recorded.spawns).toEqual([]);
+    expect(registry.spawnReceiptForClientAttempt("quota-competing-successor")).toBeNull();
+    busy = false;
+    // Without a transcript the accepted replacement keeps waiting; once its
+    // launch materializes, the same reservation seats.
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({ active: { conversationId: old.id }, pending: { intent: { clientRequestId } } });
+    const successorPath = path.join(sandbox, "quota-reserved-successor.jsonl");
+    fs.writeFileSync(successorPath, "");
+    registry.settleSpawn(receipt.launchId, { key: { engine: "codex", sessionId: "quota-reserved-successor" }, artifactPath: successorPath,
+      cwd: sandbox, accountId: "account-b", launchProfile: receipt.launchProfile, status: "idle", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      active: { conversationId: receipt.conversationId, intent: { launchId: receipt.launchId } }, pending: null, history: [],
+    });
+    expect(registry.spawnReceiptForClientAttempt(clientRequestId)?.launchId).toBe(receipt.launchId);
+    expect(recorded.spawns).toEqual([]);
+  } finally {
+    setAgentRegistryForTests(null); registry.close();
+    if (previousCodexHome === undefined) delete process.env.LLV_CODEX_HOME; else process.env.LLV_CODEX_HOME = previousCodexHome;
+  }
+});
+
 test("lost response, then the launch fails: the read records the failure and frees the project", async () => {
   seedPendingLaunchIntent({ clientRequestId: "req_lost_0002", launchId: null });
   const { deps } = dependencies({
@@ -2915,6 +3381,28 @@ test("a failed launch under an intent that only just began is left for the reque
   await reconcileOrchestratorSeatLaunch("proj-a", dependencies({ launchSettlement: () => failed, now: () => "2026-07-29T00:00:20.000Z" }).deps);
   expect(orchestratorSeatFor("proj-a").pending).toBeNull();
   expect(orchestratorSeatFor("proj-a").history.at(-1)?.seat.intent.error).toBe("launch exited before a transcript materialized");
+});
+
+test("an unreserved pending spawn retires only after grace and frees a fresh rotation key", async () => {
+  seedPendingLaunchIntent({ clientRequestId: "quota-pending-without-receipt", launchId: null });
+  const retired: string[] = [];
+  const { deps } = dependencies({
+    launchSettlement: () => ({ kind: "unreserved" }),
+    retireUnconsumedLaunch: async key => { retired.push(key); },
+    now: () => "2026-07-29T00:00:05.000Z",
+  });
+  await reconcileOrchestratorSeatLaunch("proj-a", deps);
+  expect(orchestratorSeatFor("proj-a").pending?.intent.clientRequestId).toBe("quota-pending-without-receipt");
+  const aged = { ...deps, now: () => "2026-07-29T00:00:20.000Z" };
+  await reconcileOrchestratorSeatLaunch("proj-a", aged);
+  expect(orchestratorSeatFor("proj-a").pending).toBeNull();
+  expect(retired).toEqual(["quota-pending-without-receipt"]);
+  expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({
+    reason: "terminal_error", seat: { intent: { clientRequestId: "quota-pending-without-receipt", error: expect.stringContaining("never admitted"),
+      launchRetired: "unadmitted" } },
+  });
+  expect(beginOrchestratorSeatIntent({ project: "proj-a", mandate: "replacement", clientRequestId: "quota-new-target",
+    mode: "spawn", engine: "claude" }).kind).toBe("begun");
 });
 
 test("launch timeout after activation: the read rolls the stillborn seat back instead of leaving it seated", async () => {
@@ -3219,4 +3707,505 @@ test("the seat card still recognises a delivered mandate that ends in the first-
   const record = `${delivered}\n\n${roleTable}\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`;
   expect(record).toContain(`\n\n${ORCHESTRATOR_ROLE_TABLE_HEADING}\n`);
   expect(heldMandateMatches({ conversationKey: "c", text: "own the board", ts: undefined, mandate: {} as never }, record)).toBe(true);
+});
+
+/* A seat launch whose spawn admission reserved the receipt and committed its
+   membership, then refused at a later guard: custody is handed back and nothing
+   was queued, so nothing will ever start it except a replay of its own key. */
+function strandedSeatFixture(incumbentPath = path.join(sandbox, "incumbent.jsonl")) {
+  const registry = new AgentRegistry(path.join(sandbox, "stranded-registry.json"));
+  setAgentRegistryForTests(registry);
+  const old = registry.ensureConversation("claude", incumbentPath, "account-a");
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "stranded-incumbent",
+    mode: "existing", engine: "claude", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "stranded-incumbent",
+    conversationId: old.id, path: old.generations[0]!.path, now: AT });
+  if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+  const reserve = (clientAttemptId: string) => {
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd: sandbox, clientAttemptId, transport: "structured",
+      accountId: "account-b", explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Seat successor", model: "opus" } });
+    if (begun.kind !== "created") throw new Error("expected a fresh seat reservation");
+    expect(begun.receipt.membershipAdmitted).toBe(true);
+    return begun.receipt;
+  };
+  const strand = (clientAttemptId: string) => {
+    const receipt = reserve(clientAttemptId);
+    expect(registry.releaseSpawnActuation(receipt.launchId, receipt.admissionOwner!).released).toBe(true);
+    return registry.spawnReceiptForClientAttempt(clientAttemptId)!;
+  };
+  return { registry, old, reserve, strand,
+    automaticReplacement: { conversationId: old.id, seatEpoch: activated.seat.seatEpoch } };
+}
+
+test.each([
+  ["ended after the registry last read it", "2026-07-29T00:05:00.000Z", "end_turn", true],
+  ["is still open", "2026-07-29T00:05:00.000Z", "tool_use", false],
+  ["ended before a newer turn made the row busy", "2026-07-28T23:55:00.000Z", "end_turn", false],
+] as const)("a launched successor takes the seat over a busy row only when the incumbent's turn %s", async (_name, recordAt, stopReason, seated) => {
+  const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
+  process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
+  const incumbentPath = path.join(sandbox, "claude", "projects", "-fixture", "incumbent-session.jsonl");
+  fs.mkdirSync(path.dirname(incumbentPath), { recursive: true });
+  const { registry, old, automaticReplacement } = strandedSeatFixture(incumbentPath);
+  try {
+    fs.writeFileSync(incumbentPath, [
+      { type: "user", uuid: "prompt", timestamp: "2026-07-28T23:50:00.000Z", message: { role: "user", content: "coordinate" } },
+      { type: "assistant", uuid: "answer", timestamp: recordAt, message: { role: "assistant", model: "claude", stop_reason: stopReason,
+        content: stopReason === "end_turn" ? [{ type: "text", text: "Done." }] : [{ type: "tool_use", id: "toolu_open", name: "Read", input: {} }] } },
+    ].map(record => `${JSON.stringify(record)}\n`).join(""));
+    registry.reconcileConversations([{ engine: "claude", path: incumbentPath, accountId: "account-a", launchProfile: old.generations[0]!.launchProfile,
+      turn: { state: "busy", source: "lifecycle", terminalAt: null }, observedAt: "2026-07-29T00:00:00.000Z" }]);
+    expect(registry.seatTickConversation(old.id)?.turn.state).toBe("busy");
+    const key = "stale-busy-successor";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", model: "opus", automaticReplacement, now: AT });
+    const { deps } = dependencies({
+      launchSettlement: () => ({ kind: "settled", conversationId: NEW_ID, path: "/tmp/new.jsonl", launchId: "launch_1" }),
+      automaticReplacementHold: productionSeatCommandDependencies.automaticReplacementHold,
+      now: () => "2026-07-29T00:10:00.000Z",
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    const seat = orchestratorSeatFor("proj-a");
+    if (seated) expect(seat).toMatchObject({ pending: null, active: { conversationId: NEW_ID } });
+    else expect(seat).toMatchObject({ pending: { intent: { clientRequestId: key, error: null } }, active: { conversationId: old.id } });
+  } finally {
+    setAgentRegistryForTests(null); registry.close();
+    if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME; else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
+  }
+});
+
+test("the seat store keeps a provisional replacement fence through its own reader", () => {
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "provisional-incumbent",
+    mode: "existing", engine: "claude", now: AT });
+  const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "provisional-incumbent",
+    conversationId: OLD_ID, path: "/tmp/incumbent.jsonl", now: AT });
+  if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+  const fence = { conversationId: OLD_ID, seatEpoch: activated.seat.seatEpoch, recheckCapacity: true as const,
+    capacityPolicy: "headroom" as const, provisional: true as const };
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "seat-auth-provisional",
+    mode: "spawn", engine: "claude", model: "opus", automaticReplacement: fence, now: AT });
+  expect(orchestratorSeatFor("proj-a").pending?.intent.automaticReplacement).toEqual(fence);
+  expect(readOrchestratorSeatFile().pending["proj-a"]?.intent.automaticReplacement).toEqual(fence);
+});
+
+test("a reserved seat launch is stranded only while nothing holds its dispatch, and retirement yields to a claimant", () => {
+  const { registry, reserve } = strandedSeatFixture();
+  try {
+    const held = reserve("stranded-held-key");
+    expect(registry.spawnReceiptDispatchStranded(held)).toBe(false);
+    expect(registry.retireStrandedSpawn("stranded-held-key", SEAT_LAUNCH_STRANDED_REASON)).toBe(false);
+    expect(registry.releaseSpawnActuation(held.launchId, held.admissionOwner!).released).toBe(true);
+    expect(registry.spawnReceiptDispatchStranded(registry.spawnReceiptForClientAttempt("stranded-held-key")!)).toBe(true);
+    // A same-key replay claims it first; the later retirement leaves its launch alone.
+    expect(registry.claimStartingStructuredSpawn(held.launchId).claimed).toBe(true);
+    expect(registry.retireStrandedSpawn("stranded-held-key", SEAT_LAUNCH_STRANDED_REASON)).toBe(false);
+    expect(registry.spawnReceiptForClientAttempt("stranded-held-key")).toMatchObject({ state: "starting", error: null });
+
+    const lost = reserve("stranded-lost-key");
+    expect(registry.releaseSpawnActuation(lost.launchId, lost.admissionOwner!).released).toBe(true);
+    expect(registry.retireStrandedSpawn("stranded-lost-key", SEAT_LAUNCH_STRANDED_REASON)).toBe(true);
+    expect(registry.spawnReceiptForClientAttempt("stranded-lost-key")).toMatchObject({
+      state: "failed", error: SEAT_LAUNCH_STRANDED_REASON, admissionOwner: null,
+    });
+    expect(registry.retireStrandedSpawn("stranded-lost-key", SEAT_LAUNCH_STRANDED_REASON)).toBe(false);
+    expect(registry.claimStartingStructuredSpawn(lost.launchId).claimed).toBe(false);
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a stranded automatic replacement holds the project only for its bound, then a fresh rotation key seats", async () => {
+  const { registry, old, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-stranded-bound";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    strand(key);
+    let now = "2026-07-29T00:01:00.000Z";
+    const { deps, recorded } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      automaticReplacementHold: () => null,
+      now: () => now,
+    });
+    const rotation = { project: "proj-a", cwd: sandbox, engine: "claude", clientRequestId: "rotation-after-stranded",
+      expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch };
+
+    const early = await executeOrchestratorRotation(rotation, deps);
+    // The refusal names what holds the seat and when it is retired by itself.
+    expect(early).toMatchObject({ status: 409, body: { code: "seat_intent_in_progress", blockedBy: {
+      clientRequestId: key, designatedAt: AT, automatic: true, state: "stranded", clearsAt: "2026-07-29T00:02:00.000Z",
+    } } });
+    expect(recorded.spawns).toEqual([]);
+    expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+
+    now = "2026-07-29T00:02:00.000Z";
+    const later = await executeOrchestratorRotation(rotation, deps);
+    expect(later.status, JSON.stringify(later.body)).toBe(200);
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ state: "failed", error: SEAT_LAUNCH_STRANDED_REASON });
+    const slots = orchestratorSeatFor("proj-a");
+    expect(slots.history.find(entry => entry.seat.intent.clientRequestId === key)).toMatchObject({
+      reason: "terminal_error", seat: { intent: { error: SEAT_LAUNCH_STRANDED_REASON, launchRetired: "stranded" } },
+    });
+    expect(recorded.spawns.map(body => body.clientAttemptId)).toEqual(["rotation-after-stranded"]);
+    expect(slots).toMatchObject({ pending: null, active: { conversationId: NEW_ID, predecessorConversationId: old.id } });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("an automatic replacement replayed under its own key dispatches its stranded reservation and seats it", async () => {
+  const { registry, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-stranded-replay";
+    // The intent as the automatic rotation writes it: a frozen runtime and a Telegram selection.
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", model: "opus", telegramGrant: false, automaticReplacement, now: AT });
+    const stranded = strand(key);
+    const spawns: Record<string, unknown>[] = [];
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      automaticReplacementHold: () => null,
+      // Long past the bound: the replay of this key still wins over retirement.
+      now: () => "2026-07-29T02:00:00.000Z",
+      spawn: async (body) => {
+        spawns.push(body);
+        const receipt = registry.spawnReceiptForClientAttempt(String(body.clientAttemptId))!;
+        expect(registry.claimStartingStructuredSpawn(receipt.launchId).claimed).toBe(true);
+        return { status: 202, body: { ok: true, accepted: true, conversationId: receipt.conversationId, launchId: receipt.launchId } };
+      },
+    });
+    const replay = await executeOrchestratorRotation({ project: "proj-a", cwd: sandbox, engine: "claude", clientRequestId: key,
+      expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps);
+    expect(replay.status, JSON.stringify(replay.body)).toBe(202);
+    expect(spawns.map(body => body.clientAttemptId)).toEqual([key]);
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ launchId: stranded.launchId, state: "starting", error: null });
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      pending: null, history: [], active: { conversationId: stranded.conversationId, intent: { clientRequestId: key, launchId: stranded.launchId } },
+    });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test.each(["stranded", "unreserved"] as const)("a request whose own spawn refuses after reservation re-drives it once only when %s", async outcome => {
+  const { registry, reserve, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = `rotation-own-${outcome}`;
+    const spawns: Record<string, unknown>[] = [];
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      spawn: async (body) => {
+        spawns.push(body);
+        const existing = registry.spawnReceiptForClientAttempt(String(body.clientAttemptId));
+        if (!existing) {
+          if (outcome === "stranded") {
+            // The late admission guard refuses after membership: custody is released.
+            const receipt = reserve(String(body.clientAttemptId));
+            expect(registry.releaseSpawnActuation(receipt.launchId, receipt.admissionOwner!).released).toBe(true);
+          }
+          return { status: 500, body: { ok: false, error: "seat rotation account or authority changed before reservation" } };
+        }
+        expect(registry.claimStartingStructuredSpawn(existing.launchId).claimed).toBe(true);
+        return { status: 200, body: { ok: true, conversationId: existing.conversationId, path: "/tmp/new.jsonl", launchId: existing.launchId } };
+      },
+    });
+    const result = await executeOrchestratorRotation({ project: "proj-a", cwd: sandbox, engine: "claude", clientRequestId: key,
+      expectedIncumbentSeatEpoch: automaticReplacement.seatEpoch }, deps);
+    if (outcome === "unreserved") {
+      expect(result.status).toBe(500);
+      expect(spawns).toHaveLength(1);
+      expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({ reason: "terminal_error", seat: { intent: { clientRequestId: key } } });
+      return;
+    }
+    expect(result.status, JSON.stringify(result.body)).toBe(200);
+    expect(spawns.map(body => body.clientAttemptId)).toEqual([key, key]);
+    const receipt = registry.spawnReceiptForClientAttempt(key)!;
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({
+      pending: null, history: [], active: { conversationId: receipt.conversationId, intent: { clientRequestId: key, error: null } },
+    });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a started replacement waits on unverified capacity for as long as it lasts and fails only on an affirmative refusal", async () => {
+  const previousClaudeHome = process.env.LLV_CLAUDE_HOME;
+  process.env.LLV_CLAUDE_HOME = path.join(sandbox, "legacy-claude");
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { bindAccountToProject } = await import("@/lib/accounts/projectBindings");
+  const { emptyLaunchProfile } = await import("@/lib/accounts/migration/contracts");
+  const registry = new AgentRegistry(path.join(sandbox, "unverified-registry.json"));
+  setAgentRegistryForTests(registry);
+  try {
+    const [target, fallback] = ["unverified-primary", "unverified-fallback"].map(id => {
+      const account = createManagedClaudeAccount(id, undefined, { id });
+      fs.writeFileSync(path.join(account.home, ".credentials.json"), "{}", { mode: 0o600 });
+      expect(bindAccountToProject("claude", account.id, "proj-a", () => AT, id === "unverified-fallback").ok).toBe(true);
+      return account.id;
+    });
+    const old = registry.ensureConversation("claude", path.join(sandbox, "incumbent.jsonl"), target!);
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "unverified-incumbent",
+      mode: "existing", engine: "claude", now: AT });
+    const activated = completeOrchestratorSeatIntent({ project: "proj-a", clientRequestId: "unverified-incumbent",
+      conversationId: old.id, path: old.generations[0]!.path, now: AT });
+    if (activated.kind !== "activated") throw new Error("expected an incumbent seat");
+    const key = "unverified-replacement";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key, mode: "spawn",
+      engine: "claude", model: "opus", now: AT, automaticReplacement: { conversationId: old.id, seatEpoch: activated.seat.seatEpoch,
+        recheckCapacity: true, capacityPolicy: "quota" } });
+    const begun = registry.beginSpawnRequest({ engine: "claude", cwd: sandbox, clientAttemptId: key, transport: "structured",
+      accountId: target!, explicitProject: "proj-a", role: "orchestrator", launchProfile: emptyLaunchProfile({ cwd: sandbox, project: "proj-a", model: "opus", title: "Seat successor" }) });
+    if (begun.kind !== "created") throw new Error("expected a seat reservation");
+    const successorPath = path.join(sandbox, "unverified-successor.jsonl");
+    fs.writeFileSync(successorPath, "");
+    registry.settleSpawn(begun.receipt.launchId, { key: { engine: "claude", sessionId: "unverified-successor" }, artifactPath: successorPath,
+      cwd: sandbox, accountId: target!, launchProfile: begun.receipt.launchProfile, status: "idle", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    // The target's only reading is older than the freshness window; the fallback is spent.
+    const observed = (accountId: string, weekly: number, at: number) => ({
+      engine: "claude" as const, accountId, authenticated: true, observedAt: new Date(at).toISOString(), authCheckedAt: new Date(at).toISOString(),
+      limits: { session: { usedPercent: 20, resetsAt: null }, weekly: { usedPercent: weekly, resetsAt: null }, plan: null, capturedAt: at / 1000 },
+      provenance: { source: "live" as const, reason: null, staleSince: null }, bootId: "fixture",
+    });
+    registry.recordQuotaObservations([observed(target!, 20, Date.parse(AT) - 10 * 60_000), observed(fallback!, 100, Date.parse(AT))]);
+    let now = "2026-07-29T00:01:00.000Z";
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      automaticReplacementHold: () => null,
+      resolvedConversation: () => null,
+      now: () => now,
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({ active: { conversationId: old.id }, pending: { intent: { clientRequestId: key, error: null } }, history: [] });
+    // However long the evidence stays unverified, the launch that already ran
+    // keeps its intent: only an affirmative refusal or a launch failure ends it.
+    for (const later of ["2026-07-29T00:10:00.000Z", "2026-07-29T02:00:00.000Z"]) {
+      now = later;
+      await reconcileOrchestratorSeatLaunch("proj-a", deps);
+      expect(orchestratorSeatFor("proj-a")).toMatchObject({ active: { conversationId: old.id },
+        pending: { intent: { clientRequestId: key, error: null } }, history: [] });
+    }
+    // An affirmative reading — the target's own fresh window is spent — ends it.
+    registry.recordQuotaObservations([observed(target!, 100, Date.parse(now)), observed(fallback!, 100, Date.parse(now))]);
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({ active: { conversationId: old.id }, pending: null });
+    expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({ reason: "terminal_error", seat: { intent: {
+      clientRequestId: key, error: "The automatic replacement account no longer has verified, allowed quota capacity.",
+    } } });
+  } finally {
+    setAgentRegistryForTests(null);
+    registry.close();
+    if (previousClaudeHome === undefined) delete process.env.LLV_CLAUDE_HOME; else process.env.LLV_CLAUDE_HOME = previousClaudeHome;
+  }
+});
+
+test("a stuck intent closes with its reason only for its own seat, Legatus or the operator, guarded by epoch and key", async () => {
+  const { registry, old, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-stuck-close";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    strand(key);
+    const pendingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      retireUnconsumedLaunch: productionSeatCommandDependencies.retireUnconsumedLaunch,
+      now: () => "2026-07-29T00:01:00.000Z",
+    });
+    const reason = "Closed from the seat panel: its launch never started.";
+    const body = (overrides: Record<string, unknown> = {}) => ({ project: "proj-a",
+      closeStuckIntent: { clientRequestId: key, seatEpoch: pendingEpoch, reason, ...overrides } });
+    const untouched = () => expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+
+    expect(await closeStuckSeatIntent(body(), { kind: "other" }, deps)).toMatchObject({ status: 403, body: { code: "close_stuck_intent_forbidden" } });
+    expect(await closeStuckSeatIntent(body(), { kind: "agent", conversationId: "conversation_worker" }, deps))
+      .toMatchObject({ status: 403, body: { code: "close_stuck_intent_forbidden" } });
+    expect(await closeStuckSeatIntent(body({ seatEpoch: pendingEpoch + 1 }), { kind: "operator" }, deps))
+      .toMatchObject({ status: 409, body: { code: "stuck_intent_mismatch", pending: { clientRequestId: key, seatEpoch: pendingEpoch } } });
+    expect(await closeStuckSeatIntent(body({ clientRequestId: "another-intent" }), { kind: "operator" }, deps))
+      .toMatchObject({ status: 409, body: { code: "stuck_intent_mismatch" } });
+    expect(await closeStuckSeatIntent(body({ reason: " " }), { kind: "operator" }, deps)).toMatchObject({ status: 400 });
+    untouched();
+    expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
+
+    // The project's own seat closes it, inside the automatic bound too.
+    const closed = await closeStuckSeatIntent(body(), { kind: "agent", conversationId: old.id }, deps);
+    expect(closed).toMatchObject({ status: 200, body: { ok: true, closed: true } });
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ state: "failed", error: reason });
+    expect(orchestratorSeatFor("proj-a")).toMatchObject({ pending: null, active: { conversationId: old.id } });
+    // The human reason is the error; the guarded retirement is recorded apart from it.
+    expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({ reason: "terminal_error",
+      seat: { seatEpoch: pendingEpoch, intent: { clientRequestId: key, error: reason, launchRetired: "stranded" } } });
+    // A replay of the same close answers the record it left.
+    expect(await closeStuckSeatIntent(body(), { kind: "operator" }, deps)).toMatchObject({ status: 200, body: { closed: true, replayed: true } });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a stuck-intent close is refused while the intent's launch is live, and Legatus may close an intent with no launch", async () => {
+  const { registry, reserve, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-live-close";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    reserve(key);
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      now: () => "2026-07-29T02:00:00.000Z",
+    });
+    const pendingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    const live = await closeStuckSeatIntent({ project: "proj-a", closeStuckIntent: { clientRequestId: key, seatEpoch: pendingEpoch, reason: "stuck" } },
+      { kind: "operator" }, deps);
+    expect(live).toMatchObject({ status: 409, body: { code: "stuck_intent_launch_live", blockedBy: { state: "launching", closable: false } } });
+    expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+    expect(failOrchestratorSeatIntent("proj-a", key, "fixture cleanup", AT)).not.toBeNull();
+
+    // Legatus: its own designation, then a delivery intent on proj-a that holds no launch.
+    const legatus = await executeLegatusSeatRequest({ cwd: sandbox, clientRequestId: "legatus-closer" }, () => true, dependencies({ resolveProject: undefined }).deps);
+    expect(legatus.status, JSON.stringify(legatus.body)).toBe(200);
+    const legatusConversation = String((legatus.body.seat as { conversationId: string }).conversationId);
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: "existing-stuck",
+      mode: "existing", engine: "claude", now: AT });
+    const existingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    const closed = await closeStuckSeatIntent({ project: "proj-a", closeStuckIntent: { clientRequestId: "existing-stuck", seatEpoch: existingEpoch,
+      reason: "Legatus closed a delivery that never landed." } }, { kind: "agent", conversationId: legatusConversation }, deps);
+    expect(closed).toMatchObject({ status: 200, body: { closed: true } });
+    expect(orchestratorSeatFor("proj-a").history.at(-1)).toMatchObject({ reason: "terminal_error",
+      seat: { intent: { clientRequestId: "existing-stuck", error: "Legatus closed a delivery that never landed." } } });
+    expect(orchestratorSeatFor("proj-a").history.at(-1)!.seat.intent.launchRetired).toBeUndefined();
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a launch still recording its membership is never retired by a read or a close, and that same launch finishes", async () => {
+  const { registry, automaticReplacement } = strandedSeatFixture();
+  const key = "rotation-admitting";
+  beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+    mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  const write = registry.accountMutationWrite.bind(registry);
+  const held = spyOn(registry, "accountMutationWrite").mockImplementation((async (...args: Parameters<typeof write>) => {
+    // Pause the fresh admission at its membership write.
+    if (args[0] === "spawn membership record") { reached.resolve(); await gate.promise; }
+    return write(...args);
+  }) as typeof write);
+  try {
+    const admission = registry.beginSpawnRequestAsync({ engine: "claude", cwd: sandbox, clientAttemptId: key, transport: "structured",
+      accountId: "account-b", explicitProject: "proj-a", role: "orchestrator", launchProfile: { title: "Seat successor", model: "opus" } });
+    await reached.promise;
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ state: "starting", membershipAdmitted: false });
+    // Long past every read grace: only the live admission keeps the intent.
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireUnconsumedLaunch: productionSeatCommandDependencies.retireUnconsumedLaunch,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      now: () => "2026-07-29T00:05:00.000Z",
+    });
+    expect(deps.launchSettlement({ launchId: null, clientRequestId: key })).toEqual({ kind: "unknown", admitting: true });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+    const pendingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    expect(await closeStuckSeatIntent({ project: "proj-a", closeStuckIntent: { clientRequestId: key, seatEpoch: pendingEpoch, reason: "stuck" } },
+      { kind: "operator" }, deps)).toMatchObject({ status: 409, body: { code: "stuck_intent_launch_live",
+      blockedBy: { state: "launching", closable: false } } });
+    // The compare-and-set itself refuses a live admission.
+    expect(registry.retireUnconsumedSpawn(key, "stuck", { fenceLiveAdmission: true })).toBe(false);
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ state: "starting", error: null });
+
+    gate.resolve();
+    expect((await admission).kind).toBe("created");
+    expect(registry.spawnReceiptForClientAttempt(key)).toMatchObject({ state: "starting", membershipAdmitted: true, error: null });
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+    expect(orchestratorSeatFor("proj-a").history.some(entry => entry.seat.intent.clientRequestId === key)).toBe(false);
+  } finally {
+    gate.resolve();
+    held.mockRestore();
+    setAgentRegistryForTests(null);
+    registry.close();
+  }
+});
+
+test("unreadable launch state refuses a close with 409 and still names the refusal of a rotation", async () => {
+  const { registry, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-unreadable";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    strand(key);
+    const { deps } = dependencies({
+      launchSettlement: () => { throw new Error("registry read failed"); },
+      now: () => "2026-07-29T00:01:00.000Z",
+    });
+    const pendingEpoch = orchestratorSeatFor("proj-a").pending!.seatEpoch;
+    expect(await closeStuckSeatIntent({ project: "proj-a", closeStuckIntent: { clientRequestId: key, seatEpoch: pendingEpoch, reason: "stuck" } },
+      { kind: "operator" }, deps)).toMatchObject({ status: 409, body: { ok: false, code: "stuck_intent_launch_live", retryable: true } });
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+    expect(registry.spawnReceiptForClientAttempt(key)?.state).toBe("starting");
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a stranded launch a replay claimed and then failed is recorded as tried, never as never dispatched", async () => {
+  const { registry, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-claimed-then-failed";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    const stranded = strand(key);
+    // A same-key replay wins custody; the guarded retirement then refuses.
+    expect(registry.claimStartingStructuredSpawn(stranded.launchId).claimed).toBe(true);
+    expect(await productionSeatCommandDependencies.retireStrandedLaunch!(key, SEAT_LAUNCH_STRANDED_REASON)).toBe(false);
+    expect(registry.failSpawn(stranded.launchId, "structured spawn failed: host exited")).toBe(true);
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      now: () => "2026-07-29T00:05:00.000Z",
+    });
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    const entry = orchestratorSeatFor("proj-a").history.find(row => row.seat.intent.clientRequestId === key);
+    expect(entry).toMatchObject({ reason: "terminal_error", seat: { intent: { error: "structured spawn failed: host exited" } } });
+    expect(entry!.seat.intent.launchRetired).toBeUndefined();
+    expect(seatLaunchNeverDispatched(entry!.seat.intent)).toBe(false);
+    // A person's close text that happens to match the automatic reason proves nothing either.
+    const closedByPerson = { ...entry!.seat.intent, error: SEAT_LAUNCH_STRANDED_REASON };
+    expect(seatLaunchNeverDispatched(closedByPerson)).toBe(false);
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("the seat read still shows a stranded intent at one minute, and the panel offers to close it then", async () => {
+  const { registry, strand, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-panel-window";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    strand(key);
+    const now = "2026-07-29T00:01:00.000Z";
+    const { deps } = dependencies({
+      launchSettlement: productionSeatCommandDependencies.launchSettlement,
+      retireStrandedLaunch: productionSeatCommandDependencies.retireStrandedLaunch,
+      retireUnconsumedLaunch: productionSeatCommandDependencies.retireUnconsumedLaunch,
+      now: () => now,
+    });
+    // What the seat route does before it answers: reconcile, then read the slots and the blocker.
+    await reconcileOrchestratorSeatLaunch("proj-a", deps);
+    const { active, pending } = orchestratorSeatFor("proj-a");
+    expect(pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+    const pendingBlocker = seatTransitionBlocker(pending!, deps);
+    expect(pendingBlocker).toMatchObject({ state: "stranded", closable: true, clearsAt: "2026-07-29T00:02:00.000Z" });
+    const read = parseSeatStatus(JSON.parse(JSON.stringify({ seat: active, pending, pendingBlocker, exists: true })));
+    expect(stuckSeatIntent(read, Date.parse(now))).toMatchObject({ clientRequestId: key, state: "stranded", seatEpoch: pending!.seatEpoch });
+    expect(stuckSeatIntent(read, Date.parse("2026-07-29T00:00:10.000Z"))).toBeNull();
+  } finally { setAgentRegistryForTests(null); registry.close(); }
+});
+
+test("a rotation key that already names another project's seat change is refused, so a recovered repeat rotates nothing else", async () => {
+  const { registry, automaticReplacement } = strandedSeatFixture();
+  try {
+    const key = "rotation-pinned-key";
+    beginOrchestratorSeatIntent({ project: "proj-a", mandate: "Coordinate the board.", clientRequestId: key,
+      mode: "spawn", engine: "claude", automaticReplacement, now: AT });
+    const { deps, recorded } = dependencies({ now: () => "2026-07-29T00:01:00.000Z" });
+    const elsewhere = await executeOrchestratorRotation({ project: "proj-b", cwd: sandbox, engine: "claude", clientRequestId: key }, deps);
+    expect(elsewhere).toMatchObject({ status: 409, body: { code: "idempotency_conflict", admission: "refused" } });
+    expect(recorded.spawns).toEqual([]);
+    expect(orchestratorSeatFor("proj-b")).toMatchObject({ active: null, pending: null });
+    expect(orchestratorSeatFor("proj-a").pending?.intent).toMatchObject({ clientRequestId: key, error: null });
+  } finally { setAgentRegistryForTests(null); registry.close(); }
 });

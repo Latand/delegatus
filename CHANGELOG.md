@@ -8,6 +8,727 @@ compatibility raises the major version.
 
 ## [Unreleased]
 
+### Added
+- **Claude Code 2.1.358 is supported.** It takes your messages in the middle of
+  a turn, like 2.1.354.
+
+### Fixed
+- **You answer Codex's approval requests again on 0.180.0.** For a launch that
+  allows sub-agents, works in `workspace-write` and asks on request, Codex
+  0.180.0 lets its own automatic reviewer answer. Delegatus now names you as
+  the reviewer, unless the account's Codex config names another one. A
+  project's own Codex config no longer changes who answers.
+- **A person's message shows who wrote it and when again.** The name and the
+  time stand above every message, on the desktop and the phone, and a picture
+  sent without words has them too ([#5565]).
+
+## [2.9.0] — 2026-12-25
+
+### Added
+- **Codex CLI 0.180.0 is supported.** The supported versions are 0.178.0,
+  0.179.0 and 0.180.0, and Delegatus installs 0.180.0. Versions 0.175.0 and
+  0.177.1 left the supported list ([#5428], [#5533]).
+- **Agents draw charts and diagrams in their answers.** A line, bar, area or
+  scatter chart, a flowchart, sequence or state diagram, a sortable table, a
+  timeline, key figures or a side-by-side comparison appears in its place in
+  the conversation, on the desktop and the phone. Agents that answer through
+  the external relay do not have them yet ([#5430]).
+- **Claude Opus 5.6 and Sonnet 5.6 are in the model lists,** and a new Claude
+  agent is offered Opus 5.6 first. The 5.5 models leave the lists, and
+  selections you saved keep working. Spend estimates know the prices of the new
+  models ([#5403], [#5437]).
+- **An order you give in chat holds for the next orchestrator too.** The
+  orchestrator records it with your exact words, for one task, the project or
+  the whole machine, and until the task ends, a date or your next word. Every
+  new orchestrator starts with the orders in force. Its panel lists them, and
+  you can strike one out ([#5424]).
+- **A project can have its own roles table.** With a project open, **Applies to
+  → This project** sets the engine, model and effort of a role for that project
+  alone, until a date if you want one. A planned stage that names nothing
+  itself follows the table when it starts ([#5504]).
+- **The weekly limits chart shows where your pace leads.** It marks the
+  five-hour windows of the week and continues the line to the day the limit
+  runs out, or to what will be left at the reset. After the update, earlier
+  days can show as hatched until eight days have passed ([#5443]).
+- **A pull request shows the pictures its visual check approved,** in one
+  Screenshots section. In a public repository only pictures proven to come from
+  test data appear, and the section says how many were left out ([#5358]).
+- **A project's orchestrator can write to Legatus by name,** and gets a receipt
+  for the message ([#5468]).
+
+### Changed
+- **Conversations are drawn anew, the same for Claude and Codex.** Messages,
+  answers, readable thoughts and calls stand on one timeline, live and after a
+  reload, on the desktop and the phone. The calls in progress are shown in full
+  and fold into one line when something follows them. A failed call, a started
+  agent and a message to an agent keep their own lines ([#5430]).
+- **There is one message field everywhere.** Waiting pictures are numbered and
+  shown whole, and a grip on the phone changes the field's height. An
+  unconfirmed or refused message says so under its own words, with **Send
+  again**, **Discard** and **Copy** ([#5430]).
+- **Claude work stays on its account.** At a usage limit or a failed sign-in,
+  Delegatus no longer moves a running Claude stage, agent or orchestrator to
+  another account. It asks you in a form: wait, sign in again, or move to an
+  account you name. The switch for automatic Claude switching is gone. Codex
+  work still moves by itself ([#5232]).
+- **Your messages go ahead of messages from other agents,** and the queue is
+  read as soon as the agent's turn ends ([#5440]).
+- **The phone's board opens on less data.** It loads open tasks, recent results
+  and work that still needs attention, and reads a card's full record when you
+  open it. Older finished tasks stay in the Tasks list ([#4692]).
+- **A large board arrives sooner on a busy server.** It is compressed once for
+  every reader. With a synthetic board of 3,650 tasks and a busy server the
+  owner's board arrived in 0.21 seconds, down from 5.0 ([#5528]).
+- **After a restart the first board you open is already built** ([#5529]).
+- **An agent that wants to show you something raises a notice** and never moves
+  your view ([#5440]).
+- **The Projects sheet on the phone gives the list the room.** The system block
+  is one line, and a tap opens its readings ([#5410]).
+- **Choosing a group for an orchestrator's reports saves at once** ([#5291]).
+- **Legatus has a clearer helmet at small sizes,** and its autonomy panel says
+  that it answers with the recommended options at the deadline unless you
+  answer first ([#5377], [#5505]).
+
+### Fixed
+- **After an update the server is ready sooner when it holds many old failed
+  deliveries.** Failures older than a day are checked again after the server is
+  ready, in small portions ([#5567]).
+- **A message is no longer called undelivered too early.** This covers an agent
+  that is being resumed, a long turn, and a message Claude read in the middle
+  of a turn. When a message cannot be sent, it ends as failed with a reason,
+  and says whether sending it again is safe ([#5263], [#5432], [#5440],
+  [#5512]).
+- **One slow write no longer blocks agent messages until a restart.** Only the
+  calls in progress are refused, and the next one goes through ([#5437]).
+- **Claude Code 2.1.354 takes messages during a turn.** On a version that is
+  not verified for this, a message waits for the turn to end ([#5459]).
+- **Messages reach an orchestrator after a service restart** even when it was
+  only waiting for background work ([#5439]).
+- **Launches survive a busy machine.** A Claude agent no longer ends before its
+  first turn because the Delegatus tools answered slowly, and a short wait for
+  the database no longer fails a launch ([#5342], [#5412]).
+- **Agents start in a folder whose `git init` never finished,** and an agent
+  can create a repository itself. Any other broken `.git` is left untouched,
+  and the refusal shows the command that sets it aside ([#5535]).
+- **A conversation resumes at once when only leftover background processes hold
+  it** ([#5523]).
+- **A runaway agent is held back on Linux with systemd.** Where agents run in
+  their own systemd scopes, each has by default a limit of 1,024 tasks, which
+  counts processes and threads, and a CPU ceiling. What it leaves running is
+  stopped once it has ended. Both limits can be changed or turned off. They do
+  not apply in a container; set limits in the container runtime there
+  ([#5246]).
+- **Pipeline stages continue after a restart cut them.** A stage whose
+  background task died is resumed, a report it already filed counts, and a
+  stopped stage takes your message or decision ([#4529], [#5225], [#5282],
+  [#5525]).
+- **Orchestrators keep waking up.** One close to its limit is woken for as long
+  as its account answers, and a real stop is reported once. After a long outage
+  the backlog no longer holds the wake back. Automatic replacement leaves out
+  accounts you excluded ([#5345], [#5415], [#5496]).
+- **A message to an agent keeps the agent on its account** while that account
+  is allowed and has room ([#5446]).
+- **Codex Cloud and Claude Cloud stages finish more often.** A long remote turn
+  is followed to its end, failed reads are tried again, and a result stays when
+  another reply follows it. An unreadable Codex Cloud environment no longer
+  stops the search for a usable one ([#5293], [#5335], [#5340], [#5438],
+  [#5499]).
+- **A Codex Cloud environment that Delegatus created counts as ready only after
+  its setup was approved.** For an environment you selected, or an existing one
+  that Delegatus adopted, it checks the setup script and Codex Cloud's own
+  ready flag, which does not prove that the setup ran ([#5362]).
+- **Partial work of a failed Cloud stage can be continued.** Commit it in the
+  pipeline's checkout, then have the project's orchestrator publish that commit
+  and, once it is published, retry the stage. The new attempt starts from the
+  commit. The failed result stays failed, and the commit does not count as
+  accepted or reviewed ([#5390]).
+- **The merge queue moves on.** A pull request with a red check, or a closed
+  one, gives up its place in the queue ([#5451]).
+- **A conversation search answers while new conversations keep starting.** If
+  time runs out, it returns what it found and says the list is partial
+  ([#5463]).
+- **The learned rules window opens in small parts** and answers while the
+  server is busy or rules keep changing ([#5502], [#5506], [#5547]).
+- **Automatic cleanup finishes its passes.** It goes on where it stopped,
+  removes old releases and finished checkouts that it used to skip, and tells
+  the orchestrator when a pass is stuck ([#5389], [#5445], [#5475]).
+- **The server does less work when nothing changes.** Paused pipelines are
+  checked less often, and an unchanged board is rebuilt less often ([#5334],
+  [#5511]).
+- **The macOS and Linux apps recognise a slow server as running** and no longer
+  show it as stopped ([#5450], [#5455]).
+- **Legatus wakes list only the forms that still wait,** and it can read back a
+  form it published ([#5454], [#5461]).
+- **Telegram.** A report whose Telegram copy failed because the server was busy
+  can be sent again without a duplicate, and the bot's history records a sent
+  video as a video ([#5444], [#5480]).
+- **Relay.** The agent decides whether a message is meant for it and which
+  project gets the owner's request, and it sees service events and the reason
+  an action failed. Relay settings show project names, and a long value ends
+  with an ellipsis ([#5350], [#5406]).
+- **Interface.** The folder picker on the phone stays above the system block,
+  the spend details no longer cover the column's button, and dark panels on a
+  light page have dark surfaces and borders ([#5371], [#5378], [#5404]).
+
+### Maintainer notes
+- **Publication.** A publication waits for a busy role memory and tries again,
+  a superseded one no longer counts as a failed check, `git commit -a` passes
+  the pre-commit hook, and a merger stage can publish the batch it built
+  ([#5283], [#5381], [#5414], [#5470], [#5479], [#5524]).
+- **Deployments.** Finished lanes no longer count as work a deployment must
+  protect, and the handoff is confirmed as soon as the interrupted agents are
+  known ([#5384], [#5409]).
+- **Installed updaters.** CI checks the production build with the updater of the
+  latest release, so a build that an installed Delegatus would refuse fails
+  there first ([#5561]).
+- **Test machine and checkouts.** Stages share one checkout for comparison, and
+  queue time is estimated from the machine's measured pace ([#5447], [#5464],
+  [#5467]).
+- **Project site.** The site opens with a narrated film in English and
+  Ukrainian, and its download buttons lead to the newest release ([#4722],
+  [#5532]).
+
+## [2.8.0] — 2026-12-21
+
+### Added
+- **Legatus has its own screen.** A sidebar and phone entry opens Legatus, and
+  "Needs you" from any board opens its column with the waiting forms of every
+  project you can reach. The owner starts it there. Its orchestrator cards put
+  seats with an active tick first, and the phone shows all of those. The header
+  carries the tick, engine and workers, with CPU and RAM meters. The autonomy
+  panel shows whether Legatus is running and can answer. In "Answered for
+  you" the owner can see what Legatus chose and why, mark a decision as
+  theirs or ask to change it. Legatus wears a crimson legate's helmet
+  ([#4690], [#4719], [#4726], [#4780], #5171, #5321).
+- **A decision form can carry an answer deadline.** The Legatus seat sets one,
+  from 5 minutes to 7 days ahead, on a form it can settle from the recommended
+  answers. When it expires with the "Legatus answers forms" switch on, those
+  answers are taken in Legatus's name, and an answer you save first stands.
+  Desktop and phone show the time left. You can add 30 minutes, cancel
+  the timer or restore it. A form only you can answer says so
+  ([#4689], #5321).
+- **Answer a stopped stage from its card.** The open card, the Stages pane
+  and the phone task screen let you answer the stage's question even when
+  the project's orchestrator is down (#5197).
+- **An issue report can come with a fix.** The form offers to publish the
+  report and ask for a fix by pull request, or to have the defect
+  fixed locally without publishing it (#5138).
+- **Legatus can approve clean issue reports for the Delegatus repository.** It
+  requires both the issue-report policy and the installation-wide Legatus
+  switch to be on. The policy is set through the API; settings have no switch
+  for it yet. A report the privacy hints flag stays with you
+  ([#4739], [#4852]).
+- **Legatus watches the machine's capacity.** While Legatus is on, a Linux
+  install samples CPU, memory, pressure and temperature every five minutes and
+  tells Legatus about a critical state. Worker limits stay where you set them
+  ([#4743], [#4807]).
+- **The orchestrator and Legatus move to another account before a limit.** At
+  95% of a weekly or session window the seat is replaced through the usual
+  handoff once its turn ends, even with context rotation off. When no allowed
+  account has room, the project card or the Legatus report says why it waits
+  ([#4930]).
+- **A seat that stopped responding shows an alert on its board.** Project
+  boards and the Overview offer to replace it and to list the messages that
+  have no delivery confirmation. Nothing is sent again ([#4822]).
+- **The setup guide shows how the orchestrator and Legatus work,** slide by
+  slide. Roles is a numbered step: a compact table whose defaults follow the
+  accounts you signed in ([#4669], [#4746]).
+- **OpenCode sessions appear in Delegatus, read-only.** They are read from
+  OpenCode's local store and grouped under their project. A session whose
+  folder now holds a different repository is withheld ([#4875]).
+- **Let an agent finish a failed update.** On managed and checkout installs the
+  Update panel offers it beside the reason an update failed. A deployer receives
+  that failure and a target revision: on a managed install, the newest verified
+  revision when one newer than the installed revision exists. Otherwise it gets
+  the failed target with no permission to deploy it, and is told to investigate
+  read-only. Its
+  instructions tell it to ask you before every step that changes the running
+  Delegatus. Pressing again while it works opens it ([#4855]).
+- **A deployment reports what became of interrupted agents.** Delegatus watches
+  them for up to five minutes, and the deployment receipt counts those
+  recovered, still owed work and given up. The requesting seat's tick announces
+  the settled deployment; only when something needs a decision does that notice
+  add how many are still owed or given up ([#4749]).
+- **Projects that share a name say where each one lives.** When their project
+  roots are available, the project rail and the phone's project list add a
+  second line with the part of the path that tells them apart ([#4918]).
+- **Relay: videos, project choice and local time.** With a relay service that
+  supports it, agents receive video originals of up to 2 GiB. A private-message
+  task with an unclear project can offer project buttons when the relay peer
+  supports that choice. Without the negotiated choice capability, it asks,
+  "Which project should receive this task? Please resend the full request with
+  the project name." An owner's earlier request reaches the seat once the
+  project is named, and a target can carry a project of its own. Relay prompts
+  give the owner's time zone and local message times
+  ([#4657], [#4691], [#4720], [#4751], [#4927]).
+- **An owner's relay request continues on another account** when Codex refuses
+  it for quota before any action, if the project's pool has an account with room
+  ([#4837]).
+- **Learned memory profiles keep a private Git history.** In the memory
+  window you can create a profile on this machine, choose which rules to
+  leave out, record changes, read the history and save a copy to a file.
+  Sync with a private remote is available through the API. A public remote
+  is refused. `delegatus memory-profile format` prints the file layout
+  ([#4698], [#4713], #4900).
+- **Connect Claude to Delegatus over MCP.** With OAuth you can grant read-only
+  access, allow project actions such as creating tasks and answering forms,
+  or grant access to the full set of tools. The connector acts within the
+  permissions of the member who authorized it (#5178, #5191, #5233, #5343).
+- **Agents can follow an attached video.** GPT-6.3 Astra can watch it
+  directly. Other Codex models receive key frames and audio or a local
+  transcript. Claude receives the frames and transcript (#5139).
+- **Year in Delegatus** looks back at your busiest day, longest streak,
+  agent-hours, models and tokens from local activity (#5336).
+- **Hide an account you no longer use.** It leaves the pickers and waits
+  under Inactive with its project assignments intact. Show it again or
+  sign in to bring it back. The default account stays visible (#5224).
+- **Telegram group history is optional.** In Telegram settings you can
+  save messages a paired clone sees in a group you belong to, including
+  replies and topics. Each group starts with this off (#5140).
+- **Server health checks can send a one-line Telegram alert** to one
+  configured chat with a dedicated alert key (#5194).
+- **A project can let GitHub CI decide publication checks.** The setting starts
+  off and is set through the API. With it on, publication still checks privacy
+  and whitespace on your machine ([#4711]).
+- **Download the macOS and Debian or Ubuntu installers** from the project
+  site's install section, alongside the first-run instructions (#5175).
+- **GPT-6.3 Astra is selectable.** The supported Codex CLI versions are
+  0.175.0, 0.177.1 and 0.178.0. Claude Code support reaches 2.1.337
+  (#4968, #4977, #5139).
+
+### Changed
+- **Update skips a failed or unfinished build.** The Update button and
+  automatic updates each look back over the last eight commits on `main`
+  for the newest one that passes their checks. Automatic updates stay on
+  while they wait. Managed installs still require a verified revision
+  ahead of the installed one ([#4855], #5275).
+- **OpenAI dictation shows your words while you speak.** Speech before the
+  connection opens is kept, and you can edit the draft as text arrives.
+  After a dropped connection, the composer tells you how much audio is
+  missing from the text and whether it was saved. "Retry transcription"
+  uses the saved recording (#4969, #5290).
+- **One token badge covers every engine on a task.** Hover to see the
+  breakdown by model and what the same work would cost at API prices.
+  Token reports count Legatus separately (#4983, #5344).
+- **Seats can rotate by age.** With auto-rotation on, a conversation
+  rotates when idle after six hours by default. Set the age to zero to
+  disable this limit. Delegatus also learns when Claude compacts a seat's
+  history so it can rotate earlier next time (#5309).
+- **The visual critic compares matching screens** when the brief names a
+  design reference and checks for twelve recurring design problems (#4973).
+- **Lane pull requests open as drafts** until required checks pass.
+  A ready pull request stays ready. The merger can put compatible reviewed
+  changes through one full run together (#4966, #5105, #5131, #5174).
+- **Telegram bots and clones send MP4s as playable videos.** You can
+  allow a chat without giving an agent an alias. The report group picker
+  shows chat pictures (#5135, #5208, #5289).
+- **Relay requests can go straight to Legatus.** A verified owner's
+  explicit project choice stands. In a guest chat the agent sees the
+  message you replied to and recent messages. The external relay uses
+  the Codex Cloud account's default service tier (#4850, #4854, #5203,
+  #5288).
+- **Agents send Telegram files directly to allowlisted chats.** The owner
+  confirmation page is gone, including the remembered approval. Excel workbooks
+  with formulas and other calculated content go through regular inspection. A
+  detected credential normally blocks the send and tells the agent the
+  class and line. On the operator's explicit order, the operator or a
+  current seat can send a secret as a document to the paired owner's
+  private bot chat. The audit records who sent it and the
+  credential class without the secret ([#4753], [#4853], #5255).
+- **"Needs you" lists only forms that wait for an answer:** decision and
+  prototype rounds and secret requests. A stopped lane wakes its project's seat
+  and says so in grey on its card. The paid "Asks you" classifier, its switch
+  and its key settings are removed ([#4884]).
+- **A finished agent reads as done.** The red "agent inactive" banner and its
+  buttons are gone; sending a message brings the agent back ([#4679]).
+- **Under the default advance policy, a spent review budget allows one last
+  fix.** When that fix passes and the eligible lane completes, its head is
+  merged automatically once the required checks are green. Findings from
+  the exhausted review stay on the lane for a follow-up task. With
+  stop-after-fix, the lane waits in needs_review; with park, it reaches
+  needs_decision first ([#4701], [#4890]).
+- **Merge batches land on reviewed heads and green required checks.** The local
+  test gate is now optional ([#4479]).
+- **Skipping a stage can name the exact commit to accept,** and the next stage
+  starts only on the verified revision ([#4904]).
+- **Sign in with ChatGPT works without a client ID.** If your browser runs on
+  another machine, paste the address it lands on to finish ([#4724]).
+- **Delegatus keeps its CPU and disk priority** under custom service names and
+  over agents in Docker, and System warns when the settings are missing
+  ([#4709]).
+- **A deploy blocks on latency only for a confirmed, noticeable doubling.**
+  Smaller misses are recorded as notes ([#4723]).
+- **The orchestrator and Legatus cards can be dragged taller than the window,**
+  and arrow keys resize them ([#4740]).
+- **The compact disk meter fills by used space,** like memory ([#4705]).
+- **The relay service can tell a Delegatus status notice from an agent's
+  reply,** when it supports that marker ([#4825]).
+
+### Removed
+- **Fish Audio is no longer a read-aloud provider.** A saved choice falls
+  back to the default provider. The saved key stays in Settings → Keys
+  (#5219).
+
+### Fixed
+- **Message delivery.** The composer checks the original receipt before
+  offering a resend and clears the warning after confirmation or
+  acknowledgement. Queued pictures travel with their text, and messages
+  sent to a busy seat survive context compaction (#4976, #5101, #5154,
+  #5269, #5323).
+- **Seats pick up waiting work.** Urgent Legatus messages reach an idle
+  seat between ticks. A replacement inherits queued messages, long
+  handoff notes arrive in full, and a lane that stops on another question
+  wakes its seat again (#4752, #5116, #5165, #5201, #5238, #5329).
+- **Restarts and interruptions.** A web restart leaves a working seat and
+  its background commands running. Interrupt stops a long Claude turn,
+  and a restored state directory can recover interrupted work
+  (#5133, #5179, #5181, #5190).
+- **Boards and attachments.** Typing stays responsive during scans and
+  board updates resume after a shared worker drops its last snapshot.
+  Workspace members can open the whole album on a task and the files
+  and pictures in its conversation (#5166, #5170, #5182, #5184).
+- **Telegram replies stay with the form you replied to.** Questions and
+  report sections are spaced apart, and a misleading link label stays
+  plain text. A clone retries a rate-limited send (#5111, #5244, #5294,
+  #5328).
+- **Read-aloud continues after a temporary failure on one passage.**
+  Ambient call audio keeps playing when you lock an iPhone (#4978, #5097).
+- **Account limits still refresh with automatic switching off.** Generated
+  invitations, phone links and review links use the public address set
+  with `DELEGATUS_PUBLIC_ORIGIN` (#4921, #5198, #5230).
+- **Document previews explain the file type limit.** Evidence folders
+  allow image previews only. Opening a text report there now says
+  "This file type cannot be previewed". You can open the report from
+  the project checkout or stage scratch ([#5199], #5200).
+- **Pipeline cards show the next configured engine after an override.**
+  Auto-merge names missing checks, and a final fix accepted after the
+  review budget runs out reaches publication (#5147, #5113, #5305).
+- **A launch interrupted during setup can be retried.** A delivery
+  receipt protects a stage that already received its work. Due retries
+  get a turn even when new launches are waiting (#4353, #5239, #5284).
+- **Lessons from corrections keep their review credit** through duplicate
+  submissions and undo. Stages without a role also get instructions to
+  record corrections (#4677).
+- **Disk cleanup resumes interrupted passes** and reclaims expired stage
+  folders after a move. If a file scan hits its memory limit, the previous
+  catalog stays available (#5022, #5095, #5176, #5195, #5213).
+- **A failed update can reuse or rebuild its release directory.** When
+  checkout cannot proceed, the panel explains why. A rehearsal that could
+  not reach a verdict is marked for retry (#4972, #5145, #5275).
+- **Stuck and refused agents.** A Claude API request that stalls is reported,
+  and on Linux an explicit resume recovers it; a Codex turn that is sleeping on
+  purpose stays alive; a failed suspended stage can be retried; a resumed Claude
+  stage can still report after a restart; a stage the provider refused for good
+  releases its idle host ([#4694], [#4827], [#4876], [#4894], [#4939]).
+- **Launches and account readings.** Retrying a launch call returns the agent it
+  already started, a refused database write keeps the cleanup proof, a failed
+  probe no longer signs a Codex account out or drops its quota hold, and a first
+  activity read after a handoff answers with what is pending ([#4856], [#4887],
+  [#4888], [#4895]).
+- **Pipelines keep moving.** Lanes that start together provision; waiting for
+  CPU or a controller slot no longer fails or parks a passed stage; an
+  environment-only publication repair keeps the review; a prototype fix returns
+  to the visual critic; stage integration waits for ruleset checks; temporary
+  dependency folders stay out of commits; an ended attempt can no longer commit
+  ([#4676], [#4708], [#4711], [#4715], [#4732], [#4781], [#4820], [#4859],
+  [#4863]).
+- **Delivery and issues.** Auto-merge now works in a private repository on the
+  GitHub Free plan once the target branch declares its required checks in
+  `.delegatus/required-checks.json` and they pass on the reviewed pull request.
+  An issue stays open when a successor lane delivers only part of it ([#4662],
+  [#4886]).
+- **Board and seat tools.** Archived lanes answer to their id without false
+  unmerged-work reminders, `list_pipelines` and `list_tasks` return the asking
+  project's rows with working pages, a long `update_task` append is stored once,
+  and a Turbo window stays tied to the autonomy period that authorized it
+  ([#4870], [#4874], [#4877], [#4878], [#4880]).
+- **Deployments.** The handoff waits for the successor's claims and counts only
+  work still owed, a short commit prefix is accepted, a bootstrapped runtime
+  host loads the current service settings, and a refused rehearsal names the
+  condition that failed ([#4693], [#4696], [#4700], [#4764], [#4860]).
+- **Stage scratch is reclaimed,** including expired folders that timed out on an
+  earlier pass ([#4703], [#4873]).
+- **Legatus.** It can open every form it may answer, its wakes carry the
+  questions, an oversized form keeps its reference, a cited rule is followed
+  through rewrites, and its prompt no longer asks for a worker verdict
+  ([#4737], [#4738], [#4750], [#4829]).
+- **Telegram and relay replies.** Owner replies to forms and reports reach the
+  relay; an answer holds the reply without the agent's progress notes; service
+  notices stay out of groups; a clarification and the messages you point at are
+  passed on; mentions and links render; a decision form arrives as plain text
+  when your paired relay bot clone can send text and lacks rich sending
+  ([#4670], [#4733], [#4819], [#4865], [#4879], [#4929]).
+- **Ordinary and large Excel workbooks pass Telegram inspection** ([#4817],
+  [#4832]).
+- **Learned rules you accepted through a form survive curation,** and the memory
+  panel no longer repeats its reads ([#4695], [#4907]).
+- **Interface.** Attached pictures stay visible on the phone and readable after
+  sending; the phone's "Needs you" sheet scrolls over its cards; agent mapping no
+  longer reports "not connected" while accounts load and opens inside Settings;
+  a refused secret destination names the allowed folders ([#4668], [#4729],
+  [#4754], [#4782]).
+- **The macOS app can use the microphone** for dictation ([#4805]).
+
+### Security
+- **An automated Telegram Business reply cannot start work as the owner.**
+  Messages from linked seats name their source installation and carry no
+  local Legatus approval (#5162, #5332).
+- **Relay owner answers with a truncated or unmasked credential are refused**
+  ([#4866], #5150).
+- **Team members see Legatus history, search results and form media only for
+  projects they can open** ([#4829], [#4845]).
+
+### Maintainer notes
+- **Dedicated runners** can take publication checks, builds and recorded runs.
+  Queue time is credited to the check budget (#5156, #5185, #5188, #5192).
+- **Publication and CI.** Pre-push runs at most four test runners and reuses its
+  plan across CPU admission; the publisher is ready for privacy-scan admission;
+  squash attribution is verified against the merged PR; tracker audit installs
+  and release tarball downloads retry; README pictures are bound to one capture
+  run; the macOS disk image gets an explicit size; deployment performance cases
+  run on the pull requests that affect them ([#4687], [#4742], [#4758],
+  [#4765], [#4776], [#4861], [#4885], [#4905], [#4909]).
+- **Tests and the project site.** Coverage for role-memory dispatch, pause and
+  resume, queue deadlines and replacing a gone orchestrator, and the site's
+  installation counts include history again ([#4790], [#4864], [#4868],
+  [#4901], [#4906]).
+- **Documentation and design notes.** The README explains how Delegatus works
+  through one example with diagrams. Design notes cover onboarding explainers,
+  memory profiles, a New agent window, one-command install and separate Docker
+  cgroups ([#4699], [#4706], [#4721], [#4730], [#4747], [#4836], [#4911]).
+
+## [2.7.0] — 2026-12-02
+
+### Added
+- **Legatus can answer seats' decision forms, behind one switch that starts
+  off.** Settings → Roles and the setup guide's Orchestrator step show "Legatus
+  answers forms". Only the owner changes it, and the server records who changed
+  it and when. While it is off, Legatus answers nothing; a project seat whose
+  own autonomy setting is active can still decide eligible forms through its own
+  decision path, which this switch leaves alone. While it is on, the
+  installation's Legatus seat answers eligible waiting forms with
+  `legatus_decide`, usually with the recommended option, after reading role
+  memory; an answer you give first stands. Forms tied to a native association,
+  secret requests, variant reviews and forms already settled stay with you.
+  Each Legatus answer is authored as Legatus, delivered through the usual seat
+  decision path and kept in a log of up to 2,000 entries read over 90 days.
+  Legatus has its own role preset and a service project, starts on request,
+  wakes every 30 minutes (at least 5) and on form and operator-launch events,
+  and a project seat's message reaches it at its next wake or as an urgent
+  queued delivery ([#4535], [#4688]).
+- **Claude Code, Codex and Antigravity install with a button.** On a Linux
+  install on x64 or arm64, the owner's setup rows offer Install. Claude Code and
+  Antigravity use the vendor's script: a bounded HTTPS download with every
+  redirect checked and the SHA-256 recorded, then the installer runs for at most
+  five minutes with its own process group and none of the Viewer's settings or
+  keys. A Viewer restart takes over a running script install. Codex installs a
+  pinned package and checks it with a compatibility probe; it records no script
+  hash, and a restart marks an interrupted Codex install failed, so press Try
+  again. The row shows the step and seconds with Cancel and Details, and a
+  failure shows its reason, Try again and the command. Team members,
+  containers, staging releases, macOS and Windows see the command to run
+  instead, and a Linux architecture other than x64 and arm64 shows that the
+  vendors publish no build, with neither a button nor a command ([#4645]).
+- **Windows and WSL 2 setups get further.** On native Windows the Claude Code
+  and Codex install prompts check for a WSL 2 distribution, run
+  `wsl --install` (or `wsl --install -d Ubuntu`) when it is missing, cover the
+  approval prompt, a reboot and first-run setup, then continue inside WSL 2. A
+  Viewer inside WSL 2 creates projects in Windows folders: the folder picker
+  lists the Windows drives, and a pasted `D:\projects\app` becomes its Linux
+  path. A pasted `\\wsl$\…` share converts only when it names the Viewer's own
+  distribution; another or an unidentified distribution stays as typed
+  ([#4610], [#4612]).
+- **Agents can ask for a secret without seeing it.** The project's seat and the
+  agents it launched call `request_secret`, and `read_secret_request` shows the
+  request's state; the seat reads its whole project. The request, its receipt
+  and the outcome message carry no value: the operator enters it in a Delegatus
+  card, and Delegatus writes it to the destination file under the operator's
+  identity. An agent of the project with access to that filesystem can read the
+  saved file, as the card says. Delegatus tries to notify the requesting agent
+  with one fixed message when the request is entered, declined or expired; when
+  that agent's stage has settled or it is unreachable, the project's current
+  seat gets the message instead. Delivery is recovered after an interruption and
+  ends after three failed attempts ([#4659]).
+- **Celestia clones are created through MCP, with portraits.** `relay_clones`
+  lists clones, creates the Telegram confirmation link, follows or cancels an
+  open request and sets or clears its portrait. It can generate candidate
+  portraits in the background and apply the chosen one. The clone card shows the
+  agent's request with the portrait, expiry, Telegram link and Cancel, then the
+  outcome ([#4648], [#4656]).
+- **Two installs link with one confirmation.** The accepting install's operator
+  opens `/links/authorize` and presses Link; both sides show the same
+  eight-character match code, and the connecting install collects its code with
+  a secret it kept. The Linked installs dialog picks the role from the address,
+  re-checks a stale address when it opens and shows a corrected Caddy and nginx
+  configuration beside a blocking proxy fault ([#4649]).
+- **Resources shows CPU load next to memory.** A CPU row after RAM reads "load
+  5.8 / 24" (the one-minute load average over cores), turns amber at 70% of
+  the cores and red at 100% (on ten cores, amber from a load of 7 and red from
+  10). A Windows host shows no row ([#4615]).
+- **Stopped lanes stay in view.** A lane stopped for more than 6 hours comes back
+  to its seat with its age and reason, then daily, plus a daily list of lanes
+  stopped over 24 hours; paused lanes are raised and labelled. The stopped age appears on the Gantt chart and in Needs you.
+  An agent's third and fourth due-date moves need a step, and a fifth is refused
+  unless the write finishes the task; the operator's own moves have no limit. Board maintenance, on by default, closes
+  lanes whose work is already on the base or that stood idle for 14 days, and
+  sends the rest to the seat as one list; branches and worktrees stay. It never
+  closes a lane the operator paused, a lane paused until an account-usage or
+  future-date resume condition, a lane waiting on a decision form, an automatic
+  retry, a running agent or an operator hold. A lane an agent paused with none
+  of these can be closed once its work is on the base or it has gone idle
+  ([#4642]).
+- **`DELEGATUS_ALLOWED_HOSTS` admits more Host names on a keyed Viewer.** Entries
+  are separated by commas, semicolons or spaces and must be literal names;
+  wildcards are ignored ([#4624]).
+- **The System panel shows the background work, and the disk cleaner has a
+  switch.** Settings → General turns the automatic disk cleaner off and on while
+  Delegatus runs (`LLV_CLEANER=off` still overrides it). The System panel lists
+  the disk cleanup worker, the file scanner, the account-migration check and
+  release cleanup with their CPU, memory and how each job last ended ([#4558]).
+
+### Changed
+- **Disk cleanup stays out of your way.** One sweep worker per install does
+  every filesystem walk, at low CPU and disk priority, under memory and time
+  caps. Under stable disk pressure, a cleanup pass that fails without removing
+  anything waits 1 h, 4 h, 16 h, then 24 h on successive failures. Worsening disk
+  pressure can end the wait early. A pass that cannot read the running processes
+  stops before walking anything ([#4558]).
+- **Eligible Telegram messages try the paired clone first.** Private chats use
+  the install's own clone, and a review goes out as ordered rich
+  messages of up to ten attachments each. The preview carries at most 50 frames,
+  however many the review holds, and links to the full review. A definite refusal
+  records its destination and reason before falling back to the receiving bot.
+  An uncertain send keeps its original key for recovery and does not fall back
+  ([#4644], [#4663]). A seat
+  sign-in notice goes only to the owner's private chat through the verified
+  clone, waits in a durable queue while the route is unverified and survives a
+  restart without a duplicate post ([#4660]).
+- **The Viewer keeps its CPU and disk priority over agent work across
+  restarts and upgrades.** On Linux with systemd, service setup, launcher
+  replacement and checkout switches install and verify the user drop-ins that
+  weight the Viewer 1000/1000 and the agent slice 20/20, and System shows the
+  kernel's readback ([#4647]).
+- **A seat's link to an address a solo install never linked waits for your
+  answer.** The form allows the link only when you pick Allow; Agent, Skip and
+  free text allow nothing, and "Do not link" is the recommended answer.
+  Addresses with a record behave as before. On a team install the owner always
+  answers the form, and the form recommends confirming ([#4650]).
+- **Delivery and controls read the central agent facts.** Send, steer, inject,
+  interrupt, answers, idle fences and native queue routing consume one set of
+  host facts, and native writes recheck ownership, turn and request identity at
+  the moment of the write ([#4205]).
+- **Compact System groups disk warnings by filesystem.** Volumes that share a
+  device ID collapse into one row. As an approximate fallback, volumes with
+  different device IDs that report the same total capacity and free space within
+  a tolerance (the larger of 1 GiB and 0.5% of the capacity) also share a row, so
+  two separate disks that look alike can be merged. Each row shows the lowest
+  free space and the highest severity of its volumes ([#4680]).
+- **Reviewers and fix rounds block on latency only at twice the base or more, or
+  when users would feel it.** Smaller misses are noted in the pull request. The
+  fix-round guidance, the deployer role and the pipeline spec description carry
+  the same rule ([#4632]).
+- **Stages share the machine's package caches.** Full-access stages keep the
+  Bun, uv and Go module caches in use instead of filling their own scratch, and
+  when an attempt releases its scratch root, the accounting queues a new
+  measurement for a later sweep, and an incomplete sweep can defer the full
+  reading again ([#4566]).
+
+### Fixed
+- **Team members' images reach the agent.** Uploads from the composer and the
+  task form are open to project members, and the text no longer goes out
+  without a picture that failed to upload. A shared project chat limited the whole
+  JSON request, pictures included, to 16 KiB, so an inline image of about 13 KiB
+  already exceeded it. The request envelope is now 80 MiB, and each image keeps
+  its own size and type limits; each conversation and project is authorized
+  before dispatch. A failed attachment
+  keeps the draft, shows its error in English and Ukrainian and blocks sending
+  ([#4638], [#4682]).
+- **A packaged install verifies its agents' Viewer capability again.** The
+  bundled MCP task worker runs from the built bundle outside a checkout, so
+  launches no longer fail with `caller-identification` ([#4623]).
+- **Structured host recovery survives a reboot that renumbers the state disk.**
+  The interruption markers leave the device number out, so a WSL 2 restart no
+  longer refuses them forever and messages leave "Still can't tell whether this
+  message was sent" ([#4622]).
+- **Large linked boards sync again.** A busy receiver answers `503 busy` and a
+  changed sharing list answers `409 sharing-changed`; the sender retries after
+  0.25, 1 and 3 seconds. A refused page names the failed limit in the
+  `x-delegatus-limit` header and the link row shows it ([#4649]).
+- **Voice calls ride out short drops.** Failed polls retry at a capped backoff
+  while the media stays healthy: 20 seconds of failed polls keep one provider
+  session and continuous audio with no cut. A media (ICE) interruption of about
+  3 seconds keeps the provider session, with one interrupt and one resume line;
+  one past five seconds replaces the call automatically with the playback
+  position kept ([#4655]).
+- **Relay owner handoffs and answers.** An owner's explicit request to pass
+  work on reaches the project seat ([#4617]), and on the verified reply paths owner answers carry only the
+  user-facing reply, with commentary dropped ([#4607]). A native first turn whose
+  send was uncertain and whose transcript echo was confirmed can still pick an
+  earlier assistant message as the answer; that case is follow-up work.
+- **Auto-merge counts a passed terminal review that has no fail edge**
+  ([#4654]).
+- **The deployment check follows a renamed GitHub repository.** Artifact
+  evidence follows up to three redirects on `api.github.com` within one
+  15-second deadline ([#4685]).
+- **The release watcher recognises a merged release PR whose title has a
+  suffix** and settles a preparation once a published tag covers its cut
+  ([#4658]).
+- **The orchestrator panel finds its seat transcript outside the board window,**
+  on desktop and phone ([#4371]).
+- **Sweep helpers honour their deadlines.** The deadline sent to a helper was
+  read on the helper's own clock, which under Bun starts at zero, so on a
+  long-running Viewer a helper believed it had hours and was ended mid-walk
+  ([#4558]).
+- **Finished stage scratch is cleared beside large open checkouts.** The proof
+  that no open checkout links into a scratch folder resolves each shared link
+  target once, so it finishes within a folder's time window ([#4558]).
+- **The spend popover opens without hanging a busy board.** Placement reads only
+  visible subtrees, runs in short slices after the opening, and an open popover
+  no longer closes when the column widens under the pointer ([#4631]).
+- **Board and phone layout.** Narrow shelf columns keep lane titles, state words
+  and counts readable ([#4613]); a phone card's Undo takes its own row
+  ([#4666]); a one-line option in a decision form sits in the middle of its row
+  ([#4608]).
+
+### Security
+- **A seat's link to an address a solo install never linked needs the
+  operator's Allow** before anything is claimed or shared. On a team install the
+  owner answers every such form ([#4650]).
+- **On guarded writes, an Origin that a request supplies must match its extra
+  Host name.** The check runs on API writes through the proxy and directly on the
+  streaming and composer-upload routes, memory search open, the memory hook and
+  v1 peer pairing. Ordinary reads are not checked, and requests without an
+  Origin stay available to non-browser clients ([#4624]).
+- **Unsent team member uploads stay with their uploader.** An image still in a
+  composer can be read or attached only by whoever uploaded it. Once a task of a
+  project holds the image, any member with access to that project can read it
+  and attach it to their own task. A streamed upload must come from the sender
+  ([#4638]).
+- **Dependencies.** `ws` moves to 8.23.0. The Sigstore provenance libraries are
+  pinned to `@sigstore/bundle` 4.0.0, `@sigstore/tuf` 4.0.2 and `@sigstore/verify`
+  3.1.1. These pins remove `tar` and preserve the production cut's Node support.
+  The package dependency graph resolves `cross-spawn` 7.1.2 without an override.
+
+### Maintainer notes
+- **Synthetic candidate performance.** CI measures each release artifact once
+  with the synthetic scenario and publishes evidence bound to the commit and
+  tree; managed installs verify that evidence and rehearse their own state,
+  readiness, rollback and live-work handoff locally (#4286, [#4653]).
+- **Publication and CI.** The touched-test comparison matches base failures by
+  test name, retries incomplete files and counts repeated parameterized
+  identities ([#4606], [#4621]). Test fixes: the macOS newcomer rehearsal
+  ([#4620]), the deployment list RPC sequence ([#4661]), tests that no longer
+  reach loopback ports they never opened ([#4652]), test order for answer sizes
+  and workspace access ([#4639]), the controller restart test's detached pushes
+  ([#4633]), the Claude reducer deadline ([#4686]) and the memory open route's
+  Host header ([#4646]).
+- **Design and investigation notes.** Portable, versioned memory profiles
+  ([#4684]); keeping the tab's main thread free on large boards ([#4651]); live
+  charts, diagrams and tables in the conversation feed ([#4641]) and interactive
+  UI in chat ([#4640]); urgent and non-urgent tasks ([#4637]); the seat change
+  feed ([#4629]); voice starting work in other projects ([#4611]); Telegram entry
+  for linked team members ([#4614]).
+
 ## [2.6.0] — 2026-11-30
 
 The `v2.5.0` tag already contains twenty-seven of the pull requests listed
@@ -6213,7 +6934,10 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 - Implement→review flows with fresh headless reviewer rounds.
 - Remote access over Tailscale behind a token gate.
 
-[Unreleased]: https://github.com/Latand/delegatus/compare/0e536253bb6cc31580432503eca482e0f82c6ec7...HEAD
+[Unreleased]: https://github.com/Latand/delegatus/compare/v2.9.0...HEAD
+[2.9.0]: https://github.com/Latand/delegatus/compare/v2.8.0...v2.9.0
+[2.8.0]: https://github.com/Latand/delegatus/compare/1c1344776a599789fd90eb925adad361eafec4da...1f1cdc9733962c70fe2fbb4ee1dc111221e01728
+[2.7.0]: https://github.com/Latand/delegatus/compare/0e536253bb6cc31580432503eca482e0f82c6ec7...1c1344776a599789fd90eb925adad361eafec4da
 [2.6.0]: https://github.com/Latand/delegatus/compare/d77a75c2a94267f88d3438472559cf495e8ebd72...0e536253bb6cc31580432503eca482e0f82c6ec7
 [2.5.0]: https://github.com/Latand/delegatus/compare/9ca90b0e18a402d35cee267ae61e3b00b4b71fab...d77a75c2a94267f88d3438472559cf495e8ebd72
 [2.4.0]: https://github.com/Latand/delegatus/compare/49a4246d2d591c06796880bac4f8bec65453bac0...9ca90b0e18a402d35cee267ae61e3b00b4b71fab
@@ -7991,6 +8715,7 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#4553]: https://github.com/Latand/delegatus/pull/4553
 [#4555]: https://github.com/Latand/delegatus/pull/4555
 [#4556]: https://github.com/Latand/delegatus/pull/4556
+[#4558]: https://github.com/Latand/delegatus/pull/4558
 [#4557]: https://github.com/Latand/delegatus/pull/4557
 [#4563]: https://github.com/Latand/delegatus/pull/4563
 [#4564]: https://github.com/Latand/delegatus/pull/4564
@@ -8020,3 +8745,254 @@ Initial public release, packaged as `agent-log-viewer` with a `bunx` CLI.
 [#4603]: https://github.com/Latand/delegatus/pull/4603
 [#4604]: https://github.com/Latand/delegatus/pull/4604
 [#4605]: https://github.com/Latand/delegatus/pull/4605
+[#4205]: https://github.com/Latand/delegatus/pull/4205
+[#4371]: https://github.com/Latand/delegatus/pull/4371
+[#4535]: https://github.com/Latand/delegatus/pull/4535
+[#4566]: https://github.com/Latand/delegatus/pull/4566
+[#4606]: https://github.com/Latand/delegatus/pull/4606
+[#4607]: https://github.com/Latand/delegatus/pull/4607
+[#4608]: https://github.com/Latand/delegatus/pull/4608
+[#4610]: https://github.com/Latand/delegatus/pull/4610
+[#4611]: https://github.com/Latand/delegatus/pull/4611
+[#4612]: https://github.com/Latand/delegatus/pull/4612
+[#4613]: https://github.com/Latand/delegatus/pull/4613
+[#4614]: https://github.com/Latand/delegatus/pull/4614
+[#4615]: https://github.com/Latand/delegatus/pull/4615
+[#4617]: https://github.com/Latand/delegatus/pull/4617
+[#4620]: https://github.com/Latand/delegatus/pull/4620
+[#4621]: https://github.com/Latand/delegatus/pull/4621
+[#4622]: https://github.com/Latand/delegatus/pull/4622
+[#4623]: https://github.com/Latand/delegatus/pull/4623
+[#4624]: https://github.com/Latand/delegatus/pull/4624
+[#4629]: https://github.com/Latand/delegatus/pull/4629
+[#4631]: https://github.com/Latand/delegatus/pull/4631
+[#4632]: https://github.com/Latand/delegatus/pull/4632
+[#4633]: https://github.com/Latand/delegatus/pull/4633
+[#4637]: https://github.com/Latand/delegatus/pull/4637
+[#4638]: https://github.com/Latand/delegatus/pull/4638
+[#4639]: https://github.com/Latand/delegatus/pull/4639
+[#4640]: https://github.com/Latand/delegatus/pull/4640
+[#4641]: https://github.com/Latand/delegatus/pull/4641
+[#4642]: https://github.com/Latand/delegatus/pull/4642
+[#4644]: https://github.com/Latand/delegatus/pull/4644
+[#4645]: https://github.com/Latand/delegatus/pull/4645
+[#4646]: https://github.com/Latand/delegatus/pull/4646
+[#4647]: https://github.com/Latand/delegatus/pull/4647
+[#4648]: https://github.com/Latand/delegatus/pull/4648
+[#4649]: https://github.com/Latand/delegatus/pull/4649
+[#4650]: https://github.com/Latand/delegatus/pull/4650
+[#4651]: https://github.com/Latand/delegatus/pull/4651
+[#4652]: https://github.com/Latand/delegatus/pull/4652
+[#4653]: https://github.com/Latand/delegatus/pull/4653
+[#4654]: https://github.com/Latand/delegatus/pull/4654
+[#4655]: https://github.com/Latand/delegatus/pull/4655
+[#4656]: https://github.com/Latand/delegatus/pull/4656
+[#4658]: https://github.com/Latand/delegatus/pull/4658
+[#4659]: https://github.com/Latand/delegatus/pull/4659
+[#4660]: https://github.com/Latand/delegatus/pull/4660
+[#4661]: https://github.com/Latand/delegatus/pull/4661
+[#4663]: https://github.com/Latand/delegatus/pull/4663
+[#4666]: https://github.com/Latand/delegatus/pull/4666
+[#4680]: https://github.com/Latand/delegatus/pull/4680
+[#4682]: https://github.com/Latand/delegatus/pull/4682
+[#4684]: https://github.com/Latand/delegatus/pull/4684
+[#4685]: https://github.com/Latand/delegatus/pull/4685
+[#4686]: https://github.com/Latand/delegatus/pull/4686
+[#4688]: https://github.com/Latand/delegatus/pull/4688
+[#4479]: https://github.com/Latand/delegatus/pull/4479
+[#4657]: https://github.com/Latand/delegatus/pull/4657
+[#4662]: https://github.com/Latand/delegatus/pull/4662
+[#4668]: https://github.com/Latand/delegatus/pull/4668
+[#4669]: https://github.com/Latand/delegatus/pull/4669
+[#4670]: https://github.com/Latand/delegatus/pull/4670
+[#4676]: https://github.com/Latand/delegatus/pull/4676
+[#4679]: https://github.com/Latand/delegatus/pull/4679
+[#4687]: https://github.com/Latand/delegatus/pull/4687
+[#4689]: https://github.com/Latand/delegatus/pull/4689
+[#4690]: https://github.com/Latand/delegatus/pull/4690
+[#4691]: https://github.com/Latand/delegatus/pull/4691
+[#4693]: https://github.com/Latand/delegatus/pull/4693
+[#4694]: https://github.com/Latand/delegatus/pull/4694
+[#4695]: https://github.com/Latand/delegatus/pull/4695
+[#4696]: https://github.com/Latand/delegatus/pull/4696
+[#4698]: https://github.com/Latand/delegatus/pull/4698
+[#4699]: https://github.com/Latand/delegatus/pull/4699
+[#4700]: https://github.com/Latand/delegatus/pull/4700
+[#4701]: https://github.com/Latand/delegatus/pull/4701
+[#4703]: https://github.com/Latand/delegatus/pull/4703
+[#4705]: https://github.com/Latand/delegatus/pull/4705
+[#4706]: https://github.com/Latand/delegatus/pull/4706
+[#4708]: https://github.com/Latand/delegatus/pull/4708
+[#4709]: https://github.com/Latand/delegatus/pull/4709
+[#4711]: https://github.com/Latand/delegatus/pull/4711
+[#4713]: https://github.com/Latand/delegatus/pull/4713
+[#4715]: https://github.com/Latand/delegatus/pull/4715
+[#4719]: https://github.com/Latand/delegatus/pull/4719
+[#4720]: https://github.com/Latand/delegatus/pull/4720
+[#4721]: https://github.com/Latand/delegatus/pull/4721
+[#4723]: https://github.com/Latand/delegatus/pull/4723
+[#4724]: https://github.com/Latand/delegatus/pull/4724
+[#4725]: https://github.com/Latand/delegatus/pull/4725
+[#4726]: https://github.com/Latand/delegatus/pull/4726
+[#4729]: https://github.com/Latand/delegatus/pull/4729
+[#4730]: https://github.com/Latand/delegatus/pull/4730
+[#4732]: https://github.com/Latand/delegatus/pull/4732
+[#4733]: https://github.com/Latand/delegatus/pull/4733
+[#4737]: https://github.com/Latand/delegatus/pull/4737
+[#4738]: https://github.com/Latand/delegatus/pull/4738
+[#4739]: https://github.com/Latand/delegatus/pull/4739
+[#4740]: https://github.com/Latand/delegatus/pull/4740
+[#4742]: https://github.com/Latand/delegatus/pull/4742
+[#4743]: https://github.com/Latand/delegatus/pull/4743
+[#4746]: https://github.com/Latand/delegatus/pull/4746
+[#4747]: https://github.com/Latand/delegatus/pull/4747
+[#4749]: https://github.com/Latand/delegatus/pull/4749
+[#4750]: https://github.com/Latand/delegatus/pull/4750
+[#4751]: https://github.com/Latand/delegatus/pull/4751
+[#4753]: https://github.com/Latand/delegatus/pull/4753
+[#4754]: https://github.com/Latand/delegatus/pull/4754
+[#4758]: https://github.com/Latand/delegatus/pull/4758
+[#4764]: https://github.com/Latand/delegatus/pull/4764
+[#4765]: https://github.com/Latand/delegatus/pull/4765
+[#4776]: https://github.com/Latand/delegatus/pull/4776
+[#4780]: https://github.com/Latand/delegatus/pull/4780
+[#4781]: https://github.com/Latand/delegatus/pull/4781
+[#4782]: https://github.com/Latand/delegatus/pull/4782
+[#4790]: https://github.com/Latand/delegatus/pull/4790
+[#4805]: https://github.com/Latand/delegatus/pull/4805
+[#4807]: https://github.com/Latand/delegatus/pull/4807
+[#4817]: https://github.com/Latand/delegatus/pull/4817
+[#4819]: https://github.com/Latand/delegatus/pull/4819
+[#4820]: https://github.com/Latand/delegatus/pull/4820
+[#4822]: https://github.com/Latand/delegatus/pull/4822
+[#4825]: https://github.com/Latand/delegatus/pull/4825
+[#4827]: https://github.com/Latand/delegatus/pull/4827
+[#4829]: https://github.com/Latand/delegatus/pull/4829
+[#4832]: https://github.com/Latand/delegatus/pull/4832
+[#4836]: https://github.com/Latand/delegatus/pull/4836
+[#4837]: https://github.com/Latand/delegatus/pull/4837
+[#4845]: https://github.com/Latand/delegatus/pull/4845
+[#4852]: https://github.com/Latand/delegatus/pull/4852
+[#4853]: https://github.com/Latand/delegatus/pull/4853
+[#4855]: https://github.com/Latand/delegatus/pull/4855
+[#4856]: https://github.com/Latand/delegatus/pull/4856
+[#4859]: https://github.com/Latand/delegatus/pull/4859
+[#4860]: https://github.com/Latand/delegatus/pull/4860
+[#4861]: https://github.com/Latand/delegatus/pull/4861
+[#4863]: https://github.com/Latand/delegatus/pull/4863
+[#4864]: https://github.com/Latand/delegatus/pull/4864
+[#4865]: https://github.com/Latand/delegatus/pull/4865
+[#4866]: https://github.com/Latand/delegatus/pull/4866
+[#4868]: https://github.com/Latand/delegatus/pull/4868
+[#4870]: https://github.com/Latand/delegatus/pull/4870
+[#4872]: https://github.com/Latand/delegatus/pull/4872
+[#4873]: https://github.com/Latand/delegatus/pull/4873
+[#4874]: https://github.com/Latand/delegatus/pull/4874
+[#4875]: https://github.com/Latand/delegatus/pull/4875
+[#4876]: https://github.com/Latand/delegatus/pull/4876
+[#4877]: https://github.com/Latand/delegatus/pull/4877
+[#4878]: https://github.com/Latand/delegatus/pull/4878
+[#4879]: https://github.com/Latand/delegatus/pull/4879
+[#4880]: https://github.com/Latand/delegatus/pull/4880
+[#4884]: https://github.com/Latand/delegatus/pull/4884
+[#4885]: https://github.com/Latand/delegatus/pull/4885
+[#4886]: https://github.com/Latand/delegatus/pull/4886
+[#4887]: https://github.com/Latand/delegatus/pull/4887
+[#4888]: https://github.com/Latand/delegatus/pull/4888
+[#4890]: https://github.com/Latand/delegatus/pull/4890
+[#4894]: https://github.com/Latand/delegatus/pull/4894
+[#4895]: https://github.com/Latand/delegatus/pull/4895
+[#4901]: https://github.com/Latand/delegatus/pull/4901
+[#4904]: https://github.com/Latand/delegatus/pull/4904
+[#4905]: https://github.com/Latand/delegatus/pull/4905
+[#4906]: https://github.com/Latand/delegatus/pull/4906
+[#4907]: https://github.com/Latand/delegatus/pull/4907
+[#4909]: https://github.com/Latand/delegatus/pull/4909
+[#4911]: https://github.com/Latand/delegatus/pull/4911
+[#4918]: https://github.com/Latand/delegatus/pull/4918
+[#4927]: https://github.com/Latand/delegatus/pull/4927
+[#4929]: https://github.com/Latand/delegatus/pull/4929
+[#4930]: https://github.com/Latand/delegatus/pull/4930
+[#4939]: https://github.com/Latand/delegatus/pull/4939
+[#5199]: https://github.com/Latand/delegatus/issues/5199
+[#4529]: https://github.com/Latand/delegatus/pull/4529
+[#4692]: https://github.com/Latand/delegatus/pull/4692
+[#4722]: https://github.com/Latand/delegatus/pull/4722
+[#5225]: https://github.com/Latand/delegatus/pull/5225
+[#5232]: https://github.com/Latand/delegatus/pull/5232
+[#5246]: https://github.com/Latand/delegatus/pull/5246
+[#5263]: https://github.com/Latand/delegatus/pull/5263
+[#5282]: https://github.com/Latand/delegatus/pull/5282
+[#5283]: https://github.com/Latand/delegatus/pull/5283
+[#5291]: https://github.com/Latand/delegatus/pull/5291
+[#5293]: https://github.com/Latand/delegatus/pull/5293
+[#5334]: https://github.com/Latand/delegatus/pull/5334
+[#5335]: https://github.com/Latand/delegatus/pull/5335
+[#5340]: https://github.com/Latand/delegatus/pull/5340
+[#5342]: https://github.com/Latand/delegatus/pull/5342
+[#5345]: https://github.com/Latand/delegatus/pull/5345
+[#5350]: https://github.com/Latand/delegatus/pull/5350
+[#5358]: https://github.com/Latand/delegatus/pull/5358
+[#5362]: https://github.com/Latand/delegatus/pull/5362
+[#5371]: https://github.com/Latand/delegatus/pull/5371
+[#5377]: https://github.com/Latand/delegatus/pull/5377
+[#5378]: https://github.com/Latand/delegatus/pull/5378
+[#5381]: https://github.com/Latand/delegatus/pull/5381
+[#5384]: https://github.com/Latand/delegatus/pull/5384
+[#5389]: https://github.com/Latand/delegatus/pull/5389
+[#5390]: https://github.com/Latand/delegatus/pull/5390
+[#5403]: https://github.com/Latand/delegatus/pull/5403
+[#5404]: https://github.com/Latand/delegatus/pull/5404
+[#5406]: https://github.com/Latand/delegatus/pull/5406
+[#5409]: https://github.com/Latand/delegatus/pull/5409
+[#5410]: https://github.com/Latand/delegatus/pull/5410
+[#5412]: https://github.com/Latand/delegatus/pull/5412
+[#5414]: https://github.com/Latand/delegatus/pull/5414
+[#5415]: https://github.com/Latand/delegatus/pull/5415
+[#5424]: https://github.com/Latand/delegatus/pull/5424
+[#5428]: https://github.com/Latand/delegatus/pull/5428
+[#5430]: https://github.com/Latand/delegatus/pull/5430
+[#5432]: https://github.com/Latand/delegatus/pull/5432
+[#5437]: https://github.com/Latand/delegatus/pull/5437
+[#5438]: https://github.com/Latand/delegatus/pull/5438
+[#5439]: https://github.com/Latand/delegatus/pull/5439
+[#5440]: https://github.com/Latand/delegatus/pull/5440
+[#5443]: https://github.com/Latand/delegatus/pull/5443
+[#5444]: https://github.com/Latand/delegatus/pull/5444
+[#5445]: https://github.com/Latand/delegatus/pull/5445
+[#5446]: https://github.com/Latand/delegatus/pull/5446
+[#5447]: https://github.com/Latand/delegatus/pull/5447
+[#5450]: https://github.com/Latand/delegatus/pull/5450
+[#5451]: https://github.com/Latand/delegatus/pull/5451
+[#5454]: https://github.com/Latand/delegatus/pull/5454
+[#5455]: https://github.com/Latand/delegatus/pull/5455
+[#5459]: https://github.com/Latand/delegatus/pull/5459
+[#5461]: https://github.com/Latand/delegatus/pull/5461
+[#5463]: https://github.com/Latand/delegatus/pull/5463
+[#5464]: https://github.com/Latand/delegatus/pull/5464
+[#5467]: https://github.com/Latand/delegatus/pull/5467
+[#5468]: https://github.com/Latand/delegatus/pull/5468
+[#5470]: https://github.com/Latand/delegatus/pull/5470
+[#5475]: https://github.com/Latand/delegatus/pull/5475
+[#5479]: https://github.com/Latand/delegatus/pull/5479
+[#5480]: https://github.com/Latand/delegatus/pull/5480
+[#5496]: https://github.com/Latand/delegatus/pull/5496
+[#5499]: https://github.com/Latand/delegatus/pull/5499
+[#5502]: https://github.com/Latand/delegatus/pull/5502
+[#5504]: https://github.com/Latand/delegatus/pull/5504
+[#5505]: https://github.com/Latand/delegatus/pull/5505
+[#5506]: https://github.com/Latand/delegatus/pull/5506
+[#5511]: https://github.com/Latand/delegatus/pull/5511
+[#5512]: https://github.com/Latand/delegatus/pull/5512
+[#5523]: https://github.com/Latand/delegatus/pull/5523
+[#5524]: https://github.com/Latand/delegatus/pull/5524
+[#5525]: https://github.com/Latand/delegatus/pull/5525
+[#5528]: https://github.com/Latand/delegatus/pull/5528
+[#5529]: https://github.com/Latand/delegatus/pull/5529
+[#5532]: https://github.com/Latand/delegatus/pull/5532
+[#5533]: https://github.com/Latand/delegatus/pull/5533
+[#5535]: https://github.com/Latand/delegatus/pull/5535
+[#5547]: https://github.com/Latand/delegatus/pull/5547
+[#5561]: https://github.com/Latand/delegatus/pull/5561
+[#5565]: https://github.com/Latand/delegatus/pull/5565
+[#5567]: https://github.com/Latand/delegatus/pull/5567

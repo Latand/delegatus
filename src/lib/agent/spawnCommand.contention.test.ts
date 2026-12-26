@@ -7,6 +7,7 @@ import { afterAll, beforeEach, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { Database } from "bun:sqlite";
 import { drainFile, writeDrain, releaseDrain } from "@/lib/selfUpdate/drain";
+import { assertStateChildSuccess } from "@/lib/state/stateChildResult.fixture";
 import type { RuntimeHostClient } from "@/lib/runtime/client";
 import type { SpawnCommandDependencies } from "./spawnCommand";
 import type { SpawnReceipt } from "./registry";
@@ -27,6 +28,13 @@ const { statePath } = await import("@/lib/configDir");
 const { agentRegistry } = await import("./registry");
 const { executeSpawnRequest } = await import("./spawnCommand");
 const { measureContention } = await import("@/lib/accounts/accountMutation.contention.fixture");
+const { projectInfoFromCwd } = await import("@/lib/scanner/describe");
+/** The key the product derives from a folder; a seat request is refused for a name that identifies no project. */
+function folderProject(folder: string): string {
+  const info = projectInfoFromCwd(folder);
+  if (!info) throw new Error("project folder has no identity");
+  return info.project;
+}
 beforeEach(() => {
   process.env.LLV_SPAWN_TRANSPORT = "structured";
   process.env.LLV_STRUCTURED_HOSTS = "1";
@@ -98,7 +106,6 @@ test.each(["released", "refused", "revoked"] as const)("a reserved maintenance l
   loadTasks();
   const peer = new Database(legacyDatabasePath(TASKS_FILE));
   let locked = false;
-  let release: ReturnType<typeof setImmediate> | undefined;
   let calls = 0;
   dependencies.assertAccountAdmission = () => {
     if (calls > 0 && outcome === "revoked") throw new AccountAdmissionChangedError();
@@ -117,7 +124,9 @@ test.each(["released", "refused", "revoked"] as const)("a reserved maintenance l
       // before its membership prerequisite can take the task-store writer.
       peer.exec("BEGIN IMMEDIATE");
       locked = true;
-      release = setImmediate(() => { if (locked) { peer.exec("ROLLBACK"); locked = false; } });
+      // Release after the synchronous attempt and before the retry timer.
+      // Under load a timer can run before a queued setImmediate callback.
+      queueMicrotask(() => { if (locked) { peer.exec("ROLLBACK"); locked = false; } });
       return commit(input);
     }
     if (outcome === "refused") return { ok: false, error: "fixture task membership refused", status: 409 };
@@ -146,7 +155,6 @@ test.each(["released", "refused", "revoked"] as const)("a reserved maintenance l
     }
   } finally {
     membership.mockRestore();
-    if (release) clearImmediate(release);
     if (locked) { peer.exec("ROLLBACK"); locked = false; }
     peer.close();
   }
@@ -202,6 +210,19 @@ for (const guard of ["account", "authority"] as const) test.each(["reservation",
     if (guard === "authority" && seam !== "recorded") {
       expect((await executeSpawnRequest(request(), dependencies)).status).toBe(503);
       expect(registry.spawnReceiptForClientAttempt(attempt)!.admissionOwner).toBeNull();
+      expect(deferred).toHaveLength(0);
+    }
+    if (guard === "account" && seam !== "recorded") {
+      /* The same-key replay commits the membership the first request left
+         and then would claim the custody it released: the account guard that
+         refused is asked again first, and a guard that still refuses keeps
+         the reservation undispatched for a later replay. */
+      const replay = await executeSpawnRequest(request(), dependencies);
+      expect(replay.status).toBe(503);
+      expect(await replay.json()).toMatchObject({ code: "account_admission_changed", retryable: true });
+      expect(registry.spawnReceiptForClientAttempt(attempt)).toMatchObject({ launchId: receipt.launchId, state: "starting",
+        membershipAdmitted: true, admissionOwner: null });
+      expect(registry.spawnReceiptDispatchStranded(registry.spawnReceiptForClientAttempt(attempt)!)).toBe(true);
       expect(deferred).toHaveLength(0);
     }
     refuse = false;
@@ -540,6 +561,7 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
   const { trackAccountLeases } = await import("@/lib/accounts/accountMutation.contention.fixture");
   const cwd = statePath("seat-credential-cwd");
   fs.mkdirSync(cwd, { recursive: true });
+  const project = folderProject(cwd);
   const original = { ...productionSpawnCommandDependencies };
   Object.assign(productionSpawnCommandDependencies, structuredRouteDependencies(cwd), { defer: () => {}, engineReadiness: () => "connected" });
   const leases = trackAccountLeases();
@@ -558,13 +580,14 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
   // The retained direct facade also measures the reviewed code's inherited
   // callback when this same case runs against the captured commit.
   const commitSpy = typeof prepare === "function"
-    ? spyOn(seats, "prepareOrchestratorSeatAuthCredentialBaseline").mockImplementation((...args) => {
-      const commit = prepare(...args); return () => timeCommit(commit);
+    ? spyOn(seats, "prepareOrchestratorSeatAuthCredentialBaseline").mockImplementation(async (...args) => {
+      const commit = await prepare(...args);
+      return () => timeCommit(commit);
     })
     : spyOn(seats, "recordOrchestratorSeatAuthCredentialBaseline").mockImplementation((...args) => timeCommit(() => record(...args)));
   let neighbors: { exitCode: number; results: unknown; stderr: string } | undefined;
   const stamp = `1:file:${"a".repeat(64)}`;
-  const capture = spyOn(auth, "seatAuthCredentialStamp").mockImplementation(() => {
+  const capture = spyOn(auth, "seatAuthCredentialStampAsync").mockImplementation(async () => {
     const started = performance.now();
     observations.push(fs.existsSync(statePath("account-selection.lock")));
     const child = Bun.spawnSync([process.execPath, "-e", `
@@ -588,14 +611,17 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
     return stamp;
   });
   try {
-    const result = await executeOrchestratorSeatRequest({ project: "seat-credential-contention", cwd, mandate: "Own the fixture board", engine: "claude", model: "sonnet", clientRequestId: `seat_${crypto.randomUUID()}` }, {
+    const result = await executeOrchestratorSeatRequest({ project, cwd, mandate: "Own the fixture board", engine: "claude", model: "sonnet", clientRequestId: `seat_${crypto.randomUUID()}` }, {
       ...productionSeatCommandDependencies, engineReadiness: () => "connected", startBoardReport: () => {}, stampRegistryIdentity: () => {},
     });
     expect(result.status).toBe(202);
-    expect(orchestratorSeatFor("seat-credential-contention").active?.authCredentialBaseline).toMatchObject({ engine: "claude", accountId: "claude-test", stamp });
-    expect(neighbors).toEqual({ exitCode: 0, stderr: "", results: [
+    expect(orchestratorSeatFor(project).active?.authCredentialBaseline).toMatchObject({ engine: "claude", accountId: "claude-test", stamp });
+    /* The three admissions share one state writer, so on a loaded machine the
+       child may log a successful wait; a refusal or any other line fails. */
+    assertStateChildSuccess(neighbors!.exitCode, neighbors!.stderr);
+    expect(neighbors!.results).toEqual([
       { status: "fulfilled", kind: "created" }, { status: "fulfilled", kind: "created" }, { status: "fulfilled", kind: "delivery" },
-    ] });
+    ]);
     expect(observations).toEqual([false]);
     expect(commitHeld).toEqual([true]);
     expect(leases.holds.length).toBeGreaterThan(0);
@@ -604,6 +630,70 @@ test("seat credential capture leaves neighboring spawn, resume and send admissio
     console.info(JSON.stringify({ measurement: "seat spawn credential capture", maxHoldMs: Math.max(0, ...leases.holds), holdMs: leases.holds, captureMs, commitMs, commitHeld, observations, neighbors }));
   }
 }, 10_000);
+
+test("Claude replacement leaves the Viewer responsive while the reservation discovers Keychain credentials", async () => {
+  const credentials = await import("@/lib/accounts/claudeCredentials");
+  const { createManagedClaudeAccount } = await import("@/lib/accounts/claude");
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const { executeOrchestratorRotation, productionSeatCommandDependencies } = await import("@/lib/orchestrator/seatCommand");
+  const { productionSpawnCommandDependencies } = await import("./spawnCommand");
+  const { GET } = await import("@/app/api/ready/route");
+  const limits = await import("@/lib/limits");
+  const { createManualProject } = await import("@/lib/projects/curation");
+  const cwd = statePath("seat-keychain-cwd");
+  fs.mkdirSync(cwd, { recursive: true });
+  const created = createManualProject("Seat Keychain fixture", cwd);
+  if (!created.ok) throw new Error(created.message);
+  const project = created.entry.project;
+  const requestId = "seat-keychain-replacement";
+  const spare = createManagedClaudeAccount("Spare");
+  const incumbent = agentRegistry().ensureConversation("claude", path.join(cwd, "incumbent.jsonl"), "default");
+  beginOrchestratorSeatIntent({ project, clientRequestId: "seat-keychain-incumbent", mandate: "Coordinate the board.", mode: "existing" });
+  completeOrchestratorSeatIntent({ project, clientRequestId: "seat-keychain-incumbent", conversationId: incumbent.id, path: incumbent.generations[0]!.path });
+  const original = { ...productionSpawnCommandDependencies };
+  Object.assign(productionSpawnCommandDependencies, structuredRouteDependencies(cwd), { defer: () => {},
+    resolveSpawnAccount: original.resolveSpawnAccount, resolveHealthySpawnAccount: original.resolveHealthySpawnAccount,
+    engineReadiness: () => "connected",
+  });
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const read = credentials.readClaudeCredentialsAsync;
+  const expiresAt = Date.now() + 60_000;
+  const keychain = spyOn(credentials, "readClaudeCredentialsAsync").mockImplementation(async home => {
+    if (home !== spare.home) return { state: "absent" };
+    return read(home, { platform: "darwin", security: async () => {
+      entered.resolve();
+      await release.promise;
+      return { status: 0, stdout: JSON.stringify({ claudeAiOauth: { ["accessToken"]: "fixture", expiresAt } }) };
+    } });
+  });
+  const usage = spyOn(limits, "fetchClaudeLimits").mockResolvedValue({
+    data: { session: { usedPercent: 20, resetsAt: null }, weekly: null, plan: null, capturedAt: null },
+    source: "live", reason: null,
+  });
+  const rotation = executeOrchestratorRotation({ project, cwd, engine: "claude", model: "sonnet",
+    accountId: spare.id, clientRequestId: requestId }, {
+    ...productionSeatCommandDependencies, engineReadiness: () => "connected", runtimeIdentity: () => ({ engine: null, model: null }),
+    startBoardReport: () => {},
+  });
+  try {
+    const reached = await Promise.race([entered.promise.then(() => ({ phase: "reading" })),
+      rotation.then(result => ({ phase: "finished", status: result.status, code: result.body.code, error: result.body.error }))]);
+    expect(reached).toEqual({ phase: "reading" });
+    const readyUrl = `http://localhost/api/ready?revision=${"a".repeat(40)}`;
+    const concurrent = await new Promise<Response>(resolve => setImmediate(() => resolve(GET(new Request(readyUrl)))));
+    expect(concurrent.status).toBe(503);
+    expect(agentRegistry().spawnReceiptForClientAttempt(requestId)).toBeNull();
+    release.resolve();
+    expect((await rotation).status).toBe(202);
+    expect(agentRegistry().spawnReceiptForClientAttempt(requestId)?.accountId).toBe(spare.id);
+  } finally {
+    release.resolve();
+    await rotation;
+    keychain.mockRestore(); usage.mockRestore();
+    Object.assign(productionSpawnCommandDependencies, original);
+  }
+});
 
 test.each(["catalog", "credentials"] as const)("seat spawn revalidates %s changed during credential capture before committing a baseline or receipt", async change => {
   const auth = await import("@/lib/accounts/seatAuthCredentials");
@@ -615,10 +705,10 @@ test.each(["catalog", "credentials"] as const)("seat spawn revalidates %s change
   fs.mkdirSync(path.join(cwd, "account"), { recursive: true });
   const original = { ...productionSpawnCommandDependencies };
   Object.assign(productionSpawnCommandDependencies, structuredRouteDependencies(cwd), { defer: () => {}, engineReadiness: () => "connected" });
-  const project = `seat-${change}-race`;
+  const project = folderProject(cwd);
   const clientRequestId = `seat_${crypto.randomUUID()}`;
   let captures = 0;
-  const capture = spyOn(auth, "seatAuthCredentialStamp").mockImplementation(() => {
+  const capture = spyOn(auth, "seatAuthCredentialStampAsync").mockImplementation(async () => {
     captures++;
     if (change === "catalog") createManagedCodexAccount("Concurrent catalog change");
     else fs.writeFileSync(path.join(cwd, "account", ".credentials.json"), JSON.stringify({ fixture: "x".repeat(captures) }), { mode: 0o600 });
@@ -1182,10 +1272,10 @@ test.each(["pending", "setup", "setup-expired"] as const)("direct admission repl
   } finally { time.mockRestore(); memory.mockRestore(); journal.close(); registry.close(); }
 });
 
-async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-recovered" | "legacy-expired" | "legacy-busy" | "release-refused" | "defer-takeover" | "payload-takeover" | "owner-exit" | "startup-deferred" | "ack-lost" | "owner-released" | "settled" | "command-release" | "recovery-takeover" | "resolution-takeover" | "authorize-release" | "fallback" | "fallback-staged" | "replayed-pin" | "cleanup" | "cleanup-refused" | "watchdog") {
+async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-recovered" | "legacy-expired" | "legacy-busy" | "release-refused" | "defer-takeover" | "payload-takeover" | "owner-exit" | "startup-deferred" | "ack-lost" | "owner-released" | "settled" | "command-release" | "recovery-takeover" | "resolution-takeover" | "authorize-release" | "refused-fallback" | "pinned-staged" | "replayed-pin" | "cleanup" | "cleanup-refused" | "watchdog") {
   const legacy = outcome === "legacy-recovered" || outcome === "legacy-expired" || outcome === "legacy-busy";
   const expired = outcome === "expired" || outcome === "legacy-expired";
-  const fallback = outcome === "fallback" || outcome === "fallback-staged";
+  const pinned = legacy || outcome === "pinned-staged" || outcome === "replayed-pin";
   const { RuntimeJournal } = await import("@/runtime-host/journal");
   const { RuntimeHostUnavailableError } = await import("@/lib/runtime/client");
   const { spawnStructuredConversation, recoverPendingStructuredSpawns, terminalizeStaleStructuredSpawns } = await import("@/lib/runtime/structuredSpawn");
@@ -1377,7 +1467,7 @@ async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-r
         if (restart) fs.appendFileSync(restart.ledger, `spawn_${input.receipt.launchId}\n`);
         expect(input.receipt.launchId).toBe(launchId);
         expect(input.prompt).toContain("Continue the task");
-        if (outcome === "fallback-staged") return "held";
+        if (outcome === "pinned-staged") return "held";
       },
     });
   };
@@ -1398,9 +1488,22 @@ async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-r
     const request = () => new NextRequest("http://127.0.0.1/api/spawn", {
       method: "POST",
       headers: { origin: "http://127.0.0.1", "sec-fetch-site": "same-origin", host: "127.0.0.1", "content-type": "application/json" },
-      body: JSON.stringify({ clientAttemptId: `attempt_real_direct_${outcome}`, title: "Runtime handover", engine: "claude", cwd, prompt: "Continue the task", mcpServers: [], ...(fallback ? { accountId: "requested-account" } : legacy || outcome === "replayed-pin" ? { accountId: "claude-test" } : {}) }),
+      body: JSON.stringify({ clientAttemptId: `attempt_real_direct_${outcome}`, title: "Runtime handover", engine: "claude", cwd, prompt: "Continue the task", mcpServers: [], ...(outcome === "refused-fallback" ? { accountId: "requested-account" } : pinned ? { accountId: "claude-test" } : {}) }),
     });
     const response = await executeSpawnRequest(request(), dependencies);
+    if (outcome === "refused-fallback") {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ launched: false, retrySafe: true });
+      await deferred;
+      const refused = registry.spawnReceiptForClientAttempt(`attempt_real_direct_${outcome}`)!;
+      expect(refused).toMatchObject({ accountId: "requested-account", accountPin: true, state: "failed", queuedPinnedSpawn: null });
+      expect(refused.error).toContain("never starts it on another Claude account");
+      expect(operations).toEqual([]);
+      expect(invocations).toBe(0);
+      expect(starts).toBe(0);
+      expect(messages).toBe(0);
+      return;
+    }
     expect(response.status).toBe(202);
     await deferred;
     if (restart?.phase === "accept") {
@@ -1459,12 +1562,8 @@ async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-r
       return;
     }
     expect(receipt.state).toBe("starting");
-    expect(receipt.accountPin).toBe(legacy || fallback || outcome === "replayed-pin");
-    if (fallback) {
-      expect(receipt.accountId).toBe("requested-account");
-      expect(receipt.queuedPinnedSpawn?.launchAccountId).toBe("claude-test");
-    }
-    const expectedTitle = fallback ? receipt.queuedPinnedSpawn!.spec.launchProfile!.title : "Runtime handover";
+    expect(receipt.accountPin).toBe(pinned);
+    const expectedTitle = "Runtime handover";
     expect(receipt.queuedPinnedSpawn?.prompt).toContain("Continue the task");
     expect(() => registry.queuePinnedSpawn(launchId, { ...receipt.queuedPinnedSpawn!, accountId: "different-account" }, "Launch")).toThrow("conflicts");
     expect(() => registry.queuePinnedSpawn(launchId, { ...receipt.queuedPinnedSpawn!, admissionDeadlineAt: "invalid" }, "Launch")).toThrow("conflicts");
@@ -1524,7 +1623,7 @@ async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-r
       }
       await recoverPendingStructuredSpawns(registry, client, recovery);
     }
-    if (outcome === "fallback-staged") {
+    if (outcome === "pinned-staged") {
       const staged = registry.spawnRecoverySnapshot([launchId]);
       const pending = staged.receipts[launchId];
       expect(pending.state).toBe("path-pending");
@@ -1571,9 +1670,9 @@ async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-r
       expect(conversation.generations.at(-1)?.launchProfile.title).toBe(expectedTitle);
       expect(entry.accountId).toBe("claude-test");
       expect(conversation.generations.at(-1)?.accountId).toBe("claude-test");
-      if (fallback) {
-        expect(receipt.accountId).toBe("requested-account");
-        expect(conversation.pinnedAccountId).toBe("requested-account");
+      if (outcome === "pinned-staged") {
+        expect(receipt.accountId).toBe("claude-test");
+        expect(conversation.pinnedAccountId).toBe("claude-test");
       }
     }
     await terminalizeStaleStructuredSpawns(registry, client, recovery);
@@ -1587,7 +1686,7 @@ async function realRuntimeAdmission(outcome: "recovered" | "expired" | "legacy-r
   }
 }
 
-test.each(["recovered", "expired", "legacy-recovered", "legacy-expired", "legacy-busy", "release-refused", "defer-takeover", "payload-takeover", "owner-exit", "startup-deferred", "ack-lost", "owner-released", "settled", "command-release", "recovery-takeover", "resolution-takeover", "authorize-release", "fallback", "fallback-staged", "replayed-pin", "cleanup", "cleanup-refused"] as const)("direct spawn uses real runtime admission: %s", realRuntimeAdmission);
+test.each(["recovered", "expired", "legacy-recovered", "legacy-expired", "legacy-busy", "release-refused", "defer-takeover", "payload-takeover", "owner-exit", "startup-deferred", "ack-lost", "owner-released", "settled", "command-release", "recovery-takeover", "resolution-takeover", "authorize-release", "refused-fallback", "pinned-staged", "replayed-pin", "cleanup", "cleanup-refused"] as const)("direct spawn uses real runtime admission: %s", realRuntimeAdmission);
 
 // The parent bounds this real admission loop even when the child's event loop
 // cannot run a test timeout. Controls replace only the production timer seam.

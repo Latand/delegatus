@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 
-import { MoreHorizontal } from "lucide-react";
+import { MoreHorizontal, Phone } from "lucide-react";
 import { ArrowUpToLine, Check, FoldVertical, Loader2, Play, RotateCw, Square, SquareTerminal } from "@/components/icons";
 
 import { Hint } from "@/components/Hint";
@@ -17,6 +17,7 @@ import type { FileEntry } from "@/lib/types";
 import { humanReceiptReasonKey, mintIdempotencyKey, type RuntimeReceipt } from "@/components/runtime/runtimeModel";
 import { turnIsRunning } from "./turnDuration";
 import { useAgentCapabilities } from "./useAgentCapabilities";
+import type { ConversationTalk } from "./voice/conversationTalk";
 import {
   stripHasVisibleControls,
   type Capability,
@@ -79,18 +80,19 @@ function StripButton({
 /** The mode chip — where the message goes (design §2 item 1). The `structured`
     surface renders no chip (issue #390): a structured host is the normal
     conversation shape, so the badge carried no routing information — the
-    remaining chips all do. */
+    remaining chips all do. A finished agent's (`dead`) neither: a message
+    goes to the same agent and brings it back by itself, and the header
+    already says it finished (operator, 2026-12-01). */
 function ModeChip({ t, surface }: { t: TFunction; surface: StripSurface }) {
   const face = (() => {
     switch (surface) {
       case "structured":
+      case "dead":
         return null;
       case "live-subagent":
         return { icon: <ArrowUpToLine className="h-3 w-3 shrink-0" aria-hidden />, label: t("composer.root"), title: t("composer.titleRelay") };
       case "resume":
         return { icon: <Play className="h-3 w-3 shrink-0" aria-hidden />, label: t("strip.resume"), title: t("composer.titleSpawnResumed") };
-      case "dead":
-        return { icon: <SquareTerminal className="h-3 w-3 shrink-0" aria-hidden />, label: t("strip.deadMode"), title: t("deadHost.body") };
       default:
         return { icon: <SquareTerminal className="h-3 w-3 shrink-0" aria-hidden />, label: t("strip.live"), title: t("branch.live") };
     }
@@ -393,6 +395,8 @@ export interface AgentControlActions {
   stopBusy: boolean;
   compactBusy: boolean;
   recheckBusy: boolean;
+  /** The host itself says a turn runs, whatever the board has seen of it. */
+  turnRunning: boolean;
   status: { kind: "ok" | "info" | "err"; text: string } | null;
   stop: () => void;
   /** Desktop arms first, then compacts; the phone acts on the tap it names
@@ -568,6 +572,7 @@ export function useAgentControlActionsWith(
     stopBusy,
     compactBusy,
     recheckBusy,
+    turnRunning: structuredSession?.session.turn === "running",
     status: interruptNoteActive
       ? interrupt.outcome === "done"
         ? resolvedStatus({ kind: "interrupt", turnStartedAt: interruptTurn.current }, file, t)
@@ -588,13 +593,12 @@ export function useAgentControlActionsWith(
 function modeWord(t: TFunction, surface: StripSurface): string | null {
   switch (surface) {
     case "structured":
+    case "dead":
       return null;
     case "live-subagent":
       return t("composer.root");
     case "resume":
       return t("strip.resume");
-    case "dead":
-      return t("strip.deadMode");
     default:
       return t("strip.live");
   }
@@ -605,13 +609,16 @@ function modeWord(t: TFunction, surface: StripSurface): string | null {
  * a separate button rather than Send turning into Stop): there only while the
  * agent works, so Send stays Send and a message typed meanwhile queues behind
  * the turn. The strip's own Stop rules apply: hidden where the surface has no
- * Stop, disabled with its reason where it has one it cannot use. «⋯ More
- * actions» keeps the same action for a turn the board does not see running.
+ * Stop, disabled with its reason where it has one it cannot use. No menu
+ * repeats it (operator, 2026-12-22).
  */
 export function AgentInterruptButton({ actions, working }: { actions: AgentControlActions; working: boolean }) {
   const { t } = useLocale();
+  const phone = useIsMobile();
   const cap = actions.caps.controls.stop;
-  if (!visible(cap) || !working) return null;
+  /* The phone's Stop follows its bar: a working turn can be stopped there also
+     before the host that runs it is resolved, through this same route. */
+  if (!working || (!phone && !visible(cap))) return null;
   const disabled = cap.state === "disabled";
   const explain = disabled ? t(cap.reason) : cap.state === "enabled" && cap.note ? t(cap.note) : "";
   return (
@@ -623,37 +630,34 @@ export function AgentInterruptButton({ actions, working }: { actions: AgentContr
         aria-disabled={disabled || undefined}
         disabled={disabled || actions.stopBusy}
         onClick={actions.stop}
-        className="press-scale inline-flex shrink-0 items-center justify-center rounded-control border border-border bg-card p-2 text-secondary hover:border-danger/45 hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50"
+        className="fld-stop"
       >
-        {actions.stopBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Square className="h-4 w-4" fill="currentColor" aria-hidden />}
+        {actions.stopBusy ? <Loader2 className="animate-spin" aria-hidden /> : <Square fill="currentColor" aria-hidden />}
+        {phone ? null : <span>{t("composer.stop")}</span>}
       </button>
     </Hint>
   );
 }
 
 /**
- * «⋯ More actions» at the end of the composer's bottom row: Interrupt the
- * turn, Compact, Re-check and the terminal command, each a labelled row
- * (operator, 2026-10-11, answer 4a). The mode the strip's chip named rides in
+ * «⋯ More actions» at the end of the composer's bottom row: Talk,
+ * Compact, Re-check and the terminal command, each a labelled row
+ * (operator, 2026-10-11, answer 4a), and then the other ways to send. The mode the strip's chip named rides in
  * the menu's heading, where it still says where a message goes.
  */
-export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
+export function AgentMoreMenu({ actions, talk = null, delivery = [] }: {
+  /** Absent where the agent's own actions have another place (the phone's ⋯). */
+  actions: AgentControlActions | null;
+  /** Talking to the agent by voice, or why this one cannot. */
+  talk?: ConversationTalk | null;
+  /** The other ways to send the draft, after the agent's own actions. */
+  delivery?: readonly SendMenuAction[];
+}) {
   const { t } = useLocale();
-  const anchor = useRef<HTMLButtonElement>(null);
-  /* Where the menu opens and the document it opens in, read once on the
-     click: a docked or floating composer can live in another window. */
-  const [position, setPosition] = useState<{ bottom: number; right: number; owner: Document } | null>(null);
-  const { controls, surface } = actions.caps;
-  const mode = modeWord(t, surface);
-  const items: SendMenuAction[] = [
-    ...(visible(controls.stop) ? [{
-      id: "interrupt",
-      icon: Square,
-      label: t("composer.interruptTurn"),
-      description: controls.stop.state === "disabled" ? t(controls.stop.reason) : "Esc",
-      disabled: controls.stop.state === "disabled" || actions.stopBusy,
-      onSelect: actions.stop,
-    }] : []),
+  const mode = actions ? modeWord(t, actions.caps.surface) : null;
+  const controls = actions?.caps.controls;
+  const items: SendMenuAction[] = !actions || !controls || actions.empty ? [] : [
+    ...(talk ? [{ id: "talk", icon: Phone, label: talk.label, description: talk.reason, disabled: Boolean(talk.reason), onSelect: talk.start }] : []),
     ...(visible(controls.compact) ? [{
       id: "compact",
       icon: FoldVertical,
@@ -672,6 +676,22 @@ export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
       onSelect: actions.terminal,
     }] : []),
   ];
+  return (
+    <FieldMenu
+      label={items.length ? (mode ? `${t("strip.moreActions")} · ${mode}` : t("strip.moreActions")) : t("composer.sendMenuTitle")}
+      busy={Boolean(actions?.compactBusy || actions?.recheckBusy)}
+      actions={[...items, ...delivery.map((action) => (items.length ? { ...action, group: t("composer.sendMenuTitle") } : action))]}
+    />
+  );
+}
+
+/** «⋯» in the field's row of tools and the menu it opens. */
+function FieldMenu({ label, actions, busy = false }: { label: string; actions: SendMenuAction[]; busy?: boolean }) {
+  const { t } = useLocale();
+  const anchor = useRef<HTMLButtonElement>(null);
+  /* Where the menu opens and the document it opens in, read once on the
+     click: a docked or floating composer can live in another window. */
+  const [position, setPosition] = useState<{ bottom: number; right: number; owner: Document } | null>(null);
   const toggle = () => {
     const rect = anchor.current?.getBoundingClientRect();
     const view = anchor.current?.ownerDocument.defaultView;
@@ -682,6 +702,7 @@ export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
       owner: view.document,
     });
   };
+  if (!actions.length) return null;
   return (
     <>
       <Hint label={t("strip.moreActions")} align="right">
@@ -694,15 +715,15 @@ export function AgentMoreMenu({ actions }: { actions: AgentControlActions }) {
           aria-expanded={position !== null}
           onPointerDown={(event) => event.stopPropagation()}
           onClick={toggle}
-          className="composer-ghost inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-control text-muted hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+          className="fld-icon"
         >
-          {actions.compactBusy || actions.recheckBusy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <MoreHorizontal className="h-4 w-4" aria-hidden />}
+          {busy ? <Loader2 className="animate-spin" aria-hidden /> : <MoreHorizontal aria-hidden />}
         </button>
       </Hint>
       {position ? (
         <ComposerMenu
-          label={mode ? `${t("strip.moreActions")} · ${mode}` : t("strip.moreActions")}
-          actions={items}
+          label={label}
+          actions={actions}
           onClose={() => setPosition(null)}
           position={position}
           owner={position.owner}

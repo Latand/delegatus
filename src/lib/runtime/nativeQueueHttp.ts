@@ -9,15 +9,20 @@ import { agentRegistry, DeliveryReservationConflictError, type AgentRegistry, ty
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, refuseAnonymous, settleMessageAuthor, teamActor } from "@/lib/team";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import type { TeamActor } from "@/lib/team/contract";
+import { limitedImageReach } from "@/lib/team/workspaceRoute";
+import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { structuredDeliveryHostForConversation } from "./structuredDeliveryController";
 import type { NativeQueueSnapshot } from "./nativeCodexQueue";
+import { handOffRequestText, type NativeQueueRecord } from "./nativeQueueContracts";
 import { parseRuntimeCommand } from "./commands";
 import type { RuntimeOperationResult } from "./contracts";
 import { nativeQueueDeliveryKey } from "./deliveryDedup";
 import { API_CLIENT_ORIGIN } from "./messageOrigin";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { admitAgentInput } from "./telegramAuthority";
+import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { ownedDeliveryProgressStore, recordDeliveryIngress, type DeliveryProgressRecord } from "./deliveryProgress";
 import { admissionRecordStanding, recordDirectWait, stillAtStep, stillOwnsRecord, type DeliveryProgressPort } from "./recordWait";
@@ -41,21 +46,6 @@ interface Dependencies {
   progress?: DeliveryProgressPort | null;
 }
 
-/** What the journal's request hash covers for a native add: the command
-    without its operation id and authorship, in a stable order. */
-function handOffRequestText(command: Record<string, unknown>): string {
-  const sorted = (value: unknown): unknown => {
-    if (Array.isArray(value)) return value.map(sorted);
-    if (value && typeof value === "object") {
-      return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-        .filter(([key]) => key !== "operationId" && key !== "origin")
-        .sort(([left], [right]) => left.localeCompare(right))
-        .map(([key, item]) => [key, sorted(item)]));
-    }
-    return value;
-  };
-  return JSON.stringify(sorted(command));
-}
 const defaults: Dependencies = {
   client: runtimeHostClient, enabled: structuredHostsEnabled, kick: kickStructuredDeliveryQueue,
   admitImages: (images) => admitRuntimeImagePayload({ images }),
@@ -98,6 +88,7 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   catch { return NextResponse.json({ error: "invalid JSON" }, { status: 400 }); }
   let files: InboxFileUpload[] = [];
   let batch = "";
+  let inlinePictures = false;
   /* #1629: the composer stages attachments as bytes, exactly as it does for an
      ordinary send, so a queued message must be able to carry them. The bytes are
      admitted and content-addressed HERE and the command carries refs — the same
@@ -108,17 +99,19 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
     /* #1117: this route is the operator's own composer surface, exactly as
        `/api/runtime/send` is, so authorship is stamped HERE and never read off
        the body — a queued message keeps the same provenance a sent one has,
-       the operator's only from a Viewer page. */
+       the operator's only from a Viewer page. A signed-in person is named by
+       their session, never by a request header they write. */
     let agentOrigin = API_CLIENT_ORIGIN;
     if (person.kind === "agent") {
       try { agentOrigin = agentMessageOrigin(agentRegistry().readOnlySnapshot(), person.conversationId); }
       catch { agentOrigin = { kind: "agent", role: "agent", conversationId: person.conversationId }; }
     }
-    body = { ...payload, origin: operatorBrowserRequest(request) ? { kind: "operator" } : agentOrigin };
+    body = { ...payload, origin: person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : agentOrigin };
     if (Array.isArray(payload.images) && payload.images.some((image) => image && typeof image === "object" && "base64" in image)) {
       const admitted = dependencies.admitImages(payload.images);
       if (admitted.error) return NextResponse.json({ error: admitted.error.error }, { status: admitted.error.status });
       body = { ...(body as Record<string, unknown>), images: dependencies.storeImages(admitted.images) };
+      inlinePictures = true;
     }
     /* #1652: a general attachment takes the road it takes on an ordinary send.
        The same admission refuses a bad file with its reason, the bytes land in
@@ -147,6 +140,23 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
   }
   try { command = parseRuntimeCommand("native-queue", body); }
   catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "invalid native queue command" }, { status: 400 }); }
+  /* Stored refs are held to the project, as on a send. This conversation's own
+     queue also vouches for the pictures it holds, whoever queued them and
+     whether or not they were ever noted. */
+  if (command.kind === "native-queue" && command.images?.length) {
+    const reach = inlinePictures ? null : limitedImageReach(request);
+    const unnoted = reach ? command.images.filter((image) => !imageWithinProjects(image.sha256, reach.allows)) : [];
+    if (unnoted.length) {
+      let entries: NativeQueueRecord[];
+      try { entries = await client.nativeQueueRead(command.conversationId); }
+      catch { return NextResponse.json({ error: "native queue history is unavailable", retryable: true }, { status: 503 }); }
+      const held = new Set(entries.flatMap((entry) => entry.versions.flatMap((version) => version.images.map((image) => image.sha256))));
+      if (!unnoted.every((image) => held.has(image.sha256))) {
+        return NextResponse.json({ error: "a stored image is outside your projects", code: ATTACHMENT_OUTSIDE_PROJECT }, { status: 403 });
+      }
+    }
+    await noteConversationImages(command.conversationId, command.images);
+  }
   /* A8: the composer's Queue-for-Codex hand-off is an accepted message the
      moment the journal commits it. Its owner row and record exist before the
      command leaves this process, under an operation id the row mints and every
@@ -226,7 +236,10 @@ export async function handleNativeQueue(request: NextRequest, dependencies: Depe
         recordDeliveryIngress(owner.command.operationId, ingressAt, progress);
       }
       if (command.kind === "native-queue" && (command.action === "add" || command.action === "update")) {
-        try { admitConversationMember(person, command.conversationId); }
+        try {
+          admitConversationMember(person, command.conversationId);
+          command = { ...command, origin: admitAgentInput(id => agentRegistry().conversation(id as ViewerConversationId), command.origin, command.conversationId) };
+        }
         catch {
           outcome = "refused";
           if (owner) await endRow(owner.command.operationId, "conversation authority could not be recorded");

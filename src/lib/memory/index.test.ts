@@ -301,6 +301,12 @@ test("slow git metadata cannot block recall's cached identity evidence", async (
   } finally { spy.mockRestore(); index.close(); }
 });
 
+// A memory open with the headers the MCP control client puts on the wire. The
+// route's write fence refuses a request whose Host it cannot admit.
+const memoryOpenRequest = (body: unknown) => new Request("http://localhost/api/search/memory", {
+  method: "POST", headers: { host: "localhost", origin: "http://localhost", "sec-fetch-site": "same-origin" }, body: JSON.stringify(body),
+});
+
 for (const shape of ["directory", "local", "slug"]) test(`${shape} predecessor recall stays searchable and opens through the project-scoped route`, async () => {
   const index = functionalIndex();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "memory-scoped-open-")); roots.push(root);
@@ -321,10 +327,10 @@ for (const shape of ["directory", "local", "slug"]) test(`${shape} predecessor r
     try {
       const search = await memorySearch(new Request(`http://localhost/api/search/memory?q=widget&project=${project}`));
       expect(search.status).toBe(200); expect((await search.json()).items.map((item: { id: string }) => item.id)).toEqual([candidate.id]);
-      const open = await memoryOpen(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id: candidate.id, requestId: "scoped-open", conversationId: "scoped-open", project }) }));
+      const open = await memoryOpen(memoryOpenRequest({ id: candidate.id, requestId: "scoped-open", conversationId: "scoped-open", project }));
       expect(open.status).toBe(200); expect((await open.json()).item.id).toBe(candidate.id);
       const foreign = (await index.search({ query: "foreign" })).items[0];
-      const rejected = await memoryOpen(new Request("http://localhost/api/search/memory", { method: "POST", body: JSON.stringify({ id: foreign.id, requestId: "foreign-open", project }) }));
+      const rejected = await memoryOpen(memoryOpenRequest({ id: foreign.id, requestId: "foreign-open", project }));
       expect(rejected.status).toBe(404);
     } finally { clock.mockRestore(); }
   } finally { index.close(); memoryIndex().close(); }

@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 /** Maximum automatic claims of one admitted message across recovery and migration. */
 export const DELIVERY_ATTEMPT_LIMIT = 12;
 
@@ -42,7 +43,7 @@ const PROJECT_KEY_PATTERN = /^-?[A-Za-z0-9][A-Za-z0-9._-]{0,126}$/;
 export function validExplicitProject(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const project = value.trim();
-  return PROJECT_KEY_PATTERN.test(project) ? project : null;
+  return PROJECT_KEY_PATTERN.test(project) || (isLegatusProject(project) && PROJECT_KEY_PATTERN.test(project.slice("legatus:".length))) ? project : null;
 }
 
 export function normalizeProjectOwnership(value: unknown): ConversationProjectOwnership | null {
@@ -155,10 +156,9 @@ export function emptyLaunchProfile(
     plan: null,
     ...overrides,
     accountSelection: normalizedAccountSelection(overrides.accountSelection),
-    /* Same bound, enforced again on the durable profile: an allowlist can only
-       ever carry servers the Viewer is allowed to grant, and always carries
-       `viewer` (issue #739). */
-    mcpServers: grantedMcpServers(overrides.mcpServers, policy),
+    // Workspace-bound launches keep only Viewer, including queued and
+    // successor profiles copied outside registry admission.
+    mcpServers: grantedMcpServers(overrides.workspace ? null : overrides.mcpServers, policy),
     /* The grant bound is enforced again here: a durable profile can only ever
        carry plugins the Viewer is allowed to grant (issue #687). */
     plugins: grantedPlugins(overrides.plugins),
@@ -215,6 +215,11 @@ export interface NativeGeneration {
 
 export interface ConversationMigration {
   intentId: string;
+  /** Who requested this move. The engine intent can outlive a manual switch
+      and be reused for a different conversation on the same route. */
+  enrollmentOrigin?: MigrationOrigin;
+  /** The delivery drain released this unstarted move onto its source generation. */
+  releasedToSource?: true;
   /** Automatic paid-credit recovery keeps its project/capacity fence on replay. */
   creditGuard?: true;
   /** This conversation's migration start, preserved through phase transitions.
@@ -361,8 +366,12 @@ export interface TurnState {
 export interface DurableQuotaObservation {
   engine: QuotaEngine;
   accountId: string;
-  authenticated: boolean;
-  authCheckedAt: string;
+  /** Null with no confirmed authentication check. */
+  authenticated: boolean | null;
+  authCheckedAt: string | null;
+  /** For negative Codex auth, false preserves an ambiguous legacy result.
+      An absent marker means the row predates explicit auth provenance. */
+  confirmedSignOut?: boolean;
   limits: EngineLimits | null;
   provenance: LimitsProvenance;
   observedAt: string;
@@ -374,6 +383,10 @@ export interface DurableQuotaObservation {
   /** The provider said the limit is reached whatever the windows show; see
       `QuotaObservation.limitReached`. Absent when the reading did not say. */
   limitReached?: boolean;
+  /** Independent provenance for a provider-wide Codex hold, retained while
+      transcript quota windows advance after a failed live probe. */
+  limitReachedObservedAt?: string;
+  limitReachedSource?: "live" | "transcript" | "cache" | "unavailable";
   /** Unix-second watermark of the newest actual quota exhaustion event ever
       recorded for this account (Antigravity). Preserved across empty polls and
       expired windows so older transcripts cannot resurrect an already-reset window. */

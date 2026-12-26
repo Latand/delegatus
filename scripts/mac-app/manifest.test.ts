@@ -1,13 +1,13 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Window } from "happy-dom";
-import { bunArchives, digest, validatePackage, verifiedBun } from "./manifest";
-import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, intelIsTranslated, processCensus, reapEvidenceFilters, runCommand, smokeEnvironment, smokeStdio, plainFailureMessage } from "./smoke-platform.mjs";
+import { bunArchives, digest, releasePackage, validatePackage, verifiedBun } from "./manifest";
+import { alive, appSessionData, commandFailure, comparablePath, end, exited, hasFinishedPageEvidence, hasRenderedEvidence, holdSlowServer, intelIsTranslated, processCensus, reapEvidenceFilters, relaunchServerSource, runCommand, releasedStartLimit, smokeEnvironment, smokeStdio, startReleased, plainFailureMessage } from "./smoke-platform.mjs";
 
 describe("launcher platform archives", () => {
   test("keeps Darwin as the default", () => {
@@ -50,6 +50,114 @@ describe("Mac runtime manifest", () => {
   });
   test("refuses integrity different from the publisher", () => {
     expect(() => validatePackage(valid, "2.0.0", revision, "sha512-different")).toThrow();
+  });
+});
+
+describe("release tarball download", () => {
+  const version = "2.0.0";
+  const revision = "a".repeat(40);
+  const contents = "npm tarball fixture";
+  const integrity = `sha512-${digest(new TextEncoder().encode(contents), "sha512")}`;
+  const metadata = `https://registry.npmjs.org/delegatus-cli/${version}`;
+  const tarball = `https://registry.npmjs.org/delegatus-cli/-/delegatus-cli-${version}.tgz`;
+
+  async function withRegistry(
+    statuses: number[],
+    check: (requests: string[], delays: number[]) => Promise<void>,
+    body = contents,
+  ) {
+    const requests: string[] = [];
+    const delays: number[] = [];
+    let now = 0;
+    let attempt = 0;
+    const clock = spyOn(performance, "now").mockImplementation(() => now);
+    const sleep = spyOn(Bun, "sleep").mockImplementation(async (delay) => {
+      if (typeof delay !== "number") throw new Error("Expected a delay in milliseconds");
+      delays.push(delay);
+      now += delay;
+    });
+    const respond = async (...[url, init]: Parameters<typeof fetch>) => {
+      requests.push(String(url));
+      init?.signal?.throwIfAborted();
+      if (url === metadata) {
+        return Response.json({ name: "delegatus-cli", version, gitHead: revision, dist: { tarball, integrity } });
+      }
+      if (url !== tarball) throw new Error("Unexpected registry URL");
+      const status = statuses[Math.min(attempt++, statuses.length - 1)];
+      return new Response(status === 200 ? body : null, { status });
+    };
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(Object.assign(respond, {
+      preconnect: () => { throw new Error("Unexpected registry preconnect"); },
+    }));
+    try {
+      await check(requests, delays);
+    } finally {
+      fetch.mockRestore();
+      sleep.mockRestore();
+      clock.mockRestore();
+    }
+  }
+
+  test("downloads and verifies the tarball after a 404 then 200", async () => {
+    await withRegistry([404, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).resolves.toEqual({
+        version, gitHead: revision, tarball, integrity, bytes: contents.length,
+      });
+      expect(requests).toEqual([metadata, tarball, tarball]);
+      expect(delays).toEqual([5_000]);
+    });
+  });
+
+  test("backs off after successive 5xx statuses", async () => {
+    await withRegistry([500, 503, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).resolves.toHaveProperty("bytes", contents.length);
+      expect(requests).toEqual([metadata, tarball, tarball, tarball]);
+      expect(delays).toEqual([5_000, 10_000]);
+    });
+  });
+
+  test("reports the exhausted window and last HTTP status", async () => {
+    await withRegistry([404, 503], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).rejects.toThrow(
+        "Tarball download retry window (15 minutes) exhausted. Last status was HTTP 503.",
+      );
+      expect(requests).toEqual([metadata, ...delays.map(() => tarball)]);
+      expect(delays.slice(0, 5)).toEqual([5_000, 10_000, 20_000, 40_000, 60_000]);
+      expect(Math.max(...delays)).toBe(60_000);
+      expect(delays.reduce((elapsed, delay) => elapsed + delay, 0)).toBe(15 * 60_000);
+    });
+  });
+
+  test("bounds the final request by the remaining window", async () => {
+    const realTimeout = AbortSignal.timeout;
+    const timeout = spyOn(AbortSignal, "timeout").mockImplementation(ms =>
+      ms < 60_000 ? AbortSignal.abort(new DOMException("Timed out", "TimeoutError")) : realTimeout(ms));
+    try {
+      await withRegistry([404], async () => {
+        await expect(releasePackage(version, revision, integrity)).rejects.toThrow(
+          "Tarball download retry window (15 minutes) exhausted. Last status was HTTP 404.",
+        );
+        expect(timeout.mock.calls.at(-1)).toEqual([45_000]);
+      });
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  test.each([403, 429])("fails immediately on HTTP %i", async status => {
+    await withRegistry([status, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).rejects.toThrow(`Download failed: HTTP ${status}`);
+      expect(requests).toEqual([metadata, tarball]);
+      expect(delays).toEqual([]);
+    });
+  });
+
+  test("rejects a checksum mismatch after recovering from a 404", async () => {
+    await withRegistry([404, 200], async (requests, delays) => {
+      await expect(releasePackage(version, revision, integrity)).rejects.toThrow("Registry tarball checksum mismatch");
+      expect(requests).toEqual([metadata, tarball, tarball]);
+      expect(delays).toEqual([5_000]);
+    }, "different contents");
   });
 });
 
@@ -289,6 +397,122 @@ describe("Mac smoke plain failure verdict", () => {
     "STATE failed Open Logs\nLISTENER refused fixture", "STATE failed Open Logs\nSTART timed out",
   ])("rejects missing or technical window text %#", log => {
     expect(() => plainFailureMessage(log)).toThrow();
+  });
+});
+
+describe("Mac smoke released stand-in", () => {
+  // Each step is one poll of the driver's wait; no clock is involved.
+  function released(launches: { exitsAt?: number; answersAt?: number; output: string }[], polls = 10) {
+    let started = 0, poll = 0, launchedAt = 0;
+    const current = () => launches[started - 1];
+    const age = () => poll - launchedAt;
+    return {
+      starts: () => started,
+      run: () => startReleased({
+        launch: () => {
+          const own = launches[started];
+          assert(own, "no further start was expected");
+          started += 1; launchedAt = poll;
+          return { closed: () => own.exitsAt !== undefined && age() >= own.exitsAt, output: () => own.output };
+        },
+        answered: async () => current().answersAt !== undefined && age() >= current().answersAt!,
+        until: async (label: string, check: () => Promise<boolean>, _timeout?: number, diagnostics = () => "") => {
+          for (; poll < polls; poll += 1) if (await check()) return;
+          throw new Error(`Timed out: ${label}\n${diagnostics()}`);
+        },
+      }),
+    };
+  }
+
+  test("starts the old release again after its own 15 s limit stopped it", async () => {
+    const fixture = released([{ exitsAt: 3, output: `journal\n${releasedStartLimit}\n` }, { answersAt: 2, output: "" }]);
+    expect(await fixture.run()).toBe(2);
+    expect(fixture.starts()).toBe(2);
+  });
+
+  test("keeps one start while the old release is only slow", async () => {
+    const fixture = released([{ answersAt: 8, output: releasedStartLimit }]);
+    expect(await fixture.run()).toBe(1);
+  });
+
+  test("fails at once with the output when the old release exits for another reason", async () => {
+    const fixture = released([{ exitsAt: 1, output: "port in use" }]);
+    await expect(fixture.run()).rejects.toThrow("released launcher exited before it answered\nport in use");
+    expect(fixture.starts()).toBe(1);
+  });
+
+  test("stays inside the caller's one deadline when no start ever answers", async () => {
+    const fixture = released(Array.from({ length: 4 }, () => ({ exitsAt: 3, output: releasedStartLimit })));
+    await expect(fixture.run()).rejects.toThrow("Timed out: released legacy root\nstart 4");
+  });
+});
+
+describe("Mac smoke slow server", () => {
+  type Monitor = { stoppedAfter: (waiting: boolean) => number; listener?: "verified" | "refused" };
+  // The real fixture server, probed by a stand-in for the app's monitor loop.
+  async function monitored({ stoppedAfter, listener = "verified" }: Monitor, action: (context: {
+    hold: () => Promise<void>; endServer: () => Promise<void>; log: () => string; probes: () => string;
+  }) => Promise<void>) {
+    const directory = mkdtempSync(join(tmpdir(), "mac-smoke-slow-"));
+    const file = (name: string) => join(directory, name);
+    writeFileSync(file("server.mjs"), relaunchServerSource({ phase: file("phase"), handshake: file("handshake"), leakedKey: file("leaked"), probes: file("probes") }));
+    writeFileSync(file("probes"), "");
+    const server = spawn(process.execPath, [file("server.mjs"), "0"], { stdio: "ignore" });
+    const until = async (label: string, check: () => boolean) => {
+      const deadline = Date.now() + 30_000;
+      while (!check()) { if (Date.now() > deadline) throw new Error(`Timed out: ${label}`); await Bun.sleep(20); }
+    };
+    let log = "", running = true, loop: Promise<void> | undefined;
+    const probes = () => readFileSync(file("probes"), "utf8");
+    try {
+      await until("fixture handshake", () => existsSync(file("handshake")) && readFileSync(file("handshake"), "utf8").endsWith("}"));
+      const { port } = JSON.parse(readFileSync(file("handshake"), "utf8"));
+      loop = (async () => {
+        for (let failures = 0; running; await Bun.sleep(20)) {
+          let result = "ready";
+          try { await fetch(`http://127.0.0.1:${port}/api/onboarding/diagnostics`, { method: "HEAD", signal: AbortSignal.timeout(1000) }); }
+          catch (error) { result = (error as Error).name === "TimeoutError" ? "waiting" : "free"; }
+          if (result === "ready") { failures = 0; continue; }
+          failures += 1;
+          log += `MONITOR ${result} URLError; LISTENER ${listener} bun (PID 7): fixture\n`;
+          if (failures >= stoppedAfter(result === "waiting")) log += "STATE stopped\n";
+        }
+      })();
+      await action({
+        hold: () => holdSlowServer({ setPhase: phase => writeFileSync(file("phase"), phase), probes, log: () => log, until }),
+        endServer: async () => {
+          server.kill("SIGTERM");
+          await until("stopped view", () => log.includes("STATE stopped"));
+        },
+        log: () => log, probes,
+      });
+    } finally {
+      running = false; await loop;
+      if (!exited(server)) { const closed = once(server, "exit"); server.kill("SIGKILL"); await closed; }
+      rmSync(directory, { recursive: true, force: true });
+    }
+  }
+
+  test("a monitor that waits for its verified server passes the spell, then reports the ended server", async () => {
+    await monitored({ stoppedAfter: waiting => waiting ? 8 : 2 }, async ({ hold, endServer, log, probes }) => {
+      await hold();
+      expect(probes().split("\n").filter(line => line === "slow").length).toBeGreaterThanOrEqual(3);
+      expect(log()).not.toContain("STATE stopped");
+      await endServer();
+      expect(log()).toMatch(/MONITOR free .*\n(?:MONITOR .*\n)*STATE stopped/);
+    });
+  });
+
+  test("a monitor that stops after two unanswered probes fails the spell", async () => {
+    await monitored({ stoppedAfter: () => 2 }, async ({ hold }) => {
+      await expect(hold()).rejects.toThrow("a slow verified server was reported stopped");
+    });
+  });
+
+  test("a spell without a verified listener is no evidence", async () => {
+    await monitored({ stoppedAfter: () => 8, listener: "refused" }, async ({ hold }) => {
+      await expect(hold()).rejects.toThrow("the monitor met no unanswered probe of its verified server");
+    });
   });
 });
 

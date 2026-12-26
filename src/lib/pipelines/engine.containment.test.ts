@@ -34,14 +34,15 @@ test("a persisted Codex migration retry stays fenced after its target account is
 test("critical disk pressure defers new provisioning without parking and automatically resumes", async () => {
   const h = harness();
   savePipelines([]);
-  const { scheduled, advance } = provisionRetryClock(h);
+  const { advance } = provisionRetryClock(h);
   let low = true;
   h.ports.worktreeDiskWait = () => low ? "waiting for disk space: worktrees has 0.50 GiB free; retries automatically" : null;
   await createPipelineFromRequest({ task: "Disk admission", repoDir: "/repo", stages: RUN_STAGES as never }, h.ports);
   await tickPipelines([], h.ports);
   expect(loadPipelines()[0]).toMatchObject({ state: "provisioning", stateDetail: expect.stringContaining("waiting for disk space:") });
   expect(h.calls.some(call => call.includes("worktree add"))).toBe(false);
-  expect(scheduled).toContain(60_000);
+  // Provisioning owns the timer and wakes the controller when it is due.
+  expect(loadPipelines()[0]!.provisioningJob?.retryAt).toBe(Date.parse(h.ports.now()) + 60_000);
   // The wait has no exhausted retry budget, even after days of pressure.
   advance(7 * 24 * 60 * 60_000);
   await tickPipelines([], h.ports);
@@ -135,8 +136,8 @@ test("stored default-advance needs_review resumes after its already passed final
   savePipelines([parked]);
   await tickPipelines([], h.ports);
   const current = loadPipelines()[0]!;
-  expect(current.state).toBe("running");
-  expect(current.cursor?.activatedBy?.budgetRecheck).toBe(true);
+  expect(current.state).toBe("completed");
+  expect(current.cursor).toBeNull();
   expect(current.reviewPending).toBeUndefined();
   expect(current.runs.find(run => run.stageId === "build")!.attempts).toHaveLength(2);
 }, TERMINAL_BUDGET_TEST_TIMEOUT_MS);
@@ -454,7 +455,8 @@ test("the production pre-publication retry gate requires original launch and mes
   const reads: string[] = [];
   const client = {
     snapshot: async () => journal.snapshot(),
-    events: async (after: number) => journal.replay(after),
+    launchDispatchEvidence: async (conversation: string, launch: string, message: string) =>
+      journal.launchDispatchEvidence(conversation, launch, message),
     operationStatus: async (id: string) => {
       reads.push(id);
       if (unavailable) throw new Error("runtime host request timed out");
@@ -472,11 +474,11 @@ test("the production pre-publication retry gate requires original launch and mes
     const readCount = reads.length;
     expect(await ports.unpublishedLaunchRetrySafe!(launchId, cancelled.signal)).toBe(false);
     expect(reads.length).toBe(readCount);
-    const replay = client.events;
-    client.events = async () => ({ reset: true, floorSeq: 1, events: [] });
+    const evidence = client.launchDispatchEvidence!;
+    client.launchDispatchEvidence = async (...args) => ({ ...await evidence(...args), complete: false });
     expect(await ports.unpublishedLaunchRetrySafe!(launchId)).toBe(false);
-    client.events = replay;
-    expect(reads).toEqual(Array.from({ length: 3 }, () => [launchId, `spawn_message_${launchId}`]).flat());
+    client.launchDispatchEvidence = evidence;
+    expect(reads).toEqual(Array.from({ length: 4 }, () => [launchId, `spawn_message_${launchId}`]).flat());
     unavailable = true;
     await expect(ports.unpublishedLaunchRetrySafe!(launchId)).rejects.toThrow("timed out");
     unavailable = false;
@@ -533,7 +535,9 @@ test.each([false, true])("pre-publication replacement persists one new activatio
 });
 
 
-test.each(parkedAccountCases)("recovery admission: target quota changes after selection for $engine $kind", async ({ engine, kind }) => {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each(parkedAccountCases.filter(item => item.engine === "codex"))("recovery admission: target quota changes after selection for $engine $kind", async ({ engine, kind }) => {
   const f = await parkedAccountHarness(engine, kind);
   await tickPipelines([], f.h.ports);
   expect(loadPipelines()[0]!.state).toBe("needs_decision");
@@ -566,7 +570,9 @@ test.each(parkedAccountCases)("recovery admission: target quota changes after se
 });
 
 
-test.each((["claude", "codex"] as const).flatMap(engine => (["headroom", "reset"] as const).map(event => ({ engine, event }))))
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+test.each((["codex"] as const).flatMap(engine => (["headroom", "reset"] as const).map(event => ({ engine, event }))))
 ("recovery admission: $engine exhausted target stays fenced across later signout until $event", async ({ engine, event }) => {
   const f = await parkedAccountHarness(engine, "usage_limit");
   await tickPipelines([], f.h.ports);
@@ -722,7 +728,9 @@ test.each(["completed", "open"] as const)("a held restart proposal waits for led
         conversationRestartCut: production.conversationRestartCut,
         conversationRestartCutHeld: production.conversationRestartCutHeld,
         stopInterruptedStageAgent: async (...args) => { stops += 1; return production.stopInterruptedStageAgent!(...args); },
-        conversationHostUnavailableSince: async () => new Date(Date.now() - 5 * 60_000).toISOString(),
+        /* Within the bounded restart hold: past it, a gone host is replaced
+           whatever the evidence reads (engine.succession.test.ts). */
+        conversationHostUnavailableSince: async () => new Date(Date.parse(h.ports.now()) - 90_000).toISOString(),
       };
       for (let tick = 0; tick < 3; tick += 1) await tickPipelines([entry(transcriptPath)], ports);
       expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);

@@ -259,7 +259,7 @@ export function observedAccountFields(raw: unknown, authPresent: boolean): Pick<
     authHealth, plan, limits: parseAccountLimits(record.limits), resetCredits: parseResetCredits(record.resetCredits) };
 }
 export type AccountLoadState = "loading" | "ready" | "error";
-export type AccountOperation = "refresh" | "add" | "switch" | "login" | "remove" | "restore" | "cleanup" | "terminal" | "refreshLimits" | "resetCredit";
+export type AccountOperation = "refresh" | "add" | "switch" | "login" | "remove" | "restore" | "cleanup" | "terminal" | "refreshLimits" | "resetCredit" | "hide" | "show";
 
 /** The per-card limits actions (issues #1418, #1373) run one at a time and
     keep the rest of the panel usable; this names the card and the action. */
@@ -279,6 +279,7 @@ export type AccountNoticeKey =
   | "accounts.limitsRefreshFailed"
   | "accounts.resetUsed" | "accounts.resetNone" | "accounts.resetNothing" | "accounts.resetFailed"
   | "accounts.removed.restoreFailed"
+  | "accounts.inactive.hideFailed" | "accounts.inactive.showFailed" | "accounts.inactive.defaultRefused"
   | ClaudeLoginErrKey;
 
 export interface AccountNotice {
@@ -475,13 +476,20 @@ export interface HiddenAccount {
 }
 
 export interface EngineAccountsSnapshot {
+  /** Accounts that take work. Every picker, badge and sign-in prompt reads this. */
   accounts: AccountOption[];
+  /** Accounts the operator hid («Сховати»), for the accounts panel's collapsed
+      «Неактивні» group only. No other surface lists or prompts for them.
+      Every store read sets it; a hand-built state may leave it out. */
+  inactive?: AccountOption[];
   /** Removed default homes, offered back beside the add-account form. */
   hidden: HiddenAccount[];
   active: string;
   /** Changes for each optimistic, confirmed, or reverted account identity. */
   identityVersion: number;
   status: AccountLoadState;
+  /** Whether the engine's command resolves, as the last answered read said; absent before it. */
+  cli?: "found" | "missing" | null;
   notice: AccountNotice | null;
   challenge: DeviceAuth | null;
   mutation: AccountOperation | null;
@@ -521,6 +529,9 @@ export interface EngineAccountsState extends EngineAccountsSnapshot {
   retryLogin: (accountId: string) => Promise<boolean>;
   /** Removes one account (Main is only hidden); its answer lands on `removal`. */
   remove: (accountId: string) => Promise<boolean>;
+  /** Hides an account from work («Сховати») or shows it again; its row moves
+      between `accounts` and `inactive` at once and back on a refusal. */
+  setInactive?: (accountId: string, inactive: boolean) => Promise<boolean>;
   /** Lists a hidden Main again, from the removal summary or from account
       setup; the summary, when open, says how it went, else the notice line. */
   restore: (accountId: string) => Promise<boolean>;
@@ -560,6 +571,7 @@ export interface EngineAccountsStore extends EngineAccountsState {
 
 const INITIAL_SNAPSHOT: EngineAccountsSnapshot = {
   accounts: [],
+  inactive: [],
   hidden: [],
   active: "",
   identityVersion: 0,
@@ -577,26 +589,35 @@ const INITIAL_SNAPSHOT: EngineAccountsSnapshot = {
 
 interface EngineResponse {
   active: string;
+  cli: "found" | "missing" | null;
   accounts: AccountOption[];
+  inactive: AccountOption[];
   hidden: HiddenAccount[];
   migration: EngineMigration | null;
   autoBalance: AutoBalance | null;
 }
 
 function accountResponse(body: unknown, engine: Engine): EngineResponse {
-  const section = (body as Record<string, unknown> | null)?.[engine] as { active?: unknown; accounts?: unknown; hidden?: unknown; migration?: unknown; autoBalance?: unknown } | undefined;
+  const section = (body as Record<string, unknown> | null)?.[engine] as { active?: unknown; cli?: unknown; accounts?: unknown; inactive?: unknown; hidden?: unknown; migration?: unknown; autoBalance?: unknown } | undefined;
   if (typeof section?.active !== "string" || !Array.isArray(section.accounts)) throw new Error("accounts response invalid");
-  const accounts = section.accounts.map((raw): AccountOption => {
+  const row = (raw: unknown): AccountOption => {
     const account = raw as AccountOption & { login?: unknown };
     const login = engine === "claude" ? parseClaudeLogin(account.login) : null;
     // The phase is authoritative for pending state (C3): a nonterminal login
     // keeps the row pending even when the server's raw `loginPending` lags.
     const loginPending = login ? NONTERMINAL_CLAUDE_LOGIN_PHASES.has(login.phase) : account.loginPending === true;
     return { ...account, nextChosen: (raw as { nextChosen?: unknown }).nextChosen === true, ...observedAccountFields(raw, account.authPresent), login, loginPending, projects: parseBoundProjects((raw as { projects?: unknown }).projects) };
-  });
+  };
+  const accounts = section.accounts.map(row);
+  /* An older server sends no `inactive`: nothing is hidden then. A hidden row
+     the server also listed as active is shown, never dropped. */
+  const inactive = (Array.isArray(section.inactive) ? section.inactive.map(row) : [])
+    .filter((account) => !accounts.some((listed) => listed.id === account.id));
   return {
     active: section.active,
+    cli: section.cli === "found" || section.cli === "missing" ? section.cli : null,
     accounts,
+    inactive,
     hidden: hiddenAccountsOf(section.hidden),
     migration: parseEngineMigration(section.migration),
     autoBalance: parseAutoBalance(section.autoBalance),
@@ -706,11 +727,13 @@ export function createEngineAccountsStore(
       codex device login or a draining migration keeps the slower 10 000 ms. */
   const desiredIntervalMs = (): number | null => {
     if (listeners.size === 0) return null;
-    const fastLogin = snapshot.accounts.some(
+    /* A sign-in started from the «Неактивні» group polls like any other. */
+    const rows = [...snapshot.accounts, ...snapshot.inactive ?? []];
+    const fastLogin = rows.some(
       (account) => account.login != null && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(account.login.phase),
     );
     if (fastLogin) return 2_500;
-    if (snapshot.accounts.some((account) => account.loginPending) || snapshot.migration?.state === "draining") return 10_000;
+    if (rows.some((account) => account.loginPending) || snapshot.migration?.state === "draining") return 10_000;
     return null;
   };
   const updatePolling = () => {
@@ -783,11 +806,12 @@ export function createEngineAccountsStore(
     try {
       const response = await fetcher("/api/accounts", { signal: controller.signal });
       if (!response.ok) throw new Error("accounts request failed");
-      const { active, accounts, hidden, migration, autoBalance } = accountResponse(await response.json(), engine);
+      const { active, cli, accounts, inactive, hidden, migration, autoBalance } = accountResponse(await response.json(), engine);
       if (generation !== requestGeneration) return false;
       activeRequest = null;
       const loginSucceeded = accounts.some((account) => {
-        const previous = snapshot.accounts.find((candidate) => candidate.id === account.id);
+        const previous = snapshot.accounts.find((candidate) => candidate.id === account.id)
+          ?? snapshot.inactive?.find((candidate) => candidate.id === account.id);
         if (engine === "claude") return previous?.login && NONTERMINAL_CLAUDE_LOGIN_PHASES.has(previous.login.phase)
           && previous.login.operationId === account.login?.operationId && account.login.phase === "authenticated";
         return engine === "codex" && previous?.loginPending && !account.loginPending
@@ -796,7 +820,9 @@ export function createEngineAccountsStore(
       setSnapshot({
         ...snapshot,
         active,
+        cli,
         accounts: spendingOverlay(currentLogins(accounts)),
+        inactive: currentLogins(inactive),
         limitsVersion: snapshot.limitsVersion + (loginSucceeded ? 1 : 0),
         hidden,
         migration,
@@ -1048,14 +1074,15 @@ export function createEngineAccountsStore(
           throw new Error("login retry failed");
         }
         // Replace the account's login op in place — the row is never removed (C8).
-        const label = snapshot.accounts.find((account) => account.id === accountId)?.label ?? accountId;
-        const accounts = snapshot.accounts.map((account) =>
+        const label = [...snapshot.accounts, ...snapshot.inactive ?? []].find((account) => account.id === accountId)?.label ?? accountId;
+        const pending = (rows: AccountOption[]) => rows.map((account) =>
           account.id === accountId
             ? { ...account, login, authPresent: false, loginState: "pending" as const, loginPending: NONTERMINAL_CLAUDE_LOGIN_PHASES.has(login.phase) }
             : account,
         );
         patchSnapshot({
-          accounts,
+          accounts: pending(snapshot.accounts),
+          inactive: pending(snapshot.inactive ?? []),
           notice: { kind: "success", operation: "login", messageKey: "accounts.claudeLoginStarted", target: label, action: null },
         });
       } catch {
@@ -1064,7 +1091,7 @@ export function createEngineAccountsStore(
            its reason and its own Retry; the notice is for the case where it
            is not (the route or the network failed before an attempt existed),
            and then it carries the route's code. */
-        const row = snapshot.accounts.find((account) => account.id === accountId);
+        const row = [...snapshot.accounts, ...snapshot.inactive ?? []].find((account) => account.id === accountId);
         const shownOnRow = row?.login?.result?.status === "failure";
         patchSnapshot({
           notice: shownOnRow
@@ -1115,6 +1142,50 @@ export function createEngineAccountsStore(
         removing: null,
         removal: { kind: "removed", summary: removalSummaryOf(accountId, label, body) },
       });
+      await refresh();
+      return true;
+    });
+  };
+
+  const setInactive = (accountId: string, inactive: boolean): Promise<boolean> => {
+    if (engine !== "claude" && engine !== "codex") return Promise.resolve(false);
+    return runMutation(inactive ? "hide" : "show", async () => {
+      const hidden = snapshot.inactive ?? [];
+      const from = inactive ? snapshot.accounts : hidden;
+      const row = from.find((account) => account.id === accountId);
+      if (!row) return false;
+      const before = { accounts: snapshot.accounts, inactive: hidden };
+      /* The row moves at once; a refusal puts it back and says why. */
+      patchSnapshot(inactive
+        ? { accounts: snapshot.accounts.filter((account) => account.id !== accountId), inactive: [...hidden, { ...row, nextChosen: false }] }
+        : { inactive: hidden.filter((account) => account.id !== accountId), accounts: [...snapshot.accounts, row] });
+      let code: string | null = null;
+      try {
+        const response = await mutationRequest("/api/accounts/inactive", {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ engine, accountId, inactive }),
+        });
+        if (!response.ok) {
+          code = codeOf(await response.json().catch(() => null));
+          throw new Error("visibility change refused");
+        }
+      } catch {
+        patchSnapshot({
+          ...before,
+          notice: {
+            kind: "error",
+            operation: inactive ? "hide" : "show",
+            messageKey: code === "default_account" ? "accounts.inactive.defaultRefused" : inactive ? "accounts.inactive.hideFailed" : "accounts.inactive.showFailed",
+            target: row.label,
+            action: null,
+          },
+        });
+        await refresh();
+        return false;
+      }
+      if (snapshot.notice?.operation === "hide" || snapshot.notice?.operation === "show") patchSnapshot({ notice: null });
+      patchSnapshot({ identityVersion: snapshot.identityVersion + 1 });
       await refresh();
       return true;
     });
@@ -1342,6 +1413,7 @@ export function createEngineAccountsStore(
     },
     getSnapshot: () => snapshot,
     get accounts() { return snapshot.accounts; },
+    get inactive() { return snapshot.inactive; },
     get hidden() { return snapshot.hidden; },
     get active() { return snapshot.active; },
     get identityVersion() { return snapshot.identityVersion; },
@@ -1364,6 +1436,7 @@ export function createEngineAccountsStore(
     cancelLogin,
     retryLogin,
     remove,
+    setInactive,
     restore,
     cleanupOrphans,
     dismissRemoval,
@@ -1412,6 +1485,7 @@ export function useEngineAccounts(engine: Engine): EngineAccountsState {
     cancelLogin: store.cancelLogin,
     retryLogin: store.retryLogin,
     remove: store.remove,
+    setInactive: store.setInactive,
     restore: store.restore,
     cleanupOrphans: store.cleanupOrphans,
     dismissRemoval: store.dismissRemoval,

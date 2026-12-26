@@ -1,11 +1,12 @@
 import { codexAccountSpendsCredits } from "@/lib/accounts/creditPolicy";
-import { agentRegistry } from "@/lib/agent/registry";
+import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { ENGINE_MODELS } from "@/lib/agent/models";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { fastestTier, raisesTier, type TurboTier } from "@/lib/accounts/codexServiceTiers";
 import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { conversationProjectKey } from "@/lib/accounts/conversationProject";
 import { allowedAccountIdsForProject, projectsForAccount } from "@/lib/accounts/projectBindings";
+import type { RuntimeHostClient } from "@/lib/runtime/client";
 import { launchServiceTier } from "@/lib/runtime/codexTurnProfile";
 import { tierCutState } from "@/lib/runtime/tierSwitch";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -234,16 +235,7 @@ function productionPorts(): TurboSweepPorts {
       const { cancelTierCut } = await import("@/lib/runtime/tierSwitch");
       await cancelTierCut(conversationId, operationId);
     },
-    continueConversation: async (conversationId, key) => {
-      const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
-      const { delegatusMessageOrigin } = await import("@/lib/runtime/agentMessageAuthor");
-      const conversation = agentRegistry().conversation(conversationId as ViewerConversationId);
-      const generation = conversation?.generations.at(-1);
-      if (!conversation || !generation) throw new Error("the conversation is no longer registered");
-      const result = await enqueueStructuredMessage({ conversationId, path: generation.path, text: CONTINUATION, clientMessageId: key.slice(0, 128), policy: "queue", images: [],
-        origin: delegatusMessageOrigin("turbo", conversationProjectKey(conversation.projectOwnership, generation.launchProfile), generation.launchProfile.cwd) });
-      if (!result?.ok) throw new Error(result && "error" in result ? String(result.error) : "the continuation was not accepted");
-    },
+    continueConversation: (conversationId, key) => continueAfterTierCut(conversationId, key),
     stageTier: async (stage, tier, cut, episode) => {
       const { patchPipeline, defaultPipelinePorts } = await import("@/lib/pipelines/engine");
       const { findControllerPipeline } = await import("@/lib/pipelines/store");
@@ -287,6 +279,24 @@ function productionPorts(): TurboSweepPorts {
     },
     notify: (project, key, text) => deliverTurboSeatNotice(project, key, text),
   };
+}
+
+/** Resume the turn Turbo cut, with the authority of that turn. */
+export async function continueAfterTierCut(conversationId: string, key: string,
+  dependencies?: { registry: () => AgentRegistry; client: () => RuntimeHostClient; enabled: () => boolean; kick: () => Promise<void> }): Promise<void> {
+  const { enqueueStructuredMessage } = await import("@/lib/runtime/structuredMessageDelivery");
+  const { delegatusMessageOrigin } = await import("@/lib/runtime/agentMessageAuthor");
+  const { carryCutTurn } = await import("@/lib/runtime/telegramAuthority");
+  const registry = dependencies?.registry() ?? agentRegistry();
+  const lookup = (id: string) => registry.conversation(id as ViewerConversationId);
+  const conversation = lookup(conversationId);
+  const generation = conversation?.generations.at(-1);
+  if (!conversation || !generation) throw new Error("the conversation is no longer registered");
+  const teammate = carryCutTurn(lookup, conversation.id, key);
+  const result = await enqueueStructuredMessage({ conversationId, path: generation.path, text: CONTINUATION, clientMessageId: key.slice(0, 128), policy: "queue", images: [],
+    origin: { ...delegatusMessageOrigin("turbo", conversationProjectKey(conversation.projectOwnership, generation.launchProfile), generation.launchProfile.cwd),
+      ...(teammate ? { teammate: true as const } : {}) } }, dependencies);
+  if (!result?.ok) throw new Error(result && "error" in result ? String(result.error) : "the continuation was not accepted");
 }
 
 /** One seat notice through the project-addressed channel; the key makes a retry the same message. */

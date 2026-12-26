@@ -5,20 +5,21 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useRuntimeSessionForConversation } from "@/hooks/useRuntime";
-import { useLocale, type MessageKey } from "@/lib/i18n";
+import type { MessageKey } from "@/lib/i18n";
 import type { McpCallLink } from "@/lib/mcp/presentation";
 import { parseSeatDeputyView, type SeatDeputyView } from "@/lib/orchestrator/deputyView";
+import { useFeedSeatLocale } from "@/hooks/useSeatLocale";
 
 import { ChevronDown, ChevronRight } from "../icons";
-import { EngineMark } from "../EngineMark";
-import { ENGINE_LABEL, FeedItem } from "../feed/FeedItem";
-import { GalleryOwnerProvider } from "../feed/Lightbox";
 import { createFeedSession, type FeedSnapshot } from "../feed/parse";
 import { DeputyInkContext, DeputyMark } from "./deputyInk";
 import { quoteHead } from "./deputyPlacement";
-import { LiveMcpLinkChip, LiveTurnRows, useConversationAvailability } from "./LiveTurnRows";
 import { publishCanonicalAssistantClaims, useCanonicalAssistantClaims, visibleRuntimeLiveTurnItems } from "./liveTurnHandoff";
 import { FeedMessageRow } from "./OutboxBubbles";
+import { EntityLinks } from "../feed/timeline/CallDetail";
+import { Point } from "../feed/timeline/parts";
+import { Timeline, TimelineItem } from "../feed/timeline/Timeline";
+import type { FeedEngine } from "../feed/tools";
 
 /**
  * The orchestrator's parallel self, as a block of the seat's own feed
@@ -31,8 +32,8 @@ import { FeedMessageRow } from "./OutboxBubbles";
  * Caption: the seat's engine mark in a dashed ring, «Orchestrator · parallel
  * self», the start time and the state. Body: the deputy's own rows, hanging
  * from a dashed edge — its canonical records read past the fork prefix, and
- * its in-flight rows from its runtime session through the feed's own
- * `LiveTurnRows` and claim handoff. Finished, the block collapses to one line
+ * its in-flight rows from its runtime session, drawn by the feed's own
+ * timeline. Finished, the block collapses to one line
  * with the entity chips of what it touched; the chevron expands it again.
  */
 
@@ -140,8 +141,8 @@ function clock(iso: string): string {
   return `${String(at.getHours()).padStart(2, "0")}:${String(at.getMinutes()).padStart(2, "0")}`;
 }
 
-export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnly = false }: { deputy: SeatDeputyView; engine?: string; readOnly?: boolean }) {
-  const { t } = useLocale();
+export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnly = false }: { deputy: SeatDeputyView; engine?: FeedEngine; readOnly?: boolean }) {
+  const { t } = useFeedSeatLocale();
   const [retried, setRetried] = useState<SeatDeputyView | null>(null);
   const deputy = retried?.askId === receivedDeputy.askId && (retried.attempt ?? 0) > (receivedDeputy.attempt ?? 0) ? retried : receivedDeputy;
   const [retrying, setRetrying] = useState(false);
@@ -162,7 +163,6 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
     finally { setRetrying(false); }
   };
   const phone = useIsMobile();
-  const availability = useConversationAvailability();
   const live = deputy.state !== "ended";
   const warn = deputy.outcome !== null && deputy.outcome !== "done";
 
@@ -189,12 +189,13 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
   const records = useDeputyRecords(deputy.askId, open, live);
   const session = useMemo(
     () => createFeedSession({ engine: engine as "claude", fmt: "claude", showSvc: false, lineFilter: "" }),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- another ask is another transcript
     [deputy.askId, engine],
   );
   const ownLines = useMemo(() => withoutDeliveredAsk(records.lines), [records.lines]);
   const feed = useMemo(
-    () => (ownLines.length ? session.feed(ownLines, 0, live) : EMPTY_FEED),
-    [session, ownLines, live],
+    () => (ownLines.length ? session.feed(ownLines, 0) : EMPTY_FEED),
+    [session, ownLines],
   );
   const claimsKey = `deputy:${deputy.askId}`;
   const claims = useCanonicalAssistantClaims(claimsKey);
@@ -237,7 +238,7 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
           not to the seat — and a team install stamps the sender the route
           recorded in front of that. */}
       <div data-feed-key={`${blockKey}:head`} data-feed-kind="user" data-deputy-head data-deputy-head-author={deputy.ask.origin.kind}>
-        <div data-deputy-addressee className="-mb-2 flex min-h-5 items-center justify-end gap-1.5 text-label text-muted">
+        <div data-deputy-addressee className="tl-inset -mb-2 flex min-h-5 items-center gap-1.5 text-label text-muted">
           {deputy.ask.sender ? (
             <span data-deputy-sender className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-accent" style={deputy.ask.sender.color ? { background: deputy.ask.sender.color } : undefined} aria-hidden />
@@ -249,15 +250,14 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
           <span className="font-semibold text-secondary">{t("deputy.addressee")}</span>
         </div>
         {deputy.ask.origin.kind === "operator" ? (
-          <FeedMessageRow readOnly={readOnly} entry={null} canonical={{ text: deputy.ask.text }} />
+          <FeedMessageRow readOnly={readOnly} entry={null} canonical={{ text: deputy.ask.text, at: Date.parse(deputy.startedAt) }} />
         ) : (
           /* An agent wrote this ask (the voice gateway relaying), so it is the
              feed's internal card naming the sender's role, never the
              operator's bubble (#1117). */
-          <FeedItem item={{
+          <TimelineItem item={{
             kind: "tmsg",
             ts: deputy.startedAt,
-            dir: "in",
             peer: deputy.ask.origin.role ?? t("render.agentPeer"),
             summary: "",
             text: deputy.ask.text,
@@ -328,7 +328,7 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
             </span>
             {links.map((link) => (
               <span key={`${link.kind}:${link.id}`} className="pointer-events-auto relative z-10" data-deputy-chip={link.kind}>
-                <LiveMcpLinkChip link={link} availability={availability} />
+                <EntityLinks links={[link]} />
               </span>
             ))}
           </span>
@@ -339,7 +339,7 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
       )}
 
       {open ? (
-        <div data-deputy-body className={`relative${phone ? " pl-3" : ""}${settle}`}>
+        <div data-deputy-body className={`relative${settle}`}>
           {/* The dashed edge spans the block's body, from the caption to its
               last row: in the avatar column on the desktop, at the gutter on
               the phone. */}
@@ -350,16 +350,9 @@ export function DeputyBlock({ deputy: receivedDeputy, engine = "claude", readOnl
           />
           <DeputyInkContext.Provider value>
             {records.missing ? (
-              <div data-deputy-missing className={`${phone ? "" : "ml-9 "}py-1 text-caption text-muted`}>{t("deputy.transcriptRemoved")}</div>
+              <div data-deputy-missing className="tl-inset py-1 text-caption text-muted">{t("deputy.transcriptRemoved")}</div>
             ) : null}
-            {feed.items.map(({ key, anchorKey, item }) => (
-              <div key={key} data-feed-key={`${blockKey}:${anchorKey ?? key}`} data-feed-kind={item.kind} data-deputy-row>
-                <GalleryOwnerProvider value={item}>
-                  <FeedItem item={item} />
-                </GalleryOwnerProvider>
-              </div>
-            ))}
-            {liveItems.length ? <LiveTurnRows items={liveItems} /> : null}
+            <Timeline entries={feed.items} live={liveItems} running={live} engine={engine} memoryKey={blockKey} prefix={`${blockKey}:`} />
           </DeputyInkContext.Provider>
         </div>
       ) : null}
@@ -378,7 +371,7 @@ function DeputyCaption({ engine, phone, started, stateWord, live, warn, open, to
   toggleLabel: string;
   onToggle: () => void;
 }) {
-  const { t } = useLocale();
+  const { t } = useFeedSeatLocale();
   return (
     <div data-deputy-caption className={`flex min-w-0 items-center gap-2 text-label text-muted ${phone ? "min-h-11" : "min-h-7"}`}>
       <span className={`flex shrink-0 items-center ${phone ? "" : "w-6.5 justify-center"}`}><DeputyMark engine={engine} /></span>
@@ -403,34 +396,21 @@ function DeputyCaption({ engine, phone, started, stateWord, live, warn, open, to
 }
 
 /**
- * The seat's own participant line, over a seat row the window has to name
- * (docs/design/ghost-seat.md §6.1): the first seat row after a drawn block,
- * «Orchestrator · continuing «Go through the review…»», so the seat's answer is
- * never read as the answer to the ask above it; and the seat's live turn while
- * a parallel self streams beside it, «Orchestrator». The seat's own ink, in
- * the text column its rows already use.
- *
- * On the phone every seat prose row already carries a header naming the
- * engine, so the line takes the same shape and the same name there — the
- * glyph and «Claude» — and a resuming prose row folds the continuation into
- * its own header instead (`FeedItem`'s `resumesAsk`). One name per row, and
- * the live turn is called what its settled row will be.
+ * The seat's own participant line, over the first of its rows after a drawn
+ * block (docs/design/ghost-seat.md §6.1): «Orchestrator · continuing «Go
+ * through the review…»», so the seat's work is never read as the answer to the
+ * ask above it. An answer says the same in its own head (`AnswerRow`).
  */
-export function SeatSpeakerLine({ resumes, engine = "claude" }: { resumes?: { ask: string | null }; engine?: string }) {
-  const { t } = useLocale();
-  const phone = useIsMobile();
-  const ask = resumes?.ask ? quoteHead(resumes.ask) : null;
+export function SeatSpeakerLine({ ask }: { ask: string | null }) {
+  const { t } = useFeedSeatLocale();
   return (
-    <div
-      data-seat-speaker={resumes ? "resumes" : "live"}
-      className={`${phone ? "pt-2" : "-mb-2 ml-9 mt-3"} flex min-h-5 min-w-0 items-center gap-1.5 text-label text-muted`}
-      title={resumes?.ask ?? undefined}
-    >
-      {phone ? <EngineMark engine={engine} size={16} tone="inherit" className="h-4 w-4 shrink-0 text-secondary" /> : null}
-      <span data-seat-speaker-name className="shrink-0 font-semibold text-secondary">
-        {phone ? ENGINE_LABEL[engine as keyof typeof ENGINE_LABEL] ?? engine : t("roleCopy.orchestrator.name")}
-      </span>
-      {ask ? <span className="min-w-0 truncate">{`· ${t("deputy.resumes", { ask })}`}</span> : null}
-    </div>
+    <Point data-seat-speaker="resumes">
+      <div className="tl-line" title={ask ?? undefined}>
+        <span className="tl-cut">
+          <span data-seat-speaker-name className="font-semibold text-primary">{t("roleCopy.orchestrator.name")}</span>
+          {ask ? ` · ${t("deputy.resumes", { ask: quoteHead(ask) })}` : null}
+        </span>
+      </div>
+    </Point>
   );
 }

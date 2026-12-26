@@ -16,8 +16,8 @@ const reviewId = `pr_${"7e".repeat(16)}`;
 const reportId = `rpt_${"a6".repeat(12)}`;
 const seat = "project-b";
 const record = { message_id: "publication", relation: "reply_chain", project: { key: seat, name: "Orchard" },
-  task_id: "orchard-labels", source_seat: "orchard-seat", pipeline_id: "orchard-lane", pr: publicationPr } as const;
-const form: OwnerPublication = { ...record, kind: "decision_form", review_id: reviewId, state: "open", lane_head: null };
+  task_id: "orchard-labels", source_seat: "orchard-seat", pipeline_id: "orchard-lane", pr: publicationPr, link: null, checked_revision: null } as const;
+const form: OwnerPublication = { ...record, kind: "decision_form", review_id: reviewId, state: "open" };
 const report: OwnerPublication = { ...record, kind: "bridge_report", report_id: reportId, state: "question" };
 const fixtures = [
   { id: "form", publication: form, expected: [reviewId, "#27", publicationPr.url],

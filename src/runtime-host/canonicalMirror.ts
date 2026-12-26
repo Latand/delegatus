@@ -2,8 +2,12 @@ import fs from "node:fs";
 
 import { retryTransientNetwork } from "@/lib/git/transientFailure";
 import {
+  CANONICAL_MAIN_REF,
   canonicalRevisionQuery,
+  DeploymentRevisionRefused,
   isExactRevision,
+  isRevisionPrefix,
+  resolveTrackedCommitPrefix,
   REQUESTED_REVISION_REFUSAL,
   revisionNotFoundMessage,
 } from "@/lib/runtime/canonicalRevision";
@@ -54,6 +58,12 @@ async function isValidBareMirror(directory: string, run: CanonicalMirrorDependen
   }
 }
 
+async function isShallowMirror(directory: string, run: CanonicalMirrorDependencies["run"]): Promise<boolean> {
+  const value = (await run(["git", "--git-dir", directory, "rev-parse", "--is-shallow-repository"])).trim();
+  if (value !== "true" && value !== "false") throw new Error("Could not determine canonical mirror history depth");
+  return value === "true";
+}
+
 function syncDirectory(directory: string): void {
   const fd = fs.openSync(directory, "r");
   try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
@@ -62,6 +72,7 @@ function syncDirectory(directory: string): void {
 export async function ensureCanonicalMirror(
   options: CanonicalMirrorOptions,
   dependencies: CanonicalMirrorDependencies,
+  requireCompleteHistory = false,
 ): Promise<void> {
   fs.mkdirSync(options.deploymentDir, { recursive: true, mode: 0o700 });
   const now = dependencies.now ?? Date.now;
@@ -95,9 +106,12 @@ export async function ensureCanonicalMirror(
     fs.rmSync(incomingDir, { recursive: true, force: true });
   }
   await dependencies.run(["git", "--git-dir", options.mirrorDir, "remote", "set-url", "origin", options.remote]);
-  await retryNetwork(() => runNetwork(
-    ["git", "--git-dir", options.mirrorDir, "fetch", "--prune", "origin", "+refs/heads/*:refs/heads/*"],
-  ));
+  await retryNetwork(async () => {
+    // Accept shallow updates so Git cannot silently skip a changed branch.
+    const depth = requireCompleteHistory ? ["--update-shallow"] : [];
+    if (requireCompleteHistory && await isShallowMirror(options.mirrorDir, dependencies.run)) depth.push("--unshallow");
+    await runNetwork(["git", "--git-dir", options.mirrorDir, "fetch", "--prune", ...depth, "origin", "+refs/heads/*:refs/heads/*"]);
+  });
 }
 
 /**
@@ -110,33 +124,49 @@ export async function ensureCanonicalMirror(
  */
 export async function resolveCanonicalRevision(
   requested: string,
-  options: Pick<CanonicalMirrorOptions, "mirrorDir" | "remote">,
-  dependencies: CanonicalMirrorDependencies & { ensureMirror(): Promise<void> },
+  options: Pick<CanonicalMirrorOptions, "mirrorDir" | "remote"> & { trackedRef?: string },
+  dependencies: CanonicalMirrorDependencies & { ensureMirror(requireCompleteHistory?: boolean): Promise<void> },
 ): Promise<string> {
+  if (isRevisionPrefix(requested) || (options.trackedRef !== undefined && isExactRevision(requested.toLowerCase()))) {
+    const ref = options.trackedRef ?? CANONICAL_MAIN_REF;
+    if (!ref.startsWith("refs/heads/")) throw new Error("Invalid tracked deployment branch");
+    await dependencies.run(["git", "check-ref-format", ref]);
+    await dependencies.ensureMirror(true);
+    if (await isShallowMirror(options.mirrorDir, dependencies.run)) {
+      throw new Error("The canonical remote did not provide complete tracked branch history");
+    }
+    const history = await dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-list", ref, "--"]);
+    return resolveTrackedCommitPrefix(history, requested);
+  }
   const query = canonicalRevisionQuery(requested);
   if (!query) throw new Error(REQUESTED_REVISION_REFUSAL);
-  const readRevision = async (): Promise<string> => {
+  const git = (...args: string[]) => dependencies.run(["git", "--git-dir", options.mirrorDir, ...args]);
+  const readRevision = async (): Promise<string | null> => {
     if (isExactRevision(requested)) {
-      // A ref whose name is 40 hex characters must not stand in for a missing
-      // object. Check its unpeeled identity before retaining commit peeling.
-      const object = await dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-parse", "--verify", `${requested}^{object}`]);
+      // Enumerate literal object IDs so a branch named after an absent SHA
+      // cannot stand in for it. A successful empty result proves absence.
+      const object = await git("rev-parse", `--disambiguate=${requested}`);
+      if (!object) return null;
       if (object !== requested) throw new Error("canonical object does not match the requested revision");
+      const type = await git("cat-file", "-t", `${object}^{}`);
+      if (type === "tree" || type === "blob") return null;
+    } else {
+      const ref = requested === "origin/main" ? CANONICAL_MAIN_REF : requested;
+      const refs = await git("for-each-ref", "--format=%(refname)", ref);
+      if (!refs.split("\n").includes(ref)) return null;
     }
-    return dependencies.run(["git", "--git-dir", options.mirrorDir, "rev-parse", "--verify", query]);
+    const revision = await git("rev-parse", "--verify", query);
+    if (!isExactRevision(revision)) throw new Error("canonical repository returned an invalid revision");
+    return revision;
   };
   if (isExactRevision(requested) && await isValidBareMirror(options.mirrorDir, dependencies.run)) {
     try {
       const revision = await readRevision();
-      if (isExactRevision(revision)) return revision;
-    } catch { /* A missing or unreadable commit still takes the normal refresh. */ }
+      if (revision) return revision;
+    } catch { /* Refresh once before reporting an unreadable local object. */ }
   }
   await dependencies.ensureMirror();
-  let revision: string;
-  try {
-    revision = await readRevision();
-  } catch {
-    throw new Error(revisionNotFoundMessage(requested, options.remote));
-  }
-  if (!isExactRevision(revision)) throw new Error("canonical repository returned an invalid revision");
+  const revision = await readRevision();
+  if (!revision) throw new DeploymentRevisionRefused(revisionNotFoundMessage(requested, options.remote));
   return revision;
 }

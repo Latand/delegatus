@@ -4,12 +4,40 @@ import os from "node:os";
 import path from "node:path";
 
 import {
-  CpuContainmentUnavailable, cpuScopeProperties, cpuSettings, invalidateCpuContainmentProbe, planAgentCpu, probeCpuContainment, resetCpuDiagnosticsForTests,
+  AGENT_SCOPE_TASKS_MAX, agentScopeLimitProperties, agentScopeLimits, CpuContainmentUnavailable, cpuScopeProperties, cpuSettings, gateServiceProperties, invalidateCpuContainmentProbe, planAgentCpu, probeCpuContainment, resetCpuDiagnosticsForTests,
   verifyCpuScope, workAggregateCpuQuota, workloadForMemberships, workSliceProperties, wrapWorkCommand, type CpuContainment,
 } from "./cpuPlacement";
 
 const available: CpuContainment = { kind: "available", systemdVersion: 255 };
 afterEach(() => invalidateCpuContainmentProbe());
+
+test("every agent scope is bounded to 1,024 tasks and the aggregate work budget, with placement off too", () => {
+  expect(AGENT_SCOPE_TASKS_MAX).toBe(1024);
+  // The 2026-12-19 machine: 20 CPUs, DELEGATUS_AGENT_CPU=off.
+  expect(agentScopeLimits({ DELEGATUS_AGENT_CPU: "off" }, 20)).toEqual({ tasksMax: 1024, cpuQuotaPercent: 1500 });
+  expect(agentScopeLimits({}, 24)).toEqual({ tasksMax: 1024, cpuQuotaPercent: 1800 });
+  expect(agentScopeLimits({}, 1)).toEqual({ tasksMax: 1024, cpuQuotaPercent: 100 });
+  expect(agentScopeLimits({ DELEGATUS_AGENT_TASKS_MAX: "4096", DELEGATUS_AGENT_SCOPE_CPU_QUOTA: "800%" }, 20)).toEqual({ tasksMax: 4096, cpuQuotaPercent: 800 });
+  expect(agentScopeLimits({ LLV_AGENT_TASKS_MAX: "off", LLV_AGENT_SCOPE_CPU_QUOTA: "off" }, 20)).toEqual({ tasksMax: null, cpuQuotaPercent: null });
+  // A ceiling below one CPU would starve the agent's own CLI.
+  expect(agentScopeLimits({ DELEGATUS_AGENT_SCOPE_CPU_QUOTA: "50" }, 20).cpuQuotaPercent).toBe(100);
+  resetCpuDiagnosticsForTests();
+  const warn = spyOn(console, "warn").mockImplementation(() => {});
+  try {
+    expect(agentScopeLimits({ DELEGATUS_AGENT_TASKS_MAX: "12" }, 20).tasksMax).toBe(1024);
+    expect(agentScopeLimits({ DELEGATUS_AGENT_TASKS_MAX: "many", DELEGATUS_AGENT_SCOPE_CPU_QUOTA: "lots" }, 20)).toEqual({ tasksMax: 1024, cpuQuotaPercent: 1500 });
+    expect(warn.mock.calls.map(([line]) => String(line))).toEqual([
+      "[delegatus] Invalid DELEGATUS_AGENT_TASKS_MAX (an integer of at least 64, or off); using 1024.",
+      "[delegatus] Invalid DELEGATUS_AGENT_SCOPE_CPU_QUOTA; using 1500%.",
+    ]);
+  } finally { warn.mockRestore(); resetCpuDiagnosticsForTests(); }
+  const limits = { tasksMax: 1024, cpuQuotaPercent: 1500 };
+  // Operator scopes and scopes without placement get the ceiling; a work quota is stricter and stays alone.
+  expect(agentScopeLimitProperties(limits, null)).toEqual(["-p", "TasksMax=1024", "-p", "CPUQuota=1500%"]);
+  expect(agentScopeLimitProperties(limits, undefined)).toEqual(["-p", "TasksMax=1024", "-p", "CPUQuota=1500%"]);
+  expect(agentScopeLimitProperties(limits, 300)).toEqual(["-p", "TasksMax=1024"]);
+  expect(agentScopeLimitProperties({ tasksMax: null, cpuQuotaPercent: null }, null)).toEqual([]);
+});
 
 test("the work slice gets three quarters of the logical CPUs and each work scope three", () => {
   expect(workAggregateCpuQuota(24)).toBe(1800);
@@ -27,6 +55,13 @@ test("the work slice gets three quarters of the logical CPUs and each work scope
   expect(cpuScopeProperties({ weight: 100, quotaPercent: 300, periodMs: 20 })).toEqual(["-p", "CPUWeight=100", "-p", "CPUQuota=300%", "-p", "CPUQuotaPeriodSec=20ms"]);
   expect(cpuScopeProperties({ weight: 1000, quotaPercent: null, periodMs: 20 })).toEqual(["-p", "CPUWeight=1000"]);
   expect(workSliceProperties(1800)).toEqual(["CPUWeight=100", "CPUQuota=1800%", "CPUQuotaPeriodSec=20ms"]);
+});
+
+test("systemd gates stay on the agents branch with and without work quotas", () => {
+  const weights = ["-p", "CPUWeight=10", "-p", "IOWeight=10"];
+  expect(gateServiceProperties({ DELEGATUS_AGENT_CPU: "off" })).toEqual(["--slice=delegatus-agents.slice", ...weights]);
+  expect(gateServiceProperties({ LLV_OWNED_RUN_CPU_SLICE: "delegatus-agents-work.slice", LLV_OWNED_RUN_CPU_QUOTA: "300" }))
+    .toEqual(["--slice=delegatus-agents-work.slice", ...weights, "-p", "CPUQuota=300%", "-p", "CPUQuotaPeriodSec=20ms"]);
 });
 
 test("pipeline and flow members are work; seats and bare conversations serve the operator", () => {

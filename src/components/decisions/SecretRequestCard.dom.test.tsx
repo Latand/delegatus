@@ -43,6 +43,9 @@ async function render() {
   document.body.appendChild(host);
   root = createRoot(host);
   await act(async () => root?.render(<DecisionList project={project} />));
+  /* A request stands as its short card until the operator opens it. */
+  expect(host.querySelector("[data-secret-request]")).toBeNull();
+  await click(host.querySelector(`[data-decision-row="${request.id}"]`));
   return host;
 }
 
@@ -108,7 +111,7 @@ test("uncontrolled entry validates and clears the field before the save answers"
   requests = [];
   await act(async () => release(answer([])));
   expect(host.querySelector("[data-secret-request]")).toBeNull();
-  expect(host.textContent).toContain("Secret · FIXTURE\u00a0→\u00a0.env saved.");
+  expect(host.textContent).toContain("Secret · FIXTURE →\u00a0.env saved.");
   expect(Object.keys(localStorage)).toEqual(stored);
 });
 
@@ -142,7 +145,7 @@ test("a refused save brings the new destination into view and decline posts no v
   expect(host.textContent).toContain("Replaces FIXTURE");
   await click(host.querySelector("[data-secret-decline]"));
   expect(host.querySelector("input")).toBeNull();
-  expect(host.textContent).toContain("Secret · FIXTURE\u00a0→\u00a0.env declined.");
+  expect(host.textContent).toContain("Secret · FIXTURE →\u00a0.env declined.");
 });
 
 test("a request that closed meanwhile is named in the status line", async () => {
@@ -159,27 +162,29 @@ test("a request that closed meanwhile is named in the status line", async () => 
     await type(host.querySelector<HTMLInputElement>("input")!, "test-only");
     await click(host.querySelector("[data-secret-save]"));
     expect(host.querySelector("[data-secret-request]")).toBeNull();
-    expect(host.querySelector("[data-decision-feedback]")?.textContent).toBe(`Secret · FIXTURE\u00a0→\u00a0.env ${words}`);
+    expect(host.querySelector("[data-decision-feedback]")?.textContent).toBe(`Secret · FIXTURE →\u00a0.env ${words}`);
     await act(async () => root?.unmount());
     root = undefined;
     dom.document.body.innerHTML = "";
   }
 });
 
-test("the card shows one line of reason and folds the rest; a format hint appears only for an invalid value", async () => {
+test("the card shows the reason's first line whole and folds the rest; a format hint appears only for an invalid value", async () => {
   const long = { ...request, purpose: "First line of the reason.\nSecond line with more detail." };
   globalThis.fetch = Object.assign(async () => answer([long]), { preconnect: realFetch.preconnect });
   const host = await render();
   const card = host.querySelector("[data-secret-request]")!;
   /* The key mark says the kind on screen; the header's accessible name keeps the word. */
   expect(card.querySelector("[data-secret-title]")?.textContent).toBe("FIXTURE\u00a0→\u00a0.env");
-  expect(card.querySelector("[data-decision-collapse]")?.getAttribute("aria-label")).toContain("Secret · FIXTURE\u00a0→\u00a0.env");
+  expect(card.querySelector("[data-decision-collapse]")?.getAttribute("aria-label")).toContain("Secret · FIXTURE →\u00a0.env");
   expect([...card.querySelector("[data-secret-title]")!.children].map(part => part.textContent)).toEqual(["FIXTURE", "\u00a0→\u00a0.env"]);
   expect(card.querySelector("[data-secret-reason]")?.textContent).toBe("First line of the reason.");
   const details = card.querySelector<HTMLDetailsElement>("[data-secret-details]")!;
   expect(details.open).toBe(false);
   expect(details.textContent).toContain("/workspace/service/.env");
   expect(details.textContent).toContain("Second line with more detail.");
+  /* Said once: the first line stands over the field, and «Details» holds only what follows it. */
+  expect(details.textContent).not.toContain("First line of the reason.");
   expect(card.querySelector("[data-secret-private]")?.getAttribute("title")).toBe("The value stays out of chat, logs and Telegram.");
   const input = card.querySelector<HTMLInputElement>("input")!;
   expect(card.querySelector("[data-secret-hint]")).toBeNull();

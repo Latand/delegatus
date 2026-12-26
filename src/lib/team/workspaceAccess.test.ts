@@ -14,6 +14,7 @@ import { workspaceScope } from "./workspaceAccess";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { beginDeputy, readDeputies } from "@/lib/orchestrator/deputies";
 import { GET as artifactGET } from "@/app/api/artifact/route";
+import { GET as searchGET } from "@/app/api/search/transcripts/route";
 import { GET as imageGET } from "@/app/api/image/route";
 import { GET as ghostGET, POST as ghostPOST } from "@/app/api/orchestrator/ghost/route";
 import { workspaceRoute } from "./workspaceRoute";
@@ -40,6 +41,9 @@ import { queuePipelineCreation, pipelineCreationQueueDir } from "@/lib/pipelines
 import * as creationQueue from "@/lib/pipelines/creationQueue";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { GET as settingsGET, PUT as settingsPUT } from "@/app/api/projects/settings/route";
+import { GET as decisionsRouteGET } from "@/app/api/projects/decisions/route";
+import { GET as legatusGET } from "@/app/api/legatus/route";
+import { clearSeatRoundsForTests, insertSeatRound } from "@/lib/prototypeReview/seatRounds";
 import { setBridgeReports, setMergeOnReview, setReportTelegram } from "@/lib/projects/settings";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
 import * as scanner from "@/lib/scanner";
@@ -48,6 +52,7 @@ import { GET as spawnGET } from "@/app/api/spawn/route";
 import { spawnSuggestions } from "@/lib/agent/spawnCommand";
 import { GET as seatGET } from "@/app/api/orchestrator/seat/route";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
+import { defaultSeatTickSettings, writeSeatTickSettings } from "@/lib/monitor/seatTickSettings";
 import { GET as memberGET } from "@/app/api/team/workspaces/[id]/members/route";
 import { GET as workspacesGET } from "@/app/api/team/workspaces/route";
 import { POST as spawnPOST } from "@/app/api/spawn/route";
@@ -65,6 +70,11 @@ const W1 = `w_${"a".repeat(32)}`;
 const W2 = `w_${"b".repeat(32)}`;
 const fixtureSessionId = (suffix: number) => ["00000000", "0000", "4000", "8000", String(suffix).padStart(12, "0")].join("-");
 const device = { surface: "desktop" as const, browser: "chrome" as const };
+const routeTargetDenied = {
+  error: "workspace access denied (route-target)",
+  code: "workspace_forbidden",
+  check: "route-target",
+};
 let store: TeamStore;
 let root: string;
 let priorCatalog: ReturnType<typeof conversationCatalogSnapshot>;
@@ -118,6 +128,28 @@ afterEach(() => {
 });
 
 describe("workspace authority", () => {
+  test("raw session, log and search reads keep the Legatus transcript private after workspace placement", async () => {
+    const project = "legatus:fixture";
+    const file = path.join(root, "legatus.jsonl");
+    agentRegistry().reconcileConversations([{ engine: "claude", path: file, accountId: null,
+      launchProfile: emptyLaunchProfile({ cwd: root, project }), turn: { state: "idle", source: "empty", terminalAt: null },
+      observedAt: new Date(now).toISOString() }]);
+    placeProject(store, owner, project, W1);
+    const subs = [{ id: "seat", path: file, offset: 0 }];
+    for (const [route, query, body] of [
+      ["/api/log", new URLSearchParams({ path: file, before: "100" })],
+      ["/api/logs", new URLSearchParams(), { reqs: subs }],
+      ["/api/logs/stream", new URLSearchParams({ subs: JSON.stringify(subs) })],
+      ["/api/session", new URLSearchParams({ path: file })],
+    ] as const) {
+      const read = workspaceRoute(route, (_request: Request) => Response.json("Outside form"));
+      const send = (actor: Member) => read(request(`${route}?${query}`, actor, body ? "POST" : "GET", body));
+      expect((await send(member)).status).toBe(403);
+      expect((await send(owner)).status).toBe(200);
+    }
+    expect((await searchGET(request("/api/search/transcripts?q=choice", member))).status).toBe(403);
+  });
+
   function queued(id = "queued-alpha", project = "repo-alpha") {
     const pipeline = buildPipeline({ id, project, task: "Accepted creation", repoDir: root, taskIds: [],
       srcPath: null, srcConversationId: null, now: "2030-01-01T00:00:00Z", stages: [] });
@@ -337,6 +369,15 @@ describe("workspace authority", () => {
     } finally { files.mockRestore(); source.mockRestore(); }
   });
 
+  test("spawn suggestions name the home folder's project, where an agent with no project picked starts, to the owner alone", async () => {
+    const files = spyOn(scanner, "listFiles").mockResolvedValue([]);
+    try {
+      const home = { project: projectForCwd(os.homedir())!, displayName: `home-${path.basename(fs.realpathSync(os.homedir()))}` };
+      expect((await (await spawnSuggestions(request("/api/spawn?project=", owner))).json()).home).toEqual(home);
+      for (const actor of [member, manager, outsider]) expect((await (await spawnSuggestions(request("/api/spawn?project=", actor))).json()).home).toBeNull();
+    } finally { files.mockRestore(); }
+  });
+
   test("scope=all with an own project redacts foreign seat identities for non-owners", async () => {
     const foreignPath = path.join(root, "foreign-seat.jsonl");
     beginOrchestratorSeatIntent({ project: "repo-beta", mandate: "fixture", clientRequestId: "seat-beta", mode: "existing", conversationId: "conversation_beta_seat", now: new Date(now).toISOString() });
@@ -425,7 +466,7 @@ describe("workspace authority", () => {
         for (const [route, call] of routes(actor, escape)) {
           const denied = await (call as () => Promise<Response>)();
           expect(denied.status, `${actor.id} ${route} ${escape}`).toBe(403);
-          expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+          expect(await denied.json()).toEqual(routeTargetDenied);
         }
       }
     }
@@ -576,7 +617,7 @@ describe("workspace authority", () => {
         for (const change of [{ mergeOnReview: true }, { bridgeReports: false }, { reportTelegram: null }, { mergeOnReview: true, bridgeReports: false, reportTelegram: null }]) {
           const denied = await settingsPUT(request("/api/projects/settings", actor, "PUT", { project: "repo-alpha", ...change }));
           expect(denied.status).toBe(403);
-          expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+          expect(await denied.json()).toEqual(routeTargetDenied);
           expect(await settings(owner)).toEqual(before);
         }
       }
@@ -599,18 +640,20 @@ describe("workspace authority", () => {
 
   test("a manager reads only catalog files and cannot place an undiscovered key", async () => {
     const previousHome = process.env.HOME;
-    process.env.HOME = root;
+    // The file route treats the state directory as private, even for a catalog root.
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-files-"));
+    process.env.HOME = home;
     try {
-      const privateDir = path.join(root, ".codex");
-      const projectDir = path.join(root, "Projects", "project");
+      const privateDir = path.join(home, ".codex");
+      const projectDir = path.join(home, "Projects", "project");
       fs.mkdirSync(privateDir);
       fs.mkdirSync(projectDir, { recursive: true });
       fs.writeFileSync(path.join(privateDir, "auth.json"), JSON.stringify({ fixture: true }));
       fs.writeFileSync(path.join(projectDir, "README.md"), "catalog project");
-      fs.writeFileSync(path.join(root, "README.md"), "home project");
+      fs.writeFileSync(path.join(home, "README.md"), "home project");
       fs.symlinkSync(path.join(privateDir, "auth.json"), path.join(projectDir, "linked.json"));
       const project = projectForCwd(projectDir)!;
-      fs.writeFileSync(path.join(root, "project-catalog.json"), JSON.stringify({ files: { fixture: { cwd: projectDir, projectRoot: projectDir }, home: { cwd: root, projectRoot: root } } }));
+      fs.writeFileSync(path.join(root, "project-catalog.json"), JSON.stringify({ files: { fixture: { cwd: projectDir, projectRoot: projectDir }, home: { cwd: home, projectRoot: home } } }));
       replaceConversationCatalog([{ ...conversationCatalogSnapshot()[0]!, project }]);
       const undiscovered = projectForCwd(privateDir);
       for (const actor of [manager, member, outsider]) {
@@ -619,7 +662,7 @@ describe("workspace authority", () => {
             const response = await handler(request(`/api/${route}?path=${encodeURIComponent(file)}`, actor));
             if (response.status !== 403) await response.body?.cancel();
             expect(response.status).toBe(403);
-            expect(await response.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+            expect(await response.json()).toEqual(routeTargetDenied);
           }
         }
       }
@@ -648,6 +691,7 @@ describe("workspace authority", () => {
     } finally {
       if (previousHome === undefined) delete process.env.HOME;
       else process.env.HOME = previousHome;
+      fs.rmSync(home, { recursive: true, force: true });
     }
   });
 
@@ -664,7 +708,7 @@ describe("workspace authority", () => {
       ]) {
         const denied = await ghostPOST(request("/api/orchestrator/ghost", actor, "POST", { project: "repo-alpha", ...body }));
         expect(denied.status).toBe(403);
-        expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+        expect(await denied.json()).toEqual(routeTargetDenied);
       }
       const read = await ghostGET(request(`/api/orchestrator/ghost?project=repo-alpha&askId=${askId}`, actor));
       expect(read.status).toBe(403);
@@ -692,7 +736,7 @@ describe("workspace authority", () => {
     expect((await response.json()).pipelines.map((row: { id: string }) => row.id)).toEqual(["pipeline-alpha"]);
     const denied = await pipelinePATCH(request("/api/pipelines/pipeline-beta", member, "PATCH", { action: "hide", project: "repo-alpha" }), { params: Promise.resolve({ id: "pipeline-beta" }) });
     expect(denied.status).toBe(403);
-    expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+    expect(await denied.json()).toEqual(routeTargetDenied);
   });
 
   test("conversation ids and transcript paths cannot be authorized by a different project's hint", async () => {
@@ -704,7 +748,7 @@ describe("workspace authority", () => {
       const routes = await import(`../../app/api/${route}/route.ts`) as { POST(req: NextRequest): Promise<Response> };
       const denied = await routes.POST(request(`/api/${route}`, member, "POST", { project: "repo-alpha", conversationId: receipt.conversationId, path: artifactPath, transcriptPath: artifactPath, action: "interrupt", text: "message", idempotencyKey: "workspace-message" }));
       expect(denied.status, route).toBe(403);
-      expect(await denied.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+      expect(await denied.json()).toEqual(routeTargetDenied);
     }
   });
 
@@ -761,7 +805,12 @@ describe("workspace authority", () => {
         const call = request(`${route}?project=repo-beta`, member, method, ["GET", "HEAD"].includes(method) ? undefined : { project: "repo-beta", taskId: "task-beta" });
         const response = await invoke(call, { params: Promise.resolve({ id: "task-beta", conversationId: "conversation_foreign", reviewId: "review", mediaId: "media" }) });
         expect(response.status, `${method} ${route}`).toBe(403);
-        if (method !== "HEAD") expect(await response.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+        if (method !== "HEAD") {
+          const expected = route === "/api/pipelines/[id]" && method === "GET"
+            ? { error: "workspace access denied (route-authority)", code: "workspace_forbidden", check: "route-authority" }
+            : routeTargetDenied;
+          expect(await response.json(), `${method} ${route}`).toEqual(expected);
+        }
         checked++;
       }
     }
@@ -775,6 +824,62 @@ describe("workspace authority", () => {
     }
   });
 
+  test("«Needs you» across projects: the real decisions route admits a member's scope=all and keeps only the forms of the projects they reach", async () => {
+    clearSeatRoundsForTests();
+    const question = [{ id: "go", text: "Go?", options: [{ label: "Yes", recommended: true }, { label: "No" }] }];
+    for (const [index, project] of (["repo-alpha", "repo-beta"] as const).entries()) insertSeatRound({ id: `pr_${String(index + 1).repeat(32)}`, taskId: null, project, title: `Form ${project}`,
+      createdAt: new Date(now - (2 - index) * 60_000).toISOString(), publicationKey: `fixture-${project}`, inputDigest: "fixture", source: { conversationId: null }, variants: [], questions: question });
+    const across = async (actor: Member, query = "?scope=all") => {
+      const response = await decisionsRouteGET(request(`/api/projects/decisions${query}`, actor));
+      return { status: response.status, body: await response.json() as { project?: string; decisions?: { project: string; title: string }[]; code?: string } };
+    };
+    const projects = (read: Awaited<ReturnType<typeof across>>) => read.body.decisions?.map(row => row.project);
+    expect(await across(owner).then(projects)).toEqual(["repo-alpha", "repo-beta"]);
+    for (const actor of [manager, member]) {
+      const read = await across(actor);
+      expect(read.status, actor.id).toBe(200);
+      expect(read.body.project).toBe("*");
+      expect(projects(read), actor.id).toEqual(["repo-alpha"]);
+      /* scope=all never widens a named project: a foreign one is still refused before the handler. */
+      expect((await across(actor, "?scope=all&project=repo-beta")).body, actor.id).toEqual(routeTargetDenied);
+      /* Without scope=all a read still names its project. */
+      expect((await across(actor, "")).body, actor.id).toEqual(routeTargetDenied);
+    }
+    /* A member placed in no workspace reaches no project: an empty list, never another workspace's form. */
+    const outside = await across(outsider);
+    expect(outside.status).toBe(200);
+    expect(outside.body.decisions).toEqual([]);
+  });
+
+  test("the Legatus read tells a member the seat is the owner's, so their screen neither claims Legatus stopped nor offers a start", async () => {
+    for (const [actor, isOwner] of [[owner, true], [member, false]] as const) {
+      const response = await legatusGET(request("/api/legatus", actor));
+      expect(response.status, actor.id).toBe(200);
+      const read = await response.json() as { seat: unknown; owner: boolean; workers: unknown };
+      expect(read.owner, actor.id).toBe(isOwner);
+      if (!isOwner) expect([read.seat, read.workers]).toEqual([null, null]);
+    }
+  });
+
+  test("the Legatus read carries a seat's tick for the owner and never for a workspace member", async () => {
+    const at = new Date(now).toISOString();
+    beginOrchestratorSeatIntent({ project: "repo-alpha", mandate: "fixture", clientRequestId: "seat-alpha-legatus", mode: "existing", conversationId: "conversation_alpha_legatus", now: at });
+    completeOrchestratorSeatIntent({ project: "repo-alpha", clientRequestId: "seat-alpha-legatus", conversationId: "conversation_alpha_legatus", path: path.join(root, "alpha-legatus.jsonl"), now: at, preparedAuthCredentialBaseline: null });
+    writeSeatTickSettings("repo-alpha", { ...defaultSeatTickSettings("repo-alpha"), wakeIntervalMinutes: 10, reason: "owner's private note", updatedAt: at });
+    for (const actor of [owner, manager, member]) {
+      const response = await legatusGET(request("/api/legatus", actor));
+      expect(response.status, actor.id).toBe(200);
+      const text = await response.text();
+      const card = (JSON.parse(text) as { orchestrators: Array<{ project: string; tick?: { settings: { reason: string | null } } }> }).orchestrators.find((row) => row.project === "repo-alpha")!;
+      expect(card, actor.id).toBeDefined();
+      if (actor === owner) expect(card.tick?.settings.reason).toBe("owner's private note");
+      else {
+        expect("tick" in card, actor.id).toBe(false);
+        expect(text, actor.id).not.toContain("owner's private note");
+      }
+    }
+  });
+
   test("the real task routes filter reads and refuse cross-workspace reads and writes", async () => {
     for (const actor of [owner, manager, member, outsider]) {
       const list = await tasksGET(request("/api/tasks", actor));
@@ -783,7 +888,7 @@ describe("workspace authority", () => {
       expect(read.status).toBe(actor === owner ? 200 : 403);
       const write = await tasksPOST(request("/api/tasks", actor, "POST", { project: "repo-beta", text: "new task", placement: "unplaced", clientRequestId: `create-${actor.id}` }));
       expect(write.status).toBe(actor === owner ? 200 : 403);
-      if (actor !== owner) expect(await write.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+      if (actor !== owner) expect(await write.json()).toEqual(routeTargetDenied);
     }
   });
 
@@ -823,7 +928,7 @@ describe("workspace authority", () => {
       return {};
     }) });
     expect(response.status).toBe(403);
-    expect(await response.json()).toEqual({ error: "workspace access denied", code: "workspace_forbidden" });
+    expect(await response.json()).toEqual(routeTargetDenied);
     expect(ran).toBe(false);
   });
 
@@ -1111,6 +1216,75 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     } finally { warn.mockRestore(); }
   });
 
+  test("a catalog names the scope it was served under exactly as that member's browser does", async () => {
+    const { FILES_AUTHORITY_HEADER, filesAuthorityStamp } = await import("@/lib/filesAuthority");
+    const { browserCreationAuthority } = await import("@/hooks/useFiles");
+    const { setTeamViewForTests } = await import("@/components/team/teamClient");
+    const { setWorkspacesForTests } = await import("@/components/team/workspacesClient");
+    const { GET: teamGET } = await import("@/app/api/team/route");
+    release?.();
+    await held;
+    placeProject(store, owner, "repo-alpha-two", W1);
+    try {
+      const stamps = new Set<string>();
+      for (const actor of [owner, manager, member]) {
+        const served = await filesGET(request("/api/files?view=summary", actor));
+        expect(served.status).toBe(200);
+        await served.arrayBuffer();
+        setTeamViewForTests(await (await teamGET(request("/api/team", actor))).json());
+        setWorkspacesForTests(await (await workspacesGET(request("/api/team/workspaces", actor))).json());
+        const authority = browserCreationAuthority()!;
+        expect(authority.owner).toBe(actor.id);
+        const stamp = filesAuthorityStamp(authority.owner, authority.signature);
+        expect(served.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);
+        stamps.add(stamp);
+        const again = request("/api/files?view=summary", actor);
+        again.headers.set("if-none-match", served.headers.get("etag")!);
+        const unchanged = await filesGET(again);
+        expect([200, 304]).toContain(unchanged.status);
+        await unchanged.arrayBuffer();
+        expect(unchanged.headers.get(FILES_AUTHORITY_HEADER)).toBe(stamp);
+        // A placement change moves the stamp with the reach it names.
+        if (actor === member) {
+          placeProject(store, owner, "repo-alpha-two", W2);
+          const moved = await filesGET(request("/api/files?view=summary", actor));
+          await moved.arrayBuffer();
+          expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
+        }
+        /* A manager also reads a known project no workspace holds. Placing it
+           into a workspace they are not in changes none of their lists and
+           takes the project away, so both sides' stamps have to move. */
+        if (actor === manager) {
+          const scope = () => workspaceScope(store, manager.id);
+          const lists = () => JSON.stringify([scope().workspaces, scope().manager]);
+          const before = lists();
+          expect(scope().access("repo-new")).toBe("manager");
+          placeProject(store, owner, "repo-new", W2);
+          try {
+            expect(scope().access("repo-new")).toBe("none");
+            expect(lists()).toBe(before);
+            const moved = await filesGET(request("/api/files?view=summary", actor));
+            await moved.arrayBuffer();
+            expect(moved.headers.get(FILES_AUTHORITY_HEADER)).not.toBe(stamp);
+            // The views this browser confirmed earlier no longer match the server.
+            expect(filesAuthorityStamp(authority.owner, authority.signature)).not.toBe(moved.headers.get(FILES_AUTHORITY_HEADER));
+            setWorkspacesForTests(await (await workspacesGET(request("/api/team/workspaces", actor))).json());
+            const next = browserCreationAuthority()!;
+            expect(next.signature).not.toBe(authority.signature);
+            expect(filesAuthorityStamp(next.owner, next.signature)).toBe(moved.headers.get(FILES_AUTHORITY_HEADER)!);
+          } finally {
+            placeProject(store, owner, "repo-new", null);
+          }
+          expect(scope().access("repo-new")).toBe("manager");
+        }
+      }
+      expect(stamps.size).toBe(3);
+    } finally {
+      setTeamViewForTests(null);
+      setWorkspacesForTests(null);
+    }
+  }, 60_000);
+
   test("a foreign conversation is refused before the queue is touched", async () => {
     const before = queue.diagnostics();
     const response = await filesGET(pinned(foreignId, member));
@@ -1137,4 +1311,115 @@ describe("a cold pinned board scope the projection queue refuses", () => {
     expect(response.status).toBe(401);
     expect(queue.diagnostics()).toEqual(before);
   });
+});
+
+/* The board summary's lazy reads (docs/design/board-cold-load-summary.md):
+   a member pages older finished tasks and reads full records only inside
+   their own projects. */
+test("a member pages older finished tasks of their projects only, and an id read never crosses", async () => {
+  const finished = (name: string, day: number) => ({
+    id: `done-${name}-${day}`, project: `repo-${name}`, text: `${name} ${day}`, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: `2026-11-0${day}T00:00:00.000Z`, createdAt: "2026-11-01T00:00:00.000Z", updatedAt: `2026-11-0${day}T00:00:00.000Z`,
+  });
+  saveTasks(["alpha", "beta"].flatMap(name => [1, 2, 3].map(day => finished(name, day))));
+  const read = async (query: string) => (await tasksGET(request(`/api/tasks${query}`, member))).json() as Promise<{ tasks: Array<{ id: string }>; nextCursor?: string | null }>;
+  const first = await read("?doneBefore=2026-11-28T00:00:00.000Z&limit=2");
+  expect(first.tasks.map(task => task.id)).toEqual(["done-alpha-3", "done-alpha-2"]);
+  const second = await read(`?doneBefore=2026-11-28T00:00:00.000Z&limit=2&cursor=${first.nextCursor}`);
+  expect(second.tasks.map(task => task.id)).toEqual(["done-alpha-1"]);
+  expect(second.nextCursor).toBeNull();
+  // A foreign project's id answers nothing, as if it were not stored.
+  expect((await read("?id=done-beta-1&id=done-alpha-1")).tasks.map(task => task.id)).toEqual(["done-alpha-1"]);
+  // The owner pages every project.
+  const all = await (await tasksGET(request("/api/tasks?doneBefore=2026-11-28T00:00:00.000Z", owner))).json() as { tasks: Array<{ id: string }> };
+  expect(all.tasks.map(task => task.id)).toEqual(["done-beta-3", "done-alpha-3", "done-beta-2", "done-alpha-2", "done-beta-1", "done-alpha-1"]);
+});
+
+test("a task's links never name a lane of a project the reader cannot see, keyed or paged", async () => {
+  /* The task moved between projects and the other project's lane still names it. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const link = (number: number) => ({ repository: "owner/repo", number, kind: "issue" as const, addedAt: at, addedBy: "operator" as const });
+  const lane = (name: string, number: number, taskIds: string[]) => ({ ...buildPipeline({
+    id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds,
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  }), workLinks: [link(number)] });
+  saveTasks(["bound", "foreign-only"].map(id => ({
+    id, project: "repo-alpha", text: id, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: at, createdAt: at, updatedAt: at,
+  })));
+  savePipelines([lane("alpha", 11, ["bound"]), lane("beta", 22, ["bound", "foreign-only"])]);
+  type Answer = { tasks: Array<{ id: string; pipelineIds: string[] }>; workLinks?: Record<string, { links: Array<{ number: number }> }> };
+  for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z"]) {
+    const read = async (actor: Member) => {
+      const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
+      expect(body.tasks.map(task => task.id).sort()).toEqual(["bound", "foreign-only"]);
+      return Object.fromEntries(Object.entries(body.workLinks ?? {}).map(([id, entry]) => [id, entry.links.map(row => row.number).sort()]));
+    };
+    expect(await read(member)).toEqual({ bound: [11] });
+    expect(await read(manager)).toEqual({ bound: [11] });
+    expect(await read(owner)).toEqual({ bound: [11, 22], "foreign-only": [22] });
+  }
+});
+
+test("a task names only the lanes its reader can see: keyed, paged and listed", async () => {
+  /* The lane of the other project still names both tasks after their move. Its
+     id says that such a lane exists and which tasks it worked on. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const lane = (name: string, taskIds: string[]) => buildPipeline({
+    id: `lane-${name}`, project: `repo-${name}`, task: name, repoDir: root, taskIds,
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  });
+  saveTasks(["bound", "foreign-only"].map(id => ({
+    id, project: "repo-alpha", text: id, status: "done" as const, placement: "unplaced" as const, assignments: [],
+    doneAt: at, createdAt: at, updatedAt: at,
+  })));
+  savePipelines([lane("alpha", ["bound"]), lane("beta", ["bound", "foreign-only"])]);
+  type Answer = { tasks: Array<{ id: string; pipelineIds: string[] }> };
+  for (const query of ["?id=bound&id=foreign-only", "?project=repo-alpha&status=done&doneBefore=2026-11-28T00:00:00.000Z", "?project=repo-alpha", ""]) {
+    const read = async (actor: Member) => {
+      const body = await (await tasksGET(request(`/api/tasks${query}`, actor))).json() as Answer;
+      return Object.fromEntries(body.tasks.map(task => [task.id, task.pipelineIds]));
+    };
+    for (const actor of [member, manager]) expect(await read(actor)).toEqual({ bound: ["lane-alpha"], "foreign-only": [] });
+    expect(await read(owner)).toEqual({ bound: ["lane-alpha", "lane-beta"], "foreign-only": ["lane-beta"] });
+  }
+});
+
+test("a link edit answers and reads only the lanes its editor can see", async () => {
+  /* The task moved to this project and the other project's lane still names it:
+     that lane's issue is its project's, whoever edits the task's own links. */
+  const at = "2026-11-02T00:00:00.000Z";
+  const lane = { ...buildPipeline({
+    id: "lane-beta", project: "repo-beta", task: "beta", repoDir: root, taskIds: ["moved"],
+    srcPath: null, srcConversationId: null, now: at, stages: [], state: "draft",
+  }), workLinks: [{ repository: "owner/repo", number: 22, kind: "issue" as const, addedAt: at, addedBy: "operator" as const }] };
+  type Answer = { ok?: true; error?: string; code?: string; workLinks?: { links: Array<{ repository: string; number: number }> } };
+  const edit = async (actor: Member, body: Record<string, unknown>) => {
+    const response = await taskPATCH(request("/api/tasks/moved", actor, "PATCH", body), { params: Promise.resolve({ id: "moved" }) });
+    const answer = await response.json() as Answer;
+    return { status: response.status, code: answer.code ?? null, text: JSON.stringify(answer),
+      links: answer.workLinks?.links.map(row => `${row.repository}#${row.number}`).sort() ?? null };
+  };
+  const own = "https://github.com/acme/widgets/issues/33";
+  const foreign = "https://github.com/owner/repo/issues/22";
+  for (const actor of [member, manager, owner]) {
+    saveTasks([{ id: "moved", project: "repo-alpha", text: "moved", status: "inbox", placement: "unplaced", assignments: [], createdAt: at, updatedAt: at }]);
+    savePipelines([lane]);
+    const sees = actor === owner ? ["owner/repo#22"] : [];
+    const attached = await edit(actor, { attachLinks: own });
+    expect(attached.status).toBe(200);
+    expect(attached.links).toEqual(["acme/widgets#33", ...sees]);
+    /* Detaching what the other project's lane found: its owner is told why
+       nothing changed, and nobody else learns that the link exists. */
+    const automatic = await edit(actor, { detachLinks: foreign });
+    if (actor === owner) expect(automatic).toMatchObject({ status: 409, code: "WORK_LINK_AUTO" });
+    else {
+      expect(automatic).toMatchObject({ status: 200, links: ["acme/widgets#33"] });
+      expect(automatic.text).not.toContain("owner/repo");
+    }
+    const detached = await edit(actor, { detachLinks: own });
+    expect(detached.status).toBe(200);
+    expect(detached.links).toEqual(sees);
+    expect(loadTasksForList().find(task => task.id === "moved")?.workLinks).toBeUndefined();
+  }
 });

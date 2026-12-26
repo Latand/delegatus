@@ -17,8 +17,12 @@ import { operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type PriorSubmission } from "@/lib/team";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
+import { limitedImageReach } from "@/lib/team/workspaceRoute";
+import { ATTACHMENT_OUTSIDE_PROJECT } from "@/lib/tasks/attachmentModel";
 import { agentMessageOrigin } from "./agentMessageAuthor";
+import { admitAgentInput } from "./telegramAuthority";
+import { imageWithinProjects, noteConversationImages } from "./imageProjects";
 
 import { isRuntimeHostTransportFailure, RuntimeHostUnavailableError, runtimeHostClient, type RuntimeHostClient } from "./client";
 import { parseRuntimeCommand, parseRuntimeCommandSubject } from "./commands";
@@ -51,6 +55,8 @@ export interface RuntimeHttpDependencies {
   /** Records when the operator's message was first admitted; never throws. */
   recordOperatorAdmission?: typeof recordOperatorMessageAdmission;
   kick?(): void | Promise<void>;
+  /** Fresh operation-scoped wait used only by inject admission and replay. */
+  injectionAck?(conversationId: string, operationId: string): Promise<void>;
 }
 
 const DEFAULT_DEPENDENCIES: RuntimeHttpDependencies = {
@@ -296,6 +302,20 @@ async function dispatchRuntimeCommand(
     return stopped(NextResponse.json({ error: error instanceof Error ? error.message : "runtime command is invalid" }, { status: 400 }),
       "intake", "command-invalid");
   }
+  /* A teammate names a stored picture only when a message brought it into a
+     project they reach. Refs this route derived from inline bytes (`rawImages`)
+     are the caller's own. Either way the pictures now belong to this
+     conversation's project. */
+  if ((command.kind === "send" || command.kind === "steer") && command.images?.length) {
+    const reach = rawImages ? null : limitedImageReach(request);
+    if (reach && !command.images.every((image) => imageWithinProjects(image.sha256, reach.allows))) {
+      return stopped(NextResponse.json({
+        error: "a stored image is outside your projects; attach it again",
+        code: ATTACHMENT_OUTSIDE_PROJECT, delivery: "refused" satisfies AttachmentDeliveryOutcome,
+      }, { status: 403 }), "intake", "image-refused");
+    }
+    await noteConversationImages(command.conversationId, command.images);
+  }
   /* The key is claimed the moment a message-bearing command is known to be
      well formed — before the inbox write, before admission, before anything
      durable exists — because the whole window from here to the answer is the
@@ -338,6 +358,14 @@ async function dispatchRuntimeCommand(
     if (["send", "steer", "inject", "answer"].includes(command.kind)) {
       admitConversationMember(person, command.conversationId);
     }
+    /* An answer is not enqueued, so its author is admitted here. The origin
+       stays on it: the owner may write before the answer reaches the host. */
+    if (command.kind === "answer") {
+      const registry = dependencies.registry ?? agentRegistry;
+      const origin = person.kind === "agent" ? { kind: "agent" as const, conversationId: person.conversationId }
+        : person.kind === "member" || operatorBrowserRequest(request) ? personMessageOrigin(person) : API_CLIENT_ORIGIN;
+      command = { ...command, origin: admitAgentInput(id => registry().conversation(id as `conversation_${string}`), origin, command.conversationId) };
+    }
   } catch {
     attachments.outcome = "refused";
     return stopped(refusedBeforeDispatch("conversation authority could not be recorded"), "authority", "authority-unrecorded");
@@ -345,7 +373,9 @@ async function dispatchRuntimeCommand(
   try {
     const byOperator = operatorBrowserRequest(request);
     if (command.kind === "send" || command.kind === "steer" || command.kind === "inject" || command.kind === "interrupt" || command.kind === "kill") {
-      const origin = byOperator ? { kind: "operator" as const }
+      /* A signed-in person is named by their session, never by a request
+         header they write, so a teammate's mark cannot be left out. */
+      const origin = byOperator || person.kind === "member" ? personMessageOrigin(person)
         : person.kind === "agent" ? (() => {
           try { return agentMessageOrigin((dependencies.registry ?? agentRegistry)().readOnlySnapshot(), person.conversationId); }
           catch { return { kind: "agent" as const, role: "agent", conversationId: person.conversationId }; }
@@ -416,6 +446,9 @@ async function dispatchRuntimeCommand(
         client: () => client,
         registry: dependencies.registry ?? agentRegistry,
         kick: dependencies.kick ?? kickStructuredDeliveryQueue,
+        injectionAck: dependencies.injectionAck ?? (async (conversationId, operationId) => {
+          await kickStructuredDeliveryQueue(true, conversationId, operationId);
+        }),
       });
       if (admitted) {
         recordDeliveryIngress(admitted.operationId, ingressAt);
@@ -428,6 +461,7 @@ async function dispatchRuntimeCommand(
           return stopped(NextResponse.json({
             error: admitted.error,
             ...(refusedBeforeReservation ? { delivery: "refused" satisfies AttachmentDeliveryOutcome } : {}),
+            ...(admitted.transportUncertain ? { delivery: "uncertain" satisfies AttachmentDeliveryOutcome } : {}),
             ...(admitted.code ? { code: admitted.code } : {}),
             ...(admitted.seatConversationId ? { seatConversationId: admitted.seatConversationId } : {}),
             ...(admitted.successorConversationId ? { successorConversationId: admitted.successorConversationId } : {}),

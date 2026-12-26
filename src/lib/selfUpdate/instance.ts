@@ -35,9 +35,10 @@ import { requestRestart } from "./launcher";
 import { detectMode, productionModePorts } from "./mode";
 import { sameProcess } from "./pid";
 import { procBackend } from "@/lib/proc";
+import { checkoutWorkEvidence } from "./protectedWorkEvidence";
 import { SelfUpdateService, type ServiceDeps } from "./service";
 import { registryAdmissionEvidence, sessionClaimsOpenTurn, type OwnerlessReading, type OwnerReading, type QuietPorts, type TailReading } from "./quiet";
-import { readWorkOffThread } from "./workReads";
+import { readWorkOffThread, runWorkReader, workReadsWorkerLaunch } from "./workReads";
 import { memAvailableMb, realPorts, UpdateRunner } from "./steps";
 import type { Snapshot } from "./types";
 
@@ -597,6 +598,17 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
   const port = Number(env.PORT);
   return {
     now: () => Date.now(),
+    protectedWork: {
+      ...checkoutWorkEvidence(),
+      prepare(file, id, generation, now) {
+        const launch = workReadsWorkerLaunch();
+        return runWorkReader({ launch: { ...launch, args: ["deployment-census", file, id, generation, String(now)] }, timeoutMs: 10_000 }, raw => {
+          const verdict = JSON.parse(raw.trim().split("\n").at(-1) ?? "");
+          if (verdict.state !== "observing" || Date.parse(verdict.cutAt) !== now) throw new Error("Invalid deployment census");
+          return verdict;
+        });
+      },
+    },
     env,
     dir,
     remote,
@@ -656,6 +668,7 @@ export function productionDeps(env: Readonly<Record<string, string | undefined>>
         .update(JSON.stringify([...registryAdmissionEvidence(agentRegistry().readOnlySnapshot()), flowPipelineController().idle(), seatTickIdle()]))
         .digest("hex"),
       launchSetupBlocker: () => agentRegistry().launchSetupBlocker(),
+      launchSetupPipeline: (launchId) => agentRegistry().launchSetupPipeline(launchId),
       reconcileLaunchSetup: (deadlineAt) => agentRegistry().reconcileFailedLaunchSetup(deadlineAt),
       runtimeSnapshot: async () => {
         const client = runtimeHostClient();

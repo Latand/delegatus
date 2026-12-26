@@ -1,8 +1,8 @@
 /**
  * The name side of «Створити клона» (docs/research/celestia-clone-creation.md):
- * a random name for the 🎲 button, the Telegram @username derived from a name,
+ * a random name for a creation request, the Telegram @username derived from a name,
  * and the checks Telegram's `t.me/newbot` link and the relay's
- * `POST /clone-requests` hold the two to. Shared by the form and the route,
+ * `POST /clone-requests` hold the two to. Shared by the card and the route,
  * so it imports nothing from the server.
  */
 
@@ -24,7 +24,7 @@ export function validCloneUsername(value: string): boolean {
 export function validCloneName(value: string): boolean {
   const trimmed = value.trim();
   const length = [...trimmed].length;
-  return length >= 1 && length <= CLONE_NAME_MAX && !/[\x00-\x1f\x7f]/.test(trimmed);
+  return length >= 1 && length <= CLONE_NAME_MAX && !/[\x00-\x1f\x7f-\x9f]/.test(trimmed);
 }
 
 /* Ukrainian by the national transliteration table (2010), with the Russian
@@ -117,7 +117,6 @@ export function createUrlAllowed(value: string): boolean {
   }
 }
 
-/** The prompt Celestia's generator gets for the four portraits. */
 export function cloneAvatarPrompt(name: string): string {
   return `A friendly round profile picture for a Telegram bot named "${name.trim()}". No text, no letters.`;
 }

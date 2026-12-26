@@ -67,13 +67,16 @@ const { MobileFocusView } = await import("./MobileFocusView");
 const { MobileSeatCard } = await import("./MobileSeatCard");
 const { createMobileNav, MobileNavContext } = await import("./mobileNav");
 const { fakeHistory } = await import("./mobileNavTestHistory");
+const { OnboardingWalk } = await import("../onboarding/OnboardingWalk");
+const { startInterfaceWalk } = await import("../onboarding/walkStop");
+const { takePendingSeatOpen } = await import("../orchestrator/draftPrefill");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
 const { SEAT_TRANSCRIPT_TIMEOUT_MS } = await import("../orchestrator/useSeatFile");
 const { FILES_CHANGED_EVENT } = await import("@/lib/filesEvents");
 
-interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputies?: unknown[] }
+interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputies?: unknown[]; recoveryAlarm?: unknown }
 interface Recorded { url: string; method: string; body: Record<string, unknown> }
 
 let seatAnswer: SeatAnswer = { seat: null, pending: null, exists: true };
@@ -491,6 +494,44 @@ test("a refused designation lands on the row and inside the sheet, with the erro
   expect(posts).toHaveLength(2);
   expect(posts[1]!.body.clientRequestId).not.toBe(posts[0]!.body.clientRequestId);
 });
+
+for (const timing of ["before", "after"] as const) {
+  test(`a tour draft requested ${timing} mount opens once and leaves the board in place after creation`, async () => {
+    const files = [conversation({}), orchestrator];
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    document.body.append(host);
+    const root = createRoot(host);
+    roots.add(root);
+    const render = (show: boolean) => (
+      <MobileNavContext.Provider value={nav}>
+        <OnboardingWalk mobile project="atlas" projects={[]} onSelectProject={() => {}} />
+        {show ? view(files) : null}
+      </MobileNavContext.Provider>
+    );
+    const first = render(timing === "after");
+    flushSync(() => root.render(first));
+    flushSync(startInterfaceWalk);
+    await settle(root, first);
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-walk-entry-create]")!.click());
+    const board = render(true);
+    await settle(root, board);
+    expect(takePendingSeatOpen("atlas")).toBeNull();
+    expect(host.querySelector('[data-orchestrator-sheet-mode="create"]')).not.toBeNull();
+    postSeat = async () => {
+      seatAnswer = { seat: seat(), pending: null, exists: true };
+      return Response.json({ ok: true, state: "starting" });
+    };
+    flushSync(() => confirmButton(host).click());
+    await settle(root, board, 5);
+    host.ownerDocument.dispatchEvent(new Event("visibilitychange"));
+    await settle(root, board);
+    expect(host.querySelector('[data-walk-popover="1"]')).not.toBeNull();
+    expect(seatPosts()).toHaveLength(1);
+    expect(sheet(host)).toBeNull();
+    expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
+    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path")).toBe("/other.jsonl");
+  });
+}
 
 test("a created seat hands the phone off from the sheet into the standard focus view, with its composer", async () => {
   const files = [conversation({}), orchestrator];
@@ -1207,4 +1248,54 @@ test("a live seat opens no create form, so nothing can replace it from the sheet
   expect(card(host).getAttribute("data-mobile2-seat-state")).not.toBe("draft");
   expect(host.querySelector("[data-orchestrator-confirm]")).toBeNull();
   expect(seatPosts()).toHaveLength(0);
+});
+
+/* A blocked recovery stands on the card itself, with its action beside it, in
+   the operator's language and at the touch floor; no sheet has to be opened. */
+const recoveryAlarm = (over: Record<string, unknown> = {}) => ({
+  kind: "replacement-failed", role: "orchestrator", projectName: "Atlas", conversationId: "conv_orchestrator", seatEpoch: 4,
+  since: new Date(Date.now() - 37 * 60_000).toISOString(), lastUnresponsiveAt: null, recovered: false, unconfirmed: null, waiting: 1, nextAttemptAt: null,
+  ...over,
+});
+
+test("a blocked recovery shows its title and a touch-size Replace button on the card, and the button opens the rotate draft", async () => {
+  const { setLocale } = await import("@/lib/i18n");
+  setLocale("uk");
+  try {
+    seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm() };
+    incumbentAnswer = { project: "atlas", designated: true, conversationId: "conv_orchestrator", predecessorConversationId: null, engine: "claude", model: "opus", effort: "high",
+      accountId: null, cwd: null, transcriptFacts: null, context: null, rotation: { recommended: false, level: "none", advisory: null, reasons: [], threshold: null, thresholdUnknown: false } };
+    const { host, root } = await mount([conversation({}), orchestrator]);
+    const alarm = card(host).querySelector('[data-seat-recovery-alarm="replacement-failed"]') as HTMLElement;
+    expect(alarm).not.toBeNull();
+    /* The card's own word agrees with the alarm under it. */
+    expect(badge(host)!.getAttribute("data-mobile2-seat-badge")).toBe("danger");
+    expect(badge(host)!.textContent).toBe("не відповідає");
+    expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toMatch(/^Оркестратор проєкту «Atlas» не відповідає з (\d{1,2} \S+, )?\d\d:\d\d\.$/);
+    expect([...alarm.querySelectorAll("[data-seat-recovery-line]")].map(line => line.textContent)).toEqual([
+      "Новий сеанс не вдалося запустити.",
+      "У черзі 1 повідомлення, збережене без змін. Повторно воно не надсилається.",
+    ]);
+    const button = alarm.querySelector('[data-seat-recovery-action="replace"]') as HTMLButtonElement;
+    expect(button.textContent).toBe("Замінити оркестратора");
+    expect(button.className).toContain("min-h-11");
+    flushSync(() => button.click());
+    await settle(root, view([conversation({}), orchestrator]), 4);
+    expect(sheet(host)).not.toBeNull();
+    expect(host.querySelector("[data-orchestrator-confirm]")).not.toBeNull();
+    /* The draft's own header names the seat's state in the alarm's terms, never «live». */
+    const sheetBadge = sheet(host)!.querySelector("[data-mobile2-seat-badge]") as HTMLElement;
+    expect([sheetBadge.getAttribute("data-mobile2-seat-badge"), sheetBadge.textContent]).toEqual(["danger", "не відповідає"]);
+    expect(requests.filter((request) => request.method === "POST" && request.url.startsWith("/api/orchestrator/rotate"))).toEqual([]);
+    expect(seatPosts()).toEqual([]);
+  } finally { setLocale("en"); }
+});
+
+test("the card of a seat that responds draws no panel for messages without a delivery confirmation", async () => {
+  seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
+  const { host } = await mount([conversation({}), orchestrator]);
+  expect(badge(host)!.getAttribute("data-mobile2-seat-badge")).not.toBe("danger");
+  expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
+  expect(card(host).querySelector('[role="alert"]')).toBeNull();
 });

@@ -6,6 +6,7 @@ import net from "node:net";
 import { Readable } from "node:stream";
 import {
   descriptorSchema,
+  ownerMediaPreparingSchema,
   targetsSchema,
   type ExternalRelayDescriptor,
   type ExternalRelayTarget,
@@ -13,6 +14,7 @@ import {
 import type { PairedRelay } from "./store";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { recordPublishedRelayReference } from "./publishedReferences";
+import { arePublicNetworkAddresses } from "./pageUrlPolicy";
 
 import { ExternalRelayError } from "./errors";
 export { ExternalRelayError } from "./errors";
@@ -23,7 +25,7 @@ export function isUnknownFeatureRefusal(error: unknown): error is ExternalRelayE
 const bare = (host: string) => host.replace(/^\[|\]$/g, "");
 const loopback = (address: string) =>
   address === "::1" || (net.isIP(address) === 4 && address.startsWith("127."));
-async function target(input: string, options: { query?: boolean; detailedErrors?: boolean } = {}): Promise<{ url: URL; address: string }> {
+async function target(input: string, options: { query?: boolean; detailedErrors?: boolean; pairedOrigin?: string } = {}): Promise<{ url: URL; address: string }> {
   let url: URL;
   try {
     url = new URL(input);
@@ -38,6 +40,8 @@ async function target(input: string, options: { query?: boolean; detailedErrors?
     url.hash
   )
     throw new ExternalRelayError("invalid_address");
+  const externalMedia = options.pairedOrigin !== undefined && url.origin !== options.pairedOrigin;
+  if (externalMedia && url.protocol !== "https:") throw new ExternalRelayError("invalid_address");
   let addresses: string[];
   try {
     addresses = net.isIP(bare(url.hostname))
@@ -53,16 +57,18 @@ async function target(input: string, options: { query?: boolean; detailedErrors?
     (url.protocol === "http:" && !addresses.every(loopback))
   )
     throw new ExternalRelayError("http_public");
+  if (externalMedia && !arePublicNetworkAddresses(addresses)) throw new ExternalRelayError("invalid_address");
   return { url, address: addresses[0]! };
 }
 /** A publication deadline covers name resolution as well as the socket. Late
  * DNS completion cannot prepare a body or start an HTTP request. */
-async function targetWithSignal(input: string, signal?: AbortSignal, detailedErrors = false, query = false) {
-  if (!signal) return target(input, { detailedErrors, query });
+async function targetWithSignal(input: string, signal?: AbortSignal, detailedErrors = false, query = false, pairedOrigin?: string) {
+  const options = { detailedErrors, query, pairedOrigin };
+  if (!signal) return target(input, options);
   signal.throwIfAborted();
   let onAbort: (() => void) | undefined;
   try {
-    return await Promise.race([target(input, { detailedErrors, query }), new Promise<never>((_resolve, reject) => {
+    return await Promise.race([target(input, options), new Promise<never>((_resolve, reject) => {
       onAbort = () => reject(signal.reason);
       signal.addEventListener("abort", onAbort, { once: true });
     })]);
@@ -105,6 +111,14 @@ export async function relayCall<T = unknown>(
   const encoded = options.binary?.bytes ?? (outgoing === undefined ? null : Buffer.from(JSON.stringify(outgoing)));
   const transport = url.protocol === "https:" ? https : http;
   return await new Promise((resolve, reject) => {
+    // A front end can refuse an upload while its body is still being written
+    // and close the connection: the status is the answer even if the refusal
+    // body is cut short or the socket resets afterwards. An answer that came
+    // before the upload source ended was given without the whole body.
+    let refusalStatus = 0, bodyEnded = false, beforeBodyEnd = false;
+    const refusal = (code: string, status: number, retry: number | null = null, payload?: unknown) =>
+      new ExternalRelayError(code, status, retry, payload, beforeBodyEnd && status >= 400);
+    const uploadRefusal = () => options.upload && refusalStatus >= 400 ? refusal("truncated_refusal", refusalStatus) : null;
     const request = transport.request(
       {
         hostname: address,
@@ -132,6 +146,8 @@ export async function relayCall<T = unknown>(
         },
       },
       (response) => {
+        refusalStatus = response.statusCode ?? 0;
+        beforeBodyEnd = !!options.upload && !bodyEnded;
         let refusalReported = false;
         const reportRefusal = (payload?: unknown) => {
           if (refusalReported) return;
@@ -143,7 +159,7 @@ export async function relayCall<T = unknown>(
           else if (record.path !== "/requests/claim") noteRelayHttpRefusal(record);
         };
         options.onResponseStatus?.(response.statusCode ?? 0);
-        response.on("error", error => { reportRefusal(); reject(error); });
+        response.on("error", error => { reportRefusal(); reject(uploadRefusal() ?? error); });
         const chunks: Buffer[] = [];
         let size = 0;
         response.on("data", (chunk: Buffer) => {
@@ -161,7 +177,7 @@ export async function relayCall<T = unknown>(
           if (options.binary || options.upload) request.destroy();
           if (!response.complete) {
             reportRefusal();
-            reject(new ExternalRelayError("unreachable"));
+            reject(uploadRefusal() ?? new ExternalRelayError("unreachable"));
             return;
           }
           const status = response.statusCode ?? 0;
@@ -171,7 +187,7 @@ export async function relayCall<T = unknown>(
               parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
           } catch {
             reportRefusal();
-            reject(new ExternalRelayError("malformed", status));
+            reject(refusal("malformed", status));
             return;
           }
           if (status >= 300 && status < 400) {
@@ -182,25 +198,17 @@ export async function relayCall<T = unknown>(
           if (status >= 400) {
             reportRefusal(parsed);
             const error = parsed as {
-              error?: { code?: string; retry_after_s?: number } | { code?: string; retry_after?: number }[];
+              error?: { code?: unknown; retry_after_s?: number; retry_after?: number } | { code?: unknown; retry_after?: number }[];
+              parameters?: { retry_after?: number };
             } | null;
             const wireError = Array.isArray(error?.error) ? error.error[0] : error?.error;
+            const code = wireError?.code;
             const retry =
               (Array.isArray(error?.error) ? error.error[0]?.retry_after : error?.error?.retry_after_s) ??
+              (status === 429 && code === "rate_limited" ? wireError?.retry_after ?? error?.parameters?.retry_after : undefined) ??
               Number(response.headers["retry-after"]);
-            reject(
-              new ExternalRelayError(
-                wireError?.code ??
-                  (status === 401
-                    ? "unauthorized"
-                    : status === 426
-                      ? "unsupported_version"
-                      : "unreachable"),
-                status,
-                Number.isFinite(retry) ? retry : null,
-                parsed,
-              ),
-            );
+            const fallbackCode = status === 401 ? "unauthorized" : status === 426 ? "unsupported_version" : "unreachable";
+            reject(refusal(typeof code === "string" ? code : fallbackCode, status, Number.isFinite(retry) ? retry : null, parsed));
             return;
           }
           try { if (!options.binary && !options.upload) await waitForStateLock("relay.publication-reference", () => recordPublishedRelayReference(apiBase, route, method, outgoing, status, parsed), { waitMs: 5000 }); }
@@ -209,12 +217,13 @@ export async function relayCall<T = unknown>(
         });
       },
     );
-    request.on("error", reject);
+    request.on("error", error => reject(uploadRefusal() ?? error));
     request.setTimeout(options.timeoutMs ?? 5_000, () =>
       request.destroy(new ExternalRelayError(options.detailedErrors ? "timeout" : "unreachable")),
     );
     if (options.upload) {
       const source = Readable.from(options.upload.body());
+      source.once("end", () => { bodyEnded = true; });
       request.once("close", () => source.destroy());
       source.on("error", error => request.destroy(error));
       source.pipe(request);
@@ -231,7 +240,7 @@ export async function relayCall<T = unknown>(
  * as a stream; redirects and arbitrary ref paths never reach a second host. */
 export async function relayDownloadMedia<T>(apiBase: string, requestId: string, leaseId: string, mediaRef: string,
   credential: string, consume: (response: http.IncomingMessage) => Promise<T>,
-  options: { signal: AbortSignal; beforeSend: () => void }) {
+  options: { signal: AbortSignal; beforeSend: () => void; preparing?: boolean }) {
   if (![requestId, mediaRef].every(id => /^[A-Za-z0-9_-]{1,64}$/.test(id)) || !credential || !/^[A-Za-z0-9_-]{22,64}$/.test(leaseId))
     throw new ExternalRelayError("malformed", 400);
   const { url, address } = await targetWithSignal(apiBase, options.signal);
@@ -257,10 +266,20 @@ export async function relayDownloadMedia<T>(apiBase: string, requestId: string, 
           }
           let body: { error?: { code?: unknown; retry_after_s?: unknown } };
           try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { throw new ExternalRelayError("malformed", status); }
+          // Large media: the service is still preparing the file (TDLib). Only a
+          // caller that negotiated it may wait; the shape is the owner media fetch's.
+          if (status === 202) {
+            const preparing = options.preparing ? ownerMediaPreparingSchema.safeParse(body) : null;
+            if (preparing?.success) throw new ExternalRelayError("preparing", 202, preparing.data.retry_after_s);
+            throw new ExternalRelayError("malformed", status);
+          }
           const code = body.error?.code;
           const retry = body.error?.retry_after_s;
+          // A complete service refusal can close the lease. Local checks and
+          // incomplete responses carry no proof that the service ended it.
+          const leaseLoss = response.complete && status === 409 && code === "lease_lost" ? body : undefined;
           throw new ExternalRelayError(typeof code === "string" && /^[a-z_]{1,64}$/.test(code) ? code : "malformed", status,
-            typeof retry === "number" && Number.isFinite(retry) ? retry : null);
+            typeof retry === "number" && Number.isFinite(retry) ? retry : null, leaseLoss);
         }
         options.signal.throwIfAborted(); options.beforeSend();
         const result = await consume(response);
@@ -341,9 +360,12 @@ export async function relayStreamGet<T>(apiBase: string, route: string, credenti
  * Bounded GET with DNS pinning and redirect refusal, without credentials.
  * `query` admits and sends a query string, for an image the relay hands out
  * as a signed or parameterized URL; the relay's own documents are read without.
+ * With `pairedOrigin`, downloads from other origins require public HTTPS.
  */
-export async function readRelayBytesUrl(urlInput: string, maxBytes = 1_048_576, options: { query?: boolean; signal?: AbortSignal } = {}): Promise<Buffer> {
-  const { url, address } = await targetWithSignal(urlInput, options.signal, false, options.query);
+export async function readRelayBytesUrl(urlInput: string, maxBytes = 1_048_576,
+  options: { query?: boolean; signal?: AbortSignal; pairedOrigin?: string } = {},
+): Promise<Buffer> {
+  const { url, address } = await targetWithSignal(urlInput, options.signal, false, options.query, options.pairedOrigin);
   options.signal?.throwIfAborted();
   const transport = url.protocol === "https:" ? https : http;
   return await new Promise<Buffer>((resolve, reject) => {

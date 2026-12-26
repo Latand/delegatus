@@ -30,8 +30,10 @@ export type HistoryExchange = { request: { method: string; path: string; query: 
 export async function historyDouble() {
   const credential = "h".repeat(43);
   const state = { now: Date.parse("2026-10-12T09:00:00Z"), enabled: true, requests: 0, admissions: 0, minute: 0, historyVersion: "",
-    forced: null as null | { status?: number; body?: unknown; headers?: Record<string,string>; drop?: boolean },
-    afterHistoryResponse: null as (() => void) | null, exchanges: [] as HistoryExchange[] };
+    forced: null as null | { status?: number; body?: unknown; raw?: Buffer; headers?: Record<string,string>; drop?: boolean },
+    afterHistoryResponse: null as (() => void) | null, exchanges: [] as HistoryExchange[],
+    /** Groups other targets read; target "first" always reads syntheticGroups. */
+    targetGroups: {} as Record<string, Array<{ chat_id: number; title: string }>> };
   function handle(req: http.IncomingMessage) {
     state.historyVersion = String(req.headers["delegatus-relay-owner-history"] ?? "");
     state.requests++;
@@ -46,12 +48,14 @@ export async function historyDouble() {
       if (minute !== state.minute) { state.minute = minute; state.admissions = 0; }
       return ++state.admissions > 60 ? error(429, "rate_limited", 60) : null;
     };
-    const match = /^\/v1\/targets\/first\/owner\/groups(?:\/(-[0-9]+)\/messages)?$/.exec(url.pathname);
-    if (!match) return error(404, "not_found");
+    const route = /^\/v1\/targets\/([A-Za-z0-9_-]+)\/owner\/groups(?:\/(-[0-9]+)\/messages)?$/.exec(url.pathname);
+    const groups = route ? route[1] === "first" ? syntheticGroups : state.targetGroups[route[1]!] : undefined;
+    if (!route || !groups) return error(404, "not_found");
+    const match = [route[0], route[2]] as const;
     if (!match[1]) {
       if (url.search) return error(400, "malformed");
       const limited = admit(); if (limited) return limited;
-      const response: { status: number; headers: Record<string, string>; body: unknown } = { status: 200, headers: {}, body: { groups: syntheticGroups } };
+      const response: { status: number; headers: Record<string, string>; body: unknown } = { status: 200, headers: {}, body: { groups } };
       state.afterHistoryResponse?.(); return response;
     }
     const q = url.searchParams;
@@ -71,11 +75,11 @@ export async function historyDouble() {
     const to = q.get("to") ?? localDate(state.now, tz), from = q.get("from") ?? to;
     const days = (Date.parse(to) - Date.parse(from)) / 86400000;
     if (days < 0 || days > 30 || to === "9999-12-31") return error(422, "malformed");
-    if (!syntheticGroups.some(g => String(g.chat_id) === match[1])) return error(404, "not_found");
+    if (!groups.some(g => String(g.chat_id) === match[1])) return error(404, "not_found");
     const start = midnight(from, tz), end = midnight(addDays(to, 1), tz);
     const eligible = syntheticMessages.filter(m => Date.parse(m.sent_at) >= Date.parse(start) && Date.parse(m.sent_at) < Date.parse(end) && m.message_id > Number(q.get("cursor") ?? 0));
     const messages: typeof syntheticMessages = [];
-    const page = { chat_id: Number(match[1]), title: syntheticGroups.find(g => String(g.chat_id) === match[1])!.title, timezone: tz,
+    const page = { chat_id: Number(match[1]), title: groups.find(g => String(g.chat_id) === match[1])!.title, timezone: tz,
       start, end, oldest_stored_at: syntheticMessages[0]!.sent_at, messages, next_cursor: null as string | null };
     for (const original of eligible.slice(0, limit)) {
       const m = structuredClone(original);

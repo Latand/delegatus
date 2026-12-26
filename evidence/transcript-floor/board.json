@@ -3,16 +3,16 @@
   "frames": {
     "seat-rest-1440-uk": {
       "column": 600,
-      "feed": 483,
-      "share": 0.804,
-      "form": 118,
+      "feed": 486,
+      "share": 0.81,
+      "form": 114,
       "seat": 675,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Не доставлено: 3"
+        "text": "Не доставлено: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -24,16 +24,16 @@
     },
     "seat-list-open-1440-uk": {
       "column": 600,
-      "feed": 360,
-      "share": 0.6,
-      "form": 240,
+      "feed": 401,
+      "share": 0.669,
+      "form": 199,
       "seat": 675,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Не доставлено: 3"
+        "text": "Не доставлено: 2\n2"
       },
       "list": true,
       "firstFailed": {
@@ -49,16 +49,16 @@
     },
     "seat-six-line-draft-1440-uk": {
       "column": 600,
-      "feed": 399,
-      "share": 0.664,
-      "form": 202,
+      "feed": 386,
+      "share": 0.643,
+      "form": 214,
       "seat": 675,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Не доставлено: 3"
+        "text": "Не доставлено: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -70,9 +70,9 @@
     },
     "window-rest-1440-uk": {
       "column": 760,
-      "feed": 614,
-      "share": 0.808,
-      "form": 120,
+      "feed": 662,
+      "share": 0.871,
+      "form": 108,
       "seat": 675,
       "stop": {
         "beside": true
@@ -88,9 +88,9 @@
     },
     "window-six-line-draft-1440-uk": {
       "column": 760,
-      "feed": 530,
-      "share": 0.698,
-      "form": 204,
+      "feed": 562,
+      "share": 0.739,
+      "form": 208,
       "seat": 675,
       "stop": {
         "beside": true
@@ -106,16 +106,16 @@
     },
     "seat-rest-1000-uk": {
       "column": 450,
-      "feed": 333,
-      "share": 0.739,
-      "form": 118,
+      "feed": 336,
+      "share": 0.747,
+      "form": 114,
       "seat": 525,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Не доставлено: 3"
+        "text": "Не доставлено: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -136,7 +136,7 @@
       },
       "chip": {
         "inRow": true,
-        "text": "Не доставлено: 3"
+        "text": "Не доставлено: 2\n2"
       },
       "list": true,
       "firstFailed": {
@@ -161,7 +161,7 @@
       },
       "chip": {
         "inRow": true,
-        "text": "Не доставлено: 3"
+        "text": "Не доставлено: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -173,9 +173,9 @@
     },
     "window-rest-1000-uk": {
       "column": 608,
-      "feed": 462,
-      "share": 0.76,
-      "form": 120,
+      "feed": 510,
+      "share": 0.839,
+      "form": 108,
       "seat": 525,
       "stop": {
         "beside": true
@@ -191,9 +191,9 @@
     },
     "window-six-line-draft-1000-uk": {
       "column": 608,
-      "feed": 378,
-      "share": 0.622,
-      "form": 204,
+      "feed": 410,
+      "share": 0.674,
+      "form": 208,
       "seat": 525,
       "stop": {
         "beside": true
@@ -209,16 +209,16 @@
     },
     "seat-rest-1440-en": {
       "column": 600,
-      "feed": 483,
-      "share": 0.804,
-      "form": 118,
+      "feed": 486,
+      "share": 0.81,
+      "form": 114,
       "seat": 675,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Not delivered: 3"
+        "text": "Not delivered: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -230,16 +230,16 @@
     },
     "seat-list-open-1440-en": {
       "column": 600,
-      "feed": 360,
-      "share": 0.6,
-      "form": 240,
+      "feed": 401,
+      "share": 0.669,
+      "form": 199,
       "seat": 675,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Not delivered: 3"
+        "text": "Not delivered: 2\n2"
       },
       "list": true,
       "firstFailed": {
@@ -255,16 +255,16 @@
     },
     "seat-six-line-draft-1440-en": {
       "column": 600,
-      "feed": 399,
-      "share": 0.664,
-      "form": 202,
+      "feed": 386,
+      "share": 0.643,
+      "form": 214,
       "seat": 675,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Not delivered: 3"
+        "text": "Not delivered: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -276,9 +276,9 @@
     },
     "window-rest-1440-en": {
       "column": 760,
-      "feed": 614,
-      "share": 0.808,
-      "form": 120,
+      "feed": 662,
+      "share": 0.871,
+      "form": 108,
       "seat": 675,
       "stop": {
         "beside": true
@@ -294,9 +294,9 @@
     },
     "window-six-line-draft-1440-en": {
       "column": 760,
-      "feed": 530,
-      "share": 0.698,
-      "form": 204,
+      "feed": 562,
+      "share": 0.739,
+      "form": 208,
       "seat": 675,
       "stop": {
         "beside": true
@@ -312,16 +312,16 @@
     },
     "seat-rest-1000-en": {
       "column": 450,
-      "feed": 333,
-      "share": 0.739,
-      "form": 118,
+      "feed": 336,
+      "share": 0.747,
+      "form": 114,
       "seat": 525,
       "stop": {
         "beside": true
       },
       "chip": {
         "inRow": true,
-        "text": "Not delivered: 3"
+        "text": "Not delivered: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -342,7 +342,7 @@
       },
       "chip": {
         "inRow": true,
-        "text": "Not delivered: 3"
+        "text": "Not delivered: 2\n2"
       },
       "list": true,
       "firstFailed": {
@@ -367,7 +367,7 @@
       },
       "chip": {
         "inRow": true,
-        "text": "Not delivered: 3"
+        "text": "Not delivered: 2\n2"
       },
       "list": false,
       "firstFailed": null,
@@ -379,9 +379,9 @@
     },
     "window-rest-1000-en": {
       "column": 608,
-      "feed": 462,
-      "share": 0.76,
-      "form": 120,
+      "feed": 510,
+      "share": 0.839,
+      "form": 108,
       "seat": 525,
       "stop": {
         "beside": true
@@ -397,9 +397,9 @@
     },
     "window-six-line-draft-1000-en": {
       "column": 608,
-      "feed": 378,
-      "share": 0.622,
-      "form": 204,
+      "feed": 410,
+      "share": 0.674,
+      "form": 208,
       "seat": 525,
       "stop": {
         "beside": true

@@ -10,7 +10,7 @@ import { fmtAgeSeconds } from "@/components/utils";
 import { useLocale } from "@/lib/i18n";
 import type { TaskPriority } from "@/lib/tasks/types";
 
-import { cardStatePopover, cardStateText, type CardState } from "./cardState";
+import { cardCheckLane, cardStatePopover, cardStateText, type CardState } from "./cardState";
 import { progressLine, TaskProgressBar, type CardProgress } from "./TaskProgressBar";
 
 /*
@@ -43,7 +43,7 @@ const POP_MAX_WIDTH = 320;
 const POP_WINDOW_EDGE = 8;
 
 /** Outlined controls whose box, not only their words, stays clear, by POP_INSET above and below: stage chips, buttons and chips. */
-const CARD_OUTLINED = ".pb-pill, .btn, .project-chip, .origin-chip";
+const CARD_OUTLINED = ".pb-pill, .btn, .origin-chip";
 
 /** What the bubble must not cover in its card: every line of words, every icon, the bar and every outlined control. */
 function cardInk(card: Element, line: Element): { rect: DOMRect; stateWords: boolean }[] {
@@ -178,7 +178,7 @@ export function PriorityMark({ priority }: { priority: TaskPriority }) {
   );
 }
 
-export function CardStateLine({ state, nowMs, title, motion, priority, spend, onToggle, expanded, phone = false, progress }: {
+export function CardStateLine({ state, laneVisible, nowMs, title, motion, priority, spend, onToggle, expanded, phone = false, progress }: {
   state: CardState;
   nowMs: number;
   /** The card's title, for the dot's and the toggle's labels. */
@@ -191,6 +191,7 @@ export function CardStateLine({ state, nowMs, title, motion, priority, spend, on
   /** Desktop: the line opens and closes the card. */
   onToggle?: () => void;
   expanded?: boolean;
+  laneVisible?: boolean;
   /** The phone's card face is one button: nothing in it is a control. */
   phone?: boolean;
   /** The agent's estimate for the task, drawn as a short bar beside the dot; absent when nobody reported one. */
@@ -198,12 +199,12 @@ export function CardStateLine({ state, nowMs, title, motion, priority, spend, on
 }) {
   const { t, locale } = useLocale();
   const clock = (ms: number) => clockText(ms, locale, browserZone());
-  const text = cardStateText(t, state, clock);
+  const text = cardStateText(t, state, clock, laneVisible);
   const timed = state.subject.kind === "lane" && state.subject.lane.retryAtMs !== null;
   const age = text && !timed && state.sinceMs !== null ? fmtAgeSeconds(Math.max(0, (nowMs - state.sinceMs) / 1000)) : "";
   const prio = priority ? <PriorityMark priority={priority} /> : null;
   const sentence = text ? (
-    <span className="card-state-words" data-card-state-text="">
+    <span className="card-state-words" data-card-state-text="" data-check-lane={cardCheckLane(state) ?? undefined}>
       {text}
       {age ? <span className="card-state-age"> · {age}</span> : null}
     </span>

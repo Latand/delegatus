@@ -1,15 +1,43 @@
 import { createHash } from "node:crypto";
+import { promisify } from "node:util";
+import { gunzip, gunzipSync } from "node:zlib";
 import { MeasuredCache } from "@/lib/cacheTelemetry";
 
-import type { workspaceScope } from "./workspaceAccess";
+import { acceptsGzip, gzipBody } from "@/lib/http/gzipBody";
+import { byteStream, gzipResponse } from "@/lib/http/gzipResponse";
+import { filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@/lib/filesAuthority";
+
+import { existingTeamStore } from "./store";
+import { managedWorkspaceIds, projectReach, type workspaceScope } from "./workspaceAccess";
 import { workspaceFiles } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
 
 type Scope = ReturnType<typeof workspaceScope>;
 type AfterResponse = (work: () => Promise<void>) => void;
-type Entry = { sourceEtag: string; etag: string; bytes: Uint8Array };
+/** A member's body, held only as gzip: about a fifth of it, and what nearly
+    every reader is sent. A caller that takes no gzip has it inflated. */
+type Entry = { sourceEtag: string; etag: string; gzip: Uint8Array };
+const inflate = promisify(gunzip);
+const nextTurn = () => new Promise<void>(resolve => { setImmediate(resolve); });
 const MAX_ENTRIES = 16;
 const MAX_BYTES = 32 * 1024 * 1024;
+
+/** The stamp of the scope a catalog was served under. It is the one the
+    browser computes from `GET /api/team` and `GET /api/team/workspaces` for the
+    same member. A caller a team install serves without a member (an operator
+    token, an internal service) gets a stamp no browser view produces. */
+export function filesAuthorityFor(scope: Scope | null): string {
+  if (!scope) {
+    const owner = existingTeamStore()?.hasActiveOwner() ? "operator" : SOLO_AUTHORITY;
+    return filesAuthorityStamp(owner, owner);
+  }
+  return filesAuthorityStamp(scope.memberId, memberAuthoritySignature({
+    memberId: scope.memberId, role: scope.owner ? "owner" : "member", canManage: scope.owner,
+    managedWorkspaceIds: managedWorkspaceIds(scope), workspaces: scope.workspaces, reach: projectReach(scope),
+  }));
+}
+
+const unavailable = () => Response.json({ error: "board unavailable" }, { status: 503 });
 
 /** One bounded cache per route module. Its key includes the freshly verified
  * authority; a validator from another scope never certifies this response. */
@@ -17,7 +45,9 @@ export function createWorkspaceFilesResponder(
   sourceResponse: (request: Request, after: AfterResponse) => Promise<Response>,
   refresh: (request: Request) => Scope | null,
 ) {
-  const cache = new MeasuredCache<string, Entry>("responses", "team/workspaceFilesResponse", entry => entry.bytes.byteLength, "encoded-json");
+  const cache = new MeasuredCache<string, Entry>("responses", "team/workspaceFilesResponse", entry => entry.gzip.byteLength, "gzip-json");
+  /* Readers of one authority that miss on the same source share its projection. */
+  const building = new Map<string, Promise<Entry | null>>();
   let retainedBytes = 0;
   const signature = (scope: Scope | null) => JSON.stringify(scope && [scope.memberId, scope.owner, scope.projectFilter]);
   return async (request: Request, scope: Scope, after: AfterResponse): Promise<Response> => {
@@ -38,29 +68,52 @@ export function createWorkspaceFilesResponder(
       const sourceEtag = source.headers.get("etag") ?? "";
       if (cached && sourceEtag && sourceEtag === cached.sourceEtag) await source.body?.cancel();
       else {
-        const data = await source.json();
-        const latest = refresh(request);
-        if (!latest || signature(latest) !== authority) return workspaceDenied();
-        const bytes = new TextEncoder().encode(JSON.stringify(workspaceFiles(latest, data)));
-        entry = { sourceEtag, bytes, etag: `"${createHash("sha256").update(authority).update(bytes).digest("hex")}"` };
-        // Another request may have replaced or evicted our starting entry
-        // while the source read was pending. Account only for what is held now.
-        const previous = cache.get(key);
-        if (previous) { cache.delete(key); retainedBytes -= previous.bytes.byteLength; }
-        // An oversized response is served once without retaining it.
-        if (sourceEtag && bytes.byteLength <= MAX_BYTES) {
-          cache.set(key, entry);
-          retainedBytes += bytes.byteLength;
-          while (cache.size > MAX_ENTRIES || retainedBytes > MAX_BYTES) {
-            const oldest = cache.keys().next().value!;
-            retainedBytes -= cache.get(oldest)!.bytes.byteLength;
-            cache.delete(oldest);
+        const build = async (): Promise<Entry | null> => {
+          const data = await source.json();
+          // Each step below takes tens of milliseconds on a full board, so each gets its own turn.
+          await nextTurn();
+          const latest = refresh(request);
+          if (!latest || signature(latest) !== authority) return null;
+          const text = JSON.stringify(workspaceFiles(latest, data));
+          await nextTurn();
+          const bytes = new TextEncoder().encode(text);
+          const etag = `"${createHash("sha256").update(authority).update(bytes).digest("hex")}"`;
+          // Compression runs on the zlib pool, once for every reader of this body.
+          const made = { sourceEtag, etag, gzip: etag === cached?.etag ? cached.gzip : await gzipBody(bytes) };
+          // Another request may have replaced or evicted our starting entry
+          // while this one was pending. Account only for what is held now.
+          const previous = cache.get(key);
+          if (previous) { cache.delete(key); retainedBytes -= previous.gzip.byteLength; }
+          // An oversized response is served once without retaining it.
+          if (sourceEtag && made.gzip.byteLength <= MAX_BYTES) {
+            cache.set(key, made);
+            retainedBytes += made.gzip.byteLength;
+            while (cache.size > MAX_ENTRIES || retainedBytes > MAX_BYTES) {
+              const oldest = cache.keys().next().value!;
+              retainedBytes -= cache.get(oldest)!.gzip.byteLength;
+              cache.delete(oldest);
+            }
+          }
+          return made;
+        };
+        const buildKey = `${sourceEtag} ${key}`;
+        const joined = sourceEtag ? building.get(buildKey) : undefined;
+        const made = joined ?? build();
+        if (joined) await source.body?.cancel();
+        else {
+          if (sourceEtag) {
+            building.set(buildKey, made);
+            void made.catch(() => undefined).finally(() => building.delete(buildKey));
           }
         }
+        const projected = await made;
+        // The refusal belongs to the session that was building; this reader's own is checked below.
+        if (!projected) return joined && signature(refresh(request)) === authority ? unavailable() : workspaceDenied();
+        entry = projected;
       }
     } else if (source.status !== 304 || !cached) {
       await source.body?.cancel();
-      return Response.json({ error: "board unavailable" }, { status: 503 });
+      return unavailable();
     }
     if (!entry || signature(refresh(request)) !== authority) return workspaceDenied();
     const responseHeaders = new Headers({
@@ -73,20 +126,17 @@ export function createWorkspaceFilesResponder(
       const value = source.headers.get(name);
       if (value) responseHeaders.set(name, value);
     }
+    // Only the two known cap names and cache states pass; nothing else from the
+    // scanner's diagnostics reaches a member's response.
+    const reported = source.headers.get("x-llv-files-warning");
+    const warning = reported === "memory-cap" || reported === "time-cap" ? reported : null;
+    if (warning) responseHeaders.set("x-llv-files-warning", warning);
+    if (warning && source.headers.get("x-llv-files-cache") === "stale") responseHeaders.set("x-llv-files-cache", "stale");
     if (request.headers.get("if-none-match") === entry.etag) return new Response(null, { status: 304, headers: responseHeaders });
-    /* Unencoded: Next drops a route's own `content-encoding` and encodes the
-       answer itself for a caller that accepts it. */
-    const bytes = entry.bytes;
+    const { gzip } = entry;
+    const plain = acceptsGzip(request) ? null : await inflate(gzip);
     if (signature(refresh(request)) !== authority) return workspaceDenied();
-    let offset = 0;
-    return new Response(new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        const end = Math.min(offset + 256 * 1024, bytes.byteLength);
-        controller.enqueue(bytes.subarray(offset, end));
-        offset = end;
-        if (offset === bytes.byteLength) controller.close();
-        else await new Promise<void>(resolve => setImmediate(resolve));
-      },
-    }), { headers: responseHeaders });
+    return plain ? new Response(byteStream(() => plain), { headers: responseHeaders })
+      : gzipResponse(gzip, () => gunzipSync(gzip), responseHeaders);
   };
 }

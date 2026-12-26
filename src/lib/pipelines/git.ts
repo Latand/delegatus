@@ -1,3 +1,4 @@
+import { automaticPublication, retryRequired, settlePublicationGate, validRetry } from "./publicationGrant";
 import { proactivePipelineExecutionError } from "@/lib/tasks/proactiveExecution";
 import { isPublicationPreparationInvocation } from "./publicationInvocation";
 export { isPublicationPreparationInvocation } from "./publicationInvocation";
@@ -12,18 +13,20 @@ export { publicationFailurePhase } from "./publicationHistory";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import { defaultPipCacheDir, packageCacheDefaults } from "@/lib/packageCacheEnv";
 import path from "node:path";
 import { realExec, type ExecPort, type ExecResult } from "@/lib/workflows/provision";
 import { controllerCommitIdentityEnv } from "@/lib/git/controllerCommitIdentity";
 import { COMMIT_ACCOUNT_REFUSAL, resolveForgeCommitAccount } from "@/lib/git/forgeCommitAccount";
-import { repositoryCommitIdentity, repositoryHasPrivacyPolicy } from "@/lib/git/repositoryCommitIdentity";
+import { repositoryCommitIdentity, repositoryHasPrivacyPolicy, type RepositoryCommitIdentity } from "@/lib/git/repositoryCommitIdentity";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { compactSensitiveText, staticSensitiveClasses } from "@/lib/privacy/staticDetectors";
 import { mailboxPattern } from "@/lib/privacy/mailbox";
 import publicationFingerprints from "../../../scripts/privacy-known-value-fingerprints.json";
 import { engineForgeWriteEnv } from "@/lib/git/agentForgeCredentials";
-import { PUBLICATION_TRANSPORT_MS, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationCheckpoints } from "@/lib/git/publicationCheckReceipt";
+import { PUBLICATION_TRANSPORT_MS, PRIVACY_SLOT_UNAVAILABLE, consumePublicationCheckReceipt, installedPrivacyAdmission, writePublicationCheckReceipt, publicationCheckBinding, publicationPreparationVersion, readPublicationCheckReceipt, supportsPublicationFeature, type PublicationPrivacySlot } from "@/lib/git/publicationCheckReceipt";
 import { networkFailureIsTransient } from "@/lib/git/transientFailure";
+import { githubCiDecidesSetting } from "@/lib/projects/settings";
 import { projectIdentityFromRemote, localRepositoryProjectId } from "@/lib/projects/identity";
 import { procBackend } from "@/lib/proc";
 import { tryLockFenceExclusive } from "@/runtime-host/fenceLock";
@@ -31,18 +34,21 @@ import { writeJsonDurably } from "@/lib/state/durableJson";
 import { redactBounded, redactMonitorText } from "@/lib/monitor/redact";
 import { deliveryJournal, deliveryOwnerError, findPipelineRecord, pipelineArtifactsDir, pipelineDeliveryLookup, withDeliveryMutationAsync } from "./store";
 
-import { decisiveRefusal, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
+import { clipPublicationText, keepPublicationRefusal, publicationRecordText } from "./publicationRefusal";
+import { decisiveRefusal, pipelineCommitDestination, publicationApp403, publicationDeadlineKind, publicationFrozenInstallFailure, publicationTransportLine, PUBLICATION_MEMORY_DEFERRAL } from "./publication";
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
+import { PUBLICATION_PENDING_DETAIL, settleContinuationDetail } from "./headContinuation";
 import { readWorktreeProvenance, recordWorktreeProvenance } from "./worktreeProvenance";
 import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { cpuPriorityEnv } from "@/lib/runtime/cpuPriority";
 import { instanceCpuPrioritySource } from "@/lib/runtime/cpuAdmissionScope";
 import { newPublicationLaunchProof, stampPublicationPreparer, type PublicationPreparerStamp } from "@/lib/runtime/publicationLaunch";
-import { PUBLICATION_LAUNCH_PROOF_ENV } from "@/lib/runtime/cpuAdmission";
+import { configuredGateLockDirectory, PUBLICATION_LAUNCH_PROOF_ENV } from "@/lib/runtime/cpuAdmission";
 import { installedGateAdmissionEnv } from "@/lib/runtime/agentSignalSandbox";
 import { isCpuPressureDetail, machineCpuPressureGate, machineCpuPressurePollMs, waitForCpuPressure } from "@/lib/runtime/cpuPressure";
 import { lessonPublicationEnv, RoleMemoryRefusal } from "@/lib/memory/roleStore";
+import { privacyFailureOf } from "@/lib/memory/privacyFailure";
 import { CONTROLLER_ARTIFACT_GIT_PATHS, CONTROLLER_ARTIFACT_PATHSPECS, protectExistingControllerArtifacts } from "./controllerArtifacts";
 import { DEFAULT_PUBLICATION_PUSH_MS, PIPELINE_PUBLICATION_PUSH_MS, PUBLICATION_PACK_MARGIN_MS, PUBLICATION_TRANSPORT_HOOK_MS, publicationHookDeadline, publicationPushBudgetMs } from "./gateBudget";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -51,6 +57,8 @@ import { cpuWaitBudget, cpuWaitElapsed, cpuWaitConfirmedElapsed, CPU_WAIT_MAX_EN
 
 export type PreservedProvisionRef = { ref: string; sha: string; unpublishedCommits: number };
 export type PipelineGitResult = ({ ok: true; sha: string; baseBranch?: string } | { ok: false; error: string }) & {
+  /** A bounded privacy metadata rewrite was proven from the published ancestor. */
+  metadataRewrite?: true;
   preservedLocalRef?: PreservedProvisionRef;
   /** The controller must retry this committing attempt after collecting fresh evidence. */
   deferred?: true;
@@ -996,7 +1004,7 @@ function dependencyEnvironmentError(error: unknown): string {
     commit against the validated parent and tree before accepting it. A raced
     commit is rolled back by CAS, retaining the index and worktree for repair. */
 async function commitStageTree(pipeline: Pipeline, parent: string, tree: string, messages: string[], exec: ExecPort,
-  outputPaths?: readonly string[], beforeCommit?: () => void | Promise<void>): Promise<PipelineGitResult> {
+  identity: RepositoryCommitIdentity, outputPaths?: readonly string[], beforeCommit?: () => void | Promise<void>): Promise<PipelineGitResult> {
   const cwd = pipeline.worktreeDir;
   const changed = (): PipelineGitResult => ({ ok: false, deferred: true, error: "stage index custody changed during validation; retrying with fresh evidence" });
   const branch = await exec("git", ["symbolic-ref", "HEAD"], cwd);
@@ -1014,8 +1022,6 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
       return { ok: false, error: "the stage commit tree differs from its declared output paths; preserve the index and worktree" };
     }
   }
-  const identity = await repositoryCommitIdentity(cwd, exec, undefined, "lane");
-  if (identity.refusal) return { ok: false, error: identity.refusal };
   const markerKey = identity.policy === "repository" && !identity.coauthor ? "Stage-Settlement" : "Delegatus-Stage-Settlement";
   const marker = `${markerKey}: ${crypto.randomUUID()}`;
   await beforeCommit?.();
@@ -1049,6 +1055,16 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
     if (rollback.code !== 0) return failure("restoring the raced stage commit parent", rollback);
   }
   return changed();
+}
+
+/** The controller's own stage commit, made directly on `parent`. A restart uses
+ * this to tell the commit it had started from one somebody else added. The
+ * settlement marker is the proof `commitStageTree` relies on too: a repository
+ * hook may rewrite the subject. */
+export async function isStageSettlementCommit(pipeline: Pipeline, parent: string, sha: string, exec: ExecPort): Promise<boolean> {
+  const proof = await exec("git", ["show", "-s", "--format=%P%x00%B", sha], pipeline.worktreeDir, pipelineLiteralGitEnv());
+  const [parents, body] = proof.stdout.split("\0");
+  return proof.code === 0 && parents === parent && !!body && /^(?:Delegatus-)?Stage-Settlement: [0-9a-f-]{36}$/m.test(body);
 }
 
 export async function commitPipelineStage(
@@ -1107,12 +1123,19 @@ export async function commitPipelineStage(
     return settleWithoutCommit();
   }
   if (control?.recoveryHead !== undefined) return unrecoveredRetry;
+  // Staging can overwrite an index version that exists nowhere in the worktree.
+  const identity = await repositoryCommitIdentity(pipeline.worktreeDir, exec, undefined, "lane", pipelineCommitDestination(pipeline));
+  if (identity.refusal) return { ok: false, error: identity.refusal };
   if (allowCommit) {
     // With exclusion pathspecs, `add -A .` can reject an ignored directory
     // even when it contains tracked files. Update the index's tracked paths
     // first, then add only eligible untracked files using literal pathspecs.
-    const tracked = await exec("git", ["add", "-u", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir);
-    if (tracked.code !== 0) return stagingFailure(tracked);
+    // Git 2.56 rejects add -u on an empty index. The second porcelain column
+    // tells us whether any tracked worktree change needs staging.
+    if (/^.[MTADRCU]/m.test(status.stdout)) {
+      const tracked = await exec("git", ["add", "-u", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir);
+      if (tracked.code !== 0) return stagingFailure(tracked);
+    }
     const untracked = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir);
     if (untracked.code !== 0) return stagingFailure(untracked);
     const paths = untracked.stdout.split("\0").filter(Boolean);
@@ -1121,14 +1144,14 @@ export async function commitPipelineStage(
       if (add.code !== 0) return stagingFailure(add);
     }
   } else {
-    const tracked = await exec("git", ["add", "-u", "--", ...changedOutputPaths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
-    if (tracked.code !== 0) return stagingFailure(tracked);
-    const untracked = await exec("git", ["ls-files", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
-    if (untracked.code !== 0) return stagingFailure(untracked);
-    const outputPaths = new Set(changedOutputPaths);
-    const eligibleUntracked = untracked.stdout.split("\0").filter((candidate) => candidate && outputPaths.has(candidate));
-    for (let start = 0; start < eligibleUntracked.length; start += 100) {
-      const add = await exec("git", ["add", "--", ...eligibleUntracked.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
+    // Git 2.56 rejects new files passed to add -u and paths already
+    // removed from the index. Stage only outputs still needing an update.
+    const pending = await exec("git", ["ls-files", "--modified", "--others", "--exclude-standard", "-z", "--", ...declaredOutputs], pipeline.worktreeDir);
+    if (pending.code !== 0) return stagingFailure(pending);
+    const pendingPaths = new Set(pending.stdout.split("\0"));
+    const outputs = changedOutputPaths.filter(file => pendingPaths.has(file));
+    for (let start = 0; start < outputs.length; start += 100) {
+      const add = await exec("git", ["add", "--", ...outputs.slice(start, start + 100).map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
       if (add.code !== 0) return stagingFailure(add);
     }
   }
@@ -1178,7 +1201,7 @@ export async function commitPipelineStage(
     return { ok: false, error: `committing the passed stage: preparing repository hook toolchain: ${error instanceof Error ? error.message : "unknown failure"}` };
   }
   const commit = await commitStageTree(pipeline, sha, custodyTree, [`pipeline(${pipeline.id}): complete ${stageId}`,
-      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, allowCommit ? undefined : changedOutputPaths,
+      ...(receipt ? [`Delegatus-Stage-Commit: ${receipt.id}`] : [])], exec, identity, allowCommit ? undefined : changedOutputPaths,
       () => control?.beforeCommit(sha));
   if (!commit.ok) {
     if (commit.deferred) return commit;
@@ -1241,23 +1264,52 @@ export async function pipelineWorktreeChanges(
   return { ok: true, paths: paths.slice(0, limit), truncated: paths.length > limit };
 }
 
+const WORKTREE_STAMP_PATHS = 5_000;
+
+/** Identifies the head and every uncommitted file as they are now, so a later
+    reading can tell whether anything moved. A file's size and write time stand
+    for its content. Null when the checkout cannot be read, or holds more
+    changes than one reading may walk. */
+export async function pipelineWorktreeStamp(pipeline: Pick<Pipeline, "worktreeDir">, exec: ExecPort): Promise<string | null> {
+  const head = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
+  if (head.code !== 0) return null;
+  const status = await exec("git", ["status", "--porcelain", "-z", "--untracked-files=all", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS],
+    pipeline.worktreeDir, { GIT_OPTIONAL_LOCKS: "0" });
+  if (status.code !== 0) return null;
+  const names: string[] = [];
+  const fields = status.stdout.split("\0").filter(Boolean);
+  for (let index = 0; index < fields.length; index += 1) {
+    names.push(fields[index]!.slice(3));
+    // `-z` puts a rename's or copy's old path in its own field.
+    if (/^(?:[RC]|.[RC])/.test(fields[index]!)) index += 1;
+  }
+  if (names.length > WORKTREE_STAMP_PATHS) return null;
+  const files: string[] = [];
+  for (const name of names) {
+    const stat = await fs.promises.lstat(path.join(pipeline.worktreeDir, name), { bigint: true }).catch(() => null);
+    files.push(stat ? `${stat.size}:${stat.mtimeNs}` : "-");
+  }
+  return crypto.createHash("sha256").update(JSON.stringify([head.stdout.trim(), status.stdout, files])).digest("hex");
+}
+
 /** Controlled attributes prove containment independently of repository merge
     drivers. Shadow all merge attributes in a private bare repository that can
     read the lane's objects but writes only its own temporary proof objects. */
-async function compareStageTrees(pipeline: Pipeline, head: string, accepted: string, exec: ExecPort,
+async function compareStageTrees(pipeline: Pick<Pipeline, "worktreeDir">, head: string, accepted: string, exec: ExecPort,
   options: { parents?: string[]; resolvedTree?: string; resolvedCommit?: string; candidate?: string } = {}): Promise<ExecResult & { resolutionPaths?: string[]; resolutionPreserved?: boolean }> {
   const objects = (await exec("git", ["rev-parse", "--git-path", "objects"], pipeline.worktreeDir));
   if (objects.code !== 0) return objects;
   let proof: string | undefined;
   try {
-    proof = fs.mkdtempSync(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
-    fs.mkdirSync(path.join(proof, "objects", "info"), { recursive: true });
-    fs.mkdirSync(path.join(proof, "refs"));
-    fs.mkdirSync(path.join(proof, "info"));
-    fs.writeFileSync(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
-    fs.writeFileSync(path.join(proof, "config"), "[core]\n\tbare = true\n");
-    fs.writeFileSync(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
-    fs.writeFileSync(path.join(proof, "info", "attributes"), "* merge=text\n");
+    proof = await fs.promises.mkdtemp(path.join(os.tmpdir(), "llv-stage-tree-proof-"));
+    await fs.promises.mkdir(path.join(proof, "objects", "info"), { recursive: true });
+    await fs.promises.mkdir(path.join(proof, "refs"));
+    await fs.promises.mkdir(path.join(proof, "info"));
+    await fs.promises.writeFile(path.join(proof, "HEAD"), "ref: refs/heads/proof\n");
+    const format = head.length === 64 ? "\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = sha256\n" : "";
+    await fs.promises.writeFile(path.join(proof, "config"), `[core]\n\tbare = true\n${format}`);
+    await fs.promises.writeFile(path.join(proof, "objects", "info", "alternates"), `${JSON.stringify(path.resolve(pipeline.worktreeDir, objects.stdout.trim()))}\n`);
+    await fs.promises.writeFile(path.join(proof, "info", "attributes"), "* merge=text\n");
     const env = {
       GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "0", GIT_ATTR_NOSYSTEM: "1",
       GIT_CONFIG_PARAMETERS: undefined,
@@ -1334,8 +1386,20 @@ async function compareStageTrees(pipeline: Pipeline, head: string, accepted: str
   } catch (error) {
     return { code: 128, stdout: "", stderr: `isolating the accepted content comparison: ${String(error)}` };
   } finally {
-    if (proof) fs.rmSync(proof, { recursive: true, force: true });
+    if (proof) await fs.promises.rm(proof, { recursive: true, force: true });
   }
+}
+
+/** The lane's final content is present when merging it into the base tip
+ * succeeds and leaves the base tip's tree unchanged. */
+export async function pipelineTreeContainsWork(repoDir: string, tip: string, laneHead: string, exec: ExecPort): Promise<boolean> {
+  const literalExec = withLiteralGitObjects(exec);
+  const result = await compareStageTrees({ worktreeDir: repoDir }, tip, laneHead, literalExec);
+  if (result.code === 1) return false;
+  if (result.code !== 0) throw new Error("local Git tree comparison unavailable");
+  const tree = await literalExec("git", ["rev-parse", `${tip}^{tree}`], repoDir);
+  if (tree.code !== 0) throw new Error("local Git base tree unavailable");
+  return result.stdout.split("\0")[0].trim() === tree.stdout.trim();
 }
 
 /** Transfer a pass only across clean main integrations. Ancestry alone also
@@ -1565,7 +1629,7 @@ export async function reconcilePipelineStageHead(pipeline: Pipeline, head: strin
   const local = (await currentPipelineBranchHead(pipeline, exec));
   if (!local.ok) return local;
   if (local.sha !== head) return { ok: false, error: "the stage head moved before history reconciliation" };
-  const repositoryIdentity = await repositoryCommitIdentity(pipeline.worktreeDir, exec, undefined, "lane");
+  const repositoryIdentity = await repositoryCommitIdentity(pipeline.worktreeDir, exec, undefined, "lane", pipelineCommitDestination(pipeline));
   if (repositoryIdentity.refusal) return { ok: false, error: repositoryIdentity.refusal };
   const hasPrivacyPolicy = await repositoryHasPrivacyPolicy(pipeline.worktreeDir);
   // Check every commit this parent would reintroduce, including an unsafe
@@ -1746,14 +1810,45 @@ export async function resetPipelineStage(pipeline: Pipeline, exec: ExecPort): Pr
   return { ok: true, sha: pipeline.lastPassedCommit };
 }
 
+const DIRTY_PIPELINE_WORKTREE = "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying";
+
+/** Whether a stored refusal is the dirty-checkout one. Records written before
+ * the text lost its last word still say "retrying review". */
+export function dirtyPipelineWorktree(error: string): boolean {
+  return error === DIRTY_PIPELINE_WORKTREE || error === `${DIRTY_PIPELINE_WORKTREE} review`;
+}
+
 /** Returns the clean checked-out SHA only when this worktree still owns its
     persisted branch. Review evidence must name this exact revision. */
 export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPort): Promise<PipelineGitResult> {
+  const checkout = await cleanPipelineCheckout(pipeline, exec);
+  return checkout.ok ? { ok: true, sha: checkout.sha } : checkout;
+}
+
+async function cleanPipelineCheckout(pipeline: Pipeline, exec: ExecPort, exact = false): Promise<
+  { ok: true; sha: string; branch: string } | { ok: false; error: string }
+> {
   const literalExec = withLiteralGitObjects(exec);
   if (!validPipelineBranch(pipeline.branch)) return { ok: false, error: "the pipeline branch is invalid" };
-  const status = (await literalExec("git", ["status", "--porcelain", "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir));
+  if (exact) {
+    const identity = ["rev-parse", "--path-format=absolute"];
+    const checkout = await literalExec("git", [...identity, "--show-toplevel", "--git-common-dir"], pipeline.worktreeDir);
+    const source = await literalExec("git", [...identity, "--git-common-dir"], pipeline.repoDir);
+    if (checkout.code !== 0) return failure("identifying the lane checkout", checkout);
+    if (source.code !== 0) return failure("identifying the lane repository", source);
+    const [root, commonDir] = checkout.stdout.trimEnd().split("\n");
+    const mismatch = { ok: false as const, error: "the checkout does not belong to this lane repository; restore the lane worktree before retrying" };
+    if (!root || !commonDir) return mismatch;
+    try {
+      const [actualRoot, expectedRoot, actualRepo, expectedRepo] = await Promise.all(
+        [root, pipeline.worktreeDir, commonDir, source.stdout.trimEnd()].map(name => fs.promises.realpath(name)));
+      if (actualRoot !== expectedRoot || actualRepo !== expectedRepo) return mismatch;
+    } catch { return mismatch; }
+  }
+  const status = (await literalExec("git", ["status", "--porcelain",
+    ...(exact ? ["--untracked-files=normal", "--ignore-submodules=none"] : []), "--", ".", ...CONTROLLER_ARTIFACT_PATHSPECS], pipeline.worktreeDir));
   if (status.code !== 0) return failure("checking the pipeline worktree", status);
-  if (status.stdout.trim()) return { ok: false, error: "the pipeline worktree has uncommitted changes; choose whether to commit or discard them before retrying review" };
+  if (status.stdout.trim()) return { ok: false, error: DIRTY_PIPELINE_WORKTREE };
   const branch = (await literalExec("git", ["branch", "--show-current"], pipeline.worktreeDir));
   if (branch.code !== 0) return failure("checking the pipeline branch", branch);
   const checkedOut = branch.stdout.trim();
@@ -1766,6 +1861,53 @@ export async function currentPipelineBranchHead(pipeline: Pipeline, exec: ExecPo
   if (head.code !== 0) return failure("resolving the pipeline branch HEAD", head);
   const sha = head.stdout.trim();
   if (!/^[0-9a-f]{40}$/i.test(sha)) return { ok: false, error: "resolving the pipeline branch HEAD: expected an exact commit SHA" };
+  return { ok: true, sha, branch: checkedOut };
+}
+
+/** Resolve the requested object locally or fetch the lane's configured delivery
+    ref. The request pins the commit across fetch, checkout, and controller replay. */
+export async function alignPipelineSkipHead(pipeline: Pipeline, sha: string, exec: ExecPort): Promise<PipelineGitResult> {
+  if (!/^[0-9a-f]{40}$/.test(sha)) return { ok: false, error: "skip-stage requires the full accepted commit SHA" };
+  const { worktreeDir: cwd, delivery, lastPassedCommit } = pipeline;
+  const git = withLiteralGitObjects(exec);
+  const local = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!local.ok) return local;
+  const resolvesToCommit = async () => {
+    const object = await git("git", ["rev-parse", "--verify", `${sha}^{commit}`], cwd);
+    return object.code === 0 && object.stdout.trim() === sha;
+  };
+  if (!await resolvesToCommit()) {
+    if (delivery?.disposition === "owner" && delivery.active && delivery.publish === "enabled"
+      && delivery.ownerId === pipeline.id && delivery.target.remote) {
+      const fetched = await git("git", ["fetch", "--no-tags", "--no-write-fetch-head", "--refmap=", "--",
+        delivery.target.remote, delivery.target.branch], cwd);
+      if (fetched.code !== 0) return failure("fetching the accepted commit from the lane delivery branch", fetched);
+    }
+    if (!await resolvesToCommit()) return { ok: false, error: `accepted commit ${sha} is unavailable; check the SHA or make the commit available on the lane delivery branch` };
+  }
+  for (const [before, description] of [[lastPassedCommit, "the last accepted stage commit"], [local.sha, "the checked-out HEAD"]]) {
+    if (before === sha) continue;
+    const ancestor = await git("git", ["merge-base", "--is-ancestor", before, sha], cwd);
+    if (ancestor.code === 1) return { ok: false, error: `accepted commit ${sha} does not descend from ${description} ${before}; reconcile the branch and retry with the intended commit` };
+    if (ancestor.code !== 0) return failure(`checking ancestry from ${description}`, ancestor);
+  }
+  if (local.sha === sha) return verifyPipelineSkipHead(pipeline, sha, exec, local.branch);
+  const beforeWrite = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!beforeWrite.ok) return beforeWrite;
+  if (beforeWrite.sha !== local.sha || beforeWrite.branch !== local.branch) {
+    return { ok: false, error: "the skip checkout moved during verification; read the current branch and HEAD before retrying" };
+  }
+  const merged = await git("git", ["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", sha], cwd);
+  if (merged.code !== 0) return failure("fast-forwarding the skip checkout to the accepted commit", merged);
+  return verifyPipelineSkipHead(pipeline, sha, exec, local.branch);
+}
+
+export async function verifyPipelineSkipHead(pipeline: Pipeline, sha: string, exec: ExecPort, branch?: string): Promise<PipelineGitResult> {
+  const current = await cleanPipelineCheckout(pipeline, exec, true);
+  if (!current.ok) return current;
+  if (current.sha !== sha || (branch !== undefined && current.branch !== branch)) {
+    return { ok: false, error: `the skip checkout moved; verify the lane branch and restore its clean checkout at ${sha} before retrying` };
+  }
   return { ok: true, sha };
 }
 
@@ -1784,6 +1926,32 @@ export async function currentPipelineRemoteBranchHead(pipeline: Pipeline, exec: 
   if (!remote.ok) return { ok: false, error: remote.error, transient: networkFailureIsTransient(remote.error) };
   if (!/^[0-9a-f]{40}$/i.test(remote.sha)) return { ok: false, error: "the remote pipeline branch has no exact commit SHA", transient: false };
   return { ok: true, sha: remote.sha };
+}
+
+/** Why a reviewed head cannot replace the lane's passed commit: it must keep
+ * every commit the delivery branch holds now and the one last recorded as
+ * published. An absent branch has published nothing. The publisher repeats
+ * the fast-forward check when it pushes. */
+export async function publishedHistoryRefusal(pipeline: Pipeline, accepted: string, exec: ExecPort): Promise<string | null> {
+  const git = withLiteralGitObjects(exec);
+  const remote = pipeline.delivery?.target.remote || "origin";
+  const branchRef = pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`;
+  // Naming the ref twice selects the exact-ref parser: ls-remote also matches
+  // branches that merely end in this name.
+  const tip = await readRemotePipelineBranch(pipeline, exec, "reading the delivery branch", branchRef);
+  if (!tip.ok) return `${tip.error}; nothing was accepted, repeat publish once the delivery remote answers`;
+  if (tip.sha && (await git("git", ["cat-file", "-e", `${tip.sha}^{commit}`], pipeline.worktreeDir)).code !== 0) {
+    const fetched = await git("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, branchRef],
+      pipeline.worktreeDir, undefined, { timeoutMs: 10_000 });
+    if (fetched.code !== 0) return "could not fetch the delivery branch; nothing was accepted, repeat publish once the delivery remote answers";
+  }
+  for (const published of new Set([tip.sha, pipeline.publishedCommit])) {
+    if (!published) continue;
+    const kept = await git("git", ["merge-base", "--is-ancestor", published, accepted], pipeline.worktreeDir);
+    if (kept.code === 1) return `acceptedSha drops commit ${published}, which is already published on the delivery branch; merge ${published} into the lane worktree and use publish with the new clean HEAD, or use resolve-decision to continue in a fresh attempt; both tips are preserved`;
+    if (kept.code !== 0) return `could not verify that acceptedSha keeps published commit ${published}; use resolve-decision to continue in a fresh attempt; both tips are preserved`;
+  }
+  return null;
 }
 
 export type PipelinePublishResult = PipelinePublicationResult;
@@ -1809,14 +1977,6 @@ function redactPublicationOutput(stdout: string, stderr: string): string {
   return redactPublicationText(`${stdout}\n${stderr}`).trim();
 }
 
-/** A clipped line remains a continuation, even if its first retained bytes
- * spell a hook diagnostic. Complete lines retain their original prefix. */
-function publicationDiagnosticTail(output: string, limit: number): string {
-  const tail = output.slice(-limit);
-  const partialLine = output.length > limit && output[output.length - limit - 1] !== "\n" && !tail.startsWith("\n");
-  return partialLine ? `…${tail.slice(1)}` : tail;
-}
-
 function publicationFailureDetail(failure: PipelinePublicationFailure): string {
   const status = failure.code === null ? `signal ${failure.signal ?? "unknown"}` : `exit ${failure.code}`;
   const cause = failure.memoryAdmissionDeferred ? `${PUBLICATION_MEMORY_DEFERRAL}\n` : "";
@@ -1831,11 +1991,11 @@ export function publicationFailureCause(failure: PipelinePublicationFailure): st
   const lines = failure.outputTail.split("\n").map((line) => line.trim());
   const transport = publicationTransportLine(failure.outputTail);
   if (transport) return `git push was refused (${status}): ${transport.slice(0, 160)}`;
-  if (failure.admissionDeadline && failure.retryableDeadline) return "the pre-push hook's CPU admission lock-wait budget expired before checks started";
+  if (failure.admissionDeadline && failure.retryableDeadline) return "waiting for CPU admission for publication checks";
   const phase = publicationFailurePhase(failure);
   const failed = [...new Set(lines.filter((line) => line.startsWith("(fail) ") || (line.startsWith("NEW ") && !line.includes("<runner error>")))
     .map((line) => line.slice(line.startsWith("NEW ") ? 4 : 7).replace(/ \[[\d.]+m?s\]$/, "")))];
-  const tests = failed.length ? `, ${failed.length} failing test${failed.length === 1 ? "" : "s"}, first: ${failed[0]!.slice(0, 120)}` : "";
+  const tests = failed.length ? `, ${failed.length} failing test${failed.length === 1 ? "" : "s"}, first: ${clipPublicationText(failed[0]!, 120)}` : "";
   const runner = runnerNoVerdict(failure.outputTail);
   const lost = runner ? `; the gate runner returned no verdict: ${runner}` : "";
   if (phase) return `the repository's pre-push hook failed in its "${phase}" phase (${status}${tests}${lost})`;
@@ -1865,6 +2025,7 @@ export function hookBudgetStop(output: string): { ms: number; check: string } | 
     the Viewer itself died with the push. */
 export function publicationInterruptionCause(failure?: PipelinePublicationFailure): string {
   if (failure?.memoryAdmissionDeferred) return PUBLICATION_MEMORY_DEFERRAL;
+  if (failure?.roleMemoryBusy) return PUBLICATION_ROLE_MEMORY_BUSY;
   if (failure?.privacyConfigurationFault) return "the privacy gate could not read its own configuration (configuration_error) and judged nothing; the push did not reach the remote";
   const phase = failure ? publicationFailurePhase(failure) : null;
   const runner = failure ? runnerNoVerdict(failure.outputTail) : null;
@@ -1900,8 +2061,11 @@ export function pipelinePublicationHookEnv(source: NodeJS.ProcessEnv = process.e
   const home = source.HOME?.trim() || os.homedir();
   env.BUN_INSTALL_CACHE_DIR = source.BUN_INSTALL_CACHE_DIR?.trim() || path.join(home, ".bun", "install", "cache");
   env.UV_CACHE_DIR = source.UV_CACHE_DIR?.trim() || path.join(source.XDG_CACHE_HOME?.trim() || path.join(home, ".cache"), "uv");
+  env.PIP_CACHE_DIR = source.PIP_CACHE_DIR || defaultPipCacheDir(source, home);
   const goPath = source.GOPATH?.split(path.delimiter).map(value => value.trim()).find(Boolean) || path.join(home, "go");
   env.GOMODCACHE = source.GOMODCACHE?.trim() || path.join(goPath, "pkg", "mod");
+  env.GOCACHE = source.GOCACHE?.trim() || packageCacheDefaults(source).GOCACHE;
+  env.GOTOOLCHAIN = source.GOTOOLCHAIN?.trim() || "auto";
   if (source.LLV_DOCKER_NSENTER_SHIMS === "1") env.LLV_DOCKER_NSENTER_SHIMS = "1";
   return env;
 }
@@ -2017,8 +2181,9 @@ export function pipelinePublicationInFlight(pipeline: Pipeline, reacquired = fal
 }
 
 /** A publication tick gets one remote read bounded by the portable executor.
-    The engine tick owns retries; this adapter never waits between attempts. */
-async function readRemotePipelineBranch(
+    The engine tick owns retries; this adapter never waits between attempts.
+    Answers "" when the remote has no such branch. */
+export async function readRemotePipelineBranch(
   pipeline: Pipeline,
   exec: ExecPort,
   step: string,
@@ -2136,6 +2301,7 @@ export function pipelinePublicationFence(pipeline: Pipeline): string {
   const delivery = pipeline.delivery;
   return crypto.createHash("sha256").update(JSON.stringify({ state: pipeline.state, closed: pipeline.closedAt, hidden: pipeline.hiddenAt,
     control: pipeline.controlGeneration,
+    retryGate: pipeline.publicationRetryGate, origin: delivery?.operation?.origin,
     cursor: pipeline.cursor, stages: pipeline.stages, head: pipeline.lastPassedCommit,
     branch: pipeline.branch, worktree: pipeline.worktreeDir,
     attempt: attempt ? { n: attempt.n, state: attempt.state, launch: attempt.launchId, conversation: attempt.conversationId } : null,
@@ -2174,8 +2340,10 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
   if (proactiveError) return { ok: false, error: proactiveError };
   const operationId = crypto.randomUUID();
   const lock = path.join(pipelineArtifactsDir(pipeline.id), "publication.lock");
+  let gateLockDirectory: string | undefined;
   let descriptor: number | null;
   try {
+    gateLockDirectory = configuredGateLockDirectory(process.env.LLV_GATE_LOCK_DIR);
     fs.mkdirSync(path.dirname(lock), { recursive: true, mode: 0o700 });
     descriptor = await acquirePublicationFileLock(lock);
   } catch (error) {
@@ -2190,7 +2358,9 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       // Nothing could execute before locking. Record that known refusal on
       // this admission without replacing a newer reservation or lane detail.
       delivery.operation = { ...delivery.operation, state: "settled", result };
-      if (current.stateDetail === "publication accepted; remote verification pending") current.stateDetail = result.error;
+      settlePublicationGate(current, result);
+      if (!settleContinuationDetail(current, request.acceptedSha, result)
+        && current.stateDetail === PUBLICATION_PENDING_DETAIL) current.stateDetail = result.error;
       deliveryJournal(current, "recovery", `publication refused before execution: ${result.error}`);
       tx.put(current);
     });
@@ -2226,10 +2396,28 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         return { error: `publisher ${current.id} at epoch ${current.delivery.epoch} has a newer reservation; reload before publishing` };
       }
       if (previous?.state === "running") return { waiting: pipelinePublicationInFlight(current, true) };
+      const pending = previous?.state === "pending" ? previous : undefined;
+      const origin = pending?.origin ?? automaticPublication;
+      if (pending && (pending.sha !== request.acceptedSha
+        || current.publicationRetryGate?.after && pipeline.delivery?.operation?.id !== pending.id)) {
+        return { error: "publication request does not match the pending reservation" };
+      }
+      if (!validRetry(current, request.acceptedSha, origin, pending?.id)) {
+        if (pending) {
+          const result = { ok: false as const, error: retryRequired };
+          current.delivery.operation = { ...pending, state: "settled", result };
+          settlePublicationGate(current, result);
+          current.stateDetail = retryRequired;
+          deliveryJournal(current, "denied", retryRequired);
+          tx.put(current);
+        }
+        return { error: retryRequired };
+      }
       if (previous?.state === "pending" && ((previous.fence && previous.fence !== pipelinePublicationFence(current))
         || (!previous.fence && current.state === "paused"))) {
         const error = "publication admission superseded before execution";
         current.delivery.operation = { ...previous, state: "settled", result: { ok: false, error, outcome: "superseded" } };
+        settleContinuationDetail(current, previous.sha, { ok: false, error, outcome: "superseded" });
         deliveryJournal(current, "recovery", error); tx.put(current);
         return { error, superseded: true };
       }
@@ -2250,9 +2438,11 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       runDescriptor = fs.openSync(runLock, "wx", 0o600);
       if (!tryLockFenceExclusive({ fd: runDescriptor, filename: runLock })) throw new Error("publication run fence unavailable");
       const runIdentity = publicationLockIdentity(runDescriptor);
-      current.delivery.operation = { id: operationId, epoch: current.delivery.epoch, sha: request.acceptedSha,
+      current.delivery.operation = { id: operationId, origin, epoch: current.delivery.epoch, sha: request.acceptedSha,
         ...(previous?.state === "pending" ? { reservationId: previous.id, requestKey: previous.requestKey, app403Deadline, ...(previous.passedStage ? { passedStage: true } : {}) } : {}), state: "running",
       executor: { pid: process.pid, identity: procBackend.processIdentity(process.pid), lock, lockIdentity, runLock: { path: runLock, identity: runIdentity } } };
+      deliveryJournal(current, "recovery", `publication ${operationId} via ${origin.source}; decision ${origin.decisionId ?? "none"}`,
+        origin.source === "owner-action" && origin.actor.kind === "agent" ? origin.actor.conversationId : null);
       fs.futimesSync(descriptor, new Date(), new Date());
       tx.put(current);
       return { pipeline: current, operationId: current.delivery.operation.id };
@@ -2260,6 +2450,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
     if (reservation.waiting) return reservation.waiting;
     if (!reservation.pipeline) return { ok: false, error: reservation.error!, ...(reservation.superseded ? { outcome: "superseded" as const } : {}) };
     reserved = true;
+    const pendingReservation = reservation.pipeline.delivery!.operation!.reservationId;
     const fence = pipelinePublicationFence(reservation.pipeline);
     const abort = new AbortController();
     let writeStarted = false;
@@ -2275,6 +2466,7 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         // ownership cancellation, and must finish before its receipt settles.
         if (!writeStarted) abort.abort();
       }
+      return current;
     };
     const superseded = (): PipelinePublishResult => writeStarted
       ? { ok: true, sha: request.acceptedSha, remote: "unreachable", uncertain: true,
@@ -2362,7 +2554,12 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
       }
       const started = performance.now();
-      const budget = cpuWaitBudget({ ...process.env, ...env });
+      // The exec port supplies the command's pool with the rest of its
+      // environment; pinning the Viewer's own value over it would move the
+      // preparer's nested gates into another pool, or into the machine's.
+      // The ledger and the launch record follow the same resolution.
+      const commandEnv = { ...process.env, LLV_GATE_LOCK_DIR: gateLockDirectory, ...env };
+      const budget = cpuWaitBudget(commandEnv);
       const execution = { deadline: new Date(Date.now() + (options?.timeoutMs ?? 60_000)).toISOString(), waitRoot: budget.directory };
       let executed: ExecResult;
       const preparerLaunch: { stamp?: PublicationPreparerStamp } = {};
@@ -2375,20 +2572,28 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
           }
         });
         // Recording the deadline yielded: recheck ownership at the effect.
-        revalidate();
+        const live = revalidate();
         if (abort.signal.aborted) return { code: null, stdout: "", stderr: "publication superseded" };
         if (!writeStarted && deadline && Date.parse(now()) >= Date.parse(deadline)) {
           failureEvidence = expiredFailure(deadline);
           return { code: 1, stdout: "", stderr: APP_PUSH_WINDOW_ENDED_REASON };
         }
-        if (command === "git" && args[0] === "push") writeStarted = true;
+        if (command === "git" && args[0] === "push") {
+          if (!live || !validRetry(live, request.acceptedSha, live.delivery?.operation?.origin, pendingReservation)) {
+            return { code: 1, stdout: "", stderr: retryRequired };
+          }
+          if (env?.LLV_GATE_PUBLICATION_POLICY === "github-ci" && !githubCiDecidesSetting(pipeline.project).enabled) {
+            return { code: 1, stdout: "", stderr: "project publication policy changed before transport; retry publication" };
+          }
+          writeStarted = true;
+        }
         // The machine's CPU queue tells a preparer's cleanup runner from a
         // legacy holder by this record, whatever the checkout's gate bytes.
         // Only the process spawned here carries the launch's secret in its
         // exec environment; the record holds its digest.
         const proof = preparingChecks ? { [PUBLICATION_LAUNCH_PROOF_ENV]: newPublicationLaunchProof() } : {};
         const preparer = preparingChecks ? { onSpawn: (pid: number) => {
-          preparerLaunch.stamp = stampPublicationPreparer(pid, env?.LLV_GATE_PUBLICATION_ID, { ...process.env, ...env, ...proof }, cwd);
+          preparerLaunch.stamp = stampPublicationPreparer(pid, env?.LLV_GATE_PUBLICATION_ID, { ...commandEnv, ...proof });
         } } : {};
         executed = await exec(launch.command, launch.args, cwd, pipelineLiteralGitEnv({ ...env, ...proof,
           LLV_CPU_WAIT_ROOTS: budget.env.LLV_CPU_WAIT_ROOTS, LLV_CPU_WAIT_CONFIRM_ROOT: budget.directory, ...cpuPriorityEnv(instanceCpuPrioritySource(pipeline.taskIds)) }), { ...options, ...preparer, signal: abort.signal, inheritFd: descriptor, additionalInheritedFds: [...options?.additionalInheritedFds ?? [], runDescriptor!] });
@@ -2416,28 +2621,11 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
         // Redact the whole output before taking its tail; clipping first can
         // remove the prefix that identifies a secret to the shared redactor.
         const output = dependencyFailure ? dependencyInstallFailure(executed) : redactPublicationOutput(executed.stdout, executed.stderr);
-        const tail = publicationDiagnosticTail(output, 4000);
-        const lines = output.split("\n");
-        const checkLines = lines.filter((line) => line.startsWith("pre-push: ") || line.startsWith("gate-runner: no verdict:")
-          || line.trim() === "PRIVACY GATE: PASS").map(line => line.trim() === "PRIVACY GATE: PASS" ? line.trim() : line);
-        // Keep the last occurrence in event order: a later privacy start must
-        // remain after an earlier PASS, including when markers repeat.
-        const checks = [...new Set(checkLines.reverse())].reverse().slice(-16);
-        const tests = [...new Set(lines.filter((line) => /^(?:\(fail\) |NEW (?!.*<runner error>))/.test(line)))].slice(0, 8);
-        // Reserve every retained status before clipping. Comparing with the
-        // initial tail can lose a PASS when the reserved prefix shortens it.
-        const phases = output.length > 4000 ? [...checks, ...tests].map((line) => line.slice(0, 160)).join("\n") : "";
-        // Long diagnostics must not erase the hook phases or failing test names.
         const timedOut = executed.code === null ? /^command timed out after (\d+)ms/.exec(executed.stderr) : null;
         const hookStop = preparingDependencies ? null
           : hookBudgetStop(dependencyFailure ? redactPublicationOutput(executed.stdout, executed.stderr) : output);
-        let outputTail = phases ? `${phases}\n…\n${publicationDiagnosticTail(output, 4000 - phases.length - 3)}` : tail;
-        // Check the final bound too: reserving status lines can move a real
-        // refusal outside a tail that originally contained it.
-        if (rawPhase === "privacy" && publicationFailurePhase({ outputTail }) !== "privacy") {
-          const refusal = "pre-push: privacy: refused\n";
-          outputTail = refusal + publicationDiagnosticTail(outputTail, 4000 - refusal.length);
-        }
+        const place = dependencyFailure ? null : await keepPublicationRefusal(pipeline.id, { id: reservation.operationId, sha: request.acceptedSha }, output);
+        const outputTail = publicationRecordText(output, { privacy: rawPhase === "privacy", place });
         failureEvidence = { step: dependencyFailure ? "preparing publication dependencies" : "publishing the pipeline branch",
           code: executed.code, signal: executed.signal ?? null,
           durationMs: Math.max(0, Math.round(performance.now() - started)), outputTail,
@@ -2452,8 +2640,8 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
     };
     let result: PipelinePublishResult;
     try {
-      result = (await executePipelinePublication(reservation.pipeline, fencedExec, { acceptedSha: request.acceptedSha,
-        publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }));
+      result = (await executePipelinePublication(reservation.pipeline, fencedExec, abort.signal, { acceptedSha: request.acceptedSha,
+        publishedSha: request.publishedSha === reservation.pipeline.publishedCommit ? request.publishedSha : null }, gateLockDirectory));
       // A refusal of a head that changes nothing cannot be the stage's doing.
       if (failureEvidence && !result.ok) {
         const changed = await publicationChangedPaths(reservation.pipeline, request.acceptedSha, fencedExec);
@@ -2512,9 +2700,11 @@ export async function publishPipelineBranch(pipeline: Pipeline, exec: ExecPort, 
       delivery.operation = { ...delivery.operation, state: "settled", result };
       const awaitingPass = delivery.operation.passedStage && current.cursor?.state === "committing"
         && current.runs.find((run) => run.stageId === current.cursor?.stageId)?.attempts.at(-1)?.verdict?.status === "pass";
-      if (matches(current) && (current.stateDetail === "publication accepted; remote verification pending" || awaitingPass)) current.stateDetail = result.ok
+      if (!settleContinuationDetail(current, delivery.operation.sha, result)
+        && matches(current) && (current.stateDetail === PUBLICATION_PENDING_DETAIL || awaitingPass)) current.stateDetail = result.ok
         ? result.remote === "published" ? null : "publication checked; remote is unavailable"
         : result.error;
+      settlePublicationGate(current, result);
       const timing = publicationPhaseDetail(result.phaseTimings);
       deliveryJournal(current, "recovery", `${result.ok ? `publication verified: ${result.remote}` : `publication refused: ${result.error}`}${timing}`);
       if (result.ok && result.remote === "published") current.publishedCommit = result.sha;
@@ -2578,7 +2768,7 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       // and quiescence. Use the fenced transaction's latest durable evidence.
       const retained = current.delivery.operation.executor?.result;
       const failure = retained?.failure ? { ...retained.failure,
-        outputTail: redactPublicationText(retained.failure.outputTail).slice(-4000) } : undefined;
+        outputTail: publicationRecordText(redactPublicationText(retained.failure.outputTail)) } : undefined;
       const phaseTimings = retained?.phaseTimings;
       const result: PipelinePublishResult = remote.sha === operation.sha
         ? { ok: true, sha: operation.sha, remote: "published", ...(phaseTimings ? { phaseTimings } : {}) }
@@ -2609,8 +2799,11 @@ async function reconcilePublication(id: string, expectedEpoch: number, exec: Exe
       }
       current.delivery.operation = { ...current.delivery.operation, state: "settled", result };
       if (result.ok) current.publishedCommit = operation.sha;
-      else if ((current.state === "running" || (current.state === "needs_decision" && publicationPark)) && current.cursor?.state === "committing"
+      const continuation = settleContinuationDetail(current, operation.sha, result);
+      if (!continuation && result.ok && current.stateDetail === PUBLICATION_PENDING_DETAIL) current.stateDetail = null;
+      else if (!continuation && !result.ok && (current.state === "running" || (current.state === "needs_decision" && publicationPark)) && current.cursor?.state === "committing"
         && current.lastPassedCommit === operation.sha) current.stateDetail = result.error;
+      settlePublicationGate(current, result);
       const timing = publicationPhaseDetail(result.phaseTimings);
       deliveryJournal(current, "recovery", `publisher quiescent; remote reconciled${timing}`, conversationId);
       tx.put(current);
@@ -2628,8 +2821,22 @@ function publicationPhaseDetail(timing: PipelinePublishResult["phaseTimings"]): 
   return `; phases preparation=${timing.preparationMs}ms checks=${timing.checksMs}ms transport=${timing.transportMs}ms${peak}`;
 }
 
+/** The tip of the remote's default branch when it is another branch than the
+    lane base, read exactly and time-bounded; "" when it is the lane base, or
+    when the read fails or is not exact, which leaves the identity range as it
+    was. */
+async function readRemoteDefaultTip(pipeline: Pipeline, exec: ExecPort, remote: string, base: string): Promise<string> {
+  const read = await exec("git", ["ls-remote", "--symref", remote, "HEAD"], pipeline.worktreeDir, undefined,
+    { timeoutMs: parseInt(REMOTE_READ_TIMEOUT) * 1_000 });
+  if (read.code !== 0) return "";
+  const lines = read.stdout.trim().split("\n");
+  const branch = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(lines[0] ?? "");
+  const tip = /^([0-9a-f]{40})\tHEAD$/.exec(lines[1] ?? "");
+  return lines.length === 2 && branch && tip && branch[1] !== base ? tip[1] : "";
+}
+
 async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string, remoteSha: string,
-  baseSha: string, baseRemote: string | undefined, exec: ExecPort): Promise<string | null> {
+  baseSha: string, baseRemote: string | undefined, exec: ExecPort, defaultTip = ""): Promise<string | null> {
   const cwd = pipeline.worktreeDir;
   if (!await resolveForgeCommitAccount({ forceRefresh: true })) return COMMIT_ACCOUNT_REFUSAL;
   const unreadable = "publication refused because new commit identities could not be verified (values withheld)";
@@ -2643,7 +2850,20 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
       undefined, { timeoutMs: 10_000 });
     if (fetched.code !== 0) return unreadable;
   }
-  const excluded = [...new Set([remoteSha, baseSha].filter(Boolean))];
+  // Commits on the default branch are already published there. A lane based
+  // on a side branch brings them in when it merges that branch, and their
+  // forge-composed squash identities are valid only at that merge boundary.
+  // A tip that cannot be fetched stays out of the exclusion, so those commits
+  // are checked as before.
+  let publishedDefault = defaultTip;
+  if (defaultTip && defaultTip !== pipeline.baseRef && defaultTip !== remoteSha && defaultTip !== baseSha
+    && (await git("git", ["cat-file", "-e", `${defaultTip}^{commit}`], cwd)).code !== 0) {
+    const remote = baseRemote || pipeline.delivery?.target.remote || "origin";
+    const fetched = await git("git", ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", remote, defaultTip], cwd,
+      undefined, { timeoutMs: 10_000 });
+    if (fetched.code !== 0) publishedDefault = "";
+  }
+  const excluded = [...new Set([remoteSha, baseSha, publishedDefault].filter(Boolean))];
   const history = await git("git", ["log", "-z", "--no-use-mailmap", "--no-show-signature",
     "--format=%H%x00%P%x00%an%x00%ae%x00%cn%x00%ce", acceptedSha, "--not", ...excluded, "--"], cwd,
   undefined, { timeoutMs: 10_000 });
@@ -2665,7 +2885,49 @@ async function checkPublicationMailboxes(pipeline: Pipeline, acceptedSha: string
   return null;
 }
 
-async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, request: PipelinePublishRequest): Promise<PipelinePublishResult> {
+export const PUBLICATION_ROLE_MEMORY_WAIT_MS = 30_000;
+export const PUBLICATION_ROLE_MEMORY_BUSY = "role memory stayed busy under another state writer, so the privacy gate could not read its learned-rule values; nothing was sent";
+const PUBLICATION_ROLE_MEMORY_STEP = "reading role memory for the publication privacy gate";
+let publicationRoleMemoryWaitMs = PUBLICATION_ROLE_MEMORY_WAIT_MS;
+/** Tests shorten the bound; `undefined` restores the default. */
+export function setPublicationRoleMemoryWaitMsForTests(ms: number | undefined): void {
+  publicationRoleMemoryWaitMs = ms ?? PUBLICATION_ROLE_MEMORY_WAIT_MS;
+}
+
+/** The learned-rule values the privacy gate needs. Their read takes the state
+    database's write lock without waiting (busy_timeout 0), so any other state
+    writer refuses it at once. A busy refusal is retried off the loop
+    within `waitMs`; one that outlasts it is a push that did not land, which
+    the controller retries on its bounded publication backoff. Any other
+    unreadable store stays a refusal that needs a person. */
+async function readPublicationLessons(signal: AbortSignal, waitMs: number): Promise<
+  { ok: true; env: ReturnType<typeof lessonPublicationEnv> } | { ok: false; refusal: PipelinePublishResult }> {
+  const started = performance.now();
+  let backoffMs = 50;
+  for (;;) {
+    try { return { ok: true, env: lessonPublicationEnv() }; } catch (error) {
+      const message = error instanceof RoleMemoryRefusal ? error.message : "role memory could not be read for the publication privacy gate; nothing was published";
+      const busy = error instanceof RoleMemoryRefusal && privacyFailureOf(error, "store-unreadable") === "store-busy";
+      if (!busy) return { ok: false, refusal: { ok: false, error: message } };
+      const remaining = waitMs - (performance.now() - started);
+      if (remaining > 0 && !signal.aborted) {
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(done, Math.min(backoffMs, remaining));
+          function done() { clearTimeout(timer); signal.removeEventListener("abort", done); resolve(); }
+          signal.addEventListener("abort", done, { once: true });
+        });
+        backoffMs = Math.min(1_000, backoffMs * 2);
+        continue;
+      }
+      return { ok: false, refusal: { ok: false, error: message, outcome: "not-landed", failure: {
+        step: PUBLICATION_ROLE_MEMORY_STEP, code: 75, signal: null, durationMs: Math.round(performance.now() - started),
+        outputTail: PUBLICATION_ROLE_MEMORY_BUSY, roleMemoryBusy: true } } };
+    }
+  }
+}
+
+async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, signal: AbortSignal, request: PipelinePublishRequest,
+  gateLockDirectory: string | undefined): Promise<PipelinePublishResult> {
   const acceptedSha = request.acceptedSha;
   if (!/^[0-9a-f]{40}$/i.test(acceptedSha)) {
     return { ok: false, error: `the accepted pipeline revision is not an exact commit SHA: ${shortId(acceptedSha || "absent")}` };
@@ -2730,18 +2992,23 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     if (remoteIsAncestor.code !== 0) return failure("comparing local and remote pipeline revisions", remoteIsAncestor);
   }
 
-  const mailboxRefusal = await checkPublicationMailboxes(pipeline, acceptedSha, remoteSha, probe.baseSha ?? "", baseRemote, exec);
+  // The ordinary lane is based on the default branch, which the probe has
+  // already read; only a lane on another base reads the remote's default.
+  const defaultTip = base === DEFAULT_PIPELINE_BASE_BRANCH ? ""
+    : await readRemoteDefaultTip(pipeline, exec, baseRemote || pipeline.delivery?.target.remote || "origin", base);
+  const mailboxRefusal = await checkPublicationMailboxes(pipeline, acceptedSha, remoteSha, probe.baseSha ?? "", baseRemote, exec, defaultTip);
   if (mailboxRefusal) return { ok: false, error: mailboxRefusal };
 
   const imageRuntime = process.execPath === "/usr/local/bin/bun-container" ? process.execPath : undefined;
   const runtime = preparation === 3 ? imageRuntime ?? "bun" : "bun";
+  const ciDecides = githubCiDecidesSetting(pipeline.project).enabled;
   // Read-only stages can pass without dependencies. Prepare a Bun worktree before
   // its full repository hook runs, keeping privacy and every other gate active.
   // Frozen installation cannot upgrade the accepted lockfile. The same bounded,
   // fenced executor retains setup failures and cancels them on supersession.
   // Verify even an existing installation: an interrupted install may have
   // left node_modules incomplete, or a merged lockfile may have moved on.
-  if (fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
+  if (!ciDecides && fs.existsSync(path.join(pipeline.worktreeDir, "package.json"))
     && ["bun.lock", "bun.lockb"].some((file) => fs.existsSync(path.join(pipeline.worktreeDir, file)))) {
     try {
       // The shared graph installer calls Bun through the same fenced executor.
@@ -2773,10 +3040,9 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   /* Role memory's stored lessons are known values for the publication privacy
      gate, which refuses a push that carries one. Memory that cannot be read
      cannot be checked, so nothing is pushed. */
-  let lessons: ReturnType<typeof lessonPublicationEnv>;
-  try { lessons = lessonPublicationEnv(); } catch (error) {
-    return { ok: false, error: error instanceof RoleMemoryRefusal ? error.message : "role memory could not be read for the publication privacy gate; nothing was published" };
-  }
+  const lessonRead = await readPublicationLessons(signal, publicationRoleMemoryWaitMs);
+  if (!lessonRead.ok) return lessonRead.refusal;
+  const lessons = lessonRead.env;
   /* The hook is handed the moment it must be done by, a minute before this
      limit for git to send the pack, so it ends with its own verdict or with
      a named missing one instead of being killed (scripts/local-gate.ts). */
@@ -2789,8 +3055,17 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
   // import.meta.dir here, and the image copies the gate into that root.
   const canonicalRoot = path.resolve(process.cwd());
   const canonicalGate = path.join(canonicalRoot, "scripts/local-gate.ts");
-  const checkpoints = hasCandidateGate && supportsPublicationCheckpoints(pipeline.worktreeDir);
-  const canonicalTools = hasCandidateGate && !checkpoints && fs.existsSync(canonicalGate);
+  const checkpoints = hasCandidateGate && supportsPublicationFeature(pipeline.worktreeDir, "publicationCheckpoints");
+  // Older preparers save queue age only on hook expiry and can lose it on a writer lock timeout.
+  const needsAdmissionUpgrade = hasCandidateGate && (preparation === 3 || ciDecides)
+    && !supportsPublicationFeature(pipeline.worktreeDir, "publicationQueueRegistration");
+  // A gate older than the test machine route runs its tests and builds on this
+  // machine; the Viewer's own gate routes them (remote-gate-runner.md §8.16).
+  const needsRunnerRoute = hasCandidateGate && !supportsPublicationFeature(pipeline.worktreeDir, "publicationRunnerRoute");
+  const canonicalTools = hasCandidateGate && (!checkpoints || needsAdmissionUpgrade || needsRunnerRoute) && fs.existsSync(canonicalGate);
+  if (ciDecides && (!hasCandidateGate || (!canonicalTools && (!preparation || needsAdmissionUpgrade)))) {
+    return { ok: false, error: "GitHub CI publication requires a privacy gate with publication policy support" };
+  }
   const canonicalRuntime = imageRuntime ?? (process.env.LLV_GATE_IMAGE_BUN === "bun-container" ? "bun-container" : "bun");
   const gateRuntime = canonicalTools ? canonicalRuntime : runtime;
   const forgeEnv = engineForgeWriteEnv();
@@ -2798,6 +3073,11 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ...installedGateAdmissionEnv({ ...process.env, ...forgeEnv }, gateRuntime === "bun" ? undefined : gateRuntime),
     // Only the new operation can supply a receipt to its hook.
     LLV_GATE_PUBLICATION_RECEIPT: undefined,
+    LLV_GATE_PUBLICATION_PRIVACY_ADMITTED: undefined,
+    LLV_GATE_PUBLICATION_POLICY: ciDecides ? "github-ci" : "full",
+    // On a cold checkout Bun can resolve the privacy scanner's imports
+    // from the publisher's installed tools without installing the project.
+    ...(ciDecides ? { NODE_PATH: path.join(canonicalRoot, "node_modules") } : {}),
     // Older branches run their own hook scripts, so supply the gate's current
     // memory defaults here as well. Explicit caller settings remain authoritative.
     NODE_OPTIONS: process.env.NODE_OPTIONS ?? "--max-old-space-size=11264",
@@ -2810,6 +3090,7 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
     ? path.join(pipelineArtifactsDir(pipeline.id), `publication-checks-${pipeline.delivery!.operation!.id}.json`) : undefined;
   let phaseTimings: NonNullable<PipelinePublishResult["phaseTimings"]> = { preparationMs: 0, checksMs: 0, transportMs: 0 };
   let push: ExecResult;
+  let privacySlot: PublicationPrivacySlot | undefined;
   try {
     if (receiptFile) {
       fs.mkdirSync(path.dirname(receiptFile), { recursive: true, mode: 0o700 });
@@ -2844,19 +3125,41 @@ async function executePipelinePublication(pipeline: Pipeline, exec: ExecPort, re
           Math.ceil(2 * elapsed)) + PUBLICATION_PACK_MARGIN_MS);
       }
       // An older or failed gate cannot turn an exit code into a check receipt.
-      const checkReceipt = readPublicationCheckReceipt(receiptFile, publicationCheckBinding(pushEnv));
+      const reservePrivacy = process.env.CI === undefined && supportsPublicationFeature(pipeline.worktreeDir, "publicationPrivacyAdmission")
+        ? installedPrivacyAdmission() : undefined;
+      const binding = publicationCheckBinding(pushEnv);
+      // Claim preparation's single-use result while fresh. Only an admitted
+      // operation issues a transport receipt, with its own 60-second lifetime.
+      const checkReceipt = reservePrivacy ? consumePublicationCheckReceipt(receiptFile, binding) : readPublicationCheckReceipt(receiptFile, binding);
+      if (reservePrivacy) {
+        const queued = performance.now();
+        try { privacySlot = await reservePrivacy({ ...process.env, LLV_GATE_LOCK_DIR: gateLockDirectory }, signal); }
+        catch {
+          signal.throwIfAborted();
+          return { ok: false, outcome: "not-landed", error: PRIVACY_SLOT_UNAVAILABLE,
+            failure: { step: "privacy admission before transport", code: 75, signal: null,
+              durationMs: Math.round(performance.now() - queued), outputTail: PRIVACY_SLOT_UNAVAILABLE, retryableDeadline: true } };
+        }
+      }
       phaseTimings = { preparationMs: Math.max(0, preparationElapsed - (checkReceipt.checksMs ?? preparationElapsed)),
         checksMs: checkReceipt.checksMs ?? preparationElapsed, transportMs: 0,
         ...(checkReceipt.peakRssBytes === undefined ? {} : { peakRssBytes: checkReceipt.peakRssBytes }) };
       const current = await currentPipelineBranchHead(pipeline, exec);
       if (!current.ok) return current;
       if (current.sha !== acceptedSha) return { ok: false, error: "the accepted revision changed after publication checks; nothing was published" };
+      if (privacySlot) {
+        writePublicationCheckReceipt(receiptFile, binding, checkReceipt.inputs, checkReceipt.components, checkReceipt.checksMs,
+          checkReceipt.peakRssBytes, checkReceipt.incompleteTestFiles);
+        pushEnv.LLV_GATE_PUBLICATION_PRIVACY_ADMITTED = "1";
+      }
       pushEnv.LLV_GATE_PUSH_DEADLINE = String(publicationHookDeadline(transportBudgetMs, Date.now()));
     }
     const transportStarted = performance.now();
-    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms });
+    push = await exec("git", ["push", pipeline.delivery?.target.remote || "origin", `${acceptedSha}:${pipeline.delivery?.target.branch || `refs/heads/${pipeline.branch}`}`], pipeline.worktreeDir, pushEnv, { timeoutMs: receiptFile ? transportBudgetMs : budget.ms,
+      ...(privacySlot ? { additionalInheritedFds: [privacySlot.fd] } : {}) });
     phaseTimings.transportMs = Math.max(0, Math.round(performance.now() - transportStarted));
   } finally {
+    privacySlot?.release();
     if (receiptFile) {
       fs.rmSync(receiptFile, { force: true });
       fs.rmSync(`${receiptFile}.consuming`, { force: true });

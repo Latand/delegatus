@@ -1,0 +1,177 @@
+# Bounded project memory reads
+
+Every `GET /api/role-memory?project=<key>` names one bounded page with `panel`. A request without it answers HTTP 400: the answer that carried a whole project (every active and removed rule with every earlier text) is gone. All variants pass through the Viewer request perimeter and send `Cache-Control: no-store`. The curator and the MCP tools read through their own store functions and never used this route.
+
+| `panel` | `target` | Response |
+| --- | --- | --- |
+| `overview` | Omit | Canonical project, one header per level (`scope`, `kind`, `roleId`, `revision`, `bound`, `activeCount`, `leftCount`) and the first page of curator receipts. `scopeNext` continues role scopes. |
+| `active` | Scope key | `items`, `next`, membership `count` and scope `revision`, newest first. The first page also has `chars`, the size of the whole level. |
+| `left` | Scope key | Archived and merged rules by descending change time and row key. |
+| `versions` | Rule ID | Retained earlier wording that differs from the text in force, newest saved position first. |
+| `rule` | 1 to 24 rule IDs, comma-separated | Each rule found, active or removed, as `{ scope, rule }`. Unknown and foreign ids are left out. |
+| `passes` | Omit | Saved curator receipts by descending claim time and row key. Start with `curation.next` to continue the overview. |
+| `schedule` | Omit | `nextAt`, the time of the next curator pass. This one follows the curator's cooperative status reader, which yields between slices. It passes over the rows once: a level is read from one snapshot, and rules written meanwhile do not restart it. |
+
+Pass a returned cursor as `cursor` with the same project, panel query and target. It can be reused on a canonical alias of that project. A null continuation ends the page sequence. A page can be empty with a continuation when a legacy membership slot lacks a readable row. The first overview also includes the project and machine scopes and, if enabled, public swarm rules, whose pages come from the release. Active counts represent stored membership slots. Earlier text and archive pages retain the existing distinction between versions and rules that left their scopes.
+
+Panel rule records contain display fields and counts of versions, merges and import occurrences. An active rule also carries `tasks`, the number of distinct tasks behind it over its merges and splits, and `awaitingCuration`. Both follow indexed lineage rows and `role_memory_panel_requests`, a projection of which lesson request left which rule. One read visits at most 1,536 lineage rows; past that the count is omitted, and the window then draws the rule without its repeat mark. A removed rule carries `counterpart`, the active rule it yielded to. Curator receipts contain saved counters, the number of skipped rules and a failure excerpt.
+
+The cursor for active membership or versions becomes invalid when the underlying membership revision changes. On HTTP 400 for a previously issued cursor, refresh the page sequence. Archive and curator pages use keyset ordering. Refresh from the first page to see newly written entries above a cursor.
+
+`POST` (`delete`, `restore`, `revert`) answers `{ rule: { id, state, changedAt } }`, and `revert-pass` answers `{ undo }`. A press never waits for a project reading.
+
+SQLite maintains the projections from the canonical rows in the writer's transaction. The fenced schema upgrade backfills them once. The reader opens an independent read-only snapshot for each page. Pending identical reads share one serialized response, then release the entry before another request can reuse a completed snapshot. An oversized record or temporarily unavailable database returns HTTP 503 with `reason`, the error's code or text.
+
+A busy event loop delays a read without failing it. A read waits for its turns for up to 45 seconds, below the window's own 60. The `schedule` read may also spend at most five seconds in its own slices of about 8 ms each; turns held by other work do not count toward those five. Requests for the same project, under any alias, wait on one pending `schedule` read. A closed window ends its own wait, and the read stops when no window waits on it. At most 32 such reads run at once, one per project.
+
+## The rules window
+
+`src/components/roleMemory/projectRules.ts` holds one reading per project for the board's menu row, the phone's project rules row and the window.
+
+- One read is in flight per project. The row and the window it opens share it.
+- The row reads the overview. The window adds the chosen level's active rules through every page, and reads removed rules, earlier texts and further curator passes when their list is opened or scrolled to its end. The next-pass time is read last and gives way to any other read.
+- A list is read again when its level's `revision` or count moved. The new pages replace the drawn ones together, so a refresh never shows half a level. A refused cursor restarts the list and says nothing.
+- The last reading of eight projects stays in memory. Reopening the window draws it at once and refreshes behind it.
+- A read that failed names what it was (the levels, this level, removed rules, earlier texts, the linked rule, the topic, earlier passes, the next pass) beside Retry, and what was already drawn stays. The poll every 15 seconds asks again too.
+
+## Measured on a retained history
+
+One installation's role memory (32,482 rule, scope and request rows, 69,282 history rows, 830 MB), copied read-only into a private database. The project measured holds 595 active and 4,225 removed rules over 30 levels, the longest history there. One idle process per run, three runs, each cold in its process with the file already in the OS cache.
+
+| Read | Time | Longest synchronous slice | Answer | JSON decoded |
+| --- | --- | --- | --- | --- |
+| Whole project (removed), cold | 1,641 to 1,873 ms | 378 to 497 ms | 10.1 MB | 38.7 MB |
+| Whole project (removed), warm | 1,496 to 1,899 ms | in the same range | 10.1 MB | 38.7 MB |
+| `overview`, cold | 32 to 41 ms | 16 to 36 ms | 18 KB | 10 KB |
+| `overview`, warm | p50 3.9 to 6.0 ms, max 7.5 ms | 3.0 to 4.5 ms | 18 KB | 10 KB |
+| `active`, first page of 30 levels | p50 2.1 to 2.7 ms, max 24.3 ms | at most 22.8 ms | at most 37 KB | at most 76 KB |
+| Every page of one level | p50 2.0 ms, max 48.5 ms | one page at a time | | |
+| `left`, first page of 20 levels | p50 2.4 to 2.9 ms, max 9.1 ms | at most 8.1 ms | at most 41 KB | at most 67 KB |
+| `schedule` after the overview | cold 711 to 1,787 ms, warm 15 to 18 ms | cold 30.5 ms, warm 8.9 ms | under 1 KB | |
+
+The whole answer was larger than the reader's memo, so a warm read cost as much as a cold one. The bounded pages gave the same active rules, order, texts, sizes, task counts, curation marks and version counts for all 595 active rules, and the same texts, version counts and counterparts for the 1,738 removed rules compared. The saved counters of a curator pass differ from the counters summed over history in 27 of 1,113 passes; the window shows the saved ones, which are the higher.
+
+## Paired synthetic measurement
+
+Run this on an authorized isolated runner with the Bun version pinned by the candidate's Dockerfile. The baseline is the implementation commit's parent. The baseline has to predate the removal of the whole-project GET. Compare that GET with the candidate's panel overview. The two timed shapes perform different work. Record their times separately and complete the content comparison below.
+
+1. Verify and record both full commit and tree IDs. Export each exact tree under a new private scratch directory. Use the same pinned Bun and dependencies from the same lockfile. Run each child with its own scratch state, home, XDG directories and temp directory. Unset `DELEGATUS_STATE_DIR`, `LLV_STATE_OWNER`, `LLV_ROLE_MEMORY` and `LLV_TOKEN`. Set `NODE_ENV=test` and set `LLV_STATE_DIR` to the child's state directory. Use the normal gate admission on that runner.
+2. Save the script below as `scripts/role-panel-pair.ts` in both scratch exports. Run `bun scripts/role-panel-pair.ts seed` once in the parent's empty state directory. Wait for it to exit, confirm the WAL is absent or empty and record the SHA-256 and byte length of `state.sqlite`. Keep that immutable file as the input for both arms. For each invocation, copy this synthetic file into fresh scratch state and verify its hash. Run `bun scripts/role-panel-pair.ts prepare` there before the timed process so schema migration and index creation are setup. Measure their duration separately.
+3. Run `bun scripts/role-panel-pair.ts measure full 1` in the parent and `bun scripts/role-panel-pair.ts measure panel 1` in the candidate. Repeat with concurrency `10`. Use a fresh process for each sample and alternate parent/candidate and candidate/parent order. Collect at least seven pairs at each concurrency, with one pair running at a time.  Record the pinned runtime, CPU and memory limits, filesystem, fixture hash and byte count, revision, order and sample counts. The first request group is process-cold. The second is warm in the same process. Keep OS caches under the same policy for both arms.
+4. Compare per-request and group medians and ranges, response bytes, statuses and attributed SQLite JSON calls and bytes. Require HTTP 200 for every request and identical rule-inventory digests within and between arms. Read coalescing evidence from the cold single-request and ten-request counts on the candidate. The script walks every continuation for the inventory check after timing. Record that walk separately from initial open time.
+
+```ts
+import { createHash } from "node:crypto";
+import { mkdirSync, readdirSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { NextRequest } from "next/server";
+import { roleMemoryCollection } from "../src/lib/memory/roleStore";
+import { closeStateWriterConnections } from "../src/lib/state/sqliteStateStore";
+import { readAttribution } from "../src/lib/readAttribution";
+import type { RoleMemoryRule } from "../src/lib/memory/roleTypes";
+import { GET } from "../src/app/api/role-memory/route";
+
+const state = process.env.LLV_STATE_DIR;
+const temporary = process.env.TMPDIR;
+if (process.env.NODE_ENV !== "test" || process.env.DELEGATUS_STATE_DIR ||
+    !state || !temporary || !isAbsolute(state) || !state.startsWith(temporary + "/")) {
+  throw new Error("Use a synthetic state directory below this run's private TMPDIR");
+}
+const [mode, shape, widthArg] = process.argv.slice(2);
+const project = "panel-fixture";
+const at = "2026-10-07T12:00:00.000Z";
+
+if (mode === "seed") {
+  mkdirSync(state, { recursive: true, mode: 0o700 });
+  if (readdirSync(state).length) throw new Error("Seed requires an empty synthetic state directory");
+  const store = roleMemoryCollection(true)!;
+  for (let index = 0; index < 64; index++) {
+    const owner = index < 32 ? project : "foreign-fixture";
+    const scope = `role:${owner}:fixture-${index}`;
+    const rules = Array.from({ length: 80 }, (_, slot): RoleMemoryRule => ({
+      kind: "rule", scope, id: "r_" + (index * 80 + slot + 1).toString(16).padStart(16, "0"),
+      rule: `Check fixture rule ${slot} before starting work for fixture role ${index}.`,
+      why: "The paired run verifies that every rule remains identifiable.",
+      source: { origin: "conversation", project: owner, roleId: `fixture-${index}`, fixRound: false, conversationId: "conversation_fixture" },
+      state: slot < 32 ? "active" : "archived", ...(slot < 32 ? {} : { reason: "deleted" }),
+      hints: [], createdAt: at, changedAt: at,
+    }));
+    const history = Array.from({ length: 160 }, (_, order) => ({
+      revision: order + 1, at, by: "operator" as const, added: [], archived: [], merged: [],
+      prior: [{ id: rules[0]!.id, version: null, fields: { ...rules[0]!, note: "Fictional history payload. ".repeat(128) } }],
+    }));
+    store.boundedPatch(81, tx => {
+      for (const rule of rules) tx.put(rule);
+      tx.put({ kind: "scope", scope, revision: history.length, history, active: rules.slice(0, 32).map(rule => rule.id) });
+    });
+  }
+  closeStateWriterConnections();
+} else if (mode === "prepare") {
+  roleMemoryCollection(true);
+  closeStateWriterConnections();
+} else if (mode === "measure") {
+  if (!["full", "panel"].includes(shape ?? "") || !["1", "10"].includes(widthArg ?? "")) throw new Error("Supply full or panel, and 1 or 10");
+  const width = Number(widthArg);
+  const query = (panel?: string, target = "", cursor = "") => {
+    const params = new URLSearchParams({ project });
+    if (panel) params.set("panel", panel);
+    if (target) params.set("target", target);
+    if (cursor) params.set("cursor", cursor);
+    return GET(new NextRequest("http://localhost/api/role-memory?" + params));
+  };
+  const timings = [];
+  let body = "";
+  for (const phase of ["cold", "warm"]) {
+    readAttribution.clear();
+    const begin = performance.now();
+    const responses = await Promise.all(Array.from({ length: width }, async () => {
+      const started = performance.now();
+      const response = await query(shape === "panel" ? "overview" : undefined);
+      const raw = await response.text();
+      if (response.status !== 200) throw new Error(`GET failed with ${response.status}`);
+      return { ms: performance.now() - started, bytes: Buffer.byteLength(raw), body: raw };
+    }));
+    const wallMs = performance.now() - begin;
+    body = responses[0]!.body;
+    const sqlite = readAttribution.snapshot(wallMs);
+    timings.push({ phase, wallMs, requests: responses.map(({ ms, bytes }) => ({ ms, bytes })),
+      sqlite: sqlite.top.filter(row => row.reader.endsWith(".json")).map(({ reader, calls, decodedJsonBytes }) => ({ reader, calls, decodedJsonBytes })),
+      decodedJsonBytes: sqlite.decodedJsonBytes });
+  }
+  type Rule = Pick<RoleMemoryRule, "id" | "rule" | "why">;
+  type Reply = { scopes: { scope: string; active?: Rule[]; left?: Rule[] }[]; scopeNext?: string };
+  const inventory: string[] = [];
+  const collectPage = async (kind: string, target: string, cursor = "") => {
+    const response = await query(kind, target, cursor);
+    if (response.status !== 200) throw new Error(`${kind} failed with ${response.status}`);
+    return await response.json();
+  };
+  const walkStart = performance.now();
+  let view: Reply = JSON.parse(body);
+  for (;;) {
+    for (const scope of view.scopes) {
+      for (const rule of scope.active ?? []) inventory.push(JSON.stringify([scope.scope, "active", rule.id, rule.rule, rule.why]));
+      for (let next = scope.active ? null : ""; next !== null;) {
+        const page = await collectPage("active", scope.scope, next);
+        for (const rule of page.items) inventory.push(JSON.stringify([scope.scope, "active", rule.id, rule.rule, rule.why]));
+        next = page.next;
+      }
+      for (const rule of scope.left ?? []) inventory.push(JSON.stringify([scope.scope, "left", rule.id, rule.rule, rule.why]));
+      for (let next = scope.left ? null : ""; next !== null;) {
+        const page = await collectPage("left", scope.scope, next);
+        for (const rule of page.items) inventory.push(JSON.stringify([scope.scope, "left", rule.id, rule.rule, rule.why]));
+        next = page.next;
+      }
+    }
+    if (!view.scopeNext) break;
+    view = await collectPage("overview", "", view.scopeNext);
+  }
+  if (inventory.length !== 32 * 80 || new Set(inventory).size !== inventory.length) throw new Error("Incomplete rule inventory");
+  console.log(JSON.stringify({ bun: Bun.version, shape, width, timings, inventorySize: inventory.length,
+    walkMs: performance.now() - walkStart, inventorySha256: createHash("sha256").update(inventory.sort().join("\n")).digest("hex") }));
+} else {
+  throw new Error("Supply seed, prepare, or measure");
+}
+```
+
+The authorized deployment owner also needs matched before/after server times on the retained input and authenticated completion of Profile and All rules on the affected installation under the same project and load. Record the serving revision, request paths, response sizes, sample counts and limits. Keep the retained snapshot and raw readings private. The synthetic result applies to the synthetic fixture.

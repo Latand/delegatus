@@ -1,7 +1,7 @@
 import { comparatorEnding } from "./local-gate-tests";
-import { expect, fixture, path, readFileSync, root, source, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
+import { canRunProcessFixtures, expect, fixture, path, processTest, readFileSync, root, source, spawnSync, test, touchedTests, writeFileSync } from "./local-gate-tests.fixture";
 
-const serviceTest = test.skipIf(process.platform !== "linux"
+const serviceTest = test.skipIf(!canRunProcessFixtures || process.platform !== "linux"
   || spawnSync("systemctl", ["--user", "show-environment"], { stdio: "ignore" }).status !== 0);
 
 serviceTest("a delayed service start lets a file deadline complete owned cleanup", () => {
@@ -138,7 +138,7 @@ catch (error) { const ending = comparatorEnding(error); console.log(ending.line)
   }
 }, 60000);
 
-test("a baseline deadline retains a failure in an independent new file", async () => {
+processTest("a baseline deadline retains a failure in an independent new file", async () => {
   const f = fixture('import { test } from "bun:test"; test("stall", async () => { await Bun.sleep(60_000); });');
   const failing = (name: string) => `import { expect, test } from "bun:test"; test("${name}", () => expect(false).toBe(true));`;
   writeFileSync(path.join(f.dir, "example.test.ts"), failing("stall"));

@@ -1,8 +1,9 @@
+import { inlineLinks, mentionId } from "../telegram/inlineLinks";
 import { ExternalRelayError } from "./client";
 import { checkedMentions, photoReferenceSource } from "./composition";
 import net from "node:net";
 import { relayPlainText } from "./answerText";
-import { checkedAnswer, checkedRound, type ExternalRelayRequest, type ExternalRelayDecision, type RelayUrlButton, type RelayMediaKind } from "./protocol";
+import { checkedAnswer, checkedRound, type ExternalRelayRequest, type ExternalRelayDecision, type RelayUrlButton, type RelayMediaKind, type RelayMention } from "./protocol";
 
 export type AnswerDrop = { part: string; index?: number; reason: string };
 export type LocalAttachment = { path: string; kind: RelayMediaKind; caption?: string; filename?: string };
@@ -169,6 +170,29 @@ export function richTextRefusal(text: string, caps: AnswerCapabilities): string 
   }
   return blocks > caps.blocks ? "blocks" : null;
 }
+/** Relay mentions refer to authors in this request. A Telegram ID link can
+ * contribute its label only. Typed annotations elsewhere use scalar offsets. */
+function relayMentionLabels(source: string, mentions: RelayMention[]) {
+  let text = "", cursor = 0, scalars = 0;
+  const offsets = mentions.map(mention => mention.offset);
+  for (const { start, labelEnd, end, target } of inlineLinks(source)) {
+    if (!mentionId(target)) continue;
+    const prefix = source.slice(cursor, start);
+    const label = source.slice(start + 1, labelEnd);
+    text += prefix + label;
+    if (mentions.length) {
+      scalars += [...prefix].length + [...source.slice(start, end)].length;
+      // The discarded delimiters and the validated Telegram URI are ASCII.
+      const removed = end - labelEnd + 1;
+      mentions.forEach((mention, index) => {
+        if (mention.offset >= scalars) offsets[index] -= removed;
+      });
+    }
+    cursor = end;
+  }
+  return { text: text + source.slice(cursor), mentions: mentions.map((mention, i) => ({ ...mention, offset: offsets[i]! })) };
+}
+
 export type AnswerCheckOptions = { handoff: boolean; ignore: boolean; stagedAttachments?: number;
   renderLegacyPlain?: boolean; scrubPlain?: (text: string) => string };
 export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, caps: AnswerCapabilities,
@@ -181,7 +205,7 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
     return checkedAnswer(answer, { ...request, answer: { ...request.answer, max_chars: caps.plainMax } }, options);
   }
   if (!caps.mentions && Array.isArray(raw.mentions) && raw.mentions.length) throw new ExternalRelayError("malformed", 400);
-  const mentions = checkedMentions(raw.mentions, typeof raw.text === "string" ? raw.text : "", String(raw.format ?? "plain"), request);
+  let mentions = checkedMentions(raw.mentions, typeof raw.text === "string" ? raw.text : "", String(raw.format ?? "plain"), request);
   if (raw.action !== "reply" && mentions.length) throw new ExternalRelayError("malformed", 400);
   if (raw.action === "handoff") return checkedAnswer(value, request, options);
   if (raw.action === "ignore") return options.ignore ? { action: "ignore", text: "", reply_to: null, format: "plain", buttons: [] } : null;
@@ -194,6 +218,13 @@ export function checkedAnswerV2(value: unknown, request: ExternalRelayRequest, c
   let format: "plain" | "rich_markdown" = raw.format === "rich_markdown" ? "rich_markdown" : "plain";
   let text = raw.text;
   if (format === "rich_markdown") {
+    const normalized = relayMentionLabels(text, mentions);
+    if (normalized.text !== text && [...text].length <= caps.richMax) {
+      const scrubbed = options.scrubPlain?.(normalized.text) ?? normalized.text;
+      if (mentions.length && scrubbed !== normalized.text) throw new ExternalRelayError("malformed", 400);
+      text = scrubbed;
+      mentions = checkedMentions(normalized.mentions, text, format, request);
+    }
     const reason = richTextRefusal(text, caps);
     if (reason && mentions.length) throw new ExternalRelayError("malformed", 400);
     if (reason) {
@@ -223,7 +254,12 @@ export function checkedRoundV2(value: unknown, request: ExternalRelayRequest, ca
   return checkedAnswerV2(value, request, caps, options, drops);
 }
 export function formatSection(request: ExternalRelayRequest): string {
-  return answerCapabilities(request, "").rich ? `<format>\n${JSON.stringify(request.input.format).replace(/</g, "\\u003c")}\n</format>\n` : "";
+  const caps = answerCapabilities(request, "");
+  if (!caps.rich) return "";
+  const guide = `<format>\n${JSON.stringify(request.input.format).replace(/</g, "\\u003c")}\n</format>\n`;
+  const { mentionable } = request.input;
+  if (!caps.mentions || mentionable === undefined) return guide;
+  return guide + `<mentionable>\n${JSON.stringify(mentionable)}\n</mentionable>\nUse only the author keys in <mentionable> for annotations. An empty list permits no mentions.\n`;
 }
 export function richAnswerInstructions(caps: AnswerCapabilities, owner = false): string {
   return `${owner ? "When relay_answer is available, call it before you finish with text set to your chat reply; its format is rich_markdown unless you set plain, and each call replaces the previous one." : 'Use format "rich_markdown" for formatted replies.'} Markdown bold, italic, links, lists, tables, headings and code render following <format>, at most ${caps.richMax} characters. format plain sends literal unformatted text, at most ${caps.plainMax} characters.${caps.mentions ? ` mentions annotates literal person labels using {author_key, offset, length}, at most 16; count offsets and lengths as Unicode scalars in your exact original text. Use only real people from this request, keep spans sorted and disjoint in one ordinary text leaf, at most 128 characters each; use [] for none.` : ""} ${owner ? "relay_answer sets" : "buttons holds"} up to ${caps.rows} rows of ${caps.perRow} https links {"text", "url"}; use [] for none.${caps.generate && !owner ? ` You may create a requested picture with your native image tool. attachments lists up to ${caps.maxItems} images you created in this turn, using the path your image tool reported, kind photo (or document for the original) and a plain caption of at most 1024 characters; use [] for none.` : ""}${owner && caps.media ? ` relay_answer also attaches up to ${caps.maxItems} files by absolute path from the document roots listed for this turn, kind photo, document, audio or video. Use attachment_id from the relay_answer receipt for standalone ![](attachment:id) photo blocks; every selected photo must appear once in attachment order in a contiguous run. With no references, the service appends all photos as one carousel. Never write a local path in the posted message.` : ""}`;

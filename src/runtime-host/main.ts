@@ -1,9 +1,26 @@
 
-import { discardUnsupportedApiCredentials } from "@/lib/environmentIsolation";
+// The vacuum child reuses this entry point in both source and bundle layouts.
+// Dispatch before importing any host code or claiming host state.
+const threadJournal = Bun.isMainThread ? undefined : (await import("node:worker_threads")).workerData?.journalVacuum;
+if (threadJournal || process.argv[2] === "--journal-vacuum") {
+  const filename = threadJournal ?? process.argv[3];
+  if (!filename) throw new Error("runtime journal filename is required");
+  const { supervisedJournalVacuum, vacuumRuntimeJournal } = await import("./journalVacuum");
+  const parent = threadJournal ? undefined : process.argv[4];
+  if (parent === "ipc") {
+    await supervisedJournalVacuum(filename, import.meta.path);
+  } else {
+    // The host may have died before setpriv armed its parent-death signal.
+    if (parent !== undefined && parent !== String(process.ppid)) throw new Error("journal vacuum host changed");
+    vacuumRuntimeJournal(filename);
+  }
+  process.exit(0);
+}
 
 /* DELEGATUS_* folds into LLV_* ahead of every read of the environment below,
    the owner claim included (docs/design/rename-delegatus.md §5). */
 await import("../../bin/envAlias.mjs");
+const { discardUnsupportedApiCredentials } = await import("@/lib/environmentIsolation");
 discardUnsupportedApiCredentials();
 
 /* This process owns the stable listener and the release fence, so it is one of
@@ -155,9 +172,17 @@ const rollbackResumed = rollbackGeneration
    #1216: a successor parked by an operator bootstrap waits without a deadline,
    because nothing has asked its predecessor to exit yet. Either wait names
    what it is waiting for and how long it has waited. */
+const waitPlan = runtimeHostFenceWaitPlan(process.env);
+const { activateParkedHost, parkedActivationFile } = await import("./parkedActivation");
+const activationFile = waitPlan.parked && bootContainer && process.platform === "linux"
+  ? parkedActivationFile(bootContainer) : null;
 await acquireRuntimeHostFence({
-  acquire: () => fence.acquire(),
-  plan: runtimeHostFenceWaitPlan(process.env),
+  acquire: () => {
+    if (!activationFile) return fence.acquire();
+    const releaseActivation = activateParkedHost(activationFile, () => fence.acquire());
+    process.once("exit", releaseActivation);
+  },
+  plan: waitPlan,
   // A staged successor takes over an entry its predecessor has just closed.
   // Bound the retry contribution to that transfer independently of history.
   pollMs: 25,
@@ -347,7 +372,7 @@ const journalMaintenanceTimer = journal.isWritable() ? setInterval(() => {
     if (!runtimeJournalVacuumDue(before, now)) return;
     journalVacuumRunning = true;
     lastJournalVacuumAttemptAt = now;
-    void spawnRuntimeJournalVacuum(journalFilename)
+    void spawnRuntimeJournalVacuum(journalFilename, import.meta.path)
       .then(() => {
         const after = inspectRuntimeJournalFreelist(journalFilename);
         console.error(`[runtime journal] vacuum reclaimed ${Math.max(0, before.freelistPages - after.freelistPages)} pages; ${after.freelistPages} free pages remain`);

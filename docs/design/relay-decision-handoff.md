@@ -1,5 +1,44 @@
 # Relay hands an owner's decision to the seat that owns it
 
+## As built, 26 December 2026
+
+The branch was brought onto a main that had gained guest handoffs (#4617),
+linked seats, preserved service error codes, replied-to messages fetched by id
+and one repair of a malformed completion. The sections after this one record
+the November diagnosis and design; where they differ, this section holds.
+
+- **Records.** `resolveOwnerPublications` (`ownerPublications.ts`) runs at
+  admission and its result is frozen on the turn. Each record carries `pr`;
+  `link`, the item's Delegatus page while it has no pull request; and
+  `checked_revision`, the commit a review of its lane judged. A list is at most
+  6 records and 3 KB. The report the owner replied to directly gets a record as
+  well, because `bridge_report` does not name its pull request.
+- **Senders.** Main records a clone's message under the clone's route id. A
+  published reference that names its sender admits only that sender's receipt.
+  An older reference must match exactly one stored sender.
+- **One reference resolver.** `src/lib/forge/publicationReference.ts` answers for
+  forms, reports and records. A form belongs to the lane that published it, then
+  to the pull request its text names, then to its task. A report names its lane,
+  task or pull request in its text or its outcome key. Among several pull
+  requests only a single open one is named; any other choice would be a guess.
+  A revision comes only from a stage that judges: a review loop, a reviewer or a
+  visual critic. A report carries one only when it asks something.
+- **Visible references.** A decision form goes only to the paired owner's private
+  chat. It shows "PR #N" with its link and the checked revision; without a pull
+  request its own page link is the reference. A report in the owner's own
+  private chat gets the same line. A report in any other chat carries no link and
+  no id: a reply to it is resolved on this machine. A clone send cannot disable
+  link previews, so Telegram may preview the link in the owner's private chat.
+- **Handoff.** `send_message_to_orchestrator` quotes only the records of the
+  receiving project, all built from the one captured turn. A seat on this
+  machine also gets the exact `dismiss_attention` target of an open form. A
+  linked seat gets the references alone, because the form waits on this machine.
+- **Instructions.** One rule covers every kind of item, and main's seat choice
+  step picks the project. The rule is short because the prompt shares its byte
+  budget with the chat history.
+- **Dropped as redundant.** Main's own parsing of a form reply, its explicit
+  forward route and its reply chain replace this branch's copies.
+
 ## Requirement
 
 On 30 November 2026 the installation owner corrected the relay through the
@@ -152,7 +191,7 @@ the agent must not ask that seat's question again itself.
   - A report approval stays bound to the report's source seat
     (`ownerRelayTargetMatches`, :227).
   - The result is recorded on the turn.
-- **#4617 (open).** Covers owner handoffs from guest deliveries:
+- **#4617 (merged since).** Covers owner handoffs from guest deliveries:
   - an explicit "forward to Delegatus" route;
   - classifier text rewritten for reply chains;
   - a restricted handoff prompt;
@@ -239,7 +278,7 @@ does today.
     Task rounds come from one task-list read, shared with `ownerPrototype`.
   - A report is matched by chat and message id, as `resolveOwnerBridgeContext`
     does, with one log read per request.
-- **Record.** At most 6 records and 2 KB in total. Fields:
+- **Record.** At most 6 records and 3 KB in total. Fields:
   - `message_id`;
   - `relation`: `replied_to`, `reply_chain` or `thread`;
   - `kind`: `decision_form` or `bridge_report`;
@@ -251,8 +290,7 @@ does today.
   - `pipeline_id`: the round's source pipeline;
   - `pr`: `number`, `url` and `state`, from `taskWorkLinks` over the round's
     task, the report's cards or the source pipeline;
-  - `lane_head`: the source pipeline's `lastPassedCommit`, only for a form
-    published by a pipeline stage.
+  - `link` and `checked_revision`, described in "As built".
 - **Reads.** Tasks and pipelines are read by id, and only the ones named. The
   forge cache view is the only forge input. No network calls, no writes.
 - **Freeze.** Store the records on `OwnerInstruction.publications`. They then
@@ -260,7 +298,7 @@ does today.
   `bridgeReport`, and recovery restores both.
 
 The direct-parent `bridge_report` and its binding to the source seat stay as
-they are. The record list skips that message.
+they are. The record list names that message too.
 
 ### S2. Quote the records in the handoff
 
@@ -327,7 +365,7 @@ See "Acceptance tests" below.
 | Chained continuation (the incident) | Same | Records appear in the continuation prompt. | L1-a2: `ownerContinuationPromptText` omits the section |
 | Context-file fallback (the incident) | Framing only in the file | Records inline and in the file | L1-a3: budget cuts drop the section |
 | Direct reply to a form | Answer recorded. One delivery to the seat. The owner gets a "recorded" message. | Unchanged. No agent runs. | L1-a4: a second delivery from the agent |
-| Direct reply to a report | `bridge_report` bound to the source seat | Unchanged. The record list skips that report. | existing case at :580 |
+| Direct reply to a report | `bridge_report` bound to the source seat | Unchanged, with a record for that report. | existing case at :580 |
 | Guest owner in a group (classifier, then restricted handoff) | Classifier selects only requests for work | Classifier sees the records and selects decisions too | L1-g with the input-sensitive classifier fixture, plus L2 |
 | Cloud owner turn | Classifier, then Cloud | Same classifier. The Cloud prompt gets the section. | L1-g |
 | Recovery after a restart | Context restored | Records restored. The quote is identical. | L1-r: re-resolution on recovery, or quote drift on replay |
@@ -401,12 +439,8 @@ The builder records the resolver's latency, p50 and p95, on a fixture of
 
 ## Deferred: not currently justified
 
-- **A visible PR line on Telegram decision forms.** The specification allows it.
-  The cause is fixed without it: this relay resolves the PR on the server, and
-  the paired service's routing fix sends replies to marked publications here. A
-  seat can already attach a PR link to a form question.
-- **A recorded revision for each form at publication.** The record gives the
-  lane's current head, labelled `lane_head`.
+- **A recorded revision for each form at publication.** The revision is read from
+  the lane's review attempt when the form is posted and when a reply arrives.
 - **A PR input on `publish_prototype_review` for seat forms without a task.**
   Such a form's record has no PR, and the seat that owns the form knows its PR.
 - **A stored subject table or a change to the `sendKey` format.** The existing
@@ -429,7 +463,7 @@ The builder records the resolver's latency, p50 and p95, on a fixture of
 
 | Outcome | Met by |
 | --- | --- |
-| 1. Server-resolved records for the replied-to message and the recent thread; forms may show references; reports never do | S1, S3.1. No visible change is made to reports. |
+| 1. Server-resolved records for the replied-to message and the recent thread; forms may show references; reports never do | S1, S3.1. A report other people can read stays free of links. |
 | 2. Recognises any decision about a seat's item and forwards it verbatim in the same turn, then confirms | S3.2 and S3.3, using the #4315 handoff. L1-a/b/c, L2. |
 | 3. Seat can settle or withdraw the form | S2 target and existing `dismiss_attention`. L1-a, L1-x. |
 | 4. Only a verified owner tier forwards with operator authority; forged or stale references grant nothing | Existing checks, plus receipt-only admission and project-matched quoting. L1-d/e/f/t/x. |

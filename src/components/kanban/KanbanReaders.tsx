@@ -2,7 +2,9 @@
 
 import { memo, useLayoutEffect, useRef, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Cloud } from "lucide-react";
 
+import { useCloudRead } from "@/hooks/cloudReadStatus";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import type { Pipeline, PipelineStage } from "@/lib/pipelines/types";
 import type { FileEntry } from "@/lib/types";
@@ -18,10 +20,10 @@ import { useProcessKill } from "@/components/TaskHeader";
 import { RoleFrameMark } from "@/components/RoleFrameMark";
 import { ConversationRoleScope, RoleAvatar } from "@/components/brand/RoleAvatar";
 import { useAgentCapabilities } from "@/components/useAgentCapabilities";
-import { conversationFrameRole, type FrameRole } from "@/lib/roleFrames";
+import { conversationFrameRole, seatTitleKey, type FrameRole } from "@/lib/roleFrames";
 import { cleanTitle, conversationModelLabel, fmtAge } from "@/components/utils";
 
-import { ConversationAccountChip } from "./AccountPicker";
+import { ConversationAccountChip, RecordedAccountChip } from "./AccountPicker";
 import { engineWord } from "./identityMarks";
 import { isLaunchedConversation } from "../launchedConversations";
 import { BranchGlyph, CloseGlyph, MoreGlyph } from "./kanbanGlyphs";
@@ -236,7 +238,7 @@ export function readerFrameRole(view: Pick<ReaderView, "file" | "owner" | "seat"
 export function readerNames(t: TFunction, view: Pick<ReaderView, "file" | "owner" | "seat">): { name: string; card: string | null } {
   const { file, owner } = view;
   const place = owner?.stage ? stageAttemptPlace(owner.stage.pipeline, owner.stage.stage.id, file) : null;
-  const name = owner?.stage && place ? stageCardLabel(t, owner.stage.stage, place) : view.seat ? t("orchPanel.title") : cleanTitle(file.title ?? "", 90) || t("kanban.untitledConversation");
+  const name = owner?.stage && place ? stageCardLabel(t, owner.stage.stage, place) : view.seat ? t(seatTitleKey(file.project)) : cleanTitle(file.title ?? "", 90) || t("kanban.untitledConversation");
   const card = owner?.cardTitle && owner.cardTitle !== name ? owner.cardTitle : null;
   return { name, card };
 }
@@ -249,10 +251,16 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
   const { runtime } = useAgentCapabilities(file);
   /* PID and Stop host live in the actions menu, so the header keeps its title. */
   const kill = useProcessKill(file);
-  const row = mobileRowState(file, now, { seatWaiting: seat && seatWaiting });
+  /* A cloud attempt's last step is known to its read, not to the record; and
+     while that read is late nothing on it is drawn as happening now. */
+  const cloud = file.cloudAttempt ?? null;
+  const read = useCloudRead(cloud ? file.path : null);
+  const mtime = cloud && read?.lastStepAt ? read.lastStepAt / 1000 : file.mtime;
+  const row = mobileRowState(mtime === file.mtime ? file : { ...file, mtime }, now, { seatWaiting: seat && seatWaiting });
   const stateWord = rowStateWord(t, row);
   const tone = DOT_TONE[row.dot] ?? "tone-neutral";
-  const working = row.key === "working";
+  const working = row.key === "working" && !read?.stale;
+  const age = row.activity === "idle" ? t("cardStatus.idleMinutes", { n: Math.floor((row.seconds ?? 0) / 60) }) : fmtAge(mtime);
   const engine = file.engine === "claude" || file.engine === "codex" || file.engine === "antigravity" ? file.engine : null;
   /* The header names the stage the way the stage list does, with the attempt
      once it ran twice, «Critique · 2», and keeps the role preset for the
@@ -307,7 +315,9 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
           {file.effort ? <span className="ch-effort">{file.effort}</span> : null}
         </span>
       ) : null}
-      {engine === "claude" || engine === "codex" ? <ConversationAccountChip file={file} session={runtime?.session ?? null} readerKey={readerKey} name={role ?? title} /> : null}
+      {cloud
+        ? cloud.accountId && (engine === "claude" || engine === "codex") ? <RecordedAccountChip engine={engine} accountId={cloud.accountId} readerKey={readerKey} /> : null
+        : engine === "claude" || engine === "codex" ? <ConversationAccountChip file={file} session={runtime?.session ?? null} readerKey={readerKey} name={role ?? title} /> : null}
       {file.ctx ? <CtxChip ctx={file.ctx} /> : null}
       {/* Supersedence lineage (#383), as the pane's own header carries it: the retired predecessor's history is one
           click away, and the Viewer opens the `#c=` link in place. */}
@@ -321,9 +331,17 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
           {t("lineage.continues", { round: file.continues.round })}
         </a>
       ) : null}
+      {/* The one thing a cloud agent wears that a local one does not. */}
+      {cloud ? (
+        <span className="ch-engine" data-cloud-label="">
+          <Cloud size={12} aria-hidden="true" />
+          <span>{t("kanban.identity.inCloud")}</span>
+        </span>
+      ) : null}
     </>
   );
-  const menuButton = (
+  /* A cloud attempt's menu holds the provider's page; with no page there is no menu. */
+  const menuButton = cloud && !cloud.taskUrl ? null : (
     <button
       type="button"
       className="icon-btn sm"
@@ -414,7 +432,7 @@ const KanbanReader = memo(function KanbanReader({ readerKey, file, inSheet = fal
         <div className="ch-meta">
           <span className={`ch-state ${tone}`}>
             {stateWord}
-            <span className="num"> · {row.activity === "idle" ? t("cardStatus.idleMinutes", { n: Math.floor((row.seconds ?? 0) / 60) }) : fmtAge(file.mtime)}</span>
+            {age ? <span className="num"> · {age}</span> : null}
           </span>
           {identity}
           {file.worktree ? (

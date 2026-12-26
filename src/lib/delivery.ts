@@ -10,6 +10,8 @@ import { listFiles } from "@/lib/scanner";
 import { pathAllowed } from "@/lib/scanner/roots";
 import { transcriptLiveOwnership, type TranscriptLiveOwnership } from "@/lib/scanner/transcripts";
 import { recoverDeadStructuredConversation, StructuredResumeUnpublishedError } from "@/lib/runtime/structuredRecovery";
+import { structuredDeliveryHostForConversation } from "@/lib/runtime/structuredDeliveryController";
+import { admitAgentInput } from "@/lib/runtime/telegramAuthority";
 import { StageAttemptSettledError } from "@/lib/runtime/stageGitEnvironment";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { ActuationLease } from "@/lib/deliveryActuation";
@@ -91,6 +93,7 @@ export interface DeliverySuccess {
   ok: true;
   target: string | null;
   outcome?: "delivered-to-live" | "resumed" | "held" | "pending" | "reconfigured" | "queued" | "delivering" | "delivered";
+  reason?: "claude-delivery-unresolved";
   imagePaths?: string[];
   /** Set when delivery started a successor host for a finished conversation. */
   spawned?: boolean;
@@ -159,13 +162,17 @@ export async function resumeConversation(
   const rejected = supersededRejection(registry, known);
   if (rejected) return rejected;
   const recover = overrides.recover ?? recoverDeadStructuredConversation;
-  const bridged = (recovered: NonNullable<Awaited<ReturnType<typeof recover>>>): DeliveryOutcome => ({
-    ok: true,
-    target: null,
-    outcome: recovered.hold ? "held" : "resumed",
-    spawned: recovered.spawned,
-    structured: true,
-  });
+  const bridged = (recovered: NonNullable<Awaited<ReturnType<typeof recover>>>): DeliveryOutcome => {
+    const unresolved = structuredDeliveryHostForConversation(recovered.conversationId, registry)?.resumeDeliveryUnresolved === true;
+    return {
+      ok: true,
+      target: null,
+      outcome: recovered.hold || unresolved ? "held" : "resumed",
+      ...(unresolved ? { reason: "claude-delivery-unresolved" as const } : {}),
+      spawned: recovered.spawned,
+      structured: true,
+    };
+  };
   try {
     const recovered = await recover({ path: filePath }, { registry });
     if (recovered) return bridged(recovered);
@@ -211,6 +218,7 @@ export interface ConversationMessage {
   path: string;
   conversationId?: string | null;
   clientMessageId?: string | null;
+  operationId?: string;
   reservedDeliveryId?: string | null;
   /** In-process fence checked after waits before a fresh local reservation. */
   admissionGuard?: DeliveryAdmissionGuard;
@@ -223,7 +231,8 @@ export interface ConversationMessage {
   origin?: MessageOrigin;
   /** How a structured host treats a turn already running. Absent keeps the
       send default, which interrupts it; `queue` waits until the host is idle,
-      and `context-or-queue` adds native context to a supported active host. */
+      and `context-or-queue` adds native context only when the active host can
+      bind it to that turn; otherwise it waits for idle. */
   policy?: "queue" | "context-or-queue" | "steer-or-queue";
 }
 
@@ -321,6 +330,9 @@ export async function deliverConversationMessage(message: ConversationMessage, o
   };
   const rejected = supersededRejection(registry, conversation);
   if (rejected) return rejected;
+  // Recovery below may raise the host before the message is enqueued.
+  try { message = { ...message, origin: admitAgentInput(id => registry.conversation(id as `conversation_${string}`), message.origin, conversation?.id) }; }
+  catch { return { ...failure("conversation authority could not be recorded", 503), admission: "refused" }; }
   if (conversation) {
     try {
       admissionGuard();
@@ -341,6 +353,7 @@ export async function deliverConversationMessage(message: ConversationMessage, o
           path: recovered.path,
           conversationId: recovered.conversationId,
           clientMessageId: message.clientMessageId,
+          ...(message.operationId ? { operationId: message.operationId } : {}),
           // Our admitted successor changes the receipt and host identity. Seat
           // authority still applies when reserving its original-key message.
           admissionGuard: recovered.admissionGuard ?? (recovered.spawned ? recoveryAuthorityGuard : admissionGuard),

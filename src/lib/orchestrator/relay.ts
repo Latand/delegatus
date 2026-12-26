@@ -11,12 +11,12 @@ import { delegatusMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
 import { messageOriginProject, sameMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
 import { lookupOriginalSend, type SendReceipt } from "@/lib/runtime/sendSettlement";
 import { admittedVoiceBinding } from "@/lib/voiceCompanion/admission";
-import { hasRequesterRelayCustody, ownerRelayHandoff, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, ownerRelayHandoff, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
 
 import { authorizedManagerSeats, type AuthorizedManagerSeat } from "./authority";
 import { deputyAskerOf } from "./deputyAsker";
 import { productionManagerAuthoritySources } from "./managerAuthoritySources";
-import { relayMessageText } from "./relayText";
+import { linkedSeatRelayMessageText, relayMessageText } from "./relayText";
 import { canonicalOrchestratorProject, orchestratorRevocations, orchestratorSeatFor } from "./seats";
 import { nativeRelayConversation } from "./nativeRelayHandoff";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
@@ -125,6 +125,9 @@ export function admitOrchestratorRelay(
     return relayRefused(seat ? "sender_seat_without_project" : "sender_not_authorized",
       "only a designated orchestrator seat, the voice gateway, a verified owner relay or the operator may send to an orchestrator");
   }
+  const forward = owner ? handoff?.forward : undefined;
+  if (forward && (canonicalOrchestratorProject(forward.project) !== canonicalOrchestratorProject(project) || !forward.messages.length))
+    return refused("owner_forward_unresolved", "The forward needs message text and the project named by the owner.", 409);
   // A seat relays words, not delivery metadata or a gateway's correlation claim.
   // Refuse rather than silently changing the instruction being forwarded.
   if (seat && /<!--\s*llv:|\[bridge\b/i.test(text)) {
@@ -225,7 +228,11 @@ export function resolveOrchestratorRelay(
       ].map(([, row]) => row))).filter(row => row.clientMessageId === key
         && projectRecipients.has(canonical(row.conversationId))
         && (recipient === undefined || formerRecipient || canonical(row.conversationId) === canonical(recipient)));
+      const { linkedSeat, ...legacyLinkedOrigin } = payload.origin;
       const originalRows = keyRows.filter(row => sameMessageOrigin(row.command.origin, payload.origin)
+        // A pre-upgrade inbox row can already have a durable reservation.
+        // Its frozen author and original words can recover that send once.
+        || (linkedSeat && !linkedSeat.installationLabel && sameMessageOrigin(row.command.origin, legacyLinkedOrigin))
         || (seat && row.command.origin?.kind === "agent" && row.command.origin.role === "orchestrator"
           && row.command.origin.conversationId === seat.conversationId));
       if (recipient !== undefined && keyRows.length && !originalRows.length)
@@ -238,8 +245,10 @@ export function resolveOrchestratorRelay(
         // name and prelude while verifying the same authenticated sender.
         const origin = originalRows[0].command.origin;
         if (!origin || (seat && !origin.project)) return refused("idempotency_conflict", "the original relay has no source project", 409);
-        payload = { text: origin.kind === "agent" && origin.role === "orchestrator" && origin.project ? relayMessageText(text, origin.project)
-          : origin.kind === "agent" && origin.role === "owner-relay" ? payload.text : text, origin };
+        const originalText = origin.kind === "agent" && origin.role === "orchestrator" && origin.project
+          ? origin.linkedSeat ? linkedSeatRelayMessageText(text, origin.project, origin.linkedSeat) : relayMessageText(text, origin.project)
+          : origin.kind === "agent" && origin.role === "owner-relay" ? payload.text : text;
+        payload = { text: originalText, origin };
         const original = lookupOriginalSend(snapshot, { conversationId: originalRecipient, clientMessageId: key, ...payload });
         if (original.kind !== "found") return refused("idempotency_conflict", "the relay key does not match its original send", 409);
         operationId = original.operationId;
@@ -281,10 +290,25 @@ export function resolveOrchestratorRelay(
     ...(terminalReceipt ? { terminalReceipt } : {}) };
 }
 
-/** Remote senders must be a designated seat of this shared project. */
-export function linkedRelayCaller(request: Pick<NextRequest, "headers">, project: string): AuthorizedManagerSeat | null {
-  const conversationId = callerConversationId(request);
-  if (conversationId && hasRequesterRelayCustody(conversationId)) return null;
-  return conversationId ? authorizedManagerSeats(productionManagerAuthoritySources())
-    .find(seat => seat.conversationId === conversationId && !!seat.project && canonicalOrchestratorProject(seat.project) === canonicalOrchestratorProject(project)) ?? null : null;
+/** Remote senders must be a designated seat of this shared project, or a
+ * live owner-tier relay run for its target's project (D5). A designated seat
+ * keeps seat authorship, so a seat of another project is never an owner sender.
+ * The owner's words are the server-built quote; the body supplies only context. */
+export function linkedRelayCaller(conversationId: string | null, project: string, text: string): { conversationId: string; text: string; ownerQuote: boolean; seatEpoch?: number } | null {
+  if (!conversationId || hasRequesterRelayCustody(conversationId)) return null;
+  const sources = productionManagerAuthoritySources();
+  // Authorize and stamp the epoch from the same set of designations.
+  const designations = sources.activeSeats();
+  const seats = authorizedManagerSeats({ ...sources, activeSeats: () => designations }, conversationId);
+  const sender = seats.find(seat => seat.project && canonicalOrchestratorProject(seat.project) === project);
+  if (sender?.project) {
+    const matches = designations.filter(seat => seat.state === "active" && seat.project === sender.project
+      && seat.conversationId && sources.resolveAlias(seat.conversationId) === sender.conversationId);
+    return matches.length === 1 ? { conversationId, text, ownerQuote: false, seatEpoch: matches[0]!.seatEpoch } : null;
+  }
+  if (seats.some(seat => seat.conversationId === conversationId) || !linkedOwnerRelayAllowed(conversationId, project)) return null;
+  const handoff = ownerRelayHandoff(text, conversationId, project);
+  if (!handoff.payload || handoff.payload.requesterRequestId || handoff.requester || !handoff.linkedText) return null;
+  if (handoff.forward && canonicalOrchestratorProject(handoff.forward.project) !== canonicalOrchestratorProject(project)) return null;
+  return { conversationId, text: handoff.linkedText, ownerQuote: true };
 }

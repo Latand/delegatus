@@ -62,7 +62,7 @@ describe mechanisms, several of them out of date (section 7).
    items in the same places.
 3. **No model names, prices, version numbers or default models.** They change
    with each release (the 1.13.0 release lane is running in parallel). The
-   guide names the place that decides them: **Roles: engine and model** in
+   guide names the place that decides them: **Agent mapping** in
    Settings, and the draft the orchestrator is created from. The two
    exceptions are fixed minimums the code enforces: Bun 1.4 or newer and the
    default port 8898.
@@ -147,7 +147,7 @@ worktree cleanup. Rests on `src/lib/pipelines/types.ts:73-91`,
 **Accounts, limits and roles (planned, `accounts-and-roles.md`).** Adding
 Claude, Codex and Copilot accounts and compatible providers, the usage
 windows, which accounts a project may use, what happens at a limit, and the
-role table (**Roles: engine and model**, the setup guide's **Agents** step)
+role table (**Agent mapping**, the setup guide's **Roles** step)
 that decides which engine, model and effort each role runs on. Rests on
 `src/components/onboarding/AgentMappingTable.tsx`, `src/lib/roles/defaults.ts`,
 `src/lib/mcp/server.ts` (`account_project_binding`, `role_presets`) and
@@ -296,17 +296,19 @@ Headings and what each states:
    ping notice and how to turn it off.
 5. `## The setup guide` (G11, G12, G13, G14, G15): its title is **Set up
    Delegatus**, it opens on a welcome that lists the agent programs found,
-   and its numbered steps are **Accounts**, **Project**, **Telegram
-   (optional)** and **Orchestrator**. Then, per step: one row per program
+   and its numbered steps are **Accounts**, **Roles**, **Project**,
+   **Telegram (optional)** and **Orchestrator**. Then, per step: one row per program
    with its state (**Connected**, **Installed, signed out**, **Not
    installed**), **Sign in** and **Add an account** on a row, and **Check
    again** beside the heading; a compatible provider is added on the accounts
-   screen (one sentence, link to the accounts page); the
+   screen (one sentence, link to the accounts page); the roles fitted to
+   the signed-in accounts (one row per role, **More** for the rest, saved by
+   **Continue**, **Undo** in **Agent mapping**); the
    project choice (**Already on this computer**, **Open another folder**);
    the orchestrator draft (engine, model, effort and account it will run on,
    **Read its instructions first**, then **Create the orchestrator**). After
    it, the three-stop **Interface walk** (the orchestrator, the board, **Needs
-   you**). Under **Later, any time** sit **Agents**, **Phone**, **Voice**,
+   you**). Under **Later, any time** sit **Memory**, **Phone**, **Voice**,
    **Check** and **Relay service**. Reopen it from the sidebar's ⋯ menu →
    **Help and learning** → **Setup guide**.
 6. `## Check that this machine works` (G16), optional: **Check** → **Run the
@@ -401,7 +403,7 @@ it connects to the next. Order and facts:
    needs a GitHub pull request.
 8. `## Accounts and limits` (C20): several accounts per engine, each with its
    own login; the sidebar's system block shows what is left of each weekly
-   limit and **All windows** lists every window with its reset. A project
+   limit, and an account's name opens every window with its reset. A project
    can be limited to some accounts (board's ⋯ → **Accounts**). A stage that
    hits a limit moves to another allowed account of the same engine, or
    waits until one has room.
@@ -444,7 +446,7 @@ it connects to the next. Order and facts:
 
 Settings and labels to verify on this page: the four column names, **Needs
 you**, **Merge when the review passes**, **Merging and syncing**,
-**Finishes the task**, **Accept as is**, **All windows**, **Accounts**,
+**Finishes the task**, **Accept as is**, **Accounts**,
 **Workers per project**, `workers N / M`, **Learned rules**, **Reports**,
 **Bridge reports**, **Orchestrator** (board's ⋯ page), **Voice Delegatus**,
 **Show the voice**, the tick's four stops.
@@ -558,8 +560,8 @@ orchestrator page), the merger procedure (linked), or Docker production.
 | fix stage | the builder pass that applies review findings | builder | fixer agent |
 | merge setting | **Merge when the review passes** | Merging and syncing page | auto-merge |
 | worker; worker limit | a running pipeline or an agent the orchestrator started; how many it keeps running | `workers N / M`, **Workers per project** | slot, lane count |
-| account; usage limit; window | one engine login; its allowance; five-hour, weekly or monthly period | **Accounts**, **All windows** | quota, plan (except Copilot's plan) |
-| role; role table | builder, reviewer and others; which engine, model and effort each runs on | **Roles: engine and model**, **Agent mapping** | preset (except in tool names) |
+| account; usage limit; window | one engine login; its allowance; five-hour, weekly or monthly period | **Accounts** | quota, plan (except Copilot's plan) |
+| role; role table | builder, reviewer and others; which engine, model and effort each runs on | **Agent mapping** | preset (except in tool names) |
 | learned rule; level | a short rule a stage leaves; role, project or machine | **Learned rules** | lesson (tool name `leave_lesson` only) |
 | shared memory | engine memories searchable across Claude and Codex | **Shared memory** | memory (alone, ambiguous) |
 | report; Reports log | what the orchestrator files | **Reports**, **Bridge reports** switch | bridge (alone) |
@@ -620,7 +622,7 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | C7 | One orchestrator per project | `docs/orchestrator.md:59-60`; `README.md:121-122` |
 | C8 | Tick stops off / 4 h / 1 h (default) / 10 min | `src/components/orchestrator/seatTickStops.ts:6-18`; `src/lib/monitor/seatTick.ts:118` |
 | C9 | Tick panel text delivered in full on every wake | `src/lib/monitor/seatTickSettings.ts:38-41` |
-| C10 | **Board maintenance** off by default, every 3 hours | `src/lib/monitor/seatTickSettings.ts:374-375` |
+| C10 | **Board maintenance** on by default, every 3 hours | `src/lib/monitor/seatTickSettings.ts` (`maintenanceEnabled`) |
 | C11 | **Auto-rotation** off by default, at 50% of context | `src/lib/monitor/seatTickSettings.ts:540-544`; `src/lib/orchestrator/contextPolicy.ts:20` |
 | C12 | Up to eight stages; own worktree and branch | `src/lib/pipelines/limits.ts:14-18`; `docs/pipelines.md:99` |
 | C13 | Verdicts pass, fail, needs decision; next stage receives the previous output | `src/lib/mcp/server.ts` (`stage_report`); `docs/pipelines.md:83`; `README.md:323-328` |
@@ -630,7 +632,7 @@ and the reviewer's spot-checks (the acceptance asks for at least twenty).
 | C17 | **Merge when the review passes** on **Merging and syncing**, off by default | `src/lib/i18n/en.ts:586-589,664`; `src/components/ProjectDashboard.tsx:2134-2136`; `README.md:339-354` |
 | C18 | Merge states and stop reasons | `src/lib/i18n/en.ts:2722-2753` |
 | C19 | **Finishes the task** | `src/lib/i18n/en.ts:2733`; `src/lib/mcp/server.ts:3318` |
-| C20 | Accounts, windows, **All windows**, project **Accounts**, limit moves | `README.md:434-446`; `src/lib/i18n/en.ts:556,663,793`; `src/components/ProjectDashboard.tsx:2129-2131` |
+| C20 | Accounts, windows, project **Accounts**, limit moves | `README.md:434-446`; `src/lib/i18n/en.ts:556,663,793,982`; `src/components/ProjectDashboard.tsx:2129-2131` |
 | C21 | Worker limit default 3, range 1–64; what counts; read at every wake; Settings row | `src/lib/operator/workerLimit.ts:8-10`; `src/lib/orchestrator/workerCount.ts:33-52`; `src/lib/monitor/report.ts:227`; `src/lib/i18n/en.ts:7-23`; `src/components/headerMenu/HeaderMenu.tsx:140,327` |
 | C22 | Learned rules: levels role, project, machine; reviews read none; board's ⋯ → **Learned rules** | `src/lib/memory/roleTypes.ts:34`; `README.md:363-377`; `src/lib/i18n/en.ts:6616`; `src/components/ProjectDashboard.tsx:2122-2125` |
 | C23 | Shared memory is separate | `README.md:415-427`; `src/lib/i18n/en.ts:67` |
@@ -749,8 +751,8 @@ Deliberately outside part 1, each with the planned page that takes it:
   out-of-memory recovery) → *Pipelines in depth*;
 - adding accounts and compatible providers, project account bindings, the
   role table and its costs → *Accounts, limits and roles*;
-- the learned-rules window, the curator, shared memory and the OpenRouter key,
-  **Asks you** → *Memory*;
+- the learned-rules window, the curator, shared memory and the OpenRouter key
+  → *Memory*;
 - phone layout and push notifications → *From your phone*;
 - dictation, read aloud, voice conversation, Voice Delegatus settings and
   spend → *Voice*;

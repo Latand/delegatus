@@ -15,7 +15,7 @@ import { recordHelperGroup } from "@/lib/helperLease";
 import { wrapReleaseCommand, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { machineCpuPressureGate, waitForCpuPressure, type CpuPressureGate } from "@/lib/runtime/cpuPressure";
 import { runGit, TIP_REF } from "./git";
-import { outputFingerprint, withOutputMutationGuard } from "./outputFingerprint";
+import { OUTPUT_RECEIPT_FORMAT, outputFingerprint, withOutputMutationGuard, type OutputReceiptFormat } from "./outputFingerprint";
 import { classifyStatus, disposableIgnoredPath } from "@/lib/pipelines/worktreeSweep";
 import { readStartIdentity, sameProcess, signalGroup, type RecordedPid } from "./pid";
 import { releaseDirFor, type Release } from "./release";
@@ -102,28 +102,37 @@ async function releaseIdentity(dir: string, checkout: string, git: typeof runGit
     marker };
 }
 
-async function provenGeneratedOutputs(dir: string, ignored: string[], git: typeof runGit, checkout?: string, signal?: AbortSignal): Promise<Set<string>> {
+async function releaseOutputCheck(dir: string, ignored: string[], git: typeof runGit, checkout?: string, signal?: AbortSignal) {
   const proven = new Set<string>();
+  let recordedDependencies = false;
+  // The sweep permits ordinary dependency files, including edited JS. Once
+  // recorded, dependencies must match the receipt before a build can be reused.
+  const disposable = (entry: string) => proven.has(entry)
+    || (!(recordedDependencies && entry === "node_modules/") && disposableIgnoredPath(dir, entry));
   signal?.throwIfAborted();
-  if (!checkout || !ignored.some(entry => GENERATED_OUTPUTS.has(entry))) return proven;
+  if (!checkout || !ignored.some(entry => GENERATED_OUTPUTS.has(entry))) return disposable;
   try {
     const identity = await releaseIdentity(dir, checkout, git);
     const record = JSON.parse(await fs.readFile(identity.marker, "utf8"));
-    if (record.version !== 1 || record.sha !== identity.sha || record.directory !== identity.directory
-      || record.device !== identity.device || record.inode !== identity.inode) return proven;
+    // Each receipt is checked with the digest it was written with.
+    const format: OutputReceiptFormat | null = record.version === 1 || record.version === 2 ? record.version : null;
+    if (!format || record.sha !== identity.sha || record.directory !== identity.directory
+      || record.device !== identity.device || record.inode !== identity.inode) return disposable;
     const entries = ignored.filter(entry => GENERATED_OUTPUTS.has(entry) && typeof record.outputs?.[entry] === "string");
+    recordedDependencies = entries.includes("node_modules/");
+    const matches = async (entry: string) => record.outputs[entry] === await outputFingerprint(dir, entry, signal, undefined, undefined, format);
     await withOutputMutationGuard(dir, entries, signal, async () => {
-      for (const entry of entries) if (record.outputs[entry] === await outputFingerprint(dir, entry, signal)) proven.add(entry);
+      for (const entry of entries) if (await matches(entry)) proven.add(entry);
       signal?.throwIfAborted();
-      for (const entry of proven) if (record.outputs[entry] !== await outputFingerprint(dir, entry, signal)) proven.clear();
+      for (const entry of proven) if (!await matches(entry)) proven.clear();
       signal?.throwIfAborted();
-      for (const entry of proven) if (record.outputs[entry] !== await outputFingerprint(dir, entry, signal)) proven.clear();
+      for (const entry of proven) if (!await matches(entry)) proven.clear();
       signal?.throwIfAborted();
       if (JSON.stringify(await releaseIdentity(dir, checkout, git)) !== JSON.stringify(identity)) proven.clear();
     });
   } catch { proven.clear(); /* Missing, stale or damaged provenance grants no additional paths. */ }
   signal?.throwIfAborted();
-  return proven;
+  return disposable;
 }
 
 async function withGeneratedOutputs(dir: string, sha: string, work: () => Promise<number | null>, signal: AbortSignal, checkout: string,
@@ -151,7 +160,8 @@ async function withGeneratedOutputs(dir: string, sha: string, work: () => Promis
   const status = await runGit(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
   if (status.code) throw new Error("Cannot record generated release outputs");
   const outputs: Record<string, string> = {};
-  for (const entry of classifyStatus(status.stdout, true).ignored) if (GENERATED_OUTPUTS.has(entry)) outputs[entry] = await outputFingerprint(dir, entry, signal);
+  const inventory = (entry: string) => outputFingerprint(dir, entry, signal, undefined, undefined, OUTPUT_RECEIPT_FORMAT);
+  for (const entry of classifyStatus(status.stdout, true).ignored) if (GENERATED_OUTPUTS.has(entry)) outputs[entry] = await inventory(entry);
   signal.throwIfAborted();
   const identityAfterInventory = await releaseIdentity(dir, checkout, runGit);
   signal.throwIfAborted();
@@ -159,7 +169,7 @@ async function withGeneratedOutputs(dir: string, sha: string, work: () => Promis
     throw new Error("Release identity changed while inventorying outputs");
   signal.throwIfAborted();
   const temporary = `${identity.marker}.${process.pid}.tmp`;
-  const receipt = JSON.stringify({ version: 1, ...identity, marker: undefined, outputs });
+  const receipt = JSON.stringify({ version: OUTPUT_RECEIPT_FORMAT, ...identity, marker: undefined, outputs });
   let renamed = false;
   try {
     await fs.writeFile(temporary, receipt, { mode: 0o600, flag: "wx" });
@@ -175,7 +185,7 @@ async function withGeneratedOutputs(dir: string, sha: string, work: () => Promis
     await withOutputMutationGuard(dir, Object.keys(outputs), signal, async assertStable => {
       for (let pass = 0; pass < 2; pass++) {
         for (const [entry, fingerprint] of Object.entries(outputs)) {
-          if (fingerprint !== await outputFingerprint(dir, entry, signal)) throw new Error("Release output changed before provenance was consumed");
+          if (fingerprint !== await inventory(entry)) throw new Error("Release output changed before provenance was consumed");
           signal.throwIfAborted();
         }
       }
@@ -209,6 +219,14 @@ export function releaseBuilt(dir: string, sha: string): boolean {
   return builtRevision(dir) === sha && existsSync(join(dir, ".next", "BUILD_ID"));
 }
 
+/** Whether a deploy from `checkout` made this release: the directory is named by
+ * the commit it holds, and the checkout's own registration and the release's
+ * pointer name each other. */
+export async function releaseRegisteredBy(dir: string, sha: string, checkout: string, git: typeof runGit = runGit): Promise<boolean> {
+  try { return basename(dir) === sha.slice(0, 12) && (await releaseIdentity(dir, checkout, git)).sha === sha; }
+  catch { return false; }
+}
+
 /** Restore only missing tracked paths left by an interrupted removal. */
 export async function prepareExistingRelease(dir: string, checkout?: string, git: typeof runGit = runGit, signal?: AbortSignal): Promise<string | null> {
   signal?.throwIfAborted();
@@ -223,8 +241,7 @@ export async function prepareExistingRelease(dir: string, checkout?: string, git
   const status = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
   if (status.code !== 0) return `cannot inspect existing release contents: ${status.stderr || status.stdout}`;
   const classified = classifyStatus(status.stdout, true);
-  const generated = await provenGeneratedOutputs(dir, classified.ignored, git, checkout, signal);
-  const disposable = (entry: string) => generated.has(entry) || disposableIgnoredPath(dir, entry);
+  const disposable = await releaseOutputCheck(dir, classified.ignored, git, checkout, signal);
   const onlyMissingTracked = classified.changed.length > 0 && status.stdout.split("\0").filter(Boolean).every(row => /^( D|D ) /.test(row) || row.startsWith("!! "));
   if (classified.changed.length && (!onlyMissingTracked || existsSync(join(dir, BUILT_MARKER)))) return "Existing release has local changes; checkout was refused to preserve them";
   if (classified.ignored.some(entry => !disposable(entry))) return "Existing release has ignored contents that cannot be proven generated; checkout was refused";
@@ -239,8 +256,8 @@ export async function prepareExistingRelease(dir: string, checkout?: string, git
   const checked = await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"], dir);
   if (checked.code !== 0) return "Existing release status could not be checked after deletion recovery";
   const after = classifyStatus(checked.stdout, true);
-  const generatedAfter = await provenGeneratedOutputs(dir, after.ignored, git, checkout, signal);
-  if (after.changed.length || after.ignored.some(entry => !generatedAfter.has(entry) && !disposableIgnoredPath(dir, entry))) return "Existing release still has local changes after deletion recovery; checkout was refused";
+  const disposableAfter = await releaseOutputCheck(dir, after.ignored, git, checkout, signal);
+  if (after.changed.length || after.ignored.some(entry => !disposableAfter(entry))) return "Existing release still has local changes after deletion recovery; checkout was refused";
   return null;
 }
 
@@ -509,13 +526,12 @@ export class UpdateRunner {
         const code = await command(["git", "fetch", "--no-tags", remote, `+refs/heads/${branch}:${TIP_REF}`], checkout);
         const fetched = (await this.ports.revParse(TIP_REF, checkout)).trim();
         if (fetched !== target) {
-          // Automatic admission freezes a green revision while its original
-          // cohort finishes. Later merges may advance main without invalidating
-          // that revision. Verify it is still on main before building it;
-          // manual updates retain the exact-tip check and rewrites fail closed.
+          // Every update installs a checked green revision, which can precede
+          // a red or unfinished tip, and automatic admission freezes its
+          // target while the cohort finishes. Later merges do not invalidate
+          // it: verify it is still on the branch; rewrites fail closed.
           const ancestry = ["git", "merge-base", "--is-ancestor", target, fetched];
-          const ancestor = (this.state.trigger === "auto" || this.state.trigger === "seat")
-            && await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
+          const ancestor = await this.ports.run(ancestry, { cwd: checkout, env, onLine: (line) => push(line), lowPriority: true }) === 0;
           if (!ancestor) {
             throw new StepError({ kind: "remote-moved", expected: shortSha(target), fetched: shortSha(fetched) }, `The remote moved since the last check (${shortSha(target)} → ${shortSha(fetched)}). Check again.`);
           }
@@ -527,7 +543,9 @@ export class UpdateRunner {
         /* A directory an earlier attempt at this target left is reused. */
         if (this.ports.exists(release)) {
           const refusal = await (this.ports.prepareExistingRelease ?? prepareExistingRelease)(release, checkout);
-          if (refusal) { push(refusal, false); throw new CommandFailure(1); }
+          // A refusal is no command exit: it reaches the panel and the
+          // automatic-update reason in its own words.
+          if (refusal) throw new StepError({ kind: "error", text: refusal }, refusal);
           return command(["git", "checkout", "--detach", target], release);
         }
         return command(["git", "worktree", "add", "--detach", release, target], checkout);

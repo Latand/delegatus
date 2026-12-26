@@ -263,8 +263,10 @@ Each claim and the code behind it:
 
 ### 4.3 What the invented world needs
 
-- `GET /api/role-memory?project=harbor-api` gives a `RoleMemoryProjectView`
-  with `enabled: true` and these scopes. The eight rules and their texts are
+- `GET /api/role-memory?project=harbor-api&panel=…` answers page by page
+  (`role-memory-panel-reads.md`). `rolePanelAnswer` in
+  `src/components/roleMemory/rolePanel.fixture.ts` turns one
+  `RoleMemoryProjectView` into those pages: `enabled: true` and these scopes. The eight rules and their texts are
   in §5.
   - `role:harbor-api:orchestrator` → O2.
   - `role:*:orchestrator` → O1.
@@ -285,8 +287,8 @@ Each claim and the code behind it:
   passes: the one from §3.3 (`succeeded`, counts as there) and one a day
   earlier (`succeeded`, `revertedAt` set, so it reads «Pass undone»).
 - `POST /api/role-memory` (`delete`, `restore`, `revert`, `revert-pass`)
-  applies the action to a copy the frame keeps and answers the new view. Use
-  the product's exported `predictedRules` for delete, restore and revert, and
+  applies the action to a copy the frame keeps and answers `{ rule: { id } }`.
+  Use `pressedView` from the same fixture for delete, restore and revert, and
   set `revertedAt` for `revert-pass`. The visitor's × then really removes the
   rule, the Undo row really puts it back, and nothing is refused or left
   unanswered.

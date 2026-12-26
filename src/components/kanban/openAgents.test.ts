@@ -49,3 +49,13 @@ test("a running seat stays working whatever the flag says", () => {
   expect(entry.state).toBe("working");
   expect(entry.live).toBe(true);
 });
+
+test("in the agent window Legatus's seat is named and drawn as Legatus, a project's seat as its orchestrator", () => {
+  const legatus = stateOf(view({ seat: true, file: { ...idleFile, project: "legatus:install-a" } as FileEntry }));
+  expect([legatus.name, legatus.role]).toEqual(["legatus.title", "legatus"]);
+  const project = stateOf(view({ seat: true }));
+  expect([project.name, project.role]).toEqual(["orchPanel.title", "orchestrator"]);
+  /* A conversation in Legatus's project that is not its seat keeps its own name and role. */
+  const worker = stateOf(view({ file: { ...idleFile, project: "legatus:install-a" } as FileEntry }));
+  expect([worker.name, worker.role]).toEqual(["Atlas orchestrator", "neutral"]);
+});

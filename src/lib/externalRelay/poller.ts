@@ -3,7 +3,7 @@ import { ownerTierFor } from "./profile";
 import { removeOwnerRunDirectory } from "./runDirectory";
 import { ownerTurnDiagnostic } from "./diagnostic";
 import { deliverOwnerLateAnswer, expireOwnerLateAnswer, ownerLateAnswerTerminal, ownerLateAnswerUndeliverable, ownerRecoveryRequest } from "./ownerLateDelivery";
-import { ownerFailureAnswer, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
+import { ownerFailureAnswer, ownerFailureHandoffStatus, confirmOwnerStop, revokeOwnerRuns, type OwnerRunPorts } from "./ownerRun";
 import { effectiveOwnerRunTier, ownerRelayFailureReplyAuthorized, ownerRunIsRequester } from "./ownerAuthority";
 import { changeRun, changeRunAsync, OWNER_RELEASED_CUSTODY_RETENTION_MS, ownerStopPending } from "./store";
 import { sweepConversationsAsync } from "./conversations";
@@ -19,12 +19,17 @@ import { activeDrain } from "@/lib/selfUpdate/drain";
 import { isStagingMode } from "@/lib/staging";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { noteRelayOutcome, relayActivity, relayOutcomeLabel } from "./activity";
-import { pruneAnswerRecords, recordAnswerCompletionRefusal, relayAnswersRoot, settleInterruptedAnswer, type RelayAnswerDelivery } from "./answers";
+import { pruneAnswerRecords, recordAnswerCompletionRefusal, relayAnswersRoot, settleInterruptedAnswer, settleInterruptedLeaseLoss, type RelayAnswerDelivery } from "./answers";
 import { recordCompletionRefusal } from "./completionRefusal";
 import { DmTaskDeliveryRecovery } from "./dmTask";
 import { discoverRelay, ExternalRelayError, fetchRelayTargets, isUnknownFeatureRefusal, relayCall } from "./client";
-import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_OWNER_TOOLS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
-import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT } from "./mediaInputValidation";
+import { CLONE_POLL_MS, pollCloneRequests } from "./cloneCreate";
+import { cloneDirectory } from "./cloneDirectory";
+import { sweepCloneAvatarPreviews } from "./cloneAvatar";
+import { offersCloneCreate } from "./cloneNames";
+import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_INVOCATION, RELAY_MENTIONABLE, RELAY_OWNER_TOOLS, RELAY_REPLY_TARGETS, RELAY_SERVICE_MESSAGES, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
+import { offersRelayServiceStatus } from "./serviceStatus";
+import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
   advertisedSlots,
   externalRelayTempRoot,
@@ -38,6 +43,7 @@ import {
   mergeRelayTargets,
   readRelayStore,
   readRunLedger,
+  settleRelayRequestClaimAsync,
   updateRelayStoreAsync,
   type PairedRelay,
   type RunRecord,
@@ -64,6 +70,11 @@ type TargetRefresh = {
 type PollerController = {
   loops: Map<string, PollLoop>;
   sweepTimer: ReturnType<typeof setInterval> | null;
+  cloneTimer?: ReturnType<typeof setInterval>;
+  cloneSignal?: AbortController;
+  clonePass?: Promise<void>;
+  cloneIdleRevision?: string;
+  clonePreviewsSweptAt?: number;
   dmTaskRecovery?: DmTaskDeliveryRecovery;
   armed: boolean;
   targetRefreshes?: Map<string, TargetRefresh>;
@@ -121,20 +132,29 @@ export function wakeExternalRelayPoller(id: string) {
 }
 const ownerRecoveries = new Set<string>();
 function ownerFailureReplyPending(run: RunRecord): boolean {
-  return !!run.ownerTurn?.failureReply && !run.completionAccepted
+  return !!run.ownerTurn?.failureReply && !run.ownerTurn.leaseLoss && !run.completionAccepted
     && !run.ownerTurn.completionAttempt && !run.ownerTurn.lateAnswer;
+}
+async function settleLostOwnerLease(run: RunRecord): Promise<void> {
+  settleInterruptedLeaseLoss(run);
+  if (run.ownerIdentity) await settleRelayRequestClaimAsync(run.requestId, run.leaseId,
+    run.ownerPid, run.ownerIdentity, "terminal", null, Date.now() + 5000);
 }
 export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Promise<void> {
   assertStateStartupMutation(externalRelayFile("runs"), "external-relay-sweep");
   for (const run of readRunLedger().runs) {
+    if (run.ownerTurn?.leaseLoss) {
+      if (relayRequestInFlight(run.requestId) || run.ownerPid !== process.pid && processMatches(run.ownerPid, run.ownerIdentity)) continue;
+      await settleLostOwnerLease(run);
+    }
     // Process death and local host receipts say nothing about remote execution.
-    if (run.cloudExecution && (run.cloudExecution === "uncertain" || !run.completionAccepted)) continue;
+    if (run.cloudExecution && (run.cloudExecution === "uncertain" || !run.completionAccepted && !run.ownerTurn?.leaseLoss)) continue;
     if (ownerRecoveries.has(run.requestId)) continue;
     // /complete may already have posted the answer. Neither restarting execution
     // nor /send can reconcile that request-scoped delivery without duplicating it.
     if (run.ownerTurn?.completionAttempt && !run.completionAccepted && !ownerStopPending(run)
       && (run.capacityReleased || run.ownerTurn.confirmed)) continue;
-    if (run.ownerTurn?.lateAnswer && !run.completionAccepted && !ownerStopPending(run)) {
+    if (run.ownerTurn?.lateAnswer && !run.ownerTurn.leaseLoss && !run.completionAccepted && !ownerStopPending(run)) {
       if (relayRequestInFlight(run.requestId) || processMatches(run.ownerPid, run.ownerIdentity) && run.ownerPid !== process.pid) continue;
       const pending = run.ownerTurn.lateAnswer;
       if (ownerLateAnswerTerminal(pending)) {
@@ -174,7 +194,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
             // Failure custody replaces the saved text with the scrubbed notice.
             settleInterruptedAnswer(run.relayId, run.targetId, run.requestId, "accepted", run.conversationId,
               sent.body.outcome === "answered" ? sent.body.answer : null, true,
-              !!(run.ownerTurn.failureReply || run.ownerTurn.diagnostic));
+              !!(pending.failureNotice || run.ownerTurn.failureReply || run.ownerTurn.diagnostic), pending.failureNotice);
             removeRunDirectory(run.runDir);
             dropRun(run.requestId);
           }
@@ -201,9 +221,10 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     // (the previous Viewer during a handover) keeps custody until it exits.
     const ownerHolds = () => ownerAlive && (run.ownerPid !== process.pid || relayRequestInFlight(run.requestId));
     if (ownerHolds()) continue;
-    const interruptedOwner = !!run.ownerTurn && (!run.ownerTurn.cancel || run.ownerTurn.restartPending === true) && !run.ownerTurn.diagnostic;
+    const interruptedOwner = !!run.ownerTurn && !run.ownerTurn.leaseLoss
+      && (!run.ownerTurn.cancel || run.ownerTurn.restartPending === true) && !run.ownerTurn.diagnostic;
     if (run.ownerTurn) {
-      if (ownerAlive && !run.ownerTurn.cancel) continue;
+      if (ownerAlive && !run.ownerTurn.cancel && !run.ownerTurn.leaseLoss) continue;
       if (!ownerAlive) {
         run.ownerTurn.admissionComplete = true;
         if (interruptedOwner) run.ownerTurn.restartPending = true;
@@ -232,7 +253,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     // The accepted completion already reached the requester. Stop custody
     // only held capacity and files until the host confirmed the stop.
     if (held.ownerTurn?.completionAttempt && !held.completionAccepted) continue;
-    if (held.completionAccepted || held.capacityReleased && !ownerFailureReplyPending(held)) {
+    if (held.ownerTurn?.leaseLoss || held.completionAccepted || held.capacityReleased && !ownerFailureReplyPending(held)) {
       removeRunDirectory(run.runDir);
       settle();
       continue;
@@ -257,7 +278,7 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
       const owner = held.ownerTurn.context ?? ownerTierFor({ ownerTier: true }, request);
       const diagnostic = { ...ownerTurnDiagnostic("exception", held.ownerTurn.continuation?.failureReason ?? "The owner retry was interrupted by another install restart. Resend the request.", [recoveryRelay.credential], held.ownerTurn.continuation?.primaryFailure),
         ...(held.ownerTurn.continuation?.failureReason ? { deliveryFailure: true as const } : {}) };
-      const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential]);
+      const answer = owner && ownerFailureAnswer(request, owner, diagnostic, [recoveryRelay.credential], ownerFailureHandoffStatus(held.ownerTurn));
       if (answer) {
         changeRun(run.requestId, row => ({ ...row, ownerTurn: { ...row.ownerTurn!, diagnostic,
           lateAnswer: { body: { lease_id: run.leaseId, outcome: "answered", answer, duration_ms: Math.max(0, Date.now() - Date.parse(run.startedAt)) }, files: [] } } }));
@@ -277,7 +298,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
     const request = relay && saved && recoveryRequest ? requestSchema.parse(recoveryRequest) : null;
     const failureOwner = request && (held.ownerTurn?.context ?? ownerTierFor({ ownerTier: true }, request));
     const failureAnswer = request && failureOwner && saved
-      ? ownerFailureAnswer(request, failureOwner, held.ownerTurn?.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"), [relay!.credential])
+      ? ownerFailureAnswer(request, failureOwner, held.ownerTurn?.diagnostic ?? ownerTurnDiagnostic("exception", "Owner request could not be completed"),
+        [relay!.credential], ownerFailureHandoffStatus(held.ownerTurn))
       : null;
     if (relay && saved && failureAnswer && canRecoverAsOwner && Date.now() >= Date.parse(saved.until)
       && ownerRelayFailureReplyAuthorized(run.relayId, run.targetId, run.requestId)) {
@@ -304,7 +326,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
         // post. A crash or missing ACK must never authorize a later /send.
         let claimed = false;
         await changeRunAsync(run.requestId, row => {
-          if (!row.ownerTurn || row.completionAccepted || row.ownerTurn.completionAttempt || row.ownerTurn.lateAnswer) return row;
+          if (row.leaseId !== held.leaseId || !row.ownerTurn || row.ownerTurn.leaseLoss || row.completionAccepted
+            || row.ownerTurn.completionAttempt || row.ownerTurn.lateAnswer) return row;
           claimed = true;
           return { ...row, ownerTurn: { ...row.ownerTurn, completionAttempt: { body, files: [] } } };
         }, Date.now() + 5000);
@@ -319,6 +342,9 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
           body,
           relay.credential,
           { onResponseStatus: status => { responseStatus = status; }, prepareBody: () => {
+            const current = readRunLedger().runs.find(row => row.requestId === held.requestId);
+            if (!current || current.leaseId !== held.leaseId || current.ownerPid !== held.ownerPid || current.ownerIdentity !== held.ownerIdentity
+              || current.ownerTurn?.leaseLoss || current.completionAccepted) throw new ExternalRelayError("cancelled", 401);
             if (answer && !ownerRelayFailureReplyAuthorized(run.relayId, run.targetId, run.requestId))
               throw new ExternalRelayError("cancelled", 401);
             return body;
@@ -334,6 +360,25 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
         if (error instanceof ExternalRelayError && [400, 401, 404, 409, 413, 415, 422, 426].includes(error.status)
           && !(answer && error.status === 409 && error.code === "already_completed"))
           delivery = "refused";
+        if (held.ownerTurn && error instanceof ExternalRelayError && error.status === 409 && error.code === "lease_lost") {
+          const leaseLoss = { at: new Date().toISOString(), delivery: null };
+          let lost: RunRecord | undefined;
+          await changeRunAsync(run.requestId, row => {
+            if (row.leaseId !== held.leaseId || row.ownerPid !== held.ownerPid || row.ownerIdentity !== held.ownerIdentity
+              || !row.ownerTurn || row.completionAccepted) return row;
+            lost = { ...row, ownerTurn: { ...row.ownerTurn, leaseLoss, completionAttempt: undefined } };
+            return lost;
+          }, Date.now() + 5000);
+          if (lost) {
+            await settleLostOwnerLease(lost);
+            const current = readRunLedger().runs.find(row => row.requestId === held.requestId);
+            if (current?.leaseId === held.leaseId && current.ownerTurn?.leaseLoss) {
+              removeRunDirectory(held.runDir);
+              settle();
+            }
+          }
+          continue;
+        }
       }
       if (answer) {
         await changeRunAsync(run.requestId, row => ({ ...row,
@@ -342,8 +387,8 @@ export async function sweepExternalRelayOrphans(ownerPorts?: OwnerRunPorts): Pro
           ownerTurn: { ...row.ownerTurn!, ...(delivery !== "unconfirmed" ? { completionAttempt: undefined } : {}) },
         }), Date.now() + 5000);
         if (delivery !== "accepted") {
-          // Keep uncertain attempts fenced. A definite refusal leaves the
-          // saved reply eligible for late delivery once its deadline passes.
+          // Keep uncertain attempts fenced. Other definite refusals leave
+          // the saved reply eligible for late delivery after its deadline.
           settleInterruptedAnswer(run.relayId, run.targetId, run.requestId, delivery, held.conversationId, answer, false, true);
           continue;
         }
@@ -446,6 +491,8 @@ async function refreshTargetsNow(id: string): Promise<TargetRefreshOutcome> {
       ...store,
       relays: store.relays.map((item) => {
         if (item.id !== id) return item;
+        if (item.origin !== relay.origin || item.api_base !== relay.api_base
+          || item.pairedAt !== relay.pairedAt || item.credential !== relay.credential) return item;
         const targets = mergeRelayTargets(item.targets, remote);
         if (JSON.stringify(targets) === JSON.stringify(item.targets))
           return item;
@@ -478,12 +525,21 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
   const switches = readRelaySwitches();
   const rich = switches.rich_media && relay?.features?.includes("relay_rich_messages");
   const features = [...CLAIM_FEATURES,
+    ...(relay?.features?.includes("chat_rights") && CLAIM_FEATURES.includes("relay_tool_calls")
+      && CLAIM_FEATURES.includes("requester_context") ? ["chat_rights"] : []),
     ...(relay?.features?.includes(RELAY_DM_TASK_CHOICES) ? [RELAY_DM_TASK_CHOICES] : []),
+    ...[RELAY_INVOCATION, RELAY_SERVICE_MESSAGES].filter(feature => relay?.features?.includes(feature)),
+    ...(offersRelayServiceStatus(relay) ? [RELAY_SERVICE_STATUS] : []),
     ...(relay?.features?.includes(RELAY_TOOLS_ON_DEMAND) ? [RELAY_TOOLS_ON_DEMAND] : []),
+    ...(relay?.features?.includes(RELAY_REPLY_TARGETS) ? [RELAY_REPLY_TARGETS] : []),
     ...(relay?.features?.includes("relay_media_in") ? ["relay_media_in"] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_MEDIA) ? [RELAY_HISTORY_MEDIA] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
-    ...(rich ? ["relay_rich_messages", ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : [])] : [])];
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),
+    ...(rich ? ["relay_rich_messages",
+      ...(relay?.features?.includes("relay_media_out") ? ["relay_media_out"] : []),
+      ...(relay?.features?.includes(RELAY_MENTIONABLE) ? [RELAY_MENTIONABLE] : [])] : [])];
   return { kinds: switches.compact ? ["answer", "compact"] : ["answer"],
     features: switches.owner_tools && relay?.features?.includes(RELAY_OWNER_TOOLS)
       ? [...features, RELAY_OWNER_TOOLS] : features };
@@ -529,8 +585,11 @@ export function refreshRelayDescriptorFeatures(id: string, minIntervalMs = 0, op
 async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: boolean }): Promise<TargetRefreshOutcome> {
   const relay = readRelayStore().relays.find((item) => item.id === id);
   if (!relay) { descriptorRefreshes.delete(id); forcedDescriptorRefreshes.delete(id); return "gone"; }
+  const startedAt = Date.now();
+  let observed: Awaited<ReturnType<typeof discoverRelay>>["descriptor"] | undefined;
   try {
     const { descriptor } = await discoverRelay(relay.origin);
+    observed = descriptor;
     const features = descriptor.features ?? [];
     let changed = false;
     await updateRelayStoreAsync((store) => ({ ...store, relays: store.relays.map((item) => {
@@ -542,9 +601,17 @@ async function refreshRelayDescriptorFeaturesNow(id: string, options: { quiet?: 
   } catch {
     if (!options.quiet) noteRelayOutcome(id, "descriptor:unreachable");
     return "failed";
+  } finally {
+    try { await cloneDirectory().recordPublicationDescriptor(relay, startedAt, observed); }
+    catch { console.info('[relay clone-capabilities] {"outcome":"publication_cache_unavailable"}'); }
   }
 }
 const PRUNE_INTERVAL_MS = 60 * 60 * 1000;
+/** A long poll answered empty this soon did not wait for work. */
+const FAST_EMPTY_CLAIM_MS = 1000;
+/** Fast empty answers in a row the loop tolerates before it paces its claims. */
+const FAST_EMPTY_CLAIMS_ALLOWED = 3;
+const FAST_EMPTY_MAX_WAIT_MS = 30_000;
 const activeRelayRequests = new Set<Promise<void>>();
 async function poll(
   relay: PairedRelay,
@@ -553,6 +620,9 @@ async function poll(
   const diagnostics = pollDiagnostics.get(relay.id) ?? new RelayPollDiagnostics();
   pollDiagnostics.set(relay.id, diagnostics);
   let backoff = 5000;
+  // A service that answers each claim at once with nothing would otherwise be
+  // claimed from again immediately; after a few such answers the loop waits.
+  let fastEmpty = 0;
   while (!loop.stopped) {
     await refreshRelayTargets(relay.id, TARGETS_REFRESH_IN_LOOP_MS);
     // A changed list restarted this relay's loop; a 401 parked it.
@@ -562,6 +632,7 @@ async function poll(
     let responseStatus: number | undefined;
     let observed = false;
     const timeoutMs = (Math.min(25, relay.limits.max_wait_s) + 15) * 1000;
+    const claimedAt = Date.now();
     try {
       const result = await withViewerOperation("telegram.review-polls", () => relayCall<{ request?: unknown }>(
         relay.api_base,
@@ -605,6 +676,10 @@ async function poll(
         await firstHeartbeat;
       }
       if (loop.stopped || !current) break;
+      const empty = result.status === 204 || result.status === 200 && !result.body?.request;
+      fastEmpty = empty && Date.now() - claimedAt < FAST_EMPTY_CLAIM_MS ? fastEmpty + 1 : 0;
+      if (fastEmpty >= FAST_EMPTY_CLAIMS_ALLOWED)
+        await waitForPollRetry(loop, Math.min(FAST_EMPTY_CLAIM_MS * 2 ** (fastEmpty - FAST_EMPTY_CLAIMS_ALLOWED), FAST_EMPTY_MAX_WAIT_MS));
     } catch (error) {
       if (!observed) diagnostics.record(relayPollFailure(error, responseStatus));
       if (loop.stopped) break;
@@ -649,9 +724,33 @@ export function ensureExternalRelayPollers(): void {
     tick();
     controller.sweepTimer = setInterval(tick, 60_000);
     controller.sweepTimer.unref();
+    const cloneSignal = controller.cloneSignal = new AbortController();
+    const checkClones = () => void runExternalRelayClonePass(cloneSignal.signal).catch(() => console.warn("Relay clone poll pass deferred"));
+    checkClones();
+    controller.cloneTimer = setInterval(checkClones, CLONE_POLL_MS);
+    controller.cloneTimer.unref();
     return;
   }
   refreshExternalRelayPollers();
+}
+
+export function runExternalRelayClonePass(signal?: AbortSignal): Promise<void> {
+  return controller.clonePass ??= withViewerOperation("external-relay.clone-poll", async () => {
+    const now = Date.now();
+    if (now - (controller.clonePreviewsSweptAt ?? 0) >= 60_000) {
+      controller.clonePreviewsSweptAt = now;
+      await sweepCloneAvatarPreviews(now).catch(() => console.warn("Relay clone preview sweep deferred"));
+    }
+    // The store is replaced atomically. Idle passes can skip decoding it until its revision changes.
+    const filename = externalRelayFile("relays");
+    const file = fs.statSync(filename, { throwIfNoEntry: false });
+    const revision = file ? `${filename}:${file.ino}:${file.mtimeMs}` : "absent";
+    if (revision === controller.cloneIdleRevision) return;
+    const relays = readRelayStore().relays.filter(relay =>
+      offersCloneCreate(relay) && (relay.cloneRequest || relay.cloneCreated));
+    if (relays.length) await pollCloneRequests(relays, signal);
+    else controller.cloneIdleRevision = revision;
+  }).finally(() => { delete controller.clonePass; });
 }
 export async function waitForExternalRelayRuns(): Promise<void> {
   while (activeRelayRequests.size) await Promise.allSettled([...activeRelayRequests]);
@@ -717,6 +816,11 @@ export function stopExternalRelayPollers(): void {
   controller.armed = false;
   if (controller.sweepTimer) clearInterval(controller.sweepTimer);
   controller.sweepTimer = null;
+  if (controller.cloneTimer) clearInterval(controller.cloneTimer);
+  controller.cloneSignal?.abort();
+  delete controller.cloneTimer;
+  delete controller.cloneSignal;
+  delete controller.cloneIdleRevision;
   const recovery = controller.dmTaskRecovery;
   delete controller.dmTaskRecovery;
   if (recovery) void recovery.close()

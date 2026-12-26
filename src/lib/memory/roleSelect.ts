@@ -1,38 +1,51 @@
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { cooperativeSlice, type CooperativeSliceOptions } from "@/lib/cooperative";
 import { roleMemoryEnabled } from "./settings";
-import { ruleLine } from "./roleConsolidate";
-import { learnedRulesByteCounter } from "./roleRender";
+import { isPrinciple, ruleLine } from "./roleConsolidate";
+import { learnedRulesByteCounter, omissionNoticeBytes } from "./roleRender";
 import type { RoleMemoryRule } from "./roleTypes";
 import { reserveSelectionSpend, settleSelectionSpend } from "./roleSelectionSpend";
 import { emptySelectionEvidence, configuredRoleSelectionProvider, RoleSelectionProviderError, type RoleSelectionProvider, type SelectionEvidence } from "./roleSelectionProvider";
 
 export const MEMORY_SELECTION_DEADLINE_MS = 3_000;
 export const SHADOW_BLOCK_MAX_BYTES = 24_000;
+/** Always-delivered lines never outgrow the block: the rest of 24 000 bytes is its headings and notices. */
+const ALWAYS_ON_MAX_BYTES = 20_000;
+const ALWAYS_ON_CHARS = 3_000;
 export const ROLE_SELECTION_THRESHOLD = 0.02;
 export type SelectionScopes = readonly { scope: string; rules: readonly RoleMemoryRule[] }[];
 type Scopes = SelectionScopes;
 export interface ShadowSelection { selector: "whole" | "bm25" | "jev"; selectorVersion: string; reason: string; scores: [string, number][]; shadowIds: string[]; evidence?: SelectionEvidence }
-type Options = { apiKey?: string | null; fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number; now?: () => Date; provider?: RoleSelectionProvider; cooperative?: CooperativeSliceOptions };
+type Options = { localOnly?: boolean; apiKey?: string | null; fetch?: typeof fetch; signal?: AbortSignal; timeoutMs?: number; now?: () => Date; provider?: RoleSelectionProvider; cooperative?: CooperativeSliceOptions };
 type Checkpoint = ReturnType<typeof cooperativeSlice>;
 const stop = new Set("the and for with from this that before after when then into every only its any are not all one each has was have than your you of to in on at by is it as an a or be do".split(" "));
 const terms = (text: string) => (text.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []).filter(term => !stop.has(term));
 const points = (text: string) => [...text].length;
 const failure = (reason: string): ShadowSelection => ({ selector: "whole", selectorVersion: "1", reason, scores: [], shadowIds: [] });
+/** Rules every start carries: principles first, then the operator's rules in
+    curator rank order, each within 3 000 code points of its own. One that does
+    not fit is selected like any other rule. */
 export function alwaysOn(rules: readonly RoleMemoryRule[]): Set<string> {
-  let reserved = 0;
+  let bytes = 0;
+  const reserve = (candidates: readonly RoleMemoryRule[]) => {
+    let reserved = 0;
+    return candidates.filter(rule => {
+      const line = ruleLine(rule);
+      const length = points(line) + (reserved ? 1 : 0), size = Buffer.byteLength(line) + 1;
+      if (reserved + length > ALWAYS_ON_CHARS || bytes + size > ALWAYS_ON_MAX_BYTES) return false;
+      reserved += length;
+      bytes += size;
+      return true;
+    }).map(rule => rule.id);
+  };
   const kept = rules.filter(rule => rule.keptByOperatorAt);
   // The source records who supplied the evidence. A later agent rewrite owns
   // the current wording, so the old typed decision no longer gives that text
   // operator priority.
   const typed = rules.filter(rule => !rule.keptByOperatorAt && rule.source?.origin === "decision" && rule.source.author === "typed"
     && !rule.wordingRevision && rule.revisedBy?.by !== "agent");
-  return new Set([...kept, ...typed].filter(rule => {
-    const length = points(ruleLine(rule)) + (reserved ? 1 : 0);
-    if (reserved + length > 3_000) return false;
-    reserved += length;
-    return true;
-  }).map(rule => rule.id));
+  const principles = new Set(reserve(rules.filter(isPrinciple)));
+  return new Set([...principles, ...reserve([...kept, ...typed].filter(rule => !principles.has(rule.id)))]);
 }
 
 async function bm25(rules: readonly RoleMemoryRule[], brief: string, checkpoint: Checkpoint): Promise<number[]> {
@@ -66,7 +79,7 @@ async function bm25(rules: readonly RoleMemoryRule[], brief: string, checkpoint:
 export async function packRoleSelection(scopes: Scopes, rules: RoleMemoryRule[], scores: number[], threshold: number, signal: AbortSignal, checkpoint: Checkpoint = cooperativeSlice(signal)): Promise<Pick<ShadowSelection, "scores" | "shadowIds">> {
   const protectedIds = alwaysOn(rules);
   const selected = new Set(protectedIds);
-  const byteCount = await learnedRulesByteCounter(scopes, protectedIds, checkpoint);
+  const byteCount = await learnedRulesByteCounter(scopes, protectedIds, checkpoint, omissionNoticeBytes);
   let chars = 0;
   const order = rules.map((rule, rank) => ({ rule, rank, score: scores[rank] })).sort((a, b) => b.score - a.score || a.rank - b.rank || a.rule.id.localeCompare(b.rule.id));
   for (let i = 0; i < order.length; i++) {
@@ -88,9 +101,9 @@ export async function selectRoleMemory(scopes: Scopes, brief: string, options: O
     const start = performance.now();
     const budgetMs = Math.max(0, options.timeoutMs ?? MEMORY_SELECTION_DEADLINE_MS);
     const deadline = start + budgetMs;
-    const provider = options.provider ?? configuredRoleSelectionProvider(options);
+    const provider = options.localOnly ? null : options.provider ?? configuredRoleSelectionProvider(options);
     let phaseStart = start;
-    const evidence: SelectionEvidence = { ...emptySelectionEvidence("bm25"), provider: provider.id, model: provider.model };
+    const evidence: SelectionEvidence = { ...emptySelectionEvidence("bm25"), provider: provider?.id ?? "local", model: provider?.model ?? "bm25" };
     const phase = (next: string) => {
       const now = performance.now();
       evidence.timings.push([evidence.phase, Math.max(0, now - phaseStart)]);
@@ -139,6 +152,9 @@ export async function selectRoleMemory(scopes: Scopes, brief: string, options: O
         const result = (reason: string): ShadowSelection => fallback
           ? { selector: "bm25", selectorVersion: "bm25-1", reason: `${reason},${suffix}`, ...fallback }
           : failure(`${reason},bm25-error`);
+        if (!provider) return fallback
+          ? { selector: "bm25", selectorVersion: "bm25-1", reason: suffix, ...fallback }
+          : failure("bm25-error");
         if (points(candidates.map(ruleLine).join("\n")) > 120_000) return result("jev-pool");
         if (!candidates.length) return result("jev-empty");
         let reservation: Awaited<ReturnType<typeof reserveSelectionSpend>> = null;

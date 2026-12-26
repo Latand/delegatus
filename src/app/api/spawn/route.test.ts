@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { NextRequest } from "next/server";
 import { soloBrowserSession } from "@/lib/agent/operatorSession";
@@ -36,6 +37,9 @@ import { ActivityStore } from "@/lib/activity/store";
 import { FileClaudeDeliveryLedger } from "@/lib/runtime/claudeStreamBrokerHost";
 import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { mintSession } from "@/lib/team/sessions";
+import { ensureLegatusProject } from "@/lib/orchestrator/legatusSeat";
+import { initializeStateCollectionsAsync } from "@/lib/state/sqliteStateStore";
+import { readClaudeAccountDecisions } from "@/lib/accounts/claudeAccountDecisions";
 
 const previousStateDir = process.env.LLV_STATE_DIR;
 const routeSandbox = fs.mkdtempSync(path.join(os.tmpdir(), "llv-spawn-route-tests-"));
@@ -127,6 +131,73 @@ function structuredRouteDependencies(cwd: string): SpawnRouteTestDependencies {
     }),
   };
 }
+
+test("an admitted operator launch survives an agenda write failure and wakes Legatus once after restart", async () => {
+  const cwd = fs.mkdtempSync(path.join(routeSandbox, "operator-launch-wake-"));
+  const state = path.join(cwd, "state");
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = state;
+  const project = "operator-launch-fixture";
+  const attempt = "operator-launch-wake-fixture";
+  const runReader = async (mode: "refused" | "consume" | "again") => {
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { defaultSeatTickSources } from "./src/lib/monitor/seatTickSources";
+      import { ensureLegatusProject } from "./src/lib/orchestrator/legatusSeat";
+      import { agendaVersionFor } from "./src/lib/monitor/seatAgenda";
+      const sources = defaultSeatTickSources();
+      const mode = process.argv.at(-1);
+      const project = ensureLegatusProject();
+      let writeRefused = false;
+      try { await sources.reconcileOperatorLaunchAgenda?.(5); }
+      catch (error) {
+        if (mode !== "refused" || !String(error).includes("fixture agenda refusal")) throw error;
+        writeRefused = true;
+      }
+      const rows = sources.seatAgenda(project, 5);
+      if (mode === "consume") await sources.acknowledgeAgenda(project, rows.map(agendaVersionFor));
+      console.log(JSON.stringify({ rows, writeRefused }));
+    `, mode], { stdout: "pipe", stderr: "pipe", env: process.env });
+    const [stdout, stderr, code] = await Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+      child.exited,
+    ]);
+    if (code !== 0) throw new Error(stderr);
+    return JSON.parse(stdout.trim().split("\n").at(-1)!);
+  };
+  try {
+    const legatusProject = ensureLegatusProject();
+    const designation = "operator-launch-wake-seat";
+    const conversationId = "conversation_operator_launch_wake_seat";
+    beginOrchestratorSeatIntent({ project: legatusProject, clientRequestId: designation,
+      conversationId, mandate: "Review operator launches", mode: "existing" });
+    expect(completeOrchestratorSeatIntent({ project: legatusProject, clientRequestId: designation, conversationId, path: null }).kind).toBe("activated");
+    const filename = path.join(state, "state.sqlite");
+    await initializeStateCollectionsAsync(filename, []);
+    using db = new Database(filename);
+    db.exec(`CREATE TRIGGER fixture_refuse_operator_wake BEFORE INSERT ON seat_agenda
+      WHEN NEW.kind = 'operator-launch' BEGIN SELECT RAISE(ABORT, 'fixture agenda refusal'); END`);
+    const response = await withSandboxRuntimeSocket(() => POST.withDependencies(new NextRequest("http://127.0.0.1/api/spawn", {
+      method: "POST",
+      headers: { host: "127.0.0.1", origin: "http://127.0.0.1", "sec-fetch-site": "same-origin",
+        "content-type": "application/json", "user-agent": "Mozilla/5.0", cookie: `llv_operator=${soloBrowserSession()}` },
+      body: JSON.stringify({ engine: "claude", cwd, project, prompt: "Inspect the queue", clientAttemptId: attempt }),
+    }), { ...POST.productionDependencies, ...structuredRouteDependencies(cwd), defer: () => {}, engineReadiness: () => "connected" }));
+    const body = await response.json();
+    expect({ status: response.status, body }).toMatchObject({ status: 202, body: { ok: true } });
+    expect(agentRegistry().spawnReceiptForClientAttempt(attempt)).toMatchObject({ conversationId: body.conversationId });
+    expect(await runReader("refused")).toEqual({ rows: [], writeRefused: true });
+    db.exec("DROP TRIGGER fixture_refuse_operator_wake");
+    expect(await runReader("consume")).toMatchObject({ writeRefused: false,
+      rows: [{ kind: "operator-launch", source_project: project, ref: body.conversationId }] });
+    expect(await runReader("again")).toEqual({ rows: [], writeRefused: false });
+    expect(db.query("SELECT id, pending FROM seat_agenda WHERE kind = 'operator-launch'").all())
+      .toEqual([{ id: `operator-launch:${body.conversationId}`, pending: 0 }]);
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR;
+    else process.env.LLV_STATE_DIR = previous;
+  }
+}, 25_000);
 
 test("a pinned preflight waits out a short foreign holder and keeps a 2 s timeout replayable without a failed receipt", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "pinned-contention-"));
@@ -1548,7 +1619,7 @@ test("a queued payload write failure terminalizes without publishing a deadline-
   }
 });
 
-test("a pinned account without a retry deadline falls back and records the degraded pin on the card", async () => {
+test("a named Claude pin whose sign-in expired is refused with a decision form and never starts on another account", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "account-pin-fallback-"));
   const store = registry();
   const deferred: Array<() => Promise<void>> = [];
@@ -1630,32 +1701,17 @@ test("a pinned account without a retry deadline falls back and records the degra
       }),
     }), dependencies);
 
-    expect(response.status).toBe(202);
+    // Operator decision, 2026-12-19: a named Claude account is never swapped.
+    expect(response.status).toBe(200);
+    const body = await response.json() as { launched: boolean; retrySafe: boolean; error?: string };
+    expect(body).toMatchObject({ launched: false, retrySafe: true });
+    expect(body.error).toContain("never starts it on another Claude account");
     const receipt = store.spawnReceiptForClientAttempt("account_pin_fallback_20260823")!;
-    expect(receipt).toMatchObject({ accountId: "account-a", accountPin: true, state: "starting" });
-    expect(receipt.launchProfile.title).toBe("Запущено на іншому акаунті — pin недоступний");
-    expect(projectLaunchConversations([], store.snapshot(), Date.now()).cards[0]).toMatchObject({
-      title: "Запущено на іншому акаунті — pin недоступний",
-      spawn: { accountId: "account-a", accountPin: true },
-    });
-
-    expect(deferred).toHaveLength(1);
-    await deferred[0]!();
-    expect(spawnedAccounts).toEqual(["account-b"]);
-    const settledReceipt = store.spawnReceiptForClientAttempt("account_pin_fallback_20260823")!;
-    const conversation = store.conversation(settledReceipt.conversationId)!;
-    expect(conversation).toMatchObject({
-      pinnedAccountId: "account-a",
-      migration: null,
-      generations: [expect.objectContaining({ accountId: "account-b" })],
-    });
-    expect(store.snapshot().entries[`claude:${settledReceipt.key!.sessionId}`]).toMatchObject({ accountId: "account-b" });
-    store.setEngineRouting("claude", "account-c");
-    expect(store.requestConversationMigrationToActiveAccount(conversation.id)).toMatchObject({
-      pinnedAccountId: "account-a",
-      migration: null,
-      generations: [expect.objectContaining({ accountId: "account-b" })],
-    });
+    expect(receipt).toMatchObject({ accountId: "account-a", state: "failed" });
+    await Promise.all(deferred.map(work => work()));
+    expect(spawnedAccounts).toEqual([]);
+    expect(readClaudeAccountDecisions().filter(row => row.work.kind === "launch" && row.work.title === "Continue on available account")).toMatchObject([{ accountId: "account-a", problem: "login", state: "requested",
+      work: { kind: "launch", title: "Continue on available account", requesterConversationId: null } }]);
   } finally {
     if (previous.transport === undefined) delete process.env.LLV_SPAWN_TRANSPORT;
     else process.env.LLV_SPAWN_TRANSPORT = previous.transport;
@@ -1714,7 +1770,7 @@ test("a pinned spawn still refuses when no account is admissible", async () => w
   });
 }));
 
-test("a legacy resolver mismatch also degrades the pin to a durable fallback", async () => {
+test("a legacy resolver mismatch refuses a named Claude pin and replays the refusal", async () => {
   const cwd = fs.mkdtempSync(path.join(routeSandbox, "unusable-account-pin-"));
   const store = registry();
   const previous = {
@@ -1770,17 +1826,15 @@ test("a legacy resolver mismatch also degrades the pin to a durable fallback", a
       }),
     }), dependencies);
 
+    // Operator decision, 2026-12-19: a named Claude account is never swapped for another.
     const response = await post();
-    const responseBody = await response.json();
-    expect(response.status).toBe(202);
-    expect(responseBody).toMatchObject({
-      state: "starting",
-      initialMessage: "pending",
-      retrySafe: false,
-    });
+    const responseBody = await response.json() as { launchId: string; error?: string };
+    expect(response.status).toBe(200);
+    expect(responseBody).toMatchObject({ launched: false, retrySafe: true });
+    expect(responseBody.error).toContain("never starts it on another Claude account");
     const replay = await post();
-    expect(replay.status).toBe(202);
-    expect(await replay.json()).toMatchObject({ launchId: responseBody.launchId, state: "starting" });
+    expect(replay.status).toBe(200);
+    expect(await replay.json()).toMatchObject({ launchId: responseBody.launchId, launched: false });
 
     const parent = store.ensureConversation("claude", path.join(cwd, "parent.jsonl"), "parent-account");
     const conflicts = [
@@ -1797,22 +1851,9 @@ test("a legacy resolver mismatch also degrades the pin to a durable fallback", a
     }
 
     const receipt = store.spawnReceiptForClientAttempt("unusable_pin_20260731");
-    expect(receipt).toMatchObject({
-      accountId: "unusable-pin",
-      accountPin: true,
-      requestDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
-      state: "starting",
-      error: null,
-      launchProfile: { title: "Launched on another account — pin unavailable" },
-    });
-    const card = projectLaunchConversations([], store.snapshot(), Date.now()).cards[0]?.spawn;
-    expect(card).toMatchObject({
-      accountId: "unusable-pin",
-      accountPin: true,
-      state: "starting",
-      retrySafe: false,
-      error: null,
-    });
+    expect(receipt).toMatchObject({ accountId: "unusable-pin", state: "failed" });
+    // No limit or sign-in evidence names a problem the operator could answer, so no form is raised.
+    expect(readClaudeAccountDecisions().filter(row => row.accountId === "unusable-pin")).toEqual([]);
   } finally {
     if (previous.transport === undefined) delete process.env.LLV_SPAWN_TRANSPORT;
     else process.env.LLV_SPAWN_TRANSPORT = previous.transport;

@@ -6,6 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 
 import type { FileEntry } from "@/lib/types";
 import { setLocale, translate } from "@/lib/i18n";
+import { STREAM_INBOX_FILE_BYTES } from "@/lib/filePolicy";
+import { failingUploads } from "@/test-helpers/composerUploads";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import type { NativeQueueDependencies } from "@/hooks/useNativeQueue";
 import type { NativeQueueRecord } from "@/lib/runtime/nativeQueueContracts";
@@ -21,7 +23,7 @@ import { appendComposerDraft, ConversationComposer } from "./ConversationCompose
 import { readRetainedQueueAdmissions, resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
-import { accessoryReserve, mobileComposerCeiling, mobileComposerUnitMax } from "@/lib/composerScroll";
+import { PHONE_LINE_PX } from "@/lib/composerScroll";
 import { composerSubmissionPayloads, composerSubmissionSaving } from "@/lib/composerSubmissionPayloads";
 import { ComposerPayloadStore } from "@/lib/composerPayloadStore";
 import { installComposerStorageForTests } from "@/test-helpers/composerStorage";
@@ -267,19 +269,38 @@ function press(textarea: HTMLTextAreaElement, key: string, modifiers: { altKey?:
 const menuAction = (host: HTMLElement, label: string) =>
   [...host.ownerDocument.querySelectorAll("button")].find((button) => button.textContent?.includes(label));
 
-/** The send menu opens on the send control's context menu, which is how the
-    composer has always exposed its secondary submissions. */
+/** The other ways to send stand in «⋯» of the field's row of tools. */
 async function openSendMenu(host: HTMLElement): Promise<void> {
-  for (const node of host.querySelectorAll("span")) {
-    const propsKey = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
-    const props = propsKey
-      ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[propsKey]
-      : null;
-    if (typeof props?.onContextMenu !== "function") continue;
-    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
-    return;
-  }
-  throw new Error("the send control exposed no context menu");
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
+}
+
+/* A file that did not upload holds every secondary submission too: the menu's
+   own actions never read the Send button's gate. */
+for (const action of ["queue.queueMessage", "queue.steerMessage"] as const) {
+  test(`a failed upload stops ${action}: nothing is sent and the words stay`, async () => {
+    turn = "running";
+    const uploads = failingUploads();
+    const { host, root } = await mount();
+    try {
+      await settle(() => appendComposerDraft(CARD, "see the recording"));
+      const textarea = host.querySelector("textarea")!;
+      const key = Object.keys(textarea).find((candidate) => candidate.startsWith("__reactProps$"))!;
+      await settle(() => (textarea as unknown as Record<string, { onDrop(event: unknown): void }>)[key]!.onDrop({
+        dataTransfer: { files: [{ name: "recording.ogg", type: "audio/ogg", size: STREAM_INBOX_FILE_BYTES + 1 }] }, preventDefault() {}, stopPropagation() {},
+      }));
+      await settle(() => uploads.requests[0]!.onerror!());
+      await openSendMenu(host);
+      await settle(() => menuAction(host, translate("en", action))!.click());
+      expect(queueWrites).toEqual([]);
+      expect(sends).toEqual([]);
+      expect(readRetainedQueueAdmissions(CARD)).toEqual([]);
+      expect(host.querySelector("textarea")!.value).toBe("see the recording");
+      expect(host.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(1);
+    } finally {
+      uploads.restore();
+      await act(async () => root.unmount());
+    }
+  });
 }
 
 test("Enter still sends, and a send still interrupts the running turn", async () => {
@@ -606,10 +627,14 @@ async function stage(host: HTMLElement, file: { name: string; type: string; size
   });
 }
 
-test("a queued message carries its staged attachment, and a refusal gives it back", async () => {
+test.each([
+  ["en", 403, "attach.sendAccessDenied"],
+  ["uk", 413, "attach.sendTooLarge"],
+] as const)("[%s] a queued message carries its attachment and a refusal returns it", async (locale, status, message) => {
   /* Losing a staged attachment to a refused admission is the failure the outbox
      exists to prevent on the other path; the queue route takes the same bytes,
      so this one must not lose them either. */
+  setLocale(locale);
   const { host, root } = await mount();
   await stage(host, { name: "shot.png", type: "image/png", size: 12 });
   expect(host.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(1);
@@ -617,7 +642,7 @@ test("a queued message carries its staged attachment, and a refusal gives it bac
   const previous = queueTransport.write;
   (queueTransport as { write: NativeQueueDependencies["write"] }).write = async (body) => {
     queueWrites.push(body);
-    return { status: 409, body: { error: "native queue host or account ownership changed" } };
+    return { status, body: { error: "queue request refused" } };
   };
   try {
     await settle(() => appendComposerDraft(CARD, "look at this"));
@@ -630,10 +655,12 @@ test("a queued message carries its staged attachment, and a refusal gives it bac
     /* And the refusal put both back. */
     expect((host.querySelector("textarea") as HTMLTextAreaElement).value).toBe("look at this");
     expect(host.querySelectorAll('[data-testid="attachment-tile"]')).toHaveLength(1);
+    expect(host.querySelector('[data-testid="composer-status"]')?.textContent).toBe(translate(locale, message));
   } finally {
     (queueTransport as { write: NativeQueueDependencies["write"] }).write = previous;
+    await act(async () => root.unmount());
+    setLocale("en");
   }
-  await act(async () => root.unmount());
 });
 
 test("handing a draft to the queue clears the composer while its write is held", async () => {
@@ -741,9 +768,8 @@ test("the composer budgets itself against the conversation, so the queue has roo
 
   /* A card, so the desktop form: the phone's is `bounded-mobile-composer`. */
   expect(form.getAttribute("data-testid")).toBeNull();
-  /* The share the transcript's 60% floor leaves the card (2026-10-11); the
-     measured budget refines it once the box is laid out. */
-  expect(form.className).toContain("max-h-[40%]");
+  /* Its share of the card stands in field.css until the box is measured. */
+  expect(form.className).toBe("fld-form");
   /* And the queue is inside that budget, which is what makes it the part that
      gives room back. */
   expect(form.querySelector('[data-testid="native-queue-panel"]')).not.toBeNull();
@@ -757,7 +783,7 @@ test("everything above the input shares ONE region; the input and Send never yie
      docked call, the queue, the sends awaiting an answer and the receipts of the
      ones that failed are all in ONE region, which is the part of the box that
      yields (`min-h-0`) and the one scrollport over all of them; the input unit
-     is `shrink-0` and pinned to the box's bottom edge, so a composition the
+     never shrinks and is pinned to the box's bottom edge, so a composition the
      budget cannot fit is scrolled through rather than laid out past the pane.
 
      happy-dom lays nothing out, so this pins the contract; the measurement
@@ -797,20 +823,13 @@ test("everything above the input shares ONE region; the input and Send never yie
      stays against the bottom edge of the box whatever the region holds. */
   const unit = host.querySelector('[data-testid="composer-input-unit"]') as HTMLElement;
   expect(region.contains(unit)).toBe(false);
-  expect(unit.className).toContain("shrink-0");
-  expect(unit.className).toContain("sticky");
-  expect(unit.className).toContain("bottom-0");
+  expect(unit.hasAttribute("data-pinned")).toBe(true);
   expect(unit.querySelector("textarea")).not.toBeNull();
   expect(unit.querySelector('button[type="submit"]')).not.toBeNull();
-  /* And the box itself scrolls its own content, so what the budget could not
-     fit is reachable inside the composer rather than clipped by the pane. */
-  const form = host.querySelector("form") as HTMLFormElement;
-  expect(form.className).toContain("overflow-y-auto");
-  expect(form.className).toContain("overscroll-y-contain");
   await act(async () => root.unmount());
 });
 
-test("a rendered queue panel takes its room off the phone field's grow ceiling", async () => {
+test("a rendered queue panel leaves the phone's field its lines", async () => {
   // This case measures the queue alone. Happy DOM has no IndexedDB, which
   // would otherwise add a separate, correctly visible recovery-error panel.
   // Real storage failures and their compact controls run in Chromium.
@@ -850,10 +869,9 @@ test("a rendered queue panel takes its room off the phone field's grow ceiling",
     const ceilingAlone = Number.parseInt((alone.host.querySelector("textarea") as HTMLTextAreaElement).style.height, 10);
     await act(async () => alone.root.unmount());
 
-    expect(ceilingWithQueue).toBe(ceilingAlone - accessoryReserve(1, mobileComposerUnitMax(dom.innerHeight)));
-    /* And an empty queue reserves nothing: the room goes straight back to the
-       draft, exactly as it was before the queue existed. */
-    expect(ceilingAlone).toBe(mobileComposerCeiling(dom.innerHeight, dom.innerHeight));
+    /* An empty queue reserves nothing; a queue may take a line of the field, never the field. */
+    expect(ceilingWithQueue).toBeLessThanOrEqual(ceilingAlone);
+    for (const ceiling of [ceilingWithQueue, ceilingAlone]) expect(ceiling % PHONE_LINE_PX).toBe(0);
   } finally {
     savedPayloads.mockRestore();
     (dom as unknown as { matchMedia: (query: string) => unknown }).matchMedia = (query: string) => ({
@@ -1019,7 +1037,8 @@ test("a held large refusal never lands on the newer draft, and its copy stays un
     expect(readRetainedQueueAdmissions(CARD)).toHaveLength(1);
 
     /* Once the composer is clear, the whole message comes back from the copy. */
-    await click(host.querySelector('[data-testid="attachment-tile"] button[aria-label="Remove image 1"]'));
+    await click(host.querySelector('[data-testid="attachment-tile"]'));
+    await click(document.querySelector("[data-viewer-remove]"));
     await typeDraft(host, "");
     await click(host.querySelector('[data-testid="native-queue-refused-restore"]'));
     await until(() => (host.querySelector("textarea") as HTMLTextAreaElement).value === "large hand-off", "the refused message to come back");

@@ -1,5 +1,7 @@
-import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, create, realWorktreeLane, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, usageLimitPorts, usageLimitStage, CYCLE_STAGES, BUDGET_STAGES, movingHeadHarness, critiqueRound, buildRound, driveWithController, BUILD_ONLY } from "./engine.fixture";
+import { expect, test, fs, path, tickPipelines, createPipelineFromRequest, loadPipelines, savePipelines, pipelineRevision, patchPipeline, closeAndDrain, RUN_STAGES, ORIGIN_MAIN_SHA, entry, harness, create, realWorktreeLane, PROVIDER_LIMIT_NOTICE, LIMITED_ACCOUNT, SPARE_ACCOUNT, limitInterruptedTranscript, codexUsageLimitTranscript, verdictTranscript, silentTranscript, readFixtures, usageLimitPorts, usageLimitStage, CYCLE_STAGES, BUDGET_STAGES, movingHeadHarness, critiqueRound, buildRound, driveWithController, BUILD_ONLY, engineModule, finishReported } from "./engine.fixture";
 import { AccountMutationBusyError } from "@/lib/accounts/accountMutation";
+import { advanceProvisioningJob } from "./provisioningJob";
+import { restartedTick } from "./engine.mechanicalRecovery.fixture";
 
 test("a failover whose remaining capacity disappears waits with the limit detail (#1371)", async () => {
   const h = harness();
@@ -107,6 +109,122 @@ test("a pinned usage-limited stage waits on its account and names the reset (#13
   expect(parked.runs[0]!.attempts[0]).toMatchObject({ state: "running", error: null });
   expect(selectionCalls).toBe(0);
 });
+
+test.each(["released", "staged handoff", "replacement", "no journal", "journal conflict", "unknown head", "wrong report", "pending publication",
+  "lost ownership", "moved head", "dirty", "reset race", "offline"] as const)(
+  "retry-stage preserves the reported pass when the controller artifact reset hits index.lock (%s)", async mode => {
+    const box = await realWorktreeLane("artifact-reset", BUILD_ONLY, "remote-branch");
+    const { h, git, worktree } = box;
+    const read = () => loadPipelines().find(row => row.id === box.id)!;
+    const retry = () => engineModule.patchPipeline(box.id,
+      { action: "retry-stage", expectedStageId: "build", expectedAttempt: 1 }, h.ports);
+    try {
+      fs.writeFileSync(path.join(worktree, "change.txt"), "finished\n");
+      await git(worktree, "add", "change.txt");
+      await git(worktree, "commit", "-m", "Finish the change");
+      const head = await git(worktree, "rev-parse", "HEAD");
+      const lock = path.join(await git(worktree, "rev-parse", "--absolute-git-dir"), "index.lock");
+      const worker = read().runs[0]!.attempts[0]!;
+      h.setConversationActive(false);
+      let pushes = 0;
+      const exec = h.ports.exec;
+      h.ports.exec = async (...args) => {
+        if (args[0] === "git" && args[1][0] === "push") pushes++;
+        if (args[0] === "gh") return { code: 0, stdout: "[]", stderr: "" };
+        const result = await exec(...args);
+        if (mode === "reset race" && args[0] === "git" && args[1][0] === "reset" && result.code === 0)
+          fs.appendFileSync(path.join(worktree, "change.txt"), "concurrent edit\n");
+        return result;
+      };
+      const summary = "Finished the change";
+      const report = (summary: string) => engineModule.reportStageCompletion({ verdict: "pass", summary },
+        { kind: "agent", role: "builder", conversationId: worker.conversationId }, h.ports);
+      if (mode === "replacement") expect((await report("Initial summary")).error).toBeUndefined();
+      expect((await report(summary)).error).toBeUndefined();
+      const handoff = ".artifacts/pipeline-stage-inputs/private/input.txt";
+      if (mode === "staged handoff") {
+        fs.mkdirSync(path.dirname(path.join(worktree, handoff)), { recursive: true });
+        fs.writeFileSync(path.join(worktree, handoff), "private input");
+        await git(worktree, "add", "-f", handoff);
+      }
+      fs.writeFileSync(lock, "busy", { flag: "wx" });
+      await tickPipelines([finishReported(h, worker.agentPath!, "pass", summary)], h.ports);
+      const parked = read();
+      expect(parked).toMatchObject({ state: "needs_decision", cursor: { state: "committing" } });
+      const attempt = parked.runs[0]!.attempts[0]!;
+      expect(attempt.error).toStartWith(mode === "staged handoff"
+        ? "protecting controller pipeline artifacts: cannot unstage private controller artifacts"
+        : "unstaging controller pipeline artifacts:");
+      expect(attempt.error).toContain("index.lock");
+      expect(attempt.report).toMatchObject({ summary, provenance: { head } });
+      expect(pushes).toBe(0);
+
+      if (mode === "journal conflict") {
+        expect(parked.stageReports?.at(-1)).toMatchObject({ stageId: "build", attempt: 1, seq: 1 });
+        attempt.report!.seq = 2;
+        savePipelines([parked]);
+        fs.unlinkSync(lock);
+        const refused = await retry();
+        await tickPipelines([], h.ports);
+        await tickPipelines([], h.ports);
+        expect(refused).toMatchObject({ status: 409, error: expect.stringContaining("report sequence") });
+        expect(read().publishedCommit).toBe(parked.publishedCommit);
+      } else if (mode === "unknown head" || mode === "wrong report" || mode === "pending publication" || mode === "lost ownership") {
+        const delivery = parked.delivery!;
+        if (mode === "unknown head") attempt.report!.provenance.head = null;
+        if (mode === "wrong report") attempt.report!.verdict = { status: "fail" };
+        if (mode === "pending publication") delivery.operation = { id: "reserved", state: "pending", epoch: delivery.epoch, sha: head };
+        if (mode === "lost ownership") delivery.active = false;
+        savePipelines([parked]);
+        const reason = { "unknown head": "head", "wrong report": "report", "pending publication": "publication", "lost ownership": "owner" };
+        expect(await retry()).toMatchObject({ status: 409, error: expect.stringContaining(reason[mode]) });
+        // The pre-existing publisher owns its next tick. Refusal leaves its reservation intact.
+        expect(read().delivery!.operation).toEqual(delivery.operation);
+      } else {
+        if (mode === "no journal") {
+          delete parked.stageReports;
+          savePipelines([parked]);
+        }
+        if (mode === "replacement") expect(parked.stageReports?.map(entry => entry.seq)).toEqual([1, 2]);
+        if (mode === "released") {
+          expect((await retry()).error).toBeUndefined();
+          const locked = await restartedTick(h.ports.now(), "commit-free", box.repo, box.id);
+          expect(locked.spawns).toHaveLength(0);
+          expect(locked.lane.runs[0]!.attempts).toHaveLength(1);
+          expect(locked.lane.stateDetail).toContain("index.lock");
+        }
+        expect(fs.readFileSync(lock, "utf8")).toBe("busy");
+        fs.unlinkSync(lock);
+        expect((await retry()).error).toBeUndefined();
+        expect((await retry()).status).toBe(409);
+        // Simulate a separate writer after the worker's Git binding retired.
+        if (mode === "moved head") expect((await exec("git", ["reset", "--keep", box.base], worktree)).code).toBe(0);
+        if (mode === "dirty") fs.appendFileSync(path.join(worktree, "change.txt"), "later edit\n");
+        if (mode === "offline") fs.renameSync(box.origin, path.join(box.root, "offline"));
+        await tickPipelines([], h.ports);
+        await tickPipelines([], h.ports);
+      }
+      const settled = read();
+      expect(h.spawnInputs).toHaveLength(1);
+      expect(settled.runs[0]!.attempts).toHaveLength(1);
+      expect(settled.runs[0]!.attempts[0]).toMatchObject({
+        n: 1, launchId: worker.launchId, verdict: { status: "pass" }, output: attempt.output,
+      });
+      expect(settled.runs[0]!.attempts[0]!.report).toEqual(attempt.report);
+      if (mode === "released" || mode === "staged handoff" || mode === "replacement" || mode === "no journal") {
+        expect(settled).toMatchObject({ state: "completed", lastPassedCommit: head, publishedCommit: head });
+        expect(await git(box.origin, "rev-parse", settled.delivery!.target.branch)).toBe(head);
+        expect(pushes).toBe(1);
+        expect(await git(worktree, "diff", "--cached", "--name-only")).toBe("");
+      } else {
+        expect(settled).toMatchObject({ state: "needs_decision", lastPassedCommit: box.base });
+        if (mode === "moved head") expect(settled.stateDetail).toContain("head");
+        if (mode === "dirty" || mode === "reset race") expect(settled.stateDetail).toContain("uncommitted");
+        if (mode === "offline") expect(settled.stateDetail).toContain("remote");
+        expect(pushes).toBe(0);
+      }
+    } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
+  }, 30_000);
 
 test("retry-stage settles a passed read-only stage after output discovery fails without relaunching it", async () => {
   const fixture = await realWorktreeLane("read-only settlement listing retry", [
@@ -693,9 +811,8 @@ test("override-stage swaps the stage role through the registry and resets unpinn
   const build = loadPipelines()[0]!.stages.find((stage) => stage.id === "build")!;
   expect(build.role).toEqual({ roleId: "architect" });
   expect(build.effectiveRole).toMatchObject({ roleId: "architect", engine: "claude", model: "fable", effort: "high", promptScaffold: "Architect guidance" });
-  /* Input fields stay consistent with the effectiveRole so the record persists. */
-  expect(build.engine).toBe("claude");
-  expect(build.model).toBe("fable");
+  /* Nobody named a runtime, so the stored stage states none: it follows the role table until it starts. */
+  expect([build.engine, build.model, build.effort]).toEqual([undefined, undefined, undefined]);
 
   /* An explicit runtime pin still wins over the role default. */
   const pinned = await patchPipeline(created.id, { action: "override-stage", stageId: "build", role: { roleId: "reviewer" }, effort: "low" }, ports);
@@ -721,7 +838,7 @@ test("override-stage rejects an unknown/disallowed role and an incompatible role
   const unknown = await patchPipeline(created.id, { action: "override-stage", stageId: "build", engine: "codex", model: "gpt-5.6-codex" }, ports);
   expect(unknown).toMatchObject({
     status: 400,
-    error: "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra",
+    error: "invalid codex model id \"gpt-5.6-codex\"; valid codex model ids: gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6-astra, gpt-6.1-sol, gpt-6-sol, gpt-6-luna, gpt-5.6-sol, gpt-5.6-terra, gpt-5.6-luna, gpt-6.1-terra",
   });
 });
 
@@ -908,7 +1025,7 @@ test("structural draft edits preserve intentional pass and fail edges (#353)", a
 test("closing an initial pending stage does not allocate a future attempt (#353)", async () => {
   const h = harness();
   const pipeline = await create(h.ports); // RUN_STAGES: plan → build
-  await tickPipelines([], h.ports); // provision → running, cursor plan pending, no attempts
+  await advanceProvisioningJob(pipeline, h.ports, { parked: () => {} });
   const before = loadPipelines()[0]!;
   expect(before.cursor).toMatchObject({ stageId: "plan", state: "pending" });
   expect(before.runs.every((run) => run.attempts.length === 0)).toBe(true);
@@ -926,7 +1043,7 @@ test("closing an initial pending stage does not allocate a future attempt (#353)
 test("closing after pre-reservation account admission settles the pending attempt", async () => {
   const h = harness();
   const pipeline = await create(h.ports);
-  await tickPipelines([], h.ports); // provision
+  await advanceProvisioningJob(pipeline, h.ports, { parked: () => {} });
   h.ports.spawnAgent = async () => { throw new AccountMutationBusyError(); };
   await tickPipelines([], h.ports); // admission refuses before onReserved
   const admissionDeferred = loadPipelines().find(item => item.id === pipeline.id)!;

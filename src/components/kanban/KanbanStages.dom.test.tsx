@@ -9,7 +9,7 @@ import type { FileEntry } from "@/lib/types";
 
 import { laneRouteKey } from "@/lib/attention/routeTypes";
 import { stageDigest, stageDigests } from "@/lib/pipelines/stageDigest";
-import { translate } from "@/lib/i18n";
+import { setLocale, translate } from "@/lib/i18n";
 
 import type { PipelinePorts, PipelineWriteResult } from "./pipelinePorts";
 import type { TaskMutationPorts } from "./useTaskMutations";
@@ -1280,41 +1280,73 @@ test.each(["running", "passed", "failed", "needs_decision"] as const)("desktop s
   expect(reader!.closest('[data-stages-sheet]')).toBeNull();
 });
 
-test("a cloud stage's pane opens its stored cloud task through the conversation control's place, a local stage keeps its button", async () => {
-  const taskUrl = "https://example.com/cloud/tasks/task_abc123";
-  const cloudOf = (cloud: Record<string, unknown>) => {
-    const p = searchPipeline();
-    const run = p.runs.find((entry) => entry.stageId === "verify")!;
-    run.attempts = [{ ...run.attempts.at(-1)!, n: 1, conversationId: null, agentPath: null, definition: { runtime: "codex-cloud" }, cloud } as unknown as typeof run.attempts[number]];
-    return p;
-  };
-  const cleanup = () => {
-    for (const root of roots.splice(0)) flushSync(() => root.unmount());
-    document.body.replaceChildren();
-    localStorage.clear();
-  };
-  const openPane = async (p: Pipeline) => {
-    const { host } = mount(p);
+/** The provider's read, scripted: which attempts were asked for, kept beside the board's other requests. */
+function cloudReads(): { asked: string[]; restore: () => void } {
+  const asked: string[] = [], kept = globalThis.fetch;
+  globalThis.fetch = (async (target: string | URL | Request, init?: RequestInit) => {
+    const url = String(target instanceof Request ? target.url : target);
+    if (!url.includes("/transcript?")) return kept(target, init);
+    asked.push(new URL(url, "http://localhost").searchParams.get("attempt")!);
+    return Response.json({ steps: [], before: null, live: false });
+  }) as typeof fetch;
+  return { asked, restore: () => { globalThis.fetch = kept; } };
+}
+const cloudStagePipeline = (runtime: string, attempts: Record<string, unknown>[]) => {
+  const p = searchPipeline();
+  const run = p.runs.find((entry) => entry.stageId === "verify")!;
+  run.attempts = attempts.map((over, index) => ({ ...run.attempts.at(-1)!, n: index + 1, conversationId: null, agentPath: null, definition: { runtime }, ...over })) as unknown as typeof run.attempts;
+  return p;
+};
+const openVerifyPane = async (p: Pipeline) => {
+  const { host } = mount(p);
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  return { host, verify: () => pane(host, "verify")! };
+};
+const cloudPath = (n: number) => `cloud:p-search:verify:${n}`;
+const held = { phase: "polling", taskId: "cse_1", taskUrl: "https://claude.ai/code/session_1", thread: { threadId: "cse_1", turnId: "t" } };
+
+for (const lang of ["en", "uk"] as const) test.each([
+  ["a running Claude stage", "claude-cloud", "running", held, true],
+  ["a finished Codex stage", "codex-cloud", "passed", { ...held, taskUrl: null }, true],
+  ["a failed Claude stage", "claude-cloud", "failed", held, true],
+  // A task with a page and no session opens too: the page stays reachable from its menu.
+  ["a Codex stage with no session", "codex-cloud", "failed", { ...held, thread: undefined }, true],
+  ["a task still being submitted", "codex-cloud", "running", { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true }, false],
+  ["a stage of this machine", "local", "failed", undefined, false],
+] as const)(`a pane holds the conversation of a cloud stage itself, under the local stage's control: %s (${lang})`, async (_name, runtime, state, cloud, opens) => {
+  setLocale(lang);
+  const reads = cloudReads();
+  try {
+    const { verify } = await openVerifyPane(cloudStagePipeline(runtime, [{ state, cloud }]));
     await tick();
-    click(card(host).querySelector("[data-open-stages]"));
+    expect(readerIn(verify())).toBe(opens ? cloudPath(1) : null);
+    expect(verify().querySelector('[data-open-conversation="verify"]')?.textContent ?? null).toBe(opens ? translate(lang, "pipelineStage.openAgent") : null);
+    // The provider's page is in the conversation's menu; the pane has no control of its own for it.
+    expect(verify().querySelector("a[href^='https://claude.ai/code/']")).toBeNull();
+    if (opens) expect(verify().querySelector("[data-cloud-label]")!.textContent).toBe(translate(lang, "kanban.identity.inCloud"));
+    if (opens) expect(verify().querySelector("textarea")).toBeNull();
+  } finally { reads.restore(); setLocale("en"); }
+});
+
+test("each attempt the pane shows is its own conversation, read by its own number, and a local one keeps its transcript", async () => {
+  const own = (n: number) => ({ state: n === 3 ? "passed" : "failed", cloud: { phase: "completed", taskId: `cse_${n}`, taskUrl: `https://claude.ai/code/session_${n}`, thread: { threadId: `cse_${n}`, turnId: "t" } } });
+  const p = cloudStagePipeline("claude-cloud", [own(1), own(2), { state: "passed", conversationId: idOf(verify1), agentPath: verify1.path, definition: { runtime: "local" }, cloud: undefined }]);
+  const reads = cloudReads();
+  try {
+    const { verify } = await openVerifyPane(p);
+    for (const n of [1, 2, 1]) {
+      click(verify().querySelector(`[data-attempt="${n}"]`));
+      await tick();
+      expect(readerIn(verify())).toBe(cloudPath(n));
+      expect(reads.asked.at(-1)).toBe(String(n));
+    }
+    click(verify().querySelector('[data-attempt="3"]'));
     await tick();
-    return pane(host, "verify")!;
-  };
-  const withUrl = await openPane(cloudOf({ phase: "completed", taskId: "task_abc123", taskUrl }));
-  const link = withUrl.querySelector<HTMLAnchorElement>('[data-open-cloud="verify"]');
-  expect(link?.getAttribute("href")).toBe(taskUrl);
-  expect(link?.getAttribute("target")).toBe("_blank");
-  expect(link?.getAttribute("rel")).toBe("noopener noreferrer");
-  expect(link?.textContent).toBe("Open cloud task");
-  expect(withUrl.querySelector('[data-open-conversation="verify"]')).toBeNull();
-  cleanup();
-  const without = await openPane(cloudOf({ phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true }));
-  expect(without.querySelector("[data-open-cloud]")).toBeNull();
-  expect(without.querySelector("[data-open-conversation]")).toBeNull();
-  cleanup();
-  const local = await openPane(searchPipeline());
-  expect(local.querySelector('[data-open-conversation="verify"]')?.textContent).toBe("Open agent");
-  expect(local.querySelector("[data-open-cloud]")).toBeNull();
+    expect(readerIn(verify())).toBe(idOf(verify1));
+    expect(verify().querySelector("[data-cloud-label]")).toBeNull();
+  } finally { reads.restore(); }
 });
 
 test("stage memory follows the displayed attempt and stays absent for legacy attempts", async () => {
@@ -1705,7 +1737,7 @@ test("the stage a lane stopped on shows what it stopped on in its pane, and its 
   expect(stop).toBeTruthy();
   expect(stop!.textContent).toContain("the alias swaps before the new index answers");
   /* The head's line names the stop, not the stage chips' state. */
-  expect(sheet(host)!.querySelector("header .gs-waits-words")?.textContent).toContain("Needs your answer");
+  expect(sheet(host)!.querySelector("header .gs-waits-words")?.textContent).toContain("Lane on hold");
   click(pane(host, "verify")!.querySelector("[data-pane-menu]"));
   expect(menuItem(host, "Retry this stage")?.getAttribute("aria-disabled")).toBeNull();
   expect(menuItem(host, "Skip this stage")?.getAttribute("aria-disabled")).toBeNull();
@@ -1808,6 +1840,56 @@ test("a stage the lane stopped on after it passed says the stop's reason in its 
   /* One primary action, a visible Retry; skip stays in the ⋯. */
   const answers = [...pane(host, "fix")!.querySelectorAll<HTMLButtonElement>("[data-pane-answer]")];
   expect(answers.map((button) => [button.dataset.paneAnswer, button.textContent, button.disabled])).toEqual([["retry-stage", translate("en", "kanban.pipelineAct.label.retry-stage", { stage: "Fix" }), false]]);
+});
+
+/* #5088: a question the engine settled is answered in the stop's own form, with
+   the board's pipeline ports, and not in the stage conversation's composer. */
+test("a settled question is answered in its pane's form with the stage, attempt and revision the board read", async () => {
+  const question = { seq: 1, at: new Date(0).toISOString(), actor: { kind: "agent" }, verdict: { status: "needs_decision", findings: [] }, summary: "Keep the header row in the CSV?", provenance: { state: "complete", outputs: [] }, calls: 1 };
+  const record = shapeLane([stage("design", "architect", "build"), stage("build", "builder", null)],
+    { design: [attempt(1, "passed", implement1, 3000)], build: [attempt(1, "needs_decision", implement2, 600, { report: question, completedAt: iso(300), verdict: { status: "needs_decision", findings: [] } })] }, "needs_decision", "build");
+  const { host, route } = mount(record, { files: [implement1, implement2] });
+  await tick();
+  /* The open card asks it too, with the question in words. */
+  const onCard = card(host).querySelector<HTMLElement>("[data-lane-question]");
+  expect(onCard?.querySelector("[data-lane-question-text]")?.textContent).toBe("Keep the header row in the CSV?");
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  const view = pane(host, "build")!;
+  const form = view.querySelector<HTMLElement>("[data-pane-stop] [data-lane-question]")!;
+  expect(form.getAttribute("data-lane-question-read")).toBe("ready");
+  /* One status line states the stop, then the question once, in the form; the
+     hint that sent the answer to the composer is gone. */
+  const asked = view.querySelectorAll("[data-stage-question]");
+  expect([...asked].map((element) => [element.textContent, form.contains(element)])).toEqual([["Keep the header row in the CSV?", true]]);
+  expect(view.querySelectorAll("[data-pane-stop] .stage-report, [data-pane-stop] [data-lane-stop]")).toHaveLength(0);
+  const status = form.querySelector("[data-lane-question-status]")!;
+  expect(status.compareDocumentPosition(asked[0]!) & dom.Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(view.querySelector("[data-answer-hint]")).toBeNull();
+  expect(view.querySelectorAll("[data-pane-answer]")).toHaveLength(0);
+  type(form.querySelector<HTMLTextAreaElement>("[data-lane-question-field]")!, "Keep it.");
+  click(form.querySelector("[data-lane-question-send]"));
+  await tick(20);
+  expect(route.patches).toHaveLength(1);
+  const body = route.patches[0]!.body as PatchPipelineRequest & { clientRequestId: string };
+  expect(route.patches[0]!.id).toBe(record.id);
+  expect({ ...body, clientRequestId: body.clientRequestId.startsWith("board-answer-") }).toEqual({
+    action: "resolve-decision", clientRequestId: true, answer: "Keep it.", expectedStageId: "build", expectedAttempt: 1, expectedRevision: REVISION,
+  });
+});
+
+test("a question carried only in the stage's output is answered in the form, with no retry beside it", async () => {
+  const record = shapeLane([stage("design", "architect", "build"), stage("build", "builder", null)],
+    { design: [attempt(1, "passed", implement1, 3000)], build: [attempt(1, "needs_decision", implement2, 600, { output: "Keep the header row in the CSV?", completedAt: iso(300), verdict: { status: "needs_decision", findings: [] } })] }, "needs_decision", "build");
+  const { host } = mount(record, { files: [implement1, implement2] });
+  await tick();
+  click(card(host).querySelector("[data-open-stages]"));
+  await tick();
+  const view = pane(host, "build")!;
+  expect(view.querySelector("[data-pane-stop] [data-lane-question] [data-lane-question-text]")?.textContent).toBe("Keep the header row in the CSV?");
+  /* Retry would run the stage again without the answer. */
+  expect(view.querySelectorAll("[data-pane-answer]")).toHaveLength(0);
+  expect(view.querySelector("[data-answer-hint]")).toBeNull();
 });
 
 test("a stage that asked a question points to the composer under its conversation and offers no retry button", async () => {

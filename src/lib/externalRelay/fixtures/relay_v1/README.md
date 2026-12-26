@@ -1,5 +1,18 @@
 X1 service fixtures copied byte for byte at revision `a0d9245bcac2c2246f29f180f8bd21aa825d478c`. All identities are synthetic placeholders.
 
+The private-task tests validate relay traffic against `dm-task-schemas.json`.
+It contains the unchanged `RequestChat`, `RelayButtonChoice`, `ClaimRequest`
+and `AnswerV2` definitions, plus the `Claimed` and `CompletionV2` envelopes
+and their referenced definitions from `apps/backend/api/schemas/relay_v1.json`
+at Celestia revision `48a47c7c`.
+
+The owner chat tests (relay slices C5 clone private chats, C6 Business
+replies with files, C7 chat memory) validate relay traffic against
+`owner-chat-schemas.json`. It holds the unchanged `OwnerBusiness*`,
+`OwnerClonePrivate*`, `OwnerChatMemory*`, `OwnerHistoryPage` and `Error`
+definitions with every definition they reference, copied from
+`apps/backend/api/schemas/relay_v1.json` at Celestia revision `1183d4dc`.
+
 ```text
 sha256 bytes file
 2fdc03a4de10fbdc2df73322fc8e11fa4b240acb680962a70b2fce30b44c2a7d 10825 claimed_tools_member.json

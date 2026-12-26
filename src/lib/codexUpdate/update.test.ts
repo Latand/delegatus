@@ -2,14 +2,17 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { hasPendingCodexUpdate, updateCodex, CHECK_INTERVAL_MS, newer, type UpdateNotice, type UpdatePorts } from "./update";
-import { installedTarget, updateDirectory, waitForCodexProcess, withCliSwitch, withCodexCliLaunch } from "./installation";
+import { CodexFirstInstallRefused, hasPendingCodexUpdate, installCodexFirst, updateCodex, CHECK_INTERVAL_MS, newer, type UpdateNotice, type UpdatePorts } from "./update";
+import { codexFirstInstallBinary, installedTarget, updateDirectory, waitForCodexProcess, withCliSwitch, withCodexCliLaunch } from "./installation";
 import { codexProcessesPresent, runUpdateCommand } from "./production";
 import { isTerminalHighSignalEvent } from "@/lib/lifecycle/vocabulary";
 import { runHeadlessCodexOnce } from "@/lib/agent/headless";
+import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
 import { headlessFixtureTransport, setHeadlessSpawnForTests } from "@/lib/runtime/agentSignalSandbox";
 import { spawn } from "node:child_process";
 import { procBackend } from "@/lib/proc";
+import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "@/lib/processIdentity";
+import { signalFixtureIdentity } from "@/lib/testing/fixtureProcess";
 import { createCodexUpdateTicker } from "./scheduler";
 
 const roots: string[] = [];
@@ -414,6 +417,11 @@ describe("Codex CLI automatic updates", () => {
     const work = fixture(), started = path.join(work.root, "started"), release = path.join(work.root, "release");
     fs.writeFileSync(work.old, `#!${process.execPath}\nconst fs=require('node:fs');const a=process.argv;fs.writeFileSync(${JSON.stringify(started)},'started');while(!fs.existsSync(${JSON.stringify(release)}))Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,10);fs.writeFileSync(a[a.indexOf('--output-last-message')+1],'ready');\n`, { mode: 0o700 });
     const previousTransport = headlessFixtureTransport(); setHeadlessSpawnForTests(spawn);
+    // This case grades switch admission. The fixture binary does not speak the
+    // app-server protocol, so the publication shell-policy read gets an empty
+    // policy here, as in the headless launch tests; otherwise that read would run
+    // the fixture itself before admission and touch the "started" marker.
+    const restorePolicyReader = setCodexShellPolicyReaderForTest(() => ({}));
     const launch = () => runHeadlessCodexOnce({ key: `headless-${path.basename(work.root)}`, cwd: path.join(work.root, "cwd"), prompt: "fixture", model: null, effort: null, account: null,
       artifactDir: path.join(work.root, "artifacts"), timeoutMs: 10_000, sandbox: "read-only", runtime: { command: work.binary } });
     let running!: Promise<Awaited<ReturnType<typeof launch>>>;
@@ -436,7 +444,8 @@ describe("Codex CLI automatic updates", () => {
       expect(installedTarget(work.binary)).toBe(work.candidate);
     } finally {
       fs.writeFileSync(release, "go"); setHeadlessSpawnForTests(previousTransport);
-      if (running) await running;
+      if (running) await running.catch(() => undefined);
+      restorePolicyReader();
     }
   });
   test("daily budget and pending candidate survive real process replacement", async () => {
@@ -477,18 +486,25 @@ test("a monitor wrapper is visible through its live Codex descendant", async () 
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "codex-monitor-test-")); roots.push(root);
   const engine = path.join(root, "codex"), monitor = path.join(root, "monitor.js"), pidFile = path.join(root, "engine.pid");
   let enginePid: number | undefined;
+  let engineIdentity: ProcessIdentity | undefined;
   fs.writeFileSync(engine, `#!${process.execPath}\nsetInterval(()=>{},1000);\n`, { mode: 0o700 });
   fs.writeFileSync(monitor, `const {spawn}=require('node:child_process'),fs=require('node:fs');const child=spawn(process.argv[2],[],{stdio:'ignore'});child.unref();fs.writeFileSync(${JSON.stringify(pidFile)},String(child.pid));setInterval(()=>{},1000);`);
   const wrapper = spawn(process.execPath, [monitor, engine], { detached: true, stdio: "ignore" });
+  // The wrapper leads its own group; that group is signalled only while the recorded leader is alive.
+  const wrapperIdentity = captureProcessIdentity(wrapper.pid!);
   try {
     const deadline = Date.now() + 5_000;
     while (!fs.existsSync(pidFile) && Date.now() < deadline) await Bun.sleep(5);
     expect(fs.existsSync(pidFile)).toBeTrue();
     await waitForCodexProcess(wrapper, 1_000);
     enginePid = Number(fs.readFileSync(pidFile, "utf8"));
+    engineIdentity = captureProcessIdentity(enginePid);
     expect(procBackend.pidAlive(enginePid) && !procBackend.processExited(enginePid)).toBeTrue();
   } finally {
-    try { process.kill(-wrapper.pid!, "SIGKILL"); } catch { /* the owned process group already exited */ }
+    if (processIdentityStatus(wrapperIdentity) === "alive") {
+      try { process.kill(-wrapperIdentity.pid, "SIGKILL"); } catch { /* the owned process group already exited */ }
+    }
+    if (engineIdentity) signalFixtureIdentity(engineIdentity, "SIGKILL");
     const deadline = Date.now() + 5_000;
     while ((procBackend.pidAlive(wrapper.pid!) && !procBackend.processExited(wrapper.pid!)
       || enginePid !== undefined && procBackend.pidAlive(enginePid) && !procBackend.processExited(enginePid)) && Date.now() < deadline) await Bun.sleep(10);
@@ -500,4 +516,98 @@ test("the bounded command runner handles success and refusal without inherited c
   expect(await runUpdateCommand(process.execPath, ["-e", "process.stdout.write('ok')"], { NODE_ENV: "test" }, 5000)).toBe("ok");
   await expect(runUpdateCommand(process.execPath, ["-e", "process.exit(23)"], { NODE_ENV: "test" }, 5000)).rejects.toThrow("exit 23");
   await expect(runUpdateCommand("/fixture/missing-command", [], { NODE_ENV: "test" }, 5000)).rejects.toThrow("could not start");
+});
+
+describe("Codex CLI first install", () => {
+  /* A machine with no codex command: the home is empty, and the updater's ports fetch into the folder they are given. */
+  function firstFixture() {
+    const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "codex-first-install-"))); roots.push(home);
+    const binary = codexFirstInstallBinary(home), calls: string[] = [], stages: string[] = [];
+    let now = 0;
+    const versions = path.join(updateDirectory(binary), "versions");
+    const ports: UpdatePorts = {
+      now: () => now, current: () => true, compatibilityKey: () => "fixture-v1",
+      latest: async () => { calls.push("latest"); return "0.164.0"; },
+      version: async file => JSON.parse(fs.readFileSync(path.join(path.dirname(fs.realpathSync(file)), "../package.json"), "utf8")).version,
+      install: async (version, directory) => { calls.push(`install ${version}`); return packageAt(path.join(directory, `${version}-attempt${calls.length}`), version); },
+      probe: async version => { calls.push(`probe ${version}`); },
+      idle: async () => true,
+      report: async () => {},
+      prune: async keep => {
+        calls.push(`prune ${keep.length}`);
+        for (const name of fs.existsSync(versions) ? fs.readdirSync(versions) : []) if (!keep.some(target => target.startsWith(`${path.join(versions, name)}${path.sep}`))) fs.rmSync(path.join(versions, name), { recursive: true, force: true });
+      },
+    };
+    return { home, binary, versions, ports, calls, stages, onStage: (stage: string) => { stages.push(stage); }, setNow: (value: number) => { now = value; } };
+  }
+
+  test("installs the reviewed version, links the command in a searched folder, and the updater takes over from it", async () => {
+    const work = firstFixture();
+    expect(work.binary).toBe(path.join(work.home, ".local/bin/codex"));
+    await installCodexFirst(work.binary, "0.163.0", work.ports, work.onStage);
+    expect(work.stages).toEqual(["fetch", "probe", "link"]);
+    expect(work.calls).toEqual(["prune 0", "install 0.163.0", "probe 0.163.0"]);
+    const first = installedTarget(work.binary);
+    expect(first.startsWith(`${work.versions}${path.sep}0.163.0-`)).toBeTrue();
+    expect(fs.readlinkSync(work.binary)).toBe(first);
+    /* The updater recognizes the result: its next check moves the same link to the newer release. */
+    work.calls.length = 0;
+    await updateCodex(work.binary, work.ports);
+    expect(work.calls).toEqual(["prune 1", "latest", "install 0.164.0", "probe 0.164.0"]);
+    expect(installedTarget(work.binary)).not.toBe(first);
+    expect(await work.ports.version(work.binary)).toBe("0.164.0");
+  });
+
+  test.each([
+    ["a refused compatibility probe", (ports: UpdatePorts) => { ports.probe = async () => { throw new Error("probe failed"); }; }, "probe failed"],
+    ["a package of another version", (ports: UpdatePorts) => { ports.version = async () => "0.162.1"; }, "version mismatch"],
+    ["a failed package install", (ports: UpdatePorts) => { ports.install = async () => { throw new Error("command exit 23"); }; }, "command exit 23"],
+  ] as Array<[string, (ports: UpdatePorts) => void, string]>)("%s leaves no command and no package behind", async (_name, breakIt, message) => {
+    const work = firstFixture();
+    breakIt(work.ports);
+    await expect(installCodexFirst(work.binary, "0.163.0", work.ports, work.onStage)).rejects.toThrow(message);
+    expect(fs.existsSync(work.binary)).toBeFalse();
+    expect(work.calls.at(-1)).toBe("prune 0");
+    expect(fs.existsSync(work.versions) ? fs.readdirSync(work.versions) : []).toEqual([]);
+    expect(work.stages).not.toContain("link");
+    /* The failure spent nothing: the next press installs. */
+    const retry = firstFixture();
+    await installCodexFirst(retry.binary, "0.163.0", retry.ports);
+    expect(await retry.ports.version(retry.binary)).toBe("0.163.0");
+  });
+
+  test("a command already at the location is never replaced, whoever put it there", async () => {
+    for (const occupy of [
+      (binary: string) => fs.writeFileSync(binary, "another install", { mode: 0o755 }),
+      (binary: string) => fs.symlinkSync(packageAt(path.join(path.dirname(binary), "..", "elsewhere"), "0.150.0"), binary),
+      /* A dangling link the updater never made stays too. */
+      (binary: string) => fs.symlinkSync(path.join(path.dirname(binary), "gone"), binary),
+    ]) {
+      const work = firstFixture();
+      fs.mkdirSync(path.dirname(work.binary), { recursive: true });
+      occupy(work.binary);
+      const before = fs.lstatSync(work.binary).isSymbolicLink() ? fs.readlinkSync(work.binary) : fs.readFileSync(work.binary, "utf8");
+      await expect(installCodexFirst(work.binary, "0.163.0", work.ports)).rejects.toBeInstanceOf(CodexFirstInstallRefused);
+      expect(fs.lstatSync(work.binary).isSymbolicLink() ? fs.readlinkSync(work.binary) : fs.readFileSync(work.binary, "utf8")).toBe(before);
+      expect(work.calls).toEqual([]);
+    }
+  });
+
+  test("a link into the updater's own versions folder whose package is gone is replaced", async () => {
+    const work = firstFixture();
+    fs.mkdirSync(work.versions, { recursive: true });
+    fs.symlinkSync(path.join(work.versions, "0.150.0-removed/node_modules/@openai/codex/bin/codex.js"), work.binary);
+    await installCodexFirst(work.binary, "0.163.0", work.ports);
+    expect(await work.ports.version(work.binary)).toBe("0.163.0");
+  });
+
+  test("an install location or a version that is not what the updater manages is refused before anything is fetched", async () => {
+    const work = firstFixture();
+    await expect(installCodexFirst(path.join(work.home, ".local/bin/codex-next"), "0.163.0", work.ports)).rejects.toBeInstanceOf(CodexFirstInstallRefused);
+    await expect(installCodexFirst("codex", "0.163.0", work.ports)).rejects.toBeInstanceOf(CodexFirstInstallRefused);
+    await expect(installCodexFirst(work.binary, "latest", work.ports)).rejects.toThrow("invalid CLI version");
+    await expect(installCodexFirst(work.binary, "0.163.0 --registry=https://example.invalid", work.ports)).rejects.toThrow("invalid CLI version");
+    expect(work.calls).toEqual([]);
+    expect(fs.existsSync(path.join(work.home, ".local"))).toBeFalse();
+  });
 });

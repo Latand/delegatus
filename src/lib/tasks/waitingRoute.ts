@@ -179,10 +179,9 @@ export function waitingRoute(task: WaitingTask, input: ReturnType<typeof waiting
   const ref = hold?.kind === "task" || hold?.kind === "external" ? hold.ref : undefined;
   const dependency = ref && ref !== task.id ? input.tasksById.get(ref) : undefined;
   const dependencyLane = ref && !dependency ? input.lanesById.get(ref) : undefined;
-  // A stored entity id whose record vanished is different from free-form
-  // dependency text that never identified a record.
+  // Only a missing full task UUID counts as gone. A prefix may still name an open task.
   const gone = hold?.kind === "task" && ref && ref !== task.id && !dependency && !dependencyLane
-    && /^(?:[a-f0-9]{8}|[a-f0-9]{16}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(ref);
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(ref);
   const pr = hold?.kind === "pr" && hold.ref ? input.pullRequestState?.(task.id, hold.ref) : undefined;
   if (until <= now || dependency?.status === "done" || dependencyLane && !laneOpen(dependencyLane) || gone
     || pr === "merged" || pr === "closed") return cleared();

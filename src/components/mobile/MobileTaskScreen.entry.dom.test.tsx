@@ -14,8 +14,7 @@ import type { FileEntry } from "@/lib/types";
  * Every phone door into a task opens the task screen (#2072 slice 5,
  * docs/design/phone-kanban.md §3.5, §3.7), mounted through the real dashboard:
  *
- *   - a card in the columns, and a card pinned because its pipeline waits on
- *     the operator;
+ *   - a card in the columns, and a card whose pipeline parked on a decision;
  *   - the ⋯ › Tasks list, which is still there after ‹ from the task;
  *   - a pipeline screen's linked tasks;
  *   - a task link a conversation carries (`llv:mcp-navigate`).
@@ -189,15 +188,15 @@ afterEach(async () => {
   await settle();
 });
 
-function mount(): HTMLElement {
+function mount(options: { tasks?: BoardTask[]; onOpenTaskLink?: (id: string) => boolean } = {}): HTMLElement {
   const container = dom.document.createElement("div");
   dom.document.body.appendChild(container);
   const root = createRoot(container as unknown as Element);
   flushSync(() => root.render(
     <ProjectDashboard
-      files={[stageFile, agentFile, otherFile]} flows={[]} pipelines={[parked]} workflows={[]} tasks={tasks}
+      files={[stageFile, agentFile, otherFile]} flows={[]} pipelines={[parked]} workflows={[]} tasks={options.tasks ?? tasks}
       project={PROJECT} loaded openNonce={0} archived={false} catalogKnown catalogConversationCount={3}
-      projectCwd="/repo" onArchive={() => {}} onUnarchive={() => {}} mobileShell={host}
+      projectCwd="/repo" onArchive={() => {}} onUnarchive={() => {}} mobileShell={host} onOpenTaskLink={options.onOpenTaskLink}
     />,
   ));
   roots.push(root);
@@ -214,8 +213,8 @@ const noOldEditor = (root: HTMLElement) => {
   expect(q(root, 'input[type="checkbox"]')).toBeNull();
   expect(root.textContent ?? "").not.toContain(".jsonl");
 };
-async function board(): Promise<HTMLElement> {
-  const root = mount();
+async function board(options?: Parameters<typeof mount>[0]): Promise<HTMLElement> {
+  const root = mount(options);
   expect(await waitFor(() => q(root, '[data-phone-card="task:t-data"]') !== null)).toBe(true);
   return root;
 }
@@ -226,10 +225,11 @@ async function back(root: HTMLElement): Promise<void> {
 
 test("a column card opens the task screen, and a card pinned by its pipeline's decision does too; ‹ returns to the board", async () => {
   const root = await board();
-  /* The decision pins t-data first in Assigned, with the warning edge. */
-  const pinned = q(root, '[data-phone-card="task:t-data"]')!;
-  expect(pinned.getAttribute("data-needs")).toBe("1");
-  click(pinned);
+  /* The parked lane is its seat's: t-data stands in Assigned without a need,
+     so nothing pins it any more; the test keeps its name so its history stays one record. */
+  const parked = q(root, '[data-phone-card="task:t-data"]')!;
+  expect(parked.getAttribute("data-needs")).toBeNull();
+  click(parked);
   expect(await waitFor(() => onTask(root, "t-data"))).toBe(true);
   expect(top()).toEqual({ kind: "task", id: "t-data" });
   noOldEditor(root);
@@ -276,6 +276,62 @@ test("a task link a conversation carries opens the task screen", async () => {
   flushSync(() => { dom.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id: "t-systemd" } })); });
   expect(await waitFor(() => onTask(root, "t-systemd"))).toBe(true);
   noOldEditor(root);
+});
+
+test("a task link opens the task by the id exactly as it carries it; an id the catalog lacks goes to the record reader before its trimmed form is looked up", async () => {
+  /* Two tasks an older writer minted: one id is the other with spaces around it. */
+  const asked: string[] = [];
+  /* Whether the reader takes the link: it does under a board summary, which
+     leaves tasks out, and does not under a complete catalog. */
+  let summary = false;
+  const legacy = [...tasks, task("t-legacy", "inbox", "The task with the plain id", []), task(" t-legacy ", "inbox", "The task with the padded id", [])];
+  const root = await board({ tasks: legacy, onOpenTaskLink: (id) => { asked.push(id); return summary; } });
+  const link = (id: string) => flushSync(() => { dom.dispatchEvent(new dom.CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); });
+  link(" t-legacy ");
+  expect(await waitFor(() => top().kind === "task")).toBe(true);
+  expect(top()).toEqual({ kind: "task", id: " t-legacy " });
+  expect(root.textContent).toContain("The task with the padded id");
+  await back(root);
+  expect(await waitFor(() => top().kind === "board")).toBe(true);
+  /* Both ids are carried, so neither link asked for a record. */
+  link("t-legacy");
+  expect(await waitFor(() => top().kind === "task")).toBe(true);
+  expect(top()).toEqual({ kind: "task", id: "t-legacy" });
+  expect(root.textContent).toContain("The task with the plain id");
+  await back(root);
+  expect(await waitFor(() => top().kind === "board")).toBe(true);
+  expect(asked).toEqual([]);
+
+  /* A complete catalog leaves nothing to read: a padded link to a plain id
+     still opens it, as it always did, once the reader declined the exact id. */
+  link(" t-systemd ");
+  expect(await waitFor(() => onTask(root, "t-systemd"))).toBe(true);
+  await back(root);
+  expect(await waitFor(() => top().kind === "board")).toBe(true);
+  expect(asked).toEqual([" t-systemd "]);
+
+  /* A summary may have left the padded task out. The reader takes the exact
+     id, and the carried task with the trimmed id is not opened in its place. */
+  summary = true;
+  link(" t-systemd ");
+  await settle();
+  expect(asked).toEqual([" t-systemd ", " t-systemd "]);
+  expect(top()).toEqual({ kind: "board" });
+
+  /* The board summary left this one out, or it is gone: only its record can tell. */
+  link(" t-older ");
+  await settle();
+  expect(asked).toEqual([" t-systemd ", " t-systemd ", " t-older "]);
+  expect(top()).toEqual({ kind: "board" });
+  /* A complete catalog that lacks the id and its trimmed form opens nothing. */
+  summary = false;
+  link(" t-older ");
+  await settle();
+  expect(asked).toEqual([" t-systemd ", " t-systemd ", " t-older ", " t-older "]);
+  expect(top()).toEqual({ kind: "board" });
+  /* An empty id names nothing. */
+  link("   ");
+  expect(asked).toHaveLength(4);
 });
 
 test("from the task: the Stages line opens the pipeline screen, Open conversation and an agent row open their conversations full screen, and ‹ returns to the task", async () => {

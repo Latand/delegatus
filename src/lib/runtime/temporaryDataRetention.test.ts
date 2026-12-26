@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { plantKeepMarker, removeKeepMarkers } from "./keepMarker.testSupport";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
@@ -6,13 +7,15 @@ import os from "node:os";
 import path from "node:path";
 import { attemptTempJournalPath } from "@/lib/tempSweep";
 import { statePath } from "@/lib/configDir";
-import { cleanerJournal, cleanerJournalFile, createCleanerJournal, diskCleanerReportsFile } from "@/lib/cleaner/diskJournal";
+import { appendCleanerErrors, cleanerJournal, cleanerJournalFile, createCleanerJournal, diskCleanerReportsFile } from "@/lib/cleaner/diskJournal";
 import { diskCleanerSignals, recordDiskCleanerReport } from "@/lib/cleaner/diskReport";
 import { openTaskReferencesEvidence } from "@/lib/cleaner/evidenceReferences";
 import { seatTickSignalVersion } from "@/lib/monitor/seatTick";
 import { createTask } from "@/lib/tasks/commands";
 import { saveTasks } from "@/lib/tasks/store";
 import { TemporaryDataStore, type TemporaryDataCandidate } from "./temporaryDataStore";
+import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
+import { withAttemptTempDeadline, sweepMonotonicNow } from "./attemptTempDeadline";
 import { sweepTemporaryData, temporaryDataProtection, TEMPORARY_DATA_RETENTION_MS as WEEK, type TemporaryDataPorts } from "./temporaryDataRetention";
 
 const roots: string[] = [], stores: TemporaryDataStore[] = [];
@@ -34,6 +37,79 @@ function fixture(directory = true, cleaner = false) {
     authority: async () => ({ expiresAt: NOW - 1, reason: "young", revision: "one", current: () => true }), references: async () => true };
   return { root, store, row, ports };
 }
+
+test("unrelated state writes during every evidence check allow expired captures to retire", async () => {
+  const { root, row, store, ports } = fixture();
+  const prior = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  try {
+    saveTasks([], statePath("tasks.json"));
+    const writer = new Database(statePath("state.sqlite"));
+    try {
+      writer.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; CREATE TABLE heartbeat (beat INTEGER)");
+      // Drive a second connection on every read, including inside the final
+      // mutation check. A timer alone can miss that synchronous interval.
+      const remove = fs.promises.rm;
+      let refusal = "removal never dispatched";
+      const spy = spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+        if (String(target).includes(".delegatus-trash-")) {
+          try { writer.exec("INSERT INTO heartbeat VALUES (2)"); refusal = "write succeeded"; }
+          catch (error) { refusal = String(error); }
+          // The slot must already be free when native removal yields.
+          await Promise.resolve();
+          writer.exec("INSERT INTO heartbeat VALUES (1)");
+        }
+        return remove(target, options);
+      });
+      const result = await sweepTemporaryData(store, { ...ports, taskReferences: (...args) => {
+        writer.exec("INSERT INTO heartbeat VALUES (1)");
+        return openTaskReferencesEvidence(...args);
+      } }).finally(() => spy.mockRestore());
+      expect(result, JSON.stringify(result.kept)).toMatchObject({ removed: 1, errors: 0 });
+      expect(refusal).toMatch(/locked|busy/i);
+      expect(writer.query<{ writes: number }, []>("SELECT COUNT(*) AS writes FROM heartbeat").get()!.writes).toBeGreaterThan(4);
+      expect(fs.existsSync(row.directory)).toBeFalse();
+    } finally { writer.close(); }
+  } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
+});
+
+test("an unreadable state database keeps the capture intact", async () => {
+  const { root, row, store, ports } = fixture();
+  const prior = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = path.join(root, "state");
+  try {
+    fs.mkdirSync(statePath("state.sqlite"), { recursive: true });
+    const result = await sweepTemporaryData(store, { ...ports, taskReferences: openTaskReferencesEvidence });
+    expect(result.removed).toBe(0);
+    expect(fs.readFileSync(path.join(row.directory, "screen.png"), "utf8")).toBe("capture");
+  } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
+});
+
+test("an exhausted parent admits no evidence row and leaves the due page untouched", async () => {
+  const { row, store, ports } = fixture();
+  const result = await withAttemptTempDeadline(sweepMonotonicNow(), () => sweepTemporaryData(store, ports));
+  expect(result).toMatchObject({ checked: 0, deferred: 1, removed: 0, errors: 0 });
+  expect(store.due(NOW)[0]?.directory).toBe(row.directory);
+  expect(fs.existsSync(row.directory)).toBeTrue();
+});
+
+test("an interrupted reference check rotates just its row and resumes behind untouched evidence", async () => {
+  const { row, store, ports } = fixture();
+  const other = row.directory + "-second";
+  fs.cpSync(row.directory, other, { recursive: true });
+  const stat = fs.lstatSync(other);
+  store.register({ ...row, directory: other, identity: String(stat.dev) + ":" + stat.ino });
+  let paused = false;
+  const result = await withAttemptTempDeadline(sweepMonotonicNow() + 30000, () => sweepTemporaryData(store, {
+    ...ports, references: async () => { paused = true; throw new AttemptTempBudgetDeferred("tick deadline exhausted"); },
+  }), () => paused);
+  expect(result).toMatchObject({ checked: 1, deferred: 2, removed: 0, errors: 0 });
+  expect(store.due(NOW).map(r => r.directory)).toEqual([other]);
+  expect(fs.existsSync(row.directory)).toBeTrue();
+  expect(fs.existsSync(other)).toBeTrue();
+  const next = await sweepTemporaryData(store, { ...ports, mode: "dry-run" });
+  expect(next).toMatchObject({ checked: 1, wouldRemove: 1, removed: 0 });
+});
 
 test("Cleaner applies the seven-day tree-age guard to ownerless copies before and after quarantine", async () => {
   for (const age of [WEEK - 1, WEEK + 1]) {
@@ -149,7 +225,7 @@ test.each(["initial-path", "quarantined-url", "dispatch-url"] as const)("symlink
   }
 });
 
-test.each([true, false])("evidence replay settles the authorizing pass across two process exits (directory=%s)", async directory => {
+test.each([true, false])("evidence replay retries a failed report read across process exits (directory=%s)", async directory => {
   const f = fixture(directory, true), prior = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(f.root, "state");
   try {
@@ -160,24 +236,46 @@ test.each([true, false])("evidence replay settles the authorizing pass across tw
     const journal = attemptTempJournalPath(f.row.directory);
     const intent = JSON.parse(fs.readFileSync(cleanerJournalFile(owner), "utf8").trim());
     expect(JSON.parse(fs.readFileSync(journal, "utf8")).cleaner).toEqual({ passId: owner, proof: intent.proof, bytes: intent.bytes });
-    await recordDiskCleanerReport({ id: owner, project, episode: null, mode: "on", startedAt: 1, before: [],
-      finished: { at: 2, after: [], removed: { "attempt-temp": 0, release: 0, evidence: 0 }, kept: [], uncertain: 1, errors: 0, incomplete: true } });
+    const diagnostic = { number: 1, operation: "evidence retention", path: "fixture/other", reason: "fixture inspection failed" };
+    await appendCleanerErrors(owner, [diagnostic], NOW);
+    await recordDiskCleanerReport({ id: owner, project, episode: null, mode: "on", startedAt: 1, before: [], errors: 1,
+      finished: { at: 2, after: [], removed: { "attempt-temp": 0, release: 0, evidence: 0 }, kept: [], uncertain: 1, errors: 1,
+        missingErrorDetails: 0, journalHasErrorDetails: true, incomplete: true } });
     const original = (await diskCleanerSignals(project))[0]!;
+    const reference = `Журнал disk-cleaner/${owner}.ndjson`;
+    expect(original.label).toContain(reference);
+    const archiveBefore = fs.readFileSync(diskCleanerReportsFile(), "utf8");
+    const trash = trashOf(f);
+    const failed = JSON.parse(await runRecovery(f, "cleaner-report-emfile", NOW + 60001, successor));
+    expect(failed).toMatchObject({ checked: 1, removed: 0, errors: 1,
+      kept: { "Reconcile Cleaner report: Read pass journal: fixture report journal open failed: EMFILE": 1 } });
+    expect(fs.existsSync(journal)).toBeTrue();
+    expect(fs.existsSync(trash)).toBeFalse();
+    expect(fs.existsSync(f.row.directory)).toBeFalse();
+    expect(f.store.get(f.row.directory)).not.toBeNull();
+    expect(fs.readFileSync(diskCleanerReportsFile(), "utf8")).toBe(archiveBefore);
+    expect(await diskCleanerSignals(project)).toEqual([original]);
+    const audit = fs.readFileSync(cleanerJournalFile(owner), "utf8");
+    expect(audit.split("\n").filter(line => line.trim()).map(line => JSON.parse(line))).toEqual([
+      intent, { phase: "error", ...diagnostic, at: new Date(NOW).toISOString() },
+      { ...intent, phase: "removed", at: expect.any(String) },
+    ]);
     await diskCleanerSignals(project, [seatTickSignalVersion(original, seat)], seat);
 
-    expect(await runRecovery(f, "cleaner-recover-after-audit", NOW + 60001, successor)).toBe("removed\n");
+    expect(await runRecovery(f, "cleaner-recover-after-audit", NOW + 120002, successor)).toBe("removed\n");
     expect(fs.existsSync(journal)).toBeTrue();
-    expect(fs.existsSync(trashOf(f))).toBeFalse();
+    expect(fs.existsSync(trash)).toBeFalse();
     expect(fs.readFileSync(cleanerJournalFile(successor), "utf8")).toBe("");
-    const audit = fs.readFileSync(cleanerJournalFile(owner), "utf8");
+    expect(fs.readFileSync(cleanerJournalFile(owner), "utf8")).toBe(audit);
     const reports = fs.readFileSync(diskCleanerReportsFile(), "utf8");
-    expect(audit.trim().split("\n").map(line => JSON.parse(line))).toEqual([intent, { ...intent, phase: "removed", at: expect.any(String) }]);
-    expect(JSON.parse(reports)[0].finished).toMatchObject({ uncertain: 0, errors: 0, removed: { evidence: intent.bytes } });
+    expect(JSON.parse(reports)[0].finished).toMatchObject({ uncertain: 0, errors: 1, missingErrorDetails: 0,
+      removedCount: 1, removed: { evidence: intent.bytes } });
     const corrected = await diskCleanerSignals(project);
     expect(corrected).toHaveLength(1);
+    expect(corrected[0]!.label).toContain(reference);
     await diskCleanerSignals(project, [seatTickSignalVersion(corrected[0]!, seat)], seat);
 
-    expect(JSON.parse(await runRecovery(f, "recover", NOW + 120002))).toMatchObject({ checked: 1, errors: 0 });
+    expect(JSON.parse(await runRecovery(f, "recover", NOW + 180003))).toMatchObject({ checked: 1, errors: 0 });
     expect(fs.existsSync(journal)).toBeFalse();
     expect(f.store.get(f.row.directory)).toBeNull();
     expect(await diskCleanerSignals(project)).toEqual([]);

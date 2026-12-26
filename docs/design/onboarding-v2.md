@@ -1,7 +1,7 @@
 # Onboarding v2: a welcome, accounts with install and sign-in, roles from the accounts, the ChatGPT plan
 
 Status: design decided by the operator on 2026-11-25 (section 0.1), with a
-build plan in slices (section 12). Slices 1 and 2 (sections 12.2 and 12.3)
+build plan in slices (section 12). Slices 1 to 4 (sections 12.2 to 12.5)
 are built; nothing else here is in the product.
 
 In this tree since 2026-11-26: this document and
@@ -58,7 +58,7 @@ the same day, with eight variants and six questions in front of them.
 |---|---|
 | Welcome | **2**, welcome with what was found |
 | Accounts | **1**, rows (this settles Q7) |
-| Roles | **1**, summary by group |
+| Roles | **1**, summary by group; replaced by the compact table on 2026-12-01 (section 8.3) |
 | ChatGPT plan | **2**, the feature list with a switch per feature |
 
 Q1 to Q6 were all answered as recommended (section 9). One comment came with
@@ -243,8 +243,13 @@ The words "this computer" are true only in a browser on the computer that
 runs Delegatus. In a browser on another device the same sentences say "the
 computer running Delegatus": the welcome's list heading, the first line of
 what follows, and Antigravity's terminal instruction. A phone is always
-another device. The signal is the one the plan step's "browser on another
-device" state reads (section 6.3).
+another device. The signal is the page's own address: "this computer" holds
+when the page was reached at a loopback host on a screen that is not a phone
+(`useOnHost` in `src/components/onboarding/ProgramRowParts.tsx`). The plan
+step has no "browser on another device" state any more: since 2026-12-02 the
+ChatGPT plan route no longer reads Host, and a browser on another computer
+finishes the sign-in by pasting an address (`docs/design/sign-in-with-chatgpt.md`
+§8.4), so nothing on the server tells the welcome where the browser runs.
 "Agents" leaves the later list because Roles is now a numbered step; the same
 table stays in the menu under "Agent mapping". Telegram keeps its place before
 Orchestrator when a bot is connected.
@@ -492,9 +497,12 @@ in, and writes the adjustment when the person presses Continue.
 
 1. Its shipped engine is signed in: the row keeps its shipped runtime.
 2. Otherwise it moves to the first signed-in engine it may run on, in the
-   order Claude, Codex, Antigravity, with the model and effort that
+   order Claude, then Codex, with the model and effort that
    `equivalentConfig` (`src/lib/roles/equivalents.ts:136`) already defines for
-   that pair.
+   that pair. Antigravity (Gemini) is never a landing of the rule: a role runs
+   there only after the person confirms that row (2026-12-09, the operator's
+   rule after a builder row reached Gemini unasked). The confirmation names the
+   rows and Gemini, and the server refuses the write without it.
 3. A row locked to an engine that is missing stays where it is and says what
    it needs. The visual critic is locked to Claude
    (`src/lib/roles/locks.ts`); the orchestrator runs on Claude or Codex only.
@@ -506,7 +514,7 @@ What that gives:
 | Claude and Codex (with or without Antigravity) | every row on its shipped runtime |
 | Claude only | the 10 Codex rows move to their Claude equivalents |
 | Codex only | 8 Claude rows move to Codex; the visual critic stays on Claude and reads "needs Claude" |
-| Antigravity only | 17 rows move to Antigravity; the visual critic and the orchestrator stay and say what they need |
+| Antigravity only | nothing moves; every row whose engine is out stays and says what it needs |
 | Nothing | the shipped table, with one sentence saying nothing is signed in |
 
 Several accounts of one engine do not change the mapping: which account a role
@@ -547,7 +555,7 @@ statement about OpenAI are in
 | Route | What it needs | What it serves | Who pays |
 |---|---|---|---|
 | The Codex account's own ChatGPT sign-in | a Codex account signed in with ChatGPT | Codex agents; a whole Voice Delegatus call on the `codex` backend; recorded dictation on the `chatgpt` backend | the subscription, on every paid tier |
-| Sign in with ChatGPT (lane c71f4a65, PR #4416) | a browser on the computer that runs Delegatus; Delegatus's own grant | the text delegation turns of a call the owner starts on the API voice backend (`/v1/responses` only) | the subscription; on Plus it shares the five-hour limit with the person's other ChatGPT apps |
+| Sign in with ChatGPT (lane c71f4a65, PR #4416) | a browser on any computer (from another one, the person pastes the address of the page reached after sign-in); Delegatus's own grant, separate from the Codex accounts | the text delegation turns of a call the owner starts on the API voice backend (`/v1/responses` only) | the subscription; on Plus it shares the five-hour limit with the person's other ChatGPT apps |
 | A key of an API project linked to the plan's API credits | Pro or Business, at least seven days old; the subscriber claims the credits and creates the key | read aloud, Asks you, Memory in chats, Learned rules, live dictation, the audio of the API voice backend | the plan's monthly credits (Pro: 100, 200 or 500 dollars by tier) until they are spent, then the organization's own billing |
 | Any other OpenAI API key | a key pasted by the person | the same six uses | the person's API balance |
 
@@ -708,7 +716,7 @@ and tested by the slice that builds the step (section 12, slice 5).
 | Connected (slice 6) | the one-time line "You're using your ChatGPT plan" with "Got it", and "Manage usage" |
 | The plan's limit is reached (slice 6) | the limit in words and "Manage usage" as the filled button, as OpenAI's guidelines for this sign-in ask |
 | No ChatGPT subscription | the step is under "Later, any time"; the plan group waits and offers "Go to accounts"; the key block and its group work |
-| Browser on another device (slice 6) | "Open Delegatus in a browser on the computer that runs it to sign in with ChatGPT." The key field and every switch work from anywhere |
+| Browser on another device (slice 6) | Sign-in runs as on the host; after it, the person copies the address of the error page the tab shows and pastes it into the field the sign-in row offers (`docs/design/sign-in-with-chatgpt.md` §8.4). The key field and every switch work from anywhere |
 | The plan sign-in absent or off in this build | everything except item 3 of section 6.3; this is the step as slices 1 to 5 ship it |
 
 The step is skippable like every other: "Skip for now" is its footer button
@@ -828,6 +836,22 @@ whole table is nineteen rows and is already one press away, here and in the
 menu.
 
 **Chosen: 1.**
+
+**Replaced on 2026-12-01.** The operator saw variant 1 built and asked for a
+compact step in its place; a neutral paraphrase of the request: the screen
+where roles, engines and models are set is too big, the choice in the
+prototype was a mistake, make it compact. The step is now the table of
+variant 2 with the rows a newcomer needs first:
+
+3. **Compact table.** One dense row per role (name, engine, model, effort),
+   already fitted to the signed-in accounts and changed in the row. The six
+   roles a person meets first stand in the list: Builder, Reviewer, Verifier,
+   Architect, Visual critic, Orchestrator. One line under them, "More",
+   unfolds the other thirteen: the variants of a role and the rarely used
+   roles. On a phone a row is its name and runtime, one open at a time
+   (section 5).
+
+Section 12.5 has what was built.
 
 ### 8.4 ChatGPT plan
 
@@ -1178,8 +1202,9 @@ step to the list and touches none of the files that pull request rewrites.
     Claude Code, Codex or Antigravity has a signed-in account, and the
     visited step's warning mark in the list follows the same rule.
   - *This computer.* True when the page was reached at a loopback address on
-    a screen that is not a phone, the signal `/api/chatgpt-plan` already
-    reads; otherwise the sentence names the computer running Delegatus. The
+    a screen that is not a phone (`useOnHost`, read in the browser; the
+    ChatGPT plan route stopped reading Host on 2026-12-02); otherwise the
+    sentence names the computer running Delegatus. The
     welcome's list heading, the sentence over the commands to paste, and the
     Antigravity and Copilot sentences all follow that one rule, so a frame
     names the computer one way.
@@ -1263,6 +1288,104 @@ step to the list and touches none of the files that pull request rewrites.
   one recorded real install per program in an empty scratch home.
 - **Review.** L, with a security review: the Viewer downloads and runs a
   vendor's code as the user, which is a new trust boundary.
+- **Built, 2026-11-30.** `src/lib/agentInstall/` holds the table of sources
+  (`sources.ts`), the job (`job.ts`), the process-group runner
+  (`runner.ts`), the log (`log.ts`), Codex's package install (`codex.ts`),
+  the gates (`access.ts`) and the Viewer's one registry (`service.ts`). The
+  routes are `POST` and `GET /api/accounts/install` and `GET` and `DELETE
+  /api/accounts/install/[operationId]`.
+  - *The job.* A start names a program and nothing else; a body with any
+    other key answers 400. The script is fetched with a 2 MB and 30 s bound,
+    must stay on HTTPS through every redirect, each hop checked before it is
+    asked, and must begin as a script, so
+    a sign-in page answered with 200 never reaches a shell. It is written to
+    `<state>/agent-install/<operation>/install.sh` and run as `bash <file>`
+    with standard input closed, in its own process group, for at most five
+    minutes. The limit also lives in the group: the shell that becomes the
+    installer first leaves a guard in the group that ends it two seconds after
+    the Viewer's own timer, so the bound holds when the Viewer that started
+    the installer has died and no route has been read since. `job.json` beside it records the address, the file's path, size
+    and SHA-256, the process group by its leader's pid, start token and boot,
+    and how the install ended; `install.log` is the installer's own output,
+    written by the installer through the descriptor it is handed. The ten
+    newest finished jobs keep their folder.
+  - *The installer's environment.* It keeps the Viewer's home, user, `PATH`,
+    locale, proxy and certificate settings, and is handed nothing else of the
+    Viewer's environment: no Delegatus setting, no token and no key. This
+    reads "runs with the Viewer's own environment" as the home and the
+    network settings an installer needs.
+  - *Across a Viewer restart.* The one-per-program rule and Cancel are kept
+    by the record: a Viewer that starts while an installer another process
+    began still runs takes that job over under its operation id, so a second
+    press joins it, Cancel stops the recorded group, and the check decides
+    how it ended, because its exit code went with the process that started
+    it. A record whose process is gone is closed as failed.
+  - *Before the installer.* A program that is already found ends the job as
+    succeeded with nothing downloaded. Less than 1 GB free, and a system with
+    no build, fail before any request leaves.
+  - *Codex.* `installCodexFirst` in `src/lib/codexUpdate/update.ts` is the
+    entry before `updateCodex`: the updater's own `install`, `version` and
+    `probe` for the newest reviewed version (0.172.0 on the day of the
+    build), then `linkFirstInstall`, which creates `~/.local/bin/codex` with
+    `symlink(2)` and so never replaces a command that is already there. A
+    failure before the link removes the prefix the attempt owned. The job
+    first asks the registry for the pinned version within a bound, so a
+    registry that does not answer is `download_failed`. The updater's
+    commands take a cancel signal, which ends their process group.
+  - *Failures.* The six codes of section 4.3. `installer_failed` has three
+    sentences: with the exit code and "What it left is in Details" when the
+    installer ended by itself; "The installer stopped before it finished"
+    when it was ended and no code exists; "The installer could not start.
+    Nothing was changed." when it never ran. No sentence claims that nothing
+    was changed after an installer ran.
+  - *Gates.* A cross-origin request, an agent and a request with no browser
+    session answer 403; a team member answers 403 on a start and a cancel,
+    is offered no button, and reads a job's state without its Details. A
+    staging release and a Viewer in a container answer 409 with the command
+    for the named program; so do macOS and Windows, with their own line. A
+    system with no build answers 409 with no command.
+  - *The rows.* A missing program holds Install with its one line ("Installs
+    from claude.ai into ~/.local/bin", "Installs @openai/codex from npm into
+    Delegatus's folder"). The line stands under the row's head at every
+    width, where section 4.3 puts it beside the button on a desktop: the
+    guide's list is some 640 px wide at 1440 too, and beside the button the
+    line took the place the status dot's popover opens in, so the popover
+    stood over the next row's words (81 of 528 frames in the first render,
+    in Ukrainian at 1440 and in both languages at 900 and 860), and at 860
+    the line itself broke into three. Install and "Try again" stand beside
+    the state on
+    a phone, where the list keeps the sheet's width; in a window's narrow
+    card, and for Cancel, the action stands under the head as every other
+    row's does. The state line of a running install is the step and the
+    seconds the server counted; three named steps and a three-part bar stand
+    under it, and Details unfolds the address, the folder and the
+    installer's last twelve lines. A failed row holds the reason, "Or run
+    this command yourself", the command, and Details at the end of the
+    command's line or under it where the line has no room. While a row
+    offers Install the lead ends with "Install runs under your user, without
+    administrator rights." The welcome's nothing-found state says Delegatus
+    can install a program only on a host that offers the button.
+  - *Not built here.* The button on macOS: no run of the three installers on
+    a Mac in an empty home is recorded, so its rows show the command, as
+    section 12.4 says. Everything section 10 defers stays deferred: the
+    button on Windows and for Copilot, installing from a container, elevated
+    rights, uninstall and repair, a percentage.
+  - *Recorded real installs, 2026-11-30.* Each program once, through the job
+    itself with the compiled table, on Linux x64 in an empty scratch home
+    and with nothing of the machine's own home on `PATH`. Claude Code: 7.0 s,
+    version 2.1.332 at `~/.local/bin/claude`, a 9,822-byte script, 384 MB.
+    Antigravity: 6.1 s, version 1.5.20 at `~/.local/bin/agy`, a 7,643-byte
+    script, 269 MB. Codex: 3.2 s, version 0.172.0, `~/.local/bin/codex`
+    linked into `.delegatus-codex/versions/`, 429 MB, and the home holds
+    `.local` alone: no shell profile was written. Each script's SHA-256 is
+    in its job's record.
+  - *Frames:* the states `engines-no-cli` (idle), `accounts-installing`,
+    `accounts-installed` (a pressed install followed to "Installed, signed
+    out"), `accounts-install-failed`, `-failed-more` and `-failed-early`
+    (every failure sentence), `accounts-install-command` (a container) and
+    `accounts-install-unsupported` (no build) of the kanban driver's guide
+    block, at 1440, 900, 860, 645 and 390, with Details opened on every row
+    that holds one.
 
 ### 12.5 Slice 4: roles as a numbered step
 
@@ -1299,6 +1422,142 @@ step to the list and touches none of the files that pull request rewrites.
   table against the catalogue's rows; a group's runtimes on one line on a
   desktop; at most one row open on a phone.
 - **Review.** M.
+- **Built, 2026-12-01.** `agents` is the second numbered step and reads
+  Roles; `RolesStep.tsx` draws it. The welcome's "Continue with these" now
+  opens Roles. A marker that settled Accounts and Project before the move and
+  never opened Agents lands on Roles the next time its guide opens.
+  - *The rule* is `ruledRuntime` and `accountsMove` in
+    `AgentMappingTable.tsx`, where `oneEngineMove` stood. It reads each row
+    as the install holds it: a row whose engine is signed in stays, changed
+    by a person or not. A row whose engine is not signed in goes back to its
+    shipped runtime when that engine is signed in, and otherwise to the first
+    signed-in engine it may run on, with `equivalentConfig`'s runtime for the
+    pair. On a fresh install that is section 5's rule and its table, and the
+    counts in the tests are taken from the role catalogue. The table's own
+    banner offers the same move in one press, now with Antigravity as a
+    target and with a way to connect each engine the rows leave.
+  - *What a row says.* "moved from Codex" while the row stands where the
+    accounts put it, before Continue has written it and after, so the step
+    reads the same when it is opened again. "changed", with Reset, for a row
+    that differs from what the accounts give it; Reset gives the row back to
+    the rule. "needs Claude" for a row whose engine has no signed-in account:
+    the visual critic without Claude, the orchestrator with Antigravity
+    alone, and a row a person points at a signed-out engine. A group's line
+    counts its rows, the ones moved and the ones that wait, and the first
+    paragraph names the roles that wait. A pick the person made stays theirs
+    for as long as the guide is open: Back and Continue do not move a row
+    they pointed at a signed-out engine. With nobody signed in the step
+    shows the mapping as it is under one sentence, and no row is said to
+    move or to wait.
+  - *The engine segments* are the ones lane 97ed7f10 drew, unchanged and
+    shared with the table: an engine with no account stays selectable,
+    carries the amber state dot on its mark and says "is not connected" or
+    "is not installed" in its name. Section 5 asks for lower contrast; the
+    mark is already the only thing in a 28 px segment, so the dot carries
+    the state and the mark keeps its 3:1.
+  - *The write.* Reading the step, unfolding a group and changing a row
+    write nothing. Continue sends one `PUT /api/roles` with the rows the
+    accounts moved and the rows the person changed, against the revision the
+    step read, and the guide moves on once it is kept. The footer's button
+    takes no press until the mapping and every account read have answered,
+    so a second quick press on the Accounts step cannot pass Roles unwritten,
+    and none while a write is out. A refused write keeps the step open with
+    the table's sentence. A mapping changed elsewhere in the meantime
+    answers 409 with the server's rows: the step shows them, says so, and
+    the next press writes against them. A mapping that cannot be read says
+    so with Retry, and Continue then moves on without a write, because the
+    guide gates nothing. The sentence under the lines says how many roles
+    Continue will save and that Settings → Roles and workers changes them
+    later or undoes this.
+  - *The receipt.* The table that opens from the menu shows "Moved 10 roles
+    to Claude." with Undo for everything this opening of the guide wrote,
+    across any number of presses on Continue: each row goes back to what it
+    was before the first write, a row the install had changed to that
+    change.
+  - *The orchestrator step* writes nothing to the mapping and its Roles row
+    is gone; it starts the orchestrator on the row Roles left. With Codex
+    alone that row is the approved Codex runtime for the orchestrator, where
+    the step used to start it on the engine's default model.
+  - *Widths.* A column of 500 px or more draws a group's name, its runtimes
+    and "Change" side by side, on columns the five lines share, so every
+    runtime starts at one edge; at 1440 the runtimes keep one line, and at
+    860 a second runtime takes the next line with "and N more", which never
+    stands on a line alone. A narrower column puts the runtimes under the
+    name. Under 440 px (a phone, and a window that keeps the step list
+    beside the step) a row is its name and runtime and one row at a time
+    opens for its controls; wider, a row holds its three controls, which
+    take the line under its name together where the name leaves them no
+    room. The heading, the first paragraph, the five lines and Continue are
+    on the first screen at 1440, 900, 860 and 390, with the sentence under
+    the lines from 860 up. In a window of 640 to 767 px the guide keeps its
+    step list beside a 300 px column, which the five lines outgrow: there
+    the list scrolls.
+  - *Reworked on 2026-12-01 into the compact table* (section 8.3, variant
+    3), before this slice merged. The rule, the write, the receipt and what
+    a row says are as above; the group lines, their counts and "Change" are
+    gone. The step lists one row per role: the role's own row of every group
+    but the rarely used one, six in all. A row is one line of the table:
+    name, engine segments, model select, effort select, under the heads
+    Role, Engine, Model and Effort; "moved from Codex", "changed" with Reset
+    or "needs Claude" stands beside the name where the column has room and
+    under it where it has not. Under the six stands one line, "More", with
+    the count of the other thirteen rows, how many of them the accounts
+    moved and how many wait; a press unfolds them in the mapping's order
+    with the same controls, and a second press puts them away. The table is
+    drawn from a column of 496 px, so in every window from 860 px; the
+    model column gives up to 34 px of its 184 where the window is narrow. In
+    a narrower column (a phone, a window of 640 to 767 px) a row is its name
+    and runtime, and one row at a time opens for its controls, in the list
+    and under More alike. In the drivers the state `roles-open` now presses
+    More and reads every row of the catalogue once, and the phone case opens
+    a row of the list and two under More.
+  - *The orchestrator step is left as it was.* Its picture, its three
+    lines and the Legatus switch under the facts keep their content: a
+    separate design lane reworks how the orchestrator and Legatus are
+    explained.
+  - *Left out.* Section 5's sentence that Antigravity can take any role,
+    shown when all three are signed in: the open rows already offer it. A
+    way to sign in from a row that needs an engine: Back leads to Accounts.
+  - *Tests.* `RolesStep.dom.test.tsx` drives the step against the real
+    `/api/roles` handlers over a private state directory: the rule for the
+    five rows of section 5's table, the write, Undo read back from the
+    store, 409, refusals, a held write, the phone's one open row. In
+    `OnboardingDialog.dom.test.tsx` the four cases of the move at creation
+    are replaced by the same facts on the Roles step and one case that the
+    orchestrator step writes nothing; `AgentMappingTable.dom.test.tsx` has
+    the banner withheld with Antigravity alone, and the confirmation before a
+    row moves onto Antigravity. A row sent back to its shipped
+    engine keeps its memory cap, in both files.
+  - *Cases past Accounts with one engine signed in*, in
+    `OnboardingDialog.dom.test.tsx`. The file's default catalog
+    (`rolesBody = { roles: [] }`) leaves Roles nothing to write, so a case
+    that keeps it stubs the write by giving it nothing to do.
+    - "one engine: Continue on Roles writes the rows the accounts moved…"
+      (Claude alone, from Accounts): asserts the one write, its revision
+      and its rows.
+    - "Continue on Roles is held until the mapping has been read…" (Claude
+      alone, from Accounts): asserts exactly one write after the read.
+    - "Continue with these settles Accounts, opens Roles…" (Claude alone,
+      from the welcome): stubs; it stops on Roles and goes Back without
+      pressing Continue there.
+    - "the Accounts footer says what continuing means…" (Claude alone, and
+      Antigravity alone, from Accounts): stubs; the Claude part never
+      leaves Accounts, the Antigravity part stops on Roles.
+    - Cases that open on Roles itself with one engine signed in and assert
+      the write: "Undo after the guide…", "a refused write keeps the guide
+      on Roles…", "a person who leaves Roles while its write is out…",
+      "only Codex: Roles moves every Claude row…".
+    - Cases that pass Accounts with no engine signed in assert that nothing
+      is written ("the orchestrator step with no engine claims no
+      runtime…") or stub ("linked earlier state is disclosed…", which
+      stops on Roles).
+  - *Frames:* the states `roles-both`, `-claude-only`, `-codex-only`,
+    `-antigravity-only`, `-nothing`, `-open` (each group unfolded in turn,
+    and on a narrow column one row opened after another), `-changed` (a row
+    pointed at a signed-out engine, Reset, a changed effort) and `-receipt`
+    (Continue, Back, the table with its receipt, Undo) of the kanban
+    driver's guide block, at 1440, 900, 860, 645 and 390; and one case of
+    the phone driver at 390 and 430, over the real route.
 
 ### 12.6 Slice 5: the ChatGPT plan step, with the key and the six switches
 
@@ -1347,14 +1606,14 @@ step to the list and touches none of the files that pull request rewrites.
   component that the Keys row and the step both draw; `ChatGptPlanStep.tsx`;
   the two language files. `/api/chatgpt-plan` is used as it is.
 - **Every state of that lane has a place.** `PlanState`
-  (`src/lib/chatgptPlan/public.ts:4`) has twelve members:
+  (`src/lib/chatgptPlan/public.ts`) has eleven members since sign-in works
+  without a setting (`docs/design/sign-in-with-chatgpt.md` §8.2):
 
   | Members | In the step |
   |---|---|
-  | `off_staging`, `off_unconfigured`, `off_unsupported_platform` | item 3 is absent |
-  | `remote_browser` | the sentence about a browser on the host |
+  | `off`, `off_staging`, `off_unsupported_platform` | item 3 is absent |
   | `not_connected`, `plan_disabled`, `reconnect_required` | the button, with that lane's sentence for the state |
-  | `connecting` | "Finish signing in in the browser tab." and Cancel |
+  | `connecting` | "Finish signing in in the browser tab." and Cancel; with `awaitingCallback`, the address field for a browser on another computer |
   | `connected` | the one-time line, "Got it", "Manage usage" |
   | `plan_limit` | the limit in words, "Manage usage" filled |
   | `retry_later`, `error` | the button and the reason in words |

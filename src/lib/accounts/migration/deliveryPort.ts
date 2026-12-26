@@ -63,7 +63,7 @@ export function createMigrationDeliveryPort(
     });
     return migrationDeliveryOutcome(result);
   });
-  const deliverStructured = ({ delivery, path, clientMessageId }: HeldDeliveryInput, reconcileUncertain = false) => structuredDelivery({
+  const deliverStructured = ({ delivery, path, clientMessageId, onJournalAdmission }: HeldDeliveryInput, reconcileUncertain = false) => structuredDelivery({
     conversationId: delivery.conversationId,
     runtimeConversationId: delivery.runtimeConversationId,
     path,
@@ -71,6 +71,7 @@ export function createMigrationDeliveryPort(
     clientMessageId,
     text: delivery.text,
     command: delivery.command,
+    ...(onJournalAdmission ? { onJournalAdmission } : {}),
     ...(reconcileUncertain ? { reconcileUncertain: true } : {}),
     ...(delivery.runtimeImages.length ? { imageRefs: delivery.runtimeImages } : {}),
   }, dependencies.progress !== undefined ? { progress: dependencies.progress } : {});

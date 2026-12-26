@@ -131,9 +131,9 @@ test("native sentence segmentation keeps titles and decimal numbers in the first
 });
 
 
-test.each(["Привіт світе. Це наступне речення. ", "Привет мир. Это следующее предложение. ", "Hello world. This is another sentence. "])("Fish Audio uses the bounded sentence policy for %s", (sentence) => {
+test.each(["Привіт світе. Це наступне речення. ", "Привет мир. Это следующее предложение. ", "Hello world. This is another sentence. "])("ElevenLabs uses the bounded sentence policy for %s", (sentence) => {
   const text = sentence.repeat(20);
-  const chunks = chunkSpeech(text, { backend: "fishaudio" });
+  const chunks = chunkSpeech(text, { backend: "elevenlabs" });
   expect([...chunks[0]!.text].length).toBeLessThanOrEqual(160);
   expect(chunks.length).toBeGreaterThan(1);
   expect(chunks.map((chunk) => text.slice(chunk.start, chunk.end))).toEqual(chunks.map((chunk) => chunk.text));
@@ -144,7 +144,7 @@ test.each(["Привіт світе. Це наступне речення. ", "�
 test("ElevenLabs uses short sentence batches", () => {
   const source = "First sentence. Second sentence. Third sentence.";
   const eleven = chunkSpeech(source, { backend: "elevenlabs" });
-  expect(eleven).toEqual(chunkSpeech(source, { backend: "fishaudio" }));
+  expect(eleven).toEqual(chunkSpeech(source, { backend: "soniox" }));
   expect(eleven[0]!.text).toBe("First sentence.");
   expect(eleven.length).toBeGreaterThan(1);
 });
@@ -225,7 +225,7 @@ describe("chunking compatibility", () => {
         const segmenter = Intl.Segmenter;
         if (fallback) Object.defineProperty(Intl, "Segmenter", { value: undefined, configurable: true });
         try {
-          for (const backend of ["legacy", "soniox", "fishaudio", "elevenlabs"]) {
+          for (const backend of ["legacy", "soniox", "elevenlabs"]) {
             for (const language of ["en", "uk", "invalid_locale!"]) {
               const policy = backend === "legacy" ? "legacy" : fallback ? "fallback" : "native";
               const expected = previousRanges[policy]![caseIndex]!.map(([start, end], index) => ({
@@ -288,7 +288,7 @@ function measuredChunks(source: string, backend: string | undefined, fallback: b
 }
 
 describe("bounded chunking work", () => {
-  for (const backend of [undefined, "soniox", "fishaudio", "elevenlabs"]) {
+  for (const backend of [undefined, "soniox", "elevenlabs"]) {
     for (const fallback of [false, true]) {
       const policy = `${backend ?? "default"}/${fallback ? "fallback" : "native"}`;
       test(`${policy} rejects over-limit text before inspecting or copying it`, () => {

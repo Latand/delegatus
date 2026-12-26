@@ -50,6 +50,7 @@ const UK: Record<string, string> = {
   "a resource identifier": "ідентифікатор ресурсу", "a line copied from a conversation": "рядок, скопійований із розмови",
   "a quoted block": "блок цитати", "a quotation": "цитата",
   "an embedded image; review screenshot redaction": "вбудоване зображення; перевірте, що на знімку все приховано",
+  "The reporter has not cleared this report for delegated publication.": "Автор звіту залишив рішення про публікацію оператору.",
   "Known-name hints are unavailable; review names and identities yourself.": "Підказки щодо відомих імен недоступні; перевірте імена й особи самостійно.",
 };
 

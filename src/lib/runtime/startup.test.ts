@@ -16,6 +16,7 @@ setDefaultTimeout(60_000);
 afterEach(() => setSystemTime());
 
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { SUPPORTED_CODEX_VERSIONS } from "@/lib/accounts/codexVersions";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { AgentRegistry, normalizeRegistry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
@@ -69,6 +70,7 @@ import { CodexAppServerHost } from "./codexAppServerHost";
 import { verifiedCodexSocketOwner } from "./codexSocketTransport";
 import { orphanWriterTree } from "./fixtures/orphanWriterTree";
 import { setTelegramLaunchRepairForTests } from "@/lib/telegram/launchReadiness";
+import { resetTeamStoreForTests, teamStore } from "@/lib/team/store";
 import { clearTelegramConnection, deleteTelegramSession, saveTelegramSession, writeTelegramConnection, TELEGRAM_CONNECTOR_TOKEN_ENV } from "@/lib/telegram/sessionStore";
 
 class ObservedDeliveryHost extends FakeEngineHost {
@@ -269,7 +271,7 @@ test.each(["codex", "claude"] as const)("a replacement %s boot host can cite the
     });
     expect(adopted.map(item => item.key)).toEqual([key]);
     expect(opened).toEqual([left.id]);
-    expect(legatusDecisionRule(project, conversation.id, left.id)).toBe(left.id);
+    expect(legatusDecisionRule(project, conversation.id, left.id)?.ruleId).toBe(left.id);
   } finally {
     await bindStructuredDeliveryQueue([], { registry, client: null });
     journal.close(); registry.close();
@@ -948,7 +950,7 @@ test("startup socket recovery retains a partially adopted host and drains its he
   const ledger = createFakeDeliveryLedger();
   const listeners = new Set<() => void>();
   const processIdentity = captureProcessIdentity(process.pid);
-  const host = Object.assign(new FakeEngineHost(ledger, {
+  const host = Object.assign(new ObservedDeliveryHost(ledger, {
     status: "idle", sessionKey: sessionId, endpoint: "fake:partial-adoption", pid: processIdentity.pid,
     processStartIdentity: processIdentity.startIdentity, eventCursor: 0, protocolVersion: "fixture",
     activeTurnRef: null, pendingAttention: [], activeFlags: [], account: null,
@@ -1044,7 +1046,8 @@ test("startup socket recovery retains a partially adopted host and drains its he
       deliver: async () => { throw new Error("delivered hold must not drain twice"); },
     }, registry);
 
-    await waitFor(() => ledger.writes.length === 1);
+    // The queue can finish the held send asynchronously under load.
+    await host.sent.promise;
     expect(structuredStartupHosts()).toMatchObject([{ key, host }]);
     expect(ledger.writes).toEqual([expect.objectContaining({
       id: operationId,
@@ -2875,7 +2878,10 @@ test("startup adoption replaces an incumbent owner whose boot epoch is dead", as
   const current = captureProcessIdentity(process.pid);
   expect(current.startIdentity).not.toBeNull();
   expect(current.bootEpoch).not.toBeNull();
-  const incumbent = { ...current, bootEpoch: `${current.bootEpoch}:earlier` };
+  // A different PID namespace on the same Linux boot cannot prove exit.
+  const incumbent = { ...current, bootEpoch: current.bootEpoch?.startsWith("linux:")
+    ? current.bootEpoch.replace(/^linux:[^:]+:/, "linux:earlier-boot:")
+    : `${current.bootEpoch}:earlier` };
   registry.upsert({
     key,
     artifactPath: stored.artifactPath,
@@ -4079,7 +4085,7 @@ test.each(["codex", "claude"] as const)(
       expect(scheduledRetries).toHaveLength(1);
       expect(scheduledRetryDelays).toEqual([1000]);
       expect(replacementAttempts).toBe(0);
-      expect(startupLogs).toEqual([]);
+      expect(startupLogs).toEqual([["[structured hosts] startup adoption recovered", { attempts: 1 }]]);
       const refused = registry.readOnlySnapshot().entries[`${engine}:${sessionId}`]!;
       expect(refused.structuredHost?.process).toEqual(identities.engine);
       expect(refused.claimOwner).toBe(`structured-host:${JSON.stringify(identities.viewer)}`);
@@ -6663,10 +6669,11 @@ test("a host raised at start reads its Telegram grant again before the token is 
   expect(startupTelegramGrantCheck(registry, { key, launchProfile: { mcpServers: ["viewer"] } } as never)).toBeUndefined();
 });
 
-for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised at start is refused when its Telegram grant is withdrawn while Telegram reconnects`, async () => {
+for (const engine of ["claude", "codex"] as const) for (const change of ["the grant is withdrawn", "a teammate writes", "the owner writes"] as const) test(`a ${engine} host raised at start re-reads who may use Telegram: ${change} while it reconnects`, async () => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-runtime-startup-telegram-"));
   const previousStateDirectory = process.env.LLV_STATE_DIR;
   process.env.LLV_STATE_DIR = path.join(directory, "state");
+  resetTeamStoreForTests();
   const registryPath = path.join(directory, "agent-registry.json");
   const registry = new AgentRegistry(registryPath, undefined, undefined, { sqliteMode: "off" });
   const home = path.join(directory, "account");
@@ -6702,7 +6709,16 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised
   record("error");
   const repair = { checks: 0 };
   setTelegramLaunchRepairForTests({
-    healthCheck: async () => { repair.checks += 1; withdraw(); record("connected"); },
+    healthCheck: async () => {
+      repair.checks += 1;
+      if (change === "the grant is withdrawn") withdraw();
+      else {
+        for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
+          color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+        teamStore().admitConversationMember(begun.receipt.conversationId, change === "a teammate writes" ? "m_member" : "m_owner");
+      }
+      record("connected");
+    },
     waitMs: 2_000,
     cooldownMs: 0,
   });
@@ -6729,6 +6745,7 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised
       resolveClaudeOwner: () => ({ home, kind: "managed", transcriptRoot, env: { NODE_ENV: "test", HOME: directory } }),
       adopt: async (received, optionsFor) => engine !== "codex" ? [] : raise(async () => CodexAppServerHost.adopt(sessionId, {
         ...await optionsFor(received.readOnlySnapshot().entries[`codex:${sessionId}`]!),
+        readProtocolVersion: () => SUPPORTED_CODEX_VERSIONS[0]!,
         spawnProcess: spawnProcess as never,
       })),
       adoptClaude: async (received, optionsFor) => engine !== "claude" ? [] : raise(async () => ClaudeStreamBrokerHost.adopt(sessionId, {
@@ -6741,14 +6758,20 @@ for (const engine of ["claude", "codex"] as const) test(`a ${engine} host raised
     setTelegramLaunchRepairForTests(null);
     deleteTelegramSession();
     clearTelegramConnection();
+    resetTeamStoreForTests();
     if (previousStateDirectory === undefined) delete process.env.LLV_STATE_DIR;
     else process.env.LLV_STATE_DIR = previousStateDirectory;
     registry.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
   expect(repair.checks).toBe(1);
-  expect(refusal).toBe(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
-  expect(reached).toEqual({ engine: false, tokenPresent: false });
+  if (change === "the grant is withdrawn") {
+    expect(refusal).toBe(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
+    expect(reached).toEqual({ engine: false, tokenPresent: false });
+  } else {
+    expect(refusal).toBe("synthetic engine stopped after launch capture");
+    expect(reached).toEqual({ engine: true, tokenPresent: change === "the owner writes" });
+  }
 });
 
 /* docs/design/delivery-progress-and-drain.md, P19 and B2: startup's
@@ -7842,4 +7865,22 @@ test("a replaced transcript cannot prove that its predecessor turn survived star
     expect(restartCutEvidenceUnresolved(hostKey)).toBe(true);
     expect(viewer.attempts).toEqual([]);
   } finally { await viewer.close(); }
+});
+
+test.each(["dead", "unhosted"] as const)("deployment census includes the busy %s generation recognized by startup", async status => {
+  setSystemTime(Date.parse("2026-11-17T13:00:00Z"));
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-startup-deploy-cut-"));
+  const registry = new AgentRegistry(path.join(directory, "registry.json"));
+  const sessionId = ["f7000000", "0000", "4000", "8000", "000000000001"].join("-");
+  const active = addStructuredRestartConversation(registry, directory, { engine: "claude",
+    sessionId, status, turn: "busy", activeTurnRef: "released-turn", transcriptRecords: recentClaudeRecords("tool-call") });
+  addStructuredRestartConversation(registry, directory, { engine: "claude", sessionId: sessionId.slice(0, -1) + "2",
+    status: "dead", turn: "terminal", transcriptRecords: recentClaudeRecords("end-turn") });
+  const viewer = restartCutStartup(registry, directory);
+  try {
+    expect(registry.deploymentHostTurns().map(row => row.conversationId)).toEqual([active.conversation.id]);
+    await viewer.boot();
+    expect(viewer.cuts()).toMatchObject([{ conversationId: active.conversation.id, hostKey: `claude:${sessionId}`,
+      turnRef: "released-turn", reason: "viewer-restart" }]);
+  } finally { await viewer.close(); registry.close(); }
 });

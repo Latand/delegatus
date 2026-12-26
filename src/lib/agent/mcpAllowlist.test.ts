@@ -1752,9 +1752,18 @@ test("a held registry store restores its grant journal and drops cached decision
   }
   const store = new SqliteAgentRegistryStore(filename, { ...options, initialSnapshot: current });
   try {
+    // Exercise a real decision in the historical receipt reader. The seed
+    // may already have reduced its requested grant to the baseline.
+    const peer = new Database(filename);
+    try {
+      peer.run(`UPDATE registry_rows SET value_json=json_set(value_json,'$.launchProfile.mcpServers',
+        json_array('viewer','test-connector')) WHERE collection='receipts' AND row_key=?`, [launchId]);
+    } finally { peer.close(); }
     expect(store.readOnlySnapshot().file.receipts[launchId]!.error).toBe("current");
-    const caches = store as unknown as { grantDecisions: unknown; readOnlyCache: unknown };
-    expect(caches.grantDecisions).not.toBeNull();
+    const caches = store as unknown as {
+      grantDecisions: unknown; coldGrantDecisions: Map<number, unknown>; readOnlyCache: unknown;
+    };
+    expect(caches.coldGrantDecisions.size).toBeGreaterThan(0);
     expect(caches.readOnlyCache).not.toBeNull();
     const revision = store.revision();
 
@@ -1774,6 +1783,7 @@ test("a held registry store restores its grant journal and drops cached decision
     }
 
     expect(store.revision()).toBe(revision);
+    expect(caches.coldGrantDecisions.size).toBe(0);
     expect(caches.grantDecisions).toBeNull();
     expect(caches.readOnlyCache).toBeNull();
     expect(store.readOnlySnapshot().file.receipts[launchId]!.error).toBe("restored");

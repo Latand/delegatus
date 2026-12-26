@@ -5,21 +5,25 @@ import fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import path from "node:path";
 import tailwind from "@tailwindcss/postcss";
-import { chromium, type Locator, type Browser, type ConnectOptions, type Page } from "playwright-core";
+import { chromium, webkit, type Locator, type Browser, type BrowserContext, type ConnectOptions, type Page } from "playwright-core";
 import postcss from "postcss";
 import sharp from "sharp";
 
 import { translate } from "@/lib/i18n";
+import { stateDir } from "@/lib/configDir";
+import { frameRecorder } from "@/lib/pipelines/frameReceipts";
 import type { Pipeline } from "@/lib/pipelines/types";
+import { isOperatorOwnedDirectory } from "@/lib/stateOwnership";
 import { taskIconNodes } from "@/lib/tasks/taskIconNodes";
 import { stubVoiceDevices as stubVoiceDevicesForSettings } from "@/test-helpers/voiceDevicesStub";
+import { envClass } from "../../../scripts/gate-runner/env-classes";
 import { createGateSandbox } from "../../../scripts/local-gate";
 
 /** Native transport evidence projected through the production composer in
  * both canonical browser drivers. Operation IDs are preserved from capture. */
 export async function captureNativeReceiptFrames(browser: Browser, out: string, input: string, widths: number[]) {
   fs.mkdirSync(out, { recursive: true });
-  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx");
+  const served = await serveEvidenceFixture(out, "src/components/conversation/conversationWindowEvidence.fixture.tsx", {}, { outsideData: true });
     type Observation = { phase: string; admission: string; entries: {
       text: string; images: unknown[]; receipt: import("@/components/runtime/runtimeModel").RuntimeReceipt;
     }[] };
@@ -260,11 +264,55 @@ async function closeAll(scope: CaseScope) {
   }));
 }
 
+/* A lane's frames go into a public pull request only with proof that a driver
+   took them of its fixture (docs/design/pull-request-frames.md). The record is
+   written for a page one of this process's own fixture servers served. A run
+   that reads the operator's state, or a file its caller named, records none. */
+const recorder = (() => {
+  const evidence = process.env.LLV_EVIDENCE_DIR;
+  const listed = evidence ? frameRecorder(process.cwd(), evidence, Bun.main) : null;
+  if (!listed || isOperatorOwnedDirectory(stateDir())) return null;
+  const callerFile = Object.keys(process.env).some((name) => process.env[name] && envClass(name) === "input-path" && !name.endsWith("_BINARY"));
+  return callerFile ? null : listed;
+})();
+const recordedOrigins = new Map<string, (bytes: Uint8Array) => void>();
+let recording = false;
+
+/* Every page and locator shares one Playwright class, so a single hook on the
+   first page covers each way a case takes a frame. */
+function recordFrames(browser: Browser): Browser {
+  if (!recorder || recording) return browser;
+  const newContext = browser.newContext.bind(browser);
+  browser.newContext = async (...args) => {
+    const context = await newContext(...args);
+    context.once("page", (first) => {
+      if (recording) return;
+      recording = true;
+      for (const [prototype, pageOf] of [[Object.getPrototypeOf(first), (self: unknown) => self as Page],
+        [Object.getPrototypeOf(first.locator("html")), (self: unknown) => (self as Locator).page()]] as const) {
+        const screenshot = prototype.screenshot as (...options: unknown[]) => Promise<Buffer>;
+        prototype.screenshot = async function (this: unknown, ...options: unknown[]) {
+          const bytes = await screenshot.apply(this, options);
+          recordedOrigins.get(URL.parse(pageOf(this).url())?.origin ?? "")?.(bytes);
+          return bytes;
+        };
+      }
+    });
+    return context;
+  };
+  return browser;
+}
+
 /* The drivers launch through this, so the case that opened a browser can close it. */
 export const caseChromium = {
-  launch: (...args: Parameters<typeof chromium.launch>) => owned(() => chromium.launch(...args), (browser) => browser.close()),
+  launch: (...args: Parameters<typeof chromium.launch>) => owned(async () => recordFrames(await chromium.launch(...args)), (browser) => browser.close()),
   launchServer: (...args: Parameters<typeof chromium.launchServer>) => owned(() => chromium.launchServer(...args), (server) => server.kill()),
-  connect: (wsEndpoint: string, options?: ConnectOptions) => owned(() => chromium.connect(wsEndpoint, options), (browser) => browser.close()),
+  connect: (wsEndpoint: string, options?: ConnectOptions) => owned(async () => recordFrames(await chromium.connect(wsEndpoint, options)), (browser) => browser.close()),
+};
+
+/** WebKit for the cases that also draw there, as `caseChromium` is Chromium. */
+export const caseWebkit = {
+  launch: (...args: Parameters<typeof webkit.launch>) => owned(async () => recordFrames(await webkit.launch(...args)), (browser) => browser.close()),
 };
 
 export function browserCaseDeadline(declared: number): number {
@@ -847,8 +895,9 @@ export async function serveEvidenceFixture(
   outDir: string,
   entryFixture = "src/components/kanban/issue1695Evidence.fixture.tsx",
   responses: Record<string, unknown> = {},
-  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1" } = {},
+  options: { derivationTiming?: boolean; serialComposerPrerequisites?: boolean; hostname?: "127.0.0.1" | "::1"; /** The case fills the fixture from a file outside the repository. */ outsideData?: boolean } = {},
 ): Promise<{ base: string; stop: () => void }> {
+  const record = options.outsideData ? undefined : recorder?.fixture(entryFixture);
   const { entry, css } = await buildEvidenceAssets(outDir, entryFixture, options);
   const server = Bun.serve({
     hostname: options.hostname ?? "127.0.0.1",
@@ -867,6 +916,8 @@ export async function serveEvidenceFixture(
         return typeof response === "function" ? response(request) : Response.json(response);
       }
       if (pathname === "/api/task-icons") return Response.json({ icons: await taskIconNodes((searchParams.get("names") ?? "").split(",")) });
+      /* The memory window asks for the profile kept on this machine; a case about something else has none. */
+      if (pathname === "/api/memory-profile") return Response.json({ state: "none", profile: null, pausedBy: null });
       if (pathname === "/brand/delegatus-mark.svg") return new Response(Bun.file("public/brand/delegatus-mark.svg"), { headers: { "content-type": "image/svg+xml" } });
       if (pathname === "/app.js") return new Response(Bun.file(entry), { headers: { "content-type": "text/javascript" } });
       if (pathname === "/style.css") return new Response(css, { headers: { "content-type": "text/css" } });
@@ -876,9 +927,12 @@ export async function serveEvidenceFixture(
       );
     },
   });
-  adopt(() => server.stop(true));
   const hostname = options.hostname === "::1" ? "[::1]" : "127.0.0.1";
-  return { base: `http://${hostname}:${server.port}/`, stop: () => server.stop(true) };
+  const origin = `http://${hostname}:${server.port}`;
+  if (record) recordedOrigins.set(origin, record);
+  const stop = () => { recordedOrigins.delete(origin); return server.stop(true); };
+  adopt(stop);
+  return { base: `${origin}/`, stop };
 }
 
 export async function openFixture(
@@ -998,6 +1052,8 @@ export async function captureSecretRequestCards(browser: Browser, out: string, p
             expect(reading.overflow).toBeLessThanOrEqual(1);
             expect(reading.actionsVisible, JSON.stringify({ tag, state, ...reading })).toBe(true);
           };
+          /* A request stands as its short card until the operator opens it. */
+          await scope.locator(`[data-decision-row="sr_${"1".repeat(32)}"]`).click();
           await card.waitFor();
           expect(await card.getAttribute("data-secret-request")).toBe(`sr_${"1".repeat(32)}`);
           expect(await scope.locator("[data-decision-tab-count]").textContent()).toBe("3");
@@ -1101,7 +1157,8 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
       const scopeOf = (page: Page) => page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
       const showDecisions = async (page: Page) => {
         await page.locator('[data-decision-strip="3"]').click();
-        await scopeOf(page).locator("[data-secret-request]").waitFor();
+        await scopeOf(page).locator(`[data-decision-row="${first}"]`).click();
+        await scopeOf(page).locator(`[data-secret-request="${first}"]`).waitFor();
       };
       /* Whole text lines of `selector` inside the list's own box: no line cut by its top or bottom edge. */
       const whole = (page: Page, selector: string) => page.evaluate((query) => {
@@ -1145,11 +1202,11 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
             await scope.locator("[data-secret-save]").click();
           } else await scope.locator("[data-secret-decline]").click();
           await scope.locator("[data-decision-feedback]").waitFor();
-          await scope.locator(`[data-secret-request="${second}"]`).waitFor();
+          await scope.locator(`[data-decision-row="${second}"]`).waitFor();
           await wait(page);
           expect((await scope.locator("[data-decision-feedback]").textContent())?.trim()).toBe(text);
           const status_ = await whole(page, "[data-decision-feedback]");
-          const title = await whole(page, "[data-secret-title]");
+          const title = await whole(page, `[data-decision-row="${second}"] [data-wait-reason]`);
           readings.push({ tag, state: name, status: status_, title });
           expect(status_, JSON.stringify({ tag, name, status_ })).toMatchObject({ found: true, whole: true });
           expect(title, JSON.stringify({ tag, name, title })).toMatchObject({ found: true, whole: true });
@@ -1162,10 +1219,11 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
       };
       const target = (id: string) => id === first ? "report-token.txt" : "REPORT_SERVICE_TOKEN → .env";
       const t = (key: Parameters<typeof translate>[1], values?: Record<string, string>) => translate(language, key, values);
-      const nbsp = (text: string) => text.replace(" → ", "\u00a0→\u00a0");
-      await outcome("c02-saved", "value", 200, t("secretRequest.saved", { target: nbsp(target(first)) }));
-      await outcome("c03-expired", "value", 409, t("secretRequest.closed.secret_expired", { target: nbsp(target(first)) }), "secret_expired");
-      await outcome("c06-declined", "decline", 200, t("secretRequest.declined", { target: nbsp(target(first)) }));
+      /* The words a surface reads as: a line may break before the arrow, never between it and the file. */
+      const arrow = (text: string) => text.replace(" → ", " →\u00a0");
+      await outcome("c02-saved", "value", 200, t("secretRequest.saved", { target: arrow(target(first)) }));
+      await outcome("c03-expired", "value", 409, t("secretRequest.closed.secret_expired", { target: arrow(target(first)) }), "secret_expired");
+      await outcome("c06-declined", "decline", 200, t("secretRequest.declined", { target: arrow(target(first)) }));
 
       /* The ordinary decision beside the request: one open-card treatment. */
       {
@@ -1191,8 +1249,9 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
             return tops.size;
           });
           expect(together, `${tag}: "KEY → file" shares one line`).toBe(1);
-          expect(await title.textContent()).toBe(nbsp(target(second)));
-          expect(await scope.locator(`[data-secret-request="${second}"] [data-decision-collapse]`).getAttribute("aria-label")).toContain(t("secretRequest.titleFor", { target: nbsp(target(second)) }));
+          /* The open title is one line of two spans, so both its spaces are unbreakable. */
+          expect(await title.textContent()).toBe(target(second).replace(" → ", "\u00a0→\u00a0"));
+          expect(await scope.locator(`[data-secret-request="${second}"] [data-decision-collapse]`).getAttribute("aria-label")).toContain(t("secretRequest.titleFor", { target: arrow(target(second)) }));
           const requester = (await scope.locator("[data-secret-request] dl dd").first().textContent()) ?? "";
           expect(requester, `${tag}: requester line`).not.toMatch(/codex|configure|\bintegration\b/);
           const ordinary = scope.locator("[data-decision-row]:not([data-decision-row^='sr_'])").first();
@@ -1236,25 +1295,23 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
         const { context, page } = await open();
         try {
           await page.locator(phone ? '[data-mobile2-open="attention"]' : "[data-attention-count]").first().click();
-          const rows = page.locator(phone ? '[data-mobile2-row="secret-request"]' : "[data-attention-secret]");
+          /* «Needs you» opens the Legatus column on the desktop and its sheet on the phone; a request is a row there. */
+          /* Both stand as short cards, told apart by what each asks the secret for. */
+          const list = `${phone ? '[data-mobile2-sheet="attention"]' : "[data-legatus-column]"} [data-decision-list]`;
+          const rows = page.locator(`${list} :is([data-decision-row^="sr_"], [data-secret-request])`);
           await rows.first().waitFor();
           expect(await rows.count()).toBe(2);
           const texts = await rows.evaluateAll(nodes => nodes.map(node => node.textContent ?? ""));
-          const age = await rows.evaluateAll(nodes => nodes.map(node => Boolean(node.querySelector("[data-attention-age]"))));
           expect(new Set(texts).size, `${tag}: two requests read differently: ${JSON.stringify(texts)}`).toBe(2);
-          expect(age).toEqual([true, true]);
-          for (const row of [first, second]) expect(texts.some(text => text.includes(target(row).split(" ")[0]!))).toBe(true);
-          /* Each row keeps where the secret goes whole; only a long variable name gives way. */
-          const files = await rows.evaluateAll(nodes => nodes.map(node => {
-            const part = node.querySelector("[data-needs-you-title-line] > span:last-child") as HTMLElement;
-            return { text: part.textContent, whole: part.scrollWidth <= part.clientWidth };
-          }));
-          expect(files.sort((a, b) => String(a.text).localeCompare(String(b.text))), `${tag}: target files`).toEqual([{ text: "\u00a0→\u00a0.env", whole: true }, { text: "report-token.txt", whole: true }]);
           await rows.first().scrollIntoViewIfNeeded();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-${phone ? "c04" : "c07"}-needs-you.png`) });
-          await rows.first().click();
-          await page.locator("[data-secret-request]").first().waitFor();
+          /* The folded request opens in place: its card takes the row's place. */
+          const folded = page.locator(`${list} [data-decision-row^="sr_"]`).first();
+          const opening = await folded.getAttribute("data-decision-row");
+          await folded.click();
+          await page.locator(`${list} [data-decision-row="${opening}"]`).waitFor({ state: "detached" });
+          await page.locator(`${list} [data-secret-request]`).first().waitFor();
           await wait(page);
           await page.screenshot({ path: path.join(out, `${tag}-c05-opened-from-needs-you.png`) });
         } catch (error) {
@@ -1264,6 +1321,377 @@ export async function captureSecretRequestOutcomes(browser: Browser, out: string
       }
     }
     fs.writeFileSync(path.join(out, `${phone ? "phone" : "desktop"}-outcomes.json`), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
+}
+
+/** The secret request cards with long names (`&decisions=secrets-long`): a 54-character file and a 57-character variable
+ *  written to `.env`. Read from rendered boxes and text ranges: the title ends left of the time, the short file name
+ *  stays whole in the card, the folded row and the saved status, a folded row keeps room above and below its wrapped
+ *  title, the saved status stays inside the list, and the last line of the open Details has room under it. */
+export async function captureSecretRequestLongNames(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-long-"));
+  const server = await serveEvidenceFixture(bundle);
+  const failures: string[] = [];
+  const readings: unknown[] = [];
+  const file = `sr_${"3".repeat(32)}`;
+  const env = `sr_${"4".repeat(32)}`;
+  try {
+    for (const width of phone ? [320, 390, 600] : [1000, 1440]) for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+      const tag = `${width}-${language}-${scheme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=secrets-long&lang=${language}`,
+        { width, height: phone ? 844 : 900 }, scheme, language, "reduce", phone, 1, new Date("2026-11-26T18:00:00Z"));
+      const frame = (name: string) => page.screenshot({ path: path.join(out, `${tag}-${name}.png`) });
+      try {
+        if (phone) await page.locator("[data-mobile2-seat-open]").click();
+        else {
+          const seat = page.locator("[data-kanban-seat]");
+          await seat.waitFor();
+          for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+            await page.locator("[data-attention-toast-dismiss]").first().click();
+          }
+          if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+          await page.locator('[data-decision-strip="5"], [data-decision-tab-count="5"]').first().waitFor();
+          if (!await page.locator('[data-decision-strip="5"]').isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+        }
+        await page.locator('[data-decision-strip="5"]').click();
+        const scope = page.locator(phone ? '[data-mobile2-sheet="decisions"]' : '[data-decision-column="decisions"]');
+        await scope.locator("[data-secret-request]").waitFor();
+        const settle = () => page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+        /* How many lines «→ .env» takes, read from its own characters: 1 when the arrow and the file stay together. */
+        const arrowLines = (selector: string) => scope.locator(selector).evaluate(node => {
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const at = text.textContent!.indexOf("→");
+            if (at < 0) continue;
+            const range = document.createRange();
+            range.setStart(text, at);
+            range.setEnd(text, text.textContent!.indexOf(".env", at) + 4);
+            return new Set([...range.getClientRects()].filter(r => r.width > 0.5).map(r => Math.round(r.top))).size;
+          }
+          return 0;
+        });
+        /* A wrapped folded row keeps at least 8 px between its text and each border, and a one-line row stays 44 px. */
+        const row = await scope.locator(`[data-decision-row="${file}"]`).evaluate(node => {
+          const box = node.getBoundingClientRect();
+          const range = document.createRange();
+          range.selectNodeContents(node.querySelector(":scope > span")!);
+          const lines = [...range.getClientRects()].filter(r => r.width > 0.5);
+          const top = Math.min(...lines.map(r => r.top));
+          const bottom = Math.max(...lines.map(r => r.bottom));
+          return { above: top - box.top, below: box.bottom - bottom, lines: new Set(lines.map(r => Math.round(r.top))).size, height: box.height };
+        });
+        readings.push({ tag, state: "folded-long", ...row });
+        if (row.lines > 1) {
+          expect(row.above, `${tag}: room above the wrapped title`).toBeGreaterThanOrEqual(8);
+          expect(row.below, `${tag}: room below the wrapped title`).toBeGreaterThanOrEqual(8);
+        } else expect(row.height, `${tag}: a one-line row stays 44 px`).toBeGreaterThanOrEqual(44);
+        await frame("01-folded");
+        for (const [id, state] of [[file, "file"], [env, "env"]] as const) {
+          if (await scope.locator(`[data-secret-request="${id}"]`).count() === 0) {
+            await scope.locator(`[data-decision-row="${id}"]`).click();
+            await scope.locator(`[data-secret-request="${id}"]`).waitFor();
+          }
+          await settle();
+          if (state === "file") expect(await arrowLines(`[data-decision-row="${env}"]`), `${tag}: «→ .env» on one line in the folded row`).toBe(1);
+          const card = scope.locator(`[data-secret-request="${id}"]`);
+          const head = await card.evaluate(node => {
+            const box = node.getBoundingClientRect();
+            const title = node.querySelector<HTMLElement>("[data-secret-title]")!;
+            const time = node.querySelector("header time")!.getBoundingClientRect();
+            const chevron = node.querySelector("[data-decision-collapse] > svg:last-child")!.getBoundingClientRect();
+            const last = title.lastElementChild as HTMLElement;
+            return { titleRight: title.getBoundingClientRect().right, timeLeft: time.left, timeRight: time.right,
+              chevronRight: chevron.right, cardRight: box.right, fileCut: last.scrollWidth > last.clientWidth + 0.5, text: title.textContent ?? "" };
+          });
+          readings.push({ tag, state, ...head });
+          expect(head.titleRight, `${tag} ${state}: the title ends left of the time`).toBeLessThanOrEqual(head.timeLeft + 0.5);
+          expect(head.chevronRight, `${tag} ${state}: time and chevron stay inside the card`).toBeLessThanOrEqual(head.cardRight + 0.5);
+          if (state === "env") {
+            expect(head.fileCut, `${tag}: «→ .env» stays whole`).toBe(false);
+            expect(head.text).toContain(" → .env");
+          }
+          if (state === "file") expect(head.text).toContain("remote-desktop");
+          /* The last line of the open Details has room under it. */
+          await card.locator("[data-secret-details] summary").click();
+          await settle();
+          const gap = await card.evaluate(node => {
+            const bottoms: number[] = [];
+            const walker = document.createTreeWalker(node.querySelector("[data-secret-details] dl")!, NodeFilter.SHOW_TEXT);
+            for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+              if (!text.textContent?.trim()) continue;
+              const range = document.createRange();
+              range.selectNode(text);
+              for (const line of range.getClientRects()) bottoms.push(line.bottom);
+            }
+            return node.getBoundingClientRect().bottom - Math.max(...bottoms);
+          });
+          readings.push({ tag, state: `${state}-details`, gap });
+          expect(gap, `${tag} ${state}: room under the last Details line`).toBeGreaterThanOrEqual(8);
+          await frame(`02-${state}-details`);
+          await card.locator("[data-secret-details] summary").click();
+        }
+
+        /* Answering the long variable's request: the status line stays inside the list. */
+        await page.route("**/api/secret-requests/*/value", async route => {
+          const closed = new URL(route.request().url()).pathname.split("/")[3]!;
+          const remaining = await page.evaluate(async (id) => {
+            window.dispatchEvent(new CustomEvent("fixture-secret-closed", { detail: id }));
+            return (await (await fetch("/api/projects/decisions?project=atlas")).json()).secretRequests;
+          }, closed);
+          await route.fulfill({ status: 200, json: { secretRequests: remaining } });
+        });
+        await scope.locator(`[data-secret-request="${env}"] input`).fill("demo-value-only");
+        await scope.locator(`[data-secret-request="${env}"] [data-secret-save]`).click();
+        await scope.locator("[data-decision-feedback]").waitFor();
+        await settle();
+        const status = await page.evaluate(() => {
+          const list = document.querySelector("[data-decision-list]")!.getBoundingClientRect();
+          const node = document.querySelector("[data-decision-feedback]")!;
+          const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+          let outside = 0;
+          for (let text = walker.nextNode(); text; text = walker.nextNode()) {
+            const range = document.createRange();
+            range.selectNode(text);
+            for (const line of range.getClientRects()) if (line.left < list.left - 0.5 || line.right > list.right + 0.5) outside++;
+          }
+          return { outside, text: node.textContent ?? "" };
+        });
+        readings.push({ tag, state: "saved-long", ...status });
+        expect(status.outside, `${tag}: every line of the status is inside the list`).toBe(0);
+        expect(await arrowLines("[data-decision-feedback]"), `${tag}: «→ .env» on one line in the status`).toBe(1);
+        await frame("03-saved");
+        expect(pageErrors).toEqual([]);
+      } catch (error) {
+        await frame("failed").catch(() => {});
+        failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+      } finally { await context.close(); }
+    }
+    fs.writeFileSync(path.join(out, `${phone ? "phone" : "desktop"}-long-names.json`), JSON.stringify(readings, null, 2) + "\n");
+    expect(failures, failures.join("\n")).toEqual([]);
+    return readings.length;
+  } finally {
+    server.stop();
+    fs.rmSync(bundle, { recursive: true, force: true });
+  }
+}
+
+/** A finger that starts on a card of a «Needs you» list scrolls what holds the list: the body of either phone
+ *  sheet, or the phone Legatus screen. On a short phone screen that is the only way to Save, to the end of Details
+ *  and to Answer. Only real touch events move anything here, with no `scrollIntoView` or `scrollTop`. The desktop
+ *  column and the desktop Legatus list scroll themselves and keep their containment. */
+export async function captureSecretRequestDrag(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const bundle = fs.mkdtempSync(path.join(process.cwd(), ".secret-request-drag-"));
+  const server = await serveEvidenceFixture(bundle);
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  /* The second request: opened under the first one's folded row, its card reaches furthest down the sheet. */
+  const envId = `sr_${"2".repeat(32)}`;
+  const goals = {
+    save: [{ width: 320, height: 312 }, { width: 360, height: 352 }, { width: 390, height: 365 }],
+    details: [{ width: 320, height: 568 }, { width: 360, height: 640 }, { width: 390, height: 664 }],
+  } as const;
+  /* Two frames and a scroll offset that holds across them: a finger lifted at rest leaves no fling behind. */
+  const settled = (page: Page) => page.evaluate(async () => {
+    const offsets = () => [...document.querySelectorAll("*")].map(node => node.scrollTop).join();
+    for (let last = "", now = offsets(); last !== now; now = offsets()) {
+      last = now;
+      await new Promise(resolve => setTimeout(resolve, 100));
+    }
+  });
+  /* A finger on `root`, whose `scroller` holds the «Needs you» list. */
+  const finger = async (context: BrowserContext, page: Page, root: Locator, scroller: string, tag: string) => {
+    const cdp = await context.newCDPSession(page);
+    const touch = async (x: number, from: number, to: number) => {
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y: from }] });
+      for (let step = 1; step <= 10; step++) {
+        await Bun.sleep(16);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: from + ((to - from) * step) / 10 }] });
+      }
+      await Bun.sleep(120);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+    };
+    /* The target inside what the scroller shows: whole when no edge cuts it, tappable when every point of it
+       answers a hit test with itself. A `line` target is read by the last line of its text. */
+    const read = (selector: string, line = false) => root.evaluate((element, wanted) => {
+      const body = element.querySelector(wanted.scroller)!;
+      const view = body.getBoundingClientRect();
+      const top = Math.max(view.top, 0), bottom = Math.min(view.bottom, innerHeight);
+      /* The next drag starts on the card or folded card that shows most of itself. */
+      const [card] = [...element.querySelectorAll("[data-decision-list] > *")].map(node => {
+        const box = node.getBoundingClientRect();
+        return { x: (box.left + box.right) / 2, top: Math.max(top, box.top), bottom: Math.min(bottom, box.bottom) };
+      }).sort((a, b) => (b.bottom - b.top) - (a.bottom - a.top));
+      const target = element.querySelector(wanted.selector)!;
+      let box: { top: number; bottom: number; left: number; right: number } = target.getBoundingClientRect();
+      if (wanted.line) {
+        const range = document.createRange();
+        range.selectNodeContents(target);
+        box = [...range.getClientRects()].at(-1)!;
+      }
+      /* Inside the control's rounded corners, which answer no hit test. */
+      const dx = Math.min(8, (box.right - box.left) / 4), dy = Math.min(8, (box.bottom - box.top) / 4);
+      const points = [box.left + dx, (box.left + box.right) / 2, box.right - dx].flatMap(x => [box.top + dy, (box.top + box.bottom) / 2, box.bottom - dy].map(y => [x, y] as const));
+      return {
+        scrolled: Math.round(body.scrollTop),
+        whole: box.top >= top - 0.5 && box.bottom <= bottom + 0.5 && box.left >= -0.5 && box.right <= innerWidth + 0.5,
+        hit: points.every(([x, y]) => target.contains(document.elementFromPoint(x, y))),
+        height: Math.round(box.bottom - box.top), top: box.top, bottom: box.bottom,
+        x: (box.left + box.right) / 2, y: (box.top + box.bottom) / 2,
+        cardX: card!.x, cardTop: card!.top, cardBottom: card!.bottom, viewTop: top, viewBottom: bottom,
+      };
+    }, { scroller, selector, line });
+    const reach = async (what: string, selector: string, line = false) => {
+      let reading = await read(selector, line);
+      let drags = 0;
+      while (!(reading.whole && reading.hit) && drags < 20) {
+        expect(reading.cardBottom - reading.cardTop, `a card to start the drag on: ${JSON.stringify(reading)}`).toBeGreaterThan(12);
+        /* Toward the target: the finger goes up for what lies below, down after a drag that passed it. */
+        const up = reading.top >= reading.viewTop;
+        const travel = Math.min(90, 24 + Math.max(0, up ? reading.bottom - reading.viewBottom : reading.viewTop - reading.top));
+        const from = up ? reading.cardBottom - 6 : reading.cardTop + 6;
+        const before = reading.scrolled;
+        await touch(reading.cardX, from, up ? Math.max(reading.viewTop + 4, from - travel) : Math.min(reading.viewBottom - 4, from + travel));
+        drags++;
+        reading = await read(selector, line);
+        if (reading.scrolled === before) break;
+      }
+      readings.push({ tag, target: what, drags, ...reading });
+      expect(reading, `${what} whole and tappable after ${drags} drags`).toMatchObject({ whole: true, hit: true });
+      return reading;
+    };
+    const tap = async (what: string, selector: string) => {
+      const { x, y } = await reach(what, selector);
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+      await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      await settled(page);
+    };
+    return { touch, read, reach, tap };
+  };
+  try {
+    for (const surface of ["decisions", "attention"] as const) for (const goal of ["save", "details"] as const) for (const size of goals[goal]) {
+      for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const tag = `${surface}-${size.width}x${size.height}-${language}-${scheme}-${goal}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?decisions=secrets&lang=${language}`, size, scheme,
+          language, "reduce", true, 1, new Date("2026-11-26T18:00:00Z"));
+        try {
+          if (surface === "decisions") {
+            await page.locator("[data-mobile2-seat-open]").click();
+            await page.locator('[data-decision-strip="3"]').click();
+          } else await page.locator('[data-mobile2-open="attention"]').first().click();
+          const sheet = page.locator(`[data-mobile2-sheet="${surface}"]`);
+          await sheet.locator("[data-secret-request]").waitFor();
+          await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+          await settled(page);
+          const { reach, tap } = await finger(context, page, sheet, "[data-mobile2-sheet-body]", tag);
+          /* Details are read by the last line of their text. */
+          const targets = {
+            /* The field is read with the eye that stands over its right edge. */
+            row: `[data-decision-row="${envId}"]`, field: `[data-secret-request="${envId}"] form > div:first-child`,
+            save: `[data-secret-request="${envId}"] [data-secret-save]`, summary: `[data-secret-request="${envId}"] summary`,
+            line: `[data-secret-request="${envId}"] [data-secret-details] dl > div:last-child dd`,
+          };
+          await page.screenshot({ path: path.join(out, `${tag}-1-open.png`) });
+          await tap("row", targets.row);
+          await sheet.locator(`[data-secret-request="${envId}"]`).waitFor();
+          if (goal === "save") {
+            await tap("field", targets.field);
+            await page.keyboard.type("demo-value-only");
+            await settled(page);
+            expect((await reach("save", targets.save)).height).toBeGreaterThanOrEqual(44);
+            expect(await sheet.locator(targets.save).isEnabled()).toBe(true);
+          } else {
+            await tap("summary", targets.summary);
+            await sheet.locator("[data-secret-details][open]").waitFor();
+            await reach("line", targets.line, true);
+          }
+          await page.screenshot({ path: path.join(out, `${tag}-2-dragged.png`) });
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `${tag}-failed.png`) }).catch(() => {});
+          failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+    }
+    const legatus = fs.mkdtempSync(path.join(bundle, "legatus-"));
+    const screens = await serveEvidenceFixture(legatus, "src/components/attention/needsYouPanel.fixture.tsx");
+    const needs = (language: string) => `${screens.base}?lang=${language}&legatus=normal&scenario=forms&forms=2`;
+    const legatusList = "[data-legatus-column] [data-decision-list]";
+    try {
+      for (const size of [{ width: 320, height: 568 }, { width: 390, height: 365 }, { width: 390, height: 664 }]) {
+        for (const language of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+          const tag = `legatus-${size.width}x${size.height}-${language}-${scheme}`;
+          const { context, page, pageErrors } = await openFixture(browser, needs(language), size, scheme, language, "reduce", true);
+          try {
+            await page.locator('[data-mobile2-open="projects"]').click();
+            await page.locator("[data-mobile2-legatus]").click();
+            const answer = '[data-legatus-screen] [data-decision-card="open"] [data-decision-send]';
+            await page.locator(answer).waitFor();
+            await page.waitForFunction(() => document.getAnimations().every(animation => animation.playState !== "running"));
+            await settled(page);
+            const { touch, read, reach } = await finger(context, page, page.locator("body"), "[data-legatus-screen]", tag);
+            await page.screenshot({ path: path.join(out, `${tag}-1-open.png`) });
+            /* The shortest screen opens with Legatus's own card alone: a finger on it first brings a card up. */
+            let first = await read(answer);
+            for (let drags = 0; drags < 6 && first.cardBottom - first.cardTop <= 40; drags++) {
+              await touch(first.viewBottom / 2, first.viewBottom - 12, first.viewBottom - 102);
+              first = await read(answer);
+            }
+            expect((await reach("answer", answer)).height).toBeGreaterThanOrEqual(44);
+            expect(await page.locator(answer).isEnabled()).toBe(true);
+            await page.screenshot({ path: path.join(out, `${tag}-2-dragged.png`) });
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await page.screenshot({ path: path.join(out, `${tag}-failed.png`) }).catch(() => {});
+            failures.push(`${tag}: ${error instanceof Error ? error.message : String(error)}`);
+          } finally { await context.close(); }
+        }
+      }
+      /* The desktop Legatus list scrolls itself and keeps containment. */
+      for (const language of ["en", "uk"] as const) {
+        const { context, page } = await openFixture(browser, needs(language), { width: 1440, height: 900 }, "light", language, "reduce");
+        try {
+          const list = page.locator(legatusList);
+          await page.locator("[data-attention-count]").first().waitFor();
+          if (!await list.isVisible()) await page.locator("[data-attention-count]").first().click();
+          await list.waitFor();
+          expect(await list.evaluate(node => getComputedStyle(node).overscrollBehaviorY)).toBe("contain");
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, `legatus-desktop-${language}-failed.png`) }).catch(() => {});
+          failures.push(`desktop legatus ${language}: ${error instanceof Error ? error.message : String(error)}`);
+        } finally { await context.close(); }
+      }
+    } finally { screens.stop(); }
+    /* The desktop column's list scrolls itself, so it keeps containment too. */
+    const desktop = await openFixture(browser, `${server.base}?decisions=secrets&lang=en`, { width: 1440, height: 900 }, "light",
+      "en", "reduce", false, 1, new Date("2026-11-26T18:00:00Z"));
+    try {
+      const { page } = desktop;
+      const seat = page.locator("[data-kanban-seat]");
+      await seat.waitFor();
+      for (let index = 0; index < 3 && await page.locator("[data-attention-toast-dismiss]").count(); index++) {
+        await page.locator("[data-attention-toast-dismiss]").first().click();
+      }
+      if (await seat.getAttribute("data-collapsed") === "1") await seat.locator("[data-seat-collapse]").click();
+      await page.locator('[data-decision-strip="3"], [data-decision-tab-count="3"]').first().waitFor();
+      const strip = page.locator('[data-decision-strip="3"]');
+      if (!await strip.isVisible()) await page.locator('[data-report-log-toggle="open"]').click();
+      await strip.click();
+      const list = page.locator('[data-decision-column="decisions"] [data-decision-list]');
+      await list.waitFor();
+      expect(await list.evaluate(node => getComputedStyle(node).overscrollBehaviorY)).toBe("contain");
+    } catch (error) {
+      await desktop.page.screenshot({ path: path.join(out, "desktop-column-failed.png") }).catch(() => {});
+      failures.push(`desktop column: ${error instanceof Error ? error.message : String(error)}`);
+    } finally { await desktop.context.close(); }
+    fs.writeFileSync(path.join(out, "drag-readings.json"), JSON.stringify(readings, null, 2) + "\n");
     expect(failures, failures.join("\n")).toEqual([]);
     return readings.length;
   } finally {
@@ -1470,7 +1898,17 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
       step = "open worker-limit popover";
       await chip.click();
       await frame(page, "[data-worker-limit-popover]", `${name}-popover`);
-      await page.keyboard.press("Escape");
+      if (scene === "own") {
+        const field = page.locator('[data-worker-limit-input="project"]');
+        const value = Number(await field.inputValue());
+        await field.fill(String(value));
+        await field.press("Enter");
+        const project = await chip.getAttribute("data-worker-limit-chip");
+        await page.waitForFunction(({ project, value }) => {
+          const body = JSON.parse(document.documentElement.dataset.workerConfirmation ?? "{}");
+          return body.project === project && body.value === value;
+        }, { project, value });
+      } else await page.keyboard.press("Escape");
       await page.locator("[data-worker-limit-popover]").waitFor({ state: "detached" });
       if (!phone && scene === "machine") {
         // Exercise the production side dock, whose width owns the incumbent
@@ -1505,6 +1943,61 @@ export async function captureWorkerLimitFrames(browser: Browser, base: string, o
       await page.locator("[data-header-menu-workers] input").waitFor();
       await frame(page, "[data-header-menu-workers]", `${name}-settings-row`);
       await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings`);
+      if (scene === "own") {
+        const field = page.locator('[data-worker-limit-input="machine"]');
+        const value = Number(await field.inputValue());
+        await field.fill(String(value));
+        await field.press("Enter");
+        await page.waitForFunction(value => {
+          const body = JSON.parse(document.documentElement.dataset.workerConfirmation ?? "{}");
+          return body.project === undefined && body.value === value;
+        }, value);
+      }
+      if (scene === "machine") {
+        /* The installation's Legatus switch under the worker limit (docs/design/legatus/build-plan.md, slice 9):
+           off until turned on, its state first in words, its label on the sibling rows' inset, a whole phone target. */
+        step = "Legatus switch";
+        const row = page.locator('[data-legatus-setting="settings"]');
+        await row.locator('[role="switch"]:not([disabled])').waitFor();
+        const legatus = async (state: "off" | "on") => {
+          const reading = await row.evaluate((element) => {
+            const label = element.querySelector("[data-settings-line]")!.getBoundingClientRect();
+            const sibling = document.querySelector("[data-worker-limit-title]")!.getBoundingClientRect();
+            const control = element.querySelector('[role="switch"]')!.getBoundingClientRect();
+            return { labelX: label.left, siblingX: sibling.left, switchW: control.width, switchH: control.height,
+              checked: element.querySelector('[role="switch"]')!.getAttribute("aria-checked"), text: element.textContent ?? "" };
+          });
+          readings.push({ name: `${name}-legatus-${state}`, ...reading });
+          if (reading.checked !== String(state === "on")) failures.push(`${name}: Legatus switch reads ${reading.checked}, wanted ${state}`);
+          if (!reading.text.startsWith(translate(lang, "settings.legatus.label") + translate(lang, state === "on" ? "settings.legatus.on" : "settings.legatus.off"))) failures.push(`${name}: Legatus row reads ${reading.text}`);
+          if (Math.abs(reading.labelX - reading.siblingX) > .5) failures.push(`${name}: Legatus label x ${reading.labelX}, sibling ${reading.siblingX}`);
+          if (phone && (reading.switchW < 44 || reading.switchH < 44)) failures.push(`${name}: Legatus switch target ${reading.switchW}x${reading.switchH}`);
+          await frame(page, '[data-legatus-setting="settings"]', `${name}-legatus-${state}`);
+        };
+        await legatus("off");
+        await row.locator('[role="switch"]').click();
+        await page.locator('[data-legatus-setting="settings"][data-legatus-enabled="true"] [role="switch"]:not([disabled])').waitFor();
+        await row.evaluate((node) => Promise.all(node.getAnimations({ subtree: true }).map((animation) => animation.finished)));
+        await legatus("on");
+        await frame(page, phone ? "[data-mobile2-sheet='settings']" : "[data-settings-window]", `${name}-settings-legatus-on`);
+        await page.locator(phone ? "[data-settings-back]" : '[data-settings-section-row="general"]').click();
+        await row.waitFor({ state: "detached" });
+        await page.evaluate(() => document.documentElement.setAttribute("data-fail-legatus-reads", ""));
+        await page.locator('[data-settings-section-row="roles"]').click();
+        const unread = row.getByRole("alert");
+        await unread.waitFor();
+        const unavailable = await row.innerText();
+        const retry = row.getByRole("button", { name: translate(lang, "settings.privacy.retry"), exact: true });
+        if (unavailable.includes(translate(lang, "settings.legatus.off")) || unavailable.includes(translate(lang, "settings.legatus.on"))
+          || await row.getByRole("switch").count() || await unread.innerText() !== translate(lang, "settings.legatus.unread")) {
+          failures.push(`${name}: unavailable Legatus setting reads ${unavailable}`);
+        }
+        if (phone && (await retry.boundingBox())!.height < 44) failures.push(`${name}: Legatus retry target is under 44px`);
+        await frame(page, '[data-legatus-setting="settings"]', `${name}-legatus-unavailable`);
+        await page.evaluate(() => document.documentElement.removeAttribute("data-fail-legatus-reads"));
+        await retry.click();
+        await row.locator('[role="switch"][aria-checked="true"]:not([disabled])').waitFor();
+      }
       if (!phone && scene === "machine") {
         await page.keyboard.press("Escape");
         await page.locator("[data-rail-overview]").click();
@@ -1583,8 +2076,8 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
       const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${mobile ? "fast-tts=1&runtime=structured#c=conversation_running" : "scenario=fast-tts#c=conversation_export-impl"}`, { width, height: mobile ? 844 : 900 }, scheme, "en", "reduce", mobile);
       try {
         /* The phone reads aloud from the control beside the message (its header carries none). */
-        const control = page.locator(mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
-        const phase = mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-tts-header]';
+        const control = page.locator(mobile ? '[data-tts-message] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
+        const phase = mobile ? '[data-tts-message] [data-tts-trigger]' : '[data-tts-header]';
         await control.waitFor({ timeout: 20000 });
         await page.waitForFunction((selector) => !!document.querySelector(`${selector}:enabled`), phase);
         const prefix = `${mobile ? "phone" : "desktop"}-${width}-${scheme}`;
@@ -1654,7 +2147,7 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
     if (mobile) {
       const { context, page } = await openFixture(browser, `${server.base}?fast-tts=1&seatnoise=ii&runtime=structured#c=conversation_running`, { width: 390, height: 844 }, "dark", "uk", "reduce", true);
       try {
-        await page.locator('[data-mobile-message-actions] [data-tts-trigger]:enabled').last().waitFor();
+        await page.locator('[data-tts-message] [data-tts-trigger]:enabled').last().waitFor();
         /* The seat's report button stays on the bar next to the attention badge, and the bar carries no speech control. */
         expect(await page.locator('[data-mobile2-bar] [data-mobile2-open="reports"]').count()).toBe(1);
         expect(await page.locator('[data-mobile2-bar] [data-tts-header], [data-mobile2-bar] [data-tts-trigger]').count()).toBe(0);
@@ -1679,7 +2172,7 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
       clockMode = true;
       const { context, page } = await openFixture(browser, `${server.base}?fast-tts=1&runtime=structured#c=conversation_running`, { width: 390, height: 844 }, "light", "en", "reduce", true);
       try {
-        const control = page.locator('[data-mobile-message-actions] [data-tts-trigger]:enabled').last(); await control.waitFor();
+        const control = page.locator('[data-tts-message] [data-tts-trigger]:enabled').last(); await control.waitFor();
         await page.evaluate(async () => {
           const context = new AudioContext({ sampleRate: 24000 });
           const nativeClose = context.close.bind(context);
@@ -1698,10 +2191,10 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
           window.AudioContext = function () { return context; } as unknown as typeof AudioContext;
           (window as unknown as { capturedSpeech: { chunks: number[][]; frames: number[]; clock: AudioContext; close: () => Promise<void> } }).capturedSpeech = { chunks, frames, clock: context, close: nativeClose };
         });
-        await control.click(); await page.waitForFunction(() => document.querySelector('[data-mobile-message-actions] [data-tts-trigger][data-tts-phase="playing"]'));
+        await control.click(); await page.waitForFunction(() => document.querySelector('[data-tts-message] [data-tts-trigger][data-tts-phase="playing"]'));
         await page.waitForTimeout(2000);
         await page.evaluate(() => { const until = performance.now() + 500; while (performance.now() < until) { /* stall UI across the queued join */ } });
-        await page.waitForFunction(() => document.querySelector('[data-mobile-message-actions] [data-tts-trigger][data-tts-phase="idle"]'), undefined, { timeout: 15000 });
+        await page.waitForFunction(() => document.querySelector('[data-tts-message] [data-tts-trigger][data-tts-phase="idle"]'), undefined, { timeout: 15000 });
         await page.waitForTimeout(50);
         const output = await page.evaluate(() => {
           const evidence = (window as unknown as { capturedSpeech: { chunks: number[][]; clock: AudioContext } }).capturedSpeech;
@@ -1714,7 +2207,7 @@ export async function captureFastTtsHeaders(browser: Browser, mobile: boolean): 
         expect(providerTexts).toHaveLength(3);
         // Cached replay buys nothing, and Stop removes old samples promptly.
         await page.evaluate(() => { const evidence = (window as unknown as { capturedSpeech: { chunks: number[][]; frames: number[] } }).capturedSpeech; evidence.chunks.length = 0; evidence.frames.length = 0; });
-        await control.click(); await page.waitForFunction(() => document.querySelector('[data-mobile-message-actions] [data-tts-trigger][data-tts-phase="playing"]'));
+        await control.click(); await page.waitForFunction(() => document.querySelector('[data-tts-message] [data-tts-trigger][data-tts-phase="playing"]'));
         const stopped = await control.evaluate((node) => {
           const evidence = (window as unknown as { capturedSpeech: { clock: AudioContext } }).capturedSpeech;
           (node as HTMLButtonElement).click(); return evidence.clock.currentTime;
@@ -1768,7 +2261,7 @@ import { SpeakButton } from "@/components/feed/SpeakButton";
 import { conversationSpeech } from "@/components/feed/conversationSpeech";
 const text = ${JSON.stringify(answer)};
 conversationSpeech("measurement").select({ id: "answer", text, roots: () => Array.from(document.querySelectorAll("[data-tts-body]")) });
-createRoot(document.getElementById("root")!).render(<div data-feed-kind="prose"><header><h1>Speech measurement</h1>{location.search.includes("base") ? <Base text={text}/> : <SpeakButton scope="measurement" header/>}</header><div data-tts-message="answer"><div data-tts-body>{text}</div></div></div>);`);
+createRoot(document.getElementById("root")!).render(<div data-feed-kind="answer"><header><h1>Speech measurement</h1>{location.search.includes("base") ? <Base text={text}/> : <SpeakButton scope="measurement" header/>}</header><div data-tts-message="answer"><div data-tts-body>{text}</div></div></div>);`);
   const configRoot = path.join(os.homedir(), ".config");
   const readSetting = (name: string): string | null => {
     for (const folder of ["delegatus", "agent-log-viewer", "live-log-viewer"]) {
@@ -1970,8 +2463,8 @@ export async function captureSeatMandateHandover(browser: Browser, base: string,
           expect(Math.abs(state.top - initial.top)).toBeLessThanOrEqual(2);
         }
         expect(held.beforeReply).toBe(true); expect(resolved.beforeReply).toBe(true);
-        expect(held.recordKind).toBe("mandate");
-        expect(resolved.recordKind).toBe(engine === "claude" ? "sysmsg" : "user");
+        /* One card for both engines, whatever record the mandate arrived in. */
+        expect([held.recordKind, resolved.recordKind]).toEqual(["card", "card"]);
         expect(lapses).toEqual([]); expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     }
@@ -2060,123 +2553,6 @@ export async function capturePrototypeAlignment(page: Page, scope: string) {
 }
 
 
-/** Fish Audio model choices in the real message controls, without provider calls. */
-export async function captureFishAudioMenu(browser: Browser, mobile: boolean): Promise<void> {
-  const { expect } = await import("bun:test");
-  const os = await import("node:os");
-  const out = path.join(os.homedir(), "Pictures/delegatus-review/fish-audio");
-  fs.mkdirSync(out, { recursive: true });
-  const fish = { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro-free", voice: "default", cap: 4000, freeUntil: "2026-11-30", freeEnded: false };
-  const speech = { backend: "fishaudio", lockedByEnv: false, options: [
-    { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
-    { id: "elevenlabs", available: false, keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: "default", cap: 4000 },
-    { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 }, fish,
-  ] };
-  const server = await serveEvidenceFixture(path.resolve(".artifacts/fish-audio", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, { "/api/tts/backend": speech });
-  const readings: unknown[] = [];
-  try {
-    for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
-      const height = width === 320 ? 640 : mobile ? 844 : width === 1000 ? 700 : 900;
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${mobile ? "fast-tts=1&runtime=structured#c=conversation_running" : "scenario=fast-tts#c=conversation_export-impl"}`, { width, height }, scheme, locale, "reduce", mobile);
-      try {
-        const current = structuredClone(speech);
-        const saves: unknown[] = [];
-        await page.route("**/api/tts/backend", async (route) => {
-          if (route.request().method() === "POST") {
-            const body = route.request().postDataJSON(); saves.push(body);
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: body.model } : option);
-          }
-          await route.fulfill({ json: current });
-        });
-        await page.route("**/api/tts/voices?*", async (route) => route.fulfill({ json: { backend: "fishaudio", voices: [], truncated: false, selected: { id: "default", name: null, known: true } } }));
-        await page.route("**/api/tts", async (route) => {
-          if (route.request().method() !== "POST") { await route.fallback(); return; }
-          await route.fulfill({ status: 403, json: { error: "provider refused", code: "fishaudio-free-refused" } });
-        });
-        const control = page.locator(mobile ? '[data-mobile-message-actions] [data-tts-trigger]' : '[data-kanban-reader="conversation_export-impl"] [data-tts-header]').last();
-        await control.waitFor({ timeout: 20000 });
-        // The first navigation may already have read the fixture response; the menu refresh is authoritative.
-        await control.click({ button: "right" });
-        const menu = page.locator("[data-tts-menu]"); await menu.waitFor();
-        const group = menu.getByRole("group").filter({ hasNot: page.locator("input") });
-        expect(await group.getByRole("menuitemradio").count()).toBe(2);
-        expect(await menu.locator("[data-tts-provider]").count()).toBe(4);
-        expect(await menu.textContent()).toContain(locale === "en" ? "free until" : "безкоштовно до");
-        expect(await menu.textContent()).not.toMatch(/left click|лівий клік/);
-        expect(await menu.getByRole("menuitemradio").filter({ hasText: "Fish Audio" }).first().textContent()).toBe("Fish Audio");
-        const prefix = `${mobile ? "phone" : "desktop"}-${width}-${locale}-${scheme}`;
-        const readGeometry = () => menu.evaluate((node) => {
-          const menu = node.getBoundingClientRect();
-          const controls = [...node.querySelectorAll<HTMLButtonElement>("button")].map((button) => { const box = button.getBoundingClientRect(); return { label: button.textContent?.trim(), left: box.left, right: box.right, top: box.top, bottom: box.bottom, height: box.height, width: box.width }; });
-          return { left: menu.left, right: menu.right, top: menu.top, bottom: menu.bottom, background: getComputedStyle(node).backgroundColor, sideways: node.scrollWidth > node.clientWidth, controls };
-        });
-        for (const state of ["free", "paid", "ended"] as const) {
-          const models = group.getByRole("menuitemradio");
-          if (state === "paid") {
-            await models.nth(1).click(); await menu.waitFor({ state: "hidden" });
-            expect(saves).toEqual([{ backend: "fishaudio", model: "s2.1-pro" }]);
-            await control.click({ button: "right" }); await menu.waitFor();
-            expect(await models.nth(1).getAttribute("aria-checked")).toBe("true");
-            expect(await menu.textContent()).toContain(locale === "en" ? "Cyrillic letters cost about twice" : "вдвічі дорожче");
-            expect(await menu.textContent()).not.toContain("UTF-8");
-          }
-          if (state === "ended") {
-            current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, model: "s2.1-pro-free", freeEnded: true } : option);
-            await page.keyboard.press("Escape"); await control.click({ button: "right" }); await menu.waitFor();
-            await page.waitForFunction((label) => document.querySelector("[data-tts-menu]")?.textContent?.includes(label), locale === "en" ? "free period ended" : "безкоштовний період закінчився");
-          }
-          await models.nth(1).scrollIntoViewIfNeeded();
-          const geometry = await readGeometry();
-          expect(geometry.left).toBeGreaterThanOrEqual(0); expect(geometry.right).toBeLessThanOrEqual(width);
-          expect(geometry.top).toBeGreaterThanOrEqual(0); expect(geometry.bottom).toBeLessThanOrEqual(height);
-          expect(geometry.sideways).toBe(false); expect(geometry.background).not.toBe("rgba(0, 0, 0, 0)");
-          const modelBoxes = geometry.controls.slice(-2);
-          expect(modelBoxes[0]!.bottom).toBeLessThanOrEqual(modelBoxes[1]!.top);
-          expect(modelBoxes[1]!.bottom).toBeLessThanOrEqual(geometry.bottom);
-          if (mobile) for (const box of modelBoxes) { expect(box.height).toBeGreaterThanOrEqual(44); expect(box.width).toBeGreaterThanOrEqual(44); }
-          await page.screenshot({ path: path.join(out, `${prefix}-${state}.png`) });
-          const text = (await menu.textContent()) ?? "";
-          // The selection is marked on the chosen model row only, the ended state promises no free read, and the provider has one name.
-          expect(text).not.toMatch(/\.\./); expect(text).not.toContain("fishaudio ·");
-          expect(await menu.getByRole("menuitemradio").first().evaluate((node) => node.className.includes("bg-accent/10"))).toBe(false);
-          if (state === "ended") { expect(text).not.toMatch(/No charge|Без оплати/); expect(text).not.toMatch(/Right-click|правою кнопкою/); }
-          const alertFrame = state === "free" ? "alert-refused" : state === "ended" ? "alert-ended" : null;
-          let alertReading: unknown = null;
-          if (alertFrame) {
-            await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-            await control.click();
-            const alert = page.locator("[data-tts-alert]"); await alert.first().waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-            expect(await alert.count()).toBe(1);
-            const words = await alert.evaluate((node) => ({ text: node.textContent ?? "", wordBreak: getComputedStyle(node).wordBreak, overflowWrap: getComputedStyle(node).overflowWrap, sideways: node.scrollWidth > node.clientWidth }));
-            expect(words.wordBreak).not.toBe("break-all"); expect(words.sideways).toBe(false); expect(words.text).not.toMatch(/HTTP|\.\./);
-            expect(words.text).toMatch(mobile ? /Press and hold|Затисніть/ : /Right-click|правою кнопкою/);
-            if (mobile) expect(words.text).not.toMatch(/Right-click|правою кнопкою/);
-            await page.screenshot({ path: path.join(out, `${prefix}-${alertFrame}.png`) });
-            alertReading = words;
-            await page.keyboard.press("Escape"); await alert.waitFor({ state: "detached" });
-            if (state === "free") { await control.click({ button: "right" }); await menu.waitFor(); }
-          }
-          readings.push({ width, height, locale, scheme, state, geometry, alert: alertReading });
-        }
-        if (mobile) {
-          current.options = current.options.map((option) => option.id === "fishaudio" ? { ...option, available: false } : option);
-          const prefix = `phone-${width}-${locale}-${scheme}`;
-          await control.click({ button: "right" }); await menu.waitFor();
-          await page.waitForFunction(() => /Fish Audio API|API-ключ Fish Audio/.test(document.querySelector("[data-tts-menu]")?.textContent ?? ""));
-          await page.keyboard.press("Escape"); await menu.waitFor({ state: "hidden" });
-          await control.click();
-          const alert = page.locator("[data-tts-alert]"); await alert.waitFor({ timeout: 8000 }); await page.waitForTimeout(200);
-          expect(await alert.count()).toBe(1); expect(await alert.textContent()).toContain("fishaudio-api-key");
-          await page.screenshot({ path: path.join(out, `${prefix}-alert-missing.png`) });
-        }
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    }
-    fs.mkdirSync("evidence/fish-audio", { recursive: true });
-    fs.writeFileSync(`evidence/fish-audio/${mobile ? "phone" : "desktop"}.json`, JSON.stringify({ driver: mobile ? "src/components/mobile/issue1671Evidence.browser.test.tsx" : "src/components/kanban/kanbanBoard.browser.test.tsx", readings }, null, 2) + "\n");
-  } finally { server.stop(); }
-}
-
 /** Read-aloud provider voice choices, rendered by both existing surface drivers. */
 export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolean): Promise<void> {
   const { expect } = await import("bun:test");
@@ -2185,7 +2561,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(path.resolve(".artifacts/read-aloud-voice", mobile ? "phone" : "desktop"), mobile ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined);
   const readings: unknown[] = [];
-  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "fish-jarvis", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
+  const states = ["loaded", "filtered", "typed-unlisted", "loading", "failed", "unconfigured", "locked", "selected-unknown", "long-selected-name", "alert-voice-not-found"] as const;
   try {
     for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of mobile ? [320, 390] : [1440, 1000]) {
       const height = mobile ? (width === 320 ? 640 : 844) : width === 1000 ? 700 : 900;
@@ -2196,11 +2572,10 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
       let listCalls = 0; let synthesisCalls = 0; const saves: unknown[] = [];
       let release: (() => void) | undefined;
       let controlsReachable: { provider: boolean; voiceInput: boolean } | undefined;
-      const speech = () => ({ backend: state === "fish-jarvis" ? "fishaudio" : "elevenlabs", lockedByEnv: false, options: [
+      const speech = () => ({ backend: "elevenlabs", lockedByEnv: false, options: [
         { id: "openai", available: false, keyPath: "$CONFIG/openai-api-key", model: "gpt-4o-mini-tts", voice: "alloy", cap: 4000 },
         { id: "elevenlabs", available: state !== "unconfigured", keyPath: "$CONFIG/elevenlabs-api-key", model: "eleven_v4_turbo", voice: state === "selected-unknown" || state === "alert-voice-not-found" ? "unknown-voice" : "voice-0", voiceLockedByEnv: state === "locked", cap: 4000 },
         { id: "soniox", available: false, keyPath: "$CONFIG/soniox-api-key", model: "tts-rt-v2", voice: "Adrian", cap: 4000 },
-        { id: "fishaudio", available: true, keyPath: "$CONFIG/fishaudio-api-key", model: "s2.1-pro", voice: "public-jarvis", cap: 4000 },
       ] });
       try {
         await page.route("**/api/tts/backend", async (route) => {
@@ -2211,8 +2586,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           listCalls++;
           if (state === "loading") await new Promise<void>((resolve) => { release = resolve; });
           if (state === "failed") { await route.fulfill({ status: 502, json: { error: "Missing voices_read permission", code: "provider-refused" } }); return; }
-          const fish = state === "fish-jarvis";
-          await route.fulfill({ json: { backend: fish ? "fishaudio" : "elevenlabs", voices: fish ? [{ id: "public-jarvis", name: "Jarvis", own: false }] : voices(), truncated: false, selected: { id: fish ? "public-jarvis" : state === "selected-unknown" ? "unknown-voice" : "voice-0", name: fish ? "Jarvis" : state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
+          await route.fulfill({ json: { backend: "elevenlabs", voices: voices(), truncated: false, selected: { id: state === "selected-unknown" ? "unknown-voice" : "voice-0", name: state === "selected-unknown" ? null : state === "long-selected-name" ? longVoiceName : "Delegatus", known: state !== "selected-unknown" } } });
         });
         await page.route("**/api/tts", async (route) => {
           if (route.request().method() !== "POST") { await route.fallback(); return; }
@@ -2222,7 +2596,7 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
         for (const next of states) {
           state = next; const beforeCalls = listCalls; const beforeSaves = saves.length;
           await page.reload();
-          const control = page.locator(mobile ? "[data-mobile-message-actions] [data-tts-trigger]" : "[data-kanban-reader=conversation_export-impl] [data-tts-message] [data-tts-trigger]").last();
+          const control = page.locator(mobile ? "[data-tts-message] [data-tts-trigger]" : "[data-kanban-reader=conversation_export-impl] [data-tts-message] [data-tts-trigger]").last();
           await control.waitFor({ timeout: 20000 });
           await page.waitForFunction(() => [...document.querySelectorAll("[data-tts-trigger]")].some((node) => !(node as HTMLButtonElement).disabled));
           const prefix = `${mobile ? "phone" : "desktop"}-${width}-${locale}-${scheme}-${state}`;
@@ -2287,7 +2661,6 @@ export async function captureReadAloudVoiceMenu(browser: Browser, mobile: boolea
           }
           if (state === "unconfigured") expect(listCalls).toBe(beforeCalls);
           if (state === "locked") expect(await input.count()).toBe(0);
-          if (state === "fish-jarvis") { expect(await menu.textContent()).toContain("s2.1-pro · Jarvis"); expect(reading.providerRows.join(" ")).not.toContain("voice-0"); }
           if (state === "loaded") expect(reading.providerRows.join(" ")).not.toContain("Delegatus ·");
           if (state === "selected-unknown") expect(await group.getByRole("alert").textContent()).toContain("unknown-voice");
           await page.screenshot({ path: path.join(out, `${prefix}.png`) });
@@ -2509,13 +2882,12 @@ export async function captureTelegramMultiBot(browser: Browser, base: string, ou
             if (entry.dot[0]! < 44 || entry.dot[1]! < 44 || !entry.opens) throw new Error(`rail Telegram dot ${JSON.stringify(entry)}`);
             railDot = entry;
           } else {
-            const footer = page.locator("[data-rail-footer]").first();
-            await footer.waitFor();
-            if (await footer.getAttribute("data-rail-footer") === "folded") await page.click("[data-rail-footer-toggle]");
-            await page.locator(`button[aria-label="${lang === "uk" ? "Підключення Telegram" : "Telegram connection"}"]`).click();
+            await page.locator("[data-rail-menu]").click();
+            await page.locator("[data-rail-menu-settings]").click();
+            await page.locator('[data-settings-section-row="telegram"]').click();
           }
-          /* The panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
-          await page.locator("[data-telegram-bot-open]").click();
+          /* The phone panel's bot row opens the Settings window on Telegram; a chat's bots are on its page. */
+          if (phone) await page.locator("[data-telegram-bot-open]").click();
           const panel = page.locator("[data-settings-window], [data-mobile2-sheet='settings']");
           await panel.locator("[data-telegram-settings]").waitFor();
           const row = panel.locator("[data-telegram-chat-row]").filter({ hasText: "Team Reports" }).first();
@@ -2580,6 +2952,8 @@ interface SettingsFrame {
   scene: string;
   query?: string;
   section?: string;
+  /** The page is opened at a public name instead of loopback. */
+  remote?: boolean;
   /** The row to press, then what else to do: every step runs through the product's own controls. */
   steps?: (page: Page, phone: boolean) => Promise<unknown>;
   /** The state's defining element, in view at the frame. */
@@ -2620,7 +2994,8 @@ const removeTool = (name: string) => async (page: Page) => {
   await page.waitForFunction(() => document.activeElement?.matches("[data-voice-tools]"), undefined, { timeout: 10_000 });
 };
 
-const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>): SettingsFrame => ({
+const planKeys = (scene: string, selector: string, interact?: (row: Locator) => Promise<unknown>, remote = false): SettingsFrame => ({
+  ...(remote ? { remote } : {}),
   surface: "window", name: `chatgpt-plan-${scene}`, scene: "voice-file", query: `chatgptplan=${scene}`, section: "keys",
   steps: async page => {
     const row = page.locator("[data-keys-row='chatgpt-plan']");
@@ -2628,6 +3003,20 @@ const planKeys = (scene: string, selector: string, interact?: (row: Locator) => 
     if (await row.evaluate(element => element.previousElementSibling?.getAttribute("data-keys-row")) !== "openai")
       throw new Error("ChatGPT plan must follow the OpenAI key");
     await interact?.(row);
+    const read = await row.evaluate(element => {
+      const left = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return range.getClientRects()[0]!.left; };
+      const input = element.querySelector<HTMLInputElement>("[data-chatgpt-plan-paste] input");
+      let clipped = 0;
+      if (input) {
+        const style = getComputedStyle(input);
+        const pen = document.createElement("canvas").getContext("2d")!;
+        pen.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+        clipped = pen.measureText(input.placeholder).width - (input.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight));
+      }
+      return { offColumn: left(element.querySelector("span.font-semibold")!) - left(element.previousElementSibling!.querySelector("span.font-semibold")!), clipped };
+    });
+    if (Math.abs(read.offColumn) > 1) throw new Error(`The plan row starts ${read.offColumn.toFixed(1)} px off the key names`);
+    if (read.clipped > 0) throw new Error(`The address placeholder is cut by ${read.clipped.toFixed(1)} px`);
   },
   defining: `[data-keys-row='chatgpt-plan']${selector}`,
 });
@@ -2637,6 +3026,31 @@ const noPlanAction = async (row: Locator) => {
 const PLAN_FRAMES = [
   planKeys("disconnected", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("connecting", "[data-chatgpt-plan-state='connecting'] button"),
+  planKeys("waiting", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste] input"),
+  /* Opened at a public address: pressing the button opens no tab. The row says what will happen, with the link, the field and this attempt's tunnel. */
+  planKeys("remote", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-tunnel='53682']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-open]").waitFor();
+    if (row.page().context().pages().length !== 1) throw new Error("A remote sign-in opened a tab before its guidance was on screen");
+    for (const part of ["remote", "clipboard", "paste-submit"]) await row.locator(`[data-chatgpt-plan-${part}]`).waitFor();
+  }, true),
+  /* Reloaded while it waited: the same link and tunnel, with nothing pressed. */
+  planKeys("remote-returned", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-open]", undefined, true),
+  planKeys("remote-denied", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-clipboard-state='denied']", async row => {
+    await row.locator("[data-chatgpt-plan-start]").click();
+    await row.locator("[data-chatgpt-plan-clipboard]").click();
+  }, true),
+  planKeys("refused", "[data-chatgpt-plan-state='connecting'] [data-chatgpt-plan-paste-refusal='paste_other_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+  }),
+  planKeys("ended", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-paste-refusal='paste_no_attempt']", async row => {
+    await row.locator("[data-chatgpt-plan-paste] input").fill("http://127.0.0.1:1/auth/callback?state=fixture&code=fixture");
+    await row.locator("[data-chatgpt-plan-paste-submit]").click();
+    // The field goes with the attempt and the list moves up under the pointer: no row is framed hovered.
+    await row.locator("[data-chatgpt-plan-paste]").waitFor({ state: "detached" });
+    await row.page().mouse.move(0, 0);
+  }),
   planKeys("connected", " [data-keys-menu][role=menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     const menu = row.getByRole("menu");
@@ -2654,7 +3068,10 @@ const PLAN_FRAMES = [
     await row.locator("[role=status]").nth(1).waitFor();
     await row.locator("[data-chatgpt-plan-start]").waitFor();
   }),
-  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]"),
+  planKeys("reconnect", "[data-chatgpt-plan-state='reconnect_required'] [data-chatgpt-plan-start]", async row => {
+    const actions = await row.locator("button:not([data-chatgpt-plan-menu])").count();
+    if (actions !== 1) throw new Error(`A rejected registration offered ${actions} actions`);
+  }),
   planKeys("limit", "[data-chatgpt-plan-state='plan_limit'] [data-keys-menu]", async row => {
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
@@ -2663,9 +3080,7 @@ const PLAN_FRAMES = [
     await row.locator("[data-chatgpt-plan-menu]").click();
     await row.locator("[data-keys-menu-item='plan-usage'][role=menuitem]").waitFor();
   }),
-  planKeys("remote", "[data-chatgpt-plan-state='remote_browser']", noPlanAction),
   planKeys("staging", "[data-chatgpt-plan-state='off_staging']", noPlanAction),
-  planKeys("unconfigured", "[data-chatgpt-plan-state='off_unconfigured']", noPlanAction),
   planKeys("unsupported", "[data-chatgpt-plan-state='off_unsupported_platform']", noPlanAction),
   planKeys("declined", "[data-chatgpt-plan-state='not_connected'] [data-chatgpt-plan-start]"),
   planKeys("unconfirmed", " a[href='https://chatgpt.com/settings']"),
@@ -2755,6 +3170,11 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "telegram", name: "chat-ok", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-posts-as]" },
   { surface: "telegram", name: "chat-refused", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000303"'), defining: "[data-telegram-delivery='refused']", absent: /switch posting on|увімкніть дописи/ },
   { surface: "telegram", name: "chat-clone", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-bot='Nova']" },
+  /* Storing a group's messages through its paired clone: off, on with its last read, refused, and refused at the switch. */
+  { surface: "telegram", name: "chat-intake-off", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=false]" },
+  { surface: "telegram", name: "chat-intake-on", scene: "telegram-intake", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-chat-intake][aria-checked=true]", absent: /intake_|rate_limited/ },
+  { surface: "telegram", name: "chat-intake-refused", scene: "telegram-intake-refused", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000202"'), defining: "[data-telegram-intake-refused]", absent: /rate_limited/ },
+  { surface: "telegram", name: "chat-intake-not-owner", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000202"'); await page.locator("[data-telegram-chat-intake]").click(); }, defining: "[data-telegram-failure='intake_not_owner_group']" },
   { surface: "telegram", name: "chat-no-suggestion", scene: "telegram-rest", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000505"'), defining: "[data-telegram-chat-alias]" },
   { surface: "telegram", name: "chat-post-refused", scene: "telegram-rest", query: "refuse=1", section: "telegram", steps: async (page) => { await pressRow(page, 'data-telegram-chat-row="-1000000000101"'); await page.locator("[data-telegram-chat-test]").click(); }, defining: "[data-telegram-failure]" },
   { surface: "telegram", name: "chat-long-title", scene: "telegram-long", section: "telegram", steps: async (page) => pressRow(page, 'data-telegram-chat-row="-1000000000101"'), defining: "[data-telegram-chat-name]" },
@@ -2818,11 +3238,230 @@ const SETTINGS_FRAMES: SettingsFrame[] = [
   { surface: "voice", name: "details-api", scene: "voice-file", section: "voice", query: "dev=default", details: true, defining: "[data-settings-details]" },
 ];
 
+/* «Agent mapping» as a page of «Roles and workers» (2026-12-02): the accounts read while it is out, after it failed,
+   answered with every engine signed in, and answered with Codex signed out (its banner); the section before the page
+   opens and after back; the Accounts page its sign-in opens and the return from it to a lower row; Dictation as a section of its own. Each mapping frame also
+   asserts the table fits the window's width (nothing scrolls sideways) and, from 900 px, that every role name takes one
+   line. A delayed answer is measured against the loading screen: no row moves or changes height. */
+const MAPPING_ROW = "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']";
+const NOT_CONNECTED = /is not connected|не підключено/;
+async function noSidewaysScroll(page: Page) {
+  const over = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]");
+    const table = document.querySelector<HTMLElement>("[data-agent-mapping]");
+    if (!scroller) return -1;
+    const rows = [...document.querySelectorAll<HTMLElement>("[data-mapping-row]")].map((row) => row.getBoundingClientRect().right - scroller.getBoundingClientRect().right);
+    return Math.max(scroller.scrollWidth - scroller.clientWidth, table ? table.scrollWidth - table.clientWidth : 0, ...rows);
+  });
+  if (over > 1) throw new Error(`the mapping runs ${over.toFixed(1)} px past the window's width`);
+  /* No role name ends in an ellipsis: a name wider than its cell takes a second line. */
+  const cut = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")]
+    .filter((name) => name.scrollWidth > name.clientWidth + 1).map((name) => name.textContent ?? ""));
+  if (cut.length) throw new Error(`role names cut: ${cut.join(" | ")}`);
+  const wrapped = await page.evaluate(() => innerWidth < 900 ? [] : [...document.querySelectorAll<HTMLElement>("[data-mapping-row] [title]")].filter((name) => {
+    const range = document.createRange();
+    range.selectNodeContents(name);
+    return new Set([...range.getClientRects()].filter((rect) => rect.width > 0).map((rect) => Math.round(rect.top))).size > 1;
+  }).map((name) => name.textContent ?? ""));
+  if (wrapped.length) throw new Error(`role names wrap: ${wrapped.join(" | ")}`);
+}
+/* Where every line above the rows and every row stands, in the scroller's own coordinates. */
+const mappingGeometry = (page: Page) => page.evaluate(() => {
+  const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+  const origin = scroller.getBoundingClientRect().top - scroller.scrollTop;
+  return Object.fromEntries([...scroller.querySelectorAll<HTMLElement>("[data-mapping-legend], [data-mapping-head], [data-mapping-group] > :first-child, [data-mapping-row]")].map((element, index) => {
+    const box = element.getBoundingClientRect();
+    return [element.getAttribute("data-mapping-row") ?? `line ${index}`, { top: box.top - origin, height: box.height }];
+  }));
+});
+const settled = (page: Page) => page.evaluate(() => document.fonts.ready.then(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))));
+/* The accounts answer while the table is on screen, every engine signed in: nothing above or inside the rows moves. */
+const mappingArrive = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-accounts='loading']").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  await page.evaluate(() => { document.querySelector("[data-settings-scroller], [data-mobile2-sheet-body]")!.scrollTop = 0; });
+  await settled(page);
+  const before = await mappingGeometry(page);
+  await page.evaluate(() => window.dispatchEvent(new Event("mapping-answer")));
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]") && document.querySelector("[data-mapping-headroom]"), undefined, { timeout: 20_000 });
+  await settled(page);
+  const after = await mappingGeometry(page);
+  const moved = Object.entries(before).flatMap(([key, was]) => {
+    const now = after[key];
+    return !now || Math.abs(now.top - was.top) > 1 || Math.abs(now.height - was.height) > 1 ? [`${key} ${was.top.toFixed(1)}/${was.height.toFixed(1)} -> ${now ? `${now.top.toFixed(1)}/${now.height.toFixed(1)}` : "gone"}`] : [];
+  });
+  if (!before.builder || !before["issue-reporter"]) throw new Error("the measurement reads no rows");
+  if (moved.length) throw new Error(`the answer moved ${moved.length}: ${moved.slice(0, 4).join("; ")}`);
+  await noSidewaysScroll(page);
+};
+/* A stale reading draws nothing on the rows: no headroom, and no danger colour beyond a «very heavy» cost chip. */
+const mappingStale = async (page: Page) => {
+  await mappingAnswered(page);
+  const marks = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mapping-row] *")]
+    .filter((element) => element.matches("[data-mapping-headroom]") || (element.classList.contains("text-danger") && !element.matches("[data-cost-class='very-heavy']")))
+    .map((element) => element.textContent ?? ""));
+  if (marks.length) throw new Error(`a stale reading draws ${marks.length} marks: ${marks.slice(0, 3).join(" | ")}`);
+};
+const openMapping = async (page: Page) => {
+  const row = page.locator(MAPPING_ROW).first();
+  await row.scrollIntoViewIfNeeded();
+  const name = (await row.innerText()).trim();
+  await row.click();
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-agent-mapping]").waitFor();
+  /* The row and the page it opens have one name. */
+  const title = (await page.locator("[data-settings-back] [data-settings-title]").innerText()).trim();
+  if (name !== title) throw new Error(`the row «${name}» opens a page titled «${title}»`);
+};
+const mappingAnswered = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-row='builder']").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await noSidewaysScroll(page);
+};
+/* The sign-in detour from a lower row, by keyboard: the rare group opened, a Codex row's «Sign in», the Accounts page,
+   Escape. The mapping must stand at the scroll it was left at, that row's «Sign in» focused and on the screen. */
+const mappingReturn = async (page: Page) => {
+  await openMapping(page);
+  await page.locator("[data-mapping-banner]").waitFor();
+  await page.locator("[data-mapping-group='rare'] button[aria-expanded]").click();
+  const buttons = page.locator("[data-mapping-row] [data-mapping-connect='codex']");
+  const button = buttons.nth(await buttons.count() - 3);
+  await button.scrollIntoViewIfNeeded();
+  await button.focus();
+  const read = () => page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>("[data-settings-scroller], [data-mobile2-sheet-body]")!;
+    const active = document.activeElement as HTMLElement;
+    const box = active.getBoundingClientRect(), view = scroller.getBoundingClientRect();
+    /* The lines the screen's two edges cut here. */
+    const cut: string[] = [];
+    const walk = document.createTreeWalker(scroller, NodeFilter.SHOW_TEXT);
+    for (let node = walk.nextNode(); node; node = walk.nextNode()) {
+      if (!(node.textContent ?? "").trim() || node.parentElement?.closest("option, select")) continue;
+      const range = document.createRange();
+      range.selectNodeContents(node);
+      for (const rect of range.getClientRects()) if ((rect.top < view.top - 0.5 && rect.bottom > view.top + 0.5) || (rect.top < view.bottom - 0.5 && rect.bottom > view.bottom + 0.5)) cut.push((node.textContent ?? "").trim().slice(0, 40));
+    }
+    return { top: scroller.scrollTop, row: active.closest("[data-mapping-row]")?.getAttribute("data-mapping-row") ?? null, connect: active.getAttribute("data-mapping-connect"), inView: box.top >= view.top - 1 && box.bottom <= view.bottom + 1, cut };
+  });
+  const before = await read();
+  await page.keyboard.press("Enter");
+  await page.locator("[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']").waitFor();
+  await page.keyboard.press("Escape");
+  await page.locator("[data-header-menu-page='agent-mapping'] [data-mapping-banner]").waitFor();
+  await page.waitForFunction(() => !document.querySelector("[data-mapping-accounts]"), undefined, { timeout: 20_000 });
+  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const after = await read();
+  if (before.top < 100) throw new Error(`the row left is not below the first screen: scroll ${before.top}`);
+  if (after.row !== before.row || after.connect !== "codex" || !after.inView) throw new Error(`back lands on ${JSON.stringify(after)}, left ${JSON.stringify(before)}`);
+  /* Back lands at the scroll that was left. Where that screen cut a line, the window lands on the whole rows just above
+     it, within one line, as it does wherever it lands mid-scroll. */
+  const kept = before.cut.length ? after.top <= before.top + 2 && before.top - after.top <= 24 && !after.cut.length : Math.abs(after.top - before.top) <= 2;
+  if (!kept) throw new Error(`back lands at scroll ${after.top} (cuts ${after.cut.join(" | ") || "nothing"}), left at ${before.top} (cut ${before.cut.join(" | ") || "nothing"})`);
+  /* The focus ring of that action stays inside its row and off the row's selects: the ring is drawn inside the box on a
+     phone, whose 44 px target is the box. */
+  const ring = await page.evaluate(() => {
+    const active = document.activeElement as HTMLElement;
+    const row = active.closest<HTMLElement>("[data-mapping-row]")!;
+    const box = active.getBoundingClientRect(), own = row.getBoundingClientRect();
+    const border = parseFloat(getComputedStyle(row).borderBottomWidth);
+    const spread = getComputedStyle(active).boxShadow.includes("inset") ? 0 : 2;
+    const over = [...row.querySelectorAll<HTMLElement>("select, [data-engine-segments]")].filter((control) => {
+      const other = control.getBoundingClientRect();
+      return other.left < box.right + spread && other.right > box.left - spread && other.top < box.bottom + spread - 0.5 && other.bottom > box.top - spread + 0.5;
+    }).length;
+    return { top: box.top - spread - own.top, bottom: own.bottom - border - box.bottom - spread, over };
+  });
+  if (ring.top < -0.5 || ring.bottom < -0.5 || ring.over) throw new Error(`the focus ring leaves its place: ${JSON.stringify(ring)}`);
+  await noSidewaysScroll(page);
+};
+/* The open project's own rows: one written, one ended on a day, the machine's table untouched by either, and one cleared. */
+const mappingProject = async (page: Page) => {
+  await mappingAnswered(page);
+  const scope = (value: string) => page.locator("[data-mapping-scope] select").selectOption(value);
+  const model = (row: string) => page.locator(`[data-mapping-row='${row}'] select`).first();
+  const machine = await model("reviewer").inputValue();
+  await scope("project");
+  await page.locator("[data-mapping-scope='project']").waitFor();
+  await page.locator("[data-mapping-row='builder']").waitFor();
+  if (await page.locator("[data-mapping-own]").count()) throw new Error("a project with no row of its own shows one");
+  for (const row of ["reviewer", "builder"]) {
+    await page.locator(`[data-mapping-row='${row}'] :is([data-engine-segment='claude'], [data-engine-segment='codex'])[aria-checked='false']`).click();
+    await page.locator(`[data-mapping-own='${row}']`).waitFor();
+  }
+  const written = await model("reviewer").inputValue();
+  if (written === machine) throw new Error("the project's row did not change the model");
+  const day = "2099-01-31";
+  await page.locator("[data-mapping-until='reviewer']").fill(day);
+  await page.locator("[data-mapping-until='reviewer']").blur();
+  await scope("machine");
+  await page.locator("[data-mapping-scope='machine']").waitFor();
+  await page.locator("[data-mapping-row='reviewer']").waitFor();
+  if (await model("reviewer").inputValue() !== machine || await page.locator("[data-mapping-own]").count()) throw new Error("the project's row reached the table for all projects");
+  await scope("project");
+  await page.locator("[data-mapping-own='reviewer']").waitFor();
+  if (await model("reviewer").inputValue() !== written || await page.locator("[data-mapping-until='reviewer']").inputValue() !== day) throw new Error("the project's row is not what was written");
+  await page.locator("[data-mapping-clear='builder']").click();
+  await page.locator("[data-mapping-own='builder']").waitFor({ state: "detached" });
+  await noSidewaysScroll(page);
+};
+const MAPPING_FRAMES: SettingsFrame[] = [
+  { surface: "window", name: "agent-mapping-section", scene: "mapping-connected", section: "roles", defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-loading", scene: "mapping-loading", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='loading']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='loading']" },
+  { surface: "window", name: "agent-mapping-failed", scene: "mapping-failed", section: "roles", absent: NOT_CONNECTED,
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-accounts='failed']").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-accounts='failed']" },
+  { surface: "window", name: "agent-mapping-connected", scene: "mapping-connected", section: "roles", absent: /is not connected|не підключено|Checking which|Перевіряємо|Couldn't read|Не вдалося прочитати/,
+    steps: mappingStale, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-arrive", scene: "mapping-arrive", section: "roles", absent: NOT_CONNECTED,
+    steps: mappingArrive, defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  { surface: "window", name: "agent-mapping-codex-absent", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner]").waitFor(); await noSidewaysScroll(page); }, defining: "[data-mapping-banner]" },
+  /* The banner is withheld while the reading behind it is stale: the same Codex sign-out as the frame above, with Claude's
+     quota reading stale. The rows still say Codex is not connected, and the way to connect it stays on them. */
+  { surface: "window", name: "agent-mapping-stale-no-banner", scene: "mapping-codex-absent-stale", section: "roles",
+    steps: async (page) => { await mappingAnswered(page); if (await page.locator("[data-mapping-banner], [data-mapping-move]").count()) throw new Error("the banner is offered on a stale reading"); await page.locator("[data-mapping-row] [data-mapping-connect='codex']").first().waitFor(); },
+    defining: "[data-header-menu-page='agent-mapping'] [data-mapping-legend]" },
+  /* A row moves onto Antigravity only after the person confirms: the step names the row and Gemini, takes the focus on
+     «Keep as is», and writes nothing until «Move to Gemini». */
+  { surface: "window", name: "agent-mapping-antigravity-confirm", scene: "mapping-connected", section: "roles",
+    steps: async (page) => {
+      await mappingAnswered(page);
+      await page.locator("[data-mapping-row='builder'] [data-engine-segment='antigravity']").click();
+      const confirm = page.locator("[data-mapping-agy-confirm]");
+      await confirm.waitFor();
+      await confirm.scrollIntoViewIfNeeded();
+      if (!(await page.locator("[data-mapping-agy-no]").evaluate((node) => node === document.activeElement))) throw new Error("Keep as is does not hold the focus");
+      if ((await page.locator("[data-mapping-agy-rows]").innerText()).trim().length < 12) throw new Error("the confirmation names no row");
+      await noSidewaysScroll(page);
+    }, defining: "[data-mapping-agy-confirm]" },
+  /* A project's own row says so, names what all projects run, and carries its last day and the way back. */
+  { surface: "window", name: "agent-mapping-project", scene: "mapping-connected", section: "roles", absent: NOT_CONNECTED, steps: mappingProject, defining: "[data-mapping-own='reviewer']" },
+  { surface: "window", name: "agent-mapping-back", scene: "mapping-connected", section: "roles", landed: true,
+    steps: async (page) => { await mappingAnswered(page); await page.locator("[data-settings-back]").click(); await page.locator("[data-header-menu-page='roles']").waitFor(); },
+    defining: "[data-rail-menu-agent-mapping], [data-mobile2-menu-row='agent-mapping']" },
+  { surface: "window", name: "agent-mapping-accounts", scene: "mapping-codex-absent", section: "roles",
+    steps: async (page) => { await openMapping(page); await page.locator("[data-mapping-banner-connect='codex']").click(); await page.locator("[data-header-menu-page='mapping-accounts']").waitFor(); },
+    defining: "[data-header-menu-page='mapping-accounts'] [data-onboarding-engine='codex']" },
+  { surface: "window", name: "agent-mapping-return", scene: "mapping-codex-absent", section: "roles", steps: mappingReturn,
+    defining: "[data-mapping-row] [data-mapping-connect='codex']:focus" },
+  { surface: "window", name: "agent-mapping-dictation", scene: "mapping-connected", section: "dictation", defining: "[data-header-menu-page='dictation'] [data-onboarding-voice]" },
+];
+
+/** The agent mapping's frames, in both languages, light and dark, at the window's widths: `out` gets each frame and `readings.json`. */
+export async function captureAgentMappingFrames(browser: Browser, base: string, out: string, phone: boolean) {
+  const only = (process.env.LLV_AGENT_MAPPING_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  /* The phone at 390 px; the landscape sheet keeps the guide's own desktop recipes for these hosted steps, as the plan's
+     frames do. The desktop adds a width between each named pair: 1200, and 700, where the rows are cards. */
+  return captureSettingsWindowFrames(browser, base, out, phone, (key) => (!phone || key.includes("-phone-")) && (!only.length || only.some((part) => key.includes(part))), MAPPING_FRAMES,
+    phone ? ["phone"] : ["desktop", "wide", "short", "mid", "narrow"]);
+}
+
 const SETTINGS_COMBOS = [
   { lang: "uk", theme: "light" }, { lang: "en", theme: "dark" }, { lang: "en", theme: "light" }, { lang: "uk", theme: "dark" },
 ] as const;
 /* A landscape phone is short: the sheet opens there too (MOBILE_LAYOUT_QUERY), with the sheet's 44 px targets. */
-const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
+const SETTINGS_DEVICES = { desktop: { width: 1440, height: 900 }, wide: { width: 1200, height: 800 }, mid: { width: 900, height: 800 }, short: { width: 1000, height: 700 }, narrow: { width: 700, height: 700 }, phone: { width: 390, height: 844 }, landscape: { width: 844, height: 390 } } as const;
 
 /** Measures the open surface: the brief's §5 numbers, the rules of a settings surface, and what a person would see cut. */
 function readSettingsSurface(args: { phone: boolean; defining: string | null; absent: string | null; landed: boolean }) {
@@ -2873,7 +3512,8 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   /* No bordered box in the surface's flow beyond its controls, and no control inside a control. */
   for (const element of scroller.querySelectorAll<HTMLElement>("*")) {
     if (element.matches("[data-keys-menu][role=menu]")) continue;
-    if (element.closest("button, select, input, textarea, a, [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
+    /* The mapping's engine segments are one control: their frame is the control's own face. */
+    if (element.closest("button, select, input, textarea, a, [data-engine-segments], [data-settings-choice-face], [data-memory-page], [data-header-menu-workers]")) continue;
     const style = getComputedStyle(element);
     if (["Top", "Right", "Bottom", "Left"].every((side) => parseFloat(style.getPropertyValue(`border-${side.toLowerCase()}-width`)) > 0) && element.getBoundingClientRect().height > 44) failures.push(`bordered box: ${element.tagName} ${element.className}`);
   }
@@ -3094,10 +3734,13 @@ function readSettingsSurface(args: { phone: boolean; defining: string | null; ab
   return { failures: [...new Set(failures)], end: under, scrolls };
 }
 
+/* A page opened at a public address: the fixture's own bytes, answered for a name that is not loopback. */
+const REMOTE_ORIGIN = "https://delegatus.example.net";
+
 export async function captureSettingsWindowFrames(browser: Browser, base: string, out: string, phone: boolean,
-  only?: (frame: string) => boolean, frames = SETTINGS_FRAMES) {
+  only?: (frame: string) => boolean, frames = SETTINGS_FRAMES,
+  devices: (keyof typeof SETTINGS_DEVICES)[] = phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) {
   fs.mkdirSync(out, { recursive: true });
-  const devices = (phone ? ["phone", "landscape"] : ["desktop", "mid", "short"]) as (keyof typeof SETTINGS_DEVICES)[];
   const jobs: { frame: SettingsFrame; device: keyof typeof SETTINGS_DEVICES; lang: "en" | "uk"; theme: "light" | "dark"; key: string }[] = [];
   for (const device of devices) for (const { lang, theme } of SETTINGS_COMBOS) for (const frame of frames) {
     /* Every state in all four combinations at the named widths; the between and short heights read in two, at rest and with Details open. */
@@ -3112,12 +3755,17 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
       const job = jobs[next++];
       if (!job) return;
       const { frame, device, lang, theme, key } = job;
-      const url = `${base}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
+      const origin = frame.remote ? REMOTE_ORIGIN : new URL(base).origin;
+      const url = `${origin}${new URL(base).pathname}?settings=${frame.scene}${frame.query ? `&${frame.query}` : ""}#p=atlas`;
       const context = await browser.newContext({ viewport: SETTINGS_DEVICES[device], colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
       const reading: (typeof readings)[number] = { key, failures: [], end: null, scrolls: false, frames: [] };
       try {
         await context.addInitScript(({ lang, theme }) => { localStorage.setItem("llv_lang", lang); localStorage.setItem("llv_theme", theme); }, { lang, theme });
         await context.addInitScript(stubVoiceDevicesForSettings);
+        if (frame.remote) await context.route(`${REMOTE_ORIGIN}/**`, async (route) => {
+          const asked = new URL(route.request().url());
+          await route.fulfill({ response: await route.fetch({ url: `${new URL(base).origin}${asked.pathname}${asked.search}` }) });
+        });
         const page = await context.newPage();
         page.on("pageerror", (error) => reading.failures.push(`page error: ${error.message}`));
         await page.goto(url);
@@ -3172,7 +3820,10 @@ export async function captureSettingsWindowFrames(browser: Browser, base: string
   return { readings, failures };
 }
 
+/** `LLV_SETTINGS_WINDOW_ONLY=<substring,…>` reruns a subset of the states. */
 export async function captureChatGPTPlanFrames(phone: boolean) {
+  const subset = (process.env.LLV_SETTINGS_WINDOW_ONLY ?? "").split(",").map((part) => part.trim()).filter(Boolean);
+  const frames = PLAN_FRAMES.filter((frame) => !subset.length || subset.some((part) => frame.name.includes(part)));
   const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "chatgpt-plan", phone ? "phone" : "desktop");
   fs.mkdirSync(out, { recursive: true });
   const server = await serveEvidenceFixture(out);
@@ -3182,8 +3833,8 @@ export async function captureChatGPTPlanFrames(phone: boolean) {
       args: ["--no-sandbox", "--disable-dev-shm-usage"], ignoreDefaultArgs: ["--hide-scrollbars"] });
     try {
       const { readings, failures } = await captureSettingsWindowFrames(browser, server.base, out, phone,
-        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), PLAN_FRAMES);
-      expect(readings).toHaveLength(PLAN_FRAMES.length * (phone ? 4 : 8));
+        frame => phone ? frame.includes("-phone-") : frame.includes("-desktop-") || frame.includes("-mid-"), frames);
+      expect(readings).toHaveLength(frames.length * (phone ? 4 : 8));
       expect(failures).toEqual([]);
     } finally { await browser.close(); }
   } finally { sockets.close(); server.stop(); }
@@ -3414,23 +4065,20 @@ export async function captureProjectSetupHosts(browser: Browser, base: string, o
     [file, createHash("sha256").update(fs.readFileSync(file)).digest("hex")])), readings };
 }
 
-/** The lane review sheet (docs/design/lane-diff-comments.md §6–§7), shared by
- * the board and phone drivers. The fixture's lane `p-stop-once` reads a real
- * repository through the real route handlers; only the delivery to a
- * conversation and the runtime receipt are stubbed. Desktop: every state at
- * 1440, 1024 and 640 px. Phone: the read-only list and one open file at 390 px.
- * Each frame is checked for its state's text in view and not covered, the
- * gutter targets for 24 px, the footer clear of the last diff row and the
- * board behind the sheet inert. */
+/** What a lane changed (docs/design/lane-diff-comments.md), shared by the board
+ * and phone drivers. The fixture's lane `p-stop-once` reads a real repository
+ * through the real route handler. Desktop: every state at 1440, 1024 and
+ * 640 px. Phone: the first page and one open file at 390 px. Each frame is
+ * checked for its state's text in view and not covered, and the board behind
+ * the sheet inert. */
 export async function captureLaneReviewFrames(browser: Browser, out: string, phone: boolean) {
   const os = await import("node:os");
   const { NextRequest } = await import("next/server");
   const { translate } = await import("@/lib/i18n");
   const { createLaneRepo, LANE_BRANCH } = await import("@/lib/laneReview/gitFixture");
-  const { laneChangesGET, laneReviewPOST } = await import("@/lib/laneReview/http");
+  const { laneChangesGET } = await import("@/lib/laneReview/http");
   const { realExec } = await import("@/lib/workflows/provision");
   type PipelineRecord = import("@/lib/pipelines/types").Pipeline;
-  type Attempt = import("@/lib/pipelines/types").PipelineStageAttempt;
 
   const ID = "p-stop-once";
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), "lane-review-driver-"));
@@ -3442,37 +4090,25 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
   lane.git("update-ref", "refs/remotes/origin/main", mainTip);
   lane.git("checkout", "-q", LANE_BRANCH);
   lane.git("merge", "-q", "--no-edit", "main");
+  lane.git("restore", "--source=main", "assets/logo.bin");
   lane.write("src/long.ts", fs.readFileSync(path.join(lane.dir, "src/long.ts"), "utf8").replace("value10 = 10;", "value10 = 100;").replace("value110 = 110;", "value110 = 1100;"));
   const tip = lane.commit("long file edits");
   lane.git("checkout", "-q", "--detach");
-  const writer = { n: 1, startedAt: "2026-10-23T08:00:00.000Z", conversationId: "conversation-build", effectiveRole: { access: "read-write", engine: "claude" } } as unknown as Attempt;
-  const pipeline = lane.pipeline({ id: ID, runs: [{ stageId: "build", attempts: [writer] }] }) as PipelineRecord;
-  let deliverStatus = 200;
+  const pipeline = lane.pipeline({ id: ID }) as PipelineRecord;
   let hold: Promise<void> | null = null;
-  let operationReceipt: { status: string; resend?: string } = { status: "delivered" };
-  const deps = {
-    pipeline: (id: string) => (id === ID ? pipeline : null),
-    exec: realExec,
-    deliver: async () => deliverStatus === 200
-      ? Response.json({ ok: true, operationId: "op-lane-review", receipt: { status: "queued" } })
-      : Response.json({ error: "runtime host is unavailable" }, { status: deliverStatus }),
-  };
+  const deps = { pipeline: (id: string) => (id === ID ? pipeline : null), exec: realExec };
   const server = await serveEvidenceFixture(out, undefined, {
     [`/api/pipelines/${ID}/changes`]: async (request: Request) => {
       if (hold) await hold;
       return laneChangesGET(new NextRequest(request), ID, deps);
     },
-    [`/api/pipelines/${ID}/review`]: (request: Request) => laneReviewPOST(new NextRequest(request), ID, deps),
-    "/api/runtime/operations/op-lane-review": () => Response.json({ operationId: "op-lane-review", receipt: operationReceipt }),
   });
-  const short = (sha: string) => sha.slice(0, 10);
   const readings: unknown[] = [];
   const failures: string[] = [];
   const widths = phone ? [390] : [1440, 1024, 640];
   try {
     for (const width of widths) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
       lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, tip);
-      operationReceipt = { status: "delivered" };
       const height = phone ? 844 : 900;
       const label = `${phone ? "phone" : "desktop"}-${width}-${lang}-${theme}`;
       const fail = (text: string) => failures.push(`${label}: ${text}`);
@@ -3493,42 +4129,10 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
         if (!reading.inView) fail(`${state}: ${selector} is not on the first screen (${reading.box.join(",")})`);
         if (!reading.hitInside) fail(`${state}: ${selector} is covered at its centre`);
         const geometry = phone ? null : await page.evaluate(() => {
-          const sheet = document.querySelector("[data-lane-review]");
-          const footer = document.querySelector("[data-lane-review-footer]")?.getBoundingClientRect();
-          const scroller = document.querySelector<HTMLElement>("[data-lane-review-diff]");
-          const gutters = [...document.querySelectorAll("[data-lane-review-line]")].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0);
-          /* Edit and Delete under a saved comment: each a 24 px target, with room between them. */
-          const actionBoxes = [...document.querySelectorAll("[data-lane-review-comment-actions] button")].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0);
-          const actionGap = [...document.querySelectorAll("[data-lane-review-comment-actions]")].map((group) => {
-            const [edit, remove] = [...group.querySelectorAll("button")].map((button) => button.getBoundingClientRect());
-            return edit && remove ? remove.left - edit.right : null;
-          }).filter((gap): gap is number => gap !== null);
-          let lastRowClear = true;
-          if (scroller && footer) {
-            const before = scroller.scrollTop;
-            scroller.scrollTop = scroller.scrollHeight;
-            const rows = scroller.querySelectorAll("[data-lane-review-rows] > div");
-            const last = rows[rows.length - 1]?.getBoundingClientRect();
-            lastRowClear = !last || last.bottom <= footer.top + 0.5;
-            scroller.scrollTop = before;
-          }
           const board = document.querySelector(".kb-body");
-          return {
-            open: Boolean(sheet),
-            gutterMin: gutters.length ? Math.min(...gutters.map((box) => Math.min(box.width, box.height))) : null,
-            actionMin: actionBoxes.length ? Math.min(...actionBoxes.map((box) => Math.min(box.width, box.height))) : null,
-            actionGapMin: actionGap.length ? Math.min(...actionGap) : null,
-            lastRowClear,
-            boardInert: Boolean(board?.closest("[inert]")),
-          };
+          return { open: Boolean(document.querySelector("[data-lane-review]")), boardInert: Boolean(board?.closest("[inert]")) };
         });
-        if (geometry) {
-          if (geometry.gutterMin !== null && geometry.gutterMin < 24) fail(`${state}: a gutter target is ${geometry.gutterMin}px`);
-          if (geometry.actionMin !== null && geometry.actionMin < 24) fail(`${state}: an Edit or Delete target is ${geometry.actionMin}px`);
-          if (geometry.actionGapMin !== null && geometry.actionGapMin < 8) fail(`${state}: Edit and Delete are ${geometry.actionGapMin}px apart`);
-          if (!geometry.lastRowClear) fail(`${state}: the footer covers the last diff row`);
-          if (!geometry.boardInert) fail(`${state}: the board behind the sheet is not inert`);
-        }
+        if (geometry && !geometry.boardInert) fail(`${state}: the board behind the sheet is not inert`);
         const file = `${label}-${state}.png`;
         await page.screenshot({ path: path.join(out, file) });
         readings.push({ label, state, file, ...reading, ...(geometry ?? {}) });
@@ -3539,19 +4143,14 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
           await page.locator(`[data-phone-task-lane="${ID}"] [data-open-stages="${ID}"]`).first().click();
           await page.locator('[data-mobile2-bar] [data-mobile2-open="menu"]').click();
           await page.locator('[data-mobile2-menu-row="changes"]').click();
-          await frame("list", "[data-lane-review-phone-note]", tr("laneReview.phoneNote"));
-          await page.locator('[data-lane-review-phone-file="src/app.ts"]').click();
-          await frame("file", '[data-mobile2-lane-review] li:has([data-lane-review-phone-file="src/app.ts"])', "line five");
-          const opened = await page.locator("[data-mobile2-lane-review]").evaluate((element) => ({
-            paths: (element.textContent ?? "").split("src/app.ts").length - 1,
-            marked: element.querySelector('[data-lane-review-phone-file="src/app.ts"]')?.getAttribute("aria-expanded"),
-            chevron: Boolean(element.querySelector('[data-lane-review-phone-file="src/app.ts"] svg')),
-          }));
-          if (opened.paths !== 1 || opened.marked !== "true" || !opened.chevron) fail(`the opened phone file is repeated or unmarked: ${JSON.stringify(opened)}`);
-          const controls = await page.locator("[data-mobile2-lane-review] [data-lane-review-line], [data-mobile2-lane-review] textarea, [data-lane-review-send]").count();
-          if (controls) fail(`the phone draws ${controls} comment controls`);
-          const rows = await page.locator("[data-lane-review-phone-file]").evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().height));
+          await frame("list", '[data-lane-review-file="src/app.ts"]', "app.ts");
+          const rows = await page.locator("[data-lane-review-file]").evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().height));
           if (rows.some((h) => h < 44)) fail(`a phone row is under 44 px: ${rows.join(", ")}`);
+          await page.locator('[data-lane-review-file="src/app.ts"]').click();
+          await page.locator("[data-lane-review-rows]", { hasText: "line five" }).waitFor({ timeout: 15_000 });
+          await frame("file", '[data-lane-review-file-view="src/app.ts"]', "line five");
+          const sideways = await page.locator("[data-lane-review-diff]").evaluate((element) => element.scrollWidth - element.clientWidth);
+          if (sideways > 0) fail(`the phone's lines scroll sideways by ${sideways} px`);
         } else {
           const card = page.locator('[data-kanban-board] .card[data-id="task:t-stop-once"]');
           await card.waitFor({ state: "attached", timeout: 30_000 });
@@ -3565,66 +4164,28 @@ export async function captureLaneReviewFrames(browser: Browser, out: string, pho
           await page.locator('[data-menu="task:t-stop-once"]').click();
           await page.locator(`.menu [data-cm-shown] [data-cm-section="lane:${ID}"]`).click();
           await page.locator('.menu [data-cm-shown] [data-cm-item="review-changes"]').click();
-          await frame("loading", "[data-lane-review-files]", tr("laneReview.loading"));
+          /* A read that answers at once says nothing; one that lasts says it is loading. */
+          await page.locator("[data-lane-review] [role=status]", { hasText: tr("preview.loading") }).waitFor();
+          await frame("loading", "[data-lane-review] [role=status]", tr("preview.loading"));
           hold = null;
           release();
           await page.locator('[data-lane-review-state="ready"]').waitFor({ timeout: 15_000 });
           await page.locator('[data-lane-review-file="src/app.ts"]').click();
-          await page.locator('[data-lane-review-line="new:5"]').click();
-          await page.locator("[data-lane-review-editor] textarea").fill(lang === "en" ? "Keep the old name: callers still import it." : "Залиште стару назву: її ще імпортують.");
-          await frame("editor", "[data-lane-review-editor]", lang === "en" ? "Save" : "Зберегти");
-          const editorFooter = (await page.locator("[data-lane-review-status]").textContent()) ?? "";
-          if (/(^|\s)0\s/.test(editorFooter) || editorFooter !== tr("laneReview.footerTarget", { stage: "build", engine: "Claude" })) fail(`editor: the footer reads ${JSON.stringify(editorFooter)}, expected only the target`);
-          await page.locator("[data-lane-review-save]").click();
-          await page.locator('[data-lane-review-line="new:26"]').click();
-          await page.locator("[data-lane-review-editor] textarea").fill(lang === "en" ? "Why the extra line?" : "Навіщо додатковий рядок?");
-          await page.locator("[data-lane-review-save]").click();
-          await frame("ready", "[data-lane-review-status]", tr("laneReview.footer", { count: 2, stage: "build", engine: "Claude" }));
+          await frame("ready", "[data-lane-review-rows]", "line five");
 
-          /* The branch moves: two lines on top, and the commented 25b edited. */
+          /* The branch moves: a person who comes back stays on the file and sees its new lines. */
           lane.git("checkout", "-q", LANE_BRANCH);
-          lane.write("src/app.ts", `line 0a\nline 0b\n${fs.readFileSync(path.join(lane.dir, "src/app.ts"), "utf8").replace("line 25b\n", "line 25c\n")}`);
-          const moved = lane.commit("moves after the review began");
+          lane.write("src/app.ts", `line 0a\nline 0b\n${fs.readFileSync(path.join(lane.dir, "src/app.ts"), "utf8")}`);
+          lane.commit("moves while the review is open");
           lane.git("checkout", "-q", "--detach");
           await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-          await frame("stale", "[data-lane-review-stale]", tr("laneReview.stale", { old: short(tip), new: short(moved), count: 2 }));
-          await page.locator("[data-lane-review-reanchor]").click();
-          await frame("reanchored", "[data-lane-review-reanchored]", tr("laneReview.reanchored", { moved: 1, detached: 1 }));
-          await page.locator("[data-lane-review-needs-line]").waitFor();
-
-          deliverStatus = 503;
-          await page.locator("[data-lane-review-send]").click();
-          await frame("failed", "[data-lane-review-failed]", tr("laneReview.failed", { reason: tr("laneReview.reason.unavailable") }));
-          deliverStatus = 200;
-          await page.locator("[data-lane-review-send]").click();
-          await page.locator("[data-lane-review-sent]").waitFor({ timeout: 15_000 });
-          await page.waitForFunction(() => document.querySelector("[data-lane-review-sent]")?.getAttribute("data-receipt") === "delivered");
-          await frame("sent", "[data-lane-review-sent]", new RegExp(`build.*${tr("laneReview.delivered")}`));
-          const footerStyle = () => page.locator("[data-lane-review-sent]").evaluate((element) => {
-            const style = getComputedStyle(element);
-            return { color: style.color, weight: Number(style.fontWeight), size: style.fontSize };
-          });
-          const delivered = await footerStyle();
-          /* A send that was not delivered or not confirmed leads with the outcome in its own tone and weight. */
-          for (const [state, receipt, expected] of [
-            ["unconfirmed", { status: "uncertain", resend: "verify-first" }, new RegExp(`^${tr("laneReview.sentUnconfirmed", { stage: "build", time: "" }).split("(")[0]!.trim()}`)],
-            ["rejected", { status: "rejected", resend: "safe" }, new RegExp(`^${tr("laneReview.sentFailed", { stage: "build", time: "" }).split("(")[0]!.trim()}`)],
-          ] as const) {
-            operationReceipt = receipt;
-            await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-            await page.waitForFunction((name) => document.querySelector("[data-lane-review-sent]")?.getAttribute("data-receipt") === name, state === "rejected" ? "failed" : state);
-            await frame(state, "[data-lane-review-sent]", expected);
-            const style = await footerStyle();
-            if (style.color === delivered.color || style.weight <= delivered.weight) fail(`${state}: the receipt line keeps the delivered line's colour ${delivered.color} or weight ${delivered.weight}: ${JSON.stringify(style)}`);
-          }
+          await page.locator("[data-lane-review-rows]", { hasText: "line 0a" }).waitFor();
+          await frame("moved", '[data-lane-review-file-view="src/app.ts"]', "line 0a");
 
           lane.git("update-ref", `refs/heads/${LANE_BRANCH}`, lane.git("rev-parse", "main"));
           await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-          const main = lane.git("rev-parse", "main");
           await frame("empty", "[data-lane-review-empty]", tr("laneReview.empty"));
-          const emptySheet = await page.locator("[data-lane-review]").evaluate((element) => ({ text: element.textContent ?? "", files: element.querySelectorAll("[data-lane-review-files]").length }));
-          if (emptySheet.text.split(short(main)).length - 1 > 2) fail(`empty: the pair ${short(main)} is named more than twice`);
-          if (emptySheet.files) fail("empty: an empty file column remains");
+          if (await page.locator("[data-lane-review-files]").count()) fail("empty: an empty file column remains");
         }
         if (pageErrors.length) fail(`page errors: ${pageErrors.join(" | ")}`);
       } catch (error) {
@@ -3874,7 +4435,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
             const probeX = Math.min(w - 2, Math.max(box.left + 2, isPhone ? w / 2 : box.left + 20));
             const probeY = Math.max(0, Math.min(h - 2, box.top + box.height / 2));
             const hit = document.elementFromPoint(probeX, probeY);
-            const controls = [...sheet.querySelectorAll<HTMLElement>("header a, header button, :scope > div:first-of-type a, :scope > div:first-of-type button")].map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0);
+            const controls = [...sheet.querySelectorAll<HTMLElement>("[data-preview-bar] a, [data-preview-bar] button")].map((element) => element.getBoundingClientRect()).filter((rect) => rect.width > 0);
             const md = sheet.querySelector<HTMLElement>("[data-md-scroll]");
             return {
               state: sheet.dataset.artifactState, kind: sheet.dataset.artifactKind, z: Number(getComputedStyle(sheet).zIndex),
@@ -3907,10 +4468,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
         const tableFits = await page.evaluate(() => { const md = document.querySelector<HTMLElement>("[data-md-scroll]")!; return md.scrollWidth <= md.clientWidth + 1; });
         if (!tableFits) fail("markdown: the table widens the document");
         await page.locator("[data-preview-mode='source']").click();
-        await page.waitForSelector("[data-line-number]", { timeout: 10_000 });
-        /* The frame shows the source, not the moment it starts loading: wait until the footer no longer reads zero bytes loaded. */
-        const nothingLoaded = tr("preview.loadedOf", { loaded: "0 B", size: "" }).trim();
-        await page.waitForFunction((zero) => { const sheet = document.querySelector("[data-artifact-preview]"); return Boolean(sheet && !(sheet.textContent ?? "").includes(zero)); }, nothingLoaded, { timeout: 20_000 });
+        await page.waitForSelector("[data-line-number]", { timeout: 20_000 });
         await shot("markdown-source");
         /* Modal: Tab from the sheet never reaches the album rows behind it. */
         for (let press = 0; press < 14; press += 1) await page.keyboard.press("Tab");
@@ -3933,7 +4491,7 @@ export async function captureTaskFilesFrames(browser: Browser, out: string, phon
         }
         /* A binary file with a text extension lists as a row that cannot open, so it never reaches a sheet whose header and body disagree. */
         if ((await page.locator("[data-task-file='docs/binary.md'] button").count()) !== 0) fail("list: the binary file with a text extension is a button");
-        for (const [state, file, expected] of [["denied", "link.md", "denied"], ["oversized", "data/huge.txt", "oversized"]] as const) {
+        for (const [state, file, expected] of [["link", "link.md", "link"], ["oversized", "data/huge.txt", "oversized"]] as const) {
           await open(file);
           await page.waitForSelector(`[data-artifact-state="${expected}"]`, { timeout: 20_000 });
           const reading = await sheetReading(state);
@@ -5159,4 +5717,1367 @@ export async function captureModelIconMotion(browser: Browser, base: string, out
   const files = fs.readdirSync(out, { recursive: true }).map(String).filter((file) => /\.png$/.test(file)).sort();
   fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", sourceDigests, files, readings, failures }, null, 2) + "\n");
   expect(failures).toEqual([]);
+}
+
+/**
+ * A blocked seat recovery in the browser, on the surfaces the operator reads it
+ * on, over `needsYouPanel.fixture.tsx?alarm=`: the delegatus project's seat
+ * (`project`), Legatus's own screen (`legatus`) and Legatus's alarm on the
+ * delegatus project's board (`board`) and on the Overview (`overview`), desktop or phone, both languages and
+ * themes. Each frame records the exact visible text, the control labels and
+ * sizes, and whether the alarm and its button lie whole on the first screen.
+ * Then its action is clicked and the RESULT is read where the operator would
+ * see it: Replace must leave the rotate draft drawn, on screen and not covered
+ * (a draft present in the page but hidden by a folded seat fails), on the seat
+ * the alarm names. Nothing may be written (no rotate, send or designation
+ * request). The clock is fixed at 2026-12-05 10:00 UTC. `alarm=recovered`, a
+ * seat that responds with messages left unconfirmed, must draw no panel on any
+ * of the surfaces. A second set renders the Ukrainian counts 1 and 5
+ * (`alarmCount=`), the plural forms the default fixture's 2 never reaches. A
+ * third opens Legatus's screen with an incident open (`legatus=incident`)
+ * while its recovery is lost: the incident section stays drawn and the seat's
+ * word says «unresponsive», never the incident's word above the alarm.
+ */
+export async function captureSeatRecoveryAlarms(browser: Browser, base: string, out: string, phone: boolean, widths: number[],
+  only: string[] = []) {
+  fs.mkdirSync(out, { recursive: true });
+  const readings: Record<string, unknown> = {};
+  const failures: string[] = [];
+  const alarms = ["unfinished", "failed", "recovered"] as const;
+  /* The desktop's narrow case is the 1000 × 700 window the requirement names. */
+  const heightOf = (width: number) => phone ? 844 : width <= 1000 ? 700 : 900;
+  type Case = { name: string; alarm: typeof alarms[number]; seat: "project" | "legatus" | "board" | "overview"; width: number; lang: "uk" | "en"; theme: "light" | "dark"; count?: number; incident?: boolean };
+  const cases: Case[] = [];
+  for (const alarm of alarms) for (const seat of ["project", "legatus", "board", "overview"] as const) for (const width of widths)
+    for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const)
+      cases.push({ name: `${phone ? "phone" : "desktop"}-${seat}-${alarm}-${width}-${lang}-${theme}`, alarm, seat, width, lang, theme });
+  for (const alarm of ["failed"] as const) for (const count of [1, 5])
+    cases.push({ name: `${phone ? "phone" : "desktop"}-project-${alarm}-count${count}-${widths.at(-1)}-uk-light`, alarm, seat: "project", width: widths.at(-1)!, lang: "uk", theme: "light", count });
+  for (const lang of ["uk", "en"] as const)
+    cases.push({ name: `${phone ? "phone" : "desktop"}-legatus-incident-unfinished-${widths.at(-1)}-${lang}-light`, alarm: "unfinished", seat: "legatus", width: widths.at(-1)!, lang, theme: "light", incident: true });
+  for (const { name, alarm, seat, width, lang, theme, count, incident } of cases) {
+    if (only.length && !only.some((term) => name.includes(term))) continue;
+    const alarmSeat = seat === "project" ? "project" : "legatus";
+    const opened = await openFixture(browser, `${base}?lang=${lang}&legatus=${incident ? "incident" : "normal"}&scenario=forms&forms=2&alarm=${alarm}&alarmSeat=${alarmSeat}${count ? `&alarmCount=${count}` : ""}`,
+      { width, height: heightOf(width) }, theme, lang, "reduce", phone, 1, new Date("2026-12-05T10:00:00Z"));
+    const fail = (what: string) => failures.push(`${name}: ${what}`);
+    try {
+      const page = opened.page;
+      /* A seat that responds draws no panel, so its frame waits for the surface itself. */
+      const settled = alarm === "recovered";
+      const seen = (surface: string, drawn: string) => page.waitForSelector(settled ? surface : drawn, { timeout: 20_000 });
+      if (phone) {
+        await page.waitForSelector("[data-mobile2-bar]", { timeout: 20_000 });
+        if (seat === "legatus") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click("[data-mobile2-legatus]");
+          await seen("[data-legatus-screen] [data-mobile2-seat-card]", "[data-legatus-screen] [data-seat-recovery-alarm]");
+        } else if (seat === "overview") {
+          await page.click('[data-mobile2-open="projects"]');
+          await page.click('[data-mobile2-project="__overview__"]');
+          await seen("[data-mobile2-bar]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        } else if (seat === "board") await seen("[data-mobile2-bar]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        else await seen("[data-mobile2-seat-card]", "[data-mobile2-seat-card] [data-seat-recovery-alarm]");
+      } else {
+        await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+        const toast = page.locator("[data-attention-toast-dismiss]");
+        if (await toast.count()) await toast.first().click();
+        if (seat === "legatus") {
+          await page.click("[data-attention-count]");
+          await seen("[data-legatus-screen] [data-legatus-seat]", "[data-legatus-screen] [data-legatus-seat] [data-seat-recovery-alarm]");
+        } else if (seat === "overview") {
+          await page.click("[data-rail-overview]");
+          await seen("[data-rail-overview]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        } else if (seat === "board") await seen("[data-rail-overview]", '[data-seat-recovery-alarm][data-seat-recovery-role="legatus"]');
+        else await seen("[data-kanban-seat]", "[data-kanban-seat] [data-seat-recovery-alarm]");
+      }
+      await page.waitForTimeout(600);
+      if (settled) {
+        /* The messages carry their own state in the conversation and the composer counts them. */
+        await page.screenshot({ path: path.join(out, `${name}.png`) });
+        const panels = await page.evaluate(() => document.querySelectorAll('[data-seat-recovery-alarm], [data-seat-unconfirmed-review]').length);
+        readings[name] = { panels };
+        if (panels) fail(`${panels} panels drawn for a seat that responds`);
+        if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+        continue;
+      }
+      const read = () => page.evaluate(() => {
+        const alarm = document.querySelector<HTMLElement>("[data-seat-recovery-alarm]")!;
+        const box = alarm.getBoundingClientRect();
+        const button = alarm.querySelector<HTMLElement>("[data-seat-recovery-action]");
+        const buttonBox = button?.getBoundingClientRect();
+        /* Each text node's own line boxes, against the alarm's frame, the viewport and the button. */
+        const ranges: DOMRect[] = [];
+        const walker = document.createTreeWalker(alarm, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+          if (button?.contains(node) || !node.textContent?.trim()) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          ranges.push(...range.getClientRects());
+        }
+        const overlaps = (a: DOMRect, b: DOMRect) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5;
+        /* The seat's own status word, where the surface draws one: it must not contradict the alarm. */
+        const word = (alarm.closest("[data-mobile2-seat-card]") ?? alarm.closest("[data-orchestrator-panel]"))
+          ?.querySelector<HTMLElement>("[data-orchestrator-badge], [data-mobile2-seat-badge], [data-mobile2-seat-state-word]");
+        return {
+          role: alarm.getAttribute("role"), kind: alarm.getAttribute("data-seat-recovery-alarm"), seatRole: alarm.getAttribute("data-seat-recovery-role"),
+          onLegatusScreen: Boolean(alarm.closest("[data-legatus-screen]")),
+          title: alarm.querySelector("[data-seat-recovery-title]")?.textContent ?? null,
+          lines: [...alarm.querySelectorAll("[data-seat-recovery-line]")].map((line) => line.textContent),
+          statusWord: word?.textContent?.trim() ?? null,
+          action: button ? { kind: button.getAttribute("data-seat-recovery-action"), label: button.textContent?.trim() ?? "", width: Math.round(buttonBox!.width), height: Math.round(buttonBox!.height), disabled: (button as HTMLButtonElement).disabled } : null,
+          viewport: { width: innerWidth, height: innerHeight },
+          frame: { top: Math.round(box.top), bottom: Math.round(box.bottom), left: Math.round(box.left), right: Math.round(box.right) },
+          wholeOnFirstScreen: box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth,
+          buttonWholeOnFirstScreen: !buttonBox || (buttonBox.top >= 0 && buttonBox.bottom <= innerHeight && buttonBox.left >= box.left - 0.5 && buttonBox.right <= box.right + 0.5),
+          textCut: ranges.some((range) => range.left < box.left - 0.5 || range.right > box.right + 0.5 || range.top < box.top - 0.5 || range.bottom > box.bottom + 0.5),
+          textUnderButton: !!buttonBox && ranges.some((range) => overlaps(range, buttonBox)),
+          /* Nothing drawn over the button: what a press at its centre would hit. */
+          buttonUncovered: !buttonBox || (() => {
+            const hit = document.elementFromPoint(buttonBox.left + buttonBox.width / 2, buttonBox.top + buttonBox.height / 2);
+            return !!hit && (hit === button || button!.contains(hit));
+          })(),
+          alarms: document.querySelectorAll("[data-seat-recovery-alarm]").length,
+        };
+      });
+      const reading = await read();
+      await page.screenshot({ path: path.join(out, `${name}.png`) });
+      /* The incident and the lost recovery together: both stay drawn on Legatus's screen. */
+      const incidentShown = incident ? await page.evaluate(() => Boolean(document.querySelector("[data-legatus-screen] [data-legatus-incident] [data-legatus-incident-what]")?.textContent?.trim())) : null;
+      if (incident && !incidentShown) fail("the incident section is missing beside the lost recovery");
+      if (incident && reading.statusWord === null) fail("no status word is drawn beside the incident and the alarm");
+      const subject = seat === "project" ? "orchestrator" : "legatus";
+      if (reading.alarms !== 1) fail(`${reading.alarms} alarms drawn`);
+      if (reading.role !== "alert") fail(`role ${reading.role}`);
+      if (reading.seatRole !== subject) fail(`the alarm is ${reading.seatRole}'s, wanted ${subject}'s`);
+      if ((seat === "board" || seat === "overview") && reading.onLegatusScreen) fail(`the ${seat} case is drawn on Legatus's screen, not on the board`);
+      if (seat === "overview") {
+        /* The Overview names itself: the rail's row is current (desktop), or the phone bar's title says so. */
+        const onOverview = await page.evaluate((word) => document.querySelector("[data-rail-overview]")?.getAttribute("aria-current") === "page"
+          || (document.querySelector("[data-mobile2-bar]")?.textContent ?? "").includes(word), translate(lang, "rail.overview"));
+        if (!onOverview) fail("the overview case is not drawn on the Overview board");
+      }
+      if (!reading.wholeOnFirstScreen) fail(`the alarm is not whole on the first screen ${JSON.stringify(reading.frame)} in ${JSON.stringify(reading.viewport)}`);
+      if (!reading.buttonWholeOnFirstScreen) fail("the button leaves the alarm or the screen");
+      if (reading.textCut) fail("a text line is cut by the alarm's frame");
+      if (reading.textUnderButton) fail("text runs under the button");
+      if (!reading.buttonUncovered) fail("something is drawn over the button");
+      if (reading.action?.kind !== "replace") fail(`the action is ${reading.action?.kind}, wanted replace`);
+      if (reading.action && phone && reading.action.height < 44) fail(`the button is ${reading.action.height} px tall`);
+      const expectedLabel = translate(lang, subject === "legatus" ? "seatAlarm.replace.legatus" : "seatAlarm.replace.orchestrator");
+      if (reading.action?.label !== expectedLabel) fail(`the label is «${reading.action?.label}»`);
+      /* The status word beside a lost seat says so; a working or finished word there contradicts the alarm. */
+      const unresponsive = translate(lang, "orchPanel.badgeUnresponsive");
+      if (reading.statusWord !== null && reading.statusWord !== unresponsive) fail(`the status word is «${reading.statusWord}» beside a silent seat`);
+      if (count) {
+        const want = translate(lang, "seatAlarm.queue", { count });
+        if (!reading.lines.includes(want)) fail(`the count ${count} does not read «${want}»: ${JSON.stringify(reading.lines)}`);
+      }
+      // The click: open the existing flow and send nothing.
+      await page.click("[data-seat-recovery-action]");
+      await page.waitForTimeout(900);
+      const after = await page.evaluate(() => {
+        const visible = (element: Element | null) => {
+          if (!element) return null;
+          const box = element.getBoundingClientRect();
+          const style = getComputedStyle(element);
+          const shown = box.width > 0 && box.height > 0 && style.visibility !== "hidden" && style.display !== "none";
+          const x = Math.min(innerWidth - 1, Math.max(0, box.left + box.width / 2));
+          const y = Math.min(innerHeight - 1, Math.max(0, box.top + Math.min(box.height / 2, 12)));
+          const hit = document.elementFromPoint(x, y);
+          return { shown, top: Math.round(box.top), bottom: Math.round(box.bottom), onScreen: shown && box.top >= 0 && box.top < innerHeight && box.bottom > 0,
+            uncovered: shown && !!hit && (element === hit || element.contains(hit)) };
+        };
+        const confirm = document.querySelector("[data-orchestrator-confirm]");
+        const form = confirm?.closest("form") ?? null;
+        return {
+          draft: visible(form), draftOnLegatus: Boolean(form?.closest("[data-legatus-screen]")),
+          /* The status word drawn with the opened draft: the panel's header, or the phone sheet's. */
+          draftWord: (form?.closest('[data-testid="mobile-orchestrator-sheet"], [data-orchestrator-panel]'))
+            ?.querySelector("[data-orchestrator-badge], [data-mobile2-seat-badge]")?.textContent?.trim() ?? null,
+          draftSeatTitle: form?.closest("[data-orchestrator-panel], [data-testid=\"mobile-orchestrator-sheet\"], [role=\"dialog\"]")?.querySelector("strong")?.textContent ?? null,
+          alarmStill: Boolean(document.querySelector("[data-seat-recovery-alarm]")),
+          writes: (window as unknown as { __fixtureWrites: Array<{ method: string; path: string }> }).__fixtureWrites,
+        };
+      });
+      await page.screenshot({ path: path.join(out, `${name}-after.png`) });
+      if (!after.draft?.shown) fail("Replace did not draw the rotate draft");
+      else if (!after.draft.onScreen || !after.draft.uncovered) fail(`the rotate draft is not visible on the screen ${JSON.stringify(after.draft)}`);
+      if (seat !== "project" && !after.draftOnLegatus && !phone) fail("Legatus's Replace opened a draft outside Legatus's seat");
+      if (after.draftWord !== null && after.draftWord !== unresponsive) fail(`the draft's status word is «${after.draftWord}» for a silent seat`);
+      const writes = after.writes.filter((write) => /\/api\/orchestrator\/(rotate|seat|seat\/unconfirmed)$|\/api\/(send|spawn)/.test(write.path));
+      if (writes.length) fail(`the click wrote ${JSON.stringify(writes)}`);
+      readings[name] = { ...reading, ...(incident ? { incidentShown } : {}), click: { kind: "replace", ...after } };
+      if (opened.pageErrors.length) fail(`page errors ${opened.pageErrors.join("; ")}`);
+    } catch (error) {
+      fail(error instanceof Error ? error.message.split("\n")[0]! : String(error));
+      /* What the page showed when it failed, and the whole error, for the reader of the failure. */
+      readings[name] = { error: error instanceof Error ? error.message.slice(0, 2_000) : String(error) };
+      await opened.page.screenshot({ path: path.join(out, `${name}-error.png`) }).catch(() => undefined);
+    }
+    finally { await opened.context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ capturedAt: new Date().toISOString(), device: phone ? "phone" : "desktop", clock: "2026-12-05T10:00:00Z", timeZone: "UTC", readings, failures }, null, 2) + "\n");
+  expect(failures).toEqual([]);
+}
+
+/** The Update dialog's verified-version and recovery states
+ * (docs/design/update-newest-verified-agent-fallback.md), driven through the
+ * real Viewer by both browser drivers at the widths each one owns. The dialog's
+ * stream is spoken by the driver, and the agent route is answered here, so
+ * nothing is updated or launched. `agent` is a conversation the driver's own
+ * fixture lists, so opening it is a real navigation. */
+export async function captureUpdateRecoveryFrames(browser: Browser, base: string, out: string, widths: readonly number[], agent: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const { CHECKOUT_STEPS, MANAGED_STEPS, idleCheck, idleUpdate, pendingSteps, stoppedProcess } = await import("@/lib/selfUpdate/types");
+  const OLD = "7fb7345".padEnd(40, "1"), VERIFIED = "2fda8a4".padEnd(40, "e"), TIP = "c81d03f".padEnd(40, "5");
+  const at = "2026-12-07T09:00:00.000Z", nextAt = "2026-12-07T10:00:00.000Z";
+  const rev = (sha: string, version: string) => ({ sha, short: sha.slice(0, 7), version, date: "2026-12-07T08:00:00.000Z" });
+  const proc = (pid: number, revision: string) => ({ ...stoppedProcess(), state: "healthy" as const, pid, startedAt: "2026-12-07T07:00:00.000Z", lastHealthAt: at, lastHealthOk: true, revision, tail: [] });
+  const delta = { commits: [{ short: VERIFIED.slice(0, 7), subject: "Show stalled-seat alerts and their actions on project boards" }],
+    summary: { commitCount: 9, entryCount: 1, counts: [{ type: "Fixed", count: 1 }], groups: [{ type: "Fixed", items: ["The composer keeps a draft on reconnect."], more: 0 }] } };
+  const compared = {
+    mode: "managed", unsupportedReason: null, installed: rev(OLD, "1.9.1"), serving: { web: rev(OLD, "1.9.1"), runtimeHost: rev(OLD, "1.9.1") },
+    available: rev(TIP, "1.9.3"), check: { ...idleCheck(), state: "update-available", at, nextPollAt: nextAt, relation: "behind", behind: 12 },
+    update: idleUpdate(MANAGED_STEPS), busy: null, processes: { web: { ...proc(4141, OLD.slice(0, 7)), port: 8899 }, runtimeHost: proc(4242, OLD.slice(0, 7)) },
+    meta: { branch: "main", remote: "https://github.com/example/delegatus", checkout: null, pollMinutes: 60, serverTime: at },
+  };
+  const ready = { state: "ready", target: rev(VERIFIED, "1.9.2"), newer: { revision: rev(TIP, "1.9.3"), state: "measuring" }, delta, behind: 9 };
+  const nothing = (state: string, detail?: string) => ({ state, ...(detail ? { detail } : {}), delta: null, behind: 0 });
+  const failure = (reason: string, rolledBack = true) => ({ ...idleUpdate(MANAGED_STEPS), state: "failed", target: VERIFIED, targetShort: VERIFIED.slice(0, 7), targetVersion: "1.9.2",
+    deploymentId: "deploy_fixture", rolledBack, startedAt: "2026-12-07T08:58:00.000Z", finishedAt: "2026-12-07T08:59:30.000Z",
+    steps: pendingSteps(MANAGED_STEPS).map((step, index) => ({ ...step, state: index < 3 ? "done" as const : index === 3 ? "failed" as const : "pending" as const, durationMs: index <= 3 ? 12_000 : null, tail: index === 3 ? [reason] : [] })) });
+  const offered = { updateId: "deploy_fixture", live: false };
+  /* The record earlier code left for a chosen revision still being measured. */
+  const held = { ...failure("candidate artifact evidence is still being measured", false), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3", retryReason: "artifact-evidence" };
+  const checkoutFailure = { ...idleUpdate(CHECKOUT_STEPS), state: "failed" as const, target: VERIFIED, targetShort: VERIFIED.slice(0, 7),
+    attemptId: "attempt_checkout", steps: pendingSteps(CHECKOUT_STEPS).map((step, index) => ({ ...step,
+      state: index === 2 ? "failed" as const : index < 2 ? "done" as const : "pending" as const,
+      tail: index === 2 ? ["checkout recovery fixture"] : [] })) };
+  const states = [
+    { name: "ready-newer-measuring", defining: "[data-newer='measuring']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready } },
+    { name: "measuring", defining: "[data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring") } },
+    { name: "none-verified", defining: "[data-selection='none']", actions: [], snapshot: { ...compared, managedUpdate: nothing("none", "typecheck failed on the newest revision") } },
+    { name: "unverifiable", defining: "[data-selection='unavailable']", actions: [], snapshot: { ...compared,
+      managedUpdate: { ...nothing("unavailable", "GitHub verification is unavailable: the rate limit for unauthenticated requests is exhausted"), source: "github", nextAt: "2026-12-07T10:20:00.000Z" } } },
+    { name: "legacy-explicit", defining: "[data-held] ~ [data-selection='ready']", actions: ["update"], snapshot: { ...compared, managedUpdate: ready, update: held } },
+    { name: "legacy-explicit-measuring", defining: "[data-held] ~ [data-selection='measuring']", actions: [], snapshot: { ...compared, managedUpdate: nothing("measuring"), update: held } },
+    { name: "failed-checkout", defining: "[data-agent='offered']", actions: ["retry", "update-agent"], snapshot: { ...compared, mode: "checkout",
+      available: null, check: { ...compared.check, state: "up-to-date", relation: "equal" },
+      managedUpdate: undefined, update: checkoutFailure, updateAgent: { updateId: "attempt_checkout", live: false } } },
+    { name: "up-to-date", defining: "[data-selection='up-to-date']", actions: [], snapshot: { ...compared, installed: rev(TIP, "1.9.3"), available: null,
+      serving: { web: rev(TIP, "1.9.3"), runtimeHost: rev(TIP, "1.9.3") }, check: { ...compared.check, state: "up-to-date", relation: "equal", behind: 0 }, managedUpdate: nothing("up-to-date") } },
+    { name: "failed", defining: "[data-agent='offered']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: offered } },
+    { name: "failed-other-verified", defining: "[data-selection='ready']", actions: ["update", "update-agent"], snapshot: { ...compared, managedUpdate: ready,
+      update: { ...failure("candidate health gate failed: GET / answered 500"), target: TIP, targetShort: TIP.slice(0, 7), targetVersion: "1.9.3" }, updateAgent: offered } },
+    { name: "failed-nothing-verified", defining: "[data-selection='measuring']", actions: ["update-agent"], snapshot: { ...compared, managedUpdate: nothing("measuring"),
+      update: failure("candidate health gate failed: GET / answered 500", false), updateAgent: offered } },
+    { name: "failed-agent-live", defining: "[data-agent='live']", actions: ["update-agent", "update"], snapshot: { ...compared, managedUpdate: ready,
+      update: failure("candidate health gate failed: GET / answered 500"), updateAgent: { updateId: "deploy_fixture", live: true, conversationId: agent } } },
+  ];
+  const readings: Record<string, unknown>[] = [];
+  const failures: string[] = [];
+  for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of widths) {
+    const phone = width < 640, height = phone ? 844 : 900;
+    const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme, reducedMotion: "reduce", ...(phone ? { hasTouch: true, isMobile: true } : {}) });
+    try {
+      await context.addInitScript(({ lang, theme, agent }) => {
+        localStorage.setItem("llv_lang", lang);
+        localStorage.setItem("llv-theme", theme);
+        const streams: Record<string, ((event: { data: string }) => void)[]>[] = [];
+        let Source = window.EventSource;
+        Object.defineProperty(window, "EventSource", { configurable: true, get: () => Source, set: (Base: typeof EventSource) => {
+          Source = class extends Base {
+            constructor(url: string | URL) {
+              super(url);
+              if (String(url).startsWith("/api/self-update/events") && !String(url).includes("readOnly")) {
+                const listeners: Record<string, ((event: { data: string }) => void)[]> = {};
+                streams.push(listeners);
+                Object.assign(this, { addEventListener: (type: string, listener: (event: { data: string }) => void) => { (listeners[type] ??= []).push(listener); } });
+              }
+            }
+          } as typeof EventSource;
+        } });
+        const posts: string[] = [];
+        let fetcher = window.fetch;
+        Object.defineProperty(window, "fetch", { configurable: true, get: () => fetcher, set: (next: typeof fetch) => {
+          fetcher = ((input: RequestInfo | URL, init?: RequestInit) => {
+            if (!String(input).startsWith("/api/self-update/agent")) return next(input, init);
+            posts.push(String(init?.body ?? ""));
+            return Promise.resolve(new Response(JSON.stringify({ state: "live", conversationId: agent }), { status: 200, headers: { "content-type": "application/json" } }));
+          }) as typeof fetch;
+        } });
+        Object.assign(window, { updateEmit: (data: unknown) => { for (const listeners of streams) for (const listener of listeners.state ?? []) listener({ data: JSON.stringify(data) }); return streams.length; }, updatePosts: () => posts });
+      }, { lang, theme, agent });
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.goto(base);
+      await page.evaluate((theme) => document.documentElement.setAttribute("data-theme", theme), theme);
+      await page.waitForSelector(phone ? "[data-phone-card], [data-mobile2-shell], [data-mobile-shell]" : "[data-kanban-board]", { timeout: 30_000 });
+      await page.evaluate(() => window.dispatchEvent(new Event("llv:open-self-update")));
+      const dialog = page.locator("[data-self-update-dialog]");
+      await dialog.waitFor();
+      for (const state of states) {
+        const tag = `${width}-${lang}-${theme}-${state.name}`;
+        await page.evaluate((data) => (window as unknown as { updateEmit(data: unknown): number }).updateEmit(data), state.snapshot);
+        const card = dialog.locator("[data-section='update']");
+        await card.locator(state.defining).waitFor();
+        /* The first screen: the dialog scrolled to its top. */
+        await dialog.locator("[data-section='header']").evaluate((element) => { for (let node = element.parentElement; node; node = node.parentElement) node.scrollTop = 0; });
+        const status = await dialog.locator("[data-status]").evaluate((element) => {
+          const range = document.createRange(); range.selectNodeContents(element);
+          const rects = [...range.getClientRects()];
+          return { text: element.textContent ?? "", bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+        });
+        if (status.bottom > height || status.right > width) failures.push(`${tag}: the header status is off the first screen`);
+        if (state.name.startsWith("legacy")) {
+          const reason = await card.locator("[data-held]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            return Math.max(...[...range.getClientRects()].map((rect) => rect.bottom));
+          });
+          if (reason > height) failures.push(`${tag}: the old request's reason is off the first screen`);
+        }
+        if (state.name.startsWith("failed")) {
+          const recovery = await card.locator("[data-agent]").evaluate((element) => {
+            const range = document.createRange(); range.selectNodeContents(element);
+            const rects = [...range.getClientRects()];
+            return { bottom: Math.max(...rects.map((rect) => rect.bottom)), right: Math.max(...rects.map((rect) => rect.right)) };
+          });
+          const button = await card.locator("[data-action='update-agent']").evaluate((element) => {
+            const rect = element.getBoundingClientRect();
+            return { bottom: rect.bottom, right: rect.right, left: rect.left };
+          });
+          if (recovery.bottom > height || recovery.right > width || button.bottom > height || button.left < 0 || button.right > width)
+            failures.push(`${tag}: recovery status or action is outside the opening phone view`);
+        }
+        await page.screenshot({ path: path.join(out, `${tag}-first-screen.png`) });
+        await card.locator(state.defining).scrollIntoViewIfNeeded();
+        const measured = await card.evaluate((element) => {
+          const bounds = element.getBoundingClientRect();
+          const cut: string[] = [];
+          const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+          for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            /* A step's own title truncates with its full text in `title`. */
+            if (!node.textContent?.trim() || node.parentElement?.closest(".truncate")) continue;
+            const range = document.createRange(); range.selectNodeContents(node);
+            for (const rect of range.getClientRects()) if (rect.left < bounds.left - 0.5 || rect.right > bounds.right + 0.5) cut.push(node.textContent.trim());
+          }
+          const scroller = element.closest("[data-self-update-dialog]")!.querySelector<HTMLElement>(".overflow-y-auto")!;
+          return {
+            text: (element as HTMLElement).innerText,
+            cut,
+            overflow: [element.scrollWidth - element.clientWidth, scroller.scrollWidth - scroller.clientWidth, document.documentElement.scrollWidth - window.innerWidth],
+            buttons: [...element.querySelectorAll<HTMLButtonElement>("button[data-action]")].filter((button) => button.dataset.action !== "toggle-log").map((button) => {
+              const rect = button.getBoundingClientRect();
+              return { action: button.dataset.action!, label: button.textContent ?? "", disabled: button.disabled, height: Math.round(rect.height),
+                inside: rect.left >= bounds.left && rect.right <= bounds.right, clipped: button.scrollWidth > button.clientWidth + 1 };
+            }),
+            untranslated: /selfUpdate\.[A-Za-z]/.test(element.textContent ?? ""),
+          };
+        });
+        if (measured.cut.length) failures.push(`${tag}: text leaves the card: ${measured.cut.join(" | ")}`);
+        if (measured.overflow.some((value) => value > 1)) failures.push(`${tag}: horizontal overflow ${measured.overflow.join("/")}`);
+        if (measured.untranslated) failures.push(`${tag}: an untranslated key is drawn`);
+        if (measured.buttons.map((button) => button.action).join(",") !== state.actions.join(",")) failures.push(`${tag}: actions are ${measured.buttons.map((button) => button.action).join(",") || "none"}`);
+        for (const button of measured.buttons) {
+          if (!button.inside || button.clipped || button.disabled) failures.push(`${tag}: ${button.action} is clipped, outside or disabled`);
+          if (phone && button.height < 44) failures.push(`${tag}: ${button.action} is ${button.height}px tall on a phone`);
+        }
+        await card.screenshot({ path: path.join(out, `${tag}.png`) });
+        readings.push({ lang, theme, width, state: state.name, status: status.text, card: measured.text, buttons: measured.buttons });
+      }
+      /* «Open the agent» posts the failed update, leaves the dialog and opens that conversation. */
+      await dialog.locator("[data-action='update-agent']").click();
+      await dialog.waitFor({ state: "detached" });
+      await page.waitForFunction((id) => location.hash.includes(id), agent, { timeout: 10_000 }).catch(() => failures.push(`${width}-${lang}-${theme}: the agent's conversation was not opened`));
+      await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-agent-opened.png`) });
+      const posts = await page.evaluate(() => (window as unknown as { updatePosts(): string[] }).updatePosts());
+      if (posts.length !== 1 || posts[0] !== JSON.stringify({ updateId: "deploy_fixture" })) failures.push(`${width}-${lang}-${theme}: agent posts were ${JSON.stringify(posts)}`);
+      if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+    } finally { await context.close(); }
+  }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/**
+ * The shell's two notices drawn together: a `#task=` link to a task the board
+ * summary left out, while a release switch offers its reload. The task read is
+ * the driver's own: refused, then held, then answered with no task, so the
+ * link notice is read failed, loading and gone, each time beside the release
+ * notice. Neither may sit under the other or leave the screen, their text is
+ * one size, they share one border, and a finger gets 44 px targets. The phone
+ * runs the phone fixture over its Overview; the desktop runs the board's.
+ *
+ * A phone draws its column tabs right under the top bar, so there the notices
+ * stand in the page above that bar. Each phone reading hit-tests every column
+ * tab and taps one, first with the link notice alone, before the release
+ * switch is announced, and then beside the release notice.
+ */
+export async function captureShellNoticeFrames(browser: Browser, out: string, phone: boolean) {
+  fs.mkdirSync(out, { recursive: true });
+  let mode: "refuse" | "hold" | "gone" = "refuse";
+  let release = () => {};
+  const server = await serveEvidenceFixture(out, phone ? "src/components/mobile/issue1671Evidence.fixture.tsx" : undefined, {
+    "/api/files": () => Response.json({ files: [], tasks: [], pipelines: [], flows: [], workflows: [],
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-11-01T00:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: 1 } } } }),
+    "/api/tasks": async (request: Request) => {
+      if (!new URL(request.url).searchParams.has("id")) return Response.json({ tasks: [], nextCursor: null });
+      if (mode === "refuse") return new Response(null, { status: 503 });
+      if (mode === "hold") await new Promise<void>((resolve) => { release = resolve; });
+      return Response.json({ tasks: [] });
+    },
+  });
+  const url = `${server.base}?scenario=${phone ? "cold-summary&overview=1" : "board-timeline"}&self-update-reload=1#task=older`;
+  type Box = { left: number; top: number; right: number; bottom: number; width: number; height: number };
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom, width: rect.width, height: rect.height };
+    };
+    const size = (element: Element | null) => (element ? getComputedStyle(element).fontSize : null);
+    const border = (element: Element | null) => {
+      if (!element) return null;
+      const style = getComputedStyle(element);
+      return `${style.borderTopWidth} ${style.borderTopStyle} ${style.borderTopColor}`;
+    };
+    const link = document.querySelector("[data-task-link-notice]");
+    const reload = document.querySelector("[data-release-reload]");
+    const message = link?.querySelector("[data-task-read] .msg, p[data-task-read], [data-phone-task-gone]") ?? null;
+    const retry = link?.querySelector("[data-task-read] button") ?? null;
+    const close = link?.querySelector("[data-task-link-close]") ?? null;
+    const reloadButton = reload?.querySelector("button") ?? null;
+    /* A tab is reached when the point at the middle of the tab, and at the
+       middle of each of its texts, lands on the tab itself. */
+    const tabs = [...document.querySelectorAll("[data-phone-kanban-tab]")].map((tab) => {
+      const parts = [...tab.querySelectorAll("[data-phone-tab-label], [data-phone-tab-count]")];
+      const reached = [tab, ...parts].every((part) => {
+        const rect = part.getBoundingClientRect();
+        const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        return rect.width > 0 && rect.height > 0 && Boolean(hit && tab.contains(hit));
+      });
+      return { status: tab.getAttribute("data-phone-kanban-tab"), selected: tab.getAttribute("aria-selected") === "true", box: box(tab)!, parts: parts.length, reached };
+    });
+    return {
+      column: box(document.querySelector("[data-shell-notices]")), bar: box(document.querySelector("[data-mobile2-bar]")),
+      page: box(document.querySelector("[data-mobile2-screen]")), tabs,
+      screen: { width: innerWidth, height: innerHeight },
+      state: link?.querySelector("[data-task-read]")?.getAttribute("data-task-read") ?? (link?.querySelector("[data-phone-task-gone]") ? "gone" : null),
+      text: (link as HTMLElement | null)?.innerText.replace(/\n/g, " | ") ?? null,
+      link: box(link), reload: box(reload), message: box(message), retry: box(retry), close: box(close), reloadButton: box(reloadButton),
+      sizes: { message: size(message), retry: size(retry), close: size(close), reload: size(reload?.querySelector("span") ?? null), reloadButton: size(reloadButton) },
+      borders: { link: border(link), reload: border(reload), close: border(close) },
+    };
+  });
+  const readings: unknown[] = [];
+  const alone: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const width of phone ? [390, 320] : [1440, 1000, 700]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      mode = "refuse";
+      const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+      /* The phone's column tabs under the notices: all of them on the screen
+         below the notice column, none under a notice, each answering at its
+         own middle and texts, and one tapped there and back. */
+      const checkTabs = async (tag: string, reading: Awaited<ReturnType<typeof read>>) => {
+        const { column, bar, page: screenBox, tabs, screen: view } = reading;
+        if (!column || !bar || !screenBox) {
+          failures.push(`${tag}: the notice column, the top bar or the screen is missing`);
+          return;
+        }
+        if (column.bottom > bar.top + 0.5) failures.push(`${tag}: the notice column ends at ${column.bottom}, over the top bar at ${bar.top}`);
+        if (screenBox.bottom > view.height + 0.5) failures.push(`${tag}: the screen ends at ${screenBox.bottom}, past the ${view.height} px viewport`);
+        if (tabs.filter((tab) => tab.status !== "timeline").length !== 4) failures.push(`${tag}: ${tabs.length} column tabs are drawn`);
+        const over = (a: Box, b: Box) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+        for (const tab of tabs) {
+          if (tab.box.top < column.bottom - 0.5) failures.push(`${tag}: the ${tab.status} tab starts at ${tab.box.top}, above the notice column's end at ${column.bottom}`);
+          if (tab.box.left < 0 || tab.box.right > view.width + 0.5 || tab.box.bottom > view.height) failures.push(`${tag}: the ${tab.status} tab leaves the screen`);
+          if (tab.box.height < 44) failures.push(`${tag}: the ${tab.status} tab is ${tab.box.height} px tall`);
+          if (!tab.parts || !tab.reached) failures.push(`${tag}: the ${tab.status} tab is covered`);
+          for (const [name, part] of Object.entries({ link: reading.link, reload: reading.reload })) {
+            if (part && over(part, tab.box)) failures.push(`${tag}: the ${name} notice is drawn over the ${tab.status} tab`);
+          }
+        }
+        const from = tabs.find((tab) => tab.selected && tab.status !== "timeline");
+        const to = tabs.find((tab) => !tab.selected && tab.status !== "timeline");
+        if (!from || !to) {
+          failures.push(`${tag}: no column tab is selected`);
+          return;
+        }
+        for (const status of [to.status, from.status]) {
+          await page.locator(`[data-phone-kanban-tab="${status}"]`).tap({ timeout: 5_000 });
+          await page.locator(`[data-phone-kanban-tab="${status}"][aria-selected="true"]`).waitFor({ timeout: 5_000 });
+        }
+      };
+      const check = async (state: "failed" | "loading" | "gone") => {
+        const tag = `${width}-${lang}-${theme}-${state}`;
+        const reading = await read(page);
+        readings.push({ tag, ...reading });
+        await page.screenshot({ path: path.join(out, `${tag}.png`) });
+        if (phone) await checkTabs(tag, reading);
+        const { link, reload, message, close, retry, reloadButton, screen: view } = reading;
+        if (reading.state !== state) failures.push(`${tag}: the link notice reads ${reading.state}`);
+        if (!link || !reload || !message || !close || !reloadButton) {
+          failures.push(`${tag}: a notice or one of its parts is missing`);
+          return;
+        }
+        /* Stacked under the top bar: the reload notice first, the link notice clear of it. */
+        if (link.top < reload.bottom) failures.push(`${tag}: the link notice starts at ${link.top}, above the release notice's end at ${reload.bottom}`);
+        for (const [name, part] of Object.entries({ link, reload }) as [string, Box][]) {
+          if (part.left < 0 || part.right > view.width || part.top < 0 || part.bottom > view.height) failures.push(`${tag}: the ${name} notice leaves the screen`);
+        }
+        const inside = (outer: Box, inner: Box) => inner.left >= outer.left - 0.5 && inner.right <= outer.right + 0.5 && inner.top >= outer.top - 0.5 && inner.bottom <= outer.bottom + 0.5;
+        for (const [name, part] of Object.entries({ message, close, ...(retry ? { retry } : {}) }) as [string, Box][]) {
+          if (!inside(link, part)) failures.push(`${tag}: ${name} leaves the link notice`);
+        }
+        if (!inside(reload, reloadButton)) failures.push(`${tag}: Reload leaves the release notice`);
+        if (state === "failed" && !retry) failures.push(`${tag}: the failed read offers no Retry`);
+        /* One UI text size for every message and action of both notices. */
+        const sizes = new Set(Object.entries(reading.sizes).filter(([name]) => name !== "retry" || retry).map(([, value]) => value));
+        if (sizes.size !== 1) failures.push(`${tag}: text sizes differ: ${JSON.stringify(reading.sizes)}`);
+        /* One border for both notices, and Close drawn as a bordered secondary button. */
+        if (reading.borders.link !== reading.borders.reload) failures.push(`${tag}: the notices' borders differ: ${reading.borders.link} and ${reading.borders.reload}`);
+        if (!reading.borders.link?.startsWith("1px solid")) failures.push(`${tag}: the link notice has border ${reading.borders.link}`);
+        if (!reading.borders.close?.startsWith("1px solid")) failures.push(`${tag}: Close has border ${reading.borders.close}`);
+        if (phone) {
+          for (const [name, part] of Object.entries({ close, reloadButton, ...(retry ? { retry } : {}) }) as [string, Box][]) {
+            if (part.height < 44 || (name !== "reloadButton" && part.width < 44)) failures.push(`${tag}: ${name} is ${part.width}x${part.height} on a phone`);
+          }
+        }
+      };
+      try {
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').waitFor({ timeout: 15_000 });
+        await page.waitForFunction(() => {
+          const evidence = (window as unknown as { evidence?: { presenceReplies?: number; presence?: unknown[] } }).evidence;
+          return Boolean(evidence?.presenceReplies || evidence?.presence?.length);
+        });
+        if (phone) {
+          /* The link notice by itself, before the release switch is announced. */
+          const tag = `${width}-${lang}-${theme}-failed-alone`;
+          const reading = await read(page);
+          alone.push({ tag, ...reading });
+          await page.screenshot({ path: path.join(out, `${tag}.png`) });
+          if (reading.reload || !reading.link) failures.push(`${tag}: the link notice is not alone`);
+          await checkTabs(tag, reading);
+        }
+        await page.keyboard.press("Shift");
+        await page.locator("[data-release-reload]").waitFor({ timeout: 15_000 });
+        await check("failed");
+        mode = "hold";
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').click();
+        await page.locator('[data-task-link-notice] [data-task-read="loading"]').waitFor({ timeout: 10_000 });
+        await check("loading");
+        mode = "gone";
+        release();
+        await page.locator("[data-task-link-notice] [data-phone-task-gone]").waitFor({ timeout: 10_000 });
+        await check("gone");
+        /* Close dismisses the link notice alone; the release notice stays with its Reload. */
+        await page.locator("[data-task-link-close]").click();
+        await page.locator("[data-task-link-notice]").waitFor({ state: "detached", timeout: 10_000 });
+        if (!(await page.locator("[data-release-reload] button").isVisible())) failures.push(`${width}-${lang}-${theme}: Close took the release notice away`);
+        if (pageErrors.length) failures.push(`${width}-${lang}-${theme}: page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        failures.push(`${width}-${lang}-${theme}: ${error instanceof Error ? error.message.split("\n", 1)[0] : String(error)}`);
+        await page.screenshot({ path: path.join(out, `${width}-${lang}-${theme}-stopped.png`) }).catch(() => {});
+      } finally {
+        release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, alone, failures }, null, 2) + "\n");
+  return { frames: readings.length, alone: alone.length, failures };
+}
+
+/* A project board whose summary left three finished tasks out, past the
+   board's retention, for the two drivers below. The catalog names which tasks
+   it omits (`set`); `swap` replaces one of them with another at the same
+   count, as a task that leaves the list while another joins it. The list read
+   and the read of one task's record are each answered, held or refused as the
+   driver says. `carried` are the tasks the summary does carry: a phone draws
+   its columns only for a project that has one.
+
+   The task that joins finished half an hour after the retention start the
+   catalog opens with, and joins because that start moved one hourly step on.
+   The list route answers only tasks finished strictly before the bound it is
+   asked with, as the tasks route does, so the listing that finds it must ask
+   under the catalog's current bound. It finished in a group the operator had
+   hidden: its record carries that hide. */
+const OLDER_BOUNDS = ["2026-06-03T12:00:00.000Z", "2026-06-03T13:00:00.000Z"] as const;
+const OLDER_TITLES = { kept: "Reconcile the June invoices", gone: "Archive the May exports", left: "Close the April ledger", joined: "File the July returns" } as const;
+type OlderId = keyof typeof OLDER_TITLES;
+function olderBoard(carried: readonly unknown[] = []) {
+  const finished: Record<OlderId, string> = { joined: "2026-06-03T12:30:00.000Z", kept: "2026-06-03T00:00:00.000Z", gone: "2026-06-02T00:00:00.000Z", left: "2026-06-01T00:00:00.000Z" };
+  const row = (id: OlderId) => ({ id, project: "atlas", text: `${OLDER_TITLES[id]}\nmore`, status: "done", placement: "unplaced", assignments: [],
+    createdAt: "2026-05-01T00:00:00.000Z", updatedAt: finished[id], doneAt: finished[id],
+    ...(id === "joined" ? { groupHidden: { at: "2026-06-02T09:00:00.000Z", by: "operator", admitted: [] } } : {}) });
+  const records: Partial<Record<OlderId, string>> = { kept: "Matched against the ledger.", joined: "Filed with the July batch." };
+  const state = {
+    set: "set-1", ids: ["kept", "gone", "left"] as OlderId[], retainedAt: OLDER_BOUNDS[0] as string,
+    list: "answer" as "answer" | "hold" | "refuse", record: "answer" as "answer" | "hold" | "refuse",
+    release: () => {},
+  };
+  const gate = async (mode: "answer" | "hold" | "refuse") => {
+    if (mode === "hold") await new Promise<void>((resolve) => { state.release = resolve; });
+  };
+  const responses = {
+    "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: state.retainedAt, textClip: 600, omitted: { atlas: { tasks: state.ids.length, set: state.set } } } }),
+    "/api/tasks": async (request: Request) => {
+      const params = new URL(request.url).searchParams;
+      const ids = params.getAll("id");
+      /* A page of the list, or the check of rows it already drew. */
+      if (params.has("status")) {
+        if (!ids.length) {
+          await gate(state.list);
+          if (state.list === "refuse") return new Response(null, { status: 503 });
+        }
+        const before = Date.parse(params.get("doneBefore") ?? "");
+        return Response.json({ tasks: state.ids.filter((id) => (!ids.length || ids.includes(id)) && Date.parse(finished[id]) < before).map(row), nextCursor: null });
+      }
+      /* One task's full record: `kept` and `joined` are still answered. */
+      await gate(state.record);
+      if (state.record === "refuse") return new Response(null, { status: 503 });
+      return Response.json({ tasks: state.ids.filter((id) => ids.includes(id) && records[id]).map((id) => ({ ...row(id), details: records[id], revision: `task-v1:${id}` })) });
+    },
+  };
+  return {
+    state, responses,
+    reset: () => { state.release(); Object.assign(state, { set: "set-1", ids: ["kept", "gone", "left"], retainedAt: OLDER_BOUNDS[0], list: "answer", record: "answer", release: () => {} }); },
+    /** `left` leaves the omitted tasks and `joined` joins them as the retention
+        start moves an hour on: the count stands. */
+    swap: () => Object.assign(state, { set: "set-2", ids: ["joined", "kept", "gone"], retainedAt: OLDER_BOUNDS[1] }),
+  };
+}
+/**
+ * A conversation's link to a finished task past the board's retention, on the
+ * desktop board. The summary leaves the task out, its id is one an older
+ * writer minted with a space on each side, and no card of it is drawn: its
+ * place is a row of the Hidden tray.
+ *
+ * The link is sent from the task's own project and from another one. The
+ * driver refuses the first read, so the shell's notice offers Retry with the
+ * tray closed and the page where it was, then answers the retry. The link
+ * must land on the task: the board of its project, the Hidden tray open under
+ * the control that leads to it, the task's row inside the tray and on the
+ * screen with its title, and the keyboard on that row's Show, reached at the
+ * button's middle. Done still holds its one card, no task was written and the
+ * browser stores what it stored before. Enter on the focused Show then stands
+ * the task's card in Done by one more read, again with nothing written.
+ *
+ * The link is the page's own event (`llv:mcp-navigate`), as a task chip in a
+ * conversation sends it; nothing is pressed by position or by label.
+ */
+export async function captureTaskLinkLandingFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const now = new Date("2026-06-10T12:00:00.000Z");
+  const titles = { work: "Prepare the quarterly export", done: "Publish the June summary", expired: "Archive the May exports", other: "Close the April ledger", elsewhere: "Review the border config" };
+  const row = (id: string, project: string, text: string, status: string, doneAt?: string) => ({ id, project, text: `${text}\nmore`, status, placement: "unplaced", assignments: [],
+    revision: `task-v1:${id.trim()}`, createdAt: "2026-05-01T00:00:00.000Z", updatedAt: doneAt ?? "2026-06-09T00:00:00.000Z", ...(doneAt ? { doneAt } : {}) });
+  const carried = [row("c1", "atlas", titles.work, "assigned"), row("c3", "atlas", titles.done, "done", "2026-06-10T09:00:00.000Z"), row("b1", "borealis", titles.elsewhere, "assigned")];
+  const omitted = [row(" o2 ", "atlas", titles.expired, "done", "2026-06-02T00:00:00.000Z"), row("o3", "atlas", titles.other, "done", "2026-06-01T00:00:00.000Z")];
+  const target = omitted[0]!;
+  const state = { record: "answer" as "answer" | "refuse", requests: [] as string[], writes: [] as string[] };
+  const server = await serveEvidenceFixture(out, undefined, {
+    "/api/files": () => Response.json({ files: [], tasks: carried, pipelines: [], flows: [], workflows: [], readProjection: "board-summary",
+      projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: 2 }, { project: "borealis", displayName: "Borealis", conversations: 0, smt: 1 }],
+      boardWindow: { retainedAt: "2026-06-07T12:00:00.000Z", textClip: 600, omitted: { atlas: { tasks: omitted.length, set: "set-1" } } } }),
+    "/api/tasks": (request: Request) => {
+      if (request.method !== "GET") {
+        state.writes.push(`${request.method} ${new URL(request.url).search}`);
+        return new Response(null, { status: 500 });
+      }
+      const params = new URL(request.url).searchParams;
+      const ids = params.getAll("id");
+      /* A page of the tray's own list, or its check of rows it drew. */
+      if (params.has("status")) return Response.json({ tasks: omitted.filter((task) => !ids.length || ids.includes(task.id)), nextCursor: null });
+      state.requests.push(`byId:${ids.join("|")}`);
+      if (state.record === "refuse") return new Response(null, { status: 503 });
+      return Response.json({ tasks: omitted.filter((task) => ids.includes(task.id)).map((task) => ({ ...task, details: "Moved to cold storage." })) });
+    },
+  });
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    /* The contrast of two drawn colours, as the browser resolves them. */
+    const contrast = (first: string, second: string) => {
+      const probe = document.createElement("canvas").getContext("2d")!;
+      const luminance = (colour: string) => {
+        probe.clearRect(0, 0, 1, 1);
+        probe.fillStyle = colour;
+        probe.fillRect(0, 0, 1, 1);
+        const [red, green, blue] = [...probe.getImageData(0, 0, 1, 1).data].map((value) => {
+          const share = value / 255;
+          return share <= 0.03928 ? share / 12.92 : ((share + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * red! + 0.7152 * green! + 0.0722 * blue!;
+      };
+      const [high, low] = [luminance(first), luminance(second)].sort((a, b) => b - a);
+      return (high! + 0.05) / (low! + 0.05);
+    };
+    const tray = document.querySelector(".hidden-tray");
+    const targetRow = tray?.querySelector("[data-tray-target]") ?? null;
+    const action = targetRow?.querySelector<HTMLElement>(".show") ?? null;
+    const actionBox = box(action);
+    const hit = actionBox ? document.elementFromPoint((actionBox.left + actionBox.right) / 2, (actionBox.top + actionBox.bottom) / 2) : null;
+    const notice = document.querySelector("[data-task-link-notice]");
+    /* What the browser keeps, less the two records any visit to a project
+       writes: the project on screen and the copy of its board a new document
+       paints from. A pinned task, a collapsed group or a sort would show here. */
+    const stored = Object.fromEntries(Array.from({ length: localStorage.length }, (_, index) => localStorage.key(index)!)
+      .filter((key) => key !== "llvProject" && key !== "llvBoards").sort().map((key) => [key, localStorage.getItem(key)]));
+    return {
+      screen: { width: innerWidth, height: innerHeight }, hash: location.hash,
+      notice: notice?.querySelector("[data-task-read]")?.getAttribute("data-task-read") ?? (notice?.querySelector("[data-phone-task-gone]") ? "gone" : null),
+      retry: Boolean(notice?.querySelector("[data-task-read] button")),
+      tray: box(tray), trayHead: tray?.querySelector(".head")?.textContent ?? null,
+      target: targetRow ? { id: targetRow.getAttribute("data-hidden-task") ?? targetRow.getAttribute("data-hidden-group"), title: targetRow.querySelector(".title")?.textContent ?? null, box: box(targetRow) } : null,
+      action: action ? { text: action.textContent ?? "", box: actionBox, focused: document.activeElement === action, reached: Boolean(hit && action.contains(hit)),
+        ring: `${getComputedStyle(action).outlineStyle} ${getComputedStyle(action).outlineWidth}`, ringContrast: contrast(getComputedStyle(action).outlineColor, getComputedStyle(tray!).backgroundColor) } : null,
+      focus: document.activeElement ? `${document.activeElement.tagName.toLowerCase()}${document.activeElement.className ? `.${String(document.activeElement.className).split(" ")[0]}` : ""}` : null,
+      doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
+      doneTitles: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card .title')].map((element) => element.textContent ?? ""),
+      hidden: document.querySelector('[data-bar="project"]')?.getAttribute("data-hidden-count") ?? null,
+      patches: (window as unknown as { evidence?: { taskPatches?: unknown[] } }).evidence?.taskPatches?.length ?? 0,
+      stored: JSON.stringify(stored),
+      pinned: Object.keys(stored).filter((key) => key.startsWith("llvTaskExpand:") && stored[key] !== "[]"),
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const look of [{ width: 1000, height: 700, lang: "en", theme: "dark" }, { width: 1440, height: 900, lang: "uk", theme: "light" }] as const) for (const from of ["atlas", "borealis"] as const) {
+      const name = `${from}-${look.width}-${look.lang}-${look.theme}`;
+      state.record = "answer";
+      state.requests.length = 0;
+      state.writes.length = 0;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline#p=${from}`, { width: look.width, height: look.height }, look.theme, look.lang, "reduce", false, 1, now);
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const shot = async (step: string) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, requests: [...state.requests], writes: [...state.writes] });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      try {
+        /* The board of the project the link is sent from, with its own card drawn. */
+        await page.locator(`.card[data-id="task:${from === "atlas" ? "c1" : "b1"}"]`).waitFor({ timeout: 30_000 });
+        const before = await read(page);
+        if (before.tray) fail("before", "the Hidden tray is open before any link");
+
+        state.record = "refuse";
+        await page.evaluate((id) => { window.dispatchEvent(new CustomEvent("llv:mcp-navigate", { detail: { kind: "task", id } })); }, target.id);
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').waitFor({ timeout: 15_000 });
+        const refused = await shot("01-refused");
+        if (refused.tray || refused.target) fail("01-refused", "the tray opened on a refused read");
+        if (refused.hash !== `#p=${from}`) fail("01-refused", `the page moved to ${refused.hash}`);
+        if (state.requests.join() !== `byId:${target.id}`) fail("01-refused", `the reads were ${JSON.stringify(state.requests)}`);
+
+        state.record = "answer";
+        await page.locator('[data-task-link-notice] [data-task-read="failed"] button').click();
+        await page.locator(".hidden-tray [data-tray-target]").waitFor({ timeout: 10_000 });
+        await page.locator("[data-task-link-notice]").waitFor({ state: "detached", timeout: 10_000 });
+        const landed = await shot("02-landed");
+        if (landed.hash !== "#p=atlas") fail("02-landed", `the page stands on ${landed.hash}`);
+        if (landed.target?.id !== target.id || landed.target.title !== titles.expired) fail("02-landed", `the tray's target row is ${JSON.stringify(landed.target)}`);
+        if (!landed.action?.focused) fail("02-landed", `the keyboard is on ${landed.focus} while the row's Show should hold it`);
+        if (!landed.action?.reached) fail("02-landed", "the row's Show is covered at its middle");
+        /* The press on Retry was a pointer's: the ring is drawn all the same, and reads against the tray. */
+        if (landed.action?.ring !== "solid 2px") fail("02-landed", `the focused Show draws the ring ${landed.action?.ring}`);
+        else if (landed.action.ringContrast < 3) fail("02-landed", `the ring reads ${landed.action.ringContrast.toFixed(2)}:1 against the tray`);
+        const { tray, screen } = landed;
+        const rowBox = landed.target?.box;
+        if (!tray || !rowBox || rowBox.top < tray.top - 0.5 || rowBox.bottom > tray.bottom + 0.5 || rowBox.left < tray.left - 0.5 || rowBox.right > tray.right + 0.5) fail("02-landed", "the target row is outside the tray");
+        if (!tray || tray.left < 0 || tray.top < 0 || tray.right > screen.width + 0.5 || tray.bottom > screen.height + 0.5) fail("02-landed", "the tray leaves the screen");
+        if (landed.doneCards.join() !== "task:c3") fail("02-landed", `Done holds ${landed.doneCards.join() || "nothing"}`);
+        if (landed.hidden !== String(omitted.length)) fail("02-landed", `the bar counts ${landed.hidden} hidden`);
+        if (state.requests.join() !== `byId:${target.id},byId:${target.id}`) fail("02-landed", `the reads were ${JSON.stringify(state.requests)}`);
+        if (state.writes.length || landed.patches !== before.patches) fail("02-landed", `a task was written: ${JSON.stringify(state.writes)}, ${landed.patches - before.patches} patches`);
+        if (landed.stored !== before.stored) fail("02-landed", `the browser's stored values changed: ${landed.stored} from ${before.stored}`);
+        if (landed.pinned.length) fail("02-landed", `the link pinned ${landed.pinned.join()}`);
+
+        /* The focused action is the row's own Show: Enter stands the card in Done, by a read. */
+        await page.keyboard.press("Enter");
+        await page.locator(`.column[data-status="done"] .card[data-id="task:${target.id}"]`).waitFor({ timeout: 10_000 });
+        const shown = await shot("03-shown");
+        if ([...shown.doneCards].sort().join() !== [`task:${target.id}`, "task:c3"].sort().join()) fail("03-shown", `Done holds ${shown.doneCards.join()}`);
+        if (!shown.doneTitles.includes(titles.expired)) fail("03-shown", `Done reads ${shown.doneTitles.join(" | ")}`);
+        if (shown.tray) fail("03-shown", "the tray stayed open after Show");
+        if (state.writes.length || shown.patches !== before.patches) fail("03-shown", `Show wrote a task: ${JSON.stringify(state.writes)}, ${shown.patches - before.patches} patches`);
+        if (pageErrors.length) fail("page", pageErrors.join("; "));
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await shot("stopped").catch(() => {});
+      } finally {
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/** Ask the page for the catalog now instead of at its next poll. */
+const refreshCatalog = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event("llv:files-changed")); });
+
+/**
+ * The Hidden tray's «Finished earlier» section over a project board whose
+ * summary left three finished tasks out, past the board's retention.
+ *
+ * The count line, the loading line and the failure line say something and are
+ * no row to act on: each is read under the pointer and must keep its
+ * background, while a task row beside it takes the hover fill.
+ *
+ * With the tray open, one omitted task leaves and another joins at the same
+ * count. The section lists again from its first page: the driver holds that
+ * read, refuses it, then answers the retry, and the task that joined stands in
+ * the server's order with as many rows as the header counts.
+ *
+ * Show reads the task's full record and draws its card in Done. The driver
+ * refuses the first read, answers the retry, and answers the second task with
+ * nothing, so each step is read with its receipt: no card and no success line
+ * before a record stands, Retry beside a refused read, none beside a task that
+ * is gone.
+ *
+ * The task that joined finished in a group the operator had hidden. One Show
+ * on its row stands its own card in Done beside the first, and the success
+ * line follows that card.
+ *
+ * This tray holds only older tasks, so it opens with no row drawn. Opened
+ * from ⋯ with the keyboard, at 1440 and 1000 px, focus must land on the first
+ * Show once the list answers, on Retry when it is refused, and return to ⋯
+ * on Escape.
+ */
+export async function captureOlderTrayFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const titles = OLDER_TITLES;
+  const board = olderBoard();
+  const server = await serveEvidenceFixture(out, undefined, board.responses);
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    const card = (id: string) => [...document.querySelectorAll<HTMLElement>(".card")].find((element) => element.getAttribute("data-id") === `task:${id}`) ?? null;
+    const kept = card("kept");
+    return {
+      screen: { width: innerWidth, height: innerHeight },
+      tray: Boolean(document.querySelector(".hidden-tray")),
+      rows: [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")),
+      head: document.querySelector(".hidden-tray .head .n")?.textContent ?? null,
+      counted: document.querySelector("[data-older-count]")?.getAttribute("data-older-count") ?? null,
+      more: document.querySelector("[data-older-more]")?.getAttribute("data-older-more") ?? null,
+      failed: Boolean(document.querySelector("[data-older-failed]")),
+      kept: box(kept), column: kept?.closest<HTMLElement>(".column")?.dataset.status ?? null, title: kept?.querySelector(".title")?.textContent ?? null,
+      gone: Boolean(card("gone")),
+      joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>(".column")?.dataset.status ?? null,
+      doneCards: [...document.querySelectorAll<HTMLElement>('.column[data-status="done"] .card')].map((element) => element.getAttribute("data-id")),
+      hiddenGroups: [...document.querySelectorAll("[data-hidden-group]")].map((group) => group.getAttribute("data-hidden-group")),
+      receipts: [...document.querySelectorAll("[data-kanban-receipt]")].map((receipt) => ({
+        text: receipt.querySelector(".msg")?.textContent ?? "", action: receipt.querySelector(".act")?.textContent ?? null, box: box(receipt),
+      })),
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      board.reset();
+      const name = `${lang}-${theme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1440, height: 900 }, theme, lang, "reduce");
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const openTray = async () => {
+        await page.locator("[data-bar-more]").click();
+        await page.locator("[data-bar-more-hidden]").click();
+        await page.locator(".hidden-tray [data-older-task]").first().waitFor({ timeout: 10_000 });
+      };
+      /* The background a tray line draws with the pointer away, and with the
+         pointer over its text (never over a button it holds). */
+      const background = (selector: string) => page.locator(selector).evaluate((element) => getComputedStyle(element).backgroundColor);
+      const hovered = async (selector: string) => {
+        await page.mouse.move(2, 2);
+        const rest = await background(selector);
+        await page.locator(`${selector} .t`).hover({ timeout: 5_000 });
+        return { rest, over: await background(selector) };
+      };
+      const receiptOf = (reading: Awaited<ReturnType<typeof read>>, title: string) => reading.receipts.filter((receipt) => receipt.text.includes(title));
+      try {
+        /* The catalog that names the project also carries the count the Hidden row is drawn from. */
+        await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
+        await openTray();
+        const listed = await shot("tray");
+        if (listed.rows.join() !== "kept,gone,left") fail("tray", `the section lists ${listed.rows.join()}`);
+        if (listed.kept || listed.receipts.length) fail("tray", "a card or a receipt is drawn before anything was asked");
+
+        /* The count line under the pointer keeps its background; a task row takes the fill. */
+        const taskRow = await hovered('.hidden-tray [data-older-task="gone"]');
+        const summary = await hovered(".hidden-tray [data-older-summary]");
+        await shot("hover", { summary, taskRow });
+        if (summary.over !== summary.rest) fail("hover", `the count line turns ${summary.over} from ${summary.rest} under the pointer`);
+        if (taskRow.over === taskRow.rest) fail("hover", `a task row keeps ${taskRow.rest} under the pointer`);
+
+        /* One task leaves and another joins at the same count, with the tray open:
+           the rows that stay are confirmed, and the list is read again, held here. */
+        board.swap();
+        board.state.list = "hold";
+        await refreshCatalog(page);
+        await page.locator('.hidden-tray [data-older-more="loading"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction(() => [...document.querySelectorAll("[data-older-task]")].map((row) => row.getAttribute("data-older-task")).join() === "kept,gone", undefined, { timeout: 10_000 });
+        const loadingLine = await hovered(".hidden-tray [data-older-more]");
+        const loading = await shot("loading", { loadingLine });
+        if (loading.rows.join() !== "kept,gone") fail("loading", `the section lists ${loading.rows.join()} while the list is read again`);
+        if (loadingLine.over !== loadingLine.rest) fail("loading", `the loading line turns ${loadingLine.over} from ${loadingLine.rest} under the pointer`);
+
+        /* That read refused: the rows that stand stay, with Retry on a line that takes no fill. */
+        board.state.list = "refuse";
+        board.state.release();
+        await page.locator(".hidden-tray [data-older-failed]").waitFor({ timeout: 10_000 });
+        const failedLine = await hovered(".hidden-tray [data-older-failed]");
+        const refusedList = await shot("failed", { failedLine });
+        if (refusedList.rows.join() !== "kept,gone") fail("failed", `the section lists ${refusedList.rows.join()} beside the refused read`);
+        if (failedLine.over !== failedLine.rest) fail("failed", `the failure line turns ${failedLine.over} from ${failedLine.rest} under the pointer`);
+
+        /* Retry lists the task that joined, in the server's order, and the section ends at its count. */
+        board.state.list = "answer";
+        await page.locator(".hidden-tray [data-older-failed] .show").click();
+        await page.locator('.hidden-tray [data-older-task="joined"]').waitFor({ timeout: 10_000 });
+        await page.locator(".hidden-tray [data-older-more]").waitFor({ state: "detached", timeout: 10_000 });
+        const joined = await shot("joined");
+        if (joined.rows.join() !== "joined,kept,gone") fail("joined", `the section lists ${joined.rows.join()}`);
+        if (joined.counted !== String(joined.rows.length) || !joined.head?.includes(String(joined.rows.length))) fail("joined", `${joined.rows.length} rows stand under a count of ${joined.counted} and the header ${joined.head}`);
+        if (joined.failed || joined.more !== null) fail("joined", "the section still shows a loading or a failure line");
+
+        /* A refused read: the tray closes, nothing is claimed, and Retry is offered. */
+        board.state.record = "refuse";
+        await page.locator('[data-older-task="kept"] .show').click();
+        await page.locator("[data-kanban-receipt] .act").waitFor({ timeout: 10_000 });
+        const refused = await shot("refused");
+        const refusal = receiptOf(refused, titles.kept);
+        if (refused.tray) fail("refused", "the tray stayed open");
+        if (refused.kept) fail("refused", "a card is drawn for a record that was not read");
+        if (refusal.length !== 1 || !refusal[0]!.action) fail("refused", `the receipts read ${JSON.stringify(refused.receipts)}`);
+
+        /* Retry reads the record: the card stands in Done, on the screen, and only then the board says so. */
+        board.state.record = "answer";
+        await page.locator("[data-kanban-receipt] .act").click();
+        await page.locator('.card[data-id="task:kept"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt]")].some((receipt) => !receipt.querySelector(".act") && (receipt.querySelector(".msg")?.textContent ?? "").includes(title)), titles.kept, { timeout: 10_000 });
+        const opened = await shot("opened");
+        const success = receiptOf(opened, titles.kept).filter((receipt) => !receipt.action);
+        if (opened.column !== "done") fail("opened", `the card stands in ${opened.column}`);
+        if (opened.title !== titles.kept) fail("opened", `the card reads ${opened.title}`);
+        if (!opened.kept || opened.kept.left < 0 || opened.kept.top < 0 || opened.kept.right > opened.screen.width || opened.kept.bottom > opened.screen.height) fail("opened", "the card is off the screen");
+        if (success.length !== 1 || success[0]!.text === refusal[0]?.text) fail("opened", `the receipts read ${JSON.stringify(opened.receipts)}`);
+        for (const receipt of opened.receipts) {
+          if (receipt.box && (receipt.box.left < 0 || receipt.box.right > opened.screen.width || receipt.box.bottom > opened.screen.height)) fail("opened", "a receipt leaves the screen");
+        }
+
+        /* A task the server no longer answers: said so, with no Retry and no card. */
+        await openTray();
+        const again = await read(page);
+        if (again.rows.join() !== "joined,gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
+        await page.locator('[data-older-task="gone"] .show').click();
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt] .msg")].some((message) => (message.textContent ?? "").includes(title)), titles.gone, { timeout: 10_000 });
+        const gone = await shot("gone");
+        const absent = receiptOf(gone, titles.gone);
+        if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
+        if (absent.length !== 1 || absent[0]!.action) fail("gone", `the receipts read ${JSON.stringify(gone.receipts)}`);
+        if (gone.column !== "done") fail("gone", "the opened card left its column");
+
+        /* The task that finished in a hidden group: one Show stands its own card in Done, counted once, and only then the board says so. */
+        await openTray();
+        const listedGroup = await read(page);
+        if (listedGroup.rows.join() !== "joined,gone" || listedGroup.hiddenGroups.length) fail("group", `the tray lists ${listedGroup.rows.join()} and the hidden groups ${listedGroup.hiddenGroups.join()}`);
+        await page.locator('[data-older-task="joined"] .show').click();
+        await page.locator('.card[data-id="task:joined"]').waitFor({ timeout: 10_000 });
+        await page.waitForFunction((title) => [...document.querySelectorAll("[data-kanban-receipt]")].some((receipt) => !receipt.querySelector(".act") && (receipt.querySelector(".msg")?.textContent ?? "").includes(title)), titles.joined, { timeout: 10_000 });
+        const group = await shot("group");
+        const shownGroup = receiptOf(group, titles.joined).filter((receipt) => !receipt.action);
+        if (group.joinedColumn !== "done") fail("group", `the card stands in ${group.joinedColumn}`);
+        if ([...group.doneCards].sort().join() !== "task:joined,task:kept") fail("group", `Done holds ${group.doneCards.join()}`);
+        if (!group.joined || group.joined.left < 0 || group.joined.top < 0 || group.joined.right > group.screen.width || group.joined.bottom > group.screen.height) fail("group", "the card is off the screen");
+        if (shownGroup.length !== 1) fail("group", `the receipts read ${JSON.stringify(group.receipts)}`);
+        if (group.tray) fail("group", "the tray stayed open");
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+    /* The same keyboard open where the bar folds its controls into ⋯. */
+    for (const [lang, theme] of [["en", "dark"], ["uk", "light"]] as const) {
+      board.reset();
+      const name = `${lang}-${theme}-1000`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=board-timeline`, { width: 1000, height: 700 }, theme, lang, "reduce");
+      const shot = async (step: string, extra: Record<string, unknown> = {}) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading, ...extra });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      try {
+        await page.locator('[data-rail-row="atlas"]').waitFor({ timeout: 15_000 });
+        await olderTrayByKeyboard(page, board, shot, fail);
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/** The Hidden tray opened from ⋯ with the keyboard alone, twice: with its
+    list answered and with it refused. Where focus rests is read each time,
+    and after Escape. Leaves the tray closed and the list answering. */
+async function olderTrayByKeyboard(
+  page: Page,
+  board: ReturnType<typeof olderBoard>,
+  shot: (step: string, extra?: Record<string, unknown>) => Promise<unknown>,
+  fail: (step: string, what: string) => void,
+) {
+  const focus = () => page.evaluate(() => {
+    const active = document.activeElement;
+    const tray = document.querySelector(".hidden-tray");
+    const row = active?.closest("[data-older-task]");
+    return {
+      on: !active || active === document.body ? "page"
+        : row && active.matches("button") ? `show:${row.getAttribute("data-older-task")}`
+        : active.closest("[data-older-failed]") && active.matches("button") ? "retry"
+        : active === tray ? "tray"
+        : active.hasAttribute("data-bar-more") ? "more" : active.tagName.toLowerCase(),
+      ring: active ? getComputedStyle(active).outlineStyle !== "none" : false,
+    };
+  });
+  const open = async (settled: string) => {
+    await page.locator("[data-bar-more]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator("[data-bar-more-hidden]").focus();
+    await page.keyboard.press("Enter");
+    await page.locator(settled).first().waitFor({ timeout: 10_000 });
+  };
+  const escape = async (step: string) => {
+    await page.keyboard.press("Escape");
+    await page.locator(".hidden-tray").waitFor({ state: "detached", timeout: 5_000 });
+    const after = await focus();
+    if (after.on !== "more") fail(step, `Escape leaves focus on ${after.on}`);
+  };
+  /* The list answers: the first Show holds focus with no Tab pressed, and Enter is not needed to get there. */
+  await open(".hidden-tray [data-older-task]");
+  const answered = await focus();
+  await shot("keys", { focus: answered });
+  if (answered.on !== "show:kept") fail("keys", `after a keyboard open focus rests on ${answered.on}`);
+  if (!answered.ring) fail("keys", "the focused Show draws no focus ring");
+  await escape("keys");
+  /* The list is refused: Retry holds focus. */
+  board.state.list = "refuse";
+  await open(".hidden-tray [data-older-failed]");
+  const refused = await focus();
+  await shot("keys-refused", { focus: refused });
+  if (refused.on !== "retry") fail("keys-refused", `beside a refused list focus rests on ${refused.on}`);
+  await escape("keys-refused");
+  board.state.list = "answer";
+}
+
+/**
+ * The phone's Hidden tasks sheet, section «Finished earlier», over the same
+ * board at 390 and 320 px.
+ *
+ * With the sheet open, one omitted task leaves and another joins at the same
+ * count: the section lists again without being reopened, and stands with as
+ * many rows as the sheet counts.
+ *
+ * Show on an older row is a read of the task's record, as on the desktop
+ * tray. The driver holds that read, refuses it, then answers the retry: no
+ * receipt and no card while it is held, Retry beside the refusal, and the
+ * success line only together with the card in Done, on the screen, and a Done
+ * count one higher. A second task the server no longer answers is said to be
+ * gone, with no Retry and no card.
+ *
+ * The task that joined finished in a group the operator had hidden. One Show
+ * on its row stands its own card in Done, the count one higher again, and the
+ * success line follows that card.
+ */
+export async function captureOlderSheetFrames(browser: Browser, out: string) {
+  fs.mkdirSync(out, { recursive: true });
+  const titles = OLDER_TITLES;
+  const board = olderBoard([{ id: "current", project: "atlas", text: "Prepare the August close", status: "assigned", placement: "unplaced", assignments: [],
+    revision: "task-v1:current", createdAt: "2026-11-20T00:00:00.000Z", updatedAt: "2026-11-20T00:00:00.000Z" }]);
+  const server = await serveEvidenceFixture(out, "src/components/mobile/issue1671Evidence.fixture.tsx", board.responses);
+  const read = (page: Page) => page.evaluate(() => {
+    const box = (element: Element | null) => {
+      if (!element) return null;
+      const rect = element.getBoundingClientRect();
+      return { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+    };
+    const card = (id: string) => [...document.querySelectorAll<HTMLElement>("[data-phone-card]")].find((element) => element.getAttribute("data-phone-card") === `task:${id}`) ?? null;
+    const kept = card("kept");
+    const receipt = document.querySelector<HTMLElement>("[data-mobile2-receipt]");
+    return {
+      screen: { width: innerWidth, height: innerHeight },
+      sheet: document.querySelector("[data-mobile2-sheet='hidden']") ? (document.querySelector<HTMLElement>("[data-mobile2-sheet='hidden']")!.innerText.split("\n", 1)[0] ?? "") : null,
+      rows: [...document.querySelectorAll("[data-phone-older-row]")].map((row) => row.getAttribute("data-phone-older-row")),
+      counted: document.querySelector("[data-phone-older]")?.getAttribute("data-phone-older") ?? null,
+      more: document.querySelector("[data-phone-older-more]")?.getAttribute("data-phone-older-more") ?? null,
+      failed: Boolean(document.querySelector("[data-phone-older-failed]")),
+      kept: box(kept), column: kept?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
+      gone: Boolean(card("gone")),
+      joined: box(card("joined")), joinedColumn: card("joined")?.closest<HTMLElement>("[data-phone-kanban-column]")?.getAttribute("data-phone-kanban-column") ?? null,
+      hiddenGroups: [...document.querySelectorAll("[data-phone-hidden-row]")].map((group) => group.getAttribute("data-phone-hidden-row")),
+      active: document.querySelector("[data-phone-kanban]")?.getAttribute("data-phone-kanban-active") ?? null,
+      done: document.querySelector('[data-phone-kanban-tab="done"] [data-phone-tab-count]')?.getAttribute("data-phone-tab-count") ?? null,
+      receipt: receipt ? { text: receipt.querySelector("span")?.textContent ?? "", error: receipt.hasAttribute("data-mobile2-receipt-error"),
+        action: receipt.querySelector("[data-mobile2-receipt-undo]")?.textContent ?? null, box: box(receipt) } : null,
+    };
+  });
+  const readings: unknown[] = [];
+  const failures: string[] = [];
+  try {
+    for (const width of [390, 320]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+      board.reset();
+      const name = `${width}-${lang}-${theme}`;
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=cold-summary#p=atlas`, { width, height: 844 }, theme, lang, "reduce", true);
+      const shot = async (step: string) => {
+        const reading = await read(page);
+        readings.push({ tag: `${name}-${step}`, ...reading });
+        await page.screenshot({ path: path.join(out, `${name}-${step}.png`) });
+        return reading;
+      };
+      const fail = (step: string, what: string) => failures.push(`${name}-${step}: ${what}`);
+      const openSheet = async () => {
+        await page.locator('[data-mobile2-open="menu"]').click();
+        await page.locator('[data-mobile2-open="hidden"]').click();
+        await page.locator("[data-phone-hidden-sheet] [data-phone-older-row]").first().waitFor({ timeout: 10_000 });
+      };
+      const show = (id: OlderId) => page.locator(`[data-phone-older-row="${id}"] [data-phone-older-show]`).click();
+      try {
+        await page.locator('[data-phone-kanban-tab="done"]').waitFor({ timeout: 15_000 });
+        /* The Hidden row of the menu is drawn from the count the catalog carries. */
+        await page.waitForFunction(() => performance.getEntriesByType("resource").some((entry) => entry.name.includes("/api/files")), undefined, { timeout: 15_000 });
+        await openSheet();
+        const listed = await shot("sheet");
+        const before = listed.done;
+        if (listed.rows.join() !== "kept,gone,left") fail("sheet", `the section lists ${listed.rows.join()}`);
+        if (listed.kept || listed.receipt) fail("sheet", "a card or a receipt is drawn before anything was asked");
+
+        /* One task leaves and another joins at the same count, with the sheet open. */
+        board.swap();
+        await refreshCatalog(page);
+        await page.locator('[data-phone-older-row="joined"]').waitFor({ timeout: 10_000 });
+        await page.locator("[data-phone-older-more]").waitFor({ state: "detached", timeout: 10_000 });
+        const joined = await shot("joined");
+        if (joined.rows.join() !== "joined,kept,gone") fail("joined", `the section lists ${joined.rows.join()}`);
+        if (joined.counted !== String(joined.rows.length) || !joined.sheet?.includes(String(joined.rows.length))) fail("joined", `${joined.rows.length} rows stand under a count of ${joined.counted} and the title ${joined.sheet}`);
+        if (joined.failed) fail("joined", "the section shows a failure line");
+
+        /* Show, with the read held: the sheet closes and nothing is claimed. */
+        board.state.record = "hold";
+        await show("kept");
+        await page.locator("[data-mobile2-sheet='hidden']").waitFor({ state: "detached", timeout: 10_000 });
+        await page.waitForTimeout(700);
+        const held = await shot("held");
+        if (held.receipt) fail("held", `a receipt reads ${held.receipt.text} while the record is not read`);
+        if (held.kept || held.done !== before) fail("held", `a card or a count of ${held.done} is drawn for a record that is not read`);
+
+        /* The read refused: said so with Retry, and still no card. */
+        board.state.record = "refuse";
+        board.state.release();
+        await page.locator("[data-mobile2-receipt] [data-mobile2-receipt-undo]").waitFor({ timeout: 10_000 });
+        const refused = await shot("refused");
+        if (!refused.receipt?.error || !refused.receipt.action || !refused.receipt.text.includes(titles.kept)) fail("refused", `the receipt reads ${JSON.stringify(refused.receipt)}`);
+        if (refused.kept || refused.done !== before) fail("refused", "a card is drawn for a record that was not read");
+
+        /* Retry reads the record: the card stands in Done, on the screen, with the count one higher, and only then the board says so. */
+        board.state.record = "answer";
+        await page.locator("[data-mobile2-receipt] [data-mobile2-receipt-undo]").click();
+        await page.waitForFunction((title) => {
+          const receipt = document.querySelector("[data-mobile2-receipt]");
+          return Boolean(receipt && !receipt.hasAttribute("data-mobile2-receipt-error") && (receipt.textContent ?? "").includes(title));
+        }, titles.kept, { timeout: 10_000 });
+        const atReceipt = await read(page);
+        if (!atReceipt.kept || atReceipt.column !== "done") fail("opened", "the success line is drawn without the card in Done");
+        /* The pager comes to rest on Done before the frame. */
+        await page.waitForFunction(() => {
+          const pager = document.querySelector<HTMLElement>("[data-phone-kanban-pager]");
+          const column = document.querySelector<HTMLElement>('[data-phone-kanban-column="done"]');
+          return Boolean(pager && column && Math.abs(column.getBoundingClientRect().left - pager.getBoundingClientRect().left) < 1);
+        }, undefined, { timeout: 10_000 });
+        const opened = await shot("opened");
+        if (opened.column !== "done" || opened.active !== "done") fail("opened", `the card stands in ${opened.column} with ${opened.active} on screen`);
+        if (Number(opened.done) !== Number(before) + 1) fail("opened", `Done counts ${opened.done} after ${before}`);
+        if (!opened.kept || opened.kept.left < -0.5 || opened.kept.top < 0 || opened.kept.right > opened.screen.width + 0.5 || opened.kept.bottom > opened.screen.height) fail("opened", `the card is off the screen: ${JSON.stringify(opened.kept)}`);
+        if (opened.receipt?.box && (opened.receipt.box.left < 0 || opened.receipt.box.right > opened.screen.width || opened.receipt.box.bottom > opened.screen.height)) fail("opened", "the receipt leaves the screen");
+        if (opened.receipt?.action) fail("opened", "the success line offers an action");
+
+        /* A task the server no longer answers: said so, with no Retry and no card. */
+        await page.locator("[data-mobile2-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await openSheet();
+        const again = await read(page);
+        if (again.rows.join() !== "joined,gone") fail("gone", `the section lists ${again.rows.join()} beside the opened card`);
+        await show("gone");
+        await page.waitForFunction((title) => (document.querySelector("[data-mobile2-receipt]")?.textContent ?? "").includes(title), titles.gone, { timeout: 10_000 });
+        const gone = await shot("gone");
+        if (gone.gone) fail("gone", "a card is drawn for a task that is gone");
+        if (!gone.receipt?.error || gone.receipt.action) fail("gone", `the receipt reads ${JSON.stringify(gone.receipt)}`);
+        if (gone.column !== "done" || Number(gone.done) !== Number(before) + 1) fail("gone", "the opened card left Done or its count moved");
+
+        /* The task that finished in a hidden group: one Show stands its own card in Done, counted once, and only then the board says so. */
+        await page.locator("[data-mobile2-receipt]").waitFor({ state: "detached", timeout: 10_000 });
+        await openSheet();
+        const listedGroup = await read(page);
+        if (listedGroup.rows.join() !== "joined,gone" || listedGroup.hiddenGroups.length) fail("group", `the sheet lists ${listedGroup.rows.join()} and the hidden groups ${listedGroup.hiddenGroups.join()}`);
+        await show("joined");
+        await page.waitForFunction((title) => {
+          const receipt = document.querySelector("[data-mobile2-receipt]");
+          return Boolean(receipt && !receipt.hasAttribute("data-mobile2-receipt-error") && (receipt.textContent ?? "").includes(title));
+        }, titles.joined, { timeout: 10_000 });
+        const atGroupReceipt = await read(page);
+        if (!atGroupReceipt.joined || atGroupReceipt.joinedColumn !== "done") fail("group", "the success line is drawn without the card in Done");
+        const group = await shot("group");
+        if (group.joinedColumn !== "done" || group.active !== "done") fail("group", `the card stands in ${group.joinedColumn} with ${group.active} on screen`);
+        if (Number(group.done) !== Number(before) + 2) fail("group", `Done counts ${group.done} after ${before} and one opened card`);
+        if (!group.joined || group.joined.left < -0.5 || group.joined.top < 0 || group.joined.right > group.screen.width + 0.5 || group.joined.bottom > group.screen.height) fail("group", `the card is off the screen: ${JSON.stringify(group.joined)}`);
+        if (group.receipt?.action || group.receipt?.error) fail("group", `the receipt reads ${JSON.stringify(group.receipt)}`);
+        if (pageErrors.length) fail("page", `page errors ${pageErrors.join("; ")}`);
+      } catch (error) {
+        fail("stopped", error instanceof Error ? error.message.split("\n", 1)[0]! : String(error));
+        await page.screenshot({ path: path.join(out, `${name}-stopped.png`) }).catch(() => {});
+      } finally {
+        board.state.release();
+        await context.close();
+      }
+    }
+  } finally { server.stop(); }
+  fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, failures }, null, 2) + "\n");
+  return { frames: readings.length, failures };
+}
+
+/**
+ * The answer timer's folded rows (docs/design/legatus/build-plan.md, slice 6),
+ * read inside the page for the kanban and phone drivers alike: every folded
+ * row under `scope` that carries a timer chip, with its whole title and chip
+ * measured from text ranges against the row, the scope and the visible band
+ * (under the phone's pinned bar when there is one). Self-contained, so
+ * `page.evaluate` can ship it.
+ */
+export function readTimerFoldedRows(scope: string) {
+  const root = document.querySelector<HTMLElement>(scope);
+  const frame = root?.getBoundingClientRect();
+  const bar = document.querySelector("[data-mobile2-bar]")?.getBoundingClientRect();
+  const top = Math.max(0, bar?.bottom ?? 0, frame?.top ?? 0);
+  const bottom = Math.min(innerHeight, frame?.bottom ?? innerHeight);
+  const rects = (node: Node) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+  const inside = (rect: DOMRect, box: { left: number; right: number; top: number; bottom: number }) =>
+    rect.left >= box.left - 0.5 && rect.right <= box.right + 0.5 && rect.top >= box.top - 0.5 && rect.bottom <= box.bottom + 0.5;
+  const rows = [...(root?.querySelectorAll<HTMLElement>("[data-decision-row]") ?? [])].filter((row) => row.querySelector("[data-timer-chip]"));
+  return rows.map((row) => {
+    const box = row.getBoundingClientRect();
+    const title = row.querySelector<HTMLElement>("[data-decision-row-title]");
+    const chip = row.querySelector<HTMLElement>("[data-timer-chip]")!;
+    const titleRects = title ? rects(title) : [];
+    const chipRects = rects(chip);
+    const band = { left: frame?.left ?? 0, right: frame?.right ?? innerWidth, top, bottom };
+    return {
+      title: title?.textContent ?? "",
+      chip: chip.textContent?.trim() ?? "",
+      tone: chip.getAttribute("data-timer-chip"),
+      lines: new Set(titleRects.map((rect) => Math.round(rect.top))).size,
+      /* A one-line clamp leaves scrollWidth past clientWidth; an ellipsis is drawn, never in the text. */
+      clipped: Boolean(title && (title.scrollWidth > title.clientWidth + 0.5 || title.scrollHeight > title.clientHeight + 0.5)),
+      titleWhole: titleRects.length > 0 && titleRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      chipWhole: chipRects.length > 0 && chipRects.every((rect) => inside(rect, box) && inside(rect, band)),
+      overlap: titleRects.some((a) => chipRects.some((b) => a.left < b.right - 0.5 && a.right > b.left + 0.5 && a.top < b.bottom - 0.5 && a.bottom > b.top + 0.5)),
+      pulsing: getComputedStyle(chip.querySelector("[data-timer-ring]") ?? chip).animationName !== "none",
+    };
+  });
+}
+
+/** Whether every text range of `selector`'s element sits on one line (their vertical
+    centres agree, so a smaller badge on the same line still counts), and inside the viewport. */
+export function readOneLine(selector: string) {
+  const node = document.querySelector<HTMLElement>(selector);
+  if (!node) return null;
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  const rects = [...range.getClientRects()].filter((rect) => rect.width > 0);
+  const centres = rects.map((rect) => (rect.top + rect.bottom) / 2);
+  return {
+    text: node.textContent?.trim() ?? "",
+    oneLine: rects.length > 0 && Math.max(...centres) - Math.min(...centres) < 3,
+    inView: rects.every((rect) => rect.left >= -0.5 && rect.right <= innerWidth + 0.5),
+  };
+}
+
+/** What of the voice companion is drawn, and how much of it stands over each surface it must keep off and over what
+    the page shows there: its lines of text and its pictures. Read by what the surfaces are (a header, the form that
+    holds the message field), not by the companion's own list. */
+export async function readVoiceOverlap(page: Page) {
+  return page.evaluate(() => {
+    /* What a scrolling ancestor cuts away is not on screen. */
+    const cut = (node: Element, box: DOMRect) => {
+      let left = box.left, top = box.top, right = box.right, bottom = box.bottom;
+      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+        const style = getComputedStyle(parent);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const clip = parent.getBoundingClientRect();
+        left = Math.max(left, clip.left); top = Math.max(top, clip.top); right = Math.min(right, clip.right); bottom = Math.min(bottom, clip.bottom);
+      }
+      return right - left < 1 || bottom - top < 1 ? [] : [{ x: Math.round(left), y: Math.round(top), width: Math.round(right - left), height: Math.round(bottom - top) }];
+    };
+    const drawn = (node: Element) => node.checkVisibility?.({ checkVisibilityCSS: true, checkOpacity: true }) !== false;
+    const boxes = (nodes: Iterable<Element>) => [...nodes].flatMap((node) => (drawn(node) ? cut(node, node.getBoundingClientRect()) : []));
+    const parts = boxes(document.querySelectorAll("[data-voice-companion] .vc-block, [data-voice-companion] .vc-shape, [data-phone-voice-head]"));
+    const own = (node: Element) => node.closest("[data-voice-companion], [data-phone-voice], [data-phone-voice-head]") !== null;
+    const covered = (rects: ReturnType<typeof boxes>) => Math.round(rects.reduce((sum, box) => sum + parts.reduce((area, part) => {
+      const width = Math.min(box.x + box.width, part.x + part.width) - Math.max(box.x, part.x);
+      const height = Math.min(box.y + box.height, part.y + part.height) - Math.max(box.y, part.y);
+      return area + (width > 0 && height > 0 ? width * height : 0);
+    }, 0), 0));
+    const over = (selector: string) => covered(boxes([...document.querySelectorAll(selector)].filter((node) => !own(node))));
+    const lines: ReturnType<typeof boxes> = [];
+    const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+    const range = document.createRange();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const parent = node.parentElement;
+      if (!parent || !node.nodeValue?.trim() || parent.closest("style, script, .sr-only") || own(parent)) continue;
+      /* A wrapper with `display: contents` has no box of its own and reads as hidden. */
+      let shown: Element = parent;
+      while (shown.parentElement && getComputedStyle(shown).display === "contents") shown = shown.parentElement;
+      if (!drawn(shown)) continue;
+      range.selectNodeContents(node);
+      for (const line of range.getClientRects()) lines.push(...cut(parent, line).filter((rect) => rect.width > 1 && rect.height > 1));
+    }
+    return {
+      parts,
+      /* The phone's conversation keeps the head a place in the composer's own row. */
+      docked: document.querySelector("form:has([data-composer-field]) [data-phone-voice-head]") !== null,
+      over: { header: over("header, [data-legatus-lines]"), controls: over("button, a[href], textarea, input, select"), composer: over("form:has([data-composer-field]):not(:has([data-phone-voice-head]))"), forms: over("[data-decision-column]"),
+        text: covered(lines), pictures: over("svg, img") },
+    };
+  });
 }

@@ -228,6 +228,19 @@ test("runtime question answers bind the member before sending the command", asyn
   expect(calls).toBe(1);
 });
 
+test.each((["send", "steer", "inject"] as const).flatMap(kind => [undefined, "same-origin", "none"].map(site => [kind, site] as const)))("a member's %s keeps the teammate mark whatever Fetch Metadata says (sec-fetch-site %s)", async (kind, site) => {
+  const store = teamStore();
+  const owner = claimInstall(store, "Owner", DESKTOP);
+  const member = redeemJoin(store, createInvite(store, owner.member, null).code, "Member", DESKTOP);
+  setCallerConversationResolverForTests(() => null);
+  const enqueued: { origin?: unknown }[] = [];
+  for (const [id, cookie] of [["mate", member.cookie], ["mine", owner.cookie]] as const) {
+    await handleRuntimeCommand(request({ conversationId: "conversation_direct", text: id, idempotencyKey: id },
+      { cookie: `${MEMBER_COOKIE}=${cookie}`, ...(site ? { "sec-fetch-site": site } : {}) }), kind, dependencies(enqueued));
+  }
+  expect(enqueued.map(entry => entry.origin)).toEqual([{ kind: "operator", teammate: true }, { kind: "operator" }]);
+});
+
 test("a failed runtime authority write refuses before enqueue", async () => {
   const owner = claimInstall(teamStore(), "Owner", DESKTOP);
   const enqueued: unknown[] = [];

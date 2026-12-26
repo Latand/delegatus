@@ -65,5 +65,33 @@ export function closeDecisionSheet(): void {
 export function resetDecisionSurfacesForTests(): void {
   surfaces.clear();
   sheet = null;
+  needsTaken = needsRequested;
   emit();
+}
+
+/*
+ * «Needs you» from any screen (docs/design/legatus/build-plan.md, slice 4):
+ * the press moves the page to the Legatus screen and leaves one request here;
+ * the Legatus column takes it once, when it is drawn, and opens on «Needs you».
+ */
+let needsRequested = 0;
+let needsTaken = 0;
+const needsListeners = new Set<() => void>();
+
+export function requestLegatusNeeds(): void {
+  needsRequested += 1;
+  for (const listener of [...needsListeners]) listener();
+}
+
+/** The latest request's number; a surface re-reads it to take a new one. */
+export function useLegatusNeedsRequest(): number {
+  return useSyncExternalStore((listener) => { needsListeners.add(listener); return () => { needsListeners.delete(listener); }; },
+    () => needsRequested, () => 0);
+}
+
+/** True once per request: the surface that takes it opens the list. */
+export function takeLegatusNeedsRequest(): boolean {
+  if (needsTaken === needsRequested) return false;
+  needsTaken = needsRequested;
+  return true;
 }

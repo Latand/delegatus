@@ -11,8 +11,8 @@ rotation authority, the HTTP and MCP surfaces) is in
 
 ## Create the orchestrator
 
-A new install creates it in the setup guide, which has four numbered steps:
-Accounts, Project, Telegram (optional) and Orchestrator. On a project without
+A new install creates it in the setup guide, which has five numbered steps:
+Accounts, Roles, Project, Telegram (optional) and Orchestrator. On a project without
 one, there are two ways in:
 
 - **Overview.** Press **Start with an orchestrator**.
@@ -129,7 +129,12 @@ own. The recommendation itself changes nothing.
 Two things rotate a seat without you. With **Auto-rotation** on in the tick
 panel, from 50 to 90 percent and off by default, the orchestrator hands over to
 a fresh one with a handoff once its context reaches the percentage you set, at
-its next idle moment. When its turns fail because its login expired, Delegatus
+its next idle moment. Claude compacts a long conversation on its own, often well
+before that percentage; once it has, the orchestrator is replaced at its next
+idle moment, and the next one is replaced just before reaching the same point,
+which the panel shows in one line. The panel's age limit (6 hours by default, 0
+turns it off) replaces an orchestrator whose conversation is older than that,
+also at its next idle moment. When its turns fail because its login expired, Delegatus
 tells you once and moves it to another allowed account with room, or pauses its
 wakes.
 

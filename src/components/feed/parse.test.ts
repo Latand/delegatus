@@ -5,8 +5,8 @@ import path, { join } from "node:path";
 
 import type { FileEntry } from "@/lib/types";
 
-import { buildFeed, createFeedSession, parseRealtimeDelegation, rawUserTextFor, type Item } from "./parse";
-import { groupNestedCalls } from "./toolBlocks";
+import { rowTitle } from "./__fixtures__/rowTitle";
+import { buildFeed, createFeedSession, parseRealtimeDelegation, rawUserTextFor, type FeedSnapshot, type Item } from "./parse";
 
 const claudeFile = { path: "/tmp/x.jsonl", engine: "claude", fmt: "claude", activity: "recent" } as FileEntry;
 const codexFile = { path: "/tmp/x.jsonl", engine: "codex", fmt: "codex", activity: "recent" } as FileEntry;
@@ -50,7 +50,7 @@ function assertParity(file: FileEntry, lines: string[], opts: { cap?: number; ch
       start += window.length - cap;
       window = window.slice(-cap);
     }
-    const incremental = session.feed(window, start, live);
+    const incremental = session.feed(window, start);
     const oneShot = buildFeed(liveFile, window, showSvc, "");
     expect(normalize(incremental.items.map((entry) => entry.item), start)).toEqual(normalize(oneShot.items));
     expect(incremental.hiddenServiceCount).toBe(oneShot.hiddenServiceCount);
@@ -100,6 +100,8 @@ function fixtureLines(name: string): string[] {
   return readFileSync(path.join(import.meta.dir, "fixtures", name), "utf8").trim().split("\n");
 }
 
+const callsOf = (items: Item[]) => items.filter((item): item is Extract<Item, { kind: "tool" }> => item.kind === "tool");
+
 function itemsOfKind(feed: ReturnType<typeof buildFeed>, kind: Item["kind"]) {
   return feed.items.filter((item) => item.kind === kind);
 }
@@ -112,19 +114,19 @@ describe("feed session reuse across panes (#1432)", () => {
     /* A pooled session outlives its pane and can meet the same path rewritten
        in place — the same line count, other content. Same start, same end. */
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const first = session.feed([record("First mandate accepted.", 1)], 0, false);
+    const first = session.feed([record("First mandate accepted.", 1)], 0);
     expect(first.items.map((entry) => (entry.item as { text?: string }).text)).toEqual(["First mandate accepted."]);
 
-    const rewritten = session.feed([record("Second mandate accepted.", 2)], 0, false);
+    const rewritten = session.feed([record("Second mandate accepted.", 2)], 0);
     expect(rewritten.items.map((entry) => (entry.item as { text?: string }).text)).toEqual(["Second mandate accepted."]);
   });
 
   test("an unchanged window keeps its snapshot identity and appended lines parse incrementally", () => {
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
     const lines = [record("one", 1), record("two", 2)];
-    const first = session.feed(lines, 0, false);
-    expect(session.feed(lines, 0, false)).toBe(first);
-    const grown = session.feed([...lines, record("three", 3)], 0, false);
+    const first = session.feed(lines, 0);
+    expect(session.feed(lines, 0)).toBe(first);
+    const grown = session.feed([...lines, record("three", 3)], 0);
     expect(grown.items.map((entry) => (entry.item as { text?: string }).text)).toEqual(["one", "two", "three"]);
     /* Rows already parsed keep their identity: the memoised feed items skip. */
     expect(grown.items[0]!.item).toBe(first.items[0]!.item);
@@ -139,7 +141,7 @@ describe("feed session parity with one-shot parse", () => {
       JSON.stringify({ type: "assistant", timestamp: "2026-08-31T10:05:32.000Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "First response." }] } }),
     ];
 
-    const completed = session.feed(firstTurn, 0, false);
+    const completed = session.feed(firstTurn, 0);
     const firstResponse = completed.items.find((entry) => entry.item.kind === "prose");
     expect(firstResponse?.responseDurationMs).toBe(272_000);
 
@@ -148,7 +150,7 @@ describe("feed session parity with one-shot parse", () => {
       JSON.stringify({ type: "user", timestamp: "2026-08-31T10:06:00.000Z", message: { role: "user", content: "continue" } }),
       JSON.stringify({ type: "assistant", timestamp: "2026-08-31T10:06:01.000Z", message: { role: "assistant", stop_reason: null, content: [{ type: "text", text: "Working on it." }] } }),
     ];
-    const later = session.feed(nextTurn, 0, true);
+    const later = session.feed(nextTurn, 0);
     const retained = later.items.find((entry) => entry.item.kind === "prose" && entry.item.text === "First response.");
     expect(retained?.responseDurationMs).toBe(272_000);
   });
@@ -160,11 +162,11 @@ describe("feed session parity with one-shot parse", () => {
       JSON.stringify({ type: "assistant", timestamp: "2026-08-31T10:05:32.000Z", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Completed response." }] } }),
     ];
 
-    const completed = session.feed(lines, 0, false);
+    const completed = session.feed(lines, 0);
     const completedResponse = completed.items.find((entry) => entry.item.kind === "prose");
     expect(completedResponse?.responseDurationMs).toBe(272_000);
 
-    const slid = session.feed(lines.slice(1), 1, false);
+    const slid = session.feed(lines.slice(1), 1);
     const retainedResponse = slid.items.find((entry) => entry.item.kind === "prose");
     expect(retainedResponse?.responseDurationMs).toBe(272_000);
   });
@@ -179,7 +181,7 @@ describe("feed session parity with one-shot parse", () => {
       codexAssistantEvent("2026-08-31T10:05:31.000Z", "Completed response."),
       JSON.stringify({ type: "event_msg", timestamp: "2026-08-31T10:05:32.000Z", payload: { type: "task_complete" } }),
     ];
-    const response = session.feed(lines, 0, false).items.find((entry) => entry.item.kind === "prose");
+    const response = session.feed(lines, 0).items.find((entry) => entry.item.kind === "prose");
     expect(response?.responseDurationMs).toBe(272_000);
   });
 
@@ -200,24 +202,6 @@ describe("feed session parity with one-shot parse", () => {
     if (tool?.kind !== "tool") throw new Error("expected tool row");
     expect(tool.endTs).toBe("2026-08-31T10:00:00.750Z");
     expect(tool.durationMs).toBe(750);
-  });
-
-  test("an action group ends at the latest parallel result", () => {
-    const lines = [
-      JSON.stringify({
-        type: "assistant",
-        timestamp: "2026-08-31T10:00:00.000Z",
-        message: { role: "assistant", content: [
-          { type: "tool_use", id: "parallel-a", name: "Bash", input: { command: "first" } },
-          { type: "tool_use", id: "parallel-b", name: "Monitor", input: { query: "second" } },
-        ] },
-      }),
-      JSON.stringify({ type: "user", timestamp: "2026-08-31T10:00:02.000Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "parallel-b", content: "second done" }] } }),
-      JSON.stringify({ type: "user", timestamp: "2026-08-31T10:00:05.000Z", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "parallel-a", content: "first done" }] } }),
-    ];
-    const group = buildFeed(claudeFile, lines, false, "").items.find((item) => item.kind === "cmd-group");
-    if (group?.kind !== "cmd-group") throw new Error("expected action group");
-    expect(group.t1).toBe("2026-08-31T10:00:05.000Z");
   });
 
   test("Claude's tool-definition loader leaves no row, and its result leaves no service row either", () => {
@@ -256,11 +240,7 @@ describe("feed session parity with one-shot parse", () => {
     });
 
     const item = buildFeed(claudeFile, [call], false, "").items[0];
-    expect(item).toMatchObject({
-      kind: "tool",
-      tool: "Bash",
-      summary: "gh pr view 665 --json number,title",
-    });
+    expect(item).toMatchObject({ kind: "tool", tool: "Bash", command: "gh pr view 665 --json number,title" });
     if (item.kind !== "tool") throw new Error("expected tool");
     expect(item.mcp).toBeUndefined();
   });
@@ -272,7 +252,6 @@ describe("feed session parity with one-shot parse", () => {
       claudeTool("c1", "Bash", "ls -la"),
       claudeResult("c1", "total 8"),
       claudeProse("Done, here is the result."),
-      // A run of five commands: folds into one cmd-group once a prose lands after.
       claudeTool("g1", "Bash", "echo 1"),
       claudeResult("g1", "1"),
       claudeTool("g2", "Bash", "echo 2"),
@@ -309,10 +288,8 @@ describe("feed session parity with one-shot parse", () => {
       JSON.stringify({ type: "response_item", timestamp: "t4", payload: { type: "function_call_output", call_id: "s1", output: "Script running with cell ID 8479\nWall time 5.0 seconds\nOutput:\n" } }),
     ];
     const feed = buildFeed(codexFile, lines, false, "");
-    /* Two consecutive tool events now fold into a cmd-group (§3.4), so read the
-       decoded calls from both top-level tool rows and any group. */
     const tools = feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] =>
-      item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : [],
+      item.kind === "tool" ? [item] : [],
     );
     const wait = tools.find((tool) => tool.tool === "wait")!;
     expect(wait.family).toBe("shell");
@@ -323,13 +300,11 @@ describe("feed session parity with one-shot parse", () => {
     expect(wait.outputPreview).not.toContain("Script running with cell ID");
     expect(wait.outputPreview).not.toContain("Wall time");
     expect(wait.outputPreview).not.toContain("Output:");
-    /* write_stdin names its session; its empty chunk collapses to "waiting Ns"
-       with the captured wall time, not an "ok" with leaked runtime metadata. */
+    /* write_stdin names its session; an empty chunk leaks no runtime metadata. */
     const stdin = tools.find((tool) => tool.tool === "write_stdin")!;
-    expect(stdin.summary).toContain("8479");
+    expect(stdin.session).toBe("8479");
+    expect(stdin.poll).toBe(true);
     expect(stdin.outputPreview).toBe("");
-    expect(stdin.statusLabel.toLowerCase()).toContain("wait");
-    expect(stdin.statusLabel).toContain("5");
   });
 
   test("codex interleaved sessions: follow-ups own the redacted session of their exec (#475)", () => {
@@ -354,22 +329,13 @@ describe("feed session parity with one-shot parse", () => {
       output("wZ", "Script running with cell ID 999\nWall time 1.0 seconds\nOutput:\n", "t10"),
     ];
     const feed = buildFeed(codexFile, lines, false, "");
-    const group = feed.items.find((item) => item.kind === "cmd-group");
-    if (group?.kind !== "cmd-group") throw new Error("expected the run to fold into one cmd-group");
-    const byId = new Map(group.calls.map((call) => [call.id, call]));
+    const byId = new Map(callsOf(feed.items).map((call) => [call.id, call]));
     // Normalized events retain their session ownership on both execs and follow-ups.
     expect(byId.get("eA")?.session).toBe("100");
     expect(byId.get("eB")?.session).toBe("200");
     expect(byId.get("wA")?.session).toBe("100");
     expect(byId.get("sB")?.session).toBe("200");
     expect(byId.get("wZ")?.session).toBe("999");
-    // Grouping folds each follow-up under the exec that owns its actual session,
-    // and leaves the unmatched orphan standalone.
-    const blocks = groupNestedCalls(group.calls);
-    expect(blocks.map((b) => b.parent.id)).toEqual(["eA", "eB", "wZ"]);
-    expect(blocks[0].children.map((c) => c.id)).toEqual(["wA"]);
-    expect(blocks[1].children.map((c) => c.id)).toEqual(["sB"]);
-    expect(blocks[2].children).toHaveLength(0);
     assertParity(codexFile, lines, { chunks: [1] });
   });
 
@@ -387,25 +353,12 @@ describe("feed session parity with one-shot parse", () => {
       ...exec("eHuge", huge, "t2"),
     ];
     const feed = buildFeed(codexFile, lines, false, "");
-    const group = feed.items.find((item) => item.kind === "cmd-group");
-    if (group?.kind !== "cmd-group") throw new Error("expected a cmd-group");
-    const byId = new Map(group.calls.map((call) => [call.id, call]));
+    const byId = new Map(callsOf(feed.items).map((call) => [call.id, call]));
     // The credential-shaped session id is redacted, and a runaway id is length-capped.
     expect(byId.get("eLeaky")?.session).toBe("token=[redacted]");
     expect(byId.get("eLeaky")?.session).not.toContain(marker);
     expect((byId.get("eHuge")?.session ?? "").length).toBeLessThanOrEqual(120);
     expect(JSON.stringify(feed.items)).not.toContain(marker);
-  });
-
-  test("codex session note leaves out a model field the session_meta does not carry", () => {
-    const note = (payload: Record<string, unknown>) => itemsOfKind(buildFeed(codexFile, [JSON.stringify({ type: "session_meta", timestamp: "t0", payload })], false, ""), "note").map((item) => (item as { text: string }).text);
-    const [withModel] = note({ model: "gpt-5.2", cwd: "/tmp" });
-    const [withoutModel] = note({ cwd: "/tmp" });
-    const [bare] = note({});
-    expect(withModel).toMatch(/ · gpt-5\.2 · \/tmp$/);
-    expect(withoutModel).toMatch(/^[^·]+ · \/tmp$/);
-    expect(withoutModel).not.toContain(" ·  · ");
-    expect(bare).not.toMatch(/·\s*$/);
   });
 
   test("codex rollout: echo dedup, shell calls, compaction pair, service rows", () => {
@@ -470,25 +423,22 @@ describe("feed session parity with one-shot parse", () => {
       }),
     ];
     const feed = buildFeed(codexFile, lines, false, "");
-    /* The orchestration record and the plain exec are two consecutive tool
-       events, so they now fold into one cmd-group (§3.4); read the calls back
-       from the group. */
     const commands = feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] =>
-      item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : [],
+      item.kind === "tool" ? [item] : [],
     );
     expect(commands).toHaveLength(2);
     const command = commands[0];
     if (command?.kind !== "tool") throw new Error("expected tool item");
-    // A tools.exec_command orchestration: the outer summary names the nested
-    // operation, the combined output attaches to the outer event.
+    // A tools.exec_command orchestration keeps the nested operation; the
+    // combined output attaches to the outer event.
     expect(command.orchestration?.calls.length).toBeGreaterThanOrEqual(1);
-    expect(command.summary).toContain("rtk git status");
+    expect(command.orchestration?.calls[0]?.summary).toContain("rtk git status");
     expect(command.outputPreview).toContain("## main");
     expect(command.status).toBe("ok");
     const failed = commands[1];
     if (failed?.kind !== "tool") throw new Error("expected failed tool item");
     expect(failed.orchestration).toBeUndefined();
-    expect(failed.summary).toContain("exec");
+    expect(failed.tool).toBe("exec");
     expect(failed.status).toBe("err");
     expect(failed.outputPreview).toContain("Error: boom");
     assertParity(codexFile, lines, { chunks: [1] });
@@ -513,7 +463,7 @@ describe("feed session parity with one-shot parse", () => {
     const tool = feed.items.find((item) => item.kind === "tool");
     if (tool?.kind !== "tool") throw new Error("expected tool item");
     expect(tool.status).toBe("ok");
-    expect(tool.summary).toContain("3 files");
+    expect(tool.outputPreview).toContain("3 files");
     assertParity(plainFile, lines, { chunks: [1] });
   });
 
@@ -546,7 +496,7 @@ describe("Viewer MCP transcript detection", () => {
       },
     });
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const pending = session.feed([call], 0, true).items[0]?.item;
+    const pending = session.feed([call], 0).items[0]?.item;
     expect(pending).toMatchObject({
       kind: "tool",
       status: "run",
@@ -558,7 +508,7 @@ describe("Viewer MCP transcript detection", () => {
       conversationId: "conversation_431",
       transcriptPath: "/sessions/reviewer.jsonl",
     }));
-    const completed = session.feed([call, result], 0, true).items[0]?.item;
+    const completed = session.feed([call, result], 0).items[0]?.item;
     expect(completed).toMatchObject({
       kind: "tool",
       status: "ok",
@@ -629,8 +579,8 @@ describe("feed session identity stability", () => {
   test("appending prose keeps every existing item identity", () => {
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
     const lines = [claudeUser("one"), claudeProse("first"), claudeUser("two")];
-    const before = session.feed(lines, 0, true);
-    const after = session.feed([...lines, claudeProse("second")], 0, true);
+    const before = session.feed(lines, 0);
+    const after = session.feed([...lines, claudeProse("second")], 0);
     expect(after.items.length).toBe(before.items.length + 1);
     for (let i = 0; i < before.items.length; i += 1) {
       expect(after.items[i].item).toBe(before.items[i].item);
@@ -638,108 +588,20 @@ describe("feed session identity stability", () => {
     }
   });
 
-  test("a tool_result inside a live aggregate rebuilds the group but keeps the user bubble and key", () => {
-    const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const lines = [claudeUser("go"), claudeTool("c1", "Bash", "ls"), claudeTool("c2", "Bash", "pwd")];
-    const before = session.feed(lines, 0, true);
-    // The trailing live run of two calls is one active aggregate (issue #475).
-    expect(before.items).toHaveLength(2);
-    expect(before.items[1].item.kind).toBe("cmd-group");
-    const after = session.feed([...lines, claudeResult("c1", "ok done")], 0, true);
-    // The user bubble is untouched, and the aggregate keeps its stable key.
-    expect(after.items[0].item).toBe(before.items[0].item);
-    expect(after.items[1].key).toBe(before.items[1].key);
-    // The group is a fresh object with c1 resolved and c2 still in flight.
-    expect(after.items[1].item).not.toBe(before.items[1].item);
-    const group = after.items[1].item;
-    if (group.kind !== "cmd-group") throw new Error("expected a cmd-group");
-    expect(group.calls.map((call) => call.status)).toEqual(["ok", "run"]);
-    expect(group.active).toBe(true);
-  });
-
   test("idempotent re-feed of an unchanged window returns the cached snapshot", () => {
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
     const lines = [claudeUser("one"), claudeProse("first")];
-    const first = session.feed(lines, 0, false);
-    const second = session.feed(lines, 0, false);
+    const first = session.feed(lines, 0);
+    const second = session.feed(lines, 0);
     expect(second).toBe(first);
-  });
-
-  test("a folded cmd-group keeps its identity across unrelated appends", () => {
-    const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const lines: string[] = [];
-    for (let i = 1; i <= 4; i += 1) {
-      lines.push(claudeTool("g" + i, "Bash", "echo " + i), claudeResult("g" + i, String(i)));
-    }
-    lines.push(claudeProse("after the series"));
-    const before = session.feed(lines, 0, false);
-    const group = before.items[0].item;
-    expect(group.kind).toBe("cmd-group");
-    const after = session.feed([...lines, claudeProse("one more response")], 0, false);
-    expect(after.items[0].item).toBe(group);
-  });
-
-  test("a live trailing tool run folds the whole active run — the in-flight call included — into one aggregate (issue #475)", () => {
-    const lines = [
-      claudeTool("a1", "Bash", "echo 1"),
-      claudeResult("a1", "1"),
-      claudeTool("a2", "Bash", "echo 2"),
-      claudeResult("a2", "2"),
-      claudeTool("a3", "Read", "cat x.txt"), // in-flight: no result yet
-    ];
-    // Live: the whole trailing run is one active aggregate — no loose running row.
-    const live = buildFeed({ ...claudeFile, activity: "live" } as FileEntry, lines, false, "");
-    expect(live.items).toHaveLength(1);
-    const group = live.items[0];
-    if (group.kind !== "cmd-group") throw new Error("expected a cmd-group");
-    expect(group.calls.map((call) => call.id)).toEqual(["a1", "a2", "a3"]);
-    expect(group.calls[2].status).toBe("run");
-    expect(group.active).toBe(true);
-    // Settled (not live): the same run folds into one inactive group.
-    const settled = buildFeed(claudeFile, lines, false, "");
-    expect(settled.items).toHaveLength(1);
-    expect(settled.items[0].kind).toBe("cmd-group");
-    if (settled.items[0].kind === "cmd-group") expect(settled.items[0].active).toBe(false);
-  });
-
-  test("a live tail folds every concurrent in-flight call into the active aggregate (issue #475)", () => {
-    const lines = [
-      claudeTool("c1", "Bash", "echo 1"),
-      claudeResult("c1", "1"),
-      claudeTool("c2", "Bash", "echo 2"),
-      claudeResult("c2", "2"),
-      claudeTool("c3", "Read", "cat a.txt"),
-      claudeResult("c3", "a"),
-      claudeTool("r1", "Bash", "sleep 1"), // in-flight
-      claudeTool("r2", "Bash", "sleep 2"), // in-flight, concurrent
-    ];
-    const live = buildFeed({ ...claudeFile, activity: "live" } as FileEntry, lines, false, "");
-    // One active aggregate holds the completed prefix and both running calls.
-    expect(live.items).toHaveLength(1);
-    const group = live.items[0];
-    if (group.kind !== "cmd-group") throw new Error("expected one active aggregate");
-    expect(group.calls.map((call) => call.id)).toEqual(["c1", "c2", "c3", "r1", "r2"]);
-    expect(group.calls.slice(-2).every((call) => call.status === "run")).toBe(true);
-    expect(group.active).toBe(true);
-  });
-
-  test("a live tail of only concurrent run calls is one active aggregate (issue #475)", () => {
-    const lines = [claudeTool("r1", "Bash", "a"), claudeTool("r2", "Bash", "b"), claudeTool("r3", "Bash", "c")];
-    const live = buildFeed({ ...claudeFile, activity: "live" } as FileEntry, lines, false, "");
-    expect(live.items).toHaveLength(1);
-    const group = live.items[0];
-    if (group.kind !== "cmd-group") throw new Error("expected one active aggregate");
-    expect(group.calls.map((call) => call.id)).toEqual(["r1", "r2", "r3"]);
-    expect(group.calls.every((call) => call.status === "run")).toBe(true);
-    expect(group.active).toBe(true);
   });
 
   test("prepended history resets the session and reparses the wider window", () => {
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
     const older = [claudeUser("old message")];
     const recent = [claudeUser("new"), claudeProse("answer")];
-    session.feed(recent, 0, false);
-    const widened = session.feed(older.concat(recent), -1, false);
+    session.feed(recent, 0);
+    const widened = session.feed(older.concat(recent), -1);
     expect(normalize(widened.items.map((entry) => entry.item))).toEqual(
       normalize(buildFeed(claudeFile, older.concat(recent), false, "").items),
     );
@@ -849,13 +711,13 @@ describe("Codex user-turn coalescing", () => {
       const lines = [response, started, echo];
       const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
 
-      expect(session.feed([response], 0, true).items.map((entry) => entry.item)).toEqual([
+      expect(session.feed([response], 0).items.map((entry) => entry.item)).toEqual([
         { kind: "user", ts: responseTs, text },
       ]);
-      expect(session.feed([response, started], 0, true).items.map((entry) => entry.item).filter((item) => item.kind === "user")).toEqual([
+      expect(session.feed([response, started], 0).items.map((entry) => entry.item).filter((item) => item.kind === "user")).toEqual([
         { kind: "user", ts: responseTs, text },
       ]);
-      const complete = session.feed(lines, 0, true).items.map((entry) => entry.item);
+      const complete = session.feed(lines, 0).items.map((entry) => entry.item);
       expect(complete.filter((item) => item.kind === "user")).toEqual([{ kind: "user", ts: echoTs, text }]);
       expect(complete.filter((item) => item.kind === "sysmsg")).toHaveLength(0);
       assertParity(codexFile, lines, { chunks: [1], cap: 3, live: true });
@@ -899,6 +761,14 @@ describe("Codex user-turn coalescing", () => {
     assertParity(codexFile, lines, { chunks: [1] });
   });
 
+  test("a picture in the operator's message is theirs; one an agent relayed is not", () => {
+    const picture = { type: "input_image", image_url: "data:image/png;base64,AA==" };
+    const own = (text: string) => itemsOfKind(buildFeed(codexFile, [codexUserResponse("t1", [{ type: "input_text", text }, picture])], false, ""), "image")
+      .map((item) => (item as { own?: true }).own === true);
+    expect(own("<!-- llv:structured-user -->\nlook at this")).toEqual([true]);
+    expect(own("<!-- llv:structured-user origin=agent sender=builder -->\nlook at this")).toEqual([false]);
+  });
+
   test("keeps changed and typeless non-empty parts visible through safe notes", () => {
     const opaqueValue = "must-not-leak";
     const lines = [codexUserResponse("t1", [{ type: "input_text", value: "changed field" }, { credential: opaqueValue }])];
@@ -935,8 +805,8 @@ describe("Codex user-turn coalescing", () => {
     ]);
     const echo = codexUserEvent("t1.001", "canonical composer text");
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    const preview = session.feed([response], 0, true);
-    const complete = session.feed([response, echo], 0, true);
+    const preview = session.feed([response], 0);
+    const complete = session.feed([response, echo], 0);
     expect(complete.items).toHaveLength(2);
     expect(complete.items[0]?.key).toBe(preview.items[0]?.key);
     expect(complete.items[0]?.item).toEqual({ kind: "user", ts: "t1.001", text: "canonical composer text" });
@@ -954,7 +824,7 @@ describe("Codex user-turn coalescing", () => {
       assertParity(codexFile, lines, { chunks: [1] });
     }
     const structured = codexUserResponse("t2", [{ type: "input_text", text: `${CODEX_STRUCTURED_USER_MARKER}  keep \n` }]);
-    const row = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed([structured], 0, true).items[0]!.item;
+    const row = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" }).feed([structured], 0).items[0]!.item;
     expect(row).toEqual({ kind: "user", ts: "t2", text: "  keep \n" });
     expect(rawUserTextFor(row)).toBe("<!-- llv:structured-user -->\n  keep \n");
   });
@@ -973,8 +843,8 @@ describe("Codex user-turn coalescing", () => {
     const echo = codexUserEvent("t1", "slide me");
     const next = JSON.stringify({ type: "event_msg", timestamp: "t2", payload: { type: "task_started" } });
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    session.feed([response, echo], 0, false);
-    const echoOnly = session.feed([echo], 1, false);
+    session.feed([response, echo], 0);
+    const echoOnly = session.feed([echo], 1);
     expect(echoOnly.items.map((entry) => entry.item)).toEqual(buildFeed(codexFile, [echo], false, "").items);
     expect(itemsOfKind(buildFeed(codexFile, [response], false, ""), "user")).toHaveLength(1);
     expect(itemsOfKind({ items: echoOnly.items.map((entry) => entry.item), hiddenServiceCount: echoOnly.hiddenServiceCount }, "user")).toHaveLength(1);
@@ -1090,8 +960,8 @@ describe("Codex assistant prose coalescing", () => {
     ];
     for (const { lines: [first, second], eventTs } of orders) {
       const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-      const preview = session.feed([first], 0, true);
-      const complete = session.feed([first, second], 0, true);
+      const preview = session.feed([first], 0);
+      const complete = session.feed([first, second], 0);
       expect(complete.items).toHaveLength(1);
       expect(complete.items[0]?.key).toBe(preview.items[0]?.key);
       expect(complete.items[0]?.item).toMatchObject({ kind: "prose", ts: eventTs });
@@ -1127,14 +997,14 @@ describe("Codex assistant prose coalescing", () => {
       assertParity(codexFile, lines, { chunks: [1], cap: 1, live: true });
       assertParity(codexFile, lines, { chunks: [2, 1], cap: 2 });
       const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-      const prepend = session.feed([lines[1]], 1, false);
-      const widened = session.feed(lines, 0, false);
+      const prepend = session.feed([lines[1]], 1);
+      const widened = session.feed(lines, 0);
       expect(widened.items.map((entry) => entry.item)).toEqual(buildFeed(codexFile, lines, false, "").items);
       expect(prepend.items).toHaveLength(1);
 
       const sliding = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-      sliding.feed(lines, 0, false);
-      const secondOnly = sliding.feed([lines[1]], 1, false);
+      sliding.feed(lines, 0);
+      const secondOnly = sliding.feed([lines[1]], 1);
       expect(secondOnly.items.map((entry) => entry.item)).toEqual(buildFeed(codexFile, [lines[1]], false, "").items);
     }
   });
@@ -1151,30 +1021,29 @@ describe("Codex token usage service visibility (#1523)", () => {
 
   test("hides known usage and counts it alongside token_count while retaining unknown records", () => {
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    const hidden = session.feed([usage], 0, false);
+    const hidden = session.feed([usage], 0);
     expect(hidden.items).toEqual([]);
     expect(hidden.hiddenServiceCount).toBe(1);
 
-    const mixed = session.feed([usage, tokenCount, unknown], 0, false);
+    const mixed = session.feed([usage, tokenCount, unknown], 0);
     expect(mixed.items.map((entry) => entry.item)).toEqual([
       expect.objectContaining({ kind: "record", recordType: "future_record" }),
     ]);
     expect(mixed.hiddenServiceCount).toBe(2);
-    expect(session.feed([usage, tokenCount, unknown], 0, false)).toBe(mixed);
-    const trimmed = session.feed([unknown], 2, false);
+    expect(session.feed([usage, tokenCount, unknown], 0)).toBe(mixed);
+    const trimmed = session.feed([unknown], 2);
     expect(trimmed.hiddenServiceCount).toBe(0);
     expect(trimmed.items).toHaveLength(1);
   });
 
-  test("keeps the inspectable redacted usage payload when services are enabled", () => {
+  test("names the usage record as service bookkeeping when services are enabled", () => {
     const feed = buildFeed(codexFile, [usage, tokenCount, unknown], true, "");
     expect(feed.hiddenServiceCount).toBe(0);
     expect(feed.items).toEqual([
-      expect.objectContaining({ kind: "record", recordType: "token_usage_record", body: expect.stringContaining('"input_tokens": "[redacted]"') }),
+      expect.objectContaining({ kind: "svc", text: "token_usage_record" }),
       expect.objectContaining({ kind: "svc", text: "token_count" }),
       expect.objectContaining({ kind: "record", recordType: "future_record" }),
     ]);
-    expect(feed.items[0]).toMatchObject({ body: expect.stringContaining('"output_tokens": "[redacted]"') });
   });
 
   test("preserves mirrored tools and final prose across incremental live and completed feeds", () => {
@@ -1182,17 +1051,15 @@ describe("Codex token usage service visibility (#1523)", () => {
     const lines = [...fixture.slice(0, -1), usage, unknown, fixture[fixture.length - 1]];
     for (const showSvc of [false, true]) {
       const session = assertParity(codexFile, lines, { chunks: [1], live: true, showSvc });
-      const completed = session.feed(lines, 0, false);
+      const completed = session.feed(lines, 0);
       const items = completed.items.map((entry) => entry.item);
       expect(items).toEqual(buildFeed(codexFile, lines, showSvc, "").items);
       expect(items.flatMap((item) => {
         if (item.kind === "prose") return [item.text];
         if (item.kind === "tool") return [item.id];
-        if (item.kind === "cmd-group") return item.calls.map((call) => call.id);
         return [];
       })).toEqual(["Inspecting the parser first.", "command-first", "command-second", "The task is complete."]);
-      expect(items.filter((item) => item.kind === "record").map((item) => item.recordType))
-        .toEqual(showSvc ? ["token_usage_record", "future_record"] : ["future_record"]);
+      expect(items.filter((item) => item.kind === "record").map((item) => item.recordType)).toEqual(["future_record"]);
       expect(completed.hiddenServiceCount).toBe(buildFeed(codexFile, fixture, showSvc, "").hiddenServiceCount + (showSvc ? 0 : 1));
       assertParity(codexFile, lines, { chunks: [1, 3], cap: 4, live: true, showSvc });
     }
@@ -1227,30 +1094,24 @@ describe("Codex functions.exec orchestration", () => {
     expect(tools).toHaveLength(1);
     const event = tools[0];
     if (event.kind !== "tool") throw new Error("expected tool");
-    const nested = event.orchestration?.calls.filter((call) => call.icon !== "note") ?? [];
+    const nested = event.orchestration?.calls.filter((call) => call.tool !== "text") ?? [];
     expect(nested).toHaveLength(4);
-    expect(event.summary).toContain("4");
     expect(new Set(nested.map((call) => call.summary)).size).toBeGreaterThan(1);
     // outer + nested ids are available for diagnosis
     expect(event.id).toBe("c1");
     expect(nested.every((call) => call.id.length > 0)).toBe(true);
     // combined output attaches to the outer event
     expect(event.outputPreview).toContain("## main");
-    // compose helper text() becomes a quiet label outside the tool rows
-    expect(event.orchestration?.calls.some((call) => call.tool === "text" && call.icon === "note")).toBe(true);
+    // compose helper text() stays beside the calls
+    expect(event.orchestration?.calls.some((call) => call.tool === "text")).toBe(true);
   });
 
-  test("consecutive exec records fold into a cmd-group while staying distinguishable (§3.4)", () => {
+  test("consecutive exec records stay distinguishable", () => {
     const lines = [orch('await tools.exec_command({cmd:"aaa"})', "a"), orch('await tools.exec_command({cmd:"bbb"})', "b"), orch('await tools.exec_command({cmd:"ccc"})', "c"), orch('await tools.exec_command({cmd:"ddd"})', "d")];
     const items = buildFeed(codexFile, lines, false, "").items;
-    // Four consecutive orchestration records fold into one quiet group; expanding
-    // it lists each call with its own distinct summary and its nested body intact.
-    expect(items).toHaveLength(1);
-    const group = items[0];
-    if (group.kind !== "cmd-group") throw new Error("expected a cmd-group");
-    expect(group.calls).toHaveLength(4);
-    expect(new Set(group.calls.map((call) => call.summary)).size).toBe(4);
-    expect(group.calls.every((call) => call.orchestration !== undefined)).toBe(true);
+    const calls = callsOf(items);
+    expect(calls).toHaveLength(4);
+    expect(calls.map((call) => call.orchestration?.calls[0]?.summary)).toEqual(["aaa", "bbb", "ccc", "ddd"]);
     assertParity(codexFile, lines, { chunks: [1] });
   });
 
@@ -1300,13 +1161,11 @@ describe("Codex functions.exec orchestration", () => {
     expect(event.session).toBe("73");
     expect(event.poll).toBe(true);
     expect(event.orchestration).toBeUndefined();
-    expect(event.summary).toContain("73");
-    expect(event.summary.toLowerCase()).toContain("poll");
     expect(event.outputPreview).toContain("process is still running");
     expect(event.outputPreview).not.toContain("Script completed");
   });
 
-  test("metadata-wrapped empty polls group under the exec session that owns them", () => {
+  test("metadata-wrapped empty polls name the exec session that owns them", () => {
     const lines = [
       orch('const r = await tools.exec_command({cmd:"docker ps"}); text(r.output);', "exec", "t1"),
       orchOutput("exec", "Script running with session ID 27292\nWall time 1.0 seconds\nOutput:\nfaststream_app"),
@@ -1315,13 +1174,10 @@ describe("Codex functions.exec orchestration", () => {
       orch('const r = await tools.write_stdin({session_id:27292, chars:""}); text(r.output);', "poll-2", "t3"),
       orchOutput("poll-2", "Script running with cell ID 27292\nWall time 5.0 seconds\nOutput:\n"),
     ];
-    const item = buildFeed(codexFile, lines, false, "").items[0];
-    if (item?.kind !== "cmd-group") throw new Error("expected grouped interactive run");
-    const blocks = groupNestedCalls(item.calls);
-    expect(blocks).toHaveLength(1);
-    expect(blocks[0].parent.session).toBe("27292");
-    expect(blocks[0].children.map((event) => event.tool)).toEqual(["write_stdin", "write_stdin"]);
-    expect(blocks[0].children.every((event) => event.poll === true && event.orchestration === undefined)).toBe(true);
+    const calls = callsOf(buildFeed(codexFile, lines, false, "").items);
+    expect(calls.map((event) => event.session)).toEqual(["27292", "27292", "27292"]);
+    expect(calls.slice(1).map((event) => event.tool)).toEqual(["write_stdin", "write_stdin"]);
+    expect(calls.slice(1).every((event) => event.poll === true && event.orchestration === undefined)).toBe(true);
   });
 
   test("keeps runtime stdin argument expressions visible in nested summaries", () => {
@@ -1356,25 +1212,24 @@ describe("Codex functions.exec orchestration", () => {
     // The old first-quote heuristic grabbed the `'1,240p'` inside the template.
     const event = single("const r = await tools.exec_command({cmd: `sed -n '1,240p' '${f}'`, workdir: \"/repo\"}); text(r.output);");
     expect(event.family).toBe("shell");
-    expect(event.icon).toBe("shell");
-    expect(event.summary).toBe("sed -n '1,240p' '${f}'");
+    expect(event.orchestration?.calls[0]?.summary).toBe("sed -n '1,240p' '${f}'");
   });
 
   test("a workdir path never masquerades as the command", () => {
     const event = single("await tools.exec_command({cmd: `git status --short`, workdir: \"/home/user/repo\"});");
-    expect(event.summary).toContain("git status");
-    expect(event.summary).not.toContain("/home/user/repo");
+    expect(event.orchestration?.calls[0]?.summary).toContain("git status");
+    expect(event.orchestration?.calls[0]?.summary).not.toContain("/home/user/repo");
   });
 
   test("shorthand {cmd} resolves the command from its const definition", () => {
     const event = single("const cmd = `rtk gh issue create --title x`;\nconst r = await tools.exec_command({cmd, workdir: \"/repo\"});\ntext(r.output);");
     expect(event.family).toBe("shell");
-    expect(event.summary).toContain("rtk gh issue create");
+    expect(event.orchestration?.calls[0]?.summary).toContain("rtk gh issue create");
   });
 
   test("an identifier value (cmd: c) resolves through its const", () => {
     const event = single("const c = 'bun test src';\nconst r = await tools.exec_command({cmd:c, workdir:\"/repo\"});");
-    expect(event.summary).toContain("bun test src");
+    expect(event.orchestration?.calls[0]?.summary).toContain("bun test src");
   });
 
   test("a const cmds=[[label, command]] batch expands to one row per command", () => {
@@ -1383,19 +1238,15 @@ describe("Codex functions.exec orchestration", () => {
       "const rs = await Promise.all(cmds.map(([name, cmd, wd]) => tools.exec_command({cmd, workdir: wd})));\n" +
       "rs.forEach((r, i) => text(`${cmds[i][0]}: ${r.output}`));";
     const event = single(input);
-    expect(event.icon).toBe("cmd-group");
     const nested = event.orchestration?.calls ?? [];
     expect(nested.map((call) => call.summary)).toEqual(["git fetch origin", "git status --short", "git log -1"]);
-    // the collapsed row leads with the first command and tags the batch size
-    expect(event.summary).toContain("git fetch origin");
-    expect(event.summary).toContain("3");
   });
 
   test("a truly runtime-computed command degrades to a clean shell label, not a stray path", () => {
     // cmd is destructured in the map with no static tuple array to recover from.
     const event = single("const rs = await Promise.all(items.map(c => tools.exec_command({cmd:c, workdir:\"/home/user/repo\"})));");
     expect(event.family).toBe("shell");
-    expect(event.summary).not.toContain("/home/user/repo");
+    expect(event.orchestration?.calls[0]?.summary).not.toContain("/home/user/repo");
   });
 
   /* Issue #90: a `const patch = "*** Begin Patch\n…"` assignment driving
@@ -1406,7 +1257,6 @@ describe("Codex functions.exec orchestration", () => {
       'const patch = "*** Begin Patch\\n*** Update File: src/limit.ts\\n@@\\n-const limit = 10;\\n+const limit = 20;\\n*** End Patch";\ntext(await tools.apply_patch(patch));';
     const event = single(src);
     expect(event.family).toBe("edit");
-    expect(event.summary).toContain("limit.ts");
     expect(event.body?.type).toBe("diff");
     if (event.body?.type !== "diff") throw new Error("expected a diff body");
     expect(event.body.files).toHaveLength(1);
@@ -1416,8 +1266,6 @@ describe("Codex functions.exec orchestration", () => {
     // The escaped JS source is never dumped as an orchestration body, and the
     // edit row is represented by the diff (not duplicated as a nested call).
     expect(event.orchestration).toBeUndefined();
-    // The diff is expanded inline by default.
-    expect(event.open).toBe(true);
   });
 
   test("apply_patch string escapes (\\n, \\\") decode into real diff lines", () => {
@@ -1589,7 +1437,7 @@ describe("Codex payload audit fixture", () => {
     const feed = buildFeed(codexFile, lines, true, "");
     expect(feed.items.some((item) => item.kind === "raw")).toBe(false);
     const fallbacks = feed.items.filter((item) => (item as { kind: string }).kind === "record") as unknown as { recordType: string }[];
-    expect(fallbacks.map((item) => item.recordType).sort()).toEqual(["record", "record", "tool_search_call", "tool_search_output"]);
+    expect(fallbacks.map((item) => item.recordType).sort()).toEqual(["record", "record"]);
   });
 
   test("typed fallback bounds, redacts, and contains a future payload", () => {
@@ -1659,7 +1507,7 @@ describe("Codex payload audit fixture", () => {
   test("typed tool output carries its image on the card and keeps a text placeholder for copy/speech (#1498)", () => {
     const feed = buildFeed(codexFile, lines, false, "");
     const tools = feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] =>
-      item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : [],
+      item.kind === "tool" ? [item] : [],
     );
     const custom = tools.find((item) => item.id === "custom-call");
     expect(custom?.outputPreview).toContain("Synthetic poll output");
@@ -1804,7 +1652,7 @@ describe("Codex 0.151 thread items", () => {
       }),
     ];
     const items = buildFeed(codexFile, lines, false, "").items;
-    const tools = items.flatMap((item) => item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []);
+    const tools = items.flatMap((item) => item.kind === "tool" ? [item] : []);
 
     expect(tools).toHaveLength(2);
     expect(tools[0]).toMatchObject({
@@ -1932,7 +1780,7 @@ describe("Codex 0.151 thread items", () => {
       }),
     ];
     const items = buildFeed(codexFile, lines, false, "").items;
-    const tools = items.flatMap((item) => item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []);
+    const tools = items.flatMap((item) => item.kind === "tool" ? [item] : []);
 
     expect(tools).toHaveLength(1);
     expect(tools[0]).toMatchObject({
@@ -1956,7 +1804,7 @@ describe("Codex 0.151 thread items", () => {
     });
     const item = buildFeed(codexFile, [line], false, "").items[0];
 
-    expect(item).toMatchObject({ kind: "tool", id: "command-running", status: "run", statusLabel: "executing…" });
+    expect(item).toMatchObject({ kind: "tool", id: "command-running", status: "run" });
   });
 
   test("marks a completed MCP item with an error payload as failed", () => {
@@ -2000,7 +1848,7 @@ describe("Codex 0.151 thread items", () => {
   });
 
   test("maps every remaining 0.151 ThreadItem kind onto a semantic feed card", () => {
-    const expected: (Item["kind"] | undefined)[] = [
+    const expected: Item["kind"][] = [
       "user",
       "sysmsg",
       "prose",
@@ -2010,10 +1858,10 @@ describe("Codex 0.151 thread items", () => {
       "tool",
       "tool",
       "tool",
-      undefined,
       "tool",
       "tool",
-      "note",
+      "tool",
+      "tool",
       "tool",
       "note",
       "note",
@@ -2050,7 +1898,7 @@ describe("Codex 0.151 thread items", () => {
     ];
     const items = buildFeed(codexFile, lines, false, "").items;
     const prose = items.filter((item) => item.kind === "prose");
-    const tools = items.flatMap((item) => item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []);
+    const tools = items.flatMap((item) => item.kind === "tool" ? [item] : []);
 
     expect(prose).toHaveLength(1);
     expect(prose[0]).toMatchObject({ kind: "prose", text: "Done.", ts: "t2" });
@@ -2128,7 +1976,7 @@ describe("Codex item_completed envelope generation", () => {
   test("collapses an identified envelope Reasoning item whose text fields are empty", () => {
     const feed = buildFeed(codexFile, [fixture[0]], false, "");
 
-    expect(feed.items).toMatchObject([{ kind: "think", text: "", availability: "unavailable", sourceId: "reasoning-envelope", members: [{ sourceId: "reasoning-envelope", text: "" }] }]);
+    expect(feed.items).toMatchObject([{ kind: "think", text: "", availability: "unavailable", sourceId: "reasoning-envelope" }]);
     expect(feed.hiddenServiceCount).toBe(0);
   });
 
@@ -2143,7 +1991,7 @@ describe("Codex item_completed envelope generation", () => {
       },
     });
 
-    expect(buildFeed(codexFile, [line], false, "").items).toEqual([{ kind: "think", text: "Check the parser.\nKeep the semantic seam." }]);
+    expect(buildFeed(codexFile, [line], false, "").items).toMatchObject([{ kind: "think", text: "Check the parser.\nKeep the semantic seam." }]);
   });
 
   test("renders a real-shaped McpToolCall with a compact summary, result, and timing", () => {
@@ -2153,7 +2001,7 @@ describe("Codex item_completed envelope generation", () => {
       kind: "tool",
       family: "mcp",
       tool: "mcp__sample__lookup",
-      summary: "sample · lookup · widget",
+      facts: { kind: "mcp", server: "sample", tool: "lookup" },
       outputPreview: expect.stringContaining("Widget found"),
       status: "ok",
       durationMs: 250,
@@ -2171,14 +2019,13 @@ describe("Codex item_completed envelope generation", () => {
     expect(items[2]).toMatchObject({
       kind: "tool",
       tool: "workspace",
-      summary: "workspace · search · widget",
       outputPreview: expect.stringContaining("Widget result"),
     });
   });
 
   test("renders mixed envelope and legacy generations without noise or raw record cards", () => {
     const feed = buildFeed(codexFile, fixture, false, "");
-    const tools = feed.items.flatMap((item) => item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []);
+    const tools = feed.items.flatMap((item) => item.kind === "tool" ? [item] : []);
 
     expect(feed.items.flatMap((item) => item.kind === "prose" ? [item.text] : [])).toEqual(["Envelope answer.", "Legacy answer."]);
     expect(feed.items.flatMap((item) => item.kind === "user" ? [item.text] : [])).toEqual(["Envelope request."]);
@@ -2208,37 +2055,35 @@ describe("Codex item_completed envelope generation", () => {
 
 describe("Codex orchestration over a real rollout fixture (issue #83)", () => {
   const fixture = readFileSync(join(import.meta.dir, "__fixtures__", "codex-orchestration.jsonl"), "utf8").split("\n").filter(Boolean);
-  /* Consecutive tool events fold into cmd-groups (§3.4), so read every native
-     tool event back from both top-level rows and any group. */
   const events = buildFeed(codexFile, fixture, false, "").items.flatMap((item): Extract<Item, { kind: "tool" }>[] =>
-    item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : [],
+    item.kind === "tool" ? [item] : [],
   );
 
-  test("every native tool card carries a meaningful, non-empty summary", () => {
+  test("every native tool call reads as a meaningful title", () => {
     expect(events.length).toBeGreaterThanOrEqual(5);
     for (const event of events) {
-      expect(event.summary.trim().length).toBeGreaterThan(0);
+      const title = rowTitle(event).trim();
+      expect(title.length).toBeGreaterThan(0);
       // no card is a bare method placeholder like "cmd"/"exec"/"tool"
-      expect(["cmd", "exec", "tool", "text"]).not.toContain(event.summary.trim());
+      expect(["cmd", "exec", "tool", "text"]).not.toContain(title);
       // the orchestration source chip is populated for the expanded view
       if (event.orchestration) expect(event.orchestration.source.length).toBeGreaterThan(0);
     }
   });
 
   test("real exec_command shapes summarize to their command/target head", () => {
-    const summaries = events.map((event) => event.summary);
+    const heads = events.flatMap((event) => event.orchestration?.calls.map((call) => call.summary) ?? []);
     // inline template read
-    expect(summaries.some((s) => s.startsWith("sed -n '1,240p'"))).toBe(true);
+    expect(heads.some((head) => head.startsWith("sed -n '1,240p'"))).toBe(true);
     // shorthand-const command
-    expect(summaries.some((s) => s.includes("rtk gh issue create"))).toBe(true);
-    // const cmds=[[…]] batch → cmd-group leading with the first command
-    const batch = events.find((event) => event.icon === "cmd-group");
-    expect(batch?.orchestration?.calls.length).toBeGreaterThanOrEqual(3);
-    expect(batch?.summary).toContain("rtk proxy curl");
-    // view_image → a read card naming the file
-    expect(events.some((event) => event.family === "read" && /\.png$/.test(event.summary))).toBe(true);
-    // apply_patch → an edit card naming the file count
-    expect(events.some((event) => event.family === "edit" && event.summary.includes("file"))).toBe(true);
+    expect(heads.some((head) => head.includes("rtk gh issue create"))).toBe(true);
+    // a const cmds=[[…]] batch keeps every command
+    const batch = events.find((event) => (event.orchestration?.calls.length ?? 0) >= 3);
+    expect(batch?.orchestration?.calls[0]?.summary).toContain("rtk proxy curl");
+    // view_image names the picture it opened
+    expect(events.some((event) => /\.png/.test(rowTitle(event)))).toBe(true);
+    // apply_patch names the edited file
+    expect(events.some((event) => event.family === "edit" && event.body?.type === "diff" && rowTitle(event).includes(event.body.files[0]!.path.split("/").at(-1)!))).toBe(true);
   });
 });
 
@@ -2280,118 +2125,21 @@ describe("Claude protocol and repeated prose", () => {
     ];
     const feed = buildFeed(claudeFile, lines, false, "");
     expect(itemsOfKind(feed, "user")).toHaveLength(0);
-    expect(itemsOfKind(feed, "sysmsg")).toHaveLength(lines.length);
+    // The interruption is an event of its own; the rest are system messages.
+    expect(itemsOfKind(feed, "note")).toEqual([expect.objectContaining({ event: "interrupted" })]);
+    expect(itemsOfKind(feed, "sysmsg")).toHaveLength(lines.length - 1);
     assertParity(claudeFile, lines, { chunks: [1], cap: 3 });
   });
 
   test("retains repeated assistant prose with stable entries across a sliding window", () => {
     const lines = [claudeProse("repeat"), claudeUser("between"), claudeProse("repeat")];
     const session = createFeedSession({ engine: "claude", fmt: "claude", showSvc: false, lineFilter: "" });
-    const before = session.feed(lines.slice(0, 2), 0, false);
-    const after = session.feed(lines, 0, false);
+    const before = session.feed(lines.slice(0, 2), 0);
+    const after = session.feed(lines, 0);
     expect(itemsOfKind(buildFeed(claudeFile, lines, false, ""), "prose")).toHaveLength(2);
     expect(after.items[0]?.item).toBe(before.items[0]?.item);
     expect(after.items[0]?.key).toBe(before.items[0]?.key);
     assertParity(claudeFile, lines, { chunks: [1], cap: 2 });
-  });
-});
-
-const claudeWakeup = (id: string, input: Record<string, unknown>, timestamp = "2026-07-06T10:00:02Z") =>
-  JSON.stringify({ type: "assistant", timestamp, message: { content: [{ type: "tool_use", id, name: "ScheduleWakeup", input }] } });
-
-
-describe("ScheduleWakeup card", () => {
-  test("emits a standalone wakeup tool event with a derived fire time", () => {
-    const ts = "2026-07-06T10:00:02Z";
-    const lines = [claudeWakeup("w1", { delaySeconds: 1200, reason: "Fallback poll", prompt: "Continue the issue" }, ts)];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    const tools = feed.items.filter((item) => item.kind === "tool");
-    expect(tools).toHaveLength(1);
-    const wakeup = tools[0].kind === "tool" ? tools[0].wakeup : undefined;
-    expect(wakeup).toBeDefined();
-    expect(wakeup?.reason).toBe("Fallback poll");
-    expect(wakeup?.prompt).toBe("Continue the issue");
-    expect(wakeup?.superseded).toBe(false);
-    expect(wakeup?.fireAt).toBe(Date.parse(ts) + 1200 * 1000);
-  });
-
-  test("a wakeup never folds into a cmd-group even amid a command run", () => {
-    const lines = [
-      claudeTool("g1", "Bash", "echo 1"),
-      claudeResult("g1", "1"),
-      claudeTool("g2", "Bash", "echo 2"),
-      claudeResult("g2", "2"),
-      claudeWakeup("w1", { delaySeconds: 60, reason: "r", prompt: "p" }),
-      claudeTool("g3", "Bash", "echo 3"),
-      claudeResult("g3", "3"),
-      claudeTool("g4", "Bash", "echo 4"),
-      claudeResult("g4", "4"),
-      claudeProse("done"),
-    ];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    const wakeups = feed.items.filter((item) => item.kind === "tool" && item.wakeup);
-    expect(wakeups).toHaveLength(1);
-    assertParity(claudeFile, lines);
-  });
-
-  test("only the newest wakeup stays active; earlier ones are superseded", () => {
-    const lines = [
-      claudeWakeup("w1", { delaySeconds: 600, reason: "first", prompt: "p1" }),
-      claudeProse("waited a bit"),
-      claudeWakeup("w2", { delaySeconds: 900, reason: "second", prompt: "p2" }),
-    ];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    const wakeups = feed.items.filter((item) => item.kind === "tool" && item.wakeup);
-    expect(wakeups).toHaveLength(2);
-    const byReason = new Map(wakeups.map((w) => [w.kind === "tool" ? w.wakeup?.reason : "", w.kind === "tool" ? w.wakeup?.superseded : undefined]));
-    expect(byReason.get("first")).toBe(true);
-    expect(byReason.get("second")).toBe(false);
-    assertParity(claudeFile, lines);
-  });
-
-  test("recovers the fire time from the result when the input carried no delay", () => {
-    const ts = "2026-07-06T10:00:02Z";
-    const lines = [
-      claudeWakeup("w1", { reason: "r", prompt: "p" }, ts),
-      claudeResult("w1", "Next wakeup scheduled for 13:30:00 (in 1215s). Nothing more to do this turn."),
-    ];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    const tool = feed.items.find((item) => item.kind === "tool");
-    const wakeup = tool && tool.kind === "tool" ? tool.wakeup : undefined;
-    expect(wakeup?.fireAt).toBe(Date.parse(ts) + 1215 * 1000);
-  });
-
-  test("the resolved delay overrides the requested delay on attach", () => {
-    const ts = "2026-07-06T10:00:02Z";
-    const lines = [
-      claudeWakeup("w1", { delaySeconds: 120, reason: "r", prompt: "p" }, ts),
-      claudeResult("w1", "Next wakeup scheduled for 10:02:15 (in 135s)."),
-    ];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    const tool = feed.items.find((item) => item.kind === "tool");
-    const wakeup = tool && tool.kind === "tool" ? tool.wakeup : undefined;
-    // ts + the resolved 135s wins over the requested 120s (timezone-independent).
-    expect(wakeup?.fireAt).toBe(Date.parse(ts) + 135 * 1000);
-  });
-
-  test("a rejected wakeup is marked failed and does not supersede the prior valid one", () => {
-    const lines = [
-      claudeWakeup("w1", { delaySeconds: 600, reason: "first", prompt: "p1" }),
-      claudeResult("w1", "Next wakeup scheduled for 10:10:00 (in 600s)."),
-      claudeProse("waited a bit"),
-      claudeWakeup("w2", { delaySeconds: 900, reason: "second", prompt: "p2" }),
-      claudeResult("w2", "delaySeconds must be between 60 and 3600", true),
-    ];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    const wakeups = feed.items.filter((item) => item.kind === "tool" && item.wakeup);
-    expect(wakeups).toHaveLength(2);
-    const by = new Map(wakeups.map((w) => [w.kind === "tool" ? w.wakeup?.reason : "", w.kind === "tool" ? w.wakeup : undefined]));
-    // The rejected newer call is failed and not superseding; the first stays active.
-    expect(by.get("second")?.failed).toBe(true);
-    expect(by.get("second")?.superseded).toBe(false);
-    expect(by.get("first")?.failed).toBe(false);
-    expect(by.get("first")?.superseded).toBe(false);
-    assertParity(claudeFile, lines);
   });
 });
 
@@ -2466,14 +2214,14 @@ describe("issue 1398: one Codex user message reaches the rollout as several reco
     const oneShot = buildFeed(codexFile, lines, false, "");
     expect(userRows(oneShot)).toHaveLength(0);
     expect(tmsgRows(oneShot)).toHaveLength(1);
-    expect(tmsgRows(oneShot)[0]).toMatchObject({ kind: "tmsg", dir: "in", internal: true, peer: "builder", text: PROMPT });
+    expect(tmsgRows(oneShot)[0]).toMatchObject({ kind: "tmsg", internal: true, peer: "builder", text: PROMPT });
 
     /* The live tail sees the persisted item on one tick and its echo on the
        next: the echo must fold into the row already on screen. */
     const session = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
-    const provisional = session.feed(lines.slice(0, 1), 0, true);
+    const provisional = session.feed(lines.slice(0, 1), 0);
     expect(provisional.items.filter((entry) => entry.item.kind === "tmsg")).toHaveLength(1);
-    const echoed = session.feed(lines, 0, true);
+    const echoed = session.feed(lines, 0);
     expect(echoed.items.filter((entry) => entry.item.kind === "tmsg")).toHaveLength(1);
     expect(echoed.items.filter((entry) => entry.item.kind === "user")).toHaveLength(0);
   });
@@ -2552,7 +2300,7 @@ describe("tool results carry their images (#1498)", () => {
     JSON.stringify({ type: "response_item", timestamp: "t2", payload: { type: "custom_tool_call_output", call_id: id, output } }),
   ];
   const toolItems = (feed: ReturnType<typeof buildFeed>) =>
-    feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] => (item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []));
+    feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] => (item.kind === "tool" ? [item] : []));
 
   test("a Claude Read of an image file puts the picture on the Read card instead of beside it", () => {
     const lines = [claudeRead("toolu-frame", "/workspace/frames/op-image-1.jpg"), claudeImageResult("toolu-frame", frameData)];
@@ -2563,8 +2311,6 @@ describe("tool results carry their images (#1498)", () => {
     /* The card owns the picture: no standalone image row is pushed around it. */
     expect(itemsOfKind(feed, "image")).toHaveLength(0);
     expect(read?.outputPreview).not.toContain(frameData);
-    /* The picture is drawn on the line itself (#2075), so it no longer opens the body. */
-    expect(read?.open).toBe(false);
     assertParity(claudeFile, lines, { chunks: [1] });
   });
 
@@ -2575,8 +2321,26 @@ describe("tool results carry their images (#1498)", () => {
       message: { role: "user", content: [{ type: "text", text: "compare with this" }, { type: "image", source: { type: "base64", media_type: "image/png", data: frameData } }] },
     });
     const feed = buildFeed(claudeFile, [pasted], false, "");
-    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", media: "image/png", data: frameData, w: undefined, h: undefined, bytes: undefined }]);
+    /* It is the operator's own picture, so it is drawn on their side. */
+    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", media: "image/png", data: frameData, w: undefined, h: undefined, bytes: undefined, own: true }]);
     expect(itemsOfKind(feed, "user")).toHaveLength(1);
+  });
+
+  test("a picture is the operator's own only in a message the operator sent", () => {
+    const picture = { type: "image", source: { type: "base64", media_type: "image/png", data: frameData } };
+    const record = (extra: Record<string, unknown>) => JSON.stringify({
+      type: "user", timestamp: "2026-09-03T23:50:00.000Z", uuid: "user-picture",
+      message: { role: "user", content: [{ type: "text", text: "look at this" }, picture] }, ...extra,
+    });
+    const own = (line: string) => itemsOfKind(buildFeed(claudeFile, [line], false, ""), "image").map((item) => (item as { own?: true }).own === true);
+    /* Typed by the operator. */
+    expect(own(record({}))).toEqual([true]);
+    /* Delivered through the SDK: the delivery ledger names its author later
+       (splitInboxBatchFeed), so the record alone claims nothing. */
+    expect(own(record({ promptSource: "sdk" }))).toEqual([false]);
+    expect(own(record({ promptSource: "sdk", origin: { kind: "peer" } }))).toEqual([false]);
+    /* The harness's own meta record. */
+    expect(own(record({ isMeta: true }))).toEqual([false]);
   });
 
   test("a Codex typed output keeps text and images in order, neither replacing the other", () => {
@@ -2646,7 +2410,7 @@ describe("every image an agent looks at (#2075)", () => {
   const png = "iVBORw0KGgo=";
   const dataUrl = `data:image/png;base64,${png}`;
   const toolItems = (feed: ReturnType<typeof buildFeed>) =>
-    feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] => (item.kind === "tool" ? [item] : item.kind === "cmd-group" ? item.calls : []));
+    feed.items.flatMap((item): Extract<Item, { kind: "tool" }>[] => (item.kind === "tool" ? [item] : []));
   const tool = (feed: ReturnType<typeof buildFeed>, id: string) => toolItems(feed).find((item) => item.id === id);
   const claudeRead = (id: string, file: string) => JSON.stringify({
     type: "assistant", timestamp: "2026-09-20T10:00:00.000Z",
@@ -2665,7 +2429,7 @@ describe("every image an agent looks at (#2075)", () => {
   const response = (payload: Record<string, unknown>, timestamp = "2026-09-20T10:00:00.000Z") => JSON.stringify({ type: "response_item", timestamp, payload });
   const event = (payload: Record<string, unknown>, timestamp = "2026-09-20T10:00:00.500Z") => JSON.stringify({ type: "event_msg", timestamp, payload });
 
-  test("shape 1: two adjacent Claude Reads of images stay two rows, never a folded command group", () => {
+  test("shape 1: two adjacent Claude Reads of images stay two calls", () => {
     const lines = [
       claudeRead("toolu-a", "/w/a.png"),
       claudeResult("toolu-a", [claudeImage], { base64: png, type: "image/png", originalSize: 8, dimensions: { originalWidth: 1, originalHeight: 1 } }),
@@ -2673,19 +2437,11 @@ describe("every image an agent looks at (#2075)", () => {
       claudeResult("toolu-b", [claudeImage]),
     ];
     const feed = buildFeed(claudeFile, lines, false, "");
-    expect(itemsOfKind(feed, "cmd-group")).toHaveLength(0);
     expect(itemsOfKind(feed, "tool")).toHaveLength(2);
     /* The duplicate `toolUseResult.file.base64` is not a second picture. */
     expect(tool(feed, "toolu-a")?.outputBlocks).toEqual([{ type: "image", media: "image/png", data: png, w: 1, h: 1, bytes: 8 }]);
     expect(itemsOfKind(feed, "image")).toHaveLength(0);
     assertParity(claudeFile, lines, { chunks: [1] });
-  });
-
-  test("shape 1: a Read with a picture breaks a run, and its neighbours still fold", () => {
-    const bash = (id: string) => claudeToolUse(id, "Bash", { command: "ls" });
-    const lines = [bash("b1"), bash("b2"), claudeRead("toolu-pic", "/w/pic.png"), claudeResult("toolu-pic", [claudeImage]), bash("b3"), bash("b4")];
-    const feed = buildFeed(claudeFile, lines, false, "");
-    expect(feed.items.map((item) => item.kind)).toEqual(["cmd-group", "tool", "cmd-group"]);
   });
 
   test("shape 3: a Claude MCP screenshot keeps its text and draws its picture, in order", () => {
@@ -2795,7 +2551,7 @@ describe("every image an agent looks at (#2075)", () => {
       const lines = [generated(id, { ...fields, savedPath: "/w/generated/widget.png" })];
       const feed = buildFeed(codexFile, lines, false, "");
       const row = tool(feed, id);
-      expect(row).toMatchObject({ status: "ok", summary: "imageGeneration · A compact widget" });
+      expect(row).toMatchObject({ status: "ok", facts: { kind: "picture", act: "make", what: "A compact widget" } });
       expect(row?.outputPreview).toContain("file_generated_1");
       expect(row?.outputBlocks?.filter((block) => block.type === "image")).toEqual([{ type: "image", path: "/w/generated/widget.png" }]);
       expect(row?.outputBlocks?.find((block) => block.type === "text")).toMatchObject({ text: expect.stringContaining("file_generated_1") });
@@ -2811,7 +2567,6 @@ describe("every image an agent looks at (#2075)", () => {
     const feed = buildFeed(codexFile, [event({ type: "item_completed", item: { type: "imageGeneration", id: "inline", status: "completed", result: "aW5saW5lLWltYWdl", savedPath: "/w/generated/inline.png" } })], false, "");
     const row = tool(feed, "inline");
     expect(row?.outputPreview).toContain("aW5saW5lLWltYWdl");
-    expect(row?.summary).toBe("imageGeneration · aW5saW5lLWltYWdl");
     expect(row?.outputBlocks?.filter((block) => block.type === "image")).toEqual([{ type: "image", path: "/w/generated/inline.png" }]);
     // A failed generation draws nothing, even when a path is recorded.
     const failed = tool(buildFeed(codexFile, [event({ type: "item_completed", item: { type: "imageGeneration", id: "failed", status: "completed", fileId: "file_generated_3", savedPath: "/w/generated/failed.png", failure: "Content policy" } })], false, ""), "failed");
@@ -2828,7 +2583,7 @@ describe("every image an agent looks at (#2075)", () => {
   test("shape 14: a thread-item localImage outside the inbox is a picture by path, with no attachment note", () => {
     const line = event({ type: "item_completed", item: { type: "UserMessage", id: "user-14", content: [{ type: "text", text: "look at this" }, { type: "localImage", path: "/w/shot.png" }] } });
     const feed = buildFeed(codexFile, [line], false, "");
-    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", path: "/w/shot.png" }]);
+    expect(itemsOfKind(feed, "image")).toEqual([{ kind: "image", path: "/w/shot.png", own: true }]);
     expect(itemsOfKind(feed, "note")).toHaveLength(0);
   });
 });
@@ -2843,36 +2598,34 @@ describe("compact identified reasoning (#1534)", () => {
       summary: text ? [{ type: "summary_text", text }] : [], encrypted_content: "opaque-fixture" },
   });
   const session = () => createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" });
+  const thoughts = (feed: FeedSnapshot) => feed.items.flatMap(({ item, anchorKey }) => (
+    item.kind === "think" ? [{ sourceId: item.sourceId, anchorKey, text: item.text, availability: item.availability }] : []));
 
-  test("40 envelopes and mirrors retain 20 identities and anchors in one unavailable group", () => {
+  test("40 envelopes and mirrors retain 20 thoughts with their identities and anchors", () => {
     const lines = Array.from({ length: 20 }, (_, i) => [reasoning(`reason-${i}`), mirror(`reason-${i}`)]).flat();
     const parser = session();
-    const live = parser.feed(lines, 100, true);
-    expect(live.items).toHaveLength(1);
-    const item = live.items[0].item;
-    expect(item).toMatchObject({ kind: "think", availability: "unavailable", text: "" });
-    if (item.kind !== "think") throw new Error("missing reasoning");
-    expect(item.members?.map((member) => member.sourceId)).toEqual(Array.from({ length: 20 }, (_, i) => `reason-${i}`));
-    expect(item.members?.map((member) => member.anchorKey)).toEqual(Array.from({ length: 20 }, (_, i) => `row:${100 + i * 2}:0`));
-    expect(parser.feed(lines, 100, false).items).toEqual(live.items);
+    const live = parser.feed(lines, 100);
+    expect(thoughts(live)).toEqual(Array.from({ length: 20 }, (_, i) => (
+      { sourceId: `reason-${i}`, anchorKey: `row:${100 + i * 2}:0`, text: "", availability: "unavailable" })));
+    expect(parser.feed(lines, 100).items).toEqual(live.items);
   });
 
   test("same-ID delivered text upgrades in place and survives empty mirrors and replay", () => {
     const parser = session();
     const lines = [reasoning("first"), reasoning("second")];
-    const before = parser.feed(lines, 0, true);
+    const before = parser.feed(lines, 0);
     lines.push(mirror("first", "Actual exposed summary"), mirror("first"), reasoning("second", "Actual exposed summary"));
-    const after = parser.feed(lines, 0, false);
-    expect(after.items).toHaveLength(1);
+    const after = parser.feed(lines, 0);
+    expect(after.items).toHaveLength(2);
     expect(after.items[0].anchorKey).toBe(before.items[0].anchorKey);
     expect(after.items[0].key).toBe(before.items[0].key);
-    expect(after.items[0].item).toMatchObject({ availability: "available", members: [
-      { sourceId: "first", text: "Actual exposed summary", availability: "available" },
-      { sourceId: "second", text: "Actual exposed summary", availability: "available" },
-    ] });
+    expect(thoughts(after)).toEqual([
+      { sourceId: "first", anchorKey: "row:0:0", text: "Actual exposed summary", availability: "available" },
+      { sourceId: "second", anchorKey: "row:1:0", text: "Actual exposed summary", availability: "available" },
+    ]);
     expect(before.items[0].item).toMatchObject({ availability: "unavailable" });
-    expect(parser.feed(lines, 0, false)).toEqual(after);
-    expect(session().feed(lines, 0, false).items.map(({ item }) => item)).toEqual(after.items.map(({ item }) => item));
+    expect(parser.feed(lines, 0)).toEqual(after);
+    expect(session().feed(lines, 0).items.map(({ item }) => item)).toEqual(after.items.map(({ item }) => item));
   });
 
   test("native exposed array text is readable and opaque content never becomes text", () => {
@@ -2880,43 +2633,29 @@ describe("compact identified reasoning (#1534)", () => {
       type: "Reasoning", id: "arrays", summary_text: ["First paragraph", { text: "Second paragraph" }], raw_content: [],
       encrypted_content: "opaque-fixture",
     } } });
-    const item = session().feed([native, mirror("arrays")], 0, false).items[0].item;
+    const item = session().feed([native, mirror("arrays")], 0).items[0].item;
     expect(item).toMatchObject({ text: "First paragraph\nSecond paragraph", availability: "available" });
     expect(JSON.stringify(item)).not.toContain("opaque-fixture");
   });
 
-  test("filtered message and hidden turn context still separate runs", () => {
-    const filtered = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "reasoning" });
-    const lines = [reasoning("one"), JSON.stringify({ type: "event_msg", payload: { type: "user_message", message: "Next task" } }), reasoning("two")];
-    expect(filtered.feed(lines, 0, false).items).toHaveLength(2);
-    expect(session().feed([reasoning("one"), JSON.stringify({ type: "turn_context", payload: {} }), reasoning("two")], 0, false).items).toHaveLength(2);
-  });
-
-  test("a result attached to an earlier tool still separates the reasoning around it", () => {
-    const call = JSON.stringify({ type: "response_item", payload: { type: "function_call", call_id: "earlier-tool", name: "exec_command", arguments: "{}" } });
-    const result = JSON.stringify({ type: "response_item", payload: { type: "function_call_output", call_id: "earlier-tool", output: "done" } });
-    const rows = session().feed([call, reasoning("before"), result, reasoning("after")], 0, false).items;
-    expect(rows.filter(({ item }) => item.kind === "think")).toHaveLength(2);
-  });
-
-  test("Extension completion separates reasoning while retaining the earlier tool slot", () => {
+  test("Extension completion between thoughts retains the earlier tool slot", () => {
     const extension = (type: string) => JSON.stringify({ type: "event_msg", payload: {
       type, turn_id: "turn-a", item: { type: "Extension", id: "extension-a",
         kind: "search", action: "lookup", query: "fixture", results: type === "item_completed" ? "done" : "" },
     } });
     const lines = [extension("item_started"), reasoning("before"), extension("item_completed"), reasoning("after")];
     const parser = session();
-    const before = parser.feed(lines.slice(0, 2), 0, true);
-    const live = parser.feed(lines, 0, true);
+    const before = parser.feed(lines.slice(0, 2), 0);
+    const live = parser.feed(lines, 0);
     expect(live.items.map(({ item }) => item.kind)).toEqual(["tool", "think", "think"]);
     expect(live.items[0].key).toBe(before.items[0].key);
     expect(live.items[0].item).toMatchObject({ kind: "tool", id: "extension-a", tool: "search", status: "ok", outputPreview: "done" });
-    expect(live.items.slice(1).map(({ item }) => item.kind === "think" ? item.members : [])).toEqual([
-      [{ sourceId: "before", anchorKey: "row:1:0", text: "", availability: "unavailable" }],
-      [{ sourceId: "after", anchorKey: "row:3:0", text: "", availability: "unavailable" }],
+    expect(thoughts(live)).toEqual([
+      { sourceId: "before", anchorKey: "row:1:0", text: "", availability: "unavailable" },
+      { sourceId: "after", anchorKey: "row:3:0", text: "", availability: "unavailable" },
     ]);
-    expect(parser.feed(lines, 0, false).items).toEqual(live.items);
-    expect(session().feed(lines, 0, false).items).toEqual(live.items);
+    expect(parser.feed(lines, 0).items).toEqual(live.items);
+    expect(session().feed(lines, 0).items).toEqual(live.items);
     assertParity(codexFile, lines, { chunks: [1] });
   });
 
@@ -2944,21 +2683,20 @@ describe("compact identified reasoning (#1534)", () => {
   ];
   for (const [index, completion] of completions.entries()) {
     const p = JSON.parse(completion).payload;
-    test(`semantic tool fixture ${index}: ${p.item?.type ?? p.type} preserves both runs and anchors`, () => {
+    test(`semantic tool fixture ${index}: ${p.item?.type ?? p.type} preserves the thoughts around it and their anchors`, () => {
       const turnId = p.turn_id ?? "turn-a";
       const lines = [reasoning("a", "Before", turnId), mirror("a"), completion,
         reasoning("b", "After", turnId), mirror("b"), reasoning("c", "Adjacent", turnId)];
       const parser = session();
-      for (let n = 1; n <= lines.length; n++) parser.feed(lines.slice(0, n), 0, true);
-      const live = parser.feed(lines, 0, true);
-      const groups = live.items.filter(({ item }) => item.kind === "think");
-      expect(groups.map(({ item }) => item.kind === "think" ? item.members : [])).toEqual([
-        [{ sourceId: "a", anchorKey: "row:0:0", text: "Before", availability: "available" }],
-        [{ sourceId: "b", anchorKey: "row:3:0", text: "After", availability: "available" },
-          { sourceId: "c", anchorKey: "row:5:0", text: "Adjacent", availability: "available" }],
+      for (let n = 1; n <= lines.length; n++) parser.feed(lines.slice(0, n), 0);
+      const live = parser.feed(lines, 0);
+      expect(thoughts(live)).toEqual([
+        { sourceId: "a", anchorKey: "row:0:0", text: "Before", availability: "available" },
+        { sourceId: "b", anchorKey: "row:3:0", text: "After", availability: "available" },
+        { sourceId: "c", anchorKey: "row:5:0", text: "Adjacent", availability: "available" },
       ]);
-      expect(parser.feed(lines, 0, false).items).toEqual(live.items);
-      expect(session().feed(lines, 0, false).items).toEqual(live.items);
+      expect(parser.feed(lines, 0).items).toEqual(live.items);
+      expect(session().feed(lines, 0).items).toEqual(live.items);
       assertParity(codexFile, lines, { chunks: [1], live: true });
     });
   }
@@ -2977,17 +2715,14 @@ describe("compact identified reasoning (#1534)", () => {
           : { type: "response_item", payload: form === "nested" ? { item } : item });
         const lines = [started, reasoning("a"), completed, reasoning("b"), reasoning("c")];
         const parser = session();
-        const before = parser.feed(lines.slice(0, 2), 0, true);
-        const live = parser.feed(lines, 0, true);
-        expect(live.items.map(({ item }) => item.kind)).toEqual(["tool", "think", "think"]);
+        const before = parser.feed(lines.slice(0, 2), 0);
+        const live = parser.feed(lines, 0);
+        expect(live.items.map(({ item }) => item.kind)).toEqual(["tool", "think", "think", "think"]);
         expect(live.items[0].key).toBe(before.items[0].key);
         expect(live.items[0].item).toMatchObject({ kind: "tool", id: "earlier-tool", status: "ok" });
-        expect(live.items.slice(1).map(({ item }) => item.kind === "think" ? item.members?.map(({ sourceId, anchorKey }) => ({ sourceId, anchorKey })) : [])).toEqual([
-          [{ sourceId: "a", anchorKey: "row:1:0" }],
-          [{ sourceId: "b", anchorKey: "row:3:0" }, { sourceId: "c", anchorKey: "row:4:0" }],
-        ]);
-        expect(parser.feed(lines, 0, false).items).toEqual(live.items);
-        expect(session().feed(lines, 0, false).items).toEqual(live.items);
+        expect(thoughts(live).map(({ sourceId, anchorKey }) => [sourceId, anchorKey])).toEqual([["a", "row:1:0"], ["b", "row:3:0"], ["c", "row:4:0"]]);
+        expect(parser.feed(lines, 0).items).toEqual(live.items);
+        expect(session().feed(lines, 0).items).toEqual(live.items);
       });
     }
   }
@@ -2997,38 +2732,18 @@ describe("compact identified reasoning (#1534)", () => {
     return ["world_state", "inter_agent_communication_metadata"].includes(obj.type)
       || ["token_count", "thread_settings_applied", "sub_agent_activity"].includes(obj.payload?.type);
   })) {
-    test(`nonsemantic service ${JSON.parse(service).payload?.type ?? JSON.parse(service).type} retains adjacent compaction`, () => {
+    test(`nonsemantic service ${JSON.parse(service).payload?.type ?? JSON.parse(service).type} leaves the thoughts around it alone`, () => {
       const lines = [reasoning("a"), service, mirror("a"), reasoning("b")];
       const parser = session();
-      parser.feed(lines.slice(0, 2), 0, true);
-      const live = parser.feed(lines, 0, true);
-      expect(live.items).toHaveLength(1);
-      expect(live.items[0].item).toMatchObject({ kind: "think", members: [
-        { sourceId: "a", anchorKey: "row:0:0" }, { sourceId: "b", anchorKey: "row:3:0" },
-      ] });
-      expect(parser.feed(lines, 0, false).items).toEqual(live.items);
-      expect(session().feed(lines, 0, false).items).toEqual(live.items);
+      parser.feed(lines.slice(0, 2), 0);
+      const live = parser.feed(lines, 0);
+      expect(live.items).toHaveLength(2);
+      expect(thoughts(live).map(({ sourceId, anchorKey }) => [sourceId, anchorKey])).toEqual([["a", "row:0:0"], ["b", "row:3:0"]]);
+      expect(parser.feed(lines, 0).items).toEqual(live.items);
+      expect(session().feed(lines, 0).items).toEqual(live.items);
     });
   }
 
-  for (const boundary of [
-    { type: "event_msg", payload: { type: "task_started" } },
-    { type: "event_msg", payload: { type: "turn_aborted" } },
-    { type: "event_msg", payload: { type: "turn_completed" } },
-    { type: "event_msg", payload: { type: "context_compacted" } },
-    { type: "event_msg", payload: { type: "agent_message", message: "Commentary" } },
-    { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "Final" }] } },
-    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Next task" }] } },
-    { type: "response_item", payload: { type: "function_call", call_id: "tool-boundary", name: "exec_command", arguments: "{}" } },
-  ]) {
-    test(`splits at ${boundary.payload.type} even with hidden service rows`, () => {
-      const rows = session().feed([reasoning("before"), JSON.stringify(boundary), reasoning("after")], 0, false).items;
-      expect(rows.filter(({ item }) => item.kind === "think")).toHaveLength(2);
-    });
-  }
-  test("different native turn identities split adjacent reasoning", () => {
-    expect(session().feed([reasoning("one", "", "turn-a"), reasoning("two", "", "turn-b")], 0, false).items).toHaveLength(2);
-  });
 });
 
 describe("a first turn that died unauthorized (#1846 recurrence)", () => {
@@ -3062,20 +2777,20 @@ describe("a first turn that died unauthorized (#1846 recurrence)", () => {
     /* The record's own sentence is withheld rather than echoed (round 2). */
     expect(failure.withheld).toBe(true);
     expect(JSON.stringify(failure)).not.toContain("refresh token");
-    expect(items.some((item) => item.kind === "note" && item.text.includes("Task completed"))).toBe(false);
+    expect(items.some((item) => item.kind === "svc")).toBe(false);
   });
 
   test("a turn that really completed still completes", () => {
-    const items = buildFeed(codexFile, [mandate, codexAssistantEvent("2026-09-20T02:50:00.000Z", "Ready."), taskComplete({})], false, "").items;
+    const items = buildFeed(codexFile, [mandate, codexAssistantEvent("2026-09-20T02:50:00.000Z", "Ready."), taskComplete({})], true, "").items;
     expect(items.some((item) => item.kind === "turn-error")).toBe(false);
-    expect(items.some((item) => item.kind === "note" && item.text.includes("Task completed"))).toBe(true);
+    expect(items.some((item) => item.kind === "svc" && item.text === "task_complete")).toBe(true);
   });
 
   test("a cancelled turn stays a cancellation", () => {
     const aborted = JSON.stringify({ type: "event_msg", timestamp: "2026-09-20T02:49:20.000Z", payload: { type: "turn_aborted", reason: "interrupted" } });
     const items = buildFeed(codexFile, [mandate, aborted], true, "").items;
     expect(items.some((item) => item.kind === "turn-error")).toBe(false);
-    expect(items.some((item) => item.kind === "svc" && item.text.includes("turn_aborted"))).toBe(true);
+    expect(items.some((item) => item.kind === "note" && item.event === "interrupted")).toBe(true);
   });
 
   test("a provider failure that is not an expired sign-in keeps its own reason", () => {
@@ -3099,7 +2814,7 @@ describe("a first turn that died unauthorized (#1846 recurrence)", () => {
   test("a reparsed transcript carries exactly one failed terminal", () => {
     const lines = [mandate, authTerminal];
     const session = assertParity(codexFile, lines);
-    for (const pass of [session.feed(lines, 0, false), session.feed(lines, 0, false)]) {
+    for (const pass of [session.feed(lines, 0), session.feed(lines, 0)]) {
       expect(pass.items.filter((entry) => entry.item.kind === "turn-error")).toHaveLength(1);
     }
   });

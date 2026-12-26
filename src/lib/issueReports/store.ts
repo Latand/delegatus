@@ -5,8 +5,10 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-import type { IssueReportFinding } from "./scrub";
+import { reportHintLocation, restoreReportHints, type StoredReportHint, type IssueReportFinding } from "./scrub";
 
+import { withFileTransactionAttempt } from "@/lib/state/fileTransaction";
+import { writeJsonDurably } from "@/lib/state/durableJson";
 import { statePath } from "@/lib/configDir";
 
 /*
@@ -20,8 +22,8 @@ import { statePath } from "@/lib/configDir";
  * differ from the previewed one. An edit is a new preview with a new digest.
  *
  * Several MCP server processes write here at once (the reporter's, and every
- * seat's), so nothing is read, changed and written back. Each fact is its own
- * file, and each is created once:
+ * seat's), so each digest’s privacy observations merge under a shared lock. Showing a
+ * preview and claiming publication each have their own exclusive file:
  *
  *  - `<digest>.json`: the text, written when it is previewed and never again;
  *  - `<digest>.shown.<seat>.json`: when one seat first read it back;
@@ -43,6 +45,11 @@ export interface IssueReportPublication {
   approval: string;
   /** The decision form that approved it; absent on those older records. */
   reviewId?: string;
+  approvedBy?: { kind: "operator" } | { kind: "member"; memberId: string } | { kind: "legatus"; conversationId: string };
+  approvalPolicy?: "operator-form" | "legatus-issue-report";
+  policyRevision?: string;
+  textHash?: string;
+  repository?: string;
   approvedAt: string;
   startedAt: string;
   publishedAt?: string;
@@ -50,6 +57,7 @@ export interface IssueReportPublication {
 }
 
 export interface IssueReportPrivacyJudgment {
+  disposition?: "clear" | "operator-review";
   assessment: string;
   removed: string;
   harmlessHints: string;
@@ -64,6 +72,7 @@ export interface IssueReportReview {
 
 export interface IssueReportPreview extends Partial<IssueReportReview> {
   schemaVersion: 1;
+  consentTracked?: true;
   digest: string;
   title: string;
   body: string;
@@ -123,7 +132,15 @@ function publicationOf(digest: string, directory: string): IssueReportPublicatio
     return fs.existsSync(file) ? { by: "", approval: "", approvedAt: "", startedAt: "" } : null;
   }
   const word = (key: string) => (typeof parsed[key] === "string" ? parsed[key] as string : "");
+  const actor = parsed.approvedBy as IssueReportPublication["approvedBy"];
+  const approvedBy = actor?.kind === "operator" || (actor?.kind === "member" && typeof actor.memberId === "string")
+    || (actor?.kind === "legatus" && typeof actor.conversationId === "string") ? actor : undefined;
   return {
+    ...(approvedBy ? { approvedBy } : {}),
+    ...(parsed.approvalPolicy === "operator-form" || parsed.approvalPolicy === "legatus-issue-report" ? { approvalPolicy: parsed.approvalPolicy } : {}),
+    ...(word("textHash") ? { textHash: word("textHash") } : {}),
+    ...(word("policyRevision") ? { policyRevision: word("policyRevision") } : {}),
+    ...(word("repository") ? { repository: word("repository") } : {}),
     by: word("by"), approval: word("approval"), approvedAt: word("approvedAt"), startedAt: word("startedAt"),
     ...(word("reviewId") ? { reviewId: word("reviewId") } : {}),
     ...(word("publishedAt") ? { publishedAt: word("publishedAt") } : {}),
@@ -131,13 +148,76 @@ function publicationOf(digest: string, directory: string): IssueReportPublicatio
   };
 }
 
+type OperatorReview = { reporterDisposition?: "operator-review" };
+type ReportHints = Pick<IssueReportReview, "hints" | "hintWarnings"> & OperatorReview;
+const reviewFile = (digest: string, directory: string) => path.join(directory, `${digest}.privacy-review.json`);
+
+type StoredHints = OperatorReview & { hints: StoredReportHint[]; hintWarnings: string[]; legacySpans?: boolean };
+
+function storedHints(digest: string, directory: string): StoredHints {
+  const file = reviewFile(digest, directory);
+  if (!fs.existsSync(file)) return { hints: [], hintWarnings: [] };
+  const review = readJson(file);
+  if (!Array.isArray(review?.hints) || !Array.isArray(review.hintWarnings) || !(review.hints.length || review.hintWarnings.length)) {
+    return { hints: [], hintWarnings: ["Stored privacy review is unavailable."] };
+  }
+  return { hints: review.hints.map(reportHintLocation), hintWarnings: review.hintWarnings,
+    legacySpans: review.hints.some(hint => hint && "span" in hint),
+    ...(review.reporterDisposition === "operator-review" ? { reporterDisposition: "operator-review" } : {}) };
+}
+
+function mergeHints<T>(first: { hints: T[]; hintWarnings: string[] }, next: { hints: T[]; hintWarnings: string[] }) {
+  const hints = new Map([...first.hints, ...next.hints].map(hint => [JSON.stringify(hint), hint]));
+  return { hints: [...hints.values()], hintWarnings: [...new Set([...first.hintWarnings, ...next.hintWarnings])] };
+}
+
+export function withIssueReportReview<T>(digest: string, directory: string | undefined, action: () => T): T {
+  return withFileTransactionAttempt(reviewFile(digest, directory ?? issueReportsDir()), "report privacy review is busy", action);
+}
+
+function writeObservedHints(digest: string, review: ReportHints, directory: string): void {
+  const prior = storedHints(digest, directory);
+  const merged = mergeHints(prior, { hints: review.hints.map(reportHintLocation), hintWarnings: review.hintWarnings });
+  const reporterDisposition = prior.reporterDisposition ?? review.reporterDisposition;
+  if (prior.legacySpans || prior.hints.length !== merged.hints.length || prior.hintWarnings.length !== merged.hintWarnings.length || prior.reporterDisposition !== reporterDisposition) {
+    writeJsonDurably(reviewFile(digest, directory), { ...merged, reporterDisposition });
+  }
+}
+
+/** Positive observations belong to the bytes even before their first preview. */
+export function retainIssueReportHints(digest: string, review: ReportHints, directory = issueReportsDir()): void {
+  if (!ISSUE_REPORT_DIGEST.test(digest)) return;
+  if (!review.hints.length && !review.hintWarnings.length && !fs.existsSync(reviewFile(digest, directory))) return;
+  withIssueReportReview(digest, directory, () => writeObservedHints(digest, review, directory));
+}
+
 /** The stored preview, or null when there is none or its text no longer
     matches the digest it is filed under. */
-export function readIssueReportPreview(digest: string, directory = issueReportsDir()): IssueReportPreview | null {
+export function readIssueReportText(digest: string, directory = issueReportsDir()): Omit<IssueReportPreview, "shown" | "state" | "publication"> | null {
   if (!ISSUE_REPORT_DIGEST.test(digest)) return null;
   const parsed = readJson(textFile(digest, directory));
   if (!parsed || parsed.schemaVersion !== 1 || typeof parsed.title !== "string" || typeof parsed.body !== "string") return null;
   if (parsed.digest !== digest || issueReportDigest({ title: parsed.title, body: parsed.body }) !== digest) return null;
+  const review = storedHints(digest, directory);
+  const merged = mergeHints({
+    hints: Array.isArray(parsed.hints) ? parsed.hints.map(reportHintLocation) : [],
+    hintWarnings: Array.isArray(parsed.hintWarnings) ? parsed.hintWarnings : [],
+  }, review);
+  const report = { title: parsed.title, body: parsed.body };
+  return {
+    schemaVersion: 1, ...(parsed.consentTracked === true ? { consentTracked: true as const } : {}), digest, title: parsed.title, body: parsed.body,
+    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
+    createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
+    ...(parsed.privacyJudgment ? { privacyJudgment: { ...parsed.privacyJudgment as IssueReportPrivacyJudgment,
+      ...(review.reporterDisposition ? { disposition: review.reporterDisposition } : {}) } } : {}),
+    ...(Array.isArray(parsed.hints) || merged.hints.length ? { hints: restoreReportHints(report, merged.hints) } : {}),
+    ...(Array.isArray(parsed.hintWarnings) || merged.hintWarnings.length ? { hintWarnings: merged.hintWarnings } : {}),
+  };
+}
+
+export function readIssueReportPreview(digest: string, directory = issueReportsDir()): IssueReportPreview | null {
+  const preview = readIssueReportText(digest, directory);
+  if (!preview) return null;
   let names: string[] = [];
   try { names = fs.readdirSync(directory); } catch { /* No one read it back. */ }
   const shown = names
@@ -147,12 +227,7 @@ export function readIssueReportPreview(digest: string, directory = issueReportsD
     .map((row) => ({ seat: row.seat, at: row.at }));
   const publication = publicationOf(digest, directory);
   return {
-    schemaVersion: 1, digest, title: parsed.title, body: parsed.body,
-    createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : "",
-    createdBy: typeof parsed.createdBy === "string" ? parsed.createdBy : null,
-    ...(parsed.privacyJudgment ? { privacyJudgment: parsed.privacyJudgment as IssueReportPrivacyJudgment } : {}),
-    ...(Array.isArray(parsed.hints) ? { hints: parsed.hints as IssueReportFinding[] } : {}),
-    ...(Array.isArray(parsed.hintWarnings) ? { hintWarnings: parsed.hintWarnings as string[] } : {}),
+    ...preview,
     shown,
     state: !publication ? "preview" : publication.issueUrl ? "published" : "publishing",
     ...(publication ? { publication } : {}),
@@ -170,12 +245,30 @@ export function recordIssueReportPreview(
   const directory = options.directory ?? issueReportsDir();
   const now = options.now ?? new Date();
   const digest = issueReportDigest(report);
-  const existing = readIssueReportPreview(digest, directory);
-  if (existing) return existing;
-  /* Text filed under this digest that is not this text is replaced whole. */
-  fs.rmSync(textFile(digest, directory), { force: true });
-  createOnce(textFile(digest, directory), { schemaVersion: 1, digest, title: report.title, body: report.body, privacyJudgment: report.privacyJudgment, hints: report.hints, hintWarnings: report.hintWarnings, createdAt: now.toISOString(), createdBy });
-  return readIssueReportPreview(digest, directory)!;
+  return withIssueReportReview(digest, directory, () => {
+    const hintWarnings = [...(report.hintWarnings ?? [])];
+    if (report.privacyJudgment && report.privacyJudgment.disposition !== "clear") {
+      hintWarnings.push("The reporter has not cleared this report for delegated publication.");
+    }
+    if (report.hints?.length || hintWarnings.length) {
+      writeObservedHints(digest, { hints: report.hints ?? [], hintWarnings,
+        reporterDisposition: report.privacyJudgment?.disposition === "operator-review" ? "operator-review" : undefined }, directory);
+    }
+    const existing = readIssueReportPreview(digest, directory);
+    if (existing) return existing;
+    const file = textFile(digest, directory);
+    const consentTracked = !fs.existsSync(file);
+    if (!consentTracked) fs.rmSync(file); // Replace an invalid preview while holding its lock.
+    createOnce(file, {
+      schemaVersion: 1, consentTracked, digest, title: report.title, body: report.body, privacyJudgment: report.privacyJudgment,
+      hints: report.hints, hintWarnings: report.hintWarnings, createdAt: now.toISOString(), createdBy,
+    });
+    return readIssueReportPreview(digest, directory)!;
+  });
+}
+
+export function issueReportWasShown(digest: string, seat: string, directory = issueReportsDir()): boolean {
+  return ISSUE_REPORT_DIGEST.test(digest) && readJson(shownFile(digest, seat, directory))?.seat === seat;
 }
 
 /** Notes that a seat read the stored text back. The first reading is the one

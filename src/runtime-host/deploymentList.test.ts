@@ -1,17 +1,22 @@
 import { expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import fs from "node:fs";
+import http from "node:http";
+import type { Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { GET } from "@/app/api/runtime/deployments/route";
-import type { ViewerDeploymentStatus } from "@/lib/runtime/contracts";
-import { viewerDeploymentSummary } from "@/lib/runtime/contracts";
+import type { RuntimeSocketRequest, RuntimeSocketResponse, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
+import { VIEWER_DEPLOYMENT_CURSOR_RESTART, viewerDeploymentSummary } from "@/lib/runtime/contracts";
 import { newestDeploymentsFirst, compactDeployment } from "@/lib/mcp/compactAnswers";
+import { setSelfUpdateServiceForTests } from "@/lib/selfUpdate/instance";
+import { ViewerDeploymentCoordinator } from "./deployment";
+import { HostCommandViewerDeploymentAdapter } from "./deploymentAdapter";
 import { DEPLOYMENT_LIST_STARTED_AT, RuntimeJournal } from "./journal";
 import { RuntimeHost } from "./host";
-import { PreserializedJson } from "./preserializedJson";
 import { serveRuntimeHost } from "./socket";
+import { serveViewerDeploymentProxy } from "./deploymentProxy";
 
 function deployment(id: string, createdAt = "2026-09-20T12:00:00.000Z"): ViewerDeploymentStatus {
   return {
@@ -34,42 +39,87 @@ function seed(journal: RuntimeJournal, count = 3) {
   return db;
 }
 
-test("HTTP deployment list fetches a bounded wire payload despite a large session", async () => {
+test.each(["disabled", "managed"] as const)("HTTP deployment list fetches a bounded wire payload with a %s host", async (mode) => {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-list-"));
   const socketPath = path.join(directory, "host.sock");
   const journal = new RuntimeJournal(":memory:");
-  seed(journal);
-  const host = new RuntimeHost(journal);
-  const beforeWireBytes = Buffer.byteLength(`{"id":"${"x".repeat(36)}","ok":true,"result":${journal.snapshotJson()}}\n`);
-  let wireBytes = 0;
-  const methods: string[] = [];
-  const server = serveRuntimeHost(socketPath, { handle: async (request) => {
-    methods.push(request.method);
-    const response = await host.handle(request);
-    wireBytes += Buffer.byteLength(response.result instanceof PreserializedJson
-      ? `{"id":"${response.id}","ok":true,"result":${response.result.json}}\n`
-      : JSON.stringify(response) + "\n");
+  const db = seed(journal);
+  db.exec(`INSERT INTO viewer_deployments(deployment_id, idempotency_key, request_hash, status_json, active, updated_at)
+    SELECT id, id, id, state_json, 0, updated_at FROM entities WHERE kind = 'deployment'`);
+  const adapter = new HostCommandViewerDeploymentAdapter(async (action) => { throw new Error(`unexpected adapter action: ${action}`); });
+  const coordinator = mode === "managed" ? new ViewerDeploymentCoordinator(journal, adapter, { pid: 1, startIdentity: null }) : undefined;
+  const host = new RuntimeHost(journal, undefined, coordinator);
+  const snapshot = spyOn(journal, "snapshot");
+  const snapshotJson = spyOn(journal, "snapshotJson");
+  const query = spyOn(db, "query");
+  const calls: { request: RuntimeSocketRequest; queries: string[] }[] = [];
+  const server = serveRuntimeHost(socketPath, { handle: async (request, options) => {
+    const queryStart = query.mock.calls.length;
+    const response = await host.handle(request, options);
+    calls.push({ request, queries: query.mock.calls.slice(queryStart).map(([sql]) => sql) });
     return response;
   } });
+  const writes: ReturnType<typeof spyOn<Socket, "write">>[] = [];
+  server.on("connection", (socket) => writes.push(spyOn(socket, "write")));
   const previous = process.env.LLV_RUNTIME_HOST_SOCKET;
   process.env.LLV_RUNTIME_HOST_SOCKET = socketPath;
+  // Force the first GET to resolve install mode through the new host.
+  setSelfUpdateServiceForTests(null);
   try {
     const response = await GET(new NextRequest("http://localhost/api/runtime/deployments?limit=1"));
     expect(response.status).toBe(200);
     const answer = await response.json();
     expect(answer.deployments.map((row: ViewerDeploymentStatus) => row.deploymentId)).toEqual(["deployment-0002"]);
-    console.log(JSON.stringify({ profile: "deployment-list-wire", beforeWireBytes, wireBytes, responseBytes: Buffer.byteLength(JSON.stringify(answer)), methods }));
+    const methods = () => calls.map(({ request }) => request.method);
+    const pageMethods = ["viewer-deployment-read", "viewer-deployment-list"] satisfies RuntimeSocketRequest["method"][];
+    expect(methods()).toEqual(pageMethods);
+    if (mode === "disabled") {
+      const next = await GET(new NextRequest(`http://localhost/api/runtime/deployments?limit=1&compact=true&cursor=${answer.nextCursor}`));
+      expect(next.status).toBe(200);
+      expect((await next.json()).deployments).toEqual([compactDeployment(deployment("deployment-0001"))]);
+      const invalid = await GET(new NextRequest("http://localhost/api/runtime/deployments?cursor=invalid"));
+      expect(invalid.status).toBe(400);
+      // The unsupported mode probes again. The client rejects the invalid cursor before the list RPC.
+      expect(methods()).toEqual([...pageMethods, ...pageMethods, "viewer-deployment-read"]);
+      // A v1 cursor from the rounded julianday ordering is refused as the
+      // caller's to restart, never as an outage worth retrying.
+      const v1 = Buffer.from(JSON.stringify([1, Date.parse("2026-09-20T12:00:00.000Z"), "deployment-0002"])).toString("base64url");
+      const stale = await GET(new NextRequest(`http://localhost/api/runtime/deployments?limit=1&cursor=${v1}`));
+      expect(stale.status).toBe(400);
+      expect((await stale.json()).error).toBe(VIEWER_DEPLOYMENT_CURSOR_RESTART);
+    }
+
+    const replies = new Map(writes.flatMap((write) => write.mock.calls.map(([frame]) => {
+      const response: RuntimeSocketResponse = JSON.parse(frame.toString());
+      return [response.id, { response, bytes: Buffer.byteLength(frame) }] as const;
+    })));
+    const wireBytes = calls.slice(0, pageMethods.length).reduce((total, { request }) => total + replies.get(request.id)!.bytes, 0);
+    const probes = calls.filter(({ request }) => request.method === "viewer-deployment-read");
+    console.log(JSON.stringify({ profile: "deployment-list-wire", mode, wireBytes, probeWireBytes: probes.map(({ request }) => replies.get(request.id)!.bytes) }));
     expect(wireBytes).toBeLessThan(64 * 1024);
-    expect(methods).toEqual(["viewer-deployment-list"]);
-    const next = await GET(new NextRequest(`http://localhost/api/runtime/deployments?limit=1&compact=true&cursor=${answer.nextCursor}`));
-    expect((await next.json()).deployments).toEqual([compactDeployment(deployment("deployment-0001"))]);
-    const invalid = await GET(new NextRequest("http://localhost/api/runtime/deployments?cursor=invalid"));
-    expect(invalid.status).toBe(400);
-    expect(methods).toEqual(["viewer-deployment-list", "viewer-deployment-list"]);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(snapshotJson).not.toHaveBeenCalled();
+    for (const { request, queries } of probes) {
+      const reply = replies.get(request.id)!;
+      expect(request.params).toEqual({ deploymentId: "self-update-mode-probe" });
+      expect(reply.response.keepAlive).toBe(true);
+      expect(reply.bytes).toBeLessThan(1024);
+      if (mode === "managed") {
+        expect(reply.response).toMatchObject({ ok: true, result: null });
+        expect(queries).toEqual(["SELECT status_json FROM viewer_deployments WHERE deployment_id = ?"]);
+      } else {
+        expect(queries).toEqual([]);
+      }
+    }
   } finally {
+    setSelfUpdateServiceForTests(null);
     if (previous === undefined) delete process.env.LLV_RUNTIME_HOST_SOCKET;
     else process.env.LLV_RUNTIME_HOST_SOCKET = previous;
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    for (const write of writes) write.mockRestore();
+    query.mockRestore();
+    snapshotJson.mockRestore();
+    snapshot.mockRestore();
     journal.close();
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -198,6 +248,84 @@ test("index backfills legacy rows and stays correct for old-host writes and muta
     expect(journal.snapshot().deployments).toContainEqual(updated);
   } finally { legacy.close(); journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("stable Viewer proxy answers while a large deployment index migration runs", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-list-migration-proxy-"));
+  const filename = path.join(directory, "journal.sqlite");
+  const journal = new RuntimeJournal(filename);
+  const db = (journal as unknown as { db: Database }).db;
+  seed(journal, 0);
+  db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment',?,1,?,1,1)")
+    .run("deployment-z", JSON.stringify(deployment("deployment-z", "2026-10-11T04:58:01.000Z")));
+  db.exec("DROP INDEX deployment_list_started");
+  db.exec("CREATE INDEX deployment_list_started ON entities(CAST(round(unixepoch(json_extract(state_json, '$.createdAt'), 'subsec') * 1000) AS INTEGER) DESC, id DESC) WHERE kind='deployment'");
+  const large = "synthetic journal payload ".repeat(380_000);
+  const insert = db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('session',?,1,?,2,2)");
+  for (let index = 0; index < 32; index++) insert.run(`large-${index}`, JSON.stringify({ data: large }));
+  expect(fs.statSync(filename).size).toBeGreaterThan(250 * 1024 * 1024);
+  journal.close();
+
+  const upstream = http.createServer((_request, response) => { response.writeHead(200); response.end("viewer-ready"); });
+  upstream.listen(0, "127.0.0.1");
+  await new Promise<void>(resolve => upstream.once("listening", resolve));
+  const upstreamAddress = upstream.address();
+  if (!upstreamAddress || typeof upstreamAddress === "string") throw new Error("fixture Viewer did not bind a TCP port");
+  const targetFile = path.join(directory, "viewer-release.json");
+  fs.writeFileSync(targetFile, JSON.stringify({ endpoint: `http://127.0.0.1:${upstreamAddress.port}`, image: "fixture", container: "fixture", revision: "fixture" }));
+  const proxy = serveViewerDeploymentProxy(targetFile, 0);
+  await new Promise<void>(resolve => proxy.once("listening", resolve));
+  const proxyAddress = proxy.address();
+  if (!proxyAddress || typeof proxyAddress === "string") throw new Error("stable proxy did not bind a TCP port");
+  let migrationSettled = false;
+  const opening = RuntimeJournal.open(filename).then(opened => { migrationSettled = true; return opened; });
+  try {
+    const response = await fetch(`http://127.0.0.1:${proxyAddress.port}/`);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("viewer-ready");
+    expect(migrationSettled).toBe(false);
+    const migrated = await opening;
+    expect(migrated.listViewerDeployments({ limit: 1 }).deployments[0]?.deploymentId).toBe("deployment-z");
+    migrated.close();
+  } finally {
+    if (!migrationSettled) await opening.then(journal => journal.close(), () => undefined);
+    proxy.close();
+    upstream.close();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+}, 120_000);
+
+test("the off-thread index migration runs from a single-file bundle like the packaged runtime host", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-list-migration-bundle-"));
+  try {
+    const filename = path.join(directory, "journal.sqlite");
+    const journal = new RuntimeJournal(filename);
+    const db = (journal as unknown as { db: Database }).db;
+    db.exec("DROP INDEX deployment_list_started");
+    db.exec("CREATE INDEX deployment_list_started ON entities(CAST(round((julianday(json_extract(state_json, '$.createdAt')) - 2440587.5) * 86400000) AS INTEGER) DESC, id DESC) WHERE kind='deployment'");
+    const insert = db.query("INSERT INTO entities(kind,id,revision,state_json,checkpoint_seq,updated_at) VALUES ('deployment',?,1,?,1,1)");
+    insert.run("deployment-z", JSON.stringify(deployment("deployment-z", "2026-10-11T04:58:01.000Z")));
+    insert.run("deployment-a", JSON.stringify(deployment("deployment-a", "2026-10-11T04:58:01.001Z")));
+    journal.close();
+
+    // Bundle the way scripts/prepack.mjs bundles the host: one output file.
+    const entry = path.join(directory, "entry.ts");
+    fs.writeFileSync(entry, `
+      import { RuntimeJournal } from ${JSON.stringify(path.join(import.meta.dir, "journal.ts"))};
+      const journal = await RuntimeJournal.open(process.argv[2]);
+      console.log(JSON.stringify(journal.listViewerDeployments({ limit: 2 }).deployments.map(row => row.deploymentId)));
+      journal.close();
+    `);
+    const built = await Bun.build({ entrypoints: [entry], target: "bun", format: "esm", outdir: path.join(directory, "dist"), naming: "runtime-host.mjs" });
+    expect(built.success, built.logs.join("\n")).toBe(true);
+    expect(fs.readdirSync(path.join(directory, "dist"))).toEqual(["runtime-host.mjs"]);
+    const child = Bun.spawnSync([process.execPath, path.join(directory, "dist", "runtime-host.mjs"), filename], {
+      cwd: directory, env: { ...process.env, LLV_STATE_DIR: directory }, stdout: "pipe", stderr: "pipe",
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(0);
+    expect(JSON.parse(child.stdout.toString().trim())).toEqual(["deployment-a", "deployment-z"]);
+    expect(fs.existsSync(`${filename}.before-deployment-list-millis.sqlite`)).toBe(true);
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+}, 60_000);
 
 test("the started-at expression equals the subsec form it replaced, without needing SQLite 3.42", () => {
   // The previous expression, kept here as the reference. Bun's own SQLite runs both.

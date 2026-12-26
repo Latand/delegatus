@@ -11,6 +11,7 @@ import { recordedRootHeld } from "@/lib/recordedChecks/store";
 import { AttemptTempBudgetDeferred, attemptTempFailureDetail } from "./attemptTempDiagnostics";
 import { attemptPathWatches, type AttemptMutationWatch } from "./attemptMutationFence";
 import { AttemptProtectionInventory } from "./attemptProtectionInventory";
+import { SWEEP_RECYCLE_RSS_BYTES } from "@/lib/maintenance/limits";
 import type { AttemptAllocationSample } from "./attemptTempAllocationWorker";
 
 const exec = promisify(execFile);
@@ -40,12 +41,50 @@ const directoryVersionHolds = (directory: RepositoryDirectoryVersion, current: f
   !!current?.isDirectory() && !current.isSymbolicLink()
   && `${current.dev}:${current.ino}` === directory.identity
   && (directory.mount || current.mtimeMs === directory.mtimeMs && current.ctimeMs === directory.ctimeMs);
+type CheckoutDirectoryRead = { version: RepositoryDirectoryVersion; birthtimeMs: number; children: string[]; links: string[] };
+/** A large synchronous replay can allocate several generations of stat
+ * objects before the runtime collects them. Let the dedicated Bun helper
+ * recycle that storage between batches, before its RSS checkpoint yields. */
+export function checkoutMemoryCheckpoint(count: number) {
+  if (count > 0 && count % 65536 === 0 && typeof Bun !== "undefined" && process.memoryUsage.rss() >= SWEEP_RECYCLE_RSS_BYTES)
+    Bun.gc(true);
+}
+
+/** A checkpoint stores directory listings, including the edges that let the
+ * reader reconstruct the walk. Every reused listing is checked against disk. */
+export type CheckoutLinkProgress = {
+  loadCheckoutLinks(repository: string, now: number): Map<string, CheckoutDirectoryRead>;
+  saveCheckoutLinks(repository: string, now: number, reads: ReadonlyMap<string, CheckoutDirectoryRead>): void;
+};
 type RepositoryLinkSnapshot = { lexicalTargets: string[]; directories: RepositoryDirectoryVersion[] };
 type RepositoryLinkRead = { at: number; targets: Promise<string[]>; directories?: RepositoryDirectoryVersion[]; physicalTargets?: string[]; validatedAt?: number };
 type RepositoryDiscovery = { repository: string | null; signature: string };
 /** Completed checkout reads that outlive one tick, keyed by checkout. Each is
  * used again only while every directory it lists still validates. */
-export type RetainedCheckoutReads = Map<string, { at: number; lexicalTargets: string[]; directories: RepositoryDirectoryVersion[] }>;
+export type RetainedCheckoutReads = Map<string, RepositoryLinkSnapshot & { at: number; weight: number }>;
+export const RETAINED_CHECKOUT_BYTES_LIMIT = 16 * 1024 ** 2;
+
+function retainCheckoutRead(retained: RetainedCheckoutReads, repository: string, snapshot: RepositoryLinkSnapshot, at: number) {
+  // Charge strings and per-row object/array overhead against one worker-wide
+  // cache budget. Each checkout's active retirement proof stays independent.
+  let weight = repository.length * 2 + 128;
+  for (const directory of snapshot.directories) weight += (directory.path.length + directory.identity.length) * 2 + 128;
+  for (const target of snapshot.lexicalTargets) weight += target.length * 2 + 32;
+  if (weight > RETAINED_CHECKOUT_BYTES_LIMIT) return;
+  retained.delete(repository);
+  // The byte budget is the cache bound. A separate entry count caused sorted
+  // inventories of small checkouts to rotate forever at the count boundary.
+  let total = 0;
+  for (const row of retained.values()) total += row.weight;
+  while (total + weight > RETAINED_CHECKOUT_BYTES_LIMIT && retained.size) {
+    const oldest = retained.keys().next().value;
+    if (oldest === undefined) break;
+    total -= retained.get(oldest)!.weight;
+    retained.delete(oldest);
+  }
+  if (total + weight > RETAINED_CHECKOUT_BYTES_LIMIT) return;
+  retained.set(repository, { ...snapshot, at, weight });
+}
 /** A retained read older than this is repeated in full. */
 export const RETAINED_CHECKOUT_READ_MAX_AGE_MS = 10 * 60_000;
 const sameStrings = (left: readonly string[], right: readonly string[]) =>
@@ -116,11 +155,15 @@ function resolveObservedPhysicalPaths(candidate: string): string[] {
   return followLinkChain(target);
 }
 /** A link target under its lexical name and under each physical one. */
-const observedTargets = (targets: readonly string[]) =>
-  targets.flatMap(target => {
+const observedTargets = (targets: readonly string[]) => {
+  const observed = new Set<string>();
+  for (const target of targets) {
     checkAttemptTempDeadline();
-    return [path.resolve(target), ...resolveObservedPhysicalPaths(target)];
-  });
+    observed.add(path.resolve(target));
+    for (const physical of resolveObservedPhysicalPaths(target)) observed.add(physical);
+  }
+  return [...observed];
+};
 
 /** A relative link target, joined to the link's directory without collapsing
  * `..` across a component that may itself be a link. Leading `..` inside the
@@ -164,13 +207,25 @@ const TOLERATED_DIRECTORY_READS = 3;
  * that changes while it is read is read again a bounded number of times and
  * then its newest listing stands, so one hot directory (a build output, an
  * atomic-rename writer) cannot void the walk of its whole checkout. */
-async function repositoryLinks(directory: string, timeout?: number, tolerateChange = false): Promise<{ links: string[]; directories: RepositoryDirectoryVersion[] }> {
+async function repositoryLinks(directory: string, timeout?: number, tolerateChange = false,
+  progress?: CheckoutLinkProgress, now = Date.now()): Promise<{ links: string[]; directories: RepositoryDirectoryVersion[] }> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
   // An unreadable checkout, including an absent one, proves nothing about
   // its links. Let the failed read retain this root until a later sweep.
   const rootStat = fs.lstatSync(directory);
   const rootDevice = rootStat.dev;
+  const saved = progress?.loadCheckoutLinks(directory, now);
+  let checkpointChanged = false;
   const links: string[] = [], directories: RepositoryDirectoryVersion[] = [];
+  const record = (version: RepositoryDirectoryVersion, birthtimeMs: number, children: string[], found: string[]) => {
+    directories.push(version);
+    for (const link of found) links.push(link);
+    if (saved) {
+      saved.set(version.path, { version, birthtimeMs, children, links: found });
+      checkpointChanged = true;
+    }
+    return children;
+  };
   const checkBudget = () => {
     checkAttemptTempDeadline();
     if (attemptTempRemaining(deadline - performance.now()) <= 0) throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
@@ -195,12 +250,9 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
   };
   const visitDirectory = async (current: string): Promise<string[]> => {
     let before = fs.lstatSync(current);
-    const skipMount = () => {
-      if (before.dev === rootDevice) return false;
-      directories.push({ path: current, identity: `${before.dev}:${before.ino}`, mtimeMs: before.mtimeMs, ctimeMs: before.ctimeMs, mount: true });
-      return true;
-    };
-    if (skipMount()) return [];
+    const versionOf = (observed: fs.Stats, mount?: true): RepositoryDirectoryVersion =>
+      ({ path: current, identity: `${observed.dev}:${observed.ino}`, mtimeMs: observed.mtimeMs, ctimeMs: observed.ctimeMs, ...(mount ? { mount } : {}) });
+    if (before.dev !== rootDevice) return record(versionOf(before, true), before.birthtimeMs, [], []);
     // The kernel stamps a directory from a coarse clock, and some file systems
     // store whole seconds. An entry made in the same granule as the
     // directory's previous change leaves its timestamps as they were, so a
@@ -212,9 +264,9 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
       // A directory written faster than the granule never leaves it.
       if (tolerateChange && waits++ >= TOLERATED_DIRECTORY_READS) break;
       checkBudget();
-      await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(attemptTempRemaining(), Math.max(wait, TIMESTAMP_GRANULE_MS)))));
+      await new Promise(resolve => setTimeout(resolve, Math.max(1, Math.min(attemptTempRemaining(deadline - performance.now()), Math.max(wait, TIMESTAMP_GRANULE_MS)))));
       before = fs.lstatSync(current);
-      if (skipMount()) return [];
+      if (before.dev !== rootDevice) return record(versionOf(before, true), before.birthtimeMs, [], []);
     }
     let entries = await readEntries(current);
     checkBudget();
@@ -235,16 +287,15 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
       after = fs.lstatSync(current, { throwIfNoEntry: false });
     }
     if (!after?.isDirectory() || after.isSymbolicLink()) return [];
-    directories.push({ path: current, identity: `${after.dev}:${after.ino}`, mtimeMs: after.mtimeMs, ctimeMs: after.ctimeMs });
     // The budget is read once per directory (above), not once per entry: a
     // dependency tree holds millions of plain files, and reading the clock for
     // each of them made a walk thirty times slower than the listing it performs.
-    const subdirectories: string[] = [];
+    const subdirectories: string[] = [], found: string[] = [];
     for (const entry of entries) {
-      if (entry.isSymbolicLink()) links.push(path.join(current, entry.name));
+      if (entry.isSymbolicLink()) found.push(path.join(current, entry.name));
       else if (entry.isDirectory() && entry.name !== ".git") subdirectories.push(path.join(current, entry.name));
     }
-    return subdirectories;
+    return record(versionOf(after), after.birthtimeMs, subdirectories, found);
   };
   // Directory reads overlap on the thread pool; a large checkout is one walk
   // of a hundred thousand directories. The first failure stops new reads, and
@@ -252,44 +303,83 @@ async function repositoryLinks(directory: string, timeout?: number, tolerateChan
   // the result after it is returned.
   const walk = () => new Promise<void>((resolve, reject) => {
     const pending = [directory];
-    let running = 0, failed = false, failure: unknown;
+    let running = 0, failed = false, failure: unknown, visited = 0;
     const pump = () => {
       while (!failed && running < REPOSITORY_WALK_CONCURRENCY && pending.length) {
+        const current = pending.pop()!;
+        // A validated directory listing has no asynchronous work. Replaying
+        // hundreds of thousands through a promise chain per directory can
+        // exhaust the worker before it reaches the first new listing.
+        checkoutMemoryCheckpoint(++visited);
+        const cached = saved?.get(current);
+        if (cached && !cached.version.mount) {
+          try {
+            checkBudget();
+            const stat = fs.lstatSync(current);
+            if (stat.dev === rootDevice && cached.birthtimeMs === stat.birthtimeMs && directoryVersionHolds(cached.version, stat)) {
+              directories.push(cached.version);
+              for (const link of cached.links) links.push(link);
+              for (const child of cached.children) pending.push(child);
+              continue;
+            }
+          } catch (error) { failed = true; failure = error; break; }
+        }
         running++;
-        visit(pending.pop()!).then(children => { pending.push(...children); }, error => { if (!failed) { failed = true; failure = error; } })
+        Promise.resolve().then(() => { checkBudget(); return visit(current); })
+          .then(children => { for (const child of children) pending.push(child); }, error => { if (!failed) { failed = true; failure = error; } })
           .finally(() => { running--; pump(); });
       }
       if (running === 0) { if (failed) reject(failure); else resolve(); }
     };
     pump();
   });
-  try { await walk(); }
-  catch (error) {
+  try {
+    await walk();
+    // Stale branches are useful during a partial read, but a completed walk
+    // has proved which ones are still reachable.
+    if (saved && saved.size !== directories.length) {
+      const visited = new Set(directories.map(version => version.path));
+      for (const file of saved.keys()) {
+        if (!visited.has(file)) { saved.delete(file); checkpointChanged = true; }
+      }
+    }
+  } catch (error) {
     if (error instanceof AttemptTempBudgetDeferred) throw error;
     // A checkout removed during the walk keeps its code, so a caller can tell
     // it from an unreadable one.
     throw Object.assign(new Error(attemptTempFailureDetail(error), { cause: error }),
-      vanished(error) ? { code: (error as NodeJS.ErrnoException).code } : {});
+      { code: (error as NodeJS.ErrnoException).code });
+  } finally {
+    if (checkpointChanged && saved) progress?.saveCheckoutLinks(directory, now, saved);
   }
   return { links, directories };
 }
 
 /** Each link's target as written, including dangling links. */
-async function repositoryLinkTargets(repository: string, timeout?: number, tolerateChange = false): Promise<RepositoryLinkSnapshot> {
+async function repositoryLinkTargets(repository: string, timeout?: number, tolerateChange = false,
+  progress?: CheckoutLinkProgress, now?: number): Promise<RepositoryLinkSnapshot> {
   const deadline = performance.now() + attemptTempRemaining(timeout ?? 15_000);
-  const inventory = await repositoryLinks(repository, timeout, tolerateChange), lexicalTargets: string[] = [];
+  const inventory = await repositoryLinks(repository, timeout, tolerateChange, progress, now), lexicalTargets: string[] = [];
+  // Repeated dependency links commonly point at one shared cache target. Their
+  // proof is identical, so each target is kept once.
+  const uniqueTargets = new Set<string>();
   for (const link of inventory.links) {
     checkAttemptTempDeadline();
     let target: string;
     try { target = uncollapsedLinkTarget(repository, link, fs.readlinkSync(link)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") continue; throw error; }
-    lexicalTargets.push(target);
+    if (!uniqueTargets.has(target)) {
+      uniqueTargets.add(target);
+      lexicalTargets.push(target);
+    }
   }
   // A nested directory can change after its own readdir/lstat pair while the
   // remainder of this checkout is still being traversed. Revalidate the full
   // inventory at the authority boundary so that such a late link cannot turn
   // an earlier negative into deletion permission.
+  let verified = 0;
   for (const directory of tolerateChange ? [] : inventory.directories) {
+    checkoutMemoryCheckpoint(++verified);
     if (attemptTempRemaining(deadline - performance.now()) <= 0)
       throw new AttemptTempBudgetDeferred("checkout link inventory exceeded its time budget");
     const current = fs.lstatSync(directory.path, { throwIfNoEntry: false });
@@ -327,7 +417,7 @@ export class RepositoryLinkInventory {
   private readonly deadline: number;
   readonly walks: string[] = [];
   private readonly freshMs: number;
-  constructor(private readonly options: { now?: () => number; budgetMs?: number; freshMs?: number; retained?: RetainedCheckoutReads; validationReuseMs?: number; walkMs?: number; trustFreshReads?: boolean } = {}) {
+  constructor(private readonly options: { now?: () => number; budgetMs?: number; freshMs?: number; retained?: RetainedCheckoutReads; validationReuseMs?: number; walkMs?: number; trustFreshReads?: boolean; progress?: CheckoutLinkProgress } = {}) {
     this.deadline = this.now() + attemptTempRemaining(options.budgetMs ?? 30_000);
     this.freshMs = options.freshMs ?? (options.retained ? RETAINED_CHECKOUT_READ_MAX_AGE_MS : 10_000);
     // A checkout that stopped being a consumer is never asked for again.
@@ -348,7 +438,8 @@ export class RepositoryLinkInventory {
   }
   private now() { return (this.options.now ?? Date.now)(); }
   private directoriesUnchanged(directories: readonly RepositoryDirectoryVersion[]) {
-    return directories.every(directory => {
+    return directories.every((directory, index) => {
+      checkoutMemoryCheckpoint(index);
       checkAttemptTempDeadline();
       return directoryVersionHolds(directory, fs.lstatSync(directory.path, { throwIfNoEntry: false }));
     });
@@ -372,8 +463,17 @@ export class RepositoryLinkInventory {
     return !!read && this.readUnchanged(read, true);
   }
   /** Last synchronous fence for every checkout observed during this sweep. */
-  unchangedAll() {
+  unchangedAll(scan?: ProcessScan) {
     checkAttemptTempDeadline();
+    if (scan) {
+      // A new working directory may name a checkout the async walk never read.
+      // Refresh holders so an exited process cannot excuse a change under a new one.
+      for (const [cwd, pids] of processWorkingDirectories(scan).holders) {
+        if (procCwd(cwd)) continue;
+        if (!this.repositoriesOf.has(cwd) && !allExited(pids)) return false;
+        this.holders.set(cwd, pids);
+      }
+    }
     for (const [repository, read] of this.reads) {
       if (this.released(repository)) continue;
       if (!this.readUnchanged(read, false) || !read.physicalTargets) return false;
@@ -507,7 +607,8 @@ export class RepositoryLinkInventory {
     this.options.retained?.delete(repository);
     const remaining = attemptTempRemaining(this.deadline - now);
     if (remaining <= 0) return Promise.reject(new AttemptTempBudgetDeferred());
-    const snapshot = repositoryLinkTargets(repository, Math.min(this.options.walkMs ?? 15_000, remaining), this.options.trustFreshReads);
+    const snapshot = repositoryLinkTargets(repository, Math.min(this.options.walkMs ?? 15_000, remaining), this.options.trustFreshReads,
+      this.options.trustFreshReads ? undefined : this.options.progress, now);
     const targets = snapshot.then(result => result.lexicalTargets);
     const observed: Promise<string[]> = targets.catch(error => {
       // A refused read is not a cache entry. The next root can observe a
@@ -523,7 +624,7 @@ export class RepositoryLinkInventory {
         read.directories = result.directories;
         this.lexicalTargets.set(read, result.lexicalTargets);
         read.at = this.now();
-        this.options.retained?.set(repository, { at: read.at, lexicalTargets: result.lexicalTargets, directories: result.directories });
+        if (this.options.retained) retainCheckoutRead(this.options.retained, repository, result, read.at);
       }
     }, () => undefined);
     this.walks.push(repository);
@@ -558,11 +659,66 @@ function linkChain(scan: ProcessScan, file: string): string[] {
   return chain;
 }
 
+/** Recognise only a user manager and the specific service processes which
+ * disable procfs inspection. A process name alone never clears the scan.
+ * All readable references remain in the final path and descriptor guards. */
+function managedServiceProcess(proc: ProcessScan["processes"][number], procRoot: string): boolean {
+  const uid = process.getuid?.();
+  if (uid === undefined || proc.stamped || !proc.uninspectable || !Number.isSafeInteger(proc.pid)) return false;
+  const unit = "0::/user.slice/user-" + uid + ".slice/user@" + uid + ".service/";
+  const observe = (pid: number) => {
+    if (!Number.isSafeInteger(pid) || pid <= 1) return null;
+    const dir = path.join(procRoot, String(pid));
+    const read = (file: string) => fs.readFileSync(path.join(dir, file), "utf8");
+    const stat = () => {
+      const line = read("stat");
+      const fields = line.slice(line.lastIndexOf(")") + 1).trim().split(/\s+/);
+      if (!line.startsWith(pid + " (") || !/^[RSDI]$/.test(fields[0]!) || !/^[1-9]\d*$/.test(fields[19]!)) return "";
+      return [fields[1], fields[3], fields[19]].join(" ");
+    };
+    const before = stat();
+    if (!before || fs.statSync(dir).uid !== uid) return null;
+    const group = read("cgroup").trim(), name = read("comm").trim(), args = read("cmdline");
+    if (stat() !== before || read("cgroup").trim() !== group) return null;
+    const [parent, session, start] = before.split(" ").map(Number);
+    if (!parent || !session || !start) return null;
+    return { pid, name, args, group, parent, session, start };
+  };
+  type Row = NonNullable<ReturnType<typeof observe>>;
+  const manager = (row: Row | null, child: Row) => !!row && row.name === "systemd" && row.parent === 1
+    && row.session === row.pid && row.start <= child.start && row.group === unit + "init.scope"
+    && /^\/(?:usr\/)?lib\/systemd\/systemd\0--user\0$/.test(row.args);
+  try {
+    const row = observe(proc.pid);
+    if (!row || row.name !== proc.uninspectable) return false;
+    if (row.name === "systemd") return manager(row, row);
+    if (row.name === "(sd-pam)") return row.session === row.parent && row.group === unit + "init.scope"
+      && row.args === "(sd-pam)\0" && manager(observe(row.parent), row);
+    const leader = row.session === row.pid ? row : observe(row.parent);
+    if (!leader || leader.pid !== row.session || leader.session !== leader.pid || leader.start > row.start
+      || leader.group !== row.group || !manager(observe(leader.parent), leader)) return false;
+    if (row.group === unit + "app.slice/gpg-agent.service" && leader.name === "gpg-agent"
+      && leader.args === "/usr/bin/gpg-agent\0--supervised\0")
+      return row === leader || row.name === "scdaemon" && row.args === "scdaemon\0--multi-server\0";
+    return row.group === unit + "app.slice/gcr-ssh-agent.service" && leader.name === "gcr-ssh-agent"
+      && /^\/(?:usr\/)?lib(?:exec)?\/gcr-ssh-agent\0/.test(leader.args)
+      && row.name === "ssh-agent" && ["ssh", ".ssh"].some(name =>
+        row.args === "/usr/bin/ssh-agent\0-D\0-a\0/run/user/" + uid + "/gcr/" + name + "\0");
+  } catch { return false; }
+}
+
+/** Any other unreadable process may hold the root through a cwd or file. */
+export function attemptProcessScanComplete(scan: ProcessScan, procRoot = "/proc"): boolean {
+  return !scan.unverified && scan.processes.every(proc => proc.uninspectable === undefined || managedServiceProcess(proc, procRoot));
+}
+
 /** Idle processes can still depend on a symlink in their checkout. Resolve
  * links without descending through them, including currently dangling links.
  * Every checkout that holds a live process is read; there is no count at
  * which the check gives up and holds everything. */
 export function attemptProcessReferencesClear(original: string, current: string, scan: ProcessScan): boolean {
+  // An inventory that could not read every process proves no root free.
+  if (scan.unverified) return false;
   const roots = attemptRoots(original, current);
   const held = referencesRoot(roots);
   const referenced = (file: string, strict = false) => {
@@ -585,15 +741,15 @@ export function attemptProcessReferencesClear(original: string, current: string,
       if (roots.some(root => value.includes(root))) return true;
       // A cmdline token can be a whole path (including spaces), a flag value
       // or a shell command containing quoted/embedded absolute inputs. Keep
-      // components in kernel order when expanding relative paths from cwd,
-      // which scanProcesses records first in paths.
+      // components in kernel order when expanding relative paths from the
+      // cwd the scan recorded.
       const assignment = /^--?[^=\s]+=([\s\S]*)$/.exec(value)?.[1];
       const candidates = [value, ...(assignment === undefined ? [] : [assignment]),
         ...[...value.matchAll(/["'](\/[^"']+)["']|\/(?:[^\s\x00'"`=;|&<>])+/g)].map(match => match[1] ?? match[0])];
       return candidates.some(candidate => {
         if (path.isAbsolute(candidate)) return processPathWithinLimits(candidate) && referenced(candidate);
         // A process that refuses inspection has no working directory to read.
-        const cwd = process.uninspectable === undefined ? process.paths[0] : undefined;
+        const cwd = process.uninspectable === undefined ? process.cwd : undefined;
         return !!cwd && candidate.length > 0 && !candidate.startsWith("-")
           && (!/\s/.test(candidate) || candidate === assignment)
           && processPathWithinLimits(cwd + path.sep + candidate)
@@ -602,13 +758,17 @@ export function attemptProcessReferencesClear(original: string, current: string,
     }));
 }
 /** The working directory of every live process in the scan, and the processes
- * holding each, which tell whether a directory's holders have all exited. */
+ * holding each, which tell whether a directory's holders have all exited.
+ * Only the cwd the scan recorded counts. A row without one names no cwd: the
+ * disk cleaner adds rows from the release observer that carry only the paths
+ * under its root, so the first of their paths can be an open log or database,
+ * and reading that as a cwd refused every root of the pass. */
 function processWorkingDirectories(scan: ProcessScan) {
   const cwds: string[] = [];
   const holders = new Map<string, (number | null)[]>();
   for (const process of scan.processes) {
     checkAttemptTempDeadline();
-    const cwd = process.uninspectable === undefined ? process.paths[0] : undefined;
+    const cwd = process.uninspectable === undefined ? process.cwd : undefined;
     if (!cwd?.startsWith(path.sep)) continue;
     cwds.push(cwd);
     holders.set(cwd, [...holders.get(cwd) ?? [], process.namespace ? process.pid : null]);
@@ -647,18 +807,21 @@ export async function attemptReferencesClear(original: string, current: string, 
   return hold === null;
 }
 
+export function attemptUnixSocketReferenced(original: string, current: string): boolean {
+  if (process.platform !== "linux") return false;
+  const held = referencesRoot(attemptRoots(original, current));
+  for (const line of fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)) {
+    const socket = line.trim().split(/\s+/).slice(7).join(" ");
+    if (socket.startsWith(path.sep) && (held(socket) || held(resolvePhysicalPath(socket)))) return true;
+  }
+  return false;
+}
+
 async function attemptReferenceHold(original: string, current: string, scan: ProcessScan,
   containers?: (roots: readonly string[]) => Promise<boolean>,
   inventory = new RepositoryLinkInventory()) {
-  const roots = attemptRoots(original, current);
-  const referenced = (file: string) => [file, resolvePhysicalPath(file)].some(referencesRoot(roots));
   if (!attemptProcessReferencesClear(original, current, scan)) return "process_reference";
-  if (process.platform === "linux") {
-    for (const line of fs.readFileSync("/proc/net/unix", "utf8").split("\n").slice(1)) {
-      const socket = line.trim().split(/\s+/).slice(7).join(" ");
-      if (socket.startsWith(path.sep) && referenced(socket)) return "unix_socket_reference";
-    }
-  }
+  if (attemptUnixSocketReferenced(original, current)) return "unix_socket_reference";
   const repositories = new Set<string>();
   const consumers = new Map<string, Set<string>>();
   const { cwds: processCwds, holders } = processWorkingDirectories(scan);

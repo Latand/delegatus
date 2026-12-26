@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createDependencyScratch } from "./dependencyScratch";
 import { preparePrivateDependencies, type PrivateInstallEffect, type PrivateInstallIntent, type PrivateInstallReceipt } from "./provisionPrivateDependencies";
 import { stageWorktreeDependencyCopy } from "./worktreeDependencies";
 
@@ -138,20 +139,51 @@ test("a staged install marker reconciles after restart without dispatching a sec
   } finally { await fs.rm(root, { recursive: true, force: true }); }
 });
 
-test("a completed staged scratch receipt publishes after restart without another install", async () => {
+test.skipIf(process.platform !== "linux" && process.platform !== "darwin").each(
+  ["legacy", "legacy with foreign files", "legacy replaced during admission", "leased"] as const,
+)("a completed %s staged scratch receipt publishes after restart without another install", async kind => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "private-scratch-recovery-"));
+  let live: Awaited<ReturnType<typeof createDependencyScratch>> | undefined;
   try {
     const source = path.join(root, "source"), checkout = path.join(root, "checkout"), claim = "scratch-recovery-claim";
     const scratch = path.join(checkout, `.delegatus-dependencies-${claim}`), staged = path.join(scratch, "node_modules");
+    const detached = path.join(root, "detached"), cache = path.join(root, "shared-cache");
     await fs.mkdir(source);
+    await fs.mkdir(checkout);
+    if (kind === "leased") {
+      const modulePath = path.resolve("src/lib/pipelines/dependencyScratch.ts");
+      const exited = Bun.spawn([process.execPath, "-e", `import {createDependencyScratch} from ${JSON.stringify(modulePath)};
+        await createDependencyScratch(process.cwd(), ${JSON.stringify(claim)});`],
+        { cwd: checkout, stdout: "ignore", stderr: "pipe" });
+      expect(await exited.exited, await new Response(exited.stderr).text()).toBe(0);
+    } else {
+      live = await createDependencyScratch(checkout, "live-install");
+    }
     await fs.mkdir(staged, { recursive: true });
-    const manifest = Buffer.from('{"name":"fixture-tools"}\n'), lock = Buffer.from('{"lockfileVersion":1}\n');
-    await fs.writeFile(path.join(checkout, "package.json"), manifest);
-    await fs.writeFile(path.join(checkout, "bun.lock"), lock);
-    await fs.writeFile(path.join(staged, "package.json"), "installed\n");
+    const installFiles = [
+      ["package.json", '{"name":"fixture-tools"}\n'],
+      ["bun.lock", '{"lockfileVersion":1}\n'],
+      ["bun.lockb", "fixture binary lockfile bytes"],
+      [".npmrc", "# fixture npm config\n"],
+      ["bunfig.toml", "[install]\n"],
+    ] as const;
     const digest = createHash("sha256");
-    digest.update(JSON.stringify(["package.json", manifest.length])).update(manifest);
-    digest.update(JSON.stringify(["bun.lock", lock.length])).update(lock);
+    for (const [name, content] of installFiles) {
+      const bytes = Buffer.from(content);
+      await fs.writeFile(path.join(checkout, name), bytes);
+      await fs.writeFile(path.join(scratch, name), bytes);
+      if (live) await fs.writeFile(path.join(live.scratch, name), bytes);
+      digest.update(JSON.stringify([name, bytes.length])).update(bytes);
+    }
+    if (kind === "legacy with foreign files") {
+      await fs.mkdir(cache);
+      await fs.writeFile(path.join(cache, "keep"), "cached dependency");
+      await fs.unlink(path.join(scratch, "bunfig.toml"));
+      await fs.symlink(cache, path.join(scratch, "bunfig.toml"), "dir");
+      await fs.writeFile(path.join(scratch, ".npmrc"), "# changed npm config\n");
+      await fs.writeFile(path.join(scratch, "keep"), "unclaimed");
+    }
+    await fs.writeFile(path.join(staged, "package.json"), "installed\n");
     const inputs = digest.digest("hex");
     const info = await fs.stat(staged, { bigint: true });
     const nonce = "staged-scratch-nonce";
@@ -162,8 +194,16 @@ test("a completed staged scratch receipt publishes after restart without another
       device: prior.device, inode: prior.inode, mode: "staged", nonceDigest }));
     const effects: PrivateInstallEffect[] = [], receipts: PrivateInstallReceipt[] = [];
     expect(await preparePrivateDependencies(source, checkout, "successor-claim", undefined, prior, 5_000, {
-      async observeLegacy() { return { kind: "clear", observedAt: Date.now() }; },
-      async beforeEffect(effect) { effects.push(effect); },
+      now: () => 1_000,
+      async observeLegacy() { return { kind: "clear", observedAt: 1_000 }; },
+      async beforeEffect(effect) {
+        effects.push(effect);
+        if (kind === "legacy replaced during admission" && effect === "private-cleanup") {
+          await fs.rename(scratch, detached);
+          await fs.mkdir(scratch);
+          for (const [name, content] of installFiles) await fs.writeFile(path.join(scratch, name), content);
+        }
+      },
       async uncertain(observation) { throw new Error(JSON.stringify(observation)); },
       async receipt(value) { receipts.push(value); },
       async intent() { throw new Error("scratch recovery must not dispatch a fresh installer"); },
@@ -171,7 +211,27 @@ test("a completed staged scratch receipt publishes after restart without another
     expect(effects).toEqual(["private-publish", "private-cleanup"]);
     expect(receipts).toEqual([{ claim, inputs, device: prior.device, inode: prior.inode, mode: "staged" }]);
     expect(await fs.readFile(path.join(checkout, "node_modules", "package.json"), "utf8")).toBe("installed\n");
-  } finally { await fs.rm(root, { recursive: true, force: true }); }
+    if (kind === "legacy with foreign files") {
+      expect((await fs.readdir(scratch)).sort()).toEqual([".npmrc", "bunfig.toml", "keep"]);
+      expect(await fs.readFile(path.join(scratch, ".npmrc"), "utf8")).toBe("# changed npm config\n");
+      expect(await fs.readlink(path.join(scratch, "bunfig.toml"))).toBe(cache);
+      expect(await fs.readFile(path.join(cache, "keep"), "utf8")).toBe("cached dependency");
+      expect(await fs.readFile(path.join(scratch, "keep"), "utf8")).toBe("unclaimed");
+    } else if (kind === "legacy replaced during admission") {
+      for (const [name, content] of installFiles) {
+        expect(await fs.readFile(path.join(scratch, name), "utf8")).toBe(content);
+        expect(await fs.readFile(path.join(detached, name), "utf8")).toBe(content);
+      }
+    } else {
+      expect(await fs.readdir(checkout)).not.toContain(path.basename(scratch));
+    }
+    if (live) {
+      expect((await fs.stat(live.scratch, { bigint: true })).ino).toBe(live.owns.ino);
+      for (const [name, content] of installFiles) expect(await fs.readFile(path.join(live.scratch, name), "utf8")).toBe(content);
+    }
+  } finally {
+    try { await live?.dispose(); } finally { await fs.rm(root, { recursive: true, force: true }); }
+  }
 });
 
 const native = process.platform === "linux" || process.platform === "darwin" ? test : test.skip;

@@ -23,6 +23,7 @@ import type { BoardTask } from "@/lib/tasks/types";
 import type { Activity } from "@/lib/types";
 import type { Workflow } from "@/lib/workflows/types";
 import type { RuntimePendingReconfigure, RuntimeSettingsCapability, RuntimeVoiceTranscriptSegment, ViewerDeploymentStatus } from "@/lib/runtime/contracts";
+import { LIVE_CONTEXT_NOT_ACKNOWLEDGED, LIVE_CONTEXT_PLACEMENT_UNAVAILABLE, MODEL_CHANGE_CONTEXT_UNAVAILABLE } from "@/lib/runtime/injectionReasons";
 import type { RuntimeImageCapability } from "@/lib/runtime/structuredContent";
 import {
   appendRuntimeLiveTurnDelta,
@@ -654,7 +655,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
          render the reply the moment tokens arrive, without waiting for the
          transcript flush + tail poll. Bounded so a runaway turn cannot grow
          the store without limit. */
-      const p = env.payload as { conversationId?: string; turnId?: string; text?: string };
+      const p = env.payload as { conversationId?: string; turnId?: string; text?: string; partKey?: string };
       const fragment = typeof p.text === "string" ? p.text : "";
       if (!fragment) break;
       updateSession(p.conversationId ?? env.scope.id, revision, (s) => {
@@ -666,6 +667,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
             turnId,
             fragment,
             env.occurredAt ?? env.recordedAt ?? null,
+            typeof p.partKey === "string" && p.partKey ? p.partKey : null,
           ),
         };
       });
@@ -695,7 +697,7 @@ function reduceKnown(store: RuntimeStore, env: RuntimeEnvelope, revision: number
             turnId,
             p.item,
             phase,
-            // Ordering evidence for the tail fence; LiveTurnRows does not
+            // Ordering evidence for the tail fence; the live rows do not
             // display this transport timing as tool duration.
             env.occurredAt ?? env.recordedAt ?? null,
           ),
@@ -897,6 +899,11 @@ function baseSession(id: string, p: Partial<RuntimeSession>): RuntimeSession {
   };
 }
 
+/** The turn's own end was seen and no other turn has begun since, whatever a
+ * late status still says. */
+export const turnSettled = (session: Pick<RuntimeSession, "activeTurnId" | "settledTurnId">): boolean =>
+  Boolean(session.settledTurnId && (!session.activeTurnId || session.activeTurnId === session.settledTurnId));
+
 /** Recovery preserves terminal evidence only within the same native session,
  * artifact and turn. A successor gets its own lifecycle evidence. */
 function retainedSettledTurnId(session: RuntimeSession, prior?: RuntimeSession): string | null {
@@ -985,11 +992,17 @@ export const RECEIPT_REASON_KEYS: Record<string, MessageKey> = {
   /* The switch's own receipt: it found the delivery record's write lock held
      and retries without blocking the Viewer. */
   "switch-writer-busy": "receipt.human.switchWriterBusy",
+  [MODEL_CHANGE_CONTEXT_UNAVAILABLE]: "receipt.human.modelChangeContextUnavailable",
+  [LIVE_CONTEXT_NOT_ACKNOWLEDGED]: "receipt.human.liveContextNotAcknowledged",
+  [LIVE_CONTEXT_PLACEMENT_UNAVAILABLE]: "receipt.human.liveContextPlacementUnavailable",
   /* #862 compact refusals. `stale-generation` is the same class of fact as a
      stale delivery key: the operator was pointing at a generation that is no
      longer the live one. */
   "stale-generation": "receipt.human.staleKey",
   "stale-turn": "receipt.human.staleKey",
+  /* An interrupt that found no running turn: the host was idle and nothing
+     was written to the engine. */
+  "no-running-turn": "receipt.human.noRunningTurn",
   "unsupported-capability": "receipt.human.unsupportedCapability",
   /* #1214: the Claude compact control typed `/compact` into the conversation
      and no compaction boundary was ever observed. An outcome, not a refusal —

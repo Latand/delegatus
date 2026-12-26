@@ -19,6 +19,18 @@ transcript and run commands through Delegatus.
 A phone-access link carries the access key; [From your phone](phone.md#phone-access)
 explains how it works and how `--new-token` replaces it.
 
+**Install** in the setup guide downloads a vendor's installer and runs it as
+your user, and only when the owner of the install presses it. The address
+comes from a list built into Delegatus (`claude.ai` and `antigravity.google`
+over HTTPS; Codex comes as the `@openai/codex` package from npm, with its
+install scripts disabled). The installer runs without administrator rights,
+with no terminal to ask a password on, for five minutes at most, and it is
+handed your home folder and network settings and none of Delegatus's own
+settings or keys. The script that ran, its SHA-256 and the installer's output
+are kept under `agent-install` in the state directory. An agent, a team
+member, a staging release and Delegatus in a container cannot start an
+install.
+
 ## What leaves your machine
 
 Delegatus sends an anonymous install ping to `https://delegatus.org/api/ping`

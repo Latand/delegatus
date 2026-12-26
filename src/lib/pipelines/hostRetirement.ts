@@ -6,8 +6,20 @@ import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE
 import { pipelineAttemptMayBeWorking } from "./attemptWorking";
 import type { Pipeline, PipelineStageAttempt, PipelineStageHostRef } from "./types";
 import { recordedHostHeld } from "@/lib/recordedChecks/store";
+import type { AgentRegistryEntry, SpawnReceipt } from "@/lib/agent/registry";
 
-type RecoveryTarget = { conversationId: string; sessionId: string; agentPath: string | null; engine: RuntimeEngine };
+type RecoveryTarget = { conversationId: string; sessionId: string; agentPath: string | null; engine: RuntimeEngine; launchId?: string };
+
+/** The launch receipt and the current host row must agree with the selected generation. */
+export function stageLaunchMatches(
+  target: RecoveryTarget, launchId: string, entry: AgentRegistryEntry | undefined, receipt: SpawnReceipt | undefined,
+): boolean {
+  return Boolean(target.agentPath && entry?.structuredHostOperationId === launchId && entry.artifactPath === target.agentPath
+    && entry.key.engine === target.engine && entry.key.sessionId === target.sessionId
+    && receipt?.launchId === launchId && receipt.transport === "structured" && receipt.state === "completed"
+    && receipt.conversationId === target.conversationId && receipt.artifactPath === target.agentPath
+    && receipt.key?.engine === target.engine && receipt.key.sessionId === target.sessionId);
+}
 
 export type PipelineRetirementReason = "stage verdict" | "terminal lane";
 
@@ -26,13 +38,24 @@ export function pipelineAttemptReleased(pipeline: Pipeline, attempt: PipelineSta
 
 type HostIdentity = Pick<PipelineStageHostRef, "conversationId" | "agentPath" | "paneId" | "launchId"> & { sessionId?: string | null };
 
-function parkedCodexRefusal(attempt: PipelineStageAttempt): boolean {
+export function parkedCodexRefusal(attempt: PipelineStageAttempt): boolean {
   const wait = attempt.providerWait;
   const recovery = attempt.providerRecoveries?.at(-1);
-  return attempt.effectiveRole.engine === "codex" && Boolean(attempt.completedAt)
-    && !attempt.report && !attempt.verdict && !wait?.stageRetry
+  return attempt.state === "needs_decision" && attempt.effectiveRole.engine === "codex" && Boolean(attempt.completedAt)
+    && !attempt.historical && !attempt.report && !attempt.verdict && !wait?.stageRetry && !wait?.retryCancelled
     && wait?.condition.kind === "other" && wait.condition.label === CODEX_CYBERSECURITY_REFUSAL
-    && recovery?.action === "park" && recovery.condition.label === CODEX_CYBERSECURITY_REFUSAL;
+    && recovery?.action === "park" && recovery.condition.kind === wait.condition.kind && recovery.condition.label === wait.condition.label
+    && Boolean(attempt.error) && recovery.summary === attempt.error;
+}
+
+/** A Codex refusal the controller is still recovering: the attempt runs, its
+ * cut is unanswered, and nothing has settled the stage. */
+export function runningCodexRefusal(attempt: PipelineStageAttempt): boolean {
+  const wait = attempt.providerWait;
+  return attempt.state === "running" && attempt.effectiveRole.engine === "codex" && !attempt.completedAt
+    && !attempt.historical && !attempt.report && !attempt.verdict && !attempt.paneId
+    && !!wait && !wait.actionAt && !wait.stageRetry && !wait.retryCancelled
+    && wait.condition.kind === "other" && wait.condition.label === CODEX_CYBERSECURITY_REFUSAL;
 }
 
 /** A repair may be reserved by a later stage and dispatched to an earlier
@@ -135,6 +158,16 @@ export function providerRecoveryAttempt(
     && retry.controlGeneration === ref.controlGeneration
     && retry.detail === pipeline.stateDetail && retry.detail === attempt.error
     && (wait.condition.kind === "usage_limit" || retry.fallback === false);
+  if (wait.condition.label === CODEX_CYBERSECURITY_REFUSAL) {
+    if (!ref.launchId || ref.launchId !== attempt.launchId || ref.launchId !== target.launchId) return null;
+    // The controller relaunches a running refusal only after this exact
+    // launch's idle host is stopped, so the running cut authorizes that stop.
+    if (pipeline.state === "running" && attempt.state === "running") {
+      return runningCodexRefusal(attempt) ? attempt : null;
+    }
+    return pipeline.state === "needs_decision" && attempt.error === pipeline.stateDetail && parkedCodexRefusal(attempt) ? attempt : null;
+  }
+  if (ref.launchId !== undefined) return null;
   return running || parked || parkedProviderError(pipeline, attempt) ? attempt : null;
 }
 
@@ -147,6 +180,11 @@ export function providerRecoveryTurnMatches(attempt: PipelineStageAttempt, evide
   // Older releases parked this exact Codex failure as a generic provider error.
   const retainedWorkspaceFailure = cut.condition.kind === "other" && cut.condition.label === "provider error"
     && condition.label === CODEX_WORKSPACE_REQUIREMENTS_FAILURE && cut.text === redactBounded(notice.text, 300);
+  // Native output closes the requested cut in record order, including output
+  // that shares the refusal timestamp or carries no timestamp.
+  if ((parkedCodexRefusal(attempt) || runningCodexRefusal(attempt)) && (condition.label !== cut.condition.label || cut.text !== redactBounded(notice.text, 300)
+    || evidence.requestedCutOpen !== true
+    || (evidence.automaticPromptAfterCut ?? evidence.prompts?.some(prompt => prompt.origin !== "external" && prompt.ts > cut.turnTs)))) return false;
   return (condition.kind === cut.condition.kind || retainedWorkspaceFailure)
     && Array.isArray(evidence.prompts)
     && !(evidence.externalPromptAfterCut ?? evidence.prompts.some(prompt => prompt.origin === "external" && prompt.ts > cut.turnTs))

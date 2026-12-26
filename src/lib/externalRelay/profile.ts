@@ -1,5 +1,5 @@
 import { ownerRequesterTrigger, requesterTrigger, type ExternalRelayRequest, type ExternalRelayRequester } from "./protocol";
-import type { PairedRelay, RelayTargetSettings } from "./store";
+import { readRelayStore, type PairedRelay, type RelayTargetSettings } from "./store";
 import type { OwnerBridgeContext } from "./ownerBridgeContext";
 import { bindRequesterEntry, canonicalRelayProject, requesterEntries, type RelayRunEntry } from "./trustedRequesters";
 import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
@@ -11,8 +11,10 @@ import { RELAY_MEMBER_ANSWERS_PER_HOUR } from "./settingsView";
  */
 export type RelayAnswerProfile = { webSearch: boolean; pageRead?: boolean; owner?: true; prototype?: string };
 
-export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null;
-  publications?: import("./ownerPublications").OwnerPublication[] | null; entry?: RelayRunEntry };
+export type OwnerInstruction = { localContext?: import("./ownerOutboundContext").OwnerOutboundContext | null; messageId: string; text: string; requestText: string | null; bridgeReport?: OwnerBridgeContext | null; publications?: import("./ownerPublications").OwnerPublication[] | null; entry?: RelayRunEntry; forward?: import("./ownerForward").OwnerForward;
+  /** Captured from operator settings for a verified owner claim. Null means no supported setting was available. */
+  serviceLanguage?: import("./protocol").RelayServiceStatus["language"];
+};
 /** Keep prompt and chain identity tied to the author of the message being answered. */
 export function effectiveRequester(request: ExternalRelayRequest): ExternalRelayRequest["input"]["requester"] {
   const requester = request.input.requester;
@@ -71,6 +73,20 @@ export function elevatedRequesterFor(relay: PairedRelay, target: RelayTargetSett
     entry, source: matched.source,
     instruction: { messageId: message.id, text: message.text, requestText: request.input.request_text, entry },
   };
+}
+
+/** Fixed handoffs have no agent turn to carry authority. Bind them directly to
+ * the current pairing, target, verified trigger, and owner-tier entry. */
+export function liveOwnerEntry(relay: PairedRelay, request: ExternalRelayRequest): string | null {
+  if (!ownerRequesterTrigger(request.input)) return null;
+  const { relays } = readRelayStore();
+  const paired = relays.find(item => item.id === relay.id && item.credential === relay.credential);
+  const target = paired?.targets.find(item => item.id === request.target_id);
+  if (!paired || !target || ownerBindingRefusal(paired, request)) return null;
+  const entry = request.delivery === "guest"
+    ? ownerHandoffFor(paired, target, request, relays)?.entry
+    : elevatedRequesterFor(paired, target, request, relays)?.entry;
+  return entry?.tier === "owner" ? entry.id : null;
 }
 export function answerProfileFor(
   _requester: ExternalRelayRequester | null | undefined,

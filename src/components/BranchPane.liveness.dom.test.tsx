@@ -1,4 +1,4 @@
-import { afterAll, afterEach, expect, mock, test } from "bun:test";
+import { afterAll, afterEach, expect, mock, setSystemTime, test } from "bun:test";
 import { Window } from "happy-dom";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -114,6 +114,7 @@ afterEach(async () => {
   globalThis.fetch = originalFetch;
   mobile = false;
   composerStorage.reset();
+  setSystemTime();
 });
 
 afterAll(() => {
@@ -409,6 +410,65 @@ test.each([
   installRuntimeSnapshot(deadProjectionSnapshot(conversationId));
   const host = mount(liveLegacyFile({ conversationId, ...overrides }));
 
-  expect(host.querySelector("[data-dead-host-banner]")).toBeNull();
-  expect(host.textContent).not.toContain("Respawn conversation");
+  expect(host.querySelector("[data-host-ended]")).toBeNull();
 });
+
+/* A finished agent is an outcome, not a fault (operator, 2026-12-01): the
+   pane carries no recovery banner and no button for it, the header's age
+   gains the phone bar's words for the state, and nothing on the pane wears
+   the danger tone. A message brings the agent back, so the composer stays. */
+const FROZEN_NOW = Date.parse("2026-12-01T10:00:00.000Z");
+
+function endedFile(conversationId: string, turnOpen: boolean): FileEntry {
+  return liveLegacyFile({
+    conversationId,
+    proc: "killed",
+    pid: null,
+    activity: "idle",
+    activityReason: "turn_evidence_idle",
+    mtime: FROZEN_NOW / 1000 - 16 * 60,
+    lastTurn: { startedAt: FROZEN_NOW - 20 * 60_000, endedAt: turnOpen ? null : FROZEN_NOW - 16 * 60_000 },
+  });
+}
+
+function expectQuietEndedState(host: HTMLElement, key: "done" | "killed", phrase: string): void {
+  const ended = host.querySelector("[data-host-ended]") as HTMLElement | null;
+  expect(ended?.getAttribute("data-host-ended")).toBe(key);
+  expect(ended?.textContent).toBe(phrase);
+  expect(ended?.className).toContain("text-muted");
+  expect(ended?.querySelector("button")).toBeNull();
+  /* No danger or warning tone and no alert anywhere on the pane. */
+  expect(host.querySelector(".text-danger, .bg-danger, .bg-danger-soft, .border-danger, .text-warning, [role=alert]")).toBeNull();
+  /* No recovery control: the composer is the way back. */
+  const textarea = host.querySelector("textarea") as HTMLTextAreaElement | null;
+  expect(textarea).not.toBeNull();
+  expect(textarea!.disabled).toBe(false);
+}
+
+for (const locale of ["en", "uk"] as const) {
+  test(`a finished agent reads done in a quiet tone, with the composer usable (${locale})`, () => {
+    setSystemTime(new Date(FROZEN_NOW));
+    setLocale(locale);
+    const conversationId = `conversation_finished_${locale}`;
+    installRuntimeSnapshot(deadProjectionSnapshot(conversationId));
+    const host = mount(endedFile(conversationId, false));
+
+    const age = translate(locale, "time.agoMin", { n: 16 });
+    expectQuietEndedState(host, "done", translate(locale, "mobile2.chat.stateDone", { age }));
+    expect(host.textContent).not.toContain(translate(locale, "task.interruptedBadge"));
+    expect(host.textContent).not.toContain(translate(locale, "task.finishedBadge"));
+  });
+
+  test(`a host lost over an open turn keeps one quiet note, without a button (${locale})`, () => {
+    setSystemTime(new Date(FROZEN_NOW));
+    setLocale(locale);
+    const conversationId = `conversation_lost_turn_${locale}`;
+    installRuntimeSnapshot(deadProjectionSnapshot(conversationId));
+    const host = mount(endedFile(conversationId, true));
+
+    const age = translate(locale, "time.agoMin", { n: 16 });
+    expectQuietEndedState(host, "killed", translate(locale, "mobile2.chat.stateKilledAge", { age }));
+    /* The note is said once: the header chip does not repeat it. */
+    expect(host.textContent).not.toContain(translate(locale, "task.interruptedBadge"));
+  });
+}

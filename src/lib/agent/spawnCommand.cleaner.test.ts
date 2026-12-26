@@ -7,7 +7,7 @@ import type { NextRequest } from "next/server";
 import { internalServiceHeaders } from "./operatorAuthority";
 import { ensureOperatorSpawnCapability } from "./operatorCapability";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "./spawnPolicy";
-import { AgentRegistry } from "./registry";
+import { AgentRegistry, setAgentRegistryForTests } from "./registry";
 import { executeSpawnRequest, type SpawnCommandDependencies } from "./spawnCommand";
 import { parseCodexFeatures, setCodexFeatureReaderForTest } from "./codexSpawnPolicy";
 import { setCodexShellPolicyReaderForTest } from "@/lib/git/codexShellPolicy";
@@ -47,7 +47,12 @@ const restorePolicy = setCodexShellPolicyReaderForTest(() => ({}));
 const cwd = path.join(root, "checkout");
 fs.mkdirSync(cwd);
 const registry = new AgentRegistry(path.join(root, "registry.json"), undefined, undefined, { sqliteMode: "off" });
+// Caller authority reads the process singleton even when spawn uses the injected registry.
+const callerRegistry = new AgentRegistry();
+setAgentRegistryForTests(callerRegistry);
 afterAll(() => {
+  setAgentRegistryForTests(null);
+  callerRegistry.close();
   registry.close();
   restoreFeatures(); restorePolicy();
   for (const [key, value] of Object.entries(previous)) {

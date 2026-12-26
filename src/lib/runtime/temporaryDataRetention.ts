@@ -1,18 +1,23 @@
 import fs from "node:fs";
-import { cleanerAuditPending, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerHold, type CleanerJournal } from "@/lib/cleaner/diskJournal";
+import { cleanerAuditPending, cleanerErrorReason, isCleanerAuditBinding, settleCleanerAudit, type CleanerAuditBinding, type CleanerHold, type CleanerJournal } from "@/lib/cleaner/diskJournal";
 import { reconcileDiskCleanerReport } from "@/lib/cleaner/diskReport";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { statePath } from "@/lib/configDir";
 import { attemptTempJournalPath, finishTreeTrash, mountPointsUnder, removeTreeViaTrash } from "@/lib/tempSweep";
+import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { readEnvelope } from "@/lib/recordedChecks/wire";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
 import { restoreRefusedAttemptTrash } from "@/lib/pipelines/retirementClaim";
-import { RepositoryLinkInventory, type RetainedCheckoutReads } from "./attemptTempFilesystem";
+import { RepositoryLinkInventory, type RetainedCheckoutReads, type CheckoutLinkProgress } from "./attemptTempFilesystem";
+import { attemptTempRemaining } from "./attemptTempDeadline";
+import { AttemptTempBudgetDeferred, attemptTempDeferralCode } from "./attemptTempDiagnostics";
 import { TemporaryDataStore, type TemporaryDataCandidate } from "./temporaryDataStore";
 import { assertRetentionTestPath, RetentionTestSafetyError } from "@/lib/retentionTestSafety";
+import { DeletionPlan } from "@/lib/maintenance/deletionPlan";
+import { skippedProtectedReason } from "@/lib/maintenance/protectedPaths";
 
 export const TEMPORARY_DATA_RETENTION_MS = 7 * 86400000;
 const MAX_PROTECTION_ENTRIES = 200000;
@@ -28,11 +33,44 @@ export type TemporaryDataPorts = {
   now?: () => number; clock?: () => number; budgetMs?: number; mode?: "on" | "dry-run";
   onRemoved?: (row: TemporaryDataCandidate) => void;
   checkoutReads?: RetainedCheckoutReads;
+  checkoutProgress?: CheckoutLinkProgress;
   taskReferences?: (row: TemporaryDataCandidate, authority: TemporaryDataAuthority, current: string) => boolean;
-  cleaner?: { id: string; allowed: () => boolean; journal: CleanerJournal; processClear: (directory: string, target: string) => boolean };
+  cleaner?: { id: string; allowed: () => boolean; journal: CleanerJournal; processClear: (directory: string, target: string) => boolean;
+    onError?: (directory: string, reason: string) => void };
 };
 const identity = (stat: fs.Stats) => `${stat.dev}:${stat.ino}`;
 const signature = (stat: fs.BigIntStats) => [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+
+/** Sample before matching paths. Take the writer slot only for the final
+ * comparison and native removal dispatch, never for the walk or an await. */
+function evidenceAdmission(lanes: readonly string[] = []) {
+  const file = statePath("state.sqlite");
+  const { Database } = process.getBuiltinModule("bun:sqlite") as typeof import("bun:sqlite");
+  const db = openCurrentDatabase(file, () => new Database(file, { readwrite: true, create: false }));
+  const version = () => {
+    const identity = databaseFileIdentity(file);
+    const tasks = db.query<{ revision: number }, []>("SELECT revision FROM state_collections WHERE collection='tasks'").get();
+    if (!identity || !tasks) throw new Error("task store unavailable");
+    const revisions = lanes.map(id => db.query<{ collection: string; row_revision: number }, [string]>(
+      "SELECT collection, row_revision FROM state_rows WHERE collection IN ('pipelines','pipelines_archive') AND row_key=? ORDER BY collection",
+    ).all(id));
+    return JSON.stringify([identity, tasks.revision, revisions]);
+  };
+  try {
+    db.exec("PRAGMA busy_timeout=0");
+    const before = version();
+    return {
+      acquire() {
+        db.exec("BEGIN IMMEDIATE");
+        return before === version();
+      },
+      release() {
+        try { if (db.inTransaction) db.run("ROLLBACK"); }
+        finally { db.close(); }
+      },
+    };
+  } catch (error) { db.close(); throw error; }
+}
 
 /** A private synchronous change queue covers the entire validation interval.
  * Access/read events are excluded. Missing watches, overflow and watch loss
@@ -267,7 +305,10 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
   assertRetentionTestPath(admission);
   return withFileTransactionAsync(admission, "temporary data retention", async () => {
     const now = ports.now ?? Date.now, clock = ports.clock ?? (() => performance.now());
-    const deadline = clock() + (ports.budgetMs ?? 5000), mounts = ports.mounts ?? mountPointsUnder;
+    const deadline = clock() + attemptTempRemaining(ports.budgetMs ?? 5000), mounts = ports.mounts ?? mountPointsUnder;
+    // The parent can stop a walk before the local time limit, e.g. for RSS.
+    // Do not admit another row or issue a mutation after that checkpoint.
+    const remaining = () => attemptTempRemaining(deadline - clock());
     const retained: RetainedCheckoutReads = ports.checkoutReads ?? new Map();
     const repositories = new Set<string>(), discoveries = new Set<string>();
     // Keep the watch inputs local to this consumer; the shared inventory's
@@ -286,15 +327,24 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         repositories.add(repository);
         return super.targets(repository, discovered);
       }
-    }({ now: clock, budgetMs: Math.max(0, deadline - clock()), retained, freshMs: ports.checkoutReads ? undefined : 10000 });
+    }({ now: ports.checkoutProgress ? Date.now : clock, budgetMs: remaining(), retained, progress: ports.checkoutProgress,
+      freshMs: ports.checkoutReads ? undefined : 10000 });
     const keptRows: CleanerHold[] = [];
-    const report = { checked: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0, kept: {} as Record<string, number>, errors: 0, keptRows };
     const cleaner = ports.cleaner;
-    for (const row of cleaner ? store.dueEvidence(now()) : store.due(now(), 128)) {
+    // The page is this call's deletion plan, recorded before any removal.
+    const plan = new DeletionPlan("evidence-retention", { mode: ports.mode ?? "on", now, ...(cleaner ? { via: "disk-cleaner" } : {}) });
+    const report = { checked: 0, removed: 0, removedBytes: 0, wouldRemove: 0, wouldRemoveBytes: 0,
+      kept: {} as Record<string, number>, errors: 0, deferred: 0, keptRows, plan: { pass: plan.pass, run: plan.run } };
+    const page = cleaner ? store.dueEvidence(now()) : store.due(now(), 128);
+    if (page.length) plan.admit(page.map(row => row.directory));
+    for (const [index, row] of page.entries()) {
+      // Unvisited rows keep their due position. A partially checked row is
+      // already rotated behind them by the durable pending marker below.
+      if (remaining() <= 0) { report.deferred += page.length - index; break; }
       assertRetentionTestPath(row.directory);
       assertRetentionTestPath(row.scope);
       if (cleaner && (row.directory !== path.resolve(row.directory) || !row.directory.startsWith(row.scope + path.sep))) continue;
-      if (clock() >= deadline || cleaner && !cleaner.allowed()) break;
+      if (cleaner && !cleaner.allowed()) break;
       report.checked++;
       store.record(row.directory, now() + 60000, row.bytes, "pending");
       let release: (() => void) | undefined;
@@ -314,6 +364,10 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         await settleCleanerAudit(audit, "evidence", row.directory, phase);
         if (!await reconcileDiskCleanerReport(audit.passId) && !cleaner)
           throw new Error("awaiting original Cleaner report");
+      };
+      const recordError = (detail: string) => {
+        report.errors++;
+        cleaner?.onError?.(row.directory, detail);
       };
       const restore = async () => {
         if (!fs.existsSync(journal)) return;
@@ -361,6 +415,16 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           if (original && pending) { await restore(); }
         }
         assertRetentionTestPath(row.directory);
+        // The protected-path list holds evidence another project or a
+        // migration names, and all evidence while a migration is on hold. A
+        // quarantine an earlier pass left goes back to its path.
+        const protectedHold = plan.hold(row.directory);
+        if (protectedHold || !plan.allows(row.directory)) {
+          if (claimed) await restore();
+          reason = protectedHold ? skippedProtectedReason(protectedHold) : "absent from the recorded deletion plan";
+          nextCheck = now() + 3600000;
+          continue;
+        }
         const authority = await ports.authority(row);
         assertRetentionTestPath(row.directory);
         if (taskHeld(authority, pending?.trash)) {
@@ -403,7 +467,9 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           throw new Error("quarantine-unavailable");
         }
         let protection: ReturnType<typeof temporaryDataProtection>;
-        const dispatch = (current: string) => {
+        let admission: ReturnType<typeof evidenceAdmission> | undefined;
+        const releaseAdmission = () => { const held = admission; admission = undefined; held?.release(); };
+        const dispatch = (current: string, final = true) => {
           assertRetentionTestPath(current);
           const checkouts = [...repositories].flatMap(repository => {
             const read = retained.get(repository);
@@ -412,26 +478,31 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           const files = [...protection.files, ...checkouts, ...discoveries];
           const directories = [...protection.directories, ...[...repositories].flatMap(repository => retained.get(repository)?.directories.map(directory => directory.path) ?? [])];
           if (row.kind !== "journal" && ports.taskReferences) {
-            files.push(statePath("state.sqlite"), statePath("state.sqlite-wal"), statePath("tasks.json"));
+            // Only the legacy store has a dedicated file. Unrelated commits
+            // also modify the shared SQLite database and its WAL.
+            files.push(statePath("tasks.json"));
           }
           let admitted = false;
-          try { admitted = mutationCurrent(files, directories, () => clock() < deadline
-            && store.get(row.directory)?.identity === row.identity
-            && mounts(current).length === 0
-            && inventory.unchangedAll()
-            && protection?.current() === true
-            && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current)) && !taskHeld(currentAuthority, current)
-            // Authority may change during the final filesystem snapshot reads.
-            // Keep its current check adjacent to the native removal edge.
-            && due(), performance.now() + Math.max(0, deadline - clock()));
+          try {
+            if (final && row.kind !== "journal" && ports.taskReferences) admission = evidenceAdmission(currentAuthority.pipelineIds);
+            admitted = mutationCurrent(files, directories, () => remaining() > 0
+              && store.get(row.directory)?.identity === row.identity
+              && mounts(current).length === 0
+              && inventory.unchangedAll()
+              && protection?.current() === true
+              && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current))
+              && plan.allows(row.directory)
+              // Re-read open tasks and revalidate the lane revisions and
+              // registry facts after the last filesystem and process checks.
+              // An unreadable source refuses dispatch inside mutationCurrent.
+              && remaining() > 0 && !taskHeld(currentAuthority, current) && due()
+              && (!admission || admission.acquire()), performance.now() + remaining());
           } catch { reason = "mutation-fence-unavailable"; return false; }
+          finally { if (!admitted) releaseAdmission(); }
           if (!admitted) reason = "fence-changed";
           return admitted;
         };
-        const validate = (current: string) => {
-          assertRetentionTestPath(current);
-          return dispatch(current);
-        };
+        const validate = (current: string) => dispatch(current, false);
         const held = async (current: string) => {
           assertRetentionTestPath(current);
           protection = temporaryDataProtection(row, current, clock, deadline);
@@ -462,8 +533,10 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         let removed = false;
         if (stat.isDirectory()) {
           const remove = (current: string, started: () => void) => {
-            mutationStarted = true; started();
-            return fs.promises.rm(current, { recursive: true, force: true });
+            try {
+              mutationStarted = true; started();
+              return fs.promises.rm(current, { recursive: true, force: true });
+            } finally { releaseAdmission(); }
           };
           removed = fs.existsSync(journal) ? await finishTreeTrash(journal, held, remove, validate, true, dispatch)
             : await removeTreeViaTrash(row.directory, { journal, held, remove, validate, dispatch, disposable: true, cleaner: audit });
@@ -479,9 +552,11 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           }
           const moved = fs.lstatSync(file.trash);
           if (!moved.isFile() || moved.uid !== file.uid || identity(moved) !== row.identity) throw new Error("file-identity-changed");
-          if (!await held(file.trash) && validate(file.trash)) {
-            mutationStarted = true;
-            fs.unlinkSync(file.trash); removed = true;
+          if (!await held(file.trash) && dispatch(file.trash)) {
+            try {
+              mutationStarted = true;
+              fs.unlinkSync(file.trash); removed = true;
+            } finally { releaseAdmission(); }
             if (!audit) fs.unlinkSync(journal);
           } else await restore();
         }
@@ -498,7 +573,6 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         // in an interrupted removal means that removal cannot finish, which is
         // a failure, as is everything unrecognised.
         const keptOnPurpose = !!cleaner && PROTECTION_HOLDS.has(reason) && !mutationStarted && !fs.existsSync(journal);
-        if (reason !== "git-data" && !keptOnPurpose) report.errors++;
         // Protection and reference inspection can throw before dispatch, even
         // on replay. Return that verified resource to its owner in this call.
         // A native removal error keeps the intent and partial tree in custody.
@@ -506,13 +580,24 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           try { await restore(); }
           catch (restoreError) { reason += `; restoration: ${restoreError instanceof Error ? restoreError.message : "unavailable"}`; }
         }
+        // A time slice ending before dispatch is normal. A failed restore,
+        // an unresolved journal or a partially executed delete still fails.
+        if (error instanceof AttemptTempBudgetDeferred && !mutationStarted
+          && reason === error.message && !fs.existsSync(journal)) {
+          report.deferred++;
+          reason = attemptTempDeferralCode(reason, "tick_budget");
+        } else if (reason !== "git-data" && !keptOnPurpose) recordError(reason);
       }
       finally {
-        try { release?.(); } catch { report.errors++; }
+        try { release?.(); } catch (error) { recordError(`release retirement claim: ${cleanerErrorReason(error)}`); }
         if (reason !== "removed" && reason !== "absent") {
           if (audit && !mutationStarted && !fs.existsSync(journal) && fs.existsSync(row.directory)) {
             try { await settleAudit("refused"); }
-            catch (error) { reason += `; Cleaner audit: ${error instanceof Error ? error.message : "unavailable"}`; report.errors++; }
+            catch (error) {
+              const detail = `settle Cleaner audit: ${cleanerErrorReason(error)}`;
+              reason += `; Cleaner audit: ${error instanceof Error ? error.message : "unavailable"}`;
+              recordError(detail);
+            }
           }
           store.record(row.directory, nextCheck, bytes, reason);
           report.kept[reason] = (report.kept[reason] ?? 0) + 1;

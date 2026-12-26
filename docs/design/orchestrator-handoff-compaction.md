@@ -36,20 +36,16 @@ rotate draft prefills its textarea from the stored mandate and posts the
 stacked text back explicitly. A malformed mandate carrying several history
 sections collapses into one.
 
-**Nothing below the core may write a boundary.** The history body, the caller's
-handoff notes and the board task text are model-, caller- and board-controlled,
-and one line reading `## Rotation history` inside any of them becomes a
-boundary for the *next* split — which is the stacking, back again. Every one of
-them has its Markdown headings turned into list items before it is rendered.
-The core is exempt on purpose: it is the operator's own prose, its real
-headings must survive, and the split has already proved it holds neither
-reserved heading.
+**Section boundaries stay unambiguous.** The renderer turns headings in
+history and board task text into list items. Fresh notes have a line count.
+The next rotation reads that many lines as data, including any reserved
+headings the caller quoted. Older mandates still split on their headings.
 
 **One bound decides, and it is the delivery bound.** `MANDATE_MAX_BYTES` is
-gone. The preflight measures exactly the text delivery ships — the mandate
-after `orchestratorMandateForDelivery`, plus the role scaffold spawn mode
-prepends — against `MAX_STRUCTURED_TEXT_BYTES`, so a mandate that passes cannot
-fail the envelope assertion afterwards, and no safety margin is needed.
+gone. Preflight counts the delivered text, including the frozen role table,
+the launch scaffold and any fallback rules. A fitting rotation keeps its
+original bytes. After overflow the composer targets 128 bytes below
+`MAX_STRUCTURED_TEXT_BYTES`.
 
 ## Budgets
 
@@ -61,13 +57,50 @@ fail the envelope assertion afterwards, and no safety margin is needed.
 | `SUMMARY_INPUT_CAP_BYTES` | 48 000 | Oldest handoffs drop out first; the previous digest already covers them. |
 | `HANDOFF_DIGEST_TIMEOUT_MS` | 75 000 | One bounded try — the longest rotation will wait for a nicer history. |
 
-When the composed mandate still does not fit, it is trimmed in a fixed order:
-**history first** (the successor can still read the predecessor's transcript),
-then the caller's notes. The task list keeps its existing caps and the
-predecessor pointer is never dropped — it is the successor's only route back to
-the full record. If even core + fresh handoff cannot be delivered, rotation
-refuses with 413 `mandate_too_large`, naming the bytes, the overhead, the bound
-and the excess, before any intent exists.
+## Full seat messages
+
+Rotation tries the whole note up to 2,000 UTF-16 code units. Longer notes
+start with the usual preview and a separate `full text: <path>` line.
+When the message overflows, the composer moves history to a file, halves
+the note preview down to zero characters, then tries file links for the
+task list, predecessor instructions and role table, in that order. After
+the first overflow, the full predecessor instructions stay inline until
+their turn. A compact replacement links the complete instructions.
+Delivery replaces only the generated table or link lines. It preserves
+quoted headings and orders on the very next line. The seat intent records
+the exact table or link so a registry edit cannot change a pending delivery.
+
+If even those links and the mandatory delivery directives take too much
+space, one file holds the complete mandate, rules and handoff. The seat
+keeps the core and the link. Its `linkedRotation` field records whether
+the message included the core alongside the link or only the instruction
+to read the file before acting. If the role scaffold and fallback rules
+would overflow even with the link alone, the file also holds both of
+them. The trusted seat intent selects this format on launch and replay.
+Safety fences stay in the launch message. A `mandate_too_large` refusal
+reports only the bytes by which the core itself exceeds the full envelope.
+Movable rules and the launch reserve do not reduce that limit.
+
+Legatus messages use the same file delivery above 1,200 UTF-16 code units or
+1,400 units after JSON quoting. This applies to both the ordinary agenda and
+the urgent relay. An agenda message also gets a link if monitor redaction
+changes the quoted text. Wake rendering keeps each message and its link together.
+When multiple messages compete for space, later ones stay queued in full.
+A wake earns credit for a linked item only when it carries both lines.
+
+The Viewer writes the original UTF-8 bytes before publishing the link. Files
+in `statePath("seat-text")` are private to the installation user and retained
+for the lifetime of that state directory. They survive acknowledgement, agent
+scratch cleanup and seat succession. The absolute path remains usable from
+an agent with its own configuration and temporary directories. Identical
+retries reuse the file. Changing the body changes its digest and file name.
+
+When file tools are confined to the working tree, use `get_orchestrator`
+with `project` and the exact `seatTextPath` from the message. Concatenate
+each returned `text`, repeating with `byteOffset` set to `nextByteOffset`
+until it is null. Each page ends on a UTF-8 character boundary. These reads
+bypass receipts, check the active seat and epoch before and after the read,
+and accept only a regular file for the project or a recorded predecessor key.
 
 ## Decisions
 
@@ -101,17 +134,17 @@ fresh handoff — which is not summarized — still carries the predecessor's re
 transcript path. The deterministic fallback is deliberately untouched: AC 3
 specifies the prior handoffs verbatim, and they are the seat's own text.
 
-**The summarizer is an await point across a durable transition.** Rotation
-reads the incumbent, waits up to 75 s, then designates with
+**Rotation rechecks the incumbent after composing the handoff.** Rotation
+reads the incumbent, allows up to 75 s for summarization, saves any linked
+notes, then designates with
 `replaceIncumbent: true`. A designation that settles inside that window owns the
 seat by the time rotation resumes, and replacing it would revoke a newer
 orchestrator on the strength of a stale read. Rotation re-reads the seat after
 composing and proceeds only when `conversationId` and `seatEpoch` still match;
 otherwise 409 `incumbent_changed`, naming both epochs. Nothing is spawned and no
 intent is created, so rotating again simply recomposes from the seated
-orchestrator. The synchronous path — a first rotation, or a replay of a live
-pending intent — has no await point and passes trivially, so the serialization
-the store already provides is unchanged.
+orchestrator. First rotations with inline notes and replays of a live pending
+intent still compose synchronously.
 
 **A failed intent is terminal, and terminal outranks the idempotency key.** No
 schema change: the terminal state is the existing pending row whose
@@ -155,8 +188,6 @@ bun scripts/privacy-publication-gate.ts --base $(git merge-base HEAD main)
   stored mandate at the next rotation anyway.
 - **No configuration knobs for the budgets** — constants next to the code.
 - **No summarizer on the first rotation** — nothing to compact.
-- **No task-list trimming beyond the existing caps** — the two named trims
-  already guarantee a fit for any realistic core.
 - **No ADR** — every choice is a local constant or a pure function, reversible
   in one PR.
 

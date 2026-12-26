@@ -14,15 +14,16 @@ import { openKeys } from "./keys/openKeys";
 import { Z } from "./layers";
 import { openOnboarding } from "./onboarding/useOnboarding";
 
-export interface MicButtonViewProps extends UseDictationResult {
+/* The stored-recording notice and its retry live under the composer field, so the
+   button itself takes none of them; `offline` is optional for callers that never go offline. */
+export interface MicButtonViewProps extends Omit<UseDictationResult, "offline" | "stored" | "retrying" | "retryStored" | "dismissStored"> {
+  offline?: boolean;
   onText: (text: string) => void;
   /** Extra external busy flag (e.g. a caller mid stop-and-send) that blocks
       starting a new recording on top of the hook's own "busy" phase. */
   busy?: boolean;
-  /** Composer-anchored presentation (design doc §3.5): the idle button sheds
-      its border/panel fill for a 32px visual control that keeps a 44px touch
-      hit area (pseudo-element), so it reads as an icon inside the sunken input
-      rather than a second bordered box beside the accent send. */
+  /** One of the message field's own tools (`composer/field.css`), with no box
+      of its own. */
   anchored?: boolean;
 }
 
@@ -320,6 +321,9 @@ export function MicButtonView({
   elapsed,
   maxSeconds,
   remaining,
+  reconnecting,
+  recognizing,
+  offline,
   capStopped,
   srMessage,
   canvasRef,
@@ -357,34 +361,52 @@ export function MicButtonView({
 
   if (phase === "rec") {
     const warn = visual === "recWarn";
+    /* A lost connection keeps recording: the chip turns neutral and says so,
+       and the timer keeps running because no audio is dropped. A long outage
+       records into this browser's storage, which the chip says instead. */
+    const away = reconnecting || offline || recognizing;
+    const tone = away
+      ? "border-border bg-card text-muted focus-visible:ring-accent/40"
+      : warn
+        ? "border-warning/70 bg-warning-soft text-warning focus-visible:ring-warning/50"
+        : "border-danger/50 bg-danger-soft text-danger focus-visible:ring-danger/40";
     return (
       <span className="flex shrink-0 items-center gap-1">
         {srRegion}
         <button
           type="button"
           aria-label={t("mic.stopRecognize")}
-          title={warn ? t("mic.timeLeft", { time: fmtElapsed(remaining) }) : undefined}
+          title={offline ? t("dictation.offline") : recognizing ? t("mic.recognizing") : reconnecting ? t("dictation.reconnecting") : warn ? t("mic.timeLeft", { time: fmtElapsed(remaining) }) : undefined}
           onClick={handleMain}
-          className={`flex items-center gap-1.5 rounded-control border px-2 text-label font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 ${
+          data-mic-recognizing={recognizing || undefined}
+          data-mic-reconnecting={reconnecting || undefined}
+          data-mic-offline={offline || undefined}
+          data-tone={away ? "away" : warn ? "warning" : undefined}
+          className={anchored ? "fld-rec" : `flex items-center gap-1.5 rounded-control border px-2 text-label font-bold tabular-nums focus-visible:outline-none focus-visible:ring-2 ${
             isMobile ? "min-h-11" : "py-2"
-          } ${
-            warn
-              ? "border-warning/70 bg-warning-soft text-warning focus-visible:ring-warning/50"
-              : "border-danger/50 bg-danger-soft text-danger focus-visible:ring-danger/40"
-          }`}
+          } ${tone}`}
         >
-          <canvas ref={canvasRef} width={METER_WIDTH} height={METER_HEIGHT} className="h-4 w-14" aria-hidden />
+          {/* The phone row has no width for both the meter and the notice. */}
+          <canvas ref={canvasRef} width={METER_WIDTH} height={METER_HEIGHT} className={away && isMobile ? "hidden" : "h-4 w-14"} aria-hidden />
           {warn ? `−${fmtElapsed(remaining)}` : fmtElapsed(elapsed)}
+          {offline ? (
+            <span className="font-semibold">{t("mic.offline")}</span>
+          ) : recognizing || reconnecting ? (
+            <span className="flex items-center gap-1 font-semibold">
+              <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden />
+              {recognizing ? t("mic.recognizing") : t("mic.reconnecting")}
+            </span>
+          ) : null}
         </button>
         <button
           type="button"
           aria-label={t("mic.cancel")}
           onClick={discard}
-          className={`inline-flex items-center justify-center rounded-control border border-border bg-card text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
+          className={anchored ? "fld-icon" : `inline-flex items-center justify-center rounded-control border border-border bg-card text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${
             isMobile ? "h-11 w-11" : "p-2"
           }`}
         >
-          <X className="h-3.5 w-3.5" aria-hidden />
+          <X className={anchored ? undefined : "h-3.5 w-3.5"} aria-hidden />
         </button>
       </span>
     );
@@ -402,7 +424,7 @@ export function MicButtonView({
           ) : (
             <Square className="h-3.5 w-3.5" fill="currentColor" aria-hidden />
           )}
-          {t("mic.capStopped")}
+          {t("mic.capStopped", { time: fmtElapsed(maxSeconds) })}
         </span>
       </span>
     );
@@ -415,7 +437,7 @@ export function MicButtonView({
         ref={buttonRef}
         type="button"
         aria-label={phase === "busy" ? t("mic.recognizing") : phase === "starting" ? t("mic.connecting") : t("mic.dictate")}
-        title={phase === "busy" ? t("mic.recognizing") : phase === "starting" ? t("mic.connecting") : t("mic.dictateHint")}
+        title={phase === "busy" ? t("mic.recognizing") : phase === "starting" ? t("mic.connecting") : t("mic.dictateHint", { minutes: maxSeconds / 60 })}
         disabled={phase !== "idle" || busy}
         onClick={handleMain}
         data-mic-phase={phase}
@@ -429,10 +451,7 @@ export function MicButtonView({
         }}
         className={
           anchored
-            ? `composer-ghost relative inline-flex shrink-0 items-center justify-center rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 ${
-                /* 32px visual, 44px hit via the pseudo-element (rule 8). */
-                isMobile ? "h-8 w-8 before:absolute before:-inset-1.5 before:content-['']" : "p-2"
-              } ${phase === "starting" ? "bg-accent/10 text-accent" : "text-muted hover:bg-sunken hover:text-accent"}`
+            ? "fld-icon"
             : `inline-flex shrink-0 items-center justify-center rounded-[8px] border focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60 ${
                 isMobile ? "h-11 w-11" : "p-2"
               } ${phase === "starting" ? "border-accent/40 bg-accent/10 text-accent" : "border-border bg-card text-muted hover:text-accent"}`

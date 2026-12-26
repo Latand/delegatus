@@ -1,8 +1,9 @@
-import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines, tickPipelines, path } from "./engine.fixture";
+import { expect, harness, create as fixtureCreate, loadPipelines, savePipelines, tickPipelines, path, spyOn } from "./engine.fixture";
 
 import crypto from "node:crypto";
 
 import { settlePipelineControllerJobs } from "./controllerJobs";
+import { advanceProvisioningJob } from "./provisioningJob";
 
 import { claudeCloudTaskFingerprint, setCodexCloudEnvironmentId, setClaudeCloudTasks } from "@/lib/projects/settings";
 import { type CloudStageClient } from "./cloudStage";
@@ -86,6 +87,16 @@ export async function fixture(options: { accountId?: string; enabled?: boolean; 
   return { h, submits, reads, client };
 }
 
+// A full tick can submit the first stage in the same pass that provisions
+// the checkout. Stop at the durable boundary for pre-admission changes.
+export async function provisionBeforeDispatch(h: ReturnType<typeof harness>) {
+  await advanceProvisioningJob(lane(), h.ports, { parked: () => {} });
+  const record = lane();
+  expect(record.state).toBe("running");
+  expect(record.runs[0]!.attempts).toHaveLength(0);
+  return record;
+}
+
 export async function step(h: ReturnType<typeof harness>) {
   await tickPipelines([], h.ports);
   await settlePipelineControllerJobs();
@@ -97,3 +108,22 @@ export async function submitted(h: ReturnType<typeof harness>, expectedTaskId = 
   expect({ phase: attempt().cloud?.phase, error: attempt().error, cloudError: attempt().cloud?.error }).toEqual({ phase: "polling", error: null, cloudError: undefined });
   expect(attempt().cloud?.taskId).toBe(expectedTaskId);
 }
+
+/** Record the 30 second deadlines as they are armed, so a case can expire the
+ * one over its own read without waiting for it. */
+export function armedDeadlines() {
+  const armed: (() => void)[] = [], realTimer = globalThis.setTimeout;
+  const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, ms: number) => {
+    if (ms === 30_000) armed.push(callback);
+    return realTimer(callback, ms);
+  }) as typeof setTimeout);
+  return {
+    /** Settles once the read's own signal has aborted. */
+    expire: (signal: AbortSignal) => new Promise<never>((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
+      while (!signal.aborted && armed.length) armed.pop()!();
+    }),
+    restore: () => timer.mockRestore(),
+  };
+}
+export type Deadlines = ReturnType<typeof armedDeadlines>;

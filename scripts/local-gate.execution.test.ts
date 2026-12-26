@@ -8,8 +8,10 @@ import { cpuWaitBudget } from "../src/lib/runtime/cpuAdmissionBudget";
 import { processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
 import { publicationHookDeadline, publicationPushBudgetMs } from "../src/lib/pipelines/gateBudget";
-import { publicationDeadlineOnly } from "../src/lib/pipelines/publication";
+import { publicationDeadlineKind, publicationDeadlineOnly } from "../src/lib/pipelines/publication";
 import { createGateTestFixtures } from "./gateTest.fixture";
+import { effectiveTestRunnerCap } from "./gate-test-slots";
+const hasNestedRunner = effectiveTestRunnerCap(process.env) > 0;
 const root = path.resolve(import.meta.dir, "..");
 const roots: string[] = [];
 const owned: ProcessIdentity[] = [];
@@ -48,6 +50,32 @@ test("a phase child receives its current allowance instead of a stale inherited 
   } finally { Date.now = now; }
 });
 
+const waiting = "gate-runner: waiting for the privacy publication slot";
+const unavailable = "privacy publication slot unavailable";
+test.each([
+  ["immediate", "privacy", unavailable, 75, 75],
+  ["after waiting", "privacy", `${waiting}\n${unavailable}`, 75, 75],
+  ["refusal", "privacy", `${waiting}\n${unavailable}`, 1, 1],
+  ["other diagnostic", "privacy", `privacy refused\n${unavailable}`, 75, 1],
+  ["cleanup failed", "privacy", `${waiting}\n${unavailable}\nowned runner: budget cleanup failed: fixture refusal`, 75, 1],
+  ["other step", "types", unavailable, 75, 1],
+] as const)("privacy admission through the pre-push hook (%s)", (_case, name, output, code, expected) => {
+  const dir = mkdtempSync(path.join(tmpdir(), "gate-privacy-")); roots.push(dir);
+  const harness = path.join(dir, "hook.ts");
+  writeFileSync(harness, `
+    import { endHook, runSteps } from ${JSON.stringify(path.join(root, "scripts/local-gate.ts"))};
+    await runSteps("pre-push", [{ name: ${JSON.stringify(name)}, command: [] }], {
+      root: process.cwd(), logDir: process.cwd(), deadline: null,
+      prepare: () => ({ env: process.env, command: [process.execPath, "-e", "console.error(process.argv[1]); process.exit(${code})", ${JSON.stringify(output)}] }),
+    }).catch(error => endHook("pre-push", error));`);
+  const result = spawnSync(process.execPath, [harness], { cwd: dir, encoding: "utf8", timeout: 15_000 });
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(expected);
+  expect(result.stderr).toContain(output);
+  expect(result.stderr.includes("pre-push: no verdict from privacy admission")).toBe(expected === 75);
+  expect(publicationDeadlineKind(result.stderr)).toBe(expected === 75 ? "execution" : null);
+}, 20_000);
+
 test.each([0, 1, 124])("a fresh admitted runner preserves success, refusal and deadline outcomes (%s)", async code => {
   const deadline = soon(10_000);
   const outcome = await runAdmittedChecks(["bash", "-c", `exit ${code}`], root, process.env, deadline).then(() => null, (error: unknown) => error);
@@ -67,7 +95,7 @@ test.each([false, true])("a phase runner's deadline status remains retryable (gr
   expect(endingOf("pre-push", error).line).toContain('"types"');
 });
 
-for (const grouped of [false, true]) test.each(["pure", "assertion", "cleanup"] as const)(`owned timeout retains earlier refusal evidence (grouped: ${grouped}): %s`, async kind => {
+for (const grouped of [false, true]) test.skipIf(!hasNestedRunner).each(["pure", "assertion", "cleanup"] as const)(`owned timeout retains earlier refusal evidence (grouped: ${grouped}): %s`, async kind => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-deadline-evidence-")); roots.push(dir);
   const subject = path.join(dir, "pending.test.ts");
   writeFileSync(subject, `import { test, expect } from "bun:test";
@@ -83,7 +111,7 @@ for (const grouped of [false, true]) test.each(["pure", "assertion", "cleanup"] 
   expect(publicationDeadlineOnly([...lines, ending.line].join("\n"))).toBe(kind === "pure");
 }, 30_000);
 
-test.skipIf(process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP).each(["pure", "assertion", "leak"] as const)("native service cleanup preserves the hook verdict: %s", async kind => {
+test.skipIf(!hasNestedRunner || process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGROUP).each(["pure", "assertion", "leak"] as const)("native service cleanup preserves the hook verdict: %s", async kind => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-native-deadline-")); roots.push(dir);
   const record = path.join(dir, "child.json");
   const lines: string[] = [];
@@ -124,7 +152,7 @@ test.skipIf(process.platform !== "linux" || !process.env.LLV_OWNED_TEST_RUN_CGRO
   expect(publicationDeadlineOnly([...lines, ending.line].join("\n"))).toBe(kind === "pure");
 }, 30_000);
 
-test("a peer timeout cannot erase a named assertion from a cancelled lane", async () => {
+test.skipIf(!hasNestedRunner)("a peer timeout cannot erase a named assertion from a cancelled lane", async () => {
   const dir = mkdtempSync(path.join(tmpdir(), "gate-peer-deadline-")); roots.push(dir);
   const ready = path.join(dir, "ready"), subject = path.join(dir, "assertion.test.ts");
   writeFileSync(subject, `import { test, expect } from "bun:test"; import { writeFileSync } from "node:fs";

@@ -4,7 +4,7 @@ import { unusableRefresh } from "./errors";
 import { clientId, complete, discovery, grant, jwks, model, now, planFixture, stream, synth } from "./plan.fixture";
 import { PlanSession } from "./session";
 import { PlanStore } from "./store";
-import { credentialStorageSupported } from "./constants";
+import { configuredClientId, credentialStorageSupported, planEnabled } from "./constants";
 
 let fixture: ReturnType<typeof planFixture>;
 const priorClient = process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
@@ -27,7 +27,7 @@ const inferences = () => fixture.requests.filter(row => row.url === responsesUrl
 
 test("no client ID means no plan inference or refresh", async () => {
   const session = create();
-  expect(await session.status(model, true, true)).toMatchObject({ state: "not_connected" });
+  expect(await session.status(model, true)).toMatchObject({ state: "not_connected" });
   expect(await session.eligible(model)).toBe(false);
   await expect(session.respond(body, signal(), owner)).rejects.toThrow("not_connected");
   expect(fixture.requests).toHaveLength(0);
@@ -36,10 +36,10 @@ test("no client ID means no plan inference or refresh", async () => {
 test("model catalog and granted scopes gate inference", async () => {
   const session = create();
   const row = fixture.seed({ models: ["other"] });
-  expect((await session.status(model, true, true)).planModels).toEqual({ voiceBackend: false });
+  expect((await session.status(model, true)).planModels).toEqual({ voiceBackend: false });
   await expect(session.respond(body, signal(), owner)).rejects.toThrow("plan_disabled");
   fixture.seed({ tokens: { ...row.tokens!, scopes: [] } });
-  expect((await session.status(model, true, true)).state).toBe("plan_disabled");
+  expect((await session.status(model, true)).state).toBe("plan_disabled");
   await expect(session.respond(body, signal(), owner)).rejects.toThrow("plan_disabled");
   expect(fixture.requests).toHaveLength(0);
 });
@@ -60,8 +60,30 @@ test("registration replacement requires the configured client ID", async () => {
   const session = create();
   fixture.seed({ reconnect: "client_rejected", tokens: undefined });
   delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID;
+  await expect(session.replaceRejectedRegistration("attacker-client", owner)).rejects.toThrow("invalid_request");
+  process.env.LLV_CHATGPT_PLAN_CLIENT_ID = "off";
   await expect(session.replaceRejectedRegistration("attacker-client", owner)).rejects.toThrow("plan_disabled");
   expect(await fixture.store.credentials()).toMatchObject({ reconnect: "client_rejected", clientId });
+});
+
+test.each([
+  [undefined, "dynamic_agent_client"],
+  ["", "dynamic_agent_client"],
+  ["  issued-override  ", "issued-override"],
+  ["off", undefined],
+  [" OFF ", undefined],
+] as const)("the setting %j starts sign-in from %j", async (setting, expected) => {
+  const session = create();
+  if (setting === undefined) delete process.env.LLV_CHATGPT_PLAN_CLIENT_ID; else process.env.LLV_CHATGPT_PLAN_CLIENT_ID = setting;
+  expect(configuredClientId()).toBe(expected);
+  expect(planEnabled()).toBe(expected !== undefined);
+  if (expected === undefined) {
+    expect(await session.status(model, true)).toEqual({ state: "off" });
+    expect(await session.status(model, false)).toEqual({ state: "off" });
+    await expect(session.respond(body, signal(), owner)).rejects.toThrow("plan_disabled");
+    expect(await session.eligible(model)).toBe(false);
+  } else expect(await session.status(model, true)).toMatchObject({ state: "not_connected" });
+  expect(fixture.requests).toHaveLength(0);
 });
 
 test("plan limit persists a bounded pause across calls", async () => {
@@ -75,7 +97,7 @@ test("plan limit persists a bounded pause across calls", async () => {
   expect(inferences()).toHaveLength(1);
   await expect(session.respond(body, signal(), owner)).rejects.toThrow("plan_limit");
   expect(inferences()).toHaveLength(1);
-  expect((await session.status(model, true, true))).toMatchObject({ state: "plan_limit", usageUrl: "https://chatgpt.com/settings/usage" });
+  expect((await session.status(model, true))).toMatchObject({ state: "plan_limit", usageUrl: "https://chatgpt.com/settings/usage" });
 });
 
 test("temporary provider failure persists its shorter retry pause across sessions", async () => {
@@ -86,7 +108,7 @@ test("temporary provider failure persists its shorter retry pause across session
   expect(await restarted.eligible(model)).toBe(false);
   await expect(restarted.respond(body, signal(), owner)).rejects.toThrow("retry_later");
   expect(inferences()).toHaveLength(1);
-  expect(await restarted.status(model, true, true)).toMatchObject({ state: "retry_later", usageUrl: "https://chatgpt.com/settings/usage" });
+  expect(await restarted.status(model, true)).toMatchObject({ state: "retry_later", usageUrl: "https://chatgpt.com/settings/usage" });
   const row = await fixture.store.credentials();
   expect(row?.planPauseUntil).toBe(now + 30_000);
   expect(row?.planPauseReason).toBe("retry_later");
@@ -145,7 +167,7 @@ test.each([
   expect(await restarted.eligible(model)).toBe(false);
   await expect(restarted.respond(body, signal(), owner)).rejects.toThrow("plan_disabled");
   expect(inferences()).toHaveLength(1);
-  expect((await restarted.status(model, true, true))).toMatchObject({ state: "plan_disabled", reason: restriction });
+  expect((await restarted.status(model, true))).toMatchObject({ state: "plan_disabled", reason: restriction });
 });
 
 test("policy denial is durable for the grant and prevents plan and Voice fallback on a later call", async () => {

@@ -46,8 +46,8 @@
 
    `--induce-slow-ms <n>` holds every write of release A for n ms,
    `--induce worker-kill|worker-stall` kills or stops one re-hosted worker,
-   `--induce runtime-stall` leaves every runtime-host call unanswered through
-   warm operation, and `--induce server-stall` holds the event loop of the
+   `--induce runtime-stall` leaves the measured production client's next runtime
+   request unanswered through warm operation, and `--induce server-stall` holds the event loop of the
    production server once while the browser views operate. They exist so the
    gate's own tests can prove such candidates are refused. */
 
@@ -62,6 +62,7 @@ import { redactBounded } from "@/lib/monitor/redact";
 import {
   CANDIDATE_PERFORMANCE_BOUNDS,
   CANDIDATE_PERFORMANCE_REPORT_PREFIX,
+  CANDIDATE_PERFORMANCE_SCENARIO,
   candidatePerformanceBreaches,
   latencySummary,
   projectionBuildSummary,
@@ -74,6 +75,8 @@ import { browserViewPins, candidateBrowserExecutable, measureBoardInBrowser, ser
 import { CandidateBrowserStartupError, captureBrowserStartupStderr, startCandidateRuntimeHost, waitForServerStartup, type CandidateRuntimeHost } from "./candidateRuntimeHost";
 import { CANDIDATE_HISTORY_PROJECT, CANDIDATE_HISTORY_SCOPE, CANDIDATE_HISTORY_PASS } from "./candidateStateDataset";
 import type { CandidateBrowserMeasurements } from "./candidateBrowser";
+import { startCandidateLoadSampler } from "./candidateLoadSampler";
+import { RUNTIME_SNAPSHOT_DEADLINE_MS } from "@/lib/runtime/deadlines";
 
 const SCOPES = 8;
 const WARM_MS = 12_000;
@@ -873,6 +876,37 @@ interface BrowserPhaseResult {
   browserStartupError?: CandidateBrowserStartupError;
 }
 
+/** One read of the learned rules window. A failure names the read, its status and what the server said stopped it. */
+export async function readRulesWindow<T>(baseUrl: string, query: string): Promise<T> {
+  const started = performance.now();
+  try {
+    const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}&${query}`, { signal: AbortSignal.timeout(60_000) });
+    if (!response.ok) throw new Error(`answered ${response.status}: ${(await response.text()).slice(0, 300)}`);
+    return await response.json() as T;
+  } catch (error) {
+    throw new Error(`rules-window read ${query} failed after ${Math.round(performance.now() - started)}ms: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** The window's own reads: the levels, then every level it can open, then the
+ * next pass. The list times are logged before the next pass is asked for, so a
+ * slow or refused one neither adds to them nor hides them. Answers the whole time. */
+export async function readRulesWindowHistory(baseUrl: string, note: (line: string) => void): Promise<number> {
+  const started = performance.now();
+  const elapsed = (from = started) => Math.round(performance.now() - from);
+  const body = await readRulesWindow<{ scopes: { scope: string; revision: number }[]; curation: { passes: unknown[] } }>(baseUrl, "panel=overview");
+  if (body.scopes.filter(scope => scope.revision > 0).length !== 100 || body.curation.passes.length !== 50) throw new Error("rules-window history view was incomplete");
+  for (const [index, { scope }] of body.scopes.entries()) {
+    await readRulesWindow(baseUrl, `panel=active&target=${encodeURIComponent(scope)}`);
+    if (index === 0) note(`rules list appeared after ${elapsed()}ms`);
+  }
+  note(`rules of all ${body.scopes.length} levels read after ${elapsed()}ms`);
+  const scheduleStarted = performance.now();
+  await readRulesWindow(baseUrl, "panel=schedule");
+  note(`rules next-pass time read in ${elapsed(scheduleStarted)}ms`);
+  return elapsed();
+}
+
 /**
  * The candidate's own production build (`next start` from the image's `.next`)
  * over the registry the release phases left, opened in eight browser views
@@ -922,13 +956,10 @@ async function browserPhase(input: {
           input.servingHistory.curatorReads = 1;
           input.servingHistory.curatorMs = Number(outcome.report.ms);
           input.servingHistory.curatorLoopMaxMs = Number(outcome.report.loopMaxMs);
-          const started = performance.now();
           const rulesStartedAt = Date.now();
-          const response = await fetch(`${baseUrl}/api/role-memory?project=${CANDIDATE_HISTORY_PROJECT}`, { signal: AbortSignal.timeout(60_000) });
-          const body = await response.json() as { scopes?: { revision: number }[]; curation?: { passes?: unknown[] } };
-          if (!response.ok || body.scopes?.filter(scope => scope.revision > 0).length !== 100 || body.curation?.passes?.length !== 50) throw new Error("rules-window history view was incomplete");
+          const rulesMs = await readRulesWindowHistory(baseUrl, input.note);
           input.servingHistory.rulesViews = 1;
-          input.servingHistory.rulesMs = Math.round(performance.now() - started);
+          input.servingHistory.rulesMs = rulesMs;
           rulesWindow = { from: rulesStartedAt, to: Date.now() };
           readsDoneAt = Date.now();
         })();
@@ -985,6 +1016,7 @@ async function withBrowserServer(
     NEXT_TELEMETRY_DISABLED: "1",
     /* As the board driver's server: no account probes, no reaper of its own. */
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
   };
   delete env.LLV_FILES_RESPONSE_WORKER_LAUNCH;
@@ -1141,7 +1173,7 @@ async function browserRefusalProbeMain(): Promise<{
   }
 }
 
-async function candidateGateBody(): Promise<{
+async function candidateGateBody(progress: (phase: string) => void): Promise<{
   report: CandidatePerformanceEvidence;
   browserPhase?: BrowserPhaseResult;
 }> {
@@ -1150,6 +1182,7 @@ async function candidateGateBody(): Promise<{
   const scale = Number(option("--scale") ?? "1");
   const inducedDelayMs = Number(option("--induce-slow-ms") ?? "0");
   const induced = options("--induce").filter((name): name is Induced => (INDUCED as readonly string[]).includes(name));
+  const runtimeStall = induced.includes("runtime-stall");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-candidate-performance-"));
   const log: string[] = [];
   const note = (line: string) => {
@@ -1171,6 +1204,7 @@ async function candidateGateBody(): Promise<{
     }
     /* The dataset is built here, under the sandbox's state directory and
        nothing of the caller's. */
+    progress("seed retained history");
     process.env.LLV_STATE_DIR = env.LLV_STATE_DIR;
     const { buildCandidateStateDataset } = await import("./candidateStateDataset");
     const stateHistory = await buildCandidateStateDataset(env.LLV_STATE_DIR!);
@@ -1179,18 +1213,12 @@ async function candidateGateBody(): Promise<{
     const dataset = buildRegistryPerformanceDataset(
       env.LLV_STATE_DIR!,
       scale >= 1 ? REGISTRY_PERFORMANCE_SHAPE : scaledRegistryPerformanceShape(scale),
-      { sessionsRoot: path.join(env.HOME!, ".codex", "sessions") },
+      { sessionsRoot: path.join(env.HOME!, ".codex", "sessions"), openDeliveriesToWorker: true },
     );
+    progress("prepare previous release schema");
     previousReleaseSchema(dataset.filename);
     note(`dataset ${dataset.rows} rows, ${dataset.coldRows} cold, ${dataset.conversations.length} transcripts, seeded in ${Math.round(dataset.seedMs)}ms`);
-    /* The runtime host every release, and the browser half's server, reach
-       through the production client; it reads the same retained registry. */
-    runtimeHost = await startCandidateRuntimeHost({
-      runtimeBin: runtimeBin(), cwd: process.cwd(), env, directory: path.join(root, "rt"),
-      faults: induced.includes("runtime-stall"),
-    });
-    env.LLV_RUNTIME_HOST_SOCKET = runtimeHost.socket;
-    note(`runtime host ${runtimeHost.pid} answering`);
+    progress("pre-upgrade delivery census");
     const workers: WorkerSpec[] = dataset.workers.map((worker, index) => ({ ...worker, socket: path.join(root, "w", `${index}.sock`) }));
     const deliveryIds = [...dataset.pendingDeliveryIds, ...dataset.uncertainDeliveryIds];
     const { deadRecipientDeliveryIds, deliveryEvidenceVerdict } = await import("./candidateDeliveryEvidence");
@@ -1201,8 +1229,22 @@ async function candidateGateBody(): Promise<{
     /* Settlement may end these when it runs: their recipient is proven dead. */
     const deadRecipientIds = deadRecipientDeliveryIds(censusDb, deliveryIds);
     censusDb.close();
+    const livingRecipientIds = new Set(dataset.livingRecipientDeliveryIds);
+    if (livingRecipientIds.size !== 4 || deliveryIds.some(id => deadRecipientIds.has(id) === livingRecipientIds.has(id))) {
+      throw new Error("the delivery seed must have four open deliveries to a live worker and proven dead recipients for the rest");
+    }
     const deliveriesBefore = rowsOf(dataset.filename, "heldDeliveries", retainedDeliveryIds);
+    if ([...livingRecipientIds].some(id => deliveriesBefore.get(id)?.cold !== false)) {
+      throw new Error("the living recipients' open deliveries must start hot");
+    }
     const pendingLaunches = rowsOf(dataset.filename, "receipts", pendingLaunchIds);
+    /* Capture the seed before starting any process that could settle a row. */
+    progress("start runtime host");
+    runtimeHost = await startCandidateRuntimeHost({
+      runtimeBin: runtimeBin(), cwd: process.cwd(), env, directory: path.join(root, "rt"), faults: runtimeStall,
+    });
+    env.LLV_RUNTIME_HOST_SOCKET = runtimeHost.socket;
+    note(`runtime host ${runtimeHost.pid} answering`);
     /* Eight scopes, each pinning a different conversation with a transcript. */
     const pinned = Array.from({ length: SCOPES }, (_, scope) => dataset.conversationPaths[(scope * 7 + 3) % dataset.conversationPaths.length]!);
     const scopeQuery = (scope: number) => `/api/files?view=summary&path=${encodeURIComponent(pinned[scope]!)}`;
@@ -1240,6 +1282,7 @@ async function candidateGateBody(): Promise<{
     };
 
     /* ---- first boot: release A, appointed from the start ---- */
+    progress("wait for release A readiness");
     const aStartedAt = Date.now();
     const a = release("a", [
       "--writes-start", file("writes-start"),
@@ -1320,6 +1363,7 @@ async function candidateGateBody(): Promise<{
       return answers;
     };
     /* The settled board before any write: two rounds in a row that agree. */
+    progress("settle board and measure warm operation");
     let previous = await round(false);
     for (const until = performance.now() + BASELINE_SETTLE_MS; performance.now() < until;) {
       await Bun.sleep(500);
@@ -1344,7 +1388,7 @@ async function candidateGateBody(): Promise<{
     })();
 
     /* ---- warm operation ---- */
-    if (induced.includes("runtime-stall")) { runtimeHost.stall(true); note("induced: the runtime host stopped answering"); }
+    if (runtimeStall) { runtimeHost.stall(true); note("induced: reused runtime sockets stopped answering"); }
     fs.writeFileSync(file("writes-start"), "1");
     const external = child("writer", [
       "--registry", dataset.filename,
@@ -1360,13 +1404,18 @@ async function candidateGateBody(): Promise<{
         await Bun.sleep(Math.max(0, SCOPE_ROUND_MS - (performance.now() - startedAt)));
       }
     };
-    await phase(WARM_MS);
-    if (induced.includes("runtime-stall")) {
+    // Let the measured production client hit its own deadline while the proxy
+    // holds a runtime request; the fault applies to fresh and pooled sockets.
+    await phase(runtimeStall ? WARM_MS + RUNTIME_SNAPSHOT_DEADLINE_MS : WARM_MS);
+    if (runtimeStall) {
       runtimeHost.stall(false);
-      note(`induced: the runtime host answers again after holding ${runtimeHost.stalled()} call(s)`);
+      const held = runtimeHost.stalled();
+      if (held === 0) throw new Error("runtime stall did not hold a request on a reused connection");
+      note(`induced: held ${held} runtime call(s) on reused connections`);
     }
 
     /* ---- release handover: B boots beside the serving A ---- */
+    progress("handover to release B");
     note("warm operation measured; starting release B");
     servingCounting = true;
     const successorStarted = performance.now();
@@ -1467,8 +1516,8 @@ async function candidateGateBody(): Promise<{
       deliveriesBefore, deliveriesAfter: rowsOf(dataset.filename, "heldDeliveries", retainedDeliveryIds),
       launchesBefore: pendingLaunches, launchesAfter: rowsOf(dataset.filename, "receipts", pendingLaunchIds),
     });
-    const deliveryPreserved = deliveryEvidence.preserved;
-    note(`delivery evidence: ${deliveryEvidence.settledOnDeadRecipients} of ${deadRecipientIds.size} open deliveries to dead recipients settled; changed ${deliveryEvidence.changed.length}${deliveryEvidence.changed.length ? `: ${deliveryEvidence.changed.slice(0, 8).join(", ")}` : ""}`);
+    const deliveryPreserved = deliveryEvidence.preserved && deliveryEvidence.settledOnDeadRecipients === deadRecipientIds.size;
+    note(`delivery evidence: ${deliveryEvidence.settledOnDeadRecipients} of ${deadRecipientIds.size} open deliveries to dead recipients settled, ${livingRecipientIds.size} open deliveries seeded for a live worker, changed ${deliveryEvidence.changed.length}${deliveryEvidence.changed.length ? `: ${deliveryEvidence.changed.slice(0, 8).join(", ")}` : ""}`);
     if (externalOutcome.error) note(`separate writer: ${externalOutcome.error}`);
     /* Keep completion separate from the elapsed time of an unfinished activation. */
     const activationOf = (report: Record<string, unknown>, since: number | null) => {
@@ -1509,6 +1558,7 @@ async function candidateGateBody(): Promise<{
     if (!serverStall && (scale < 1 || inducedDelayMs || induced.length)) note("browser: skipped, this run is a refusal already");
     else {
       try {
+        progress("measure browser");
         browserResult = await browserPhase({
           root, env, registry: dataset.filename, conversations: dataset.conversations,
           keys: entrySubjects.map(({ key, servers }) => ({ key, servers })), children, note,
@@ -1645,10 +1695,10 @@ async function candidateGateBody(): Promise<{
 
 /** Both the full gate and its isolated startup refusal control pass through
  * the same report attachment used by the deployment gate. */
-async function gateMain(): Promise<CandidatePerformanceEvidence> {
+async function gateMain(progress: (phase: string) => void): Promise<CandidatePerformanceEvidence> {
   const result = option("--probe-browser-refusal")
     ? await browserRefusalProbeMain()
-    : await candidateGateBody();
+    : await candidateGateBody(progress);
   return finalizeCandidatePerformanceReport(result.report, result.browserPhase?.browserStartupError);
 }
 
@@ -1669,8 +1719,8 @@ async function curatorMain(): Promise<void> {
 }
 
 if (import.meta.main && option("--seed-census")) {
-  const { buildRegistryPerformanceDataset } = await import("@/lib/agent/registryPerformanceDataset");
-  const dataset = buildRegistryPerformanceDataset(option("--seed-census")!);
+  const { buildRegistryPerformanceDataset, REGISTRY_PERFORMANCE_SHAPE } = await import("@/lib/agent/registryPerformanceDataset");
+  const dataset = buildRegistryPerformanceDataset(option("--seed-census")!, REGISTRY_PERFORMANCE_SHAPE, { openDeliveriesToWorker: true });
   previousReleaseSchema(dataset.filename);
   console.log(JSON.stringify({ rows: dataset.rows, receipts: dataset.receipts, payloadBytes: dataset.payloadBytes }));
   process.exit(0);
@@ -1693,8 +1743,23 @@ if (import.meta.main) {
   } else if (mode === "viewer") {
     await viewerMain();
   } else {
-    const report = await gateMain();
-    console.log(CANDIDATE_PERFORMANCE_REPORT_PREFIX + JSON.stringify(report));
+    const emit = process.env.LLV_CANDIDATE_PERFORMANCE_PROGRESS === "1"
+      ? (line: string) => fs.writeSync(1, `[candidate performance] ${line}\n`)
+      : undefined;
+    emit?.("scenario started");
+    const finishLoad = await startCandidateLoadSampler();
+    // Keep diagnostic checkpoints on their own record type. The final report
+    // marker is reserved for a scenario that returned.
+    const checkpoint = () => emit?.(`partial load ${JSON.stringify({ ...finishLoad("checkpoint"), partial: true })}`);
+    const timer = emit && setInterval(checkpoint, 10_000).unref();
+    const report = await gateMain(phase => {
+      emit?.(`phase ${phase}`);
+      checkpoint();
+    }).finally(() => clearInterval(timer));
+    const load = finishLoad();
+    console.log(CANDIDATE_PERFORMANCE_REPORT_PREFIX + JSON.stringify({
+      ...report, load, cpu: load.containerCpuSeconds, scenario: CANDIDATE_PERFORMANCE_SCENARIO,
+    }));
     process.exit(report.ok ? 0 : 1);
   }
 }

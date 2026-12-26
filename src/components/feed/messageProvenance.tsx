@@ -25,7 +25,7 @@ import { useStructuredUserProvenance } from "./structuredUserProvenance";
  * Codex structured rows carry marker provenance; a receipt still takes
  * precedence when the delivered text itself begins with a marker.
  *
- * The lookup travels by context so every FeedItem — focused pane, compact
+ * The lookup travels by context so every feed row — focused pane, compact
  * canvas pane — reads the same resolution without threading a prop through
  * the row tree. A surface that mounts no provider (demo renderer, tests) gets
  * the empty lookup and keeps today's rendering.
@@ -34,7 +34,9 @@ export interface ProvenanceLookup {
   /** Delivery evidence for one feed row — the Claude ledger's id join first,
       then the occurrence join — or null when nothing proves its authorship. */
   forItem(item: Item): MatchedDeliveryProvenance | null;
-  inboxPartsFor?(engineMessageId: string): DeliveredMessageProvenance["parts"];
+  /** The ledger's evidence for one delivered Claude record by its engine id:
+      its author, or the parts of a batched delivery. */
+  messageFor?(engineMessageId: string): DeliveredMessageProvenance | undefined;
   /**
    * WHICH submission a delivery identity belongs to (#1950 round 2): the
    * `dedup` token a structured Codex record carries in its own marker,
@@ -336,7 +338,8 @@ function wantedEvidence(items: readonly FeedEntry[], pending: readonly string[])
   const memory = new Map<string, number>();
   const candidates: Item[] = [];
   const seenDedup = new Set<string>();
-  for (const { item, submissionDedup } of items) {
+  const seenDelivery = new Set<string>();
+  for (const { item, submissionDedup, deliveryId, delivered } of items) {
     const candidate = occurrenceCandidate(item);
     if (candidate) candidates.push(item);
     const memoryKey = item.structuredUserRef ?? nativeUserRefFor(item) ?? (item.kind === "sysmsg" ? item.deliveredMessage?.engineMessageId : null);
@@ -346,6 +349,11 @@ function wantedEvidence(items: readonly FeedEntry[], pending: readonly string[])
       drivers.push({ item, engineMessageId: item.deliveredMessage.engineMessageId, tsMs: candidate?.tsMs ?? Number.NaN, token });
     } else if (((item.kind === "user" && !item.selectedContext) || (item.kind === "tmsg" && item.internal && rawUserTextFor(item))) && candidate) {
       drivers.push({ item, engineMessageId: null, tsMs: candidate.tsMs, token });
+    }
+    /* A picture sent without words has no other row to ask for its sender. */
+    if (delivered && deliveryId && !seenDelivery.has(deliveryId)) {
+      seenDelivery.add(deliveryId);
+      drivers.push({ item, engineMessageId: deliveryId, tsMs: Number.NaN, token: "" });
     }
     /* One driver per RECORD, not per row: an image-only send paints several
        attachment rows that share one identity, and they need one answer. */
@@ -429,7 +437,7 @@ function lookupFor(
   const memoryKey = (item: Item) => item.structuredUserRef ?? nativeUserRefFor(item) ?? (item.kind === "sysmsg" ? item.deliveredMessage?.engineMessageId : null);
   return {
     forItem,
-    inboxPartsFor: id => data.messages[id]?.parts,
+    messageFor: id => data.messages[id],
     memoryFor: item => {
       const key = memoryKey(item);
       return key ? data.memoryOffers?.[key] ?? [] : [];

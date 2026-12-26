@@ -41,8 +41,8 @@ for (const engine of ["codex", "claude"] as const) test.each([
   if (native) expect(f.attempt().launchId).toBe(f.launches[0]!);
 });
 
-for (const engine of ["codex", "claude"] as const) test.each([false, true] as const)(
-  `${engine} reconciles the parked second launch automatically without replacing native work (native=%s)`, async native => {
+for (const engine of ["codex", "claude"] as const) for (const native of [false, true]) test(
+  `${engine} reconciles the parked second launch automatically without replacing native work (native=${native})`, async () => {
   const f = await fixture(`${engine}-manual-second-${native}`, undefined, engine);
   f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
@@ -94,8 +94,8 @@ for (const engine of ["codex", "claude"] as const) test.each([false, true] as co
   if (native) expect(f.attempt().launchId).toBe(original);
 });
 
-for (const engine of ["codex", "claude"] as const) test.skipIf(process.platform === "win32").each([false, true] as const)(
-  `${engine} preserves a pending skip during parked retirement (remote failure=%s)`, async remoteFailure => {
+for (const engine of ["codex", "claude"] as const) for (const remoteFailure of [false, true]) test.skipIf(process.platform === "win32")(
+  `${engine} preserves a pending skip during parked retirement (remote failure=${remoteFailure})`, async () => {
   const f = await fixture(`${engine}-parked-skip-${remoteFailure}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
@@ -150,8 +150,8 @@ for (const engine of ["codex", "claude"] as const) test.skipIf(process.platform 
   }
 });
 
-for (const engine of ["codex", "claude"] as const) for (const operations of ["matched", "unknown"] as const) test.each([false, true] as const)(
-  `${engine} retains a non-role-memory failed receipt with native evidence (${operations}, skip=%s)`, async skip => {
+for (const engine of ["codex", "claude"] as const) for (const operations of ["matched", "unknown"] as const) for (const skip of [false, true]) test(
+  `${engine} retains a non-role-memory failed receipt with native evidence (${operations}, skip=${skip})`, async () => {
   const f = await fixture(`${engine}-other-failure-${operations}-${skip}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, "structured spawn runtime snapshot has no session after 300000ms");
@@ -171,8 +171,8 @@ for (const engine of ["codex", "claude"] as const) for (const operations of ["ma
   else expect(loadPipelines()[0]).toEqual(before);
 });
 
-for (const engine of ["codex", "claude"] as const) test.each([false, true] as const)(
-  `${engine} takes its original report during a role wait (fresh controller=%s)`, async restart => {
+for (const engine of ["codex", "claude"] as const) for (const restart of [false, true]) test(
+  `${engine} takes its original report during a role wait (fresh controller=${restart})`, async () => {
   const f = await fixture(`${engine}-report-wait-${restart}`, undefined, engine);
   const entry = f.stage();
   f.registry.failSpawn(f.launches[0]!, new RoleMemoryChanged().message);
@@ -251,3 +251,94 @@ test.each(["absent", "queued", "uncertain", "delivered", "foreign", "read-failed
     expect(f.attempt().roleMemoryDispatchWait).toBeDefined();
   }
 });
+
+test.each(["retry", "automatic", "unstaged", "native", "delivered", "journal", "late-host", "pruned", "foreign"] as const)(
+  "a parked failed dispatch reconciles its original journal and generation (%s)", async mode => {
+    const f = await fixture(`expired-${mode}`);
+    const launchId = f.launches[0]!;
+    const conversationId = f.attempt().conversationId!;
+    const entry = mode === "unstaged" ? null : f.stage("live");
+    const refusal = new RoleMemoryChanged().message;
+    f.registry.failSpawn(launchId, entry ? refusal : `${refusal}; first message unavailable`);
+    expect(f.production.spawnReceipt(launchId)?.roleMemoryRetrySafe).toBe(false);
+    const journal = new RuntimeJournal(path.join(process.env.LLV_STATE_DIR!, `expired-${mode}.sqlite`), { structuredHosts: true });
+    cleanups.push(() => journal.close());
+    let unavailable = true;
+    let reads = 0;
+    const client = {
+      operationStatus: async (id: string) => {
+        if (unavailable) throw new Error("journal offline");
+        return journal.operationResult(id);
+      },
+      launchDispatchEvidence: async (conversation: string, launch: string, message: string) => {
+        expect([conversation, launch, message]).toEqual([conversationId, launchId, `spawn_message_${launchId}`]);
+        reads++;
+        const evidence = journal.launchDispatchEvidence(conversation, launch, message);
+        return mode === "pruned" ? { ...evidence, retentionFloorSeq: 1 } : evidence;
+      },
+    } as RuntimeHostClient;
+    const ports = defaultPipelinePorts({ spawnRecoveryClient: () => client });
+    f.h.ports.failStoppedStageLaunch = ports.failStoppedStageLaunch;
+    f.h.ports.originalLaunchOperations = ports.originalLaunchOperations;
+    f.h.ports.spawnAgent = f.normalSpawn;
+    f.h.advanceWallClock(11 * 60_000);
+    await tickPipelines([], f.h.ports);
+    const parked = loadPipelines()[0]!;
+    expect(parked.state).toBe("needs_decision");
+    expect(parked.stateDetail).toContain("receipt failed");
+    expect(f.registry.spawnReceipt(launchId)?.retryClaim).toBeUndefined();
+    unavailable = false;
+    if (mode === "delivered" && entry) {
+      f.h.ports.firstMessageDelivery = () => ({ operationId: `spawn_message_${launchId}`, conversationId,
+        state: "delivered", kind: "send", evidence: "delivery-record", clientMessageId: null,
+        reason: null, acceptedAt: null, settledAt: null, duplicateRisk: true, resend: null });
+      await tickPipelines([], f.h.ports);
+      expect(f.attempt()).toMatchObject({ state: "running", launchId, agentPath: entry.artifactPath });
+      expect(f.replacements).toHaveLength(0);
+      return;
+    }
+    if ((mode === "native" || mode === "journal" || mode === "foreign") && entry) {
+      const owner = mode === "foreign" ? "conversation_foreign" : conversationId;
+      journal.executeOperation({ kind: "spawn", operationId: launchId, idempotencyKey: launchId,
+        conversationId: owner, engine: "codex", cwd: parked.worktreeDir!, prompt: "Build safely" });
+      journal.append({ scope: { type: "session", id: owner }, kind: "session-status", payload: {
+        conversationId: owner, sessionKey: entry.key, artifactPath: entry.artifactPath, cwd: parked.worktreeDir!,
+        hostKind: "codex-app-server", host: "hosted", turn: "idle", activeTurnId: null, provenance: "structured",
+      } });
+      const id = `spawn_message_${launchId}`;
+      journal.executeOperation({ kind: "send", operationId: id, idempotencyKey: id, conversationId: owner, text: "Build safely" });
+      journal.transitionOperation(id, "delivered");
+      if (mode !== "journal") nativeStart("codex", entry.artifactPath, f.h.ports.now());
+      await tickPipelines([], f.h.ports);
+      if (mode !== "foreign") {
+        expect(f.attempt()).toMatchObject({ state: "running", launchId, agentPath: entry.artifactPath,
+          roleMemoryDelivery: { launchId, conversationId } });
+        expect(f.attempt().roleMemoryDispatchWait).toBeUndefined();
+      } else expect(loadPipelines()[0]).toEqual(parked);
+      expect(f.replacements).toHaveLength(0);
+      return;
+    }
+    if (mode === "late-host" && entry) {
+      const claim = f.h.ports.claimSpawnRetry;
+      f.h.ports.claimSpawnRetry = async (...args) => {
+        const result = await claim(...args);
+        f.registry.upsert({ ...entry, structuredTerminationSurvivors: [captureProcessIdentity(process.pid)] });
+        return result;
+      };
+    }
+    const { patchPipeline } = await import("./engine");
+    if (mode === "automatic") await tickPipelines([], f.h.ports);
+    const result = mode === "automatic" ? undefined : await patchPipeline(parked.id, { action: "retry-stage" }, f.h.ports);
+    expect(reads).toBe(mode === "pruned" ? 1 : 2);
+    if (mode === "pruned" || mode === "late-host") {
+      expect(result?.status).toBe(409);
+      expect(f.attempt().launchId).toBe(launchId);
+      expect(f.replacements).toHaveLength(0);
+      return;
+    }
+    expect(result?.error).toBeUndefined();
+    expect(f.attempt().retiredLaunches?.map(row => row.launchId)).toEqual([launchId]);
+    for (let tick = 0; tick < 6; tick++) { f.h.advanceWallClock(1_000); await tickPipelines([], f.h.ports); }
+    expect(f.replacements).toHaveLength(1);
+    expect(f.replacements[0]).not.toBe(launchId);
+  });

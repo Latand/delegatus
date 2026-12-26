@@ -38,7 +38,7 @@ export function chooseReseatTarget(
       limits: observation.limits,
       provenance: observation.provenance,
       observedAt: Date.parse(observation.observedAt),
-      authCheckedAt: Date.parse(observation.authCheckedAt),
+      authCheckedAt: Date.parse(observation.authCheckedAt ?? ""),
     }, now, { model });
     const spending = observation.engine === "codex" && observation.limits?.credits?.hasCredits === true
       && account?.spendCredits === true;

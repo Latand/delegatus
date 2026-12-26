@@ -61,7 +61,7 @@ test("a row outside the settlement window, without a timestamp, or with other te
 });
 
 test("rows the parser or ledger already attributed consume their occurrence so it cannot drift", () => {
-  const structuredRelay: Item = { kind: "tmsg", ts: iso(200), dir: "in", peer: "reviewer", summary: "", text: RELAY_TEXT, internal: true };
+  const structuredRelay: Item = { kind: "tmsg", ts: iso(200), peer: "reviewer", summary: "", text: RELAY_TEXT, internal: true };
   const operatorRepeat = user(40_000);
   const assigned = assignDeliveredOccurrences([structuredRelay, operatorRepeat], [relay(0)]);
   expect(assigned.has(structuredRelay)).toBe(true);

@@ -1,15 +1,19 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { currentLegatusSeat, legatusSeatProjectAccess } from "@/lib/orchestrator/legatusSeat";
+import { existingTeamStore } from "@/lib/team/store";
 import { canonicalOrchestratorProject, orchestratorSeatFor } from "@/lib/orchestrator/seats";
 import { textLengthError } from "@/lib/textLimits";
 import { normalizeMaintenanceWindow, type MaintenanceWindow } from "@/lib/boardMaintenance/window";
 import { changeRelease, normalizeRelease, type ReleaseSetting, type ReleaseSettingChange } from "@/lib/release/settings";
 import fs from "node:fs";
 import { autonomyActive, changeAutonomy, endedAutonomy, type AutonomySetting, type AutonomyChange, type AutonomyDecisionInput } from "./autonomy";
-import { changeTurbo, endedTurbo, upsertTurboSwitches, TURBO_HISTORY_LIMIT, type TurboChange, type TurboChangeContext, type TurboSetting } from "./turbo";
+import { changeTurbo, endedTurbo, projectTurboAutonomy, syncTurboAutonomy, turboBelongsToProject, upsertTurboSwitches, TURBO_HISTORY_LIMIT, type TurboChange, type TurboChangeContext, type TurboSetting } from "./turbo";
 
 import { statePath } from "@/lib/configDir";
 import { ROTATION_THRESHOLD_FRACTION } from "@/lib/orchestrator/contextPolicy";
 import { applyLineEdits, type LineEdits, type LineTarget } from "@/lib/lineEdits";
-import type { LegacyImportHooks, LegacyImportOutcome } from "@/lib/state/legacyImport";
+import type { Database } from "bun:sqlite";
+import { legacyDatabasePath, type LegacyImportHooks, type LegacyImportOutcome } from "@/lib/state/legacyImport";
 import { LegacyDocumentStore } from "@/lib/state/legacyDocumentStore";
 
 import { seatMayInheritInstruction, hasUnknownAuthor, previewSeatTickInstructions, seatTickInstructionLines, type SeatNoteRemoval, type SeatTickInstructionLine } from "./seatTickInstructions";
@@ -74,14 +78,31 @@ export const SEAT_TICK_PROMPT_LIMIT = 16_000;
  * the indefinite off switch and nothing bounds it. It is what keeps a stored
  * number a number, so a typo cannot write an interval no clock can express.
  */
+const LEGATUS_DEFAULT_WAKE_INTERVAL_MS = 30 * 60_000;
+const LEGATUS_MIN_WAKE_INTERVAL_MINUTES = 5;
+const LEGATUS_SCHEDULE_HISTORY_LIMIT = 50;
+
 export const SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES = 365 * 24 * 60;
 
 /** Who changed a project's tick. Server-derived; never a caller's claim. */
+export function legatusSettingsActor(conversationId: string | null): SeatTickSettingsActor | null {
+  const seat = currentLegatusSeat(conversationId);
+  return seat ? { kind: "legatus", conversationId, project: seat.project, seatEpoch: seat.seatEpoch } : null;
+}
+
+export function seatTickSettingsActorCanReach(actor: SeatTickSettingsActor, project: string): boolean {
+  if (actor.kind !== "legatus") return true;
+  const seat = currentLegatusSeat(actor.conversationId);
+  if (!seat || seat.project !== actor.project || seat.seatEpoch !== actor.seatEpoch) return false;
+  if (project === seat.project) return !seat.workspace || existingTeamStore()?.member(seat.workspace.memberId)?.status === "active";
+  return legatusSeatProjectAccess(seat)(project);
+}
+
 export interface SeatTickSettingsActor {
   /** `manager` is a designated seat, `gateway` the operator's own session,
       `agent` any other identified session, `unidentified` a caller no evidence
       named. */
-  kind: "manager" | "agent" | "gateway" | "unidentified";
+  kind: "manager" | "legatus" | "agent" | "gateway" | "unidentified";
   conversationId: string | null;
   /** The actor's own canonical project, when one is known — so a change made
       to another project's tick reads as exactly that. */
@@ -100,21 +121,38 @@ export interface BoardMaintenanceSetting {
   setBy: SeatTickSettingsActor;
 }
 export const AUTO_ROTATE_DEFAULT_PERCENT = Math.round(ROTATION_THRESHOLD_FRACTION * 100);
+/** With auto-rotation on, a seat conversation older than this rotates at its next idle moment. */
+export const AUTO_ROTATE_DEFAULT_AGE_HOURS = 6;
+export const AUTO_ROTATE_MAX_AGE_HOURS = 168;
 export interface AutoRotateSetting {
   enabled: boolean;
   thresholdPercent: number;
+  /** Rotate once the seat conversation is older than this many hours; 0 turns
+      the age rule off. Absent means the default. */
+  maxAgeHours?: number;
   updatedAt: string;
   setBy: SeatTickSettingsActor;
   why: string | null;
 }
+interface LegatusScheduleChange {
+  at: string;
+  by: SeatTickSettingsActor;
+  enabled: boolean;
+  wakeIntervalMinutes: number | null;
+  why: string | null;
+}
+
 export interface SeatTickSettings {
+  legatusScheduleHistory?: LegatusScheduleChange[];
   autonomy?: AutonomySetting | null;
   autonomyHistory?: AutonomySetting[];
-  /** Turbo mode (docs/design/turbo-mode.md), independent of autonomy and of the wakes. */
+  /** Turbo mode (docs/design/turbo-mode.md), optionally timed by a full-autonomy episode. */
   turbo?: TurboSetting | null;
   turboHistory?: TurboSetting[];
   release?: ReleaseSetting | null;
   autoRotate?: AutoRotateSetting | null;
+  /** Absent is the default (on); null is a stored record that could not be
+      read, which stays off until someone sets it again. */
   maintenance?: BoardMaintenanceSetting | null;
   curation?: BoardMaintenanceSetting | null;
   project: string;
@@ -184,6 +222,7 @@ export interface EffectiveSeatTickSettings {
       controller persists the reversion when it sees it. */
   lapsed: boolean;
   setBy: SeatTickSettingsActor | null;
+  legatusScheduleHistory?: LegatusScheduleChange[];
 }
 
 export interface SeatTickSettingsChange {
@@ -191,7 +230,7 @@ export interface SeatTickSettingsChange {
   turbo?: TurboChange;
   autonomyDecision?: AutonomyDecisionInput;
   release?: ReleaseSettingChange;
-  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; why?: string | null };
+  autoRotate?: { enabled?: boolean; thresholdPercent?: number | string | null; maxAgeHours?: number | string | null; why?: string | null };
   maintenance?: { enabled?: boolean; intervalHours?: number | string | null; window?: MaintenanceWindow | null };
   curation?: { enabled?: boolean; intervalHours?: number | string | null };
   enabled?: boolean;
@@ -244,7 +283,7 @@ function normalizeActor(value: unknown): SeatTickSettingsActor | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const kind = raw.kind;
-  if (kind !== "manager" && kind !== "agent" && kind !== "gateway" && kind !== "unidentified") return null;
+  if (kind !== "manager" && kind !== "legatus" && kind !== "agent" && kind !== "gateway" && kind !== "unidentified") return null;
   return {
     kind,
     conversationId: typeof raw.conversationId === "string" && raw.conversationId ? raw.conversationId.slice(0, 200) : null,
@@ -278,16 +317,24 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
   const empty = defaultSeatTickSettings(project);
   if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
   const raw = value as Record<string, unknown>;
-  return withInstructionLines({
+  const turbo = normalizeTurbo(raw.turbo, project);
+  return withInstructionLines(mapTurboEpisodes({
     project,
+    ...(Array.isArray(raw.legatusScheduleHistory) ? { legatusScheduleHistory: raw.legatusScheduleHistory.slice(-LEGATUS_SCHEDULE_HISTORY_LIMIT).flatMap(entry => {
+      const by = normalizeActor(entry?.by);
+      const at = isoOrNull(entry?.at);
+      return at && by?.kind === "legatus" && typeof entry.enabled === "boolean"
+        ? [{ at, by, enabled: entry.enabled, wakeIntervalMinutes: normalizeInterval(entry.wakeIntervalMinutes),
+          why: typeof entry.why === "string" ? entry.why.slice(0, REASON_LIMIT) : null }] : [];
+    }) } : {}),
     ...(normalizeAutonomy(raw.autonomy) ? { autonomy: normalizeAutonomy(raw.autonomy) } : {}),
     ...(Array.isArray(raw.autonomyHistory) ? { autonomyHistory: raw.autonomyHistory.map(normalizeAutonomy).filter((entry): entry is AutonomySetting => entry !== null) } : {}),
-    ...(normalizeTurbo(raw.turbo) ? { turbo: normalizeTurbo(raw.turbo) } : {}),
-    ...(Array.isArray(raw.turboHistory) ? { turboHistory: raw.turboHistory.map(normalizeTurbo).filter((entry): entry is TurboSetting => entry !== null).slice(-TURBO_HISTORY_LIMIT) } : {}),
+    ...(turbo ? { turbo } : {}),
+    ...(Array.isArray(raw.turboHistory) ? { turboHistory: raw.turboHistory.map(entry => normalizeTurbo(entry, project)).filter((entry): entry is TurboSetting => entry !== null).slice(-TURBO_HISTORY_LIMIT) } : {}),
     ...(normalizeRelease(raw.release) ? { release: normalizeRelease(raw.release) } : {}),
     ...(normalizeAutoRotate(raw.autoRotate) ? { autoRotate: normalizeAutoRotate(raw.autoRotate) } : {}),
     ...(normalizeMaintenance(raw.curation) ? { curation: normalizeMaintenance(raw.curation) } : {}),
-    ...(normalizeMaintenance(raw.maintenance, true) ? { maintenance: normalizeMaintenance(raw.maintenance, true) } : {}),
+    ...(raw.maintenance != null ? { maintenance: normalizeMaintenance(raw.maintenance, true) } : {}),
     enabled: raw.enabled !== false,
     wakeIntervalMinutes: normalizeInterval(raw.wakeIntervalMinutes),
     reason: typeof raw.reason === "string" && raw.reason.trim() ? raw.reason.slice(0, REASON_LIMIT) : null,
@@ -301,7 +348,7 @@ function normalizeRow(project: string, value: unknown): SeatTickSettings {
     updatedAt: isoOrNull(raw.updatedAt),
     setBy: normalizeActor(raw.setBy),
     ...(Array.isArray(raw.instructionLines) ? { instructionLines: raw.instructionLines as SeatTickInstructionLine[] } : {}),
-  });
+  }, decodeTurboAuthority));
 }
 
 function withInstructionLines(settings: SeatTickSettings): SeatTickSettings {
@@ -320,12 +367,12 @@ function normalizeAutonomy(value: unknown): AutonomySetting | null {
 }
 
 /** A row written by a newer or older release still loads; a malformed one reads as off. */
-function normalizeTurbo(value: unknown): TurboSetting | null {
+function normalizeTurbo(value: unknown, project: string): TurboSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as TurboSetting;
   const actor = normalizeActor(raw.setBy);
   if (!actor || typeof raw.enabled !== "boolean" || !isoOrNull(raw.startedAt) || !isoOrNull(raw.updatedAt)
-    || (raw.until !== null && !isoOrNull(raw.until))) return null;
+    || (raw.until !== null && !isoOrNull(raw.until)) || !turboBelongsToProject(raw, project)) return null;
   const credits = raw.credits && typeof raw.credits === "object" && typeof raw.credits.approved === "boolean" && Array.isArray(raw.credits.accounts)
     ? { ...raw.credits, accounts: raw.credits.accounts.filter((id): id is string => typeof id === "string"), withdrawnBy: raw.credits.withdrawnBy ? normalizeActor(raw.credits.withdrawnBy) : null }
     : { approved: false, accounts: [], approvedAt: null, withdrawnAt: null, withdrawnBy: null, withdrawnWhy: null };
@@ -333,13 +380,21 @@ function normalizeTurbo(value: unknown): TurboSetting | null {
     switches: Array.isArray(raw.switches) ? upsertTurboSwitches([], raw.switches.filter(row => row && typeof row === "object" && typeof row.conversationId === "string")) : [] };
 }
 
+/** The age limit in hours a stored setting gives; 0 means the age rule is off. */
+export function autoRotateMaxAgeHours(setting: Pick<AutoRotateSetting, "maxAgeHours"> | null | undefined): number {
+  return setting?.maxAgeHours ?? AUTO_ROTATE_DEFAULT_AGE_HOURS;
+}
+
 function normalizeAutoRotate(value: unknown): AutoRotateSetting | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const r = value as Partial<AutoRotateSetting>;
   const actor = normalizeActor(r.setBy);
+  const age = r.maxAgeHours;
   return typeof r.enabled === "boolean" && Number.isInteger(r.thresholdPercent)
     && r.thresholdPercent! >= 50 && r.thresholdPercent! <= 90 && isoOrNull(r.updatedAt) && actor
-    ? { enabled: r.enabled, thresholdPercent: r.thresholdPercent!, updatedAt: r.updatedAt!, setBy: actor,
+    ? { enabled: r.enabled, thresholdPercent: r.thresholdPercent!,
+      ...(Number.isInteger(age) && age! >= 0 && age! <= AUTO_ROTATE_MAX_AGE_HOURS ? { maxAgeHours: age } : {}),
+      updatedAt: r.updatedAt!, setBy: actor,
       why: typeof r.why === "string" ? redactMonitorText(r.why).trim().slice(0, 200) || null : null } : null;
 }
 
@@ -379,10 +434,36 @@ function readLegacySettingsFile(filePath: string): SeatTickSettingsFile {
 
 const projectKey = (project: string) => `p:${project}`;
 
+type StoredTurboSetting = TurboSetting & {
+  authority?: { approved: boolean; updatedAt: string };
+};
+
+/** Older readers see linked Turbo and separately capped credit approvals as off.
+ * Keep the episode ID and switch ledger visible so they can restore live tiers. */
+function encodeTurboAuthority(turbo: TurboSetting): StoredTurboSetting {
+  const linked = turbo.autonomyEpisode !== undefined;
+  if (!linked && (!turbo.credits.approved || turbo.credits.until === undefined)) return turbo;
+  return { ...turbo, enabled: !linked && turbo.enabled, credits: { ...turbo.credits, approved: false },
+    ...(turbo.enabled ? { authority: { approved: turbo.credits.approved, updatedAt: turbo.updatedAt } } : {}) };
+}
+
+function decodeTurboAuthority(stored: StoredTurboSetting): TurboSetting {
+  if (!stored.authority) return stored;
+  const { authority, ...turbo } = stored;
+  // A legacy edit or tier return can end this grant. A new enable has its own ID.
+  if (authority.updatedAt !== turbo.updatedAt || turbo.endedAt !== null || turbo.noticeOff || turbo.revertedAt) return turbo;
+  return { ...turbo, enabled: true, credits: { ...turbo.credits, approved: authority.approved === true } };
+}
+
+function mapTurboEpisodes(row: SeatTickSettings, convert: (turbo: TurboSetting) => TurboSetting): SeatTickSettings {
+  if (!row.turbo && !row.turboHistory?.length) return row;
+  return { ...row, ...(row.turbo ? { turbo: convert(row.turbo) } : {}),
+    ...(row.turboHistory?.length ? { turboHistory: row.turboHistory.map(convert) } : {}) };
+}
+
 /**
  * The settings in `state.sqlite` (#1870 slice 5): one `p:<project>` row per
- * configured project. `seat_tick_settings` answers a revision derived from the
- * row itself, so the row is stored exactly as it was normalized from the file.
+ * configured project. File and SQLite reads project the same settings revision.
  */
 // Account selection can reach this module while the state-store graph loads.
 // Construct only on first access, after that graph has finished initializing.
@@ -393,15 +474,17 @@ function settingsStore(): LegacyDocumentStore<SeatTickSettingsFile> {
     migrationId: "seat-tick-settings-json-v1",
     busyMessage: "seat tick settings are busy",
     parse: parseSettingsBody,
-    toRows: (file) => Object.entries(file.projects).map(([project, row]) => ({ key: projectKey(project), value: row })),
+    toRows: (file) => Object.entries(file.projects).map(([project, row]) => ({ key: projectKey(project), value: mapTurboEpisodes(row, encodeTurboAuthority) })),
     fromRows: (rows) => ({
       version: SEAT_TICK_SETTINGS_SCHEMA_VERSION,
       projects: Object.fromEntries(rows.map((row) => {
+        const project = row.key.slice(2);
         const settings = row.value as SeatTickSettings;
-        return [settings.project, settings] as const;
+        return [project, mapTurboEpisodes(settings.project === project ? settings : { ...settings, project }, decodeTurboAuthority)] as const;
       })),
     }),
-    toFile: (file) => ({ ...file, projects: Object.fromEntries(Object.entries(file.projects).map(([project, row]) => [project, withInstructionLines(row)])) }),
+    toFile: (file) => ({ ...file, projects: Object.fromEntries(Object.entries(file.projects)
+      .map(([project, row]) => [project, withInstructionLines(mapTurboEpisodes(row, encodeTurboAuthority))])) }),
     readLegacy: readLegacySettingsFile,
     error: (message, cause) => new Error(message, { cause }),
   });
@@ -434,22 +517,49 @@ function withValidatedMaintenanceWindow(settings: SeatTickSettings): SeatTickSet
   return { ...settings, maintenance: window ? { ...maintenance, window } : null };
 }
 
+function localTurboHistory(history: TurboSetting[] | undefined, project: string): TurboSetting[] | undefined {
+  return history?.filter(episode => turboBelongsToProject(episode, project));
+}
+
+function withProjectTurbo(settings: SeatTickSettings, now: number): SeatTickSettings {
+  if (!settings.turbo && !settings.turboHistory) return settings;
+  const next = { ...settings };
+  const turbo = projectTurboAutonomy(settings, now);
+  if (turbo) next.turbo = turbo;
+  else delete next.turbo;
+  if (settings.turboHistory) next.turboHistory = localTurboHistory(settings.turboHistory, settings.project);
+  return next;
+}
+
 export function readSeatTickSettings(project: string, filePath = seatTickSettingsPath()): SeatTickSettings {
   const row = settingsStore().readRow(filePath, projectKey(project))?.value as SeatTickSettings | undefined;
-  return withInstructionLines(withValidatedMaintenanceWindow(row ?? defaultSeatTickSettings(project)));
+  const settings = row ? withProjectTurbo(mapTurboEpisodes({ ...row, project }, decodeTurboAuthority), Date.now()) : defaultSeatTickSettings(project);
+  return withInstructionLines(withValidatedMaintenanceWindow(settings));
 }
 
 export function readSeatTickSettingsFile(filePath = seatTickSettingsPath()): Record<string, SeatTickSettings> {
-  return Object.fromEntries(Object.entries(settingsStore().read(filePath).projects).map(([project, row]) => [project, withInstructionLines(withValidatedMaintenanceWindow(row))]));
+  const now = Date.now();
+  return Object.fromEntries(Object.entries(settingsStore().read(filePath).projects)
+    .map(([project, row]) => [project, withInstructionLines(withValidatedMaintenanceWindow(withProjectTurbo(row, now)))]));
 }
 
 /** Serialized read-modify-write of one project's row. Only that row is
     written, so two writers of different projects cannot clobber each other. */
 export function writeSeatTickSettings(project: string, settings: SeatTickSettings, filePath = seatTickSettingsPath()): void {
+  // Project succession copies a row. Episode-linked authorization stays with its original project.
+  const next = { ...settings, project };
+  if (next.turbo && !turboBelongsToProject(next.turbo, project)) delete next.turbo;
+  if (next.turboHistory) next.turboHistory = localTurboHistory(next.turboHistory, project);
   settingsStore().mutate(filePath, (file) => ({
-    next: { ...file, projects: { ...file.projects, [project]: withInstructionLines({ ...settings, project }) } },
+    next: { ...file, projects: { ...file.projects, [project]: withInstructionLines(next) } },
     result: undefined,
   }));
+}
+
+/** Board maintenance is on unless someone turned it off; a record that cannot
+    be read stays off. */
+function maintenanceEnabled(setting: SeatTickSettings["maintenance"]): boolean {
+  return setting === null ? false : setting?.enabled ?? true;
 }
 
 export function effectiveCurationSetting(settings: Pick<SeatTickSettings, "curation">) {
@@ -464,22 +574,30 @@ export function effectiveCurationSetting(settings: Pick<SeatTickSettings, "curat
  * was not running when it passed still reads the default afterwards, and a
  * setting with no expiry is simply one this function never rewrites.
  */
+export function seatTickDefaultInterval(project: string, ordinaryIntervalMs: number): number {
+  return isLegatusProject(project) ? LEGATUS_DEFAULT_WAKE_INTERVAL_MS : ordinaryIntervalMs;
+}
+
 export function effectiveSeatTickSettings(
   settings: SeatTickSettings,
   nowMs: number,
   defaultWakeIntervalMs: number,
 ): EffectiveSeatTickSettings {
   settings = withValidatedMaintenanceWindow(settings);
+  const legatus = isLegatusProject(settings.project);
+  defaultWakeIntervalMs = seatTickDefaultInterval(settings.project, defaultWakeIntervalMs);
   const intervalHours = settings.maintenance?.intervalHours ?? 3;
-  const maintenance = { enabled: settings.maintenance?.enabled ?? false, intervalHours, intervalMs: intervalHours * 3_600_000, window: settings.maintenance?.window ?? null };
+  const maintenance = { enabled: maintenanceEnabled(settings.maintenance), intervalHours, intervalMs: intervalHours * 3_600_000, window: settings.maintenance?.window ?? null };
   const expiry = settings.until ? Date.parse(settings.until) : Number.NaN;
   const lapsed = Number.isFinite(expiry) && expiry <= nowMs && !seatTickSettingsAreDefault(settings);
   const configured = settings.updatedAt !== null;
+  const turbo = endedTurbo(projectTurboAutonomy(settings, nowMs), nowMs);
+  const turboHistory = localTurboHistory(settings.turboHistory, settings.project);
   if (lapsed || seatTickSettingsAreDefault(settings)) {
     return {
       release: settings.release, curation: effectiveCurationSetting(settings), curationSetting: settings.curation, maintenance, maintenanceSetting: settings.maintenance, autoRotate: settings.autoRotate,
       autonomy: endedAutonomy(settings.autonomy, nowMs), autonomyHistory: settings.autonomyHistory,
-      turbo: endedTurbo(settings.turbo, nowMs), turboHistory: settings.turboHistory,
+      turbo, turboHistory,
       enabled: true,
       wakeIntervalMs: defaultWakeIntervalMs,
       reason: settings.reason,
@@ -494,16 +612,17 @@ export function effectiveSeatTickSettings(
       configured,
       lapsed,
       setBy: lapsed ? settings.setBy : null,
+      legatusScheduleHistory: settings.legatusScheduleHistory,
     };
   }
   return {
     release: settings.release, curation: effectiveCurationSetting(settings), curationSetting: settings.curation, maintenance, maintenanceSetting: settings.maintenance, autoRotate: settings.autoRotate,
     autonomy: endedAutonomy(settings.autonomy, nowMs), autonomyHistory: settings.autonomyHistory,
-    turbo: endedTurbo(settings.turbo, nowMs), turboHistory: settings.turboHistory,
+    turbo, turboHistory,
     enabled: settings.enabled,
     wakeIntervalMs: settings.wakeIntervalMinutes === null
       ? defaultWakeIntervalMs
-      : Math.round(settings.wakeIntervalMinutes * 60_000),
+      : Math.round(Math.max(legatus ? LEGATUS_MIN_WAKE_INTERVAL_MINUTES : 0, settings.wakeIntervalMinutes) * 60_000),
     reason: settings.reason,
     instructionLines: seatTickInstructionLines(settings),
     instructionsReviewedAt: settings.instructionsReviewedAt,
@@ -514,6 +633,7 @@ export function effectiveSeatTickSettings(
     configured,
     lapsed: false,
     setBy: settings.setBy,
+    legatusScheduleHistory: settings.legatusScheduleHistory,
   };
 }
 
@@ -531,16 +651,16 @@ export function effectiveSeatTickSettings(
  */
 export function seatTickSettingsAfterLapse(
   project: string,
-  lapsed: Pick<EffectiveSeatTickSettings, "reason" | "monitorPrompt" | "updatedAt" | "setBy"> & Partial<Pick<EffectiveSeatTickSettings, "instructionsReviewedAt" | "instructionLines" | "maintenanceSetting" | "curationSetting" | "autoRotate" | "release" | "autonomy" | "autonomyHistory" | "turbo" | "turboHistory">>,
+  lapsed: Pick<EffectiveSeatTickSettings, "reason" | "monitorPrompt" | "updatedAt" | "setBy"> & Partial<Pick<EffectiveSeatTickSettings, "instructionsReviewedAt" | "instructionLines" | "maintenanceSetting" | "curationSetting" | "autoRotate" | "release" | "autonomy" | "autonomyHistory" | "turbo" | "turboHistory" | "legatusScheduleHistory">>,
 ): SeatTickSettings {
-  const restored = defaultSeatTickSettings(project);
-  if (!lapsed.instructionsReviewedAt && !lapsed.reason && !lapsed.monitorPrompt && !lapsed.maintenanceSetting && !lapsed.curationSetting && !lapsed.autoRotate && !lapsed.release && !lapsed.autonomy && !lapsed.autonomyHistory?.length && !lapsed.turbo && !lapsed.turboHistory?.length) return restored;
-  return { ...restored, ...(lapsed.curationSetting ? { curation: lapsed.curationSetting } : {}), ...(lapsed.autonomy ? { autonomy: lapsed.autonomy } : {}), ...(lapsed.autonomyHistory ? { autonomyHistory: lapsed.autonomyHistory } : {}), ...(lapsed.turbo ? { turbo: lapsed.turbo } : {}), ...(lapsed.turboHistory ? { turboHistory: lapsed.turboHistory } : {}), ...(lapsed.release ? { release: lapsed.release } : {}), ...(lapsed.maintenanceSetting ? { maintenance: lapsed.maintenanceSetting } : {}), ...(lapsed.autoRotate ? { autoRotate: lapsed.autoRotate } : {}), instructionsReviewedAt: lapsed.instructionsReviewedAt, reason: lapsed.reason, ...(lapsed.instructionLines ? { instructionLines: lapsed.instructionLines } : {}), monitorPrompt: lapsed.monitorPrompt, updatedAt: lapsed.updatedAt, setBy: lapsed.setBy };
+  const restored = { ...defaultSeatTickSettings(project), ...(lapsed.legatusScheduleHistory ? { legatusScheduleHistory: lapsed.legatusScheduleHistory } : {}) };
+  if (!lapsed.instructionsReviewedAt && !lapsed.reason && !lapsed.monitorPrompt && lapsed.maintenanceSetting === undefined && !lapsed.curationSetting && !lapsed.autoRotate && !lapsed.release && !lapsed.autonomy && !lapsed.autonomyHistory?.length && !lapsed.turbo && !lapsed.turboHistory?.length) return restored;
+  return { ...restored, ...(lapsed.curationSetting ? { curation: lapsed.curationSetting } : {}), ...(lapsed.autonomy ? { autonomy: lapsed.autonomy } : {}), ...(lapsed.autonomyHistory ? { autonomyHistory: lapsed.autonomyHistory } : {}), ...(lapsed.turbo ? { turbo: lapsed.turbo } : {}), ...(lapsed.turboHistory ? { turboHistory: lapsed.turboHistory } : {}), ...(lapsed.release ? { release: lapsed.release } : {}), ...(lapsed.maintenanceSetting !== undefined ? { maintenance: lapsed.maintenanceSetting } : {}), ...(lapsed.autoRotate ? { autoRotate: lapsed.autoRotate } : {}), instructionsReviewedAt: lapsed.instructionsReviewedAt, reason: lapsed.reason, ...(lapsed.instructionLines ? { instructionLines: lapsed.instructionLines } : {}), monitorPrompt: lapsed.monitorPrompt, updatedAt: lapsed.updatedAt, setBy: lapsed.setBy };
 }
 
 export type SeatTickSettingsChangeResult =
   | { ok: true; settings: SeatTickSettings; notes?: string[]; replacedInherited?: SeatTickInstructionLine[] }
-  | { ok: false; error: string };
+  | { ok: false; error: string; code?: "workspace_forbidden" };
 
 /**
  * Apply one change to a project's settings. Pure, so every refusal is testable
@@ -552,16 +672,28 @@ export type SeatTickSettingsChangeResult =
  * distinguishable from a broken one. Restoring the default needs no reason:
  * the record it clears already said why the tick was quiet.
  */
+type SeatTickChangeContext = {
+  at: string; actor: SeatTickSettingsActor; instructionActor?: SeatTickSettingsActor;
+  activeSeat?: { conversationId: string | null; seatEpoch: number } | null; turbo?: TurboChangeContext;
+  authorize?: () => boolean;
+};
+
 export function applySeatTickSettingsChange(
   current: SeatTickSettings,
   change: SeatTickSettingsChange,
-  context: { at: string; actor: SeatTickSettingsActor; instructionActor?: SeatTickSettingsActor; activeSeat?: { conversationId: string | null; seatEpoch: number } | null; turbo?: TurboChangeContext },
+  context: SeatTickChangeContext,
 ): SeatTickSettingsChangeResult {
-  if (change.autonomy !== undefined || change.autonomyDecision !== undefined || change.turbo !== undefined) {
+  if (context.authorize && !context.authorize()) return { ok: false, code: "workspace_forbidden", error: "Legatus seat or project access changed before the settings write" };
+  if (change.enabled !== undefined || change.wakeIntervalMinutes !== undefined || change.autonomy !== undefined || change.autonomyDecision !== undefined || change.turbo !== undefined) {
     const effective = effectiveSeatTickSettings(current, Date.parse(context.at), 60 * 60_000);
     if (effective.lapsed) current = seatTickSettingsAfterLapse(current.project, effective);
   }
   const touched = ["enabled", "wakeIntervalMinutes", "reason", "clearUnknownInstructions", "replaceOtherInstructions", "removeSeatNotes", "monitorPrompt", "until", "maintenance", "curation", "autoRotate", "release", "autonomy", "autonomyDecision", "turbo"].filter((key) => Object.hasOwn(change, key));
+  const foreignLegatus = context.actor.kind === "legatus" && context.actor.project !== current.project;
+  if (foreignLegatus && (touched.some(key => !["enabled", "wakeIntervalMinutes", "reason"].includes(key))
+    || !touched.some(key => key === "enabled" || key === "wakeIntervalMinutes"))) {
+    return { ok: false, error: "Legatus can change another seat’s wake interval and on/off setting" };
+  }
   if (touched.length === 0) return { ok: false, error: "a tick settings change needs at least one field" };
 
   if (Object.hasOwn(change, "clearUnknownInstructions")) {
@@ -602,11 +734,28 @@ export function applySeatTickSettingsChange(
     if (raw === null) wakeIntervalMinutes = null;
     else if (typeof raw !== "number" || !Number.isFinite(raw) || raw <= 0) {
       return { ok: false, error: "wakeIntervalMinutes must be a positive number of minutes, or null for the default" };
+    } else if (isLegatusProject(current.project) && raw < LEGATUS_MIN_WAKE_INTERVAL_MINUTES) {
+      return { ok: false, error: `Legatus wakes require at least ${LEGATUS_MIN_WAKE_INTERVAL_MINUTES} minutes` };
     } else if (raw > SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES) {
       return { ok: false, error: `wakeIntervalMinutes must be at most ${SEAT_TICK_MAX_WAKE_INTERVAL_MINUTES}; disable the tick instead of setting a longer interval` };
     } else {
       wakeIntervalMinutes = raw;
     }
+  }
+
+  let legatusScheduleHistory = current.legatusScheduleHistory;
+  if (context.actor.kind === "legatus") {
+    if (change.reason != null && (typeof change.reason !== "string" || change.reason.length > REASON_LIMIT)) {
+      return { ok: false, error: `reason must be at most ${REASON_LIMIT} characters` };
+    }
+    const why = typeof change.reason === "string" ? redactMonitorText(change.reason).trim().slice(0, REASON_LIMIT) || null : null;
+    legatusScheduleHistory = [...(legatusScheduleHistory ?? []), {
+      at: context.at, by: context.actor, enabled, wakeIntervalMinutes, why,
+    }].slice(-LEGATUS_SCHEDULE_HISTORY_LIMIT);
+    // A foreign schedule edit keeps the destination's instructions and other controls.
+    if (foreignLegatus) return { ok: true, settings: {
+      ...current, enabled, wakeIntervalMinutes, setBy: context.actor, updatedAt: context.at, legatusScheduleHistory,
+    } };
   }
 
   let until = current.until;
@@ -689,7 +838,7 @@ export function applySeatTickSettingsChange(
   if (Object.hasOwn(change, "maintenance")) {
     const raw = change.maintenance;
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false, error: "maintenance must be an object" };
-    const on = Object.hasOwn(raw, "enabled") ? raw.enabled : maintenance?.enabled ?? false;
+    const on = Object.hasOwn(raw, "enabled") ? raw.enabled : maintenanceEnabled(maintenance);
     if (typeof on !== "boolean") return { ok: false, error: "maintenance.enabled must be a boolean" };
     let hours = maintenance?.intervalHours ?? 3;
     if (Object.hasOwn(raw, "intervalHours")) {
@@ -747,14 +896,27 @@ export function applySeatTickSettingsChange(
         if (percent !== given) notes.push(`autoRotate.thresholdPercent normalized to ${percent}`);
       }
     }
-    autoRotate = { enabled: on, thresholdPercent: percent, updatedAt: context.at, setBy: context.actor, why };
+    let maxAgeHours = autoRotate?.maxAgeHours;
+    if (Object.hasOwn(raw, "maxAgeHours")) {
+      const given = raw.maxAgeHours;
+      const number = typeof given === "number" ? given : typeof given === "string" && given.trim() ? Number(given) : NaN;
+      if (given === null) maxAgeHours = undefined;
+      else if (!Number.isFinite(number)) notes.push("autoRotate.maxAgeHours was not a number; kept the stored age limit");
+      else {
+        maxAgeHours = Math.max(0, Math.min(AUTO_ROTATE_MAX_AGE_HOURS, Math.round(number)));
+        if (maxAgeHours !== given) notes.push(`autoRotate.maxAgeHours normalized to ${maxAgeHours}`);
+      }
+    }
+    autoRotate = { enabled: on, thresholdPercent: percent, ...(maxAgeHours !== undefined ? { maxAgeHours } : {}), updatedAt: context.at, setBy: context.actor, why };
   }
   let release = current.release;
   if (Object.hasOwn(change, "release")) {
     try { release = changeRelease(release, change.release!, context, current.project); }
     catch (error) { return { ok: false, error: error instanceof Error ? error.message : "invalid release change" }; }
   }
-  let autonomy = endedAutonomy(current.autonomy, Date.parse(context.at));
+  const now = Date.parse(context.at);
+  const previousAutonomy = endedAutonomy(current.autonomy, now);
+  let autonomy = previousAutonomy;
   const autonomyContext = autonomy?.proactive?.enabled || change.autonomy?.proactive !== undefined
     ? { ...context, actor: context.instructionActor ?? context.actor } : context;
   const autonomyHistory = [...(current.autonomyHistory ?? [])];
@@ -769,18 +931,26 @@ export function applySeatTickSettingsChange(
     try { autonomy = changeAutonomy(autonomy, { enabled: false, why: change.reason ?? current.reason ?? "Wakes turned off" }, autonomyContext, current.project, false); }
     catch (error) { return { ok: false, error: (error as Error).message }; }
   }
-  let turbo = endedTurbo(current.turbo, Date.parse(context.at));
-  const turboHistory = [...(current.turboHistory ?? [])];
-  if (Object.hasOwn(change, "turbo")) {
-    try {
-      const next = changeTurbo(turbo, change.turbo!, context, current.project);
+  const turboChange = change.turbo;
+  const fixedDuration = turboChange && Object.hasOwn(turboChange, "hours") && turboChange.hours !== "episode";
+  let turbo: TurboSetting | null;
+  const turboHistory = localTurboHistory(current.turboHistory, current.project) ?? [];
+  try {
+    // An explicit duration detaches the running Turbo before a simultaneous autonomy edit takes effect.
+    turbo = endedTurbo(projectTurboAutonomy(current, now), now);
+    if (!fixedDuration) turbo = syncTurboAutonomy(turbo, previousAutonomy, autonomy, context.at, context.instructionActor ?? context.actor);
+    if (Object.hasOwn(change, "turbo")) {
+      let next = changeTurbo(turbo, turboChange!, context, current.project, autonomy);
+      if (fixedDuration && next?.autonomyEpisode) {
+        next = projectTurboAutonomy({ project: current.project, turbo: next, autonomy, autonomyHistory }, now);
+      }
       if (turbo && next?.startedAt !== turbo.startedAt) turboHistory.push(turbo);
       if (turboHistory.slice(0, -TURBO_HISTORY_LIMIT).some(episode => episode.switches.some(row => ["applying", "switched", "armed", "reverting"].includes(row.state) || row.state === "failed" && row.startedAt))) {
         return { ok: false, error: "a previous Turbo run is still returning conversations; wait for it before starting another run" };
       }
       turbo = next;
-    } catch (error) { return { ok: false, error: (error as Error).message }; }
-  }
+    }
+  } catch (error) { return { ok: false, error: (error as Error).message }; }
   if (change.autonomyDecision !== undefined) {
     const d = change.autonomyDecision;
     if (context.actor.kind !== "manager" || context.actor.project !== current.project) return { ok: false, error: "only this project's seat records autonomous decisions" };
@@ -802,7 +972,8 @@ export function applySeatTickSettingsChange(
     ...(turboHistory.length ? { turboHistory: turboHistory.slice(-TURBO_HISTORY_LIMIT) } : {}),
     ...(release ? { release } : {}),
     project: current.project,
-    ...(maintenance ? { maintenance } : {}),
+    ...(legatusScheduleHistory ? { legatusScheduleHistory } : {}),
+    ...(maintenance !== undefined ? { maintenance } : {}),
     ...(curation ? { curation } : {}),
     ...(autoRotate ? { autoRotate } : {}),
     enabled,
@@ -865,18 +1036,52 @@ export function markAutonomyReported(project: string, startedAt: string, at: str
 }
 
 /** Apply against the locked row so an extension cannot overwrite a decision or an end report. */
-export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: { at: string; actor: SeatTickSettingsActor; instructionActor?: SeatTickSettingsActor; activeSeat?: { conversationId: string | null; seatEpoch: number } | null; turbo?: TurboChangeContext }, filePath = seatTickSettingsPath()): SeatTickSettingsChangeResult {
+export function changeSeatTickSettings(project: string, change: SeatTickSettingsChange, context: SeatTickChangeContext, filePath = seatTickSettingsPath(),
+  /** Written in the same transaction, and only when the change is accepted. */
+  alongside?: (db: Database) => void): SeatTickSettingsChangeResult {
+  if (context.actor.kind === "legatus") {
+    const actor = context.actor;
+    const authorize = context.authorize;
+    context = { ...context, authorize: () => seatTickSettingsActorCanReach(actor, project) && (authorize?.() ?? true) };
+  }
   return settingsStore().mutate(filePath, file => {
     const result = applySeatTickSettingsChange(file.projects[project] ?? defaultSeatTickSettings(project), change, { ...context, activeSeat: orchestratorSeatFor(project).active });
     return { next: result.ok ? { ...file, projects: { ...file.projects, [project]: result.settings } } : file, result };
-  });
+  }, alongside && ((db, result) => { if (result.ok) alongside(db); }));
+}
+
+/** Whether the standing notes live in this state database, so that a write
+    beside them can share their transaction. */
+export const seatNotesIn = (database: string, filePath = seatTickSettingsPath()): boolean => legacyDatabasePath(filePath) === database;
+
+/** Takes lines out of standing notes and runs `alongside` in the same
+    transaction (docs/design/operator-decisions-table.md §3.9). `lines` answers
+    the lines to remove from one project's committed note; what it throws, or
+    `alongside` throws, leaves every note as it was. */
+export function removeSeatNoteLines<R>(projects: readonly string[], lines: (project: string, note: readonly string[]) => ReadonlySet<string>,
+  context: { at: string; actor: SeatTickSettingsActor }, alongside: (db: Database) => R, filePath = seatTickSettingsPath()): R {
+  let written: R;
+  settingsStore().mutate(filePath, file => {
+    const next = { ...file.projects };
+    for (const project of projects) {
+      const current = file.projects[project];
+      const note = current?.monitorPrompt?.split("\n") ?? [];
+      const ended = lines(project, note);
+      if (!current || !ended.size) continue;
+      const kept = note.filter(line => !ended.has(line)).join("\n");
+      next[project] = { ...current, monitorPrompt: kept.trim() ? kept : null, updatedAt: context.at, setBy: context.actor };
+    }
+    return { next: { ...file, projects: next }, result: undefined };
+  }, db => { written = alongside(db); });
+  return written!;
 }
 
 export function expireSeatAutonomy(project: string, now: number, filePath = seatTickSettingsPath()): void {
   settingsStore().mutate(filePath, file => {
     const current = file.projects[project];
     if (!current?.autonomy?.enabled || autonomyActive(current.autonomy, now)) return { next: file, result: undefined };
-    return { next: { ...file, projects: { ...file.projects, [project]: { ...current, autonomy: endedAutonomy(current.autonomy, now) } } }, result: undefined };
+    const next = withProjectTurbo(current, now);
+    return { next: { ...file, projects: { ...file.projects, [project]: { ...next, autonomy: endedAutonomy(current.autonomy, now) } } }, result: undefined };
   });
 }
 
@@ -914,21 +1119,26 @@ export function updateTurboEpisode(project: string, startedAt: string, update: (
     if (!held) return null;
     const current = held.value as SeatTickSettings;
     if (current.turbo?.startedAt === startedAt) {
-      const turbo = update(current.turbo);
-      tx.put({ key, value: { ...current, turbo } });
+      const episode = projectTurboAutonomy({ ...current, project, turbo: decodeTurboAuthority(current.turbo) }, Date.now());
+      if (!episode) return null;
+      const turbo = update(episode);
+      tx.put({ key, value: { ...current, turbo: encodeTurboAuthority(turbo) } });
       return turbo;
     }
-    const index = current.turboHistory?.findIndex(episode => episode.startedAt === startedAt) ?? -1;
+    const index = current.turboHistory?.findIndex(episode => episode.startedAt === startedAt && turboBelongsToProject(episode, project)) ?? -1;
     if (index < 0) return null;
     const turboHistory = [...current.turboHistory!];
-    turboHistory[index] = update(turboHistory[index]!);
+    const turbo = update(decodeTurboAuthority(turboHistory[index]!));
+    turboHistory[index] = encodeTurboAuthority(turbo);
     tx.put({ key, value: { ...current, turboHistory } });
-    return turboHistory[index]!;
+    return turbo;
   });
 }
 
 /** The sweep and credit guard read just their project's row on recurring passes. */
-export function readTurboSettings(project: string, filePath = seatTickSettingsPath()): Pick<SeatTickSettings, "turbo" | "turboHistory"> {
+export function readTurboSettings(project: string, filePath = seatTickSettingsPath(), now = Date.now()): Pick<SeatTickSettings, "turbo" | "turboHistory"> {
   const row = settingsStore().readRow(filePath, projectKey(project))?.value as SeatTickSettings | undefined;
-  return { turbo: row?.turbo, turboHistory: row?.turboHistory };
+  if (!row) return {};
+  const { turbo, turboHistory } = withProjectTurbo(mapTurboEpisodes({ ...row, project }, decodeTurboAuthority), now);
+  return { turbo, turboHistory };
 }

@@ -1,7 +1,7 @@
 import type { launchAutonomousConversation, SpawnedTurnObservation } from "@/lib/agent/autonomousConversation";
 import { statePath } from "@/lib/configDir";
 import { redactBounded } from "@/lib/monitor/redact";
-import { operatorLocale } from "@/lib/operator/settings";
+import { operatorDiskCleanerEnabled, operatorLocale } from "@/lib/operator/settings";
 import { activeDrain } from "@/lib/selfUpdate/drain";
 import type { DiskPressure } from "@/lib/state/diskPressure";
 import { waitForStateLock } from "@/lib/state/lockWait";
@@ -78,7 +78,7 @@ export function createCleanerController(ports: CleanerPorts) {
   const now = ports.now ?? Date.now;
   const ownsTraffic = ports.ownsTraffic ?? viewerReleaseOwnsTraffic;
   const draining = ports.draining ?? (() => !!activeDrain(undefined, now()));
-  const enabled = ports.enabled ?? (() => process.env.LLV_CLEANER !== "off");
+  const enabled = ports.enabled ?? (() => process.env.LLV_CLEANER !== "off" && operatorDiskCleanerEnabled());
   const allowed = () => ownsTraffic() && enabled() && !draining();
   const cwd = ports.cwd ?? process.cwd();
   const expired = (run: CleanerRun) => now() - Date.parse(run.launchedAt ?? run.claimedAt) >= CLEANER_RUN_TIMEOUT_MS;

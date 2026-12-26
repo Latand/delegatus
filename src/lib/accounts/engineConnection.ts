@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { findAgentBinary } from "../../../bin/agent-binaries.mjs";
 
 import { listAntigravityAccounts } from "@/lib/accounts/antigravity";
-import { listClaudeAccounts } from "@/lib/accounts/claude";
+import { listClaudeAccounts, listClaudeAccountsAsync } from "@/lib/accounts/claude";
 import { listCodexAccounts } from "@/lib/accounts/codex";
 import { allowedAccountIdsForProject } from "@/lib/accounts/projectBindings";
 import { resolveAntigravityBinary, resolveBinary, resolveCopilotBinary, resolveHostBinary } from "@/lib/agent/cli";
@@ -40,6 +41,21 @@ function binaryForEngine(engine: EngineName): string {
 
 export function engineReadiness(engine: EngineName, project: string | null): EngineReadiness {
   if (!cliResolvable(binaryForEngine(engine))) return "cli-missing";
+  return engineSignedIn(engine, project) ? "connected" : "signed-out";
+}
+
+/** Async variant for Viewer request paths that may traverse Claude Keychain. */
+export async function engineReadinessAsync(engine: EngineName, project: string | null): Promise<EngineReadiness> {
+  if (!cliResolvable(binaryForEngine(engine))) return "cli-missing";
+  if (engine === "claude") {
+    const accounts: ConnectionAccount[] = (await listClaudeAccountsAsync()).map(account => ({
+      id: account.id, authPresent: account.authPresent, credentialState: account.credentialState,
+    }));
+    let allowed: string[] | null = null;
+    try { allowed = allowedAccountIdsForProject(project, engine); }
+    catch { allowed = null; }
+    return engineConnectedFrom(accounts, allowed) ? "connected" : "signed-out";
+  }
   return engineSignedIn(engine, project) ? "connected" : "signed-out";
 }
 
@@ -126,7 +142,8 @@ export type CliProgram = EngineName | "copilot";
 const CLI_PROBE_TIMEOUT_MS = 3_000;
 /** How long one check of a program's command answers for. */
 export const CLI_PROBE_TTL_MS = 60_000;
-const cliCache = new Map<CliProgram, { at: number; value: Promise<CliInstall & { presence: CliPresence }> }>();
+type CliReport = CliInstall & { presence: CliPresence };
+const cliCache = new Map<CliProgram, { at: number; value: Promise<CliReport>; last?: { binary: string; version: string | null } }>();
 
 const VERSION = /\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?/;
 
@@ -190,7 +207,9 @@ export function cliReport(program: CliProgram, { fresh = false, now = Date.now()
   if (!fresh && cached && now - cached.at < CLI_PROBE_TTL_MS) return cached.value;
   const binary = binaryForProgram(program);
   const value = probeCliVersion(binary).then(({ presence, version }) => ({ presence, version, path: presence === "found" ? shownPath(program, binary) : null }));
-  cliCache.set(program, { at: now, value });
+  const entry = { at: now, value, last: cached?.last };
+  cliCache.set(program, entry);
+  void value.then(({ version }) => { entry.last = { binary, version }; });
   return value;
 }
 
@@ -207,6 +226,23 @@ export type CliReports = Record<CliProgram, CliInstall & { presence: CliPresence
 export async function cliReports(options: CliCheckOptions = {}): Promise<CliReports> {
   const reports = await Promise.all(CLI_PROGRAMS.map((program) => cliReport(program, options)));
   return Object.fromEntries(CLI_PROGRAMS.map((program, index) => [program, reports[index]])) as CliReports;
+}
+
+/** Answers without waiting for a check: the filesystem supplies presence and
+    path on every read, and the last completed check supplies the version while
+    the command still resolves to the binary it ran. One check per program
+    refines the version in the background. */
+export function currentCliReports(): CliReports {
+  return Object.fromEntries(CLI_PROGRAMS.map(program => {
+    void cliReport(program);
+    const binary = binaryForProgram(program);
+    const found = process.platform === "win32"
+      ? (path.isAbsolute(binary) ? fs.existsSync(binary) : findAgentBinary(binary, { home: homeDirectory() }) !== null)
+      : cliResolvable(binary);
+    const last = cliCache.get(program)?.last;
+    return [program, { presence: found ? "found" : "missing", path: found ? shownPath(program, binary) : null,
+      version: found && last?.binary === binary ? last.version : null }];
+  })) as CliReports;
 }
 
 /** What the guide's status popovers read of each program: where it was found and its version. */

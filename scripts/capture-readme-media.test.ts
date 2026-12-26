@@ -109,6 +109,11 @@ test("a cropped frame's root names the crop in points and keeps everything else"
   expect(() => cropSvg("<svg></svg>", { x: 0, y: 0, width: 1, height: 1 })).toThrow();
 });
 
+test("the capture carries the workflow's CPU placement opt-out into the Viewer", () => {
+  const env = buildCaptureEnvironment("/capture-root", { NODE_ENV: "production", DELEGATUS_AGENT_CPU: "off" });
+  expect(env.DELEGATUS_AGENT_CPU).toBe("off");
+});
+
 test("the capture runs without the seat-tick monitor, and both board frames refuse its alarm card", () => {
   /* The monitor files «Orchestrator seat cannot use its Viewer MCP» in Inbox
      for the demo seat, whose conversation the agent registry does not hold. */

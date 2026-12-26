@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { Window } from "happy-dom";
+import { createRequire } from "node:module";
 import type { Root } from "react-dom/client";
 
 import { cpuQueueDetail } from "@/lib/runtime/cpuQueueText";
@@ -27,10 +28,19 @@ const OVERRIDES: Record<string, unknown> = {
 const HAS: Record<string, boolean> = {};
 const SAVED: Record<string, unknown> = {};
 beforeAll(() => { for (const key of Object.keys(OVERRIDES)) { HAS[key] = key in G; SAVED[key] = G[key]; G[key] = OVERRIDES[key]; } });
-/* React schedules the last unmount's passive effects on a timer; they read
-   `window`, so the globals stay until that timer has run. */
+/* Every commit queues a React scheduler task that reads `window.event`. On a
+   loaded machine the scheduler yields between chunks and a timer can run
+   first, so the globals stay until an idle task runs: the scheduler runs it
+   only after every queued render and effect task. */
+const scheduler = createRequire(import.meta.url)("scheduler") as {
+  unstable_IdlePriority: number;
+  unstable_scheduleCallback: (priority: number, callback: () => void) => unknown;
+};
+const schedulerIdle = () => new Promise<void>((resolve) => { scheduler.unstable_scheduleCallback(scheduler.unstable_IdlePriority, () => resolve()); });
 afterAll(async () => {
+  await schedulerIdle();
   await new Promise((resolve) => setTimeout(resolve, 0));
+  await schedulerIdle();
   for (const key of Object.keys(OVERRIDES)) { if (HAS[key]) G[key] = SAVED[key]; else delete G[key]; }
 });
 
@@ -172,6 +182,36 @@ test("every density says what the desktop says: the stage names, the stage state
   expect(texts(screen, ".pb-loops li")).toEqual([`↺ ${t("kanban.loopRest", { from: "Verify", to: "Implement", count: 2 })}`]);
 });
 
+/* #5088: the operator answered Verify's question; the engine recorded the answer with a pending continuation. */
+test("an answer waiting for its stage's launch reads waiting on that stage, never running, and says the delivery there", () => {
+  for (const lang of ["en", "uk"] as const) for (const state of ["pending", "spawning"] as const) {
+    setLocale(lang);
+    const asked = { ...attempt(2, "needs_decision", 1200), completedAt: iso(600), verdict: { status: "needs_decision", findings: [] }, report: { summary: "Keep the alias?" } };
+    const answered = searchPipeline({
+      runs: searchPipeline().runs.map((run) => (run.stageId === "verify"
+        ? { ...run, attempts: [run.attempts[0]!, asked, { ...attempt(3, state, 0), startedAt: null, conversationId: null, agentPath: null, decisionAnswerId: "board-answer-1" }] }
+        : run)),
+      decisionAnswers: [{ clientRequestId: "board-answer-1", expectedRevision: "r", stageId: "verify", attempt: 2, nextAttempt: 3, question: "Keep the alias?", answer: "Yes.", actor: { kind: "operator" }, at: iso(30) }],
+    } as unknown as Partial<Pipeline>);
+    const host = mount(<PipelineBlock summary={summarizePipeline(answered)} density="screen" nowMs={NOW_MS} />);
+    const row = host.querySelector<HTMLElement>('.pb-stage[data-stage="verify"]')!;
+    const delivery = host.querySelectorAll<HTMLElement>("[data-lane-answer-delivery]");
+    /* One delivery line, in the stage's own body, in place of its running line. */
+    expect([...delivery].map((line) => [line.dataset.laneAnswerDelivery, row.contains(line)])).toEqual([[state === "pending" ? "waiting" : "starting", true]]);
+    expect(row.querySelector("[data-stage-now]")).toBeNull();
+    if (state === "pending") {
+      expect(row.getAttribute("data-stage-state")).toBe("pending");
+      expect(row.querySelector(".pb-stage-state")?.textContent).toBe(translate(lang, "kanban.graphState.pending"));
+      expect(row.textContent).not.toContain(translate(lang, "kanban.graphState.running"));
+    } else {
+      /* Launching with the answer: the stage starts, and its row says it runs. */
+      expect(row.querySelector(".pb-stage-state")?.textContent).toBe(translate(lang, "kanban.graphState.running"));
+    }
+    for (const root of roots.splice(0)) flushSync(() => root.unmount());
+    host.remove();
+  }
+});
+
 test("a paused pipeline keeps its held stage neutral without requesting attention (#2279)", () => {
   for (const lang of ["en", "uk"] as const) {
     setLocale(lang);
@@ -195,6 +235,33 @@ test("the column-balance reader finds every stage pill through its current name 
   expect(pills.length).toBeGreaterThan(0);
   expect(pills.map((pill) => pill.querySelector(".pb-name")?.textContent ?? null)).not.toContain(null);
   expect(pills.map((pill) => pill.querySelector(".pb-name")?.textContent)).toEqual(["Implement", "Review", "Verify", "Merge"]);
+});
+
+test.each(["en", "uk"] as const)("the existing status shows who holds a merge and returns to its original text on release (%s)", lang => {
+  setLocale(lang);
+  const t = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
+  const actors = [
+    ["creator", "merge held by creator", "злиття призупинив автор"],
+    ["project seat", "merge held by project seat", "злиття призупинив сіт проєкту"],
+    ["operator", "merge held by operator", "злиття призупинив оператор"],
+  ] as const;
+  const completed = searchPipeline({ state: "completed", cursor: null, closedAt: iso(30), runs: [] });
+  for (const lane of [searchPipeline(), completed, { ...completed, merge: { state: "queued", requestedAt: iso(30) } as Pipeline["merge"] }]) {
+    const progress = () => pipelineProgress(t, summarizePipeline(lane), stage => stage.id);
+    const card = () => mount(<PipelineBlock summary={summarizePipeline(lane)} density="card" nowMs={NOW_MS} />).textContent;
+    const original = [progress(), card()];
+    for (const [actor, en, uk] of actors) {
+      lane.mergeHeldBy = actor;
+      const text = lang === "en" ? en : uk;
+      expect(progress()).toBe(original[0] + " · " + text);
+      expect(card()).toContain(text);
+      const task = mount(<PipelineBlock summary={summarizePipeline(lane)} density="task" nowMs={NOW_MS} />);
+      expect(task.querySelector(".pb-merge")?.textContent).toBe(text);
+      expect(task.querySelector("[data-merge-note]")).toBeNull();
+      delete lane.mergeHeldBy;
+      expect([progress(), card()]).toEqual(original);
+    }
+  }
 });
 
 test.each(["card", "task"] as const)("CPU waiting preserves %s work links and stage controls", density => {

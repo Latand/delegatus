@@ -123,6 +123,14 @@ export function attemptMutationCurrent(directories: readonly AttemptMutationWatc
         // observe only names used by discovery, aliases or authority files.
         const mask = buffer.readUInt32LE(offset + 4);
         const matching = watched.get(wd)!.filter(rule => !rule.entries || rule.entries.includes(name));
+        // A database's owner, mode or times carry no row: SQLite running as
+        // root fchowns its WAL on every connection it opens, including the
+        // authority read itself. Row writes still arrive as IN_MODIFY, and a
+        // replaced or removed file as a name event; every other watch refuses.
+        if (name && mask === 4 && matching.length && matching.every(rule => rule.content === "authority")) {
+          offset += 16 + length;
+          continue;
+        }
         if (name && mask === 2 && matching.length && matching.every(rule => rule.content === "authority" || rule.content === false)) {
           authorityChanged ||= matching.some(rule => rule.content === "authority");
         } else if (!name || matching.some(rule => rule.content !== false || (mask & ~2) !== 0)) {

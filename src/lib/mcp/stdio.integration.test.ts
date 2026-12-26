@@ -21,7 +21,7 @@ import { defaultRegistrySqliteFilename } from "@/lib/agent/registryBackendIdenti
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import { createFeedSession } from "@/components/feed/parse";
-import { FeedItem } from "@/components/feed/FeedItem";
+import { TimelineItem } from "@/components/feed/timeline/Timeline";
 import { MessageProvenanceProvider, provenanceLookupFor } from "@/components/feed/messageProvenance";
 import { heldDeliveryOccurrences } from "@/lib/runtime/deliveredMessageOccurrences";
 import { ownExternalFixtureChild, ownFixtureChild, reapFixtureChildren } from "./ownedFixtureChildren";
@@ -473,7 +473,74 @@ test("the packaged stdio host publishes and invokes the expanded read surface", 
   }
 });
 
+test("packaged stdio reconnects to the same Viewer project start receipt", async () => {
+  const sandbox = sandboxDir("llv-mcp-project-start-");
+  const environment = isolatedEnvironment(sandbox);
+  const seed = ownFixtureChild(Bun.spawn([process.execPath, "-e", `
+    import fs from "node:fs";
+    import path from "node:path";
+    import { AgentRegistry } from "./src/lib/agent/registry";
+    import { projectStartFixtureSeat } from "./src/lib/mcp/projectStart.fixture";
+    import { createManualProject } from "./src/lib/projects/curation";
+    const state = process.env.LLV_STATE_DIR;
+    const registry = new AgentRegistry(path.join(state, "agent-registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    const source = path.join(process.env.HOME, "Projects", "source");
+    const target = path.join(process.env.HOME, "Projects", "target");
+    try {
+      for (const directory of [source, target]) fs.mkdirSync(directory, { recursive: true });
+      if (!createManualProject("Target fixture", target).ok) throw new Error("target fixture registration refused");
+      const pid = Number(process.env.FIXTURE_HOST_PID);
+      const caller = projectStartFixtureSeat(registry, state, source, 61, pid);
+      const recipient = projectStartFixtureSeat(registry, state, target, 62, pid);
+      console.log(JSON.stringify({ capability: registry.rotateSpawnCapabilityForReceipt(caller.launchId), project: recipient.project }));
+    } finally { registry.close(); }
+  `], { cwd: process.cwd(), env: { ...environment, FIXTURE_HOST_PID: String(process.pid) }, stdin: "ignore", stdout: "pipe", stderr: "pipe" }));
+  const [exit, output, error] = await Promise.all([seed.exited, new Response(seed.stdout).text(), new Response(seed.stderr).text()]);
+  expect(exit, error).toBe(0);
+  const { capability, project } = JSON.parse(output) as { capability: string; project: string };
+  const forwarded = await viewerBridge({ ...environment, LLV_SPAWN_CAPABILITY: capability });
+  const args = {
+    clientRequestId: "stdio-project-start-original", operatorRequest: "Start the project and its first task.",
+    target: { kind: "existing_project", project }, task: { text: "Prepare the first plan", dueAt: "2030-01-15T12:00:00Z" },
+  };
+  const first = await startMcp(forwarded, "project-start-first");
+  let accepted: object;
+  try {
+    const { structuredContent } = await first.client.callTool({ name: "start_project", arguments: args });
+    if (!structuredContent || typeof structuredContent !== "object" || Array.isArray(structuredContent))
+      throw new Error("project start fixture expected a structured receipt");
+    accepted = structuredContent;
+    expect(accepted).toMatchObject({ ok: true, accepted: true, state: "accepted", operationId: expect.any(String) });
+  } finally { await first.close(); }
+  const second = await startMcp(forwarded, "project-start-reconnected");
+  try {
+    const replay = await second.client.callTool({ name: "start_project", arguments: { ...args, recoveryOnly: true } });
+    expect(replay.structuredContent).toEqual({ ...accepted, replayed: true });
+    const changed = await second.client.callTool({ name: "start_project", arguments: { ...args, task: { ...args.task, text: "Different task" } } });
+    expect(changed.structuredContent).toMatchObject({ ok: false, code: "idempotency_conflict" });
+    const db = new Database(path.join(environment.LLV_STATE_DIR!, "mcp-receipts.sqlite"), { readonly: true });
+    try {
+      const rows = db.query<{ binding_json: string }, []>("SELECT binding_json FROM mcp_receipts WHERE receipt_key GLOB 'start_project@*'").all();
+      expect(rows).toHaveLength(1);
+      expect(JSON.parse(rows[0]!.binding_json)).toMatchObject({ clientRequestId: args.clientRequestId, projectStart: { input: args } });
+    } finally { db.close(); }
+  } finally { await second.close(); }
+}, 20_000);
+const VIEWER_RESTART_TEST_TIMEOUT_MS = 40_000;
+
 test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answers unknown and nothing is re-POSTed", async () => {
+  /* Every wait below ends inside this test's own timeout, with room left for
+     the bounded cleanup in `finally`. A fixed wait that outlived the timeout
+     rejected after the test had ended, and a slow cold start then reported it
+     as an error between tests, after this test's own timeout failure. */
+  const waitDeadline = Date.now() + VIEWER_RESTART_TEST_TIMEOUT_MS - 5_000;
+  const withinTest = <T,>(work: Promise<T>, capMs: number, failure: () => string): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(failure())), Math.max(0, Math.min(capMs, waitDeadline - Date.now())));
+    });
+    return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+  };
   /* #1490: this used to be the reconnect-and-repeat test. A spawn whose
      response is lost after the Viewer may hold the request is now reported as
      `unknown` with the original key as the only permitted next step, and the
@@ -508,7 +575,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       .toMatchObject({ ok: true, conversationId: "conversation_before_restart" });
 
     const inFlight = callSpawn(session.client, "restart-during");
-    await blockedRequestReached;
+    await withinTest(blockedRequestReached, 15_000, () => `the held spawn request never reached the first Viewer\n${session.stderr()}`);
     void firstViewer.stop(false);
     restartedViewer = Bun.serve({
       hostname: "127.0.0.1",
@@ -534,10 +601,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
     });
     expect(restartedViewer.port).toBe(viewerPort);
 
-    const lost = await Promise.race([
-      inFlight,
-      Bun.sleep(15_000).then(() => { throw new Error(`MCP call did not settle after the Viewer restart\n${session.stderr()}`); }),
-    ]);
+    const lost = await withinTest(inFlight, 15_000, () => `MCP call did not settle after the Viewer restart\n${session.stderr()}`);
     expect(lost.isError).toBe(true);
     expect(lost.structuredContent).toMatchObject({
       ok: false,
@@ -597,7 +661,7 @@ test("a packaged MCP spawn is dispatched once: a Viewer restart mid-request answ
       Bun.sleep(1_500),
     ]);
   }
-}, 25_000);
+}, VIEWER_RESTART_TEST_TIMEOUT_MS);
 
 test("a packaged MCP tool falls back from a retired launch port to the stable Viewer resolver", async () => {
   const sandbox = sandboxDir("llv-mcp-dead-launch-port-");
@@ -885,17 +949,17 @@ test("send: acceptance, lost response, original-key recovery — one recipient d
       payload: { type: "message", role: "user", content: [{ type: "input_text", text: recipientEffect.text }] } });
     fs.appendFileSync(fixture.recipient.transcriptPath, `${operatorLine}\n${deliveredLine}\n`);
     const feed = createFeedSession({ engine: "codex", fmt: "codex", showSvc: false, lineFilter: "" })
-      .feed(fs.readFileSync(fixture.recipient.transcriptPath, "utf8").split("\n").filter(Boolean), 0, false).items;
+      .feed(fs.readFileSync(fixture.recipient.transcriptPath, "utf8").split("\n").filter(Boolean), 0).items;
     const lookup = provenanceLookupFor({ occurrences: occurrence }, feed.map((entry) => entry.item));
     const html = renderToStaticMarkup(React.createElement(MessageProvenanceProvider, { value: lookup },
-      React.createElement(FeedItem, { item: feed.at(-1)!.item })));
+      React.createElement(TimelineItem, { item: feed.at(-1)!.item })));
     expect(html).toContain("data-agent-author");
     expect(html).toContain(`#c=${fixture.caller.conversationId}`);
     expect(html).not.toContain("data-user-bubble");
     const operatorItem = feed.find((entry) => entry.item.kind === "user" && entry.item.text === "Please check the last review result.")?.item;
     expect(operatorItem).toBeDefined();
     const operatorHtml = renderToStaticMarkup(React.createElement(MessageProvenanceProvider, { value: lookup },
-      React.createElement(FeedItem, { item: operatorItem! })));
+      React.createElement(TimelineItem, { item: operatorItem! })));
     expect(operatorHtml).toContain("data-user-bubble");
     expect(operatorHtml).not.toContain("data-agent-author");
 
@@ -2139,7 +2203,7 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
     const executable = path.join(sandbox, "claude"); fs.symlinkSync(process.execPath, executable);
     const parent = ownFixtureChild(Bun.spawn([executable, parentScript], { cwd: process.cwd(), env: environment, stdin: "pipe", stdout: "ignore", stderr: "pipe" }));
     const parentErrors = new Response(parent.stderr).text();
-    const descendants: { pid: number; identity: string | null }[] = [];
+    const descendants: { pid: number; startIdentity: string | null }[] = [];
     try {
       const until = Date.now() + 10_000;
       while (!fs.existsSync(ready)) {
@@ -2149,16 +2213,16 @@ describe.skipIf(process.platform !== "linux")("native caller admission (#2827)",
       }
       const child = JSON.parse(fs.readFileSync(ready, "utf8"));
       if (entry === "bundle") expect(child.parent).toBe(parent.pid);
-      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, identity: procBackend.processIdentity(child.parent) }); }
-      descendants.push({ pid: child.pid, identity: procBackend.processIdentity(child.pid) });
+      else { expect(procBackend.readPpid(child.parent)).toBe(parent.pid); descendants.push({ pid: child.parent, startIdentity: procBackend.processIdentity(child.parent) }); }
+      descendants.push({ pid: child.pid, startIdentity: procBackend.processIdentity(child.pid) });
       parent.kill(9); await parent.exited;
       const deadline = Date.now() + 5_000;
-      const alive = ({ pid, identity }: { pid: number; identity: string | null }) => identity !== null && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid);
+      const alive = ({ pid, startIdentity }: { pid: number; startIdentity: string | null }) => startIdentity !== null && procBackend.processIdentity(pid) === startIdentity && !procBackend.processExited(pid);
       while (descendants.some(alive) && Date.now() < deadline) await Bun.sleep(10);
       expect(descendants.filter(alive)).toEqual([]);
     } finally {
       parent.stdin?.end(); if (parent.exitCode === null) parent.kill(9);
-      for (const { pid, identity } of descendants) if (identity && procBackend.processIdentity(pid) === identity && !procBackend.processExited(pid)) process.kill(pid, "SIGKILL");
+      for (const entry of descendants) if (entry.startIdentity && procBackend.processIdentity(entry.pid) === entry.startIdentity && !procBackend.processExited(entry.pid)) process.kill(entry.pid, "SIGKILL");
       await parent.exited;
     }
   }, 20_000);

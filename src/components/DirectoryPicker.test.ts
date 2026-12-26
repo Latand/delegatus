@@ -70,3 +70,25 @@ test("an untouched query lists everything; a typed one filters and offers itself
   /* A query that names a known directory exactly is not offered twice. */
   expect(directoryRows(known, "/repos/a", false).map((row) => row.kind)).toEqual(["known"]);
 });
+
+test("Windows drives follow the known directories as their own rows, filtered alike and never offered twice", () => {
+  const known = ["/home/user/repos/a"];
+  const drives = ["/mnt/c", "/mnt/d"];
+  expect(directoryRows(known, "", true, drives).map((row) => [row.kind, row.value])).toEqual([
+    ["known", "/home/user/repos/a"], ["drive", "/mnt/c"], ["drive", "/mnt/d"],
+  ]);
+  expect(directoryRows(known, "mnt/d", false, drives).map((row) => row.value)).toEqual(["/mnt/d"]);
+  expect(directoryRows(known, "/mnt/d", false, drives).map((row) => row.kind)).toEqual(["drive"]);
+  expect(directoryRows(known, "/mnt/d/projects/foo", false, drives).map((row) => [row.kind, row.value])).toEqual([
+    ["typed", "/mnt/d/projects/foo"],
+  ]);
+  /* Without drives (every system but WSL) the rows are what they were. */
+  expect(directoryRows(known, "", true)).toEqual([{ key: "known:/home/user/repos/a", value: "/home/user/repos/a", kind: "known" }]);
+});
+
+test("a Windows path is still a filter word for the picker's own path test", () => {
+  /* Conversion happens before this test, and only when the server reports WSL;
+     the unconverted text is never a directory on its own. */
+  expect(isDirectoryPath("D:\\projects\\atlas")).toBe(false);
+  expect(isDirectoryPath("\\\\wsl$\\Ubuntu\\home")).toBe(false);
+});

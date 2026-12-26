@@ -35,7 +35,7 @@ interface JournalOp {
   operationId: string;
   conversationId: string;
   text: string;
-  policy: "queue" | "interrupt-active" | "steer-if-active";
+  policy: "queue" | "interrupt-active" | "steer-if-active" | "steer-or-queue";
   status: string;
   revision: number;
   reason: string | null;
@@ -388,7 +388,7 @@ test("an overdue wake of a send the journal does not hold yet goes to the drain 
   expect(handed).toEqual([["op-held"], ["op-held"]]);
 });
 
-test("a lost turn-end wake costs one safety interval: the waiting send is delivered once by the watchdog", async () => {
+test("a lost turn-end wake costs less than one safety interval: the waiting send is delivered once by the watchdog", async () => {
   const time = clock();
   const journal = fakeJournal();
   const progress = new DeliveryProgressStore(null, time.now);
@@ -403,9 +403,14 @@ test("a lost turn-end wake costs one safety interval: the waiting send is delive
 
   /* The turn ends and the event that would have woken the queue is lost. */
   turn = null;
-  time.advance(4_000);
+  /* This host cannot say by itself that it is idle, so it is asked again after
+     three seconds and not on every tick. */
+  time.advance(2_000);
   await queue.tick();
   expect(target.inputs).toEqual([]);
+  time.advance(2_000);
+  await queue.tick();
+  expect(target.inputs).toEqual(["op-wait"]);
   time.advance(1_000);
   await queue.tick();
   expect(target.inputs).toEqual(["op-wait"]);
@@ -1190,6 +1195,60 @@ test("observer admission barriers retain the failed listing budget without new j
   } finally { queue.retire(); setSystemTime(); }
 });
 
+
+/* 16.12: two seat sends to a Claude stage waited about five hours in
+   awaiting-turn while the stage stayed in its first turn. The installed CLI
+   was a version native mid-turn delivery is not verified for, so the queue
+   could only wait; the receipt never said why. A steer-or-queue send now
+   joins such a turn; a queued one still waits and names the host's reason. */
+test.each([
+  ["an unverified engine version", "Claude Code 2.1.341 is not verified to take a message during a turn"],
+  ["no reason the host can give", null],
+] as const)("a send held for a running turn records why the host cannot take it mid-turn (%s)", async (_case, unavailable) => {
+  const time = clock();
+  const journal = fakeJournal(); journal.admit("seat-to-stage", "stage", "queue");
+  const progress = new DeliveryProgressStore(null, time.now);
+  let active: string | null = "stage-first-turn";
+  const target = fakeHost(delivered, () => idleState(active));
+  Object.assign(target.engine, { supportsSteer: false, coalescesQueuedInput: true, sendWaitsForRunningTurn: true,
+    supportsQueuedSend: false, acceptsInputDuringTurn: true, midTurnInputUnavailable: unavailable });
+  const queue = queueFor(journal.port({ progress }), { stage: target.engine }, { now: time.now });
+  try {
+    await queue.drain();
+    const waiting = progress.get("seat-to-stage")!;
+    const reason = `waits for running turn stage-first-turn to end: it was queued for the next turn${unavailable ? `; ${unavailable}` : ""}; an interrupt ends the turn sooner`;
+    expect(waiting).toMatchObject({ waitReason: "awaiting-turn", detail: reason });
+    expect(waiting.phaseHistory?.find(phase => phase.phase === "awaiting-turn")?.reason ?? null).toBe(reason);
+    expect(target.inputs).toEqual([]);
+    time.advance(60 * 60_000);
+    await queue.tick(); await queue.drain();
+    expect(progress.get("seat-to-stage")).toMatchObject({ waitReason: "awaiting-turn", detail: reason, deadlinePolicy: "turn-boundary" });
+    expect(target.inputs).toEqual([]);
+    active = null;
+    await queue.drain(); await queue.drain();
+    expect(target.inputs).toEqual(["seat-to-stage"]);
+    expect(journal.ops.get("seat-to-stage")?.status).toBe("delivered");
+  } finally { queue.retire(); progress.close(); }
+});
+
+test("a seat's message held on an unverified engine version names that version", async () => {
+  const time = clock();
+  const journal = fakeJournal(); journal.admit("operator-to-seat", "seat", "queue");
+  const progress = new DeliveryProgressStore(null, time.now);
+  const target = fakeHost(delivered, () => idleState("seat-turn"));
+  Object.assign(target.engine, { supportsSteer: false, coalescesQueuedInput: true, sendWaitsForRunningTurn: true,
+    supportsQueuedSend: false, acceptsInputDuringTurn: true,
+    midTurnInputUnavailable: "Claude Code 2.1.999 is not verified to take a message during a turn" });
+  const queue = queueFor(journal.port({ progress, coalescesConversation: () => true, bindDeliveryBatch: async () => true }),
+    { seat: target.engine }, { now: time.now });
+  try {
+    await queue.drain();
+    expect(progress.get("operator-to-seat")).toMatchObject({ waitReason: "awaiting-turn",
+      detail: "waits for running turn seat-turn to end: a seat takes its inbox together when its turn ends; "
+        + "Claude Code 2.1.999 is not verified to take a message during a turn; an interrupt ends the turn sooner" });
+    expect(target.inputs).toEqual([]);
+  } finally { queue.retire(); progress.close(); }
+});
 
 test("a live turn renews its boundary deadline without inventing a lost wake, then dispatches once", async () => {
   const time = clock();

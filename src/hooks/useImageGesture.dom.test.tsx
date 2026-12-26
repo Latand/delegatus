@@ -76,7 +76,7 @@ function pointer(type: string, x: number, y: number, init: Record<string, unknow
   });
 }
 function zoomIn() {
-  act(() => document.querySelector<HTMLButtonElement>(`button[aria-label="${translate("en", "lightbox.zoomIn")}"]`)!.click());
+  act(() => { document.body.dispatchEvent(new dom.KeyboardEvent("keydown", { key: "+", bubbles: true, cancelable: true }) as unknown as Event); });
 }
 
 test("a right click, a middle click and a modified click never pan and never capture", () => {

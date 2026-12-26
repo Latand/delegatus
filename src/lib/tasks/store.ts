@@ -37,7 +37,7 @@ import {
   type LegacyImportOutcome,
   type LegacyReconcileSummary,
 } from "@/lib/state/legacyImport";
-import { readStateImport, SqliteStateCollection, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
+import { readStateCollectionRevision, readStateImport, sharedStateReadonlyDatabase, SqliteStateCollection, StateSnapshotChangedError, type StateImportRecord, type StateImportRow, type OverdueTaskCursor } from "@/lib/state/sqliteStateStore";
 
 import { TASK_SYNC_GROUPS } from "./types";
 import { derivedStamp } from "@/lib/links/stamp";
@@ -52,7 +52,7 @@ import { isTaskAttachment } from "./attachments";
 import { withTaskCompletion } from "./completion";
 import type { RecentCreate } from "./commands";
 import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
-import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
+import { TASK_PROTOTYPE_REVIEW_EVICTION_LIMIT, type AssignmentState, type BoardTask, type TaskAssignment, type TaskBoardVisibility, type TaskCloudStart, type TaskPlacement, type TaskSource, type TaskStatus, type TaskStatusBy, type TaskOrigin } from "./types";
 
 export const TASKS_FILE = statePath("tasks.json");
 
@@ -162,6 +162,12 @@ function isTaskStatusBy(value: unknown): value is TaskStatusBy {
 
 function isAssignmentState(value: unknown): value is AssignmentState {
   return value === "delivered" || value === "failed" || value === "spawning" || value === "handoff" || value === "linked";
+}
+
+function isTaskCloudStart(value: unknown): value is TaskCloudStart {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const start = value as Partial<TaskCloudStart>;
+  return typeof start.key === "string" && start.key.length > 0 && isTaskStatus(start.from);
 }
 
 function isTaskOrigin(value: unknown): value is TaskOrigin {
@@ -310,6 +316,7 @@ function coerceTask(value: unknown, canonical = canonicalProject): BoardTask | n
   if (task.summary !== undefined && !isTaskSummary(task.summary)) delete task.summary;
   if (task.progress !== undefined && !isTaskProgress(task.progress)) delete task.progress;
   if (task.statusBy !== undefined && !isTaskStatusBy(task.statusBy)) delete task.statusBy;
+  if (task.cloudStarts !== undefined && !(Array.isArray(task.cloudStarts) && task.cloudStarts.every(isTaskCloudStart))) delete task.cloudStarts;
   // A rejected checklist must not survive the raw extension spread above.
   if (!steps) delete task.steps;
   const dueHistory = task.dueAt ? storedDueHistory(raw.dueHistory) : undefined;
@@ -778,19 +785,58 @@ function rememberTaskList(collection: SqliteStateCollection<TaskStateRow>, snaps
  * write reads its rows through clones, so freezing the nested values a task
  * shares with its row leaves no writer holding a frozen object. */
 export async function loadTasksForListAsync(filePath = TASKS_FILE): Promise<readonly BoardTask[]> {
-  await taskCollection(filePath, "read")?.loadReadonlyAsync();
-  return loadTasksForList(filePath);
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return legacyTaskList(filePath);
+  const identity = databaseFileIdentity(collection.filename), revision = collection.revision();
+  const rows = await collection.loadReadonlyAsync();
+  if (collection.revision() !== revision || databaseFileIdentity(collection.filename) !== identity) throw new StateSnapshotChangedError();
+  return taskListFromRows(filePath, collection, identity, revision, rows);
+}
+
+const openTaskOwner = globalThis as typeof globalThis & { __delegatusOpenRetentionTasks?: { key: string; tasks: readonly BoardTask[] } };
+
+/** The tasks that are not done, for the cleanup helper, which matches paths
+ * and names in them. The full list decodes every task ever written: about
+ * 480 MiB for 8,935 tasks on a production install, more than half the
+ * helper's 768 MiB cap. SQLite returns only the rows whose status is not
+ * `done` (a row it cannot classify is decoded and judged here), and the one
+ * cached answer is replaced when the collection, its file or the project
+ * aliases change. */
+export function loadOpenTasksForRetention(filePath = TASKS_FILE): readonly BoardTask[] {
+  const collection = taskCollection(filePath, "read");
+  if (!collection) return loadTasksForList(filePath).filter(task => task.status !== "done");
+  const aliasSnapshot = projectAliasSnapshot();
+  // A file-signature cache hit cannot prove the store still admits reads.
+  const revision = readStateCollectionRevision(collection.filename, TASK_COLLECTION);
+  if (revision === null) throw new StateSnapshotChangedError();
+  const key = JSON.stringify([collection.filename, databaseFileIdentity(collection.filename), revision, aliasSnapshot.aliases]);
+  const held = openTaskOwner.__delegatusOpenRetentionTasks;
+  if (held?.key === key) return held.tasks;
+  const canonical = projectAliasResolver(aliasSnapshot);
+  const tasks = collection.rowsWithFieldNot("t:", "status", "done").map(row => {
+    const task = coerceTask(row, canonical);
+    if (!task) throw new Error("invalid persisted task row");
+    return task;
+  });
+  const open = deepFreeze(reconcileOpenFindings(tasks).filter(task => task.status !== "done"));
+  openTaskOwner.__delegatusOpenRetentionTasks = { key, tasks: open };
+  return open;
+}
+
+function legacyTaskList(filePath: string): readonly BoardTask[] {
+  const tasks = deepFreeze(readLegacyTasksFile(filePath).tasks);
+  replaceProjectKeySource(`tasks:${filePath}`, canonicalProjectKeys(tasks.map(task => task.project)));
+  return tasks;
 }
 
 export function loadTasksForList(filePath = TASKS_FILE): readonly BoardTask[] {
   const collection = taskCollection(filePath, "read");
-  if (!collection) {
-    const tasks = deepFreeze(readLegacyTasksFile(filePath).tasks);
-    replaceProjectKeySource(`tasks:${filePath}`, canonicalProjectKeys(tasks.map(task => task.project)));
-    return tasks;
-  }
-  const identity = databaseFileIdentity(collection.filename), revision = collection.revision();
-  const rows = collection.loadReadonly();
+  if (!collection) return legacyTaskList(filePath);
+  return taskListFromRows(filePath, collection, databaseFileIdentity(collection.filename), collection.revision(), collection.loadReadonly());
+}
+
+function taskListFromRows(filePath: string, collection: SqliteStateCollection<TaskStateRow>, identity: string | null,
+  revision: number, rows: readonly TaskStateRow[]): readonly BoardTask[] {
   const aliasSnapshot = projectAliasSnapshot();
   const aliases = JSON.stringify(aliasSnapshot.aliases);
   const cached = listSnapshots.get(rows);
@@ -1310,7 +1356,8 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
     backupDirectory: path.join(directory, BACKUP_DIRECTORY),
   });
   if (backup.state !== "taken" && backup.state !== "not-due" && backup.state !== "unchanged") {
-    throw new Error(`task row preparation backup refused: ${backup.state}`);
+    const reason = backup.state === "failed" ? `failed: ${backup.detail}` : backup.state;
+    throw new Error(`task row preparation backup refused: ${reason}`);
   }
   const effects = ["doneAt", "doneAdmissions", "findingKey", "finding", "accounting", "proactive", "project", "machine", "sync"];
   const counts = Object.fromEntries([...effects, "projection"].map(field => [field, 0]));
@@ -1346,15 +1393,27 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
 /** Command writes have a keyed input/output plan. A callback that explicitly
  * traverses history still gets the existing array contract, resolved lazily. */
 function writeTaskCommands<R>(filePath: string,
-  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false): R {
+  mutate: (state: TasksFileState, sync: TaskSyncWrite | null) => { state: TasksFileState | undefined; result: R }, tasksOnly = false,
+  receipt?: {
+    read(db: import("bun:sqlite").Database): R | undefined;
+    save(db: import("bun:sqlite").Database, result: R): R;
+  },
+): R {
   assertOperationLease();
   prepareTaskWrite(filePath);
   const collection = taskCollection(filePath, "write")!;
   const sync = taskSyncWrite(filePath);
   const prepared = preparationRevision(filePath);
   let result: R;
+  let replayed = false;
   collection.patchSync((admittedDb) => {
     if (preparedRevision(filePath) !== prepared || preparationRevision(filePath) !== prepared) throw new TaskPreparationRequired("task preparation dependencies changed; retry");
+    const saved = receipt?.read(admittedDb);
+    if (saved !== undefined) {
+      result = saved;
+      replayed = true;
+      return { records: [] };
+    }
     const aliases = projectAliasSnapshot();
     const aliasKey = JSON.stringify(aliases.aliases);
     return withProjectAliasSnapshot(aliases, () => {
@@ -1587,7 +1646,12 @@ function writeTaskCommands<R>(filePath: string,
       if (preparationRevision(filePath) !== prepared) throw new FileTransactionBusyError("task preparation dependencies changed; retry");
       return { records: changed, deleteKeys, appendKeys: changed.map(taskRowKey).filter(key => key.startsWith("r:") && previous.has(key)), companion: sync?.pending() };
     });
-  }, sync ? { companion: sync.companion } : {});
+  }, {
+    ...(sync ? { companion: sync.companion } : {}),
+    ...(receipt ? { afterPersist(db: import("bun:sqlite").Database) {
+      if (!replayed) result = receipt.save(db, result);
+    } } : {}),
+  });
   return result!;
 }
 
@@ -1771,6 +1835,46 @@ type TaskLocalMutationArgs = (taskId: string, change: (task: BoardTask) => Board
 
 export function mutateTasksAsync<R>(mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; result: R }, filePath = TASKS_FILE): Promise<R> {
   return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => mutateTasks(mutate, filePath), { subject: "tasks" }));
+}
+
+function appendAnswer(db: import("bun:sqlite").Database, generation: string): unknown {
+  const row = db.query<{ answer_json: string }, [string]>(
+    "SELECT answer_json FROM task_append_receipts WHERE claim_generation = ?",
+  ).get(generation);
+  return row ? JSON.parse(row.answer_json) : undefined;
+}
+
+/** Reconcile a timed-out append without entering the task writer. */
+export function readTaskAppendAnswer(generation: string): unknown {
+  assertNotOperatorStateUnderTest(path.dirname(path.resolve(TASKS_FILE)), "task store");
+  return appendAnswer(sharedStateReadonlyDatabase(legacyDatabasePath(TASKS_FILE)), generation);
+}
+
+/** Record the append's answer, including refusals, in the task transaction.
+ * Build it after the task has its committed revision. The generation comes
+ * from the MCP claim and is shared by every retry of that dispatch. */
+export function mutateTaskAppendAsync<R>(
+  generation: string,
+  mutate: (tasks: BoardTask[]) => { tasks: BoardTask[] | undefined; answer: () => R },
+  parse: (answer: unknown) => R,
+): Promise<R> {
+  return withTaskPreparation(() => waitForStateLock("tasks.mutation", () => writeTaskCommands(TASKS_FILE, current => {
+    const { tasks, answer } = mutate(current.tasks);
+    return { state: tasks ? { ...current, tasks } : undefined, result: answer };
+  }, true, {
+    read(db) {
+      const saved = appendAnswer(db, generation);
+      if (saved === undefined) return undefined;
+      const answer = parse(saved);
+      return () => answer;
+    },
+    save(db, buildAnswer) {
+      const answer = buildAnswer();
+      db.query("INSERT INTO task_append_receipts (claim_generation, answer_json) VALUES (?, ?)")
+        .run(generation, JSON.stringify(answer));
+      return () => answer;
+    },
+  })(), { subject: "tasks" }));
 }
 
 /** Targeted task + companion transaction. Both leases are acquired in canonical

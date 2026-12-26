@@ -12,6 +12,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { PIPELINE_ACTIONS } from "@/lib/pipelines/types";
 import { SNAPSHOT_CALLER_KEYS, SNAPSHOT_SCOPE_KEYS, SNAPSHOT_TEXT_KEYS, SNAPSHOT_VIEW_KEYS } from "@/lib/view/types";
 import { DeadlineExceededError } from "@/lib/deadline";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import type { ProjectStartCheckpoint } from "@/lib/projects/startContract";
 
 import {
   MCP_TOOL_NAMES,
@@ -24,16 +26,106 @@ import {
   openAsyncMcpReceiptStore,
   createViewerMcpServer,
   validRequestBinding,
+  receiptKey,
   requestDigest,
   createMcpToolService,
   type McpToolBindings,
   type McpReceiptStore,
+  type McpRequestBinding,
   type McpToolResult,
 } from "./server";
 
 import { fixturePidAlive, ownFixtureChild, ownedFixturePids, reapFixtureChildren } from "./ownedFixtureChildren";
 
 const scratch: string[] = [];
+const paddedFileRequestId = ["\u00a0", "Cookie", ": ", "session", "=", "fixture".repeat(2)].join("");
+
+test("credential-shaped file-send IDs refuse before receipt admission and return no request ID", async () => {
+  const store = new MemoryMcpReceiptStore();
+  const claim = spyOn(store, "claim");
+  let dispatches = 0;
+  const bindings = {
+    telegram_bot_send_document: async () => { dispatches++; return {}; },
+    telegram_bot_send_media: async () => { dispatches++; return {}; },
+  } as unknown as McpToolBindings;
+  const service = createMcpToolService(bindings, store);
+  const requestIds = [
+    { value: ["gh", "p_", "Ab9".repeat(12)].join(""), secretClass: "api_token" },
+    { value: paddedFileRequestId, secretClass: "cookie_header" },
+  ];
+  const calls = [
+    ["telegram_bot_send_document", { chat: "reports", document: { path: "/handoff/report.txt" } }],
+    ["telegram_bot_send_media", { chat: "reports", images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+  ] as const;
+  for (const [tool, payload] of calls) {
+    for (const { value, secretClass } of requestIds) {
+      const answer = await service.callTool(tool, { ...payload, clientRequestId: value });
+      expect(answer).toMatchObject({ ok: false, code: "document_secret", clientRequestId: null,
+        details: { secretClass, line: 1, location: "clientRequestId" } });
+      expect(JSON.stringify(answer)).not.toContain(value.trim());
+      expect(store.lookup(`${tool}:${value.trim()}`)).toBeNull();
+    }
+  }
+  expect(claim).not.toHaveBeenCalled();
+  expect(dispatches).toBe(0);
+});
+
+test("the MCP SDK refuses credential-shaped file-send IDs before the adapter is called", async () => {
+  let dispatches = 0;
+  const server = createViewerMcpServer({
+    async callTool() {
+      dispatches++;
+      throw new Error("Unexpected adapter dispatch");
+    },
+  }, ["telegram_bot_send_document", "telegram_bot_send_media"]);
+  const client = new Client({ name: "file-key-test", version: "1" });
+  const [serverTransport, clientTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const common = { chat: "reports", clientRequestId: paddedFileRequestId };
+  try {
+    for (const [name, payload] of [
+      ["telegram_bot_send_document", { document: { path: "/handoff/report.txt" } }],
+      ["telegram_bot_send_media", { images: [{ path: "/handoff/photo.jpg", caption: "Clean" }] }],
+    ] as const) {
+      const answer = await client.callTool({ name, arguments: { ...common, ...payload } });
+      expect(answer.structuredContent).toMatchObject({
+        ok: false, code: "document_secret", clientRequestId: null,
+        details: { secretClass: "cookie_header", line: 1, location: "clientRequestId" },
+      });
+      expect(JSON.stringify(answer)).not.toContain(paddedFileRequestId.trim());
+    }
+    expect(dispatches).toBe(0);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+});
+
+test("legacy file-confirmation receipts replay as safe uncertain outcomes without dispatch", async () => {
+  const store = new MemoryMcpReceiptStore();
+  let dispatches = 0;
+  const bindings = {
+    telegram_bot_send_document: async () => {
+      dispatches++;
+      throw new McpToolRefusal("legacy confirmation prompt", {
+        code: "document_secret", retryable: false, confirmation: { url: "https://example.invalid/retired" },
+      });
+    },
+  } as unknown as McpToolBindings;
+  const args = { clientRequestId: "legacy-file-request", chat: "reports", document: { path: "/handoff/report.txt" } };
+  const legacyWriter = createMcpToolService(bindings, store);
+  expect(await legacyWriter.callTool("telegram_bot_send_document", args)).toMatchObject({ ok: false, code: "document_secret" });
+  expect(store.lookup("telegram_bot_send_document:legacy-file-request")?.result).toMatchObject({
+    error: "legacy confirmation prompt", details: { confirmation: { url: "https://example.invalid/retired" } },
+  });
+  const service = createMcpToolService(bindings, store);
+  const replay = await service.callTool("telegram_bot_send_document", args);
+  expect(replay).toMatchObject({ ok: false, code: "send_uncertain", clientRequestId: null, replayed: true, retryable: false,
+    details: { outcome: "unknown", nextAction: "inspect-destination" } });
+  expect(JSON.stringify(replay)).not.toContain("legacy confirmation prompt");
+  expect(JSON.stringify(replay)).not.toContain("example.invalid");
+  expect(dispatches).toBe(1);
+});
 
 test("generic MCP task replies suppress local review eviction evidence", async () => {
   const bindings = {
@@ -131,6 +223,69 @@ async function childResult(child: { exited: Promise<number>; stderr: ReadableStr
 }
 
 describe("MCP tool service", () => {
+  test("the project start checkpoint retains custody and a consistent pending cursor across adapters", async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-project-checkpoint-"));
+    scratch.push(directory);
+    const json = path.join(directory, "receipts.json");
+    const sqlite = path.join(directory, "receipts.sqlite");
+    const identity = { dev: 1, ino: 2 };
+    const source = { conversationId: "conversation_fixture", generation: "generation", owner: "owner", epoch: 1,
+      process: "process", seatEpoch: 1, project: "repo-source" };
+    const owner = captureProcessIdentity(process.pid);
+    if (!owner) throw new Error("fixture process identity unavailable");
+    const fixture = (suffix: string, operationId: string, nextAt: number) => {
+      const clientRequestId = `checkpoint-${suffix}`;
+      const input = { clientRequestId, operatorRequest: "Prepare the project", target: { kind: "existing_project", project: "repo-target" } as const,
+        task: { text: "Start work", dueAt: "2030-01-15T12:00:00Z" } };
+      const checkpoint: ProjectStartCheckpoint = {
+        version: 1, operationId, input, source, root: directory, parent: { path: directory, identity }, directory: identity,
+        folderToken: crypto.randomUUID(), repositoryPresent: true, prepared: null,
+        originalProject: "repo-target", project: "repo-target", reservedTaskId: crypto.randomUUID(), taskId: null,
+        seat: null, launchId: null, messageOperationId: null,
+        relay: { text: "Start work", origin: { kind: "agent", role: "orchestrator", project: source.project, conversationId: source.conversationId } },
+        phase: "admission", effects: { folder: "not-started", repository: "not-started", registration: "not-started",
+          task: "not-started", seat: "not-started", delivery: "not-started" },
+        arrival: "pending", arrivedAt: null, work: { state: "pending", pipelineIds: [], launchIds: [] },
+        disposition: "accepted", cause: null, dueTimeZone: null, mandate: "", mandateVersion: 1, runtimeDigest: null, nextAt, deadline: 100,
+      };
+      const binding: McpRequestBinding = { version: 1, clientRequestId, toolName: "start_project", owner, claimedAt: "2030-01-01T00:00:00Z",
+        claimGeneration: "first-owner", caller: { kind: "worker", conversationId: source.conversationId, project: source.project },
+        target: { project: checkpoint.originalProject, identity: operationId }, downstreamKey: operationId, projectStart: checkpoint };
+      return { key: receiptKey("start_project", clientRequestId, source.conversationId), digest: requestDigest("start_project", input), binding, checkpoint };
+    };
+    const first = fixture("a", "a".repeat(64), 15);
+    const second = fixture("b", "b".repeat(64), 12);
+    const db = new SqliteMcpReceiptStore(sqlite);
+    try {
+      for (const store of [new MemoryMcpReceiptStore(), new FileMcpReceiptStore(json), db]) {
+        for (const { key, digest, binding } of [first, second]) {
+          expect(await store.claim(key, digest, "durable", binding)).toMatchObject({ kind: "fresh" });
+          expect((await store.lookup(key))?.binding).toEqual(binding);
+        }
+        expect(await store.pendingProjectStarts(25, "", 1)).toEqual([first.key]);
+        expect(await store.pendingProjectStarts(25, first.key, 1)).toEqual([second.key]);
+        const advanced: McpRequestBinding = { ...first.binding, claimGeneration: "successor", projectStart: { ...first.checkpoint, nextAt: null } };
+        expect(await store.updateProjectStart(first.key, first.digest, first.binding, advanced, () => {})).toBe(true);
+        expect(await store.updateProjectStart(first.key, first.digest, first.binding, advanced, () => { throw new Error("stale guard reached"); })).toBe(false);
+        expect((await store.lookup(first.key))?.binding).toEqual(advanced);
+        expect(await store.pendingProjectStarts(25, "", 2)).toEqual([second.key]);
+        const resumed: McpRequestBinding = { ...advanced, claimGeneration: "renewed",
+          projectStart: { ...first.checkpoint, nextAt: 20, deadline: Number.MAX_SAFE_INTEGER } };
+        expect(await store.updateProjectStart(first.key, first.digest, advanced, resumed, () => {})).toBe(false);
+        const expired: McpRequestBinding = { ...second.binding, projectStart: {
+          ...second.checkpoint, nextAt: null, disposition: "unknown", cause: { code: "project_start_deadline", retryable: false },
+        } };
+        expect(await store.updateProjectStart(second.key, second.digest, second.binding, expired, () => {})).toBe(true);
+        const retry: McpRequestBinding = { ...second.binding, claimGeneration: "retry",
+          projectStart: { ...second.checkpoint, nextAt: 20, deadline: Number.MAX_SAFE_INTEGER } };
+        expect(await store.updateProjectStart(second.key, second.digest, expired, retry, () => {})).toBe(true);
+        expect(await store.updateProjectStart(second.key, second.digest, expired, retry, () => {})).toBe(false);
+        expect((await store.lookup(second.key))?.binding).toEqual(retry);
+        expect(await store.pendingProjectStarts(25, "", 2)).toEqual([second.key]);
+      }
+    } finally { db.close(); }
+  });
+
   test("production-shaped legacy receipts import once and stay bounded", async () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "llv-mcp-receipts-sqlite-"));
     scratch.push(directory);
@@ -689,7 +844,9 @@ describe("MCP tool service", () => {
     ])) as unknown as McpToolBindings;
     const service = createMcpToolService(bindings, new MemoryMcpReceiptStore());
 
-    for (const toolName of MCP_TOOL_NAMES.filter(name => !RECEIPT_FREE_READ_TOOLS.has(name))) {
+    // The project-start binding owns its receipt transitions. Its original-key
+    // replay is exercised through the real binding and the packaged transport.
+    for (const toolName of MCP_TOOL_NAMES.filter(name => name !== "start_project" && !RECEIPT_FREE_READ_TOOLS.has(name))) {
       const args = { clientRequestId: `request-${toolName}`, value: toolName, ...(toolName === "backfill_worktree_projects" ? { dryRun: false } : {}) };
       const first = await service.callTool(toolName, args);
       const replay = await service.callTool(toolName, args);
@@ -1957,6 +2114,7 @@ describe("MCP tool service", () => {
     try {
       const listed = await client.listTools();
       expect(listed.tools.map((tool) => tool.name)).toEqual([
+        "start_project",
         "grant_agent_browser_access",
         "voice_tools",
         "spawn_agent",
@@ -1997,7 +2155,12 @@ describe("MCP tool service", () => {
         "publish_prototype_review",
         "resend_prototype_review_telegram",
         "read_prototype_review",
+        "legatus_decide",
+        "request_secret",
+        "read_secret_request",
         "dismiss_attention",
+        "set_form_deadline",
+        "record_operator_decision",
         "bridge_report",
         "bridge_directive",
         "get_orchestrator",
@@ -2021,13 +2184,18 @@ describe("MCP tool service", () => {
         "telegram_bot_messages",
         "relay_owner_history",
         "relay_trusted_requesters",
+        "relay_clones",
         "relay_answer",
         "relay_service_tools",
         "issue_report",
         "github_app_connect",
+        "link_check_address",
+        "link_propose",
+        "link_share_project",
+        "show_visual",
       ]);
       expect(listed.tools.map(tool => tool.name)).not.toContain("suggest_replies");
-      const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "agent_fleet"]);
+      const optionalReadKeys = new Set(["claude_cloud_task", "codex_cloud_environment", "relay_owner_history", "relay_trusted_requesters", "relay_clones", "relay_answer", "relay_service_tools", "backfill_worktree_projects", "message_receipt", "list_conversations", "search_transcripts", "get_conversation", "conversation_deliverability", "conversation_messages", "get_pipeline", "board_snapshot", "list_pipelines", "get_flow", "list_pipelines", "list_tasks", "get_task", "deployment_status", "resources", "get_orchestrator", "account_limits", "read_prototype_review", "read_secret_request", "agent_fleet", "link_check_address", "show_visual"]);
       for (const tool of listed.tools) {
         if (optionalReadKeys.has(tool.name)) expect(tool.inputSchema.required ?? []).not.toContain("clientRequestId");
         else expect(tool.inputSchema.required).toContain("clientRequestId");
@@ -2178,7 +2346,6 @@ import {
   type McpRecoverableTool,
   type McpRecoveryEvidence,
   type McpRecoveryReceiptStore,
-  type McpRequestBinding,
   type McpRequestCaller,
   type McpToolCallContext,
 } from "./server";
@@ -3422,6 +3589,31 @@ test("hook transport proof is excluded from logical receipt arguments and downst
   expect(input).not.toHaveProperty("nativeCallerProof");
   expect(await harness.service.callTool("send_message", { ...SEND, nativeCallerProof: "y".repeat(43) })).toMatchObject({ ok: true, replayed: true });
   expect(harness.bindingCalls).toHaveLength(1);
+});
+
+test("cached prototype review replies scrub legacy Telegram prose without redispatch", async () => {
+  const legacy = { ok: true, rounds: [{ id: "pr_legacy", telegramPost: {
+    state: "failed", reason: "forbidden", reasonDetail: "Private provider response: synthetic-provider-detail",
+    sentBy: "bot-a", credit: { identity: "credit-a" },
+  } }] };
+  for (const [tool, args, reply] of [
+    ["read_prototype_review", { taskId: "task-a", clientRequestId: "legacy-prototype-read" }, legacy],
+    ["resend_prototype_review_telegram", { reviewId: "pr_legacy", clientRequestId: "legacy-prototype-resend" }, { ok: true, reviewId: "pr_legacy", telegramPost: legacy.rounds[0]!.telegramPost }],
+  ] as const) {
+    const store = new MemoryMcpReceiptStore();
+    let dispatches = 0;
+    const service = createMcpToolService({ [tool]: async () => { dispatches++; return reply; } } as unknown as McpToolBindings, store);
+    const first = await service.callTool(tool, args);
+    const replay = await service.callTool(tool, args);
+    for (const result of [first, replay]) {
+      expect(JSON.stringify(result)).not.toContain("synthetic-provider-detail");
+      expect(JSON.stringify(result)).toContain('"sentBy":"bot-a"');
+      expect(JSON.stringify(result)).toContain('"credit":{"identity":"credit-a"}');
+      expect(JSON.stringify(result)).toContain("TelegramBotError[forbidden]: Telegram refused permission to post");
+    }
+    expect(dispatches).toBe(1);
+    expect(replay).toMatchObject({ replayed: true });
+  }
 });
 
 

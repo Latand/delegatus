@@ -1,8 +1,9 @@
+import { chatRightsGuard } from "./chatRights";
 import { pageReader, type PageReader, type PageReadResult } from "./pageReader";
 import { admittedSeedMedia } from "./mediaInputValidation";
 import { createHash } from "node:crypto";
 import { ExternalRelayError, isUnknownFeatureRefusal, relayCall } from "./client";
-import { isOwnerTool, ownerRateLimitSchema, relayToolAudience, RELAY_OWNER_TOOLS, toolCallResultSchema, visibleRelayTools, type ExternalRelayRequest, type RoundCall, type ToolCallResult } from "./protocol";
+import { GET_MESSAGE_TOOL, isOwnerTool, ownerRateLimitSchema, relayToolAudience, RELAY_OWNER_TOOLS, toolCallResultSchema, visibleRelayTools, type ExternalRelayRequest, type RoundCall, type ToolCallResult } from "./protocol";
 import { readRelaySwitches } from "./switches";
 import type { PairedRelay } from "./store";
 import type { RelayToolCallRecord } from "./answers";
@@ -31,6 +32,31 @@ export const roundTools = (request: ExternalRelayRequest, pageRead = false) =>
   [...callableTools(request), ...(pageRead && request.delivery !== "guest" ? [PAGE_READ_TOOL] : [])];
 type LoopResolution = ActionResolution & { page?: PageReadResult };
 
+/** get_message reads only messages this request already names: a row in its
+ * conversation, a reply_to on one of those rows, or a reply_to returned by an
+ * earlier get_message result of the same request. The chat is never an
+ * argument, so a request cannot reach another chat or another request's ids. */
+export function messageLedger(request: ExternalRelayRequest) {
+  const ids = new Set<string>();
+  for (const message of request.input.conversation) {
+    ids.add(message.id);
+    if (message.reply_to) ids.add(message.reply_to);
+  }
+  return {
+    admits: (args: Record<string, unknown>) => Object.keys(args).length === 1
+      && typeof args.message_id === "string" && ids.has(args.message_id),
+    /** A complete result row extends the ledger by its own id and reply link. */
+    learn(output: string) {
+      let row: unknown;
+      try { row = JSON.parse(output); } catch { return; }
+      if (!row || typeof row !== "object" || Array.isArray(row)) return;
+      const { id, reply_to } = row as { id?: unknown; reply_to?: unknown };
+      if (typeof id === "string" && id) ids.add(id);
+      if (typeof reply_to === "string" && reply_to) ids.add(reply_to);
+    },
+  };
+}
+
 /** Sort at every depth without interpreting JSON keys as object prototypes. */
 export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
@@ -52,7 +78,10 @@ export type ToolProjection = {
   round: number; tool: string; arguments?: Record<string, unknown>; page_of?: string;
   effect?: "action"; delivered?: true; execution_unknown?: true; summary?: string; expires_in_s?: number;
   outcome?: ActionOutcome;
+  refused_before_execution?: true;
   status: string; output: string; truncated: boolean; next_cursor?: string; audience?: string; code?: string;
+  /** The service's reason for a failed action and the platform's text for it, as sent. */
+  reason_code?: string; reason_text?: string;
 };
 export type ToolLoopRuntime = { pageRead?: boolean; pageReader?: PageReader; sleep?: (ms: number, signal: AbortSignal) => Promise<void>; now?: () => number; monotonicNow?: () => number; onUnknownFeature?: () => Promise<unknown>;
   /** Successful read-image downloads owned by this request's media collector. */
@@ -67,7 +96,7 @@ export async function toolSleep(ms: number, signal: AbortSignal): Promise<void> 
 }
 /** Request-local projections; the request ledger fences dispatch, and the service owns action outcomes. */
 export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest, lease: {
-  signal: AbortSignal; lose: () => void; ack: () => Promise<boolean>; beforeSend?: () => void | Promise<void>; deadlineAt?: number;
+  signal: AbortSignal; lose: (confirmed?: boolean) => void; ack: () => Promise<boolean>; beforeSend?: () => void | Promise<void>; deadlineAt?: number;
   verificationBudget?: (callId: string, deadlineAt: number, consume: boolean | "send") => Promise<{ deadlineAt: number; reads: number; allowed: boolean; recovering?: boolean }>;
 }, runtime: ToolLoopRuntime = {}, onProgress?: (tool: string, done: boolean, failed: boolean) => void, onToolState?: (pending: boolean) => void) {
   // I8/C8 admission and the authoritative index belong to the service. The
@@ -77,10 +106,16 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
   const ownerToolsEnabled = readRelaySwitches().owner_tools && relay.features?.includes(RELAY_OWNER_TOOLS);
   const effectOf = (name: string) => name === "read_page" ? "read" : request.input.tools?.find((tool) => tool.name === name)?.effect;
   const cache = new Map<string, Promise<LoopResolution>>();
+  const messages = messageLedger(request);
   const cursors = new Map<string, string>();
   const accounted = new Set<string>();
   const projected = new Set<string>();
   const results: ToolProjection[] = [];
+  const rights = chatRightsGuard(relay.id, request);
+  function presented(rows: ToolProjection[]) {
+    for (const row of rows) if (row.tool === "get_chat_rights" && row.arguments)
+      rights.presented(row, callBody(request, { tool: row.tool, arguments: row.arguments }).call_id);
+  }
   const records: RelayToolCallRecord[] = [];
   let sent = 0;
   let remaining = 16;
@@ -160,7 +195,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
           return parsed.data;
         } catch (error) {
           if (isUnknownFeatureRefusal(error)) await runtime.onUnknownFeature?.();
-          if (error instanceof ExternalRelayError && (error.status === 404 || error.status === 409 && error.code === "lease_lost")) lease.lose();
+          if (error instanceof ExternalRelayError && (error.status === 404 || error.status === 409 && error.code === "lease_lost")) lease.lose(true);
           if (error instanceof ExternalRelayError && [401, 426].includes(error.status)) rejectionCode = error.code;
           throw error;
         }
@@ -286,7 +321,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         if (rejectionCode) return refused(rejectionCode);
         if (error instanceof ExternalRelayError) {
           if (error.status === 404 || (error.status === 409 && error.code === "lease_lost")) {
-            lease.lose(); throw error;
+            lease.lose(true); throw error;
           }
           if ([401, 426].includes(error.status)) {
             terminal = true;
@@ -320,7 +355,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
     lease.signal.throwIfAborted();
     throw new Error("tool loop aborted");
   }
-  async function runCalls(calls: RoundCall[], round: number) {
+  async function runCalls(calls: RoundCall[], round: number, deferPresentation = false) {
     const allowance = Math.min(4, callsLeft());
     let roundAction: string | undefined;
     let releaseReads!: () => void;
@@ -339,6 +374,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         try { args = JSON.parse(call.arguments); } catch { return local("invalid_arguments"); }
         if (!args || typeof args !== "object" || Array.isArray(args)) return local("invalid_arguments");
         if (call.tool === "read_page" && (Object.keys(args).length !== 1 || typeof (args as { url?: unknown }).url !== "string")) return local("invalid_arguments");
+        if (call.tool === GET_MESSAGE_TOOL && !messages.admits(args as Record<string, unknown>))
+          return local("invalid_arguments", "message_id must be a message id from this request's conversation or a reply_to returned by get_message.");
         if (Object.hasOwn(args, "seed_media_refs")) {
           if (!["generate_image", "update_self_profile_photo"].includes(call.tool)) return local("invalid_arguments", "seed_tool_unsupported");
           const properties = tools.find(tool => tool.name === call.tool)?.parameters?.properties;
@@ -379,9 +416,13 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
               lease.signal.throwIfAborted();
               return { result: null, page: await (runtime.pageReader ?? pageReader).readPublicPage(body.arguments!.url as string,
                 { signal: callSignal, deadlineAt: lease.deadlineAt }) };
-            })() : send(body, call.tool);
+            })() : call.tool === "change_chat_rights" && action && body.arguments
+              ? rights.change(body.arguments, body.call_id, !!lease.verificationBudget, () => send(body, call.tool))
+              : call.tool === "get_chat_rights" && body.arguments
+                ? rights.read(body.arguments, body.call_id, () => send(body, call.tool)) : send(body, call.tool);
           return onToolState ? response.finally(() => onToolState(false)) : response;
         })().then((value) => {
+          if (value.code === "rights_read_required") { cache.delete(body.call_id); sent--; }
           if (!tool.audience && (!value.result || !value.result.audience)) onProgress?.(call.tool, true, (value.page?.status ?? value.result?.status) !== "ok");
           return value;
         });
@@ -397,14 +438,16 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       const raw = value.result;
       const page = "page" in value ? value.page as PageReadResult | undefined : undefined;
       const withheld = !!raw && !mayQuote(raw.audience);
+      const actionErrorMessage = raw?.code === "insufficient_balance" ? "Insufficient balance."
+        : raw?.code === "unrecognized_service_code" ? "The action failed." : undefined;
       // Service text can quote chat history, so pending enrolment codes never
       // reach an agent, its transcript or its report through a tool result.
-      let output = redactRequesterCodeText(withheld ? "" : value.outcome === "verification_failed" ? value.output ?? "" : raw?.output ?? page?.output ?? value.output ?? "");
+      let output = redactRequesterCodeText(withheld ? "" : value.outcome === "verification_failed" ? value.output ?? "" : actionErrorMessage ?? raw?.output ?? page?.output ?? value.output ?? "");
       let code = withheld && !action ? "not_permitted" : raw?.code ?? page?.code ?? value.code;
       let status = withheld && !action ? "denied" : raw?.status ?? page?.status ?? ("unknown" in value && value.unknown ? "outcome_unknown" : local ? "denied" : "error");
       if (withheld && action) terminal = true;
       let truncated = !withheld && (raw?.truncated ?? page?.truncated ?? false);
-      if (body && !accounted.has(body.call_id)) {
+      if (body && code !== "rights_read_required" && !accounted.has(body.call_id)) {
         accounted.add(body.call_id);
         const bytes = Buffer.byteLength(output);
         if (outputBytes + bytes > 65_536) {
@@ -421,6 +464,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
         status, output, truncated,
         ...(page?.refusal ? { refusal: page.refusal } : {}),
         ...(action ? { effect: "action" as const } : {}),
+        ...(action && call.tool === "change_chat_rights" && !withheld && !value.unknown && raw?.status === "denied"
+          && raw.code === "not_permitted" && raw.reason_code ? { refused_before_execution: true as const } : {}),
         ...(value.outcome ? { outcome: value.outcome } : {}),
         ...(action && raw && "unknown" in value && value.unknown ? { execution_unknown: true as const } : {}),
         ...(action && raw?.delivered ? { delivered: true as const } : {}),
@@ -429,18 +474,24 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
           ...(raw.expires_at ? { expires_in_s: Math.max(0, Math.ceil((Date.parse(raw.expires_at) - now()) / 1000)) } : {}),
         } : {}),
         ...(!action && !withheld && raw?.cursor ? { next_cursor: raw.cursor } : {}),
-        ...(!withheld && raw?.audience ? { audience: raw.audience } : {}), ...(code ? { code } : {}),
+        ...(!withheld && raw?.audience ? { audience: raw.audience } : {}),
+        ...(code && !(withheld && actionErrorMessage) ? { code } : {}),
+        ...(!withheld && raw?.reason_code ? { reason_code: raw.reason_code } : {}),
+        ...(!withheld && raw?.reason_text ? { reason_text: redactRequesterCodeText(raw.reason_text) } : {}),
       };
       if (!duplicate) {
         projections.set(index, projection);
-        if (body) projected.add(body.call_id);
+        if (body && code !== "rights_read_required") projected.add(body.call_id);
       }
       if (!action && !withheld && raw?.cursor) cursors.set(raw.cursor, call.tool);
+      if (call.tool === GET_MESSAGE_TOOL && !withheld && raw?.status === "ok" && !raw.truncated) messages.learn(raw.output);
       rows.set(index, { round, tool: call.tool, page: call.cursor !== null, status: raw?.status ?? status,
         code: page?.refusal?.class ?? raw?.code ?? code ?? null, audience: raw?.audience ?? null,
         truncated: raw?.truncated ?? page?.truncated ?? false, replayed: raw?.replayed ?? false, withheld, local: local || !raw,
+        ...(actionErrorMessage ? { message: actionErrorMessage } : {}),
         ...(value.outcome ? { outcome: value.outcome } : {}),
-        ...(action ? { effect: "action" as const } : {}) });
+        ...(action ? { effect: "action" as const } : {}),
+        ...(action && raw?.delivered ? { delivered: true as const } : {}) });
     }
     const readIndexes = scheduled.flatMap((item, index) => effectOf(item.call.tool) !== "action" ? [index] : []);
     const reads = await Promise.allSettled(readIndexes.map((index) => scheduled[index]!.task));
@@ -458,7 +509,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       if (projection) results.push(projection);
       records.push(rows.get(index)!);
     }
+    if (!deferPresentation) presented([...projections.values()]);
     if (!calls.length) terminal = true;
   }
-  return { tools, results, records, callsLeft, runCalls, get actionSent() { return actionSent || possibleOwnerActions.size > 0; }, get sawUnknown() { return sawUnknown; } };
+  return { tools, results, records, callsLeft, runCalls, presented, get actionSent() { return actionSent || possibleOwnerActions.size > 0; }, get sawUnknown() { return sawUnknown; } };
 }

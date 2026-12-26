@@ -44,12 +44,14 @@ test("actual upload dispatch sends normalized MIME, original file extension and 
   const form = new FormData(); form.append("file", new File([new Uint8Array([1, 2, 3])], "dictation.webm", { type: "video/webm" })); form.append("language", "uk");
   expect(await (await UPLOAD(req(form))).json()).toEqual({ text: "Тест", language: "uk" }); expect(calls).toBe(1);
 });
-test.each(["http", "network", "json", "shape"])("recorded %s failure is sanitized", async kind => {
+test.each(["http", "network", "json", "shape", "mixed", "status"])("recorded %s failure is sanitized", async kind => {
   const file = new File(["audio-fixture"], "recording.wav", { type: "audio/wav" });
   const fetcher = (async () => {
     if (kind === "network") throw Error(credential);
     if (kind === "http") return new Response(credential, { status: 401 });
     if (kind === "json") return new Response(credential);
+    if (kind === "status") return Response.json({ status: "failed", error_message: "failure", text: "private diagnostic" });
+    if (kind === "mixed") return Response.json({ error: "failure", text: "private diagnostic" });
     return Response.json({ text: 7 });
   }) as unknown as typeof fetch;
   await expect(openAiTranscribe(credential, file, "uk", fetcher)).rejects.toThrow("OpenAI transcription unavailable");
@@ -65,7 +67,7 @@ test("actual token route mints only a transcription secret with a 120 second exp
     expect(String(url)).toBe("https://api.openai.com/v1/realtime/client_secrets");
     const body = JSON.parse(String(init?.body));
     expect(body.expires_after).toEqual({ anchor: "created_at", seconds: 120 });
-    expect(body.session).toEqual({ type: "transcription", audio: { input: { transcription: { model: "gpt-live-transcribe", languages: [...TRANSCRIPTION_LANGUAGES], delay: "low" }, turn_detection: null } } });
+    expect(body.session).toEqual({ type: "transcription", audio: { input: { format: { type: "audio/pcm", rate: 24000 }, transcription: { model: "gpt-live-transcribe", languages: [...TRANSCRIPTION_LANGUAGES], delay: "low" }, turn_detection: null } } });
     return Response.json({ value: temporary, expires_at: expires });
   }) as unknown as typeof fetch;
   const response = await TOKEN(req()); expect(response.status).toBe(200); expect(response.headers.get("cache-control")).toBe("no-store");

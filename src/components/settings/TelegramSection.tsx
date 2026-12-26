@@ -6,8 +6,12 @@ import { useEffect, useRef, useState } from "react";
 import { KEYS_CHANGED_EVENT, openKeys } from "@/components/keys/openKeys";
 import { ProjectReportsOverview } from "@/components/ProjectReportsOverview";
 import { AddChatForm, ERROR_KEYS, formatTime as formatAt, receivingKey, telegramRefusalLabel, TokenForm, useChatPosting } from "@/components/TelegramBot";
+import { statusKey, TelegramAccount } from "@/components/TelegramAccount";
 import { useTelegramBot, type TelegramBotState } from "@/hooks/useTelegramBot";
+import { useTelegramConnection } from "@/hooks/useTelegramConnection";
+import { useTelegramReports } from "@/hooks/useTelegramReports";
 import { useLocale, type MessageKey, type TFunction } from "@/lib/i18n";
+import type { TelegramPhase } from "@/lib/telegram/contracts";
 import type { TelegramBotChatView, TelegramChatBot, TelegramPostingBot } from "@/lib/telegram/bot/contracts";
 
 import { openSettings, type SettingsSub } from "./openSettings";
@@ -20,7 +24,7 @@ function useFormatTime() {
   const { locale } = useLocale();
   return (iso: string | null) => formatAt(iso, locale);
 }
-const isActive = (chat: TelegramBotChatView) => chat.member || (chat.postAllowed && chat.lastDelivery?.state === "refused");
+const isActive = (chat: TelegramBotChatView) => chat.member || (chat.postAllowed && ["refused", "uncertain"].includes(chat.lastDelivery?.state ?? ""));
 
 const RECEIVING_TONE: Record<string, DotTone> = { polling: "ok", stopped: "off" };
 
@@ -53,11 +57,15 @@ function senderLine(t: TFunction, bot: TelegramChatBot | undefined): string | nu
   return bot.clone ? t("settings.telegram.postsAsClone", { name: bot.name, relay: bot.clone.relay }) : t("settings.telegram.postsAsBot", { name: bot.name });
 }
 
-function chatDot(t: TFunction, chat: TelegramBotChatView, lastPost: string | null): RowDot & { word: string } {
+export function chatDot(t: TFunction, chat: TelegramBotChatView, lastPost: string | null): RowDot & { word: string } {
   if (chat.lastDelivery?.state === "refused") {
     const first = chat.lastDelivery.refusals[0];
     return { tone: "warn", word: t("settings.telegram.chat.notDelivered"), note: first ? `${first.bot.name}: ${telegramRefusalLabel(t, chat, first)}` : t("settings.telegram.chat.notDelivered") };
   }
+  const cloneRefusal = chat.lastDelivery && ["sent", "uncertain"].includes(chat.lastDelivery.state)
+    ? chat.lastDelivery.refusals.find(refusal => refusal.clone) : undefined;
+  if (cloneRefusal) return { tone: "warn", word: t(chat.lastDelivery?.state === "uncertain" ? "settings.telegram.chat.cloneFallbackUncertain" : "settings.telegram.chat.cloneFallback"),
+    note: `${cloneRefusal.bot.name}: ${telegramRefusalLabel(t, chat, cloneRefusal)}` };
   if (chat.postAllowed && chat.alias) {
     return chat.member
       ? { tone: "ok", word: t("settings.telegram.chat.posting"), note: lastPost ? t("settings.telegram.note.lastPost", { time: lastPost }) : t("settings.telegram.note.noPost") }
@@ -74,19 +82,64 @@ interface SectionProps {
   sub: SettingsSub | null;
   go: (sub: SettingsSub) => void;
   back: () => void;
+  /** Closes the window; given on the desktop, where this section also holds the personal account. The phone has its row on the accounts screen. */
+  close?: () => void;
+}
+
+const ACCOUNT_PAGE = "account";
+const DOT_OF: Partial<Record<TelegramPhase, DotTone>> = { connected: "ok", expired: "warn", error: "warn" };
+
+/** The personal account's row: its state, and the page that signs it in and out. */
+function AccountRow({ go }: { go: SectionProps["go"] }) {
+  const { t } = useLocale();
+  const { status } = useTelegramConnection();
+  const phase = status?.phase ?? "disconnected";
+  const word = t(statusKey(phase));
+  const title = t("telegram.personalTitle");
+  return (
+    <LinkRow
+      attrs={{ "data-telegram-account-row": phase }}
+      sub={`${ACCOUNT_PAGE}:`}
+      label={title}
+      dot={{ tone: DOT_OF[phase] ?? "off", note: word }}
+      value={word}
+      hint={status?.identity?.name ?? t("telegram.readOnlyNote")}
+      onOpen={() => go({ id: ACCOUNT_PAGE, title })}
+    />
+  );
+}
+
+function AccountPage({ close }: { close: () => void }) {
+  const state = useTelegramConnection();
+  const phase = state.status?.phase;
+  const reports = useTelegramReports(phase === "connected");
+  /* Opening the page reads the account's health again, as the phone's panel does. */
+  const reread = useRef(state.refresh);
+  const read = phase !== undefined;
+  useEffect(() => { reread.current = state.refresh; });
+  useEffect(() => { if (read) void reread.current(true); }, [read]);
+  return (
+    <div data-telegram-account-page="" data-settings-unit="" aria-busy={state.busy} className="flex max-w-[440px] flex-col gap-2 px-5 py-3">
+      <TelegramAccount state={state} reports={reports} titled={false} onClose={close} />
+    </div>
+  );
 }
 
 /**
- * «Telegram» in the Settings window: the bot, its chats, each project's reports
+ * «Telegram» in the Settings window: the personal account (on the desktop), the bot, its chats, each project's reports
  * and the document folders, with a page per bot and per chat. The main bot's
  * token lives in «Keys»; a paired clone shows as a sender and stores no token
  * here. Everything the bot's panel did stays, on these pages.
  */
 export function TelegramSection(props: SectionProps) {
+  return props.close && props.sub?.id === ACCOUNT_PAGE ? <AccountPage close={props.close} /> : <BotSection {...props} />;
+}
+
+function BotSection(props: SectionProps) {
   return <TelegramSectionView {...props} state={useTelegramBot(true)} />;
 }
 
-export function TelegramSectionView({ state, sub, go, back }: SectionProps & { state: TelegramBotState }) {
+export function TelegramSectionView({ state, sub, go, back, close }: SectionProps & { state: TelegramBotState }) {
   const { t } = useLocale();
   /* A failure reads where its action was taken. */
   const [origin, setOrigin] = useState<string | null>(null);
@@ -118,7 +171,7 @@ export function TelegramSectionView({ state, sub, go, back }: SectionProps & { s
   if (sub?.id === "add-bot") return <AddBotPage state={state} failure={failure} here={here} back={back} />;
   if (sub?.id === "add-chat") return <AddChatPage state={state} failure={failure} here={here} />;
   if (sub?.id === "folders") return <FoldersPage state={state} failure={failure} here={here} />;
-  return <Overview state={state} failure={failure} go={go} />;
+  return <Overview state={state} failure={failure} go={go} account={Boolean(close)} />;
 }
 
 function BotRows({ state, go }: { state: TelegramBotState; go: SectionProps["go"] }) {
@@ -198,7 +251,7 @@ function ChatListRow({ chat, go }: { chat: TelegramBotChatView; go: SectionProps
   );
 }
 
-function Overview({ state, failure, go }: { state: TelegramBotState; failure: React.ReactNode; go: SectionProps["go"] }) {
+function Overview({ state, failure, go, account }: { state: TelegramBotState; failure: React.ReactNode; go: SectionProps["go"]; account: boolean }) {
   const { t } = useLocale();
   const status = state.status;
   const connected = status?.connected === true;
@@ -209,6 +262,7 @@ function Overview({ state, failure, go }: { state: TelegramBotState; failure: Re
   const cloneOnly = !connected && (status?.chats.length ?? 0) > 0;
   return (
     <Rows data-telegram-settings="">
+      {account ? <AccountRow go={go} /> : null}
       {failure}
       {status ? (
         <>
@@ -315,7 +369,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const formatTime = useFormatTime();
   const busy = state.busy || Boolean(state.pending?.has(chat.chatId));
   const save = (chatId: string, alias: string, postAllowed: boolean) => here(() => state.setChat(chatId, alias, postAllowed));
-  const { alias, setAlias, draft, suggestion, posting, adopt, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, save);
+  const { alias, setAlias, suggestion, posting, showField, toggle, blur, pressStart, fieldFocus } = useChatPosting(chat, save);
   const [tested, setTested] = useState(false);
   const botSeesAll = state.status?.bot?.canReadAllGroupMessages === true;
   const group = chat.type === "group" || chat.type === "supergroup";
@@ -331,6 +385,8 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
   const who = senderLine(t, sender(chat));
   const choosesSender = chat.type !== "private" && posters.length >= 2;
   const refused = chat.lastDelivery?.state === "refused" ? chat.lastDelivery : null;
+  /* Offered in a group a paired clone is in; kept visible while on, so it can be switched off. */
+  const intake = chat.intake && (chat.intake.enabled || chat.bots?.some((bot) => bot.clone)) ? chat.intake : null;
   return (
     <Rows data-telegram-chat-page={chat.chatId}>
       {/* The back row names the page «Chat»: the chat's name reads whole here, however long. */}
@@ -339,17 +395,36 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
         <SwitchRow
           label={t("telegram.bot.mayPost")}
           enabled={posting}
-          disabled={busy || (!posting && adopt === "")}
+          disabled={busy}
           onToggle={toggle}
           onPressStart={pressStart}
           switchAttrs={{ "data-telegram-chat-switch": "" }}
         />
+      ) : null}
+      {intake ? (
+        <SwitchRow
+          label={t("telegram.bot.storeMessages")}
+          hint={intake.enabled && intake.lastReadAt ? t("telegram.bot.storeMessagesRead", { time: formatTime(intake.lastReadAt) ?? "" }) : t("telegram.bot.storeMessagesHint")}
+          enabled={intake.enabled}
+          blocked={intake.enabled && Boolean(intake.reason)}
+          disabled={busy || !state.setGroupIntake}
+          onToggle={() => here(() => state.setGroupIntake?.(chat.chatId, !intake.enabled))}
+          switchAttrs={{ "data-telegram-chat-intake": "" }}
+        >
+          {intake.enabled && intake.reason ? <TextRow tone="warning" attrs={{ "data-telegram-intake-refused": "" }}>{t("telegram.bot.storeMessagesRefused")}</TextRow> : null}
+        </SwitchRow>
       ) : null}
       {refused ? (
         <TextRow tone="warning" attrs={{ "data-telegram-delivery": "refused" }}>
           {t("telegram.bot.deliveryRefused", { time: formatTime(refused.at) ?? "" })} {refused.refusals.map((refusal) => `${refusal.bot.name}: ${telegramRefusalLabel(t, chat, refusal)}`).join("; ")}
         </TextRow>
       ) : null}
+      {chat.lastDelivery && ["sent", "uncertain"].includes(chat.lastDelivery.state) ? chat.lastDelivery.refusals.find(refusal => refusal.clone) ? (
+        <TextRow tone="warning" attrs={{ "data-telegram-delivery": "clone-refused-fallback" }}>
+          {t(chat.lastDelivery.state === "uncertain" ? "telegram.bot.cloneFallbackUncertain" : "telegram.bot.cloneRefusedFallback")} {chat.lastDelivery.refusals.filter(refusal => refusal.clone)
+            .map(refusal => `${refusal.bot.name}: ${telegramRefusalLabel(t, chat, refusal)}`).join("; ")}
+        </TextRow>
+      ) : null : null}
       {/* What the page knows stands above the alias: under a field a line reads as the field's own hint. */}
       {visibility ? <TextRow tone="muted">{visibility}</TextRow> : null}
       {!choosesSender && who ? <TextRow tone="muted" attrs={{ "data-telegram-posts-who": "" }}>{who}</TextRow> : null}
@@ -357,7 +432,7 @@ function ChatPage({ chat, state, failure, here }: { chat: TelegramBotChatView; s
       {chat.reports?.some((entry) => entry.refused) ? <TextRow tone="warning" attrs={{ "data-telegram-chat-reports": "refused" }}>{t(posting ? "telegram.bot.reportsRefusedPosting" : "telegram.bot.reportsRefused", { names: chat.reports.filter((entry) => entry.refused).map((entry) => entry.name).join(", ") })}</TextRow> : null}
       {lastPost && lastPostBy ? <TextRow tone="muted">{t("telegram.bot.lastPost", { time: lastPost, by: lastPostBy })}{chat.lastDelivery?.state === "sent" && chat.lastDelivery.bot ? ` · ${t("telegram.bot.via", { bot: chat.lastDelivery.bot.name })}` : ""}</TextRow> : null}
       {showField ? (
-        <FieldRow label={t("telegram.bot.aliasLabel")} hint={!posting && draft === "" ? t("telegram.bot.aliasHint") : undefined}>
+        <FieldRow label={t("telegram.bot.aliasLabel")} hint={t("telegram.bot.aliasHint")}>
           <RowField
             type="text"
             value={alias}

@@ -6,10 +6,11 @@ import type { NextRequest } from "next/server";
 
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/capabilityHeader";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
+import { jsonRpcMessages, TASK_EXECUTOR_TOOLS, viewerTaskExecutor } from "./taskExecutor";
 import { mcpHttpRefusal as refusal, MCP_REFUSAL_HEADER, MCP_CHECK_HEADER, MCP_CHECK_PATTERN } from "./httpResponse";
 import { MCP_MAX_REQUEST_BODY_BYTES } from "./inputLimits";
 import { logCallerIdentificationError } from "./callerIdentification";
+import { SHOW_VISUAL } from "@/lib/visual/tool";
 
 import {
   createProductionViewerMcpService,
@@ -79,13 +80,16 @@ export interface McpHttpDependencies {
   service: () => Promise<McpToolService>;
   /** The conversation a capability belongs to, or null when none does. */
   conversationForCapability: (capability: string) => string | null;
+  /** Whether the external relay launched the conversation; none when absent. */
+  relayLaunched?: (conversationId: string) => boolean;
 }
 
 const SERVICE_KEY = Symbol.for("llv.mcp.httpService");
 
-/** One tool service per Viewer process, shared by every request. Held on
-    `globalThis` so every bundle that serves the route shares it. */
-function productionService(): Promise<McpToolService> {
+/** One tool service per Viewer process, shared by every request, including
+    the external OAuth endpoint's (`./observer/http.ts`). Held on `globalThis`
+    so every bundle that serves the route shares it. */
+export function productionService(): Promise<McpToolService> {
   const holder = globalThis as typeof globalThis & { [SERVICE_KEY]?: Promise<McpToolService> };
   const existing = holder[SERVICE_KEY];
   if (existing) return existing;
@@ -100,6 +104,20 @@ function productionService(): Promise<McpToolService> {
 
 async function productionConversationForCapability(capability: string): Promise<string | null> {
   return viewerTaskExecutor().identifyCapability(capability);
+}
+
+/** Whether an answer depends on where the caller is read: what a session is told
+    about the tools (`initialize` and the list), and the figure tool itself.
+    Every other call is spared the lookup. */
+function aboutFigures(message: { method?: unknown; params?: unknown }): boolean {
+  return message.method === "initialize" || message.method === "tools/list"
+    || (message.method === "tools/call" && (message.params as { name?: unknown } | undefined)?.name === SHOW_VISUAL);
+}
+
+/** Whether the caller's answers are read in Delegatus, which draws figures. The
+    relay's own conversations answer in Telegram. */
+async function drawsFigures(conversationId: string): Promise<boolean> {
+  return !(testDependencies ? testDependencies.relayLaunched?.(conversationId) ?? false : await viewerTaskExecutor().relayLaunched(conversationId));
 }
 
 const INFLIGHT_KEY = Symbol.for("llv.mcp.httpInflight");
@@ -121,11 +139,6 @@ function inflightCalls(): Map<string, AbortController> {
 
 function inflightKey(capability: string, connectionId: string, requestId: unknown): string {
   return JSON.stringify([capability, connectionId, requestId]);
-}
-
-function jsonRpcMessages(body: unknown): Record<string, unknown>[] {
-  const messages = Array.isArray(body) ? body : [body];
-  return messages.filter((message): message is Record<string, unknown> => Boolean(message) && typeof message === "object");
 }
 
 let testDependencies: McpHttpDependencies | null = null;
@@ -232,6 +245,14 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
   })) {
     return refusal(400, -32600, "recorded_check receipt reads must be sent outside a JSON-RPC batch.");
   }
+  let figures = true;
+  if (conversationId && conversationId !== "local-peer" && messages.some(aboutFigures)) {
+    try { figures = await drawsFigures(conversationId); }
+    catch (error) {
+      logCallerIdentificationError(error, capability, "failed", { check });
+      return refusal(503, -32002, "The Viewer could not read its agent registry to identify this caller; retry the call.", { "retry-after": "1", [MCP_REFUSAL_HEADER]: "caller-identification" });
+    }
+  }
   const connectionId = request.headers.get(CONNECTION_HEADER) ?? "";
   if (connectionId && !CONNECTION_PATTERN.test(connectionId)) {
     return refusal(400, -32600, "The MCP connection identifier is malformed.");
@@ -305,7 +326,7 @@ export async function handleMcpHttpRequest(request: NextRequest): Promise<Respon
     server = createViewerMcpServer({ callTool: (name, args, context) =>
       (MCP_TOOL_NAMES as readonly string[]).includes(name)
         ? requestWorkload.withTool(name as McpToolName, () => service.callTool(name, args, context))
-        : service.callTool(name, args, context) }, tools, textOnly);
+        : service.callTool(name, args, context) }, tools, textOnly, figures);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true,
       maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });
     await server.connect(transport);

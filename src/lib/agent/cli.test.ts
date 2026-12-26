@@ -92,7 +92,7 @@ test("fresh and resumed terminal launches deny all native agent routes and futur
       expect(spec?.command).toContain("features.hooks=true");
       expect(spec?.command).toContain("hooks.PreToolUse=");
       expect(spec?.command).toContain("LLV_MANAGED_PROCESS_CLEANUP_DENY=1");
-      expect(spec?.command.includes('approvals_reviewer="user"')).toBe(!allowed);
+      expect(spec?.command.replaceAll("'", "")).toContain('-c approvals_reviewer="user"');
       for (const feature of ["multi_agent", "multi_agent_v2", "future_worker"]) {
         const normalized = spec?.command.replace(/'/g, "");
         expect(normalized?.includes(`--disable ${feature}`)).toBe(!allowed);
@@ -103,6 +103,65 @@ test("fresh and resumed terminal launches deny all native agent routes and futur
     if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
     else process.env.LLV_CODEX_BINARY = previousBinary;
   }
+});
+
+test("a granted terminal launch names its account's reviewer whenever it may ask", () => {
+  const sessionId = randomUUID();
+  const project = path.join(SANDBOX, "reviewer-project");
+  fs.mkdirSync(path.join(project, ".codex"), { recursive: true });
+  const binary = path.join(SANDBOX, "codex-reviewer-stub");
+  fs.writeFileSync(binary, "#!/bin/sh\nprintf '[]'\n");
+  fs.chmodSync(binary, 0o755);
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  process.env.LLV_CODEX_BINARY = binary;
+  try {
+  for (const [name, account, other] of [["reviewer-none", null, "auto_review"], ["reviewer-user", "user", "auto_review"], ["reviewer-auto", "auto_review", "user"]] as const) {
+    const home = path.join(SANDBOX, name);
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "config.toml"), account ? `approvals_reviewer = "${account}"\n` : "");
+    fs.writeFileSync(path.join(project, ".codex", "config.toml"), `approvals_reviewer = "${other}"\n`);
+    const reviewers = (spec: { command: string } | null) => [...(spec?.command ?? "missing").matchAll(/ '?-c'? '(approvals_reviewer=[^']*)'/g)].map((match) => match[1]);
+    const granted = [`approvals_reviewer="${account ?? "user"}"`];
+    // A fresh terminal puts no approval policy on its command line, even read-only.
+    for (const readOnly of [false, true]) {
+      const spec = freshSpecFor("codex", project, { codexHome: home, allowSubagents: true, readOnly });
+      expect(spec?.command).not.toContain("--ask-for-approval");
+      expect(reviewers(spec)).toEqual(granted);
+    }
+    expect(reviewers(freshSpecFor("codex", project, { codexHome: home, allowSubagents: false }))).toEqual(['approvals_reviewer="user"']);
+    // "default" is not a Codex policy, so the resumed terminal gets none.
+    for (const permissionMode of ["on-request", "untrusted", "never", "default", undefined]) {
+      expect(reviewers(resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: true, permissionMode })))
+        .toEqual(permissionMode === "never" ? [] : granted);
+      expect(reviewers(resumeSpecForSession("codex", sessionId, project, home, { allowSubagents: false, permissionMode })))
+        .toEqual(['approvals_reviewer="user"']);
+    }
+  }
+  } finally {
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
+});
+
+test("an account reviewer value cannot leave its shell argument", () => {
+  const home = path.join(SANDBOX, "reviewer-quoting");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "config.toml"), `approvals_reviewer = "x'; echo injected; $(echo sub) '"\n`);
+  // The real CLI refuses this config before a command exists; the stub does not.
+  const binary = path.join(SANDBOX, "codex-reviewer-quoting-stub");
+  fs.writeFileSync(binary, "#!/bin/sh\nprintf '[]'\n");
+  fs.chmodSync(binary, 0o755);
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  process.env.LLV_CODEX_BINARY = binary;
+  let spec: ReturnType<typeof resumeSpecForSession>;
+  try { spec = resumeSpecForSession("codex", randomUUID(), SANDBOX, home, { allowSubagents: true }); }
+  finally {
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
+  const reviewer = spec!.command.slice(spec!.command.indexOf(" -c 'approvals_reviewer=")).trim();
+  const printed = Bun.spawnSync(["bash", "-c", `( printf '%s\\n' ${reviewer}`]).stdout.toString().split("\n");
+  expect(printed[1]).toBe(`approvals_reviewer="x'; echo injected; $(echo sub) '"`);
 });
 
 for (const engine of ["claude", "codex"] as const) for (const mode of ["fresh", "resume"] as const) test(`admitted ${engine} ${mode} terminal installs separate memory context with the receipt capability`, async () => {
@@ -964,6 +1023,30 @@ test("terminal seat launches deny native questions while worker launches stay un
 });
 
 
+test("a terminal worker keeps its message refusal beside the cleanup and memory hooks", async () => {
+  const home = path.join(SANDBOX, "worker-terminal-policy");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "config.toml"), "[mcp_servers]\n");
+  const binary = path.join(SANDBOX, "codex-worker-mcp-stub");
+  fs.writeFileSync(binary, "#!/bin/sh\nprintf '[{\"name\":\"viewer\"}]'\n", { mode: 0o755 });
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  process.env.LLV_CODEX_BINARY = binary;
+  try {
+    const options = { codexHome: home, launchedWorker: { launcherConversationId: "conversation_launcher", agentRole: null } };
+    for (const spec of [freshSpecFor("codex", SANDBOX, options), resumeSpecForSession("codex", randomUUID(), SANDBOX, home, options)!]) {
+      const command = withSpawnCapability(spec, "a".repeat(43), { ...process.env, LLV_VIEWER_PORT: "1" }).command;
+      // Codex keeps the last value of a repeated setting, so that one must hold every hook.
+      const last = (setting: string) => command.slice(command.lastIndexOf(`hooks.${setting}=`)).split(" '-c' ")[0]!;
+      expect(last("PreToolUse")).toContain("exec_command");
+      expect(last("PreToolUse")).toContain('matcher="send_message_to_user_async"');
+      for (const key of ["pre_tool_use:0:0", "pre_tool_use:1:0", "user_prompt_submit:0:0"]) expect(last("state")).toContain(key);
+    }
+  } finally {
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
+});
+
 for (const engine of ["claude", "codex"] as const) test(`${engine} terminal boundaries remove operator credentials and preserve child input`, async () => {
   const { resolveBinary, shellQuote } = await import("./cli");
   const home = path.join(SANDBOX, `operator-credentials-${engine}`);
@@ -994,7 +1077,7 @@ for (const engine of ["claude", "codex"] as const) test(`${engine} terminal boun
   }
 });
 
-for (const model of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+for (const model of ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"]) {
   test(`${model} preserves all supported efforts in fresh and resumed Codex commands`, () => {
     for (const effort of ["low", "medium", "high", "xhigh", "max", "ultra"]) {
       const fresh = freshSpecFor("codex", SANDBOX, { model, effort });

@@ -5,8 +5,10 @@ import { stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
+import { BRANCH_RULES_PER_PAGE, readBranchRequiredChecks } from "@/lib/forge/requiredChecks";
 import { rollupChecksWithIdentity } from "@/lib/forge/checkRollup";
 import type { ExecPort } from "@/lib/workflows/provision";
+import { pipelineCommitDestination } from "./publication";
 import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -31,11 +33,12 @@ async function integrationOrigin(pipeline: Pipeline, main: string, deliveryUrl: 
 async function publishedIntegrationGreen(pipeline: Pipeline, target: string, main: string, deliveryUrl: string, exec: ExecPort): Promise<boolean> {
   const repository = await integrationOrigin(pipeline, main, deliveryUrl, exec);
   if (!repository) return false;
-  const read = async (args: string[]): Promise<unknown> => {
+  const readText = async (args: string[]): Promise<string> => {
     const result = await exec("gh", args, pipeline.worktreeDir, undefined, { timeoutMs: 10000 });
     if (result.code !== 0) throw new StageIntegrationChecksPending("the published integration's checks are unavailable");
-    return JSON.parse(result.stdout);
+    return result.stdout;
   };
+  const read = async (args: string[]): Promise<unknown> => JSON.parse(await readText(args));
   const view = await read(["pr", "view", String(pipeline.delivery!.target.pr ?? pipeline.delivery!.target.branch.replace(/^refs\/heads\//, "")),
     "--repo", repository, "--json", "state,isDraft,headRefOid,baseRefName,statusCheckRollup"]) as Record<string, unknown>;
   if (!view || view.state !== "OPEN" || view.isDraft !== false || view.headRefOid !== target || view.baseRefName !== pipeline.baseBranch) return false;
@@ -103,23 +106,27 @@ async function publishedIntegrationGreen(pipeline: Pipeline, target: string, mai
   }));
   if (!checks.length) throw new StageIntegrationChecksPending("the published integration is waiting for checks to register");
   if (checks.some(check => check.verdict === "red")) return false;
-  const protection = await read(["api", `repos/${repository}/branches/${encodeURIComponent(pipeline.baseBranch)}`]) as {
-    protected?: unknown; protection?: { required_status_checks?: { contexts?: unknown; checks?: unknown } };
-  };
-  if (!protection || typeof protection.protected !== "boolean"
-    || (protection.protected && (!protection.protection || typeof protection.protection !== "object" || Array.isArray(protection.protection)))) return false;
-  const required = protection.protection?.required_status_checks;
-  if (required != null && (typeof required !== "object" || Array.isArray(required))) return false;
-  const contexts = required?.contexts === undefined ? [] : required.contexts;
-  const configured = required?.checks === undefined ? [] : required.checks;
-  if (!Array.isArray(contexts) || !contexts.every(name => typeof name === "string")
-    || !Array.isArray(configured) || !configured.every(check => check && typeof check === "object" && typeof check.context === "string"
-      && (check.app_id === null || (typeof check.app_id === "number" && Number.isSafeInteger(check.app_id))))) return false;
-  const requiredSatisfied = (name: string, appId?: number | null) => checks.some(check => check.name === name && check.verdict === "green"
-    && (appId == null || (check.source === "check" && check.appId === appId)));
-  if (checks.some(check => check.verdict !== "green")
-    || contexts.some(name => !requiredSatisfied(name))
-    || configured.some(check => !requiredSatisfied(check.context, check.app_id === -1 ? null : check.app_id as number | null))) {
+  const required = await readBranchRequiredChecks(repository, pipeline.baseBranch,
+    path => read(["api", path]),
+    async path => {
+      const rules: unknown[] = [];
+      for (let page = 1; page <= 20; page++) {
+        const raw = await readText(["api", `${path}&page=${page}`, "--include"]);
+        const response = raw.replace(/\r\n/g, "\n");
+        const end = response.indexOf("\n\n");
+        if (end < 0 || !/^HTTP\/[\d.]+ 200(?: |\n)/.test(response)) {
+          throw new Error("GitHub returned an incomplete branch rules response");
+        }
+        const items: unknown = JSON.parse(response.slice(end + 2));
+        if (!Array.isArray(items) || items.length > BRANCH_RULES_PER_PAGE) throw new Error("GitHub returned an invalid branch rules page");
+        rules.push(...items);
+        if (items.length < BRANCH_RULES_PER_PAGE) return rules;
+      }
+      throw new Error("GitHub returned too many branch rules pages");
+    }).catch(() => { throw new StageIntegrationChecksPending("the published integration's required checks are unavailable"); });
+  const requiredSatisfied = required.every(({ name, appId }) => checks.some(check =>
+    check.name === name && check.verdict === "green" && (appId === null || (check.source === "check" && check.appId === appId))));
+  if (checks.some(check => check.verdict !== "green") || !requiredSatisfied) {
     throw new StageIntegrationChecksPending("the published integration is waiting for green checks");
   }
   return true;
@@ -135,6 +142,30 @@ async function smallFile(file: string): Promise<string | null> {
       return buffer.toString("utf8", 0, bytesRead);
     } finally { await fd.close(); }
   } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return null; throw error; }
+}
+
+/** True when this launch's own hooks recorded every commit from the accepted
+ * head to `head`. The stage-push proof below also takes receipts inherited
+ * from earlier attempts, which say nothing about who made a repair. A caller
+ * that names `rewriteBase` also takes rewritten metadata: the accepted tree
+ * unchanged, in this launch's own commits on top of that base. */
+export async function stageAttemptCreatedRepairHead(pipeline: Pipeline, attempt: PipelineStageAttempt,
+  accepted: string, head: string, execute: ExecPort, rewriteBase?: string): Promise<boolean> {
+  if (!attempt.launchId || accepted === head || await stageAttemptPushRefusal(attempt.launchId) !== null) return false;
+  const directory = stageGitReceiptDirectory(attempt.launchId);
+  const git = (args: string[]) => execute("git", args, pipeline.worktreeDir, pipelineLiteralGitEnv(), { timeoutMs: 5_000 });
+  const start = JSON.parse(await smallFile(path.join(directory, "start.json")).catch(() => null) ?? "{}");
+  if (start.launchId !== attempt.launchId || start.worktree !== pipeline.worktreeDir) return false;
+  if ((await git(["merge-base", "--is-ancestor", accepted, head])).code !== 0
+    && (!rewriteBase || (await git(["merge-base", "--is-ancestor", rewriteBase, head])).code !== 0
+      || (await git(["diff", "--quiet", "--no-ext-diff", "--no-textconv", accepted, head])).code !== 0)) return false;
+  const suffix = await git(["rev-list", `${accepted}..${head}`]);
+  const commits = suffix.stdout.split("\n").filter(Boolean);
+  if (suffix.code !== 0 || !commits.length) return false;
+  for (const sha of commits) {
+    if (await smallFile(path.join(directory, "commits", sha)).catch(() => null) === null) return false;
+  }
+  return true;
 }
 
 async function recordedPushesForRef(directory: string, ref: string): Promise<string[]> {
@@ -190,8 +221,10 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     // Only launches predating start receipts use reflog recovery. Once a launch
     // receipt exists, its commit receipts are authoritative; reflog actions and
     // timestamps are caller-controlled metadata and cannot fill a missing one.
+    // A Cloud attempt has no start receipt; it began at the head it was bound to,
+    // which is the published head of an earlier attempt when it continued one.
     const start = raw === null ? { launchId: attempt.launchId, worktree: pipeline.worktreeDir,
-      head: pipeline.lastPassedCommit, startedAt: attempt.startedAt } : JSON.parse(raw);
+      head: attempt.cloud?.continuedFrom?.sha ?? pipeline.lastPassedCommit, startedAt: attempt.startedAt } : JSON.parse(raw);
     if (start.launchId !== attempt.launchId || start.worktree !== pipeline.worktreeDir
       || typeof start.head !== "string" || !/^[0-9a-f]{40}$/.test(start.head)
       || !Number.isFinite(Date.parse(start.startedAt)) || !attempt.startedAt
@@ -208,6 +241,27 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const replacementStarts = new Set<string>();
     const run = pipeline.runs?.find(run => run.attempts.some(item => item.launchId === attempt.launchId));
     const attempts = new Map(run?.attempts.map(item => [item.n, item]));
+    const metadataRewrite = attempt.publicationMetadataRewrite;
+    // Only the accepted, published boundary has a controller reconciliation
+    // path. A replacement must still retain any unpublished starting work.
+    const publishedStart = (sha: string) => !repair && !metadataRewrite && !!delivery.target.remote && sha === pipeline.lastPassedCommit
+      && sha === pipeline.publishedCommit;
+    let rebasedPublishedStart = false;
+    if (metadataRewrite) {
+      const prior = pipeline.runs?.find(candidate => candidate.stageId === metadataRewrite.stageId)
+        ?.attempts.find(item => item.n === metadataRewrite.attempt);
+      const priorOutcome = prior?.publicationRepair?.outcome;
+      const rewritePublished = metadataRewrite.publishedSha;
+      if (!prior || metadataRewrite.attempt >= attempt.n
+        || attempt.publicationRepairFrom?.stageId !== metadataRewrite.stageId
+        || attempt.publicationRepairFrom.attempt !== metadataRewrite.attempt
+        || attempt.publicationRepairFrom.round !== metadataRewrite.round
+        || priorOutcome?.status !== "rejected" || !/unpublished commit metadata/i.test(priorOutcome.reason)
+        || !rewritePublished
+        || (await exec("git", ["merge-base", "--is-ancestor", rewritePublished, start.head], pipeline.worktreeDir)).code !== 0)
+        return refuse("the metadata rewrite is not tied to a settled privacy repair and published ancestor");
+      anchor = rewritePublished;
+    }
     let child = attempt;
     let acceptedProofBoundary: string | null = null;
     for (const prior of run?.attempts ?? []) {
@@ -255,8 +309,11 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
         || !Number.isFinite(Date.parse(parentStart.startedAt)) || !Number.isFinite(Date.parse(parent.startedAt))
         || Date.parse(parentStart.startedAt) < Date.parse(parent.startedAt) || Date.parse(parentStart.startedAt) > Date.parse(now)
         || (parentRefusal !== null && !(decision && parent.verdict?.status === "pass"))) return refuse("the replaced attempt's creation receipts are unavailable or invalid");
-      if ((await exec("git", ["merge-base", "--is-ancestor", parentStart.head, lineageCursor], pipeline.worktreeDir)).code !== 0)
-        return refuse("the replacement dropped its starting history");
+      const retained = await exec("git", ["merge-base", "--is-ancestor", parentStart.head, lineageCursor], pipeline.worktreeDir);
+      if (retained.code !== 0) {
+        if (retained.code !== 1 || !publishedStart(parentStart.head)) return refuse("the replacement cannot prove its unpublished starting history");
+        rebasedPublishedStart = true;
+      }
       lineageCursor = parentStart.head;
       replacementStarts.add(parentStart.head);
       directories.push(parentDirectory);
@@ -323,13 +380,22 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const publishedPrefix = tip && (await exec("git", ["merge-base", "--is-ancestor", tip, start.head], pipeline.worktreeDir)).code === 0 ? tip : null;
     const historyPrefixes = new Set([pipeline.lastPassedCommit, pipeline.publishedCommit]
       .filter((sha): sha is string => typeof sha === "string" && /^[0-9a-f]{40}$/.test(sha)));
+    // A head an authorized requester published after an earlier attempt of this
+    // stage did not pass is the start this attempt continued from. It is
+    // vouched for by that request (never counted as reviewed), so it is history
+    // here, and only what the attempt adds on top needs creation proof.
+    for (const prior of run?.attempts ?? []) {
+      const continuation = prior.headContinuation;
+      if (prior.n < attempt.n && continuation && continuation.parentSha === pipeline.lastPassedCommit
+        && /^[0-9a-f]{40}$/.test(continuation.sha)) historyPrefixes.add(continuation.sha);
+    }
     let nativeCreated: Set<string> | undefined;
     const nativeCreation = async (sha: string): Promise<boolean> => {
       // Every existing start receipt, including a versionless one, requires
       // independent commit receipts. Shared identity and reflog text add none.
       if (raw !== null) return false;
       if (!nativeCreated) {
-        const publicationIdentity = agentPublicationIdentityEnv(await repositoryPublicationSource(pipeline.worktreeDir, process.env, exec, "lane"));
+        const publicationIdentity = agentPublicationIdentityEnv(await repositoryPublicationSource(pipeline.worktreeDir, process.env, exec, "lane", pipelineCommitDestination(pipeline)));
         const expectedName = publicationIdentity.GIT_AUTHOR_NAME;
         const expectedEmail = publicationIdentity.GIT_AUTHOR_EMAIL;
         nativeCreated = new Set();
@@ -452,11 +518,19 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       if (error) return refuse(error);
       historyPrefixes.add(publishedPrefix);
     }
-    if (repair || directories.length > 1) {
-      // Replacements retain the head they were launched on, even when a
-      // rewritten commit has a new receipt under the replacement's identity.
-      if ((await exec("git", ["merge-base", "--is-ancestor", start.head, head], pipeline.worktreeDir)).code !== 0)
-        return refuse(`commit ${head} dropped the attempt's starting history`);
+    if ((repair || directories.length > 1) && !metadataRewrite) {
+      const retained = await exec("git", ["merge-base", "--is-ancestor", start.head, head], pipeline.worktreeDir);
+      if (retained.code !== 0) {
+        if (retained.code !== 1 || !publishedStart(start.head)) return refuse(`commit ${head} dropped the attempt's starting history`);
+        rebasedPublishedStart = true;
+      }
+    }
+    if (rebasedPublishedStart) {
+      // Only a clean local rewrite of the exact delivery tip may proceed
+      // to the committer's accepted-content check and two-parent merge.
+      if (tip !== pipeline.publishedCommit || candidates.length) return refuse("the published starting head changed during the rebase");
+      const status = await exec("git", ["status", "--porcelain"], pipeline.worktreeDir);
+      if (status.code !== 0 || status.stdout.trim()) return refuse("reconciling a rebased replacement requires a clean checkout");
     }
     if (repair) {
       if (!directory || await smallFile(path.join(directory, "commits", head)) !== "") return refuse(`commit ${head} has no producer creation receipt`);
@@ -470,9 +544,15 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
         || current.code !== 0 || current.stdout.trim() !== head) return refuse("the producer repair requires a stable clean owned branch");
       return { ok: true, sha: head };
     }
+    if (metadataRewrite) {
+      if (!directory || await smallFile(path.join(directory, "commits", head)) !== "")
+        return refuse(`metadata replacement ${head} has no producer creation receipt`);
+      const error = await verifiedSuffix(head, metadataRewrite.publishedSha);
+      if (error) return refuse(error);
+    }
     if (!tip) {
       const error = await verifiedSuffix(head);
-      return error ? refuse(error) : null;
+      return error ? refuse(error) : metadataRewrite ? { ok: true, sha: head, metadataRewrite: true } : null;
     }
     const pushed = directory ? await smallFile(path.join(directory, "pushes", tip)) : null;
     if (pushed === null) {
@@ -485,13 +565,13 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       if (error) return refuse(error);
     }
     if (pushed !== null && pushed !== `${ref}\n${expectedPushUrl}\n`) return refuse("the push receipt names another delivery target");
-    if (publishedPrefix) {
-      const error = await verifiedSuffix(head);
+    if (publishedPrefix || rebasedPublishedStart) {
+      const error = await verifiedSuffix(head, rebasedPublishedStart ? pipeline.baseRef : anchor);
       if (error) return refuse(error);
       if (await remoteHead() !== tip) return refuse("the remote tip raced the attempt proof");
       const current = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
       if (current.code !== 0 || current.stdout.trim() !== head) return refuse("the lane head raced the attempt proof");
-      return null;
+      return metadataRewrite ? { ok: true, sha: head, metadataRewrite: true } : null;
     }
     if (head !== start.head && head !== tip) {
       if ((await exec("git", ["merge-base", "--is-ancestor", tip, head], pipeline.worktreeDir)).code !== 0)
@@ -501,11 +581,11 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       if (await remoteHead() !== tip) return refuse("the remote tip raced the attempt proof");
       const current = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
       if (current.code !== 0 || current.stdout.trim() !== head) return refuse("the lane head raced the attempt proof");
-      return null; // The ordinary committer publishes the proved local suffix.
+      return metadataRewrite ? { ok: true, sha: head, metadataRewrite: true } : null; // The ordinary committer publishes the proved local suffix.
     }
-    const ancestor = await exec("git", ["merge-base", "--is-ancestor", start.head, tip], pipeline.worktreeDir);
+    const ancestor = await exec("git", ["merge-base", "--is-ancestor", metadataRewrite?.publishedSha ?? start.head, tip], pipeline.worktreeDir);
     if (ancestor.code !== 0) return refuse("the pushed head does not descend from the attempt's starting head");
-    for (const accepted of new Set([pipeline.baseRef, pipeline.lastPassedCommit])) {
+    for (const accepted of new Set([pipeline.baseRef, metadataRewrite?.publishedSha ?? pipeline.lastPassedCommit])) {
       if (!/^[0-9a-f]{40}$/.test(accepted)
         || (await exec("git", ["merge-base", "--is-ancestor", accepted, tip], pipeline.worktreeDir)).code !== 0) return refuse("the pushed head would drop accepted history");
     }
@@ -530,7 +610,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
     const finalBranch = await exec("git", ["branch", "--show-current"], pipeline.worktreeDir);
     if (final.code !== 0 || final.stdout.trim() !== tip || clean.code !== 0 || clean.stdout.trim()
       || finalBranch.code !== 0 || finalBranch.stdout.trim() !== branch.stdout.trim()) return refuse("the adopted worktree moved before acceptance");
-    return { ok: true, sha: tip };
+    return { ok: true, sha: tip, ...(metadataRewrite ? { metadataRewrite: true as const } : {}) };
   } catch (error) {
     if (error instanceof StageIntegrationChecksPending) return { ok: false, deferred: true, error: error.message };
     if (error instanceof StagePushRemoteUnavailable) return { ok: false, deferred: true,

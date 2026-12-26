@@ -1,20 +1,13 @@
 /**
- * Mobile v2 lane 5 (#1439) — the phone composer's send slot, against the REAL
- * ConversationComposer (README §2 rule 8, §4.2's state table).
+ * The phone composer's Send and Stop, against the REAL ConversationComposer:
  *
- * The operator photographed three rows stacked above the keyboard: a live-tail
- * pill, a «working… 1m 31s» status row, and a model/effort row. The slot is
- * what replaced the first two — one control that says what the one useful
- * action is right now — so what it becomes, and from WHICH authority, is the
- * acceptance:
+ *   working                  → Stop beside Send, whatever is typed
+ *   runtime offline          → Send says Queue, and there is no Stop
+ *   host gone (any turn)     → the ordinary Send: the message brings it back
  *
- *   working + nothing typed  → Stop (and the first keystroke flips it to send)
- *   runtime offline          → Queue
- *   killed                   → Respawn (a send is impossible; this is the way back)
- *
- * The kind is read off `chatState`, the same projection the conversation bar's
- * meta line renders, so the slot and the bar can never disagree about what the
- * conversation is doing (§2 rule 10 — the 2026-08 audit's finding 3).
+ * Stop is read off `chatState`, the same projection the conversation bar's
+ * meta line renders, so the two can never disagree about what the conversation
+ * is doing (§2 rule 10 — the 2026-08 audit's finding 3).
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { act } from "react";
@@ -147,6 +140,7 @@ async function render(file: FileEntry): Promise<{ host: HTMLElement; root: Root 
 
 const slot = (host: HTMLElement): HTMLButtonElement | null => host.querySelector("[data-mobile2-send]");
 const slotKind = (host: HTMLElement): string | null => slot(host)?.getAttribute("data-mobile2-send") ?? null;
+const stop = (host: HTMLElement): HTMLButtonElement | null => host.querySelector("[data-composer-interrupt]");
 
 function type(host: HTMLElement, value: string): void {
   const textarea = host.querySelector("textarea") as HTMLTextAreaElement;
@@ -155,25 +149,20 @@ function type(host: HTMLElement, value: string): void {
   flushSync(() => props.onChange({ target: { value } }));
 }
 
-test("working with an empty draft is Stop, and the first keystroke flips it to send", async () => {
+test("a running turn shows Stop beside Send, and typing takes neither away", async () => {
   const { host, root } = await render(conversation());
-  expect(slotKind(host)).toBe("stop");
-  expect(slot(host)!.getAttribute("aria-label")).toBe("Stop the agent");
-
-  /* Typing does not stop being able to stop — it stops being the useful thing
-     to offer: the message queues behind the running turn (§4.2). */
+  expect(slotKind(host)).toBe("send");
+  expect(stop(host)!.getAttribute("aria-label")).toBe(translate("en", "composer.interruptAria"));
   type(host, "also add the held precedence test");
   expect(slotKind(host)).toBe("send");
-
-  type(host, "");
-  expect(slotKind(host)).toBe("stop");
+  expect(stop(host)).not.toBeNull();
   flushSync(() => root.unmount());
 });
 
 test("Stop interrupts the conversation the composer is pointed at", async () => {
   const { host, root } = await render(conversation());
   await act(async () => {
-    slot(host)!.click();
+    stop(host)!.click();
     await new Promise((r) => setTimeout(r, 0));
   });
   const interrupt = calls.find((call) => call.url === "/api/conversation-host" && (call.body as { action?: string } | null)?.action === "interrupt");
@@ -182,15 +171,16 @@ test("Stop interrupts the conversation the composer is pointed at", async () => 
   flushSync(() => root.unmount());
 });
 
-test("an idle conversation keeps the ordinary send", async () => {
+test("an idle conversation has Send and no Stop", async () => {
   const { host, root } = await render(conversation({ proc: null, pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 900_000, endedAt: Date.now() - 800_000 } }));
   expect(slotKind(host)).toBe("send");
+  expect(stop(host)).toBeNull();
   flushSync(() => root.unmount());
 });
 
 /* A structured host can settle while the scanner still holds the transcript's
    turn open, and the reverse. The phone's bar renders `chatStateBits` from the
-   scanner, so the slot follows the same projection in both directions and the
+   scanner, so Stop follows the same projection in both directions and the
    two never show different states. */
 function structuredStore(turn: "running" | "idle") {
   const event = applyEvent(emptyStore(), {
@@ -209,18 +199,18 @@ interface Agreement {
   turn: "running" | "idle";
   scanner: "open" | "closed";
   endedAt: number | null;
-  slot: "stop" | "send";
+  stop: boolean;
   phrase: RegExp;
 }
 
 const agreement: Agreement[] = [
-  { locale: "en", turn: "idle", scanner: "open", endedAt: null, slot: "stop", phrase: /^working \d/ },
-  { locale: "uk", turn: "idle", scanner: "open", endedAt: null, slot: "stop", phrase: /^працює \d/ },
-  { locale: "en", turn: "running", scanner: "closed", endedAt: Date.now() - 30_000, slot: "send", phrase: /^done/ },
-  { locale: "uk", turn: "running", scanner: "closed", endedAt: Date.now() - 30_000, slot: "send", phrase: /^готово/ },
+  { locale: "en", turn: "idle", scanner: "open", endedAt: null, stop: true, phrase: /^working \d/ },
+  { locale: "uk", turn: "idle", scanner: "open", endedAt: null, stop: true, phrase: /^працює \d/ },
+  { locale: "en", turn: "running", scanner: "closed", endedAt: Date.now() - 30_000, stop: false, phrase: /^done/ },
+  { locale: "uk", turn: "running", scanner: "closed", endedAt: Date.now() - 30_000, stop: false, phrase: /^готово/ },
 ];
 
-test.each(agreement)("the slot and the bar agree when the structured turn is $turn and the scanner turn is $scanner ($locale)", async ({ locale, turn, endedAt, slot: expected, phrase }) => {
+test.each(agreement)("Stop and the bar agree when the structured turn is $turn and the scanner turn is $scanner ($locale)", async ({ locale, turn, endedAt, stop: expected, phrase }) => {
   setLocale(locale);
   const file = conversation({ conversationId: "conversation_slot", lastTurn: { startedAt: Date.now() - 90_000, endedAt } });
   stateFor("live").store = structuredStore(turn);
@@ -229,14 +219,14 @@ test.each(agreement)("the slot and the bar agree when the structured turn is $tu
   const { host, root } = await render(file);
   try {
     expect(bar.phrase).toMatch(phrase);
-    expect(slotKind(host)).toBe(expected);
-    expect(bar.key === "working").toBe(slotKind(host) === "stop");
+    expect(stop(host) !== null).toBe(expected);
+    expect(bar.key === "working").toBe(expected);
   } finally {
     flushSync(() => root.unmount());
   }
 });
 
-test("offline, the slot is Queue and says the text is delivered on reconnect", async () => {
+test("offline, Send is Queue and says the text is delivered on reconnect", async () => {
   connection = "offline";
   const { host, root } = await render(conversation());
   expect(slotKind(host)).toBe("queue");
@@ -248,39 +238,45 @@ test("offline, the slot is Queue and says the text is delivered on reconnect", a
   flushSync(() => root.unmount());
 });
 
-test("a killed conversation offers Respawn, and the tap resumes its host", async () => {
-  /* Killed: the host died with its turn open (#1487). */
-  const { host, root } = await render(conversation({ proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } }));
-  expect(slotKind(host)).toBe("respawn");
-  const field = host.querySelector("textarea") as HTMLTextAreaElement;
-  expect(field.getAttribute("placeholder")).toContain("queues until a respawn");
-  await act(async () => {
-    slot(host)!.click();
-    await new Promise((r) => setTimeout(r, 0));
-  });
-  const resume = calls.find((call) => call.url === "/api/conversation-host" && (call.body as { action?: string } | null)?.action === "resume");
-  expect(resume).toBeTruthy();
-  expect((resume!.body as { path: string }).path).toBe("/slot-1439.jsonl");
-  flushSync(() => root.unmount());
+/* A host that has gone — lost over an open turn or stopped after its turn
+   settled — offers no restart on the phone (operator, 2026-12-01): the bar
+   says «stopped» or «done», and the slot and the placeholder are the ones an
+   idle conversation shows, because the next message brings the agent back. */
+const HOST_GONE: { name: string; entry: Partial<FileEntry> }[] = [
+  { name: "lost mid-turn", entry: { proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } } as Partial<FileEntry> },
+  { name: "stopped after its turn settled", entry: { proc: "killed", pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 600_000, endedAt: Date.now() - 120_000 } } as Partial<FileEntry> },
+];
+
+test.each(HOST_GONE)("a host $name keeps the ordinary send and placeholder, and the slot never resumes by itself", async ({ entry }) => {
+  const idle = await render(conversation({ proc: null, pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 900_000, endedAt: Date.now() - 800_000 } }));
+  const idlePlaceholder = (idle.host.querySelector("textarea") as HTMLTextAreaElement).getAttribute("placeholder");
+  flushSync(() => idle.root.unmount());
+
+  const { host, root } = await render(conversation(entry));
+  try {
+    expect(slotKind(host)).toBe("send");
+    expect(slot(host)!.getAttribute("type")).toBe("submit");
+    const field = host.querySelector("textarea") as HTMLTextAreaElement;
+    expect(field.getAttribute("placeholder")).toBe(idlePlaceholder);
+    expect(host.textContent ?? "").not.toMatch(/respawn|stopped/i);
+    expect(slot(host)!.getAttribute("aria-label") ?? "").not.toMatch(/respawn/i);
+    await act(async () => {
+      slot(host)!.click();
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(calls.some((call) => call.url === "/api/conversation-host" && (call.body as { action?: string } | null)?.action === "resume")).toBe(false);
+    /* Typing keeps it a send. */
+    type(host, "carry on with the review");
+    expect(slotKind(host)).toBe("send");
+  } finally {
+    flushSync(() => root.unmount());
+  }
 });
 
-test("killed outranks offline: the way back beats a queue that cannot drain", async () => {
+test("offline over a host that has gone: the slot is the queue", async () => {
   connection = "offline";
-  const { host, root } = await render(conversation({ proc: "killed", pid: null, activity: "recent", lastTurn: { startedAt: Date.now() - 60_000, endedAt: null } }));
-  expect(slotKind(host)).toBe("respawn");
-  flushSync(() => root.unmount());
-});
-
-test("a host stopped after its turn settled still offers Respawn: the way back answers to the host, not the turn (#1487)", async () => {
-  /* The bar reads «done» over this conversation — it finished — but there is
-     nobody to send to, so the slot is the same resume, and the placeholder
-     says what happened without the alarming word. */
-  const { host, root } = await render(conversation({ proc: "killed", pid: null, activity: "idle", lastTurn: { startedAt: Date.now() - 600_000, endedAt: Date.now() - 120_000 } }));
-  expect(slotKind(host)).toBe("respawn");
-  const field = host.querySelector("textarea") as HTMLTextAreaElement;
-  expect(field.getAttribute("placeholder")).toContain("the host stopped");
-  expect(field.getAttribute("placeholder")).toContain("queues until a respawn");
-  expect(field.getAttribute("placeholder")).not.toContain("killed");
+  const { host, root } = await render(conversation(HOST_GONE[0]!.entry));
+  expect(slotKind(host)).toBe("queue");
   flushSync(() => root.unmount());
 });
 

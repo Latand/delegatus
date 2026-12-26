@@ -1,7 +1,7 @@
 # A tour of the interface
 
 This page walks through the screens you work in, one piece at a time: the
-board, the **Needs you** panel, a card's ⋯ menu, the agent window, the sidebar,
+board, **Needs you** and the Legatus screen, a card's ⋯ menu, the agent window, the sidebar,
 conversations and the composer. For the ideas behind them, read
 [Core concepts](concepts.md); for the things you do every day, read
 [Everyday workflows](workflows.md).
@@ -48,16 +48,43 @@ project's orchestrator can handle goes to it first, and the card says so; the
 manual answers, such as skip and retry, are in the card's ⋯.
 
 - **The counter.** **Needs you** at the top of the board counts what waits
-  across all projects.
-- **The panel.** It lists each item by project, with the waiting agent's role,
-  and lets you dismiss an item or answer a permission prompt in place.
+  across all projects. The sidebar's **Legatus** row and the phone's ⚠ show
+  the same number.
+- **The list.** A press on **Needs you**, from any board, opens the Legatus
+  screen with its column on **Needs you N**: every project's forms, each with
+  who asked and from which project, then any other wait of a project with no
+  orchestrator, which says how long it has waited and opens its card. A tool
+  permission is answered on its row with **Allow once** or **Deny**. On a
+  phone the ⚠ opens the same column as a sheet. A workspace member sees the
+  forms of the projects their workspaces hold.
 - **What it holds.** Only what waits on you. What a rule or the orchestrator
   settled goes to the Reports log as a completed line.
-- **Done.** This section lists what finished in the last seven days (landed
-  pull requests, deploys, incidents, limits that came back) until you accept
-  each item.
 - **The filter.** While something waits, the **Needs you** filter beside the
   search (or the F key) dims every card that does not wait on you.
+
+## Legatus
+
+Legatus is the orchestrator above every project's orchestrator, on this
+machine and on the machines you linked. The sidebar shows it after
+**Overview**, with **New agent** under it.
+
+- **Its screen.** Legatus's seat with its chat, its state and next wake, the
+  machine's CPU and RAM against a 75–85 % target, and **How far Legatus decides
+  alone**, closed. Beside the chat its column holds **Needs you N**,
+  **Reports** and **Answered for you**. In a narrow window the column takes
+  the chat's place, and the column's toggle in the seat's header brings the
+  chat and its composer back. On a phone the column scrolls with the screen.
+  Under the seat, one card per
+  orchestrator on every machine; a card on another machine opens that
+  machine's own Delegatus.
+- **Not started.** An installation starts without Legatus. The screen says so
+  and offers **Start Legatus**, which gives it a seat and a chat. The forms
+  still wait in its column, and Legatus answers none of them for you.
+- **For a workspace member.** Legatus is the owner's: the screen says so,
+  shows no seat and no **Start Legatus**, and keeps the member's forms in its
+  column.
+- **New agent.** Opens a new agent on the board of the project you are on,
+  or of the first project in the sidebar from the Overview or Legatus.
 
 ## A card's ⋯ menu
 
@@ -104,10 +131,12 @@ then an Archive fold, each section with its count.
 - **A project row.** Its name, how many items wait on you, how many agents
   are working and how long ago something last happened. "Working" counts
   agents whose turn is running right now, the same rule the board uses.
-- **The system block.** Below the list, one line each for free memory and
-  swap, every account with what is left of its weekly limit, Copilot and
-  Telegram. **All windows** in its header adds each account's plan and every
-  window with its reset time.
+- **The system block.** Below the list, every account with what is left of its
+  weekly limit, Copilot and Telegram, then one line each for RAM, CPU and
+  swap. An account's name opens the accounts window with each plan and every
+  window's reset time; its percentage opens the chart. The RAM, CPU and swap
+  lines open the running agent sessions, where you can stop one, the
+  background work and the kept worktrees.
 - **Low disk.** A "Disk" line shows free space and names what takes the most
   room. New lanes wait while it is critically low.
 

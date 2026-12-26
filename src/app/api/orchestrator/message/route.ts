@@ -1,3 +1,8 @@
+import { hasRequesterRelayCustody } from "@/lib/externalRelay/ownerAuthority";
+import { queueLegatusMessage, SeatAgendaRefusal } from "@/lib/monitor/seatAgenda";
+import { deliverLegatusSeatMessage } from "@/app/api/conversation-host/legatusSeatMessage";
+import { currentLegatusSeat } from "@/lib/orchestrator/legatusSeat";
+import { callerConversationId } from "@/lib/agent/operatorAuthority";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -5,8 +10,9 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { admitOrchestratorRelay, linkedRelayCaller } from "@/lib/orchestrator/relay";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { queueSeatMessage, resolveSeatMessageMachine, SeatMessageRefusal } from "@/lib/links/seatMessages";
+import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL } from "@/lib/links/seatMessageContract";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { acceptNativeRelayHandoff, inheritNativeRelayHandoff } from "@/lib/orchestrator/nativeRelayHandoff";
+import { acceptNativeRelayHandoff, inheritNativeRelayHandoff, nativeRelayConversation } from "@/lib/orchestrator/nativeRelayHandoff";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -36,10 +42,39 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
   }
   const project = canonicalOrchestratorProject(body.project);
   if (!acceptNativeRelayHandoff(req, body)) return NextResponse.json({ error: "native relay caller is unavailable", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
+  let caller: string | null;
+  try { caller = nativeRelayConversation(req) ?? callerConversationId(req); }
+  catch { return NextResponse.json({ error: "relay caller is unavailable", admission: "refused" }, { status: 403 }); }
+  if (currentLegatusSeat(caller) && caller && !hasRequesterRelayCustody(caller)) {
+    if (body.machine !== undefined)
+      return NextResponse.json({ error: LEGATUS_REMOTE_SEAT_REFUSAL.message, code: LEGATUS_REMOTE_SEAT_REFUSAL.code, admission: "refused" }, { status: 400 });
+    if (body.voiceDelegatus !== undefined || body.requesterRequestId !== undefined
+      || (body.urgent !== undefined && typeof body.urgent !== "boolean")
+      || typeof body.clientMessageId !== "string" || !body.clientMessageId.trim() || body.clientMessageId.length > 128) {
+      return NextResponse.json({ error: "a local seat and clientMessageId are required for the agenda", admission: "refused" }, { status: 400 });
+    }
+    const input = { conversationId: caller, project,
+      recipient: typeof body.conversationId === "string" ? body.conversationId : undefined,
+      clientMessageId: body.clientMessageId, text: body.text, urgent: body.urgent === true };
+    if (input.urgent) {
+      const result = await deliverLegatusSeatMessage(req, input);
+      if (!result.ok) return NextResponse.json(result, { status: result.status });
+      return NextResponse.json({ ...result, project, state: result.outcome === "delivered" ? "delivered" : "queued", outcome: "accepted" }, { status: 202 });
+    }
+    try {
+      return NextResponse.json(await queueLegatusMessage(input), { status: 202 });
+    } catch (error) {
+      if (error instanceof SeatAgendaRefusal) return NextResponse.json({ error: error.message, admission: "refused" }, { status: 409 });
+      throw error;
+    }
+  }
+  if (body.urgent !== undefined) return NextResponse.json({ error: "urgent agenda delivery requires the designated Legatus seat", admission: "refused" }, { status: 403 });
   const voice = body.voiceDelegatus as { sessionId?: unknown; proposalId?: unknown } | undefined;
   if (body.voiceDelegatus !== undefined && (!voice || typeof voice.sessionId !== "string" || typeof voice.proposalId !== "string"))
     return NextResponse.json({ code: "voice_admission_refused" }, { status: 400 });
   if (body.machine !== undefined) {
+    if (isLinkedLegatusTarget(body.project) || isLinkedLegatusTarget(project))
+      return NextResponse.json({ error: LINKED_LEGATUS_REFUSAL.message, code: LINKED_LEGATUS_REFUSAL.code, admission: "refused" }, { status: 409 });
     if (body.requesterRequestId !== undefined)
       return NextResponse.json({ error: "a trusted requester relay may only use its local project", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
     if (typeof body.machine !== "string" || !body.machine.trim() || typeof body.clientMessageId !== "string" || !body.clientMessageId.trim() || body.clientMessageId.length > 128) {
@@ -48,12 +83,22 @@ async function workspacePOST(req: NextRequest): Promise<NextResponse> {
     if (body.boundMachineInstall !== undefined && body.boundMachineInstall !== body.machine) {
       return NextResponse.json({ error: "bound machine identity does not match the selected machine", code: "malformed", admission: "refused" }, { status: 400 });
     }
-    const sender = linkedRelayCaller(req, project);
-    if (!sender) return NextResponse.json({ error: "only this project's designated seat may relay over a link", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
+    const sender = linkedRelayCaller(caller, project, body.text);
+    if (!sender) return NextResponse.json({ error: "only this project's designated seat or a live owner relay for this project may relay over a link", code: "orchestrator_relay_refused", admission: "refused" }, { status: 403 });
     if (voice) return NextResponse.json({ error: "voice delegation requires the operator's confirmed proposal", code: "voice_admission_refused", admission: "refused" }, { status: 403 });
     try {
       const link = resolveSeatMessageMachine(body.machine, project, { exactInstallOnly: body.boundMachineInstall === body.machine });
-      if (link) return NextResponse.json(queueSeatMessage(link, project, body.text, sender.conversationId, body.clientMessageId, typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined));
+      // The server builds an owner quote around the caller's context, so say
+      // what counts toward the limit; only the context is the caller's to cut.
+      if (link && sender.ownerQuote && sender.text.length > 8_000) return NextResponse.json({
+        error: `The owner relay quote is ${sender.text.length} UTF-16 units; a linked seat message allows 8000. The owner's request, any forwarded messages and the fixed directive count toward it. Shorten the relay context, or tell the owner the request is too long to relay over the link.`,
+        code: "message_too_long", admission: "refused" }, { status: 409 });
+      if (link) {
+        if (body.conversationId !== undefined)
+          return NextResponse.json({ error: LINKED_RECIPIENT_REFUSAL.message, code: LINKED_RECIPIENT_REFUSAL.code, admission: "refused" }, { status: 409 });
+        return NextResponse.json(queueSeatMessage(link, project, sender.text, sender.conversationId, body.clientMessageId,
+          typeof body.seatMessageFence === "string" ? body.seatMessageFence : undefined, sender.seatEpoch));
+      }
     } catch (error) {
       if (error instanceof SeatMessageRefusal) return NextResponse.json({ error: error.message, code: error.code,
         // A newer attempt may own this key. Older clients must look up its

@@ -309,17 +309,26 @@ export function deliveredRuleIds(attempt: NonNullable<MemoryEngineStart["attempt
     }));
   } finally { db.close(); }
 }
-/** Conversation-level evidence includes starts outside pipelines. */
-export function deliveredRuleToConversation(conversationId: string, id: string, hash: string): boolean {
+/** Only confirmed starts of this conversation can prove one of the requested rules. */
+export function* deliveredRuleVersions(conversationId: string, ids: string[]) {
   const filename = statePath("role-memory", "delivery.sqlite");
-  if (!fs.existsSync(filename)) return false;
+  if (!fs.existsSync(filename)) return;
   const Database = sqliteDatabase();
   const db = new Database(filename, { readonly: true });
   try {
-    return !!db.query(`SELECT 1 FROM deliveries d CROSS JOIN json_each(d.body,'$.rules') rule
-      WHERE json_extract(d.body,'$.confirmed')=1 AND json_extract(d.body,'$.conversationId')=? AND json_extract(rule.value,'$.id')=?
-        AND json_extract(rule.value,'$.hash')=? LIMIT 1`).get(conversationId, id, hash);
+    const statement = db.prepare<{ id: string; hash: string }, [string, string]>(`SELECT
+      json_extract(rule.value,'$.id') AS id, json_extract(rule.value,'$.hash') AS hash
+      FROM deliveries d CROSS JOIN json_each(d.body,'$.rules') rule
+      WHERE json_extract(d.body,'$.confirmed')=1 AND json_extract(d.body,'$.conversationId')=?
+        AND json_extract(rule.value,'$.id') IN (SELECT value FROM json_each(?))`);
+    try { yield* statement.iterate(conversationId, JSON.stringify(ids)); }
+    finally { statement.finalize(); }
   } finally { db.close(); }
+}
+
+export function deliveredRuleToConversation(conversationId: string, id: string, hash: string): boolean {
+  for (const proof of deliveredRuleVersions(conversationId, [id])) if (proof.hash === hash) return true;
+  return false;
 }
 
 export function engineMemoryVersion(hash: string): Buffer | null {

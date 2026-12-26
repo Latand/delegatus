@@ -5,12 +5,13 @@ import type { HeadlessSpawnAvailability } from "@/lib/accounts/contracts";
 import { CODEX_LUNA_MODEL } from "@/lib/agent/models";
 import { statePath } from "@/lib/configDir";
 import type { HeadlessCodexRunRequest, HeadlessRunResult } from "@/lib/agent/headless";
-import { resolveSpawnRole } from "@/lib/roles/registry";
+import { resolveSpawnRole, roleSpawnPrompt } from "@/lib/roles/registry";
 import { loadRoleDefinitionsOrDefaults } from "@/lib/roles/store";
 import { MAX_STRUCTURED_TEXT_BYTES } from "@/lib/runtime/structuredContent";
 import { hardenedRedact } from "@/lib/view/compactText";
 
-import { orchestratorMandateForDelivery } from "./prompt";
+import { handoffTextPath, seatTextLink } from "./seatText";
+import { orchestratorMandateForDelivery, ORCHESTRATOR_ROLE_TABLE_HEADING, withoutRoleTable } from "./prompt";
 
 /* Bounded rotation handoffs (issue #1067).
  *
@@ -27,7 +28,7 @@ import { orchestratorMandateForDelivery } from "./prompt";
  * summarizer answers in time and a deterministic verbatim tail when it does
  * not — rotation never blocks on it. Whatever the history costs, the compose
  * step measures the delivered text against the envelope minus the launch
- * overhead and trims (history first, then the caller's notes) before the seat
+ * overhead and reserves file links for shortened sections before the seat
  * command creates any durable intent.
  */
 
@@ -48,7 +49,12 @@ export const HANDOFF_DIGEST_TIMEOUT_MS = 75_000;
 
 const DIGEST_EFFORT = "low";
 const TRUNCATION_SUFFIX = " …[truncated]";
-const NOTES_LABEL = "Notes from the caller:";
+const INLINE_NOTE_LIMIT = 2_000;
+
+function notesBlock(notes: string): string {
+  const lines = normalizeLineEndings(notes).split("\n").length;
+  return `Notes from the caller (${lines} ${lines === 1 ? "line" : "lines"}):\n${notes}`;
+}
 
 function byteLength(value: string): number {
   return Buffer.byteLength(value, "utf8");
@@ -93,8 +99,8 @@ export function normalizeLineEndings(value: string): string {
  * items before anything is rendered.
  *
  * This runs over every piece of the fresh block that is not composed here —
- * the digest, prior handoff bodies, the caller's notes and the board task
- * text — because all four are caller- or model-controlled and any of them can
+ * the digest, prior handoff bodies and board task text. Fresh notes have a
+ * line count instead, so headings in them survive verbatim. Any input can
  * contain a line reading `## Rotation history`. The core mandate is exempt on
  * purpose: it is the operator's own prose, its real headings must survive, and
  * `splitMandate` has already proved it holds neither reserved heading.
@@ -135,7 +141,17 @@ export function splitMandate(mandate: string): SplitMandate {
     }
     body = [];
   };
+  let noteLines = 0;
   for (const line of normalizeLineEndings(mandate).split("\n")) {
+    if (noteLines > 0) {
+      body.push(line);
+      noteLines--;
+      continue;
+    }
+    if (kind === "handoff") {
+      const count = /^Notes from the caller \((\d{1,4}) lines?\):$/.exec(line);
+      if (count) noteLines = Number(count[1]);
+    }
     if (line === HISTORY_HEADING || line === HANDOFF_HEADING) {
       close();
       kind = line === HISTORY_HEADING ? "history" : "handoff";
@@ -164,99 +180,185 @@ export const HANDOFF_BOARD_REPORT_POINTER = "The board maintenance report, a sep
     without re-deriving the rest. */
 export interface HandoffParts {
   header: string[];
+  /** Shorter predecessor instructions when the link needs the room. */
+  compactHeader?: string[];
   tasks: string | null;
   notes: string | null;
 }
 
 export interface ComposeInput {
+  project: string;
   core: string;
   /** Rendered digest or fallback body, already within HISTORY_BUDGET_BYTES. */
   history: string | null;
   handoff: HandoffParts;
-  /** Structured envelope minus the launch overhead of the delivering mode. */
+  /** Whole launch envelope, including the resolved spawn role when supplied. */
   budgetBytes: number;
-  /** The exact transform delivery applies, so measurement counts what ships. */
-  deliver: (mandate: string) => string;
+  roleTable?: string | null;
+  spawnRole?: SeatRole;
+  /** Measure the same table the intent will freeze, including a file link. */
+  deliver: (mandate: string, roleTable: string | null) => string;
+}
+
+type SeatRole = { role: "orchestrator" | "legatus"; scaffold: string };
+
+type LinkedRotation = NonNullable<import("./seatRecords").OrchestratorSeat["linkedRotation"]>;
+
+interface ComposedMandate {
+  kind: "fits";
+  mandate: string;
+  roleTable: string | null;
+  linkedRotation?: LinkedRotation;
+  files: string[];
+  bytes: number;
+  historyDropped: boolean;
+  notesTruncatedTo: number | null;
 }
 
 export type ComposeOutcome =
-  | { kind: "fits"; mandate: string; bytes: number; historyDropped: boolean; notesTruncatedTo: number | null }
+  | ComposedMandate
   | { kind: "too_large"; bytes: number; budgetBytes: number };
 
-/** Assembles the pieces verbatim. Every argument reaches here already
-    normalized by `composeSuccessorMandate`, which is the one entry point. */
-function renderMandate(core: string, history: string | null, handoff: HandoffParts, notes: string | null): string {
-  const block = [
-    HANDOFF_HEADING,
-    ...handoff.header,
-    ...(handoff.tasks ? [handoff.tasks] : []),
-    ...(notes ? [`${NOTES_LABEL}\n${notes}`] : []),
-  ].join("\n\n");
-  return [
-    core,
-    ...(history ? [`${HISTORY_HEADING}\n${history}`] : []),
-    block,
-  ].join("\n\n");
+const ROTATION_RESERVE_BYTES = 128;
+
+/** Keep the complete core in the seat even when only the link can travel. */
+export function linkedRotationText(mandate: string, mode: LinkedRotation): string {
+  return mode === "with-core" ? mandate : mandate.slice(mandate.lastIndexOf(HANDOFF_HEADING));
 }
 
-/**
- * Core + one history section + the fresh handoff, measured as delivered and
- * trimmed until it fits: history first (the successor can still read the
- * predecessor's transcript), then the caller's notes. The task list keeps its
- * existing caps and the predecessor pointer is never dropped — it is the
- * successor's only route back to the full record.
- */
+/** The spawn renderer can add fallback rules to a link-only message. */
+export function rotationPreflight(text: string, role: SeatRole | null, mode?: LinkedRotation): MandatePreflight {
+  const overhead = role && mode !== "file" ? scaffoldBytes(role) : 0;
+  const launch = roleSpawnPrompt(role, text.trim(), mode === "file");
+  return deliveryPreflight(byteLength(launch) - overhead, overhead);
+}
+
+/** First try the unchanged rendering. Only overflow spends the reserve and
+ * moves sections to files. A successful candidate owns exactly its links. */
 export function composeSuccessorMandate(input: ComposeInput): ComposeOutcome {
-  /* Marker hygiene, applied ONCE up front. Everything the successor mandate
-     carries besides the operator's own core is caller-, board- or
-     model-controlled — the history body, the caller's handoff notes, the board
-     task text — and a single line reading `## Rotation history` inside any of
-     them would become a section boundary for the NEXT rotation's split.
-     Normalizing here rather than inside the render also keeps the notes trim
-     monotone: the search slices text whose heading markers are already gone,
-     so a longer slice never costs fewer bytes. */
   const core = normalizeLineEndings(input.core);
-  const history = input.history === null ? null : normalizeMarkers(input.history);
-  const handoff: HandoffParts = {
-    header: input.handoff.header.map(normalizeMarkers),
-    tasks: input.handoff.tasks === null ? null : normalizeMarkers(input.handoff.tasks),
-    notes: input.handoff.notes === null ? null : normalizeMarkers(input.handoff.notes),
-  };
-  const measure = (mandate: string): number => byteLength(input.deliver(mandate));
-  const full = renderMandate(core, history, handoff, handoff.notes);
-  const fullBytes = measure(full);
-  if (fullBytes <= input.budgetBytes) {
-    return { kind: "fits", mandate: full, bytes: fullBytes, historyDropped: false, notesTruncatedTo: null };
+  const { header, compactHeader, tasks, notes } = input.handoff;
+  const fullHeader = header.join("\n\n");
+  const history = input.history && normalizeMarkers(input.history);
+  const spawnRole = input.spawnRole ?? null;
+  const budget = input.budgetBytes - ROTATION_RESERVE_BYTES;
+  const files: string[] = [];
+  function link(body: string): string {
+    return seatTextLink(handoffTextPath(input.project, body));
   }
-  if (history !== null) {
-    const dropped = renderMandate(core, null, handoff, handoff.notes);
-    const droppedBytes = measure(dropped);
-    if (droppedBytes <= input.budgetBytes) {
-      return { kind: "fits", mandate: dropped, bytes: droppedBytes, historyDropped: true, notesTruncatedTo: null };
+
+  let historyBody = history && `${HISTORY_HEADING}\n${history}`;
+  let historyLink = "";
+  const originalInstructions = header.map(normalizeMarkers).join("\n\n");
+  let instructions = originalInstructions;
+  let board = tasks && normalizeMarkers(tasks);
+  let roleTable = input.roleTable ?? null;
+  let kept: number | null = null;
+  let note = notes;
+  let noteRewritten = false;
+  function measure(limit = budget): ComposedMandate | null {
+    const block = [HANDOFF_HEADING, instructions, board, note && notesBlock(note), historyLink]
+      .filter(Boolean).join("\n\n");
+    const mandate = [core, ...(historyBody ? [historyBody] : []), block].join("\n\n");
+    const delivered = input.deliver(mandate, roleTable);
+    const { bytes, overhead } = rotationPreflight(delivered, spawnRole);
+    noteRewritten = !!note && !delivered.includes(notesBlock(note));
+    if (bytes + overhead > limit || noteRewritten) return null;
+    return { kind: "fits", mandate, roleTable, files, bytes,
+      historyDropped: !!history && !historyBody, notesTruncatedTo: kept };
+  }
+
+  const longNote = !!notes && notes.length > INLINE_NOTE_LIMIT;
+  const preview = notes ? Array.from(notes.slice(0, 512)).slice(0, 256) : [];
+  const noteLink = notes ? link(notes) : "";
+  if (longNote) {
+    files.push(notes);
+    kept = preview.length;
+    note = preview.join("") + "…" + noteLink;
+    if (compactHeader) instructions = compactHeader.map(normalizeMarkers).join("\n\n");
+  }
+  const full = measure(input.budgetBytes);
+  if (full) return full;
+
+  // The legacy long-note preview used compact instructions. Keep a fitting
+  // launch byte-identical, but start overflow reduction with the full header.
+  instructions = originalInstructions;
+
+  if (history && input.history) {
+    historyBody = null;
+    historyLink = "Earlier history" + link(input.history);
+    files.push(input.history);
+    const fresh = measure();
+    if (fresh) return fresh;
+  }
+  // Keep short orders verbatim when a pointer would only cost more.
+  if (notes && (noteRewritten || longNote || byteLength(notes) > byteLength("…" + noteLink))) {
+    if (!longNote) files.push(notes);
+    for (let count = preview.length; ; count = Math.floor(count / 2)) {
+      kept = count;
+      note = preview.slice(0, count).join("") + "…" + noteLink;
+      const shorter = measure();
+      if (shorter) return shorter;
+      if (count === 0) break;
     }
   }
-  const historyDropped = history !== null;
-  const bare = renderMandate(core, null, handoff, null);
-  const bareBytes = measure(bare);
-  if (bareBytes > input.budgetBytes) return { kind: "too_large", bytes: bareBytes, budgetBytes: input.budgetBytes };
-  const notes = handoff.notes;
-  if (!notes) return { kind: "fits", mandate: bare, bytes: bareBytes, historyDropped, notesTruncatedTo: null };
-  const points = [...notes];
-  let best = { mandate: bare, bytes: bareBytes, kept: 0 };
-  let low = 1;
-  let high = points.length - 1;
-  while (low <= high) {
-    const middle = Math.floor((low + high) / 2);
-    const candidate = renderMandate(core, null, handoff, `${points.slice(0, middle).join("")}${TRUNCATION_SUFFIX}`);
-    const bytes = measure(candidate);
-    if (bytes <= input.budgetBytes) {
-      best = { mandate: candidate, bytes, kept: middle };
-      low = middle + 1;
-    } else {
-      high = middle - 1;
+  if (tasks && board) {
+    const pointer = "Tasks" + link(tasks);
+    if (byteLength(pointer) < byteLength(board)) {
+      board = pointer;
+      files.push(tasks);
+      const shorter = measure();
+      if (shorter) return shorter;
     }
   }
-  return { kind: "fits", mandate: best.mandate, bytes: best.bytes, historyDropped, notesTruncatedTo: best.kept };
+  if (fullHeader) {
+    const pointer = "Predecessor instructions" + link(fullHeader);
+    if (byteLength(pointer) < byteLength(instructions)) {
+      files.push(fullHeader);
+      if (compactHeader) {
+        instructions = [...compactHeader.map(normalizeMarkers), pointer].join("\n\n");
+        const shorter = measure();
+        if (shorter) return shorter;
+      }
+      instructions = pointer;
+      const shorter = measure();
+      if (shorter) return shorter;
+    }
+  }
+  if (roleTable) {
+    files.push(roleTable);
+    roleTable = ORCHESTRATOR_ROLE_TABLE_HEADING + link(roleTable);
+    const shorter = measure();
+    if (shorter) return shorter;
+  }
+
+  // Even the links or the directives added to bespoke mandates may overflow.
+  // One file carries the complete delivery and the caller's verbatim notes.
+  // The refreshed table and even the spawn scaffold can travel in the file.
+  // Only the operator's core needs to fit the full envelope on its own.
+  const linkedCore = withoutRoleTable(core);
+  const bytes = byteLength(linkedCore);
+  if (bytes > input.budgetBytes) return { kind: "too_large", bytes, budgetBytes: input.budgetBytes };
+  const complete = [input.deliver(core, input.roleTable ?? null), history, HANDOFF_HEADING,
+    fullHeader, tasks, notes && notesBlock(notes)].filter(Boolean).join("\n\n");
+  function linked(body: string, mode: LinkedRotation): ComposedMandate | null {
+    const mandate = [linkedCore, HANDOFF_HEADING,
+      "Read the complete mandate, rules and handoff before acting." + link(body)].join("\n\n");
+    const text = linkedRotationText(mandate, mode);
+    const size = rotationPreflight(text, spawnRole, mode);
+    if (size.bytes + size.overhead > budget) return null;
+    return { kind: "fits", mandate, linkedRotation: mode, roleTable: null, files: [body],
+      bytes: size.bytes,
+      historyDropped: !!history, notesTruncatedTo: notes ? 0 : null };
+  }
+  const ordinary = linked(complete, "with-core") ?? linked(complete, "link-only");
+  if (ordinary) return ordinary;
+
+  // Even the link triggers fallback rules. Freeze those and the rendered
+  // scaffold in the same file. Only the safety fences travel with the link.
+  const file = linked([roleSpawnPrompt(spawnRole, ""), complete].filter(Boolean).join("\n\n"), "file");
+  if (!file) throw new Error("rotation file link and safety fences exceed the launch budget");
+  return file;
 }
 
 /** Normalize and bound a digest body, so the history section costs the same
@@ -302,11 +404,18 @@ export function fallbackHistory(priorHistory: string | null, priorHandoffs: stri
  * scaffold and a blank line before asserting the envelope; existing-mode
  * delivery asserts the delivered text alone.
  */
-export function launchOverheadBytes(mode: "spawn" | "existing", roleParams: unknown): number {
+export function launchOverheadBytes(mode: "spawn" | "existing", roleParams: unknown, project = "", name: "orchestrator" | "legatus" = "orchestrator"): number {
   if (mode === "existing") return 0;
-  const role = resolveSpawnRole({ role: "orchestrator", roleParams: roleParams ?? { mode: "standard" } });
-  if (!role.ok || !role.value) return 0;
-  return byteLength(role.value.scaffold) + 2;
+  return scaffoldBytes(rotationSpawnRole(name, roleParams, project));
+}
+
+export function rotationSpawnRole(name: SeatRole["role"], roleParams: unknown, project: string): SeatRole {
+  const role = resolveSpawnRole({ role: name, project, roleParams: roleParams ?? (name === "legatus" ? {} : { mode: "standard" }) });
+  return { role: name, scaffold: role.ok && role.value ? role.value.scaffold : "" };
+}
+
+function scaffoldBytes(role: SeatRole): number {
+  return role.scaffold ? byteLength(role.scaffold) + 2 : 0;
 }
 
 export type MandatePreflight =
@@ -319,9 +428,13 @@ export type MandatePreflight =
  * mandate that passes here cannot fail the envelope assertion afterwards, and
  * one that fails never becomes a pending intent.
  */
-export function mandatePreflight(mandate: string, mode: "spawn" | "existing", roleParams: unknown): MandatePreflight {
-  const overhead = launchOverheadBytes(mode, roleParams);
-  const bytes = byteLength(orchestratorMandateForDelivery(mandate, loadRoleDefinitionsOrDefaults()));
+export function mandatePreflight(mandate: string, mode: "spawn" | "existing", roleParams: unknown, project = ""): MandatePreflight {
+  const overhead = launchOverheadBytes(mode, roleParams, project);
+  const bytes = byteLength(orchestratorMandateForDelivery(mandate, loadRoleDefinitionsOrDefaults(project)));
+  return deliveryPreflight(bytes, overhead);
+}
+
+export function deliveryPreflight(bytes: number, overhead: number): MandatePreflight {
   const excess = bytes + overhead - MAX_STRUCTURED_TEXT_BYTES;
   return excess > 0
     ? { ok: false, bytes, overhead, bound: MAX_STRUCTURED_TEXT_BYTES, excess }
@@ -329,9 +442,9 @@ export function mandatePreflight(mandate: string, mode: "spawn" | "existing", ro
 }
 
 /** The actionable 413 body: what it measured, against what, and by how much. */
-export function mandateTooLargeBody(refusal: Extract<MandatePreflight, { ok: false }>): Record<string, unknown> {
+export function mandateTooLargeBody(refusal: Extract<MandatePreflight, { ok: false }>, part = "mandate"): Record<string, unknown> {
   return {
-    error: `mandate is too large to deliver: ${refusal.bytes} bytes of mandate plus ${refusal.overhead} bytes of launch overhead exceeds the ${refusal.bound}-byte structured envelope by ${refusal.excess} bytes; shorten the mandate by at least ${refusal.excess} bytes`,
+    error: `${part} is too large to deliver: ${refusal.bytes} bytes of mandate plus ${refusal.overhead} bytes of launch overhead exceeds the ${refusal.bound}-byte structured envelope by ${refusal.excess} bytes; shorten the ${part} by at least ${refusal.excess} bytes`,
     code: "mandate_too_large",
     bytes: refusal.bytes,
     overhead: refusal.overhead,

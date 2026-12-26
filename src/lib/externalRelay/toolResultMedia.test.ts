@@ -38,11 +38,45 @@ async function harness(input = request(), response?: Parameters<typeof startTest
     return response ? response(req, body) : { raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } };
   });
   const abort = new AbortController();
+  let time = now;
   const media = createToolResultMedia({ api_base: `${server.origin}/v1`, credential: "fixture-credential" }, input, directory,
-    { signal: abort.signal, deadlineAt: now + 600_000, now: () => now, authorize });
+    { signal: abort.signal, deadlineAt: now + 600_000, now: () => time, authorize });
   return { media, downloads, png, abort, directory,
+    advance: (ms: number) => { time += ms; },
     close: async () => { await media.dispose(); await server.close(); await fs.rm(directory, { recursive: true, force: true }); } };
 }
+
+test("get_media explains how to request frames when transcription returns only a video document", async () => {
+  const f = await harness();
+  try {
+    const document = { ...photo(), kind: "document", filename: "clip.mp4", mime_type: "video/mp4" };
+    const output = { action_taken: "document_retrieved", media: [document] };
+    const args = { frame_percentages: [0.5], transcribe: true };
+    const result: ToolProjection = { round: 1, tool: "get_media", arguments: args, status: "ok",
+      truncated: false, output: JSON.stringify(output) };
+    const withMime = (mime_type: string): ToolProjection => ({ ...result,
+      output: JSON.stringify({ ...output, media: [{ ...document, mime_type }] }) });
+    const paddedVideo = withMime(" video/mp4");
+    const missingSubtype = withMime("video/");
+    const emptyFrames = { ...result, output: JSON.stringify({ ...output, selected_frames: [] }) };
+    const withoutTranscribe = { ...result, arguments: { frame_percentages: [0.5] } };
+    const otherTool = { ...result, tool: "get_profile_photo" };
+    const imageDocument = { ...result, output: JSON.stringify({ media: [{ ...photo(), kind: "document" }] }) };
+    const withFrames = { ...result, output: JSON.stringify({ ...output,
+      selected_frames: [{ requested_percentage: 0.5, file: photo("frame", f.png.length) }] }) };
+
+    await f.media.collect([result, paddedVideo, missingSubtype, emptyFrames, withoutTranscribe, otherTool, imageDocument]);
+    expect(result.media_notes).toEqual(["Only the file was returned. To request frames, call get_media again with frame_percentages and without transcribe."]);
+    expect(paddedVideo.media_notes).toEqual(result.media_notes);
+    expect(emptyFrames.media_notes).toEqual(result.media_notes);
+    for (const other of [withoutTranscribe, otherTool, imageDocument, missingSubtype])
+      expect(other.media_notes).toEqual(["Image unavailable: unsupported_media_type."]);
+    expect(f.downloads).toEqual([]);
+
+    await f.media.collect([withFrames]);
+    expect(withFrames.media_notes).toEqual(["Image unavailable: unsupported_media_type.", "Image attached."]);
+  } finally { await f.close(); }
+});
 
 test("downloads once in this request, reuses results, and removes owned files", async () => {
   const f = await harness();
@@ -92,24 +126,162 @@ test.each(["not_found", "protected", "too_large", "unsupported_media_type"])("do
   } finally { await f.close(); }
 });
 
-test("count and total byte limits include inbound media and cannot reset between rounds", async () => {
-  for (const sizes of [Array(10).fill(1), Array(5).fill(MAX_INPUT_MEDIA_TOTAL_BYTES / 5)]) {
-    const input = request(); input.input.conversation[0]!.media = sizes.map((size, i) => photo(`inbound_${i}`, size));
-    const f = await harness(input);
-    try {
-      const result = projection([photo()]);
-      await f.media.collect([result]);
-      expect(result.media_notes!.join(" ")).toContain("too_large"); expect(f.downloads).toEqual([]);
-    } finally { await f.close(); }
-  }
+test("inbound and attempted tool downloads share the byte limit", async () => {
+  const input = request();
+  input.input.conversation[0]!.media = Array.from({ length: 10 }, (_, i) =>
+    photo(`inbound_${i}`, MAX_INPUT_MEDIA_TOTAL_BYTES / 10 - 1));
+  const f = await harness(input, () => ({ status: 404, body: { error: { code: "not_found" } } }));
+  try {
+    const first = projection([photo("fits", 10)]), next = projection([photo("overflow", 1)]);
+    await f.media.collect([first]);
+    await f.media.collect([next]);
+    expect(first.media_notes).toEqual(["Image unavailable: not_found."]);
+    expect(next.media_notes).toEqual(["Image unavailable: too_large."]);
+    expect(f.downloads).toHaveLength(1);
+  } finally { await f.close(); }
+});
+
+test("refusals without refs and repeated refs leave room for ten distinct tool images", async () => {
   const f = await harness();
   try {
-    const first = projection(Array.from({ length: 10 }, (_, i) => photo(`returned_${i}`, f.png.length)));
+    const refused = projection([
+      { kind: "photo", availability: "missing", reason: "request_image_limit" },
+      { kind: "photo", availability: "too_large" },
+      { kind: "photo", availability: "missing" },
+      { kind: "photo", availability: "missing", reason: "unknown" },
+    ]);
+    await f.media.collect([refused]);
+    expect(refused.media_notes).toEqual([
+      expect.stringContaining("request_image_limit"), "Image unavailable: too_large.",
+      "Image unavailable: missing.", "Image unavailable: missing.",
+    ]);
+    expect(f.downloads).toEqual([]);
+    const items = Array.from({ length: 10 }, (_, i) => photo(`returned_${i}`, f.png.length));
+    await f.media.collect([projection([items[0]]), projection(items)]);
+    const repeat = projection([items[0]]), next = projection([photo("eleventh", f.png.length)]);
+    await f.media.collect([repeat, next]);
+    expect(repeat.media_notes).toEqual(["Image attached."]);
+    expect(f.downloads).toHaveLength(10);
+    expect(f.media.files.map(file => file.ref)).toEqual(items.map(item => item.ref));
+    expect(next.media_notes).toEqual([refused.media_notes![0]!]);
+    expect(next.media_notes![0]).toContain("10");
+    expect(next.media_notes![0]).not.toContain("too_large");
+    expect(f.media.seedRefs.has("eleventh")).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("only distinct well-formed ready photos beyond the result cap take a place", async () => {
+  const f = await harness();
+  try {
+    const photos = Array.from({ length: 8 }, (_, i) => photo(`visible_${i}`, f.png.length));
+    const deferred = photo("deferred", f.png.length);
+    const missing = { kind: "photo", availability: "missing" };
+    const first = projection([...photos, missing, missing, null, missing, photos[0],
+      { ...photo("invalid"), byte_size: 0 }, { ...photo("absent"), availability: "missing" }, deferred, deferred]);
     await f.media.collect([first]);
-    const next = projection([photo("eleventh", f.png.length)]);
+    expect(first.media_notes).toEqual([...Array(8).fill("Image attached."), ...Array(2).fill("Image unavailable: missing."), expect.stringContaining("image count")]);
+    expect(f.downloads).toHaveLength(8);
+    const next = projection([{ ...deferred, filename: "changed.png" }, deferred, photo("tenth", f.png.length), photo("eleventh", f.png.length)]);
     await f.media.collect([next]);
-    expect(f.downloads).toHaveLength(10); expect(f.media.files).toHaveLength(10);
-    expect(next.media_notes!.join(" ")).toContain("too_large");
+    expect(next.media_notes).toEqual(["Image unavailable: malformed.", "Image attached.", "Image attached.", expect.stringContaining("request_image_limit")]);
+    expect(f.downloads.slice(8).map(url => path.basename(url))).toEqual(["deferred", "tenth"]);
+  } finally { await f.close(); }
+});
+
+test("ready refs that expire in the queue keep their place across repeats and later results", async () => {
+  const f: Awaited<ReturnType<typeof harness>> = await harness(request(), () => {
+    if (f.downloads.length === 1) f.advance(200);
+    return { raw: f.png, headers: { "content-type": "image/png", "content-length": String(f.png.length) } };
+  });
+  try {
+    const items = Array.from({ length: 10 }, (_, i) => photo(`queued_${i}`, f.png.length));
+    const expiring = { ...items[1]!, expires_at: new Date(now + 100).toISOString() };
+    const first = projection([items[0], expiring]);
+    const rest = projection([expiring, ...items.slice(2)]);
+    await f.media.collect([first, rest]);
+    expect(first.media_notes).toEqual(["Image attached.", "Image unavailable: media_unavailable."]);
+    expect(rest.media_notes).toEqual(["Image unavailable: media_unavailable.", ...Array(8).fill("Image attached.")]);
+    const next = projection([expiring, photo("eleventh", f.png.length)]);
+    await f.media.collect([next]);
+    expect(next.media_notes).toEqual(["Image unavailable: media_unavailable.", expect.stringContaining("request_image_limit")]);
+    expect(f.downloads.map(url => path.basename(url))).toEqual(items.filter(item => item.ref !== expiring.ref).map(item => item.ref));
+    expect(f.media.seedRefs.has(expiring.ref)).toBe(false);
+    expect(f.media.seedRefs.has("eleventh")).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("count takes precedence over local size for a new ready ref, while ref-less size refusals keep their cause", async () => {
+  const f = await harness();
+  try {
+    const large = photo("large", MAX_INPUT_MEDIA_FILE_BYTES + 1);
+    const invalid = { ...large, ref: "invalid", expires_at: "invalid" };
+    const first = projection([invalid, large, large]);
+    await f.media.collect([first]);
+    expect(first.media_notes).toEqual(["Image unavailable: malformed.", "Image unavailable: too_large.", "Image unavailable: too_large."]);
+    const photos = Array.from({ length: 9 }, (_, i) => photo(`small_${i}`, f.png.length));
+    const next = projection([{ ...large, ref: "eleventh" }, { kind: "photo", availability: "too_large" }, large]);
+    await f.media.collect([projection(photos), next]);
+    expect(next.media_notes).toEqual([expect.stringContaining("request_image_limit"), "Image unavailable: too_large.", "Image unavailable: too_large."]);
+    expect(f.downloads).toHaveLength(9);
+    expect(f.media.seedRefs.has(large.ref)).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("a negotiated video original leaves all ten tool image places available", async () => {
+  const input = request();
+  input.features!.push("relay_media_video");
+  const clip = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from("ftypisom"), Buffer.alloc(40)]);
+  const f: Awaited<ReturnType<typeof harness>> = await harness(input, req => {
+    const video = req.url!.endsWith("/clip");
+    const raw = video ? clip : f.png;
+    return { raw, headers: { "content-type": video ? "video/mp4" : "image/png", "content-length": String(raw.length) } };
+  });
+  try {
+    const video = { ...projection([{ ...photo("clip", clip.length), kind: "video", mime_type: "video/mp4", filename: "clip.mp4" }]), tool: "get_media" };
+    await f.media.collect([video]);
+    expect(video.media_notes).toEqual([expect.stringContaining("Video downloaded")]);
+    expect(f.media.seedRefs.has("clip")).toBe(false);
+    const photos = Array.from({ length: 10 }, (_, i) => photo(`image_${i}`, f.png.length));
+    const next = projection([photo("eleventh", f.png.length)]);
+    await f.media.collect([projection(photos), next]);
+    expect(f.downloads.map(url => path.basename(url))).toEqual(["clip", ...photos.map(item => item.ref)]);
+    expect(admittedSeedMedia(input, { seed_media_refs: photos.map(item => item.ref) }, f.media.seedRefs)).toBe(true);
+    expect(next.media_notes).toEqual([expect.stringContaining("request_image_limit")]);
+    expect(f.media.seedRefs.has("eleventh")).toBe(false);
+  } finally { await f.close(); }
+});
+
+test("failed video attempts retain the video cap and reserve bytes shared with photos", async () => {
+  const input = request();
+  input.features!.push("relay_media_video");
+  const f = await harness(input, () => ({ status: 404, body: { error: { code: "not_found" } } }));
+  try {
+    const video = (i: number) => ({ ...photo(`clip_${i}`, MAX_INPUT_MEDIA_FILE_BYTES), kind: "video", mime_type: "video/mp4", filename: "clip.mp4" });
+    const first = projection(Array.from({ length: 10 }, (_, i) => video(i)));
+    const next = projection([video(0), video(10), photo("over_budget", 1)]);
+    await f.media.collect([first, next]);
+    expect(first.media_notes).toEqual(Array(10).fill("Video unavailable: not_found."));
+    expect(next.media_notes).toEqual(["Video unavailable: not_found.", expect.stringContaining("maximum 10 tool videos"), "Image unavailable: too_large."]);
+    expect(f.downloads).toHaveLength(10);
+  } finally { await f.close(); }
+});
+
+test("expiry during preview and a failed preview update only their own notes", async () => {
+  const f = await harness();
+  try {
+    const expiring = { ...photo("short", f.png.length), expires_at: new Date(now + 100).toISOString() };
+    const result = projection([expiring, { kind: "photo", availability: "too_large" }, photo("removed", f.png.length), expiring]);
+    await f.media.collect([result]);
+    await fs.unlink(f.media.attachment("removed").path);
+    const pending = f.media.images([result]);
+    f.advance(200);
+    const reply = await pending;
+    expect(reply.content).toEqual([]);
+    expect(reply.projections[0]!.media_notes).toEqual([
+      "Image unavailable: media_unavailable.", "Image unavailable: too_large.",
+      "Image unavailable: preview_failed.", "Image unavailable: media_unavailable.",
+    ]);
+    expect(result.media_notes).toEqual(["Image attached.", "Image unavailable: too_large.", "Image attached.", "Image attached."]);
   } finally { await f.close(); }
 });
 
@@ -142,12 +314,17 @@ test("an image ref becomes a seed only after its download succeeds", async () =>
     started(); await held;
     return { raw: f.png, headers: { "content-type": "image/png", "content-length": String(f.png.length) } };
   });
-  const pending = f.media.collect([projection([photo("media_00000000000000000000000000000001", f.png.length)])]);
+  const item = photo("pending", f.png.length);
+  const pending = f.media.collect([projection([item])]);
   try {
     await entered;
-    expect(admittedSeedMedia(request(), { seed_media_refs: ["media_00000000000000000000000000000001"] }, f.media.seedRefs)).toBe(false);
-    release(); await pending;
-    expect(admittedSeedMedia(request(), { seed_media_refs: ["media_00000000000000000000000000000001"] }, f.media.seedRefs)).toBe(true);
+    const repeat = projection([item]);
+    const overlapping = f.media.collect([repeat]);
+    expect(admittedSeedMedia(request(), { seed_media_refs: [item.ref] }, f.media.seedRefs)).toBe(false);
+    release(); await Promise.all([pending, overlapping]);
+    expect(repeat.media_notes).toEqual(["Image unavailable: download in progress."]);
+    expect(f.downloads).toHaveLength(1);
+    expect(admittedSeedMedia(request(), { seed_media_refs: [item.ref] }, f.media.seedRefs)).toBe(true);
   } finally { release(); await pending; await f.close(); }
 });
 
@@ -171,7 +348,8 @@ test("an inbound ref is reused and extra descriptors receive a bounded refusal",
     await f.media.collect([result]);
     expect(result.media_notes).toHaveLength(11);
     expect(result.media_notes![0]).toContain("supplied as inbound media");
-    expect(result.media_notes!.at(-1)).toContain("too_large");
+    expect(result.media_notes!.at(-1)).toContain("image count");
+    expect(result.media_notes!.at(-1)).not.toContain("too_large");
     expect(f.downloads).toEqual([]);
   } finally { await f.close(); }
 });
@@ -182,7 +360,7 @@ test("failed downloads consume count admission across later rounds", async () =>
     await f.media.collect([projection(Array.from({ length: 10 }, (_, i) => photo(`failed_${i}`)))]);
     const next = projection([photo("eleventh")]); await f.media.collect([next]);
     expect(f.downloads).toHaveLength(10);
-    expect(next.media_notes!.join(" ")).toContain("too_large");
+    expect(next.media_notes!.join(" ")).toContain("request_image_limit");
   } finally { await f.close(); }
 });
 
@@ -306,10 +484,26 @@ test("refreshed inbound files retain returned media and the request-wide budget"
     await expect(fs.stat(previousPath)).rejects.toMatchObject({ code: "ENOENT" });
     expect(await fs.readFile(media.attachment(initial.ref).path)).toEqual(png);
     expect(admittedSeedMedia(input, { seed_media_refs: [initial.ref, returned[0]!.ref] }, media.seedRefs)).toBe(true);
+    const tenth = photo("tenth", png.length);
+    const album = projection([initial, ...returned]);
+    const last = projection([{ kind: "photo", availability: "too_large" }, tenth, initial, tenth]);
+    await media.collect([album, last]);
+    const full = await media.images([album, last]);
+    expect(full.content).toHaveLength(10);
+    expect(full.projections[0]!.media_images).toEqual([initial, ...returned].map(({ ref }, image_index) => ({ ref, image_index })));
+    expect(full.projections[0]!.media_notes).toEqual(["Image supplied as inbound media.", ...Array(9).fill("Image attached.")]);
+    const omitted = "Image preview omitted: maximum 10 previews per answer.";
+    expect(full.projections[1]!.media_notes).toEqual(["Image unavailable: too_large.", omitted, "Image supplied as inbound media.", omitted]);
+    expect(full.projections[1]!.media_images).toEqual([{ ref: initial.ref, image_index: 0 }]);
+    const smaller = await media.images([last]);
+    expect(smaller.content).toHaveLength(2);
+    expect(smaller.projections[0]!.media_notes).toEqual(["Image unavailable: too_large.", "Image attached.", "Image supplied as inbound media.", "Image attached."]);
+    expect(smaller.projections[0]!.media_images).toEqual([tenth, initial, tenth].map(({ ref }, i) => ({ ref, image_index: i % 2 })));
+    expect(media.seedRefs.has(tenth.ref)).toBe(true);
     const overflow = projection([photo("eleventh", png.length)]);
     await media.collect([overflow]);
-    expect(overflow.media_notes!.join(" ")).toContain("too_large");
-    expect(downloads).toHaveLength(11); expect(media.files).toHaveLength(9);
+    expect(overflow.media_notes!.join(" ")).toContain("request_image_limit");
+    expect(downloads).toHaveLength(12); expect(media.files).toHaveLength(10);
   } finally {
     await media?.dispose(); await inbound?.dispose(); await server.close();
     await fs.rm(directory, { recursive: true, force: true });

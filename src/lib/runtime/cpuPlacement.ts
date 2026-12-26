@@ -4,10 +4,14 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { platformLimitDiagnostic } from "./platformLimit";
+import { AGENT_SLICE } from "../../../bin/service-priority.mjs";
+export { AGENT_SLICE } from "../../../bin/service-priority.mjs";
 
 /*
  * CPU placement for agent hosts and heavy work (docs/design/cpu-placement.md).
  *
+ * The serving unit and the agents slice compete as siblings. Their persistent
+ * CPU and I/O weights are installed by bin/install-cpu-placement.mjs.
  * Operator hosts keep their scopes in `delegatus-agents.slice` with a high CPU
  * weight. Pipeline and flow hosts, headless runs, gates and workflow setup
  * go to the subordinate `delegatus-agents-work.slice`,
@@ -22,7 +26,6 @@ import { platformLimitDiagnostic } from "./platformLimit";
  */
 
 export type AgentWorkload = "operator" | "work" | "release";
-export const AGENT_SLICE = "delegatus-agents.slice";
 export const WORK_SLICE = "delegatus-agents-work.slice";
 export const OPERATOR_CPU_WEIGHT = 1000;
 export const WORK_CPU_WEIGHT = 100;
@@ -120,6 +123,56 @@ export function cpuSettings(env: Readonly<Record<string, string | undefined>> = 
   };
 }
 
+/**
+ * Tasks one agent scope may hold. An agent's own CLI, its MCP servers and its
+ * shells run 15–230 tasks (2026-12-19, 34 live scopes); a full pre-push in
+ * the scope peaked at 189 and its gate cap is 768 (scripts/gate-tasks.ts).
+ * 1,024 keeps that room and stops a fork loop at a thousand processes instead
+ * of the user manager's default, which let one scope reach 2,515 spinning
+ * children on 2026-12-19.
+ */
+export const AGENT_SCOPE_TASKS_MAX = 1024;
+
+/** The two runaway bounds every agent scope carries, whatever its placement. */
+export interface AgentScopeLimits {
+  /** Kernel pids.max for the scope; null leaves the user manager's default. */
+  tasksMax: number | null;
+  /** CPU ceiling in percent of one CPU for a scope that placement leaves
+      without a quota; null leaves it unbounded. */
+  cpuQuotaPercent: number | null;
+}
+
+/**
+ * The runaway bounds for an agent scope. They are independent of placement:
+ * `DELEGATUS_AGENT_CPU=off` turns weights, slices and work quotas off, and
+ * still leaves one scope unable to take more than the machine's aggregate
+ * work budget (three quarters of the CPUs) or more than 1,024 tasks.
+ * `DELEGATUS_AGENT_SCOPE_CPU_QUOTA` and `DELEGATUS_AGENT_TASKS_MAX` override
+ * each bound; `off` removes it.
+ */
+export function agentScopeLimits(env: Readonly<Record<string, string | undefined>> = process.env, cpus = onlineCpuCount()): AgentScopeLimits {
+  const tasks = delegatusSetting(env, "AGENT_TASKS_MAX");
+  const quota = delegatusSetting(env, "AGENT_SCOPE_CPU_QUOTA");
+  let tasksMax: number | null = AGENT_SCOPE_TASKS_MAX;
+  if (tasks?.trim() === "off") tasksMax = null;
+  else if (tasks !== undefined && tasks !== "") {
+    const parsed = /^\d+$/.test(tasks.trim()) ? Number(tasks.trim()) : NaN;
+    if (Number.isSafeInteger(parsed) && parsed >= 64) tasksMax = parsed;
+    else diagnostic("DELEGATUS_AGENT_TASKS_MAX", `Invalid DELEGATUS_AGENT_TASKS_MAX (an integer of at least 64, or off); using ${AGENT_SCOPE_TASKS_MAX}.`);
+  }
+  const fallback = workAggregateCpuQuota(cpus);
+  const cpuQuotaPercent = quota?.trim() === "off" ? null
+    : Math.max(100, percent(quota, fallback, "DELEGATUS_AGENT_SCOPE_CPU_QUOTA"));
+  return { tasksMax, cpuQuotaPercent };
+}
+
+/** `systemd-run -p` arguments for the runaway bounds. A work quota from
+    placement is stricter than the ceiling and replaces it. */
+export function agentScopeLimitProperties(limits: AgentScopeLimits, placementQuotaPercent: number | null | undefined): string[] {
+  return [...(limits.tasksMax === null ? [] : ["-p", `TasksMax=${limits.tasksMax}`]),
+    ...(limits.cpuQuotaPercent === null || placementQuotaPercent != null ? [] : ["-p", `CPUQuota=${limits.cpuQuotaPercent}%`])];
+}
+
 /** `systemd-run -p` arguments for one scope. */
 export function cpuScopeProperties(plan: Pick<AgentCpuPlan, "weight" | "quotaPercent" | "periodMs">): string[] {
   return ["-p", `CPUWeight=${plan.weight}`,
@@ -131,11 +184,12 @@ export function workSliceProperties(aggregateQuotaPercent: number): string[] {
   return [`CPUWeight=${WORK_CPU_WEIGHT}`, `CPUQuota=${aggregateQuotaPercent}%`, `CPUQuotaPeriodSec=${CPU_QUOTA_PERIOD_MS}ms`];
 }
 
-/** Every check service stays subordinate, including without CPU placement. */
+/** Keep checks on the agents branch even when per-work quotas are disabled. */
 export function gateServiceProperties(env: Readonly<Record<string, string | undefined>> = process.env): string[] {
-  return ["-p", `CPUWeight=${GATE_CPU_WEIGHT}`, "-p", `IOWeight=${GATE_IO_WEIGHT}`,
-    ...(env.LLV_OWNED_RUN_CPU_SLICE ? [`--slice=${env.LLV_OWNED_RUN_CPU_SLICE}`,
-      "-p", `CPUQuota=${env.LLV_OWNED_RUN_CPU_QUOTA}%`, "-p", `CPUQuotaPeriodSec=${CPU_QUOTA_PERIOD_MS}ms`] : [])];
+  return [`--slice=${env.LLV_OWNED_RUN_CPU_SLICE || AGENT_SLICE}`,
+    "-p", `CPUWeight=${GATE_CPU_WEIGHT}`, "-p", `IOWeight=${GATE_IO_WEIGHT}`,
+    ...(env.LLV_OWNED_RUN_CPU_SLICE ? ["-p", `CPUQuota=${env.LLV_OWNED_RUN_CPU_QUOTA}%`,
+      "-p", `CPUQuotaPeriodSec=${CPU_QUOTA_PERIOD_MS}ms`] : [])];
 }
 
 function firstLine(error: unknown): string {

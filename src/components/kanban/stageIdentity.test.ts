@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 
 import type { Pipeline, PipelineEdgeActivation, PipelineStage } from "@/lib/pipelines/types";
 
-import { edgeCount, returnsInto, stageIdentity } from "./stageIdentity";
+import { cloudStageRunning, edgeCount, returnsInto, stageIdentity } from "./stageIdentity";
 
 /*
  * The data model behind graph slice 5 (#1743): what a stage says it runs on,
@@ -146,7 +146,7 @@ test("a stage that has not launched shows its configuration, marked as configura
   const record = pipeline([BUILD, REVIEW], [{ stageId: "build", attempts: [] }, { stageId: "review", attempts: [] }]);
   expect(stageIdentity(record, BUILD)).toEqual({
     engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
-    source: "configured", modelIsDefault: true, next: null,
+    source: "configured", modelIsDefault: false, next: null,
   });
 });
 
@@ -168,6 +168,37 @@ test("a bound attempt that never left the queue is not a launch", () => {
   const identity = stageIdentity(record, BUILD);
   expect(identity.source).toBe("configured");
   expect(identity.model).toBe("opus");
+});
+
+test("a skip that never started an agent is not a launch, so an override since then shows", () => {
+  /* The skip was recorded while the stage still said Codex; the stage now says Opus. */
+  const record = pipeline([BUILD, REVIEW], [
+    { stageId: "build", attempts: [attempt(1, { state: "skipped", conversationId: null, agentPath: null, launchId: null,
+      effectiveRole: role({ engine: "codex", model: "gpt-6.3-astra" }) })] },
+  ]);
+  expect(stageIdentity(record, BUILD)).toEqual({
+    engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high",
+    source: "configured", modelIsDefault: false, next: null,
+  });
+});
+
+test("a skipped attempt whose agent did start keeps the values it ran on, and names the next ones", () => {
+  const record = pipeline([BUILD, REVIEW], [
+    { stageId: "build", attempts: [attempt(1, { state: "skipped", conversationId: "conversation_skipped", launchId: "launch-1",
+      effectiveRole: role({ engine: "codex", model: "gpt-6.3-astra" }) })] },
+  ]);
+  const identity = stageIdentity(record, BUILD);
+  expect(identity.source).toBe("launched");
+  expect([identity.engine, identity.model]).toEqual(["codex", "gpt-6.3-astra"]);
+  expect(identity.next).toEqual({ engine: "claude", model: "opus", modelLabel: "Opus 5.5", effort: "high" });
+});
+
+test("an engine override of a stage that never ran draws the new engine at once, as configuration", () => {
+  const before = { ...REVIEW, effectiveRole: role({ roleId: "reviewer", engine: "codex", model: "gpt-6.3-astra", effort: "high" }) } as PipelineStage;
+  const after = { ...REVIEW, effectiveRole: role({ roleId: "reviewer", engine: "claude", model: "opus", effort: "high" }) } as PipelineStage;
+  const runs = [{ stageId: "build", attempts: [attempt(1, { state: "passed" })] }, { stageId: "review", attempts: [] }];
+  expect(stageIdentity(pipeline([BUILD, before], runs), before)).toMatchObject({ engine: "codex", model: "gpt-6.3-astra", source: "configured", next: null });
+  expect(stageIdentity(pipeline([BUILD, after], runs), after)).toMatchObject({ engine: "claude", model: "opus", source: "configured", next: null });
 });
 
 test("a stage that has run shows the values it was actually launched on, not the stage configuration", () => {
@@ -249,4 +280,71 @@ test("a legacy runtime marker with a missing fallback receipt still shows local 
   const legacy = attempt(1, { executionRuntime: "cloud-then-local", cloud: { phase: "failed", error: "registry connect failed" } });
   expect(stageIdentity(pipeline([cloudStage], [{ stageId: "review", attempts: [legacy] }]), cloudStage).place)
     .toEqual({ provider: "codex", movedLocal: true, reason: "registry connect failed" });
+});
+
+/* Work in a provider's cloud, read from the stored lane alone. */
+
+const NOW = 1_800_000_000;
+const at = (seconds: number) => new Date(seconds * 1000).toISOString();
+
+type Cloud = Record<string, unknown>;
+
+/* A running lane whose build stage was sent to the cloud. */
+function cloudLane(id: string, cloud: Cloud = {}, attempt: Cloud = {}, lane: Cloud = {}, runtime = "claude-cloud"): Pipeline {
+  return {
+    id: `lane-${id}`, task: `Lane ${id}`, project: "fixture", state: "running", taskIds: [id],
+    cursor: { stageId: "build", state: "running", input: null, activatedBy: null },
+    stages: [{ id: "build", kind: "run", prompt: "", next: null, effectiveRole: {}, runtime }],
+    runs: [{ stageId: "build", attempts: [{
+      n: 1, state: "running", activatedBy: null, conversationId: null, agentPath: null, launchId: null, sessionId: null, paneId: null, flowId: null,
+      effectiveRole: {}, output: null, verdict: null, error: null, startedAt: at(NOW - 300), completedAt: null,
+      definition: { runtime }, executionRuntime: "cloud",
+      cloud: { phase: "polling", taskId: "task_fixture", taskUrl: "https://example.com/task_fixture", ...cloud },
+      ...attempt,
+    }] }],
+    createdAt: at(NOW - 3600),
+    ...lane,
+  } as unknown as Pipeline;
+}
+
+test.each(["claude-cloud", "codex-cloud"])("a stage polled in %s is cloud work", (runtime) => {
+  expect(cloudStageRunning(cloudLane("cloud", {}, {}, {}, runtime))).toBe(true);
+});
+
+test("a stage that fell back to this machine is never cloud work", () => {
+  expect(cloudStageRunning(cloudLane("moved",
+    { phase: "failed", taskId: null, taskUrl: null, fallback: { at: at(NOW - 200), reason: "no environment" } },
+    { executionRuntime: "cloud-then-local" }))).toBe(false);
+});
+
+const WAITING: Array<[string, Pipeline]> = [
+  ["a task not yet sent", cloudLane("wait", { phase: "reserved", taskId: null, taskUrl: null })],
+  ["a submission of unknown outcome under recovery", cloudLane("wait", { phase: "submitting", taskId: null, submissionRecovery: { state: "running", deadlineAt: at(NOW) } })],
+  ["a finished turn whose changes are still being saved", cloudLane("wait", { save: { failures: 1, nextAt: at(NOW + 60), completed: true } })],
+  ["a diff the controller stopped watching", cloudLane("wait", { save: { failures: 5, nextAt: at(NOW), ended: "container gone" } })],
+  ["a completed task being collected", cloudLane("wait", { phase: "completed" })],
+  ["a failed task", cloudLane("wait", { phase: "failed" })],
+  ["a paused lane", cloudLane("wait", {}, {}, { state: "paused", pausedState: "running" })],
+  ["a lane waiting on the operator", cloudLane("wait", {}, { state: "needs_decision" }, { state: "needs_decision" })],
+  ["a settled attempt", cloudLane("wait", {}, { state: "passed" })],
+  ["a lane that moved past the cloud stage", cloudLane("wait", {}, {}, { cursor: { stageId: "review", state: "pending", input: null, activatedBy: null } })],
+];
+
+test.each(WAITING)("a waiting lane is not cloud work: %s", (_name, lane) => {
+  expect(cloudStageRunning(lane)).toBe(false);
+});
+
+test("a turn read as ended is not cloud work while its patch is collected", () => {
+  const patch = { digest: "a".repeat(64), tree: "b".repeat(40) };
+  expect((["completed", "failed", "pending"] as const).map((state) =>
+    cloudStageRunning(cloudLane("observed", { patch, observed: { state, at: at(NOW - 10) } }, {}, {}, "codex-cloud")))).toEqual([false, false, true]);
+});
+
+test("a Claude submission counts while it is sent, stops when it fails without a receipt, and returns with one", () => {
+  const sending = { phase: "submitting", taskId: null, taskUrl: null, submissionUnresolved: true };
+  expect([
+    cloudLane("sent", sending),
+    cloudLane("sent", { ...sending, failures: 1, error: "Claude Cloud run outcome is unknown" }),
+    cloudLane("sent", { submissionUnresolved: false }),
+  ].map(cloudStageRunning)).toEqual([true, false, true]);
 });

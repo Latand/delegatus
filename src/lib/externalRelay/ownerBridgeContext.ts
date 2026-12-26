@@ -56,7 +56,9 @@ export function resolveOwnerBridgeContext(request: ExternalRelayRequest, owner: 
   return { project: report.project!, sourceSeat: report.origin!.conversationId!, reportId: report.id, reportText: report.body };
 }
 
-/** Follow only the triggering owner's explicit reply chain, never adjacent history. */
+/** Follow only the triggering owner's explicit reply chain, never adjacent history.
+ * The earlier request keeps its own reply link, so the hop it replied to stays
+ * visible even when that message is outside the conversation. */
 export function resolveOwnerReplyContext(request: ExternalRelayRequest, owner: OwnerInstruction) {
   if (request.input.respond_to !== owner.messageId) return null;
   const messages = request.input.conversation;
@@ -65,5 +67,5 @@ export function resolveOwnerReplyContext(request: ExternalRelayRequest, owner: O
   if (!target?.text.trim()) return null;
   const earlier = target.reply_to ? messages.find(message => message.id === target.reply_to) : undefined;
   return { message_id: target.id, text: target.text, reply_to: target.reply_to,
-    earlier_request: earlier ? { message_id: earlier.id, text: earlier.text } : null };
+    earlier_request: earlier ? { message_id: earlier.id, text: earlier.text, ...(earlier.reply_to ? { reply_to: earlier.reply_to } : {}) } : null };
 }

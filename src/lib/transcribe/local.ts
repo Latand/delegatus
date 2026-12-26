@@ -4,7 +4,7 @@ import path from "node:path";
 import { cacheEntryPath } from "@/lib/configDir";
 import { endLeasedHelper, spawnLeasedHelper } from "@/lib/helperLease";
 
-import { transcriptionLanguage, transcriptionResult } from "./languages";
+import { transcriptionLanguage, hasTranscript, transcriptionResult } from "./languages";
 
 import type { TranscribeResponse } from "./types";
 
@@ -31,7 +31,10 @@ export function localWhisperReady(): boolean {
   return fs.existsSync(whisperPythonPath());
 }
 
-export function localTranscribe(audioPath: string, language: string): Promise<TranscribeResponse> {
+/** `autoLanguage` lets faster-whisper detect the language (a video's audio has
+    no composer locale); `timeoutMs` shortens the deadline for a bounded caller. */
+export function localTranscribe(audioPath: string, language: string,
+  options: { autoLanguage?: boolean; timeoutMs?: number } = {}): Promise<TranscribeResponse> {
   const python = path.join(whisperVenv(), "bin", "python");
   const script = path.join(process.cwd(), "scripts", "whisper_transcribe.py");
   return new Promise((resolve, reject) => {
@@ -40,7 +43,7 @@ export function localTranscribe(audioPath: string, language: string): Promise<Tr
        populated (src/lib/helperLease.ts). */
     const child = spawnLeasedHelper("whisper-transcribe", {
       command: python,
-      args: [script, audioPath, WHISPER_MODEL, WHISPER_DEVICE, transcriptionLanguage(language)],
+      args: [script, audioPath, WHISPER_MODEL, WHISPER_DEVICE, options.autoLanguage ? "" : transcriptionLanguage(language)],
       cwd: process.cwd(),
       env: process.env,
     }, undefined, { stdout: "pipe", stderr: "ignore", followRelease: false });
@@ -50,7 +53,8 @@ export function localTranscribe(audioPath: string, language: string): Promise<Tr
       failure ??= reason;
       endLeasedHelper(child);
     };
-    const timer = setTimeout(() => stop(`local STT ran past ${WHISPER_TIMEOUT_MS} ms`), WHISPER_TIMEOUT_MS);
+    const timeoutMs = Math.min(WHISPER_TIMEOUT_MS, options.timeoutMs ?? WHISPER_TIMEOUT_MS);
+    const timer = setTimeout(() => stop(`local STT ran past ${timeoutMs} ms`), timeoutMs);
     child.stdout!.setEncoding("utf8");
     child.stdout!.on("data", (chunk: string) => {
       stdout += chunk;
@@ -74,7 +78,9 @@ export function localTranscribe(audioPath: string, language: string): Promise<Tr
           reject(new Error(parsed.error));
           return;
         }
-        resolve(transcriptionResult(parsed.text, [parsed.language], language));
+        if (!hasTranscript(parsed)) throw new Error("Invalid transcript");
+        resolve(options.autoLanguage ? { text: parsed.text }
+          : transcriptionResult(parsed.text, [parsed.language], language));
       } catch {
         reject(new Error("local STT returned invalid output"));
       }

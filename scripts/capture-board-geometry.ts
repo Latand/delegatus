@@ -107,8 +107,16 @@
  * and dark. It requires a chart for every account, the dashed spans each state
  * names, the readout whole on the first screen, the dialog inside the
  * viewport, no "No history yet" text, 4.5:1 contrast on the readout and the
- * legend keys drawn with the chart's dashes (estimated and even pace dashed,
- * remaining solid). The phone's projects sheet carries only the resources
+ * legend keys drawn as the chart draws its lines (estimated dashed, even pace
+ * and remaining solid). Accounts H (Claude) and I (Codex) carry the 5-hour
+ * windows of their week (docs/design/limits-chart-5h-windows.md): the case
+ * requires the window, no-data and hit marks the fixture names, the grid
+ * legend keys without overlap, 3:1 on the hit mark and the hatch, the popover
+ * over the hit window naming the hit (and, for I, the refusal and the early end)
+ * inside the dialog, uncovered, clear of the readout and at 4.5:1, then focus
+ * on the running window, ArrowLeft to the stretch before it and an Escape that
+ * closes only the popover. Every other account draws no grid, and Account G
+ * shows the no-window note. The phone's projects sheet carries only the resources
  * footer, so no chart opens there; the phone's accounts screen opens each
  * account's chart, and `src/components/mobile/issue1671Evidence.browser.test.tsx`
  * ("account burndown chart on the phone") covers it.
@@ -163,7 +171,13 @@
  * uk and en. It measures overflow, cut text, chart text, the range control and
  * its fields, the optional extras, the kinds and target sizes, and times the
  * Time tab's read and render over 366 days. With ACTIVITY_RENDER_DIR set, the
- * frames are copied there.
+ * frames are copied there. A fake `codex` answers the usage read for the signed-in
+ * Codex account and a second, signed-out one stands beside it, so the frames
+ * carry the Codex estimate (§4 rule 12) with days shown, days folded, today
+ * not final and an unread account; `codex-outside` frames it with the fold open.
+ * `codex-outside-uncertain` answers the page with the same report over readings
+ * no fresh server can hold: yesterday read before it ended, a login that cannot
+ * be named, and a Today that is below the threshold and not final.
  *
  * With BOARD_CAPTURE_CASE=lightbox it walks the full-screen image viewer
  * through one conversation's 26 invented pictures (#2144): inbox attachments,
@@ -230,6 +244,11 @@
  * real `GET /api/memory/source` on seeded private state, and measures its state
  * line from text ranges. MEMORY_SOURCE_RENDER_DIR names the frame directory.
  *
+ * With BOARD_CAPTURE_CASE=wsl-picker it frames the create-project folder
+ * picker with and without the WSL 2 part of the directories answer: the
+ * «Windows drives» group, a pasted Windows path and the drive line, and the
+ * same picker unchanged off WSL (see `wslPickerMain`).
+ *
  * With BOARD_CAPTURE_CASE=registry-history it opens the board over the
  * candidate performance gate's synthetic registry, 53,299 rows of
  * retained history (#2761), in eight real browser views that each pin their
@@ -264,6 +283,7 @@ import { chromium, type Browser, type Page } from "playwright-core";
 import { OPEN_LINKED_SETTINGS_EVENT } from "../src/components/links/openLinkedSettings";
 import { ENGINE_MODELS } from "../src/lib/agent/models";
 import { translate } from "../src/lib/i18n";
+import { isLimitsGridAccount, LIMITS_GRID_EXPECT, limitsGridWeekly } from "../src/components/burndownGridFixture";
 import { ANTIGRAVITY_INSTALL_COMMAND } from "../src/lib/onboarding/agentInstallCommands";
 import { clampSeatHeight, SEAT_HEIGHT_VERSION, SEAT_MIN_HEIGHT, SEAT_STORAGE_KEY, seatMaxHeight } from "../src/components/kanban/kanbanSeatStore";
 import { SEAT_TRANSCRIPT_FLOOR_PX } from "../src/lib/composerScroll";
@@ -443,6 +463,7 @@ function buildEnvironment(port: number): NodeJS.ProcessEnv {
     LLV_CLAUDE_HOME: path.join(HOME, ".claude"),
     LLV_CODEX_HOME: path.join(HOME, ".codex"),
     LLV_ACCOUNT_CONTROLLER_DISABLED: "1",
+    LLV_ACCOUNT_QUOTA_DISABLED: "1",
     LLV_REAPER_ENABLED: "0",
     NEXT_TELEMETRY_DISABLED: "1",
     PORT: String(port),
@@ -1222,20 +1243,13 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
         const acknowledge = page.getByRole("button", { name: translate(locale, "telemetry.dismiss"), exact: true });
         if (await acknowledge.waitFor({ timeout: 4_000 }).then(() => true, () => false)) await acknowledge.click();
         const expected = state === "signed-in" ? translate(locale, "onboarding.engines.connected", { plan: "Google AI Pro" }) : null;
-        /* A signed-in engine opens no flyout on the desktop: its row already says Connected and the tier. */
-        const rowOnly = !viewport.phone && state === "signed-in";
-        const root = viewport.phone ? '[data-mobile2-accounts-engine="antigravity"]' : rowOnly ? '[data-engine-limits="antigravity"]' : "[data-antigravity-panel]";
+        const root = viewport.phone ? '[data-mobile2-accounts-engine="antigravity"]' : '[data-engine-panel="antigravity"]';
         if (viewport.phone) {
           /* The accounts screen is a route of its own on the phone. */
           await page.goto(`${baseUrl}/#accounts`, { waitUntil: "domcontentloaded", timeout: 60_000 });
           await page.waitForSelector("[data-mobile2-accounts]", { timeout: 60_000 });
         } else {
-          await page.waitForSelector('[data-engine-limits="antigravity"] [data-meter-line]', { timeout: 60_000 });
-          await page.click('[data-engine-limits="antigravity"] [data-meter-line]');
-          if (rowOnly) {
-            await page.waitForTimeout(350);
-            must((await page.locator("[data-antigravity-panel]").count()) === 0, `${tag} ${state}: a connected row opened a flyout that only repeats it`);
-          }
+          await page.click('[data-account-open="antigravity"]', { timeout: 60_000 });
         }
         await page.waitForSelector(root, { timeout: 30_000 });
         await page.waitForFunction(({ want, selector }) => !want || (document.querySelector(selector)?.textContent ?? "").includes(want.split(" ")[0]!), { want: expected, selector: root }, { timeout: 30_000 });
@@ -1257,11 +1271,10 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
             cut,
             small,
             text: (node.textContent ?? "").replace(/\s+/g, " ").trim(),
-            /* The sidebar row keeps the engine's name whole; its state line may end in an ellipsis (the flyout carries the full text). */
-            footerNameCut: (() => { const name = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-meter-name]'); return name ? name.scrollWidth > name.clientWidth + 1 : false; })(),
-            /* The row's state text is whole, in the colour its flyout title takes, beside the engine's own mark. */
-            rowState: (() => { const el = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-antigravity-state]'); return el ? { cut: el.scrollWidth > el.clientWidth + 1, text: el.textContent ?? "", color: getComputedStyle(el).color } : null; })(),
-            panelStateColor: (() => { const el = document.querySelector<HTMLElement>("[data-antigravity-panel] [data-onboarding-engine-header]"); return el ? getComputedStyle(el).color : null; })(),
+            /* The sidebar row keeps the engine's name whole. */
+            footerNameCut: (() => { const name = document.querySelector<HTMLElement>('[data-account-open="antigravity"] [data-meter-name]'); return name ? name.scrollWidth > name.clientWidth + 1 : false; })(),
+            /* The row's state text is whole, beside the engine's own mark. */
+            rowState: (() => { const el = document.querySelector<HTMLElement>('[data-engine-limits="antigravity"] [data-account-note]'); return el ? { cut: el.scrollWidth > el.clientWidth + 1, text: el.textContent ?? "", color: getComputedStyle(el).color } : null; })(),
             rowMark: document.querySelector('[data-engine-limits="antigravity"] [data-engine-mark="antigravity"]') !== null,
             check: node.querySelector("[data-antigravity-check]")?.textContent ?? null,
             installCommand: node.querySelector("code")?.textContent ?? null,
@@ -1277,7 +1290,6 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
         if (!viewport.phone) {
           must(reading.rowMark, `${tag} ${state}: the sidebar row carries no engine mark`);
           must(!!reading.rowState && !reading.rowState.cut, `${tag} ${state}: the sidebar row's state text is cut or missing: ${JSON.stringify(reading.rowState)}`);
-          if (reading.panelStateColor && state !== "signed-in") must(reading.rowState?.color === reading.panelStateColor, `${tag} ${state}: the row's state is ${reading.rowState?.color} and its flyout's ${reading.panelStateColor}`);
         }
         must(reading.cut.length === 0, `${tag} ${state}: cut state text ${JSON.stringify(reading.cut)}`);
         must(reading.small.length === 0, `${tag} ${state}: targets under 44px: ${reading.small.join("; ")}`);
@@ -1285,9 +1297,9 @@ async function captureAgyAccounts(ctx: { baseUrl: string; browser: Browser; rese
         if (state === "missing") must(reading.installCommand === ANTIGRAVITY_INSTALL_COMMAND.command, `${tag}: the missing surface shows ${reading.installCommand} as its install command`);
         if (state === "signed-out") must(reading.check === translate(locale, "onboarding.engines.checkSignin"), `${tag}: the signed-out surface offers ${reading.check}`);
         if (state === "signed-in") must(reading.text.includes("Google AI Pro"), `${tag}: the signed-in surface does not show the tier: ${reading.text}`);
-        if (!viewport.phone && !rowOnly) {
+        if (!viewport.phone) {
           await page.keyboard.press("Escape");
-          must((await page.locator("[data-antigravity-panel]").count()) === 0, `${tag} ${state}: Escape left the flyout open`);
+          must((await page.locator('[data-engine-panel="antigravity"]').count()) === 0, `${tag} ${state}: Escape left the flyout open`);
           must(await page.evaluate(() => document.activeElement?.closest('[data-engine-limits="antigravity"]') !== null), `${tag} ${state}: focus did not return to the Antigravity row`);
         }
       }
@@ -2940,7 +2952,7 @@ function readHeader() {
   const bar = (bars[0] as HTMLElement | undefined) ?? null;
   /* A row under the bar would be the header's second row: none may be drawn. */
   const extraRows = [...document.querySelectorAll(".kb > .reason-filter-row")].filter(visible).length;
-  const open = "[data-bar-more-menu], [data-bar-filter-menu], [data-bar-recent-list], [data-needs-you-panel]";
+  const open = "[data-bar-more-menu], [data-bar-filter-menu], [data-bar-recent-list]";
   const selector = "[data-bar-control], .btn, input[type=search], [data-account-switch-engine] > button, h1, [data-bar-group=status], [data-attention-count], [data-attention-filter]";
   const elements: Element[] = [];
   if (bar) for (const element of bar.querySelectorAll(selector)) {
@@ -2999,7 +3011,6 @@ function readHeader() {
   const shown = (query: string) => [...(bar?.querySelectorAll(query) ?? [])].some(visible);
   const chip = bar?.querySelector("[data-attention-count]") ?? null;
   const toast = document.querySelector("[data-attention-toast]");
-  const panel = document.querySelector("[data-needs-you-panel]");
   const last = controls.reduce<HeaderControl | null>((best, control) => (!best || control.rect.x + control.rect.w > best.rect.x + best.rect.w ? control : best), null);
   /* Whether a label of the panel toggles is drawn: the words stand while the row has room. */
   const labels = [...(bar?.querySelectorAll("[data-fit-label]") ?? [])].map(visible);
@@ -3022,7 +3033,6 @@ function readHeader() {
     name: bar?.querySelector("h1") ? rect(bar.querySelector("h1")!) : null,
     chip: chip && visible(chip) ? { rect: rect(chip), text: (chip as HTMLElement).innerText.replace(/\s+/g, " ").trim(), last: last?.name === named(chip), fill: getComputedStyle(chip).backgroundColor } : null,
     toast: toast && visible(toast) ? rect(toast) : null,
-    panel: panel && visible(panel) ? rect(panel) : null,
     labelsShown: labels.length > 0 && labels.every(Boolean),
     labelsHidden: labels.length > 0 && labels.every((label) => !label),
     texts: bar?.textContent?.replace(/\s+/g, " ").trim() ?? "",
@@ -3039,7 +3049,6 @@ function readHeader() {
       needsYou: Boolean(chip && visible(chip)),
       /* What the row no longer holds. */
       viewSwitch: shown("[data-project-view-tabs], [data-view-tab]"),
-      hiddenPill: shown("[data-hidden-pill]"),
       createButtons: shown("[data-new-task], [data-new-agent]"),
       funnel: shown("[data-attention-filter]"),
       reasonChips: shown(".reason-filter"),
@@ -3097,11 +3106,10 @@ function readOnTop(which: string) {
   return { found: true, points, covered, overlapsIsland, inWindow: r.x >= -0.5 && r.y >= -0.5 && r.x + r.width <= innerWidth + 0.5 && r.y + r.height <= innerHeight + 0.5, rect: { x: r.x, y: r.y, w: r.width, h: r.height } };
 }
 
-/* The widths the operator works at. The rail is open (248 px), so the bar is 2 006, 1 712, 1 192 and
-   752 px wide, and 320 px less with the needs-you panel docked beside the board. */
+/* The widths the operator works at. The rail is open (240 px), so the bar is 2 014, 1 720, 1 200 and
+   760 px wide. «Needs you» opens the Legatus screen (docs/design/legatus/build-plan.md, slice 4), so
+   no panel docks beside the board any more. */
 const HEADER_WIDTHS = [2254, 1960, 1440, 1000] as const;
-/* Below this the needs-you panel has no room to dock beside the board, so the frame has no docked state. */
-const HEADER_DOCK_MIN = 1300;
 
 /**
  * BOARD_CAPTURE_CASE=header. The matrix is long, so `HEADER_WIDTHS=2254,1960`
@@ -3161,28 +3169,23 @@ async function headerMain(): Promise<void> {
     browser = await chromium.launch({ args: ["--no-sandbox", "--disable-dev-shm-usage"] });
 
     const barSelector = "[data-kanban-board] header.bar";
-    const cases = widths.flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).flatMap((colorScheme) =>
-      (width >= HEADER_DOCK_MIN ? (["closed", "docked"] as const) : (["closed"] as const)).map((panel) => ({ width, lang, colorScheme, panel })))));
-    for (const { width, lang, colorScheme, panel } of cases) {
-      const tag = `${width}-${lang}-${colorScheme}${panel === "docked" ? "-docked" : ""}`;
+    const cases = widths.flatMap((width) => (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((colorScheme) => ({ width, lang, colorScheme }))));
+    for (const { width, lang, colorScheme } of cases) {
+      const tag = `${width}-${lang}-${colorScheme}`;
       const shot = (state: string) => path.join(frames, `header-${tag}${state}.png`);
       const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme, reducedMotion: "reduce" });
       const entry: Record<string, unknown> = {};
       report[tag] = entry;
       try {
         await context.addInitScript(seedInit);
-        await context.addInitScript(({ lang: value, panel: state }: { lang: string; panel: string }) => {
-          localStorage.setItem("llv_lang", value);
-          localStorage.setItem("llvNeedsYouPanel", state === "docked" ? "open" : "closed");
-          localStorage.setItem("llvNeedsYouPlacement", "docked");
-        }, { lang, panel });
+        await context.addInitScript((value: string) => { localStorage.setItem("llv_lang", value); }, lang);
         const page = await context.newPage();
         /* The language is the operator's setting on the server, which a page adopts on load: answer
            it with this frame's language so one frame's choice never carries into the next. */
         await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
         await page.goto(`${baseUrl}/#p=${encodeURIComponent(project)}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
         await page.waitForSelector(barSelector, { timeout: 120_000 });
-        await page.waitForFunction(() => /[1-9]/.test(document.querySelector("[data-attention-island]")?.textContent ?? "") || document.querySelector("[data-needs-you-panel] li, [data-needs-you-panel] button") !== null, undefined, { timeout: 60_000 }).catch(() => {});
+        await page.waitForFunction(() => /[1-9]/.test(document.querySelector("[data-attention-island]")?.textContent ?? ""), undefined, { timeout: 60_000 }).catch(() => {});
         await page.waitForTimeout(3_000);
         /* The first-run telemetry notice sits over the board's foot in a fresh home; it is not the header's. */
         await page.addStyleTag({ content: "[data-telemetry-notice] { display: none !important; }" });
@@ -3212,29 +3215,24 @@ async function headerMain(): Promise<void> {
         const row = reading.inRow;
         must(row.status && row.search && row.filter && row.create && row.orchestrator && row.recentAgents && row.more, `${tag}: the row is missing a control: ${JSON.stringify(row)}`);
         must(!row.viewSwitch, `${tag}: the Board | Conversations switch is in the row`);
-        must(!row.hiddenPill && !row.createButtons && !row.funnel && !row.reasonChips, `${tag}: the row still holds ${JSON.stringify({ hiddenPill: row.hiddenPill, createButtons: row.createButtons, funnel: row.funnel, reasonChips: row.reasonChips })}`);
+        must(!row.createButtons && !row.funnel && !row.reasonChips, `${tag}: the row still holds ${JSON.stringify({ createButtons: row.createButtons, funnel: row.funnel, reasonChips: row.reasonChips })}`);
         must(!/undo|redo|скасувати|повторити/i.test(reading.texts), `${tag}: the bar still names undo or redo`);
         must(reading.tasksPanel === 0, `${tag}: ${reading.tasksPanel} Tasks panel controls or panels on the page`);
         const fit = (reading.fit ?? "").split(" ").filter(Boolean);
         must(reading.fit !== null, `${tag}: the bar carries no data-fit`);
         must(fit.includes("accounts") ? row.accounts === 0 : row.accounts === 2, `${tag}: ${row.accounts} account switches in the row at fit [${fit.join(" ")}]`);
         must(fit.includes("labels") ? reading.labelsHidden : reading.labelsShown, `${tag}: the panel toggles' words do not follow fit [${fit.join(" ")}]`);
-        /* The needs-you chip is the row's last item, in the flow; with the panel docked it leaves the row. */
-        if (panel === "docked") {
-          must(reading.panel !== null, `${tag}: the needs-you panel is not docked`);
-          must(reading.chip === null, `${tag}: the chip stays in the row beside the docked panel`);
-        } else {
-          must(reading.chip !== null && reading.chip.last, `${tag}: the needs-you chip is not the row's last item`);
-          must(reading.chip !== null && /[1-9]/.test(reading.chip.text), `${tag}: the chip reads «${reading.chip?.text}», nothing waiting`);
-          must(fit.includes("chip") ? /^\d+$/.test(reading.chip?.text ?? "") : /\D/.test(reading.chip?.text ?? ""), `${tag}: the chip reads «${reading.chip?.text}» at fit [${fit.join(" ")}]`);
-        }
+        /* The needs-you chip is the row's last item, in the flow. */
+        must(reading.chip !== null && reading.chip.last, `${tag}: the needs-you chip is not the row's last item`);
+        must(reading.chip !== null && /[1-9]/.test(reading.chip.text), `${tag}: the chip reads «${reading.chip?.text}», nothing waiting`);
+        must(fit.includes("chip") ? /^\d+$/.test(reading.chip?.text ?? "") : /\D/.test(reading.chip?.text ?? ""), `${tag}: the chip reads «${reading.chip?.text}» at fit [${fit.join(" ")}]`);
         must(reading.toast === null || (reading.bar !== null && reading.toast.y >= reading.bar.y + reading.bar.h + 4), `${tag}: the toast starts at y ${reading.toast?.y}, on the bar`);
         console.log(`${tag}: fit=[${fit.join(" ")}] bar=${reading.bar?.w.toFixed(0)}×${reading.bar?.h.toFixed(0)} overlaps=${reading.overlaps.length} truncated=${reading.truncated.length} covered=${reading.covered.length}`);
         /* A control another one covers takes no click: the frame is recorded and the menus are not driven. */
         if (rowOnly || reading.covered.length || !row.more) continue;
 
         /* The chip is drawn after ⋯, so a real Tab from ⋯ lands on it before anything in the board. */
-        if (panel === "closed") {
+        {
           await page.focus(`${barSelector} [data-bar-more]`);
           await page.keyboard.press("Tab");
           const tabAfterMore = await page.evaluate(() => {
@@ -3383,19 +3381,6 @@ async function headerMain(): Promise<void> {
         await page.waitForTimeout(200);
         must(await page.locator("[data-bar-recent-list]").count() === 0, `${tag}: the recent agents' list stays open after a press outside it`);
 
-        /* Where the needs-you panel has no room to dock it hangs from the chip, over the board: the chip
-           is in the row's flow, so its panel must still be the topmost paint and inside the window. */
-        if (width < HEADER_DOCK_MIN) {
-          await page.click(`${barSelector} [data-attention-count]`);
-          await page.waitForSelector("[data-needs-you-panel]", { timeout: 10_000 });
-          await page.waitForTimeout(400);
-          await page.mouse.move(1, 880);
-          entry.floatingPanel = await surface("the floating needs-you panel", "[data-needs-you-panel]");
-          clean(`${tag} needs-you panel floating`, await page.evaluate(readHeader));
-          await page.screenshot({ path: shot("-needs-you"), clip: { x: 0, y: 0, width, height: 520 } });
-          await page.click(`${barSelector} [data-attention-count]`);
-          await page.waitForSelector("[data-needs-you-panel]", { state: "detached", timeout: 10_000 }).catch(() => {});
-        }
       } catch (error) {
         entry.error = String(error);
         must(false, `${tag}: ${String(error)}`);
@@ -3926,17 +3911,15 @@ async function accountRemovalMain(): Promise<void> {
       check(tag, "Main shown again", readings.mainRestored, { text: ["Main"] });
       await shoot(page, `${tag}-main-restored`);
 
-      /* The Copilot list in the rail footer, through the same control (task d7759de2). */
+      /* The Copilot list a line of the system block opens, through the same control (task d7759de2). */
       await page.click('[role="dialog"]:has([data-account-row]) header button');
       await page.waitForSelector('[role="dialog"] [data-account-row]', { state: "detached" });
-      if (await page.$('[data-rail-footer="folded"]')) await page.click("[data-rail-footer-toggle]");
-      await page.waitForSelector('[data-engine-limits="copilot"] > button');
-      await page.click('[data-engine-limits="copilot"] > button');
-      await page.waitForSelector('[data-engine-limits="copilot"] [data-copilot-account="work"]');
+      await page.click('[data-engine-limits="copilot"] [data-account-open="work"]');
+      await page.waitForSelector('[data-engine-panel="copilot"] [data-copilot-account="work"]');
       await page.waitForTimeout(300);
       const copilotLabel = "Copilot";
       const copilotPanel = () => page.evaluate(() => {
-        const dialog = document.querySelector('[data-engine-limits="copilot"] [role="dialog"]');
+        const dialog = document.querySelector('[data-engine-panel="copilot"]');
         const r = dialog?.getBoundingClientRect();
         return r ? { x: r.x, y: r.y, w: r.width, h: r.height, viewport: window.innerHeight } : null;
       });
@@ -3974,17 +3957,17 @@ async function accountRemovalMain(): Promise<void> {
       await shoot(page, `${tag}-copilot-default-armed`, copilotLabel);
       stub.answerCopilot({ status: 200, body: null });
       await page.click('[data-account-remove-confirm="default"]');
-      await page.waitForSelector('[data-engine-limits="copilot"] [data-account-hidden-offer="default"]');
+      await page.waitForSelector('[data-engine-panel="copilot"] [data-account-hidden-offer="default"]');
       await page.waitForTimeout(300);
       must(await page.evaluate(() => document.querySelector('[data-copilot-account="default"]') === null), `${tag} Copilot Default hidden: Default is still listed`);
-      readings.copilotDefaultHidden = await page.evaluate(readRemoval, '[data-engine-limits="copilot"] [data-account-hidden-offer="default"]');
+      readings.copilotDefaultHidden = await page.evaluate(readRemoval, '[data-engine-panel="copilot"] [data-account-hidden-offer="default"]');
       check(tag, "Copilot Default offered back", readings.copilotDefaultHidden, { text: [lang === "uk" ? "Default прибрано з Delegatus" : "Default is removed from Delegatus", lang === "uk" ? "Повернути Default" : "Show Default again"] });
       await panelFits("Default hidden");
       await shoot(page, `${tag}-copilot-default-hidden`, copilotLabel);
-      await page.click('[data-engine-limits="copilot"] [data-account-restore="default"]');
+      await page.click('[data-engine-panel="copilot"] [data-account-restore="default"]');
       await page.waitForSelector('[data-copilot-account="default"]');
       await page.waitForTimeout(300);
-      must(await page.evaluate(() => document.querySelector('[data-engine-limits="copilot"] [data-account-hidden-offer]') === null), `${tag} Copilot Default shown again: the offer stays up`);
+      must(await page.evaluate(() => document.querySelector('[data-engine-panel="copilot"] [data-account-hidden-offer]') === null), `${tag} Copilot Default shown again: the offer stays up`);
       readings.copilotDefaultRestored = await page.evaluate(readRemoval, '[data-copilot-account="default"]');
       /* The sign-in line may truncate (its title holds it whole); the account's name may not. */
       readings.copilotDefaultRestored.clipped = readings.copilotDefaultRestored.clipped.filter((entry) => !entry.includes("demo-user"));
@@ -4278,7 +4261,7 @@ async function claudeLoginMain(): Promise<void> {
       const measureCard = () => page.evaluate(({ selector, retryText }) => {
         const card = document.querySelector(selector);
         const panel = card?.closest('[role="dialog"]') ?? card?.closest("[data-mobile2-accounts]");
-        const footer = document.querySelector(`[data-engine-limits="claude"] [data-footer-account="${card?.getAttribute("data-account-row") ?? card?.getAttribute("data-mobile2-account")}"]`);
+        const footer = document.querySelector(`[data-engine-limits="claude"] [data-account-line-of="${card?.getAttribute("data-account-row") ?? card?.getAttribute("data-mobile2-account")}"]`);
         const box = (element: Element | null | undefined) => { const r = element?.getBoundingClientRect(); return r ? { x: r.x, y: r.y, w: r.width, h: r.height } : null; };
         return { text: card?.textContent?.replace(/\s+/g, " ").trim() ?? "", statusLabel: card?.querySelector("[data-account-status]")?.getAttribute("aria-label") ?? "", badgeText: [...(card?.querySelectorAll("span.rounded-full") ?? [])].map((badge) => badge.textContent?.trim() ?? ""),
           limitRows: card?.querySelectorAll("[data-limit-row]").length ?? 0,
@@ -4308,7 +4291,7 @@ async function claudeLoginMain(): Promise<void> {
       const limitsBeforeSuccess = limitsReads;
       phase = "authenticated";
       await page.waitForFunction((selector) => document.querySelector(selector)?.querySelectorAll("[data-limit-row]").length === 2, cardSelector, { timeout: 5_000 });
-      if (!phone) await page.waitForFunction((id) => document.querySelector(`[data-engine-limits="claude"] [data-footer-account="${id}"] [data-meter-value]`)?.textContent?.includes("69%"), accountId, { timeout: 5_000 });
+      if (!phone) await page.waitForFunction((id) => document.querySelector(`[data-engine-limits="claude"] [data-account-line-of="${id}"] [data-account-left]`)?.textContent?.includes("69%"), accountId, { timeout: 5_000 });
       await page.locator(cardSelector).scrollIntoViewIfNeeded();
       const after = await measureCard();
       must(after.limitRows === 2 && !after.retry, `${tag}: success did not replace Retry with both windows`);
@@ -4415,17 +4398,6 @@ async function seedSeats(project: string): Promise<{ live: SeatSeed; retired: Se
   for (const [index, task] of store.tasks.entries()) if (String(task.id).startsWith("task-1641-")) task.status = SEAT_STATUSES[index % SEAT_STATUSES.length];
   fs.writeFileSync(file, JSON.stringify(store, null, 2) + "\n", "utf8");
   return { live: seeds[2]!, retired: [seeds[1]!, seeds[0]!] };
-}
-
-/** What the board says it is NOT drawing: the hidden pill's count and the
-    tasks its tray names as off the board. A seat task must appear in neither
-    (#1841) — the tray is where the Overview used to list every seat. */
-function readHiddenTray() {
-  const pill = document.querySelector("[data-hidden-pill]");
-  return {
-    count: Number(pill?.getAttribute("data-count") ?? "-1"),
-    tasks: [...document.querySelectorAll("[data-hidden-task]")].map((row) => row.querySelector(".title")?.textContent?.trim() ?? ""),
-  };
 }
 
 /** The board as the seat cases read it. */
@@ -4616,39 +4588,14 @@ async function seatsMain(which: SeatCase): Promise<void> {
         await page.keyboard.press("Escape");
         await page.waitForTimeout(200);
 
-        /* A band the board draws for nobody is not an off-board task either:
-           the hidden tray names no seat, on the project's board and on the
-           Overview, which spans every project and reads every project's
-           seats. */
-        const tray = async (where: string) => {
-          const closed = await page.evaluate(readHiddenTray);
-          if (closed.count > 0) {
-            await page.click("[data-hidden-pill]");
-            await page.waitForTimeout(250);
-          }
-          const open = await page.evaluate(readHiddenTray);
-          const named = seatTitles.filter((title) => open.tasks.includes(title));
-          must(named.length === 0, `${tag} ${where}: the hidden tray names ${named.join(" | ")}`);
-          if (closed.count > 0) {
-            await page.keyboard.press("Escape");
-            await page.waitForTimeout(150);
-          }
-          return open;
-        };
-        entry.hidden = await tray("board");
-
+        /* The Overview spans every project and reads every project's seats: none of their tasks has a card there. */
         await page.goto(`${baseUrl}/#p=${encodeURIComponent("__overview__")}`, { waitUntil: "domcontentloaded" });
-        await page.waitForSelector('[data-kanban-board] header.bar[data-bar="overview"]', { timeout: 60_000 });
+        await page.waitForSelector("[data-overview]", { timeout: 60_000 });
         await page.waitForTimeout(2_500);
-        const overview = await page.evaluate(readSeatBoard);
+        const overviewCards = await page.evaluate(() => [...document.querySelectorAll("[data-overview] [data-card-title]")].map((title) => title.textContent?.trim() ?? ""));
         await page.screenshot({ path: path.join(OUT_DIR, `${tag}-overview.png`) });
-        const overviewCards = overview.columns.flatMap((column) => column.cards);
-        must(overview.columns.every((column) => column.seatCards === 0), `${tag} overview: a seat conversation is drawn in ${overview.columns.filter((column) => column.seatCards).map((column) => column.status).join(", ")}`);
-        must(seatTitles.every((title) => !overviewCards.includes(title)), `${tag} overview: a seat card is on the board (${overviewCards.join(" | ")})`);
-        entry.overview = {
-          columns: overview.columns.map((column) => ({ status: column.status, cards: column.cards, seatCards: column.seatCards })),
-          hidden: await tray("overview"),
-        };
+        must(seatTitles.every((title) => !overviewCards.includes(title)), `${tag} overview: a seat's task is on the board (${overviewCards.join(" | ")})`);
+        entry.overview = { cards: overviewCards };
       }
 
       if (which === "seat-placement") {
@@ -4774,18 +4721,7 @@ async function seatsMain(which: SeatCase): Promise<void> {
         await page.waitForTimeout(2_000);
         const reloaded = await page.evaluate(readSeatBoard);
         must(wideOnes(reloaded).join() === "blocked", `${tag}: after a reload, wide is ${wideOnes(reloaded).join()}`);
-        /* The Overview keeps its fixed shares with the project's pin stored: no
-           width controls, Assigned the wide one, every column head on one line. */
-        await page.goto(`${baseUrl}/#p=${encodeURIComponent("__overview__")}`, { waitUntil: "domcontentloaded" });
-        await page.waitForSelector('[data-kanban-board] header.bar[data-bar="overview"]', { timeout: 60_000 });
-        await page.waitForTimeout(2_000);
-        const overview = await page.evaluate(readSeatBoard);
-        await page.screenshot({ path: path.join(OUT_DIR, `${tag}-overview.png`) });
-        must(overview.columns.every((column) => column.widthControls === 0 && column.wide === null), `${tag} overview: width controls draw (${overview.columns.map((column) => `${column.status} ${column.widthControls}`).join(", ")})`);
-        must(share(overview, "assigned") > share(overview, "blocked"), `${tag} overview: Assigned ${share(overview, "assigned")}px beside Blocked ${share(overview, "blocked")}px`);
-        const oneLine = Math.min(...overview.columns.map((column) => column.headHeight));
-        must(overview.columns.every((column) => column.headHeight <= oneLine + 1), `${tag} overview: a column head wraps (${overview.columns.map((column) => `${column.status} ${column.headHeight}`).join(", ")})`);
-        entry.states = { default: base.columns, doneWide: doneWide.columns, blockedPinned: pinned.columns, reloaded: reloaded.columns, overview: overview.columns };
+        entry.states = { default: base.columns, doneWide: doneWide.columns, blockedPinned: pinned.columns, reloaded: reloaded.columns };
       }
       report[tag] = entry;
       await context.close();
@@ -5887,7 +5823,7 @@ function readResources() {
     const r = element.getBoundingClientRect();
     return { x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) };
   };
-  const footer = document.querySelector("[data-resources-footer]");
+  const footer = document.querySelector("[data-resources-footer], [data-system-readings]");
   const panel = document.querySelector("[data-resources-panel]");
   const section = panel?.querySelector('[data-testid="resources-viewer-section"]') ?? null;
   const scroller = panel?.querySelector(".overflow-y-auto") ?? null;
@@ -6009,27 +5945,28 @@ async function resourcesMain(): Promise<void> {
         await page.click('[data-mobile2-open="projects"]');
         await page.waitForSelector('[data-mobile2-sheet="projects"]', { timeout: 10_000 });
       }
-      await page.waitForSelector("[data-resources-footer]", { timeout: 15_000 }).catch(() => {});
+      await page.waitForSelector("[data-resources-footer], [data-system-readings]", { timeout: 15_000 }).catch(() => {});
       await page.waitForTimeout(400);
       const closed = await page.evaluate(readResources);
-      must(closed.footer !== null, `${tag}: the resources footer did not render`);
-      /* The desktop rail opens in its line density, which keeps the Delegatus line behind "All windows";
-         the phone's sheet draws the full block with it. The open panel's Delegatus section is checked below. */
-      if (shot.phone) must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
-      must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
+      must(closed.footer !== null, `${tag}: the machine's memory did not render`);
       const cpuValue = shot.lang === "uk" ? "навантаження 26.4 / 24" : "load 26.4 / 24";
-      must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
-      must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
-      must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
-      if (shot.phone) must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
+      /* The phone's sheet and the sidebar draw the same readings; the phone adds what Delegatus holds. */
+      if (shot.phone) {
+        must(Boolean(closed.viewerLine?.includes("Delegatus") && /GiB|MiB/.test(closed.viewerLine)), `${tag}: the footer's Delegatus line reads «${closed.viewerLine}»`);
+        must((closed.footerButton?.h ?? 0) >= 44, `${tag}: the footer target is ${closed.footerButton?.h}px tall`);
+      }
       if (closed.footer) {
+        must(closed.staleDot === shot.stale, `${tag}: stale mark ${closed.staleDot} on a ${shot.stale ? "stale" : "current"} table`);
+        must(Boolean(closed.cpuText?.includes(cpuValue)), `${tag}: the footer's CPU row reads «${closed.cpuText}»`);
+        must(closed.cpuAfterRam, `${tag}: the CPU row is not drawn after RAM`);
+        must(closed.cpuClipped === false, `${tag}: the CPU row's text is cut (${closed.cpuClipped})`);
         const pad = 8;
         const clip = shot.phone
           ? { x: 0, y: 0, width: 390, height: 844 }
           : { x: Math.max(0, closed.footer.x - pad), y: Math.max(0, closed.footer.y - 120), width: closed.footer.w + 2 * pad, height: Math.min(800 - Math.max(0, closed.footer.y - 120), closed.footer.h + 120 + pad) };
         await page.screenshot({ path: path.join(OUT_DIR, `resources-${tag}-footer.png`), clip });
       }
-      await page.click("[data-resources-footer] button[aria-expanded]");
+      await page.click(shot.phone ? "[data-resources-footer] button[aria-expanded]" : "[data-system-readings]");
       await page.waitForSelector("[data-resources-panel]", { timeout: 10_000 }).catch(() => {});
       await page.waitForTimeout(300);
       const open: ResourcesReading = await page.evaluate(readResources);
@@ -6089,7 +6026,7 @@ async function resourcesMain(): Promise<void> {
 /* BOARD_CAPTURE_CASE=limits-chart: the burndown chart of any account           */
 /* ------------------------------------------------------------------------- */
 
-type LimitsChartState = "fresh" | "partial" | "stale" | "fresh-5h" | "none" | "reset" | "no-5h";
+type LimitsChartState = "fresh" | "partial" | "stale" | "fresh-5h" | "none" | "reset" | "no-5h" | "grid" | "grid-event";
 
 interface LimitsChartAccount {
   engine: "claude" | "codex";
@@ -6113,6 +6050,11 @@ const LIMITS_CHART_ACCOUNTS: LimitsChartAccount[] = [
   { engine: "codex", id: "codex-e", label: "Account E", state: "none", active: false, usedPercent: null, estimated: 1, known: 0, readAgo: null },
   { engine: "codex", id: "codex-f", label: "Account F", state: "reset", active: false, usedPercent: 88, estimated: 1, known: 0, readAgo: 2 * 86_400 },
   { engine: "codex", id: "codex-g", label: "Account G", state: "no-5h", active: false, usedPercent: 18, estimated: 0, known: 1, readAgo: 300 },
+  /* The 5-hour grid on the week (docs/design/limits-chart-5h-windows.md): a reading hit, idle
+     stretches and a span with no readings; a provider refusal, both sources, an early reset, readings
+     with no reset moment and a weekly hit on the curve. */
+  { engine: "claude", id: "claude-h", label: "Account H", state: "grid", active: false, usedPercent: 60, estimated: 1, known: 2, readAgo: 120 },
+  { engine: "codex", id: "codex-i", label: "Account I", state: "grid-event", active: false, usedPercent: 100, estimated: 0, known: 1, readAgo: 120 },
 ];
 
 const LIMITS_CHART_WEEK = 7 * 86_400;
@@ -6168,7 +6110,7 @@ function limitsChartHistory(engine: "claude" | "codex", accountId: string) {
   };
   const unreported = (windowSeconds: number) => ({ windowStart: null, resetsAt: null, windowSeconds, samples: [], windowUnreported: true });
   const left = 100 - (account.usedPercent ?? 0);
-  const weekly = (() => {
+  const weekly = isLimitsGridAccount(account.id) ? limitsGridWeekly(account.id, now) : (() => {
     switch (account.state) {
       case "partial": return series(LIMITS_CHART_WEEK, 3 * 86_400, (ws) => [...dense(ws + 8 * 3600, ws + 86_400, 96, 80), ...dense(now - 86_400, now, 70, left)]);
       case "stale": return series(LIMITS_CHART_WEEK, 3 * 86_400, (ws) => dense(ws, now - 6 * 3600, 100, left));
@@ -6177,15 +6119,107 @@ function limitsChartHistory(engine: "claude" | "codex", accountId: string) {
       default: return series(LIMITS_CHART_WEEK, 2 * 86_400, (ws) => dense(ws, now, 100, left));
     }
   })();
+  // Every account outside the grid cases reported no 5-hour window this week: the chart says so in one line.
+  const weeklyWithGrid = isLimitsGridAccount(account.id) ? weekly : { ...weekly, fiveHour: null };
   const session = account.state === "no-5h" || account.state === "partial" || account.state === "stale" || account.state === "reset"
     ? unreported(5 * 3600)
     : account.state === "none"
       ? series(5 * 3600, 3600, () => [], { windowStart: null, resetsAt: null, lastReading: null })
       : series(5 * 3600, 2 * 3600, (ws) => dense(ws, now, 100, 60));
   const payload = { claude: null as unknown, codex: null as unknown, claudeAccountId: null as string | null, codexAccountId: null as string | null, historySince: new Date((now - 8 * 86_400) * 1000).toISOString() };
-  if (engine === "claude") { payload.claude = { session, weekly }; payload.claudeAccountId = accountId; }
-  else { payload.codex = { session, weekly }; payload.codexAccountId = accountId; }
+  if (engine === "claude") { payload.claude = { session, weekly: weeklyWithGrid }; payload.claudeAccountId = accountId; }
+  else { payload.codex = { session, weekly: weeklyWithGrid }; payload.codexAccountId = accountId; }
   return payload;
+}
+
+/** The 5-hour grid as the open chart draws it: marks, legend, and the window popover when one is open. */
+function readLimitsGrid() {
+  const parse = (value: string) => {
+    const m = value.match(/rgba?\(([^)]+)\)/);
+    if (!m) return null;
+    const [r, g, b, a] = m[1]!.split(/[ ,/]+/).filter(Boolean).map(Number);
+    return { r: r!, g: g!, b: b!, a: a ?? 1 };
+  };
+  const lum = (c: { r: number; g: number; b: number }) => {
+    const f = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+    return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
+  };
+  const ratio = (fg: { r: number; g: number; b: number } | null, bg: { r: number; g: number; b: number } | null) => {
+    if (!fg || !bg) return null;
+    const [hi, lo] = [lum(fg), lum(bg)].sort((a, b) => b - a);
+    return Math.round(((hi! + 0.05) / (lo! + 0.05)) * 100) / 100;
+  };
+  const opaqueBackground = (start: Element | null) => {
+    for (let node: Element | null = start; node; node = node.parentElement) {
+      const c = parse(getComputedStyle(node).backgroundColor);
+      if (c && c.a >= 0.99) return c;
+    }
+    return null;
+  };
+  const textRects = (element: Element) => {
+    const range = document.createRange();
+    range.selectNodeContents(element);
+    return [...range.getClientRects()].filter((r) => r.width > 0.5 && r.height > 0.5).map((r) => ({ x: r.x, y: r.y, w: r.width, h: r.height }));
+  };
+  const dialog = document.querySelector<HTMLElement>("[data-burndown-dialog]");
+  const chart = dialog?.querySelector('svg[role="img"]') ?? null;
+  const card = opaqueBackground(dialog ?? null);
+  const legendItems = [...(dialog?.querySelectorAll("[data-burndown-key]") ?? [])].map((key) => ({
+    kind: key.getAttribute("data-burndown-key"),
+    rects: key.parentElement ? textRects(key.parentElement) : [],
+  }));
+  const overlap = (a: { x: number; y: number; w: number; h: number }, b: { x: number; y: number; w: number; h: number }) =>
+    a.x < b.x + b.w - 0.5 && b.x < a.x + a.w - 0.5 && a.y < b.y + b.h - 0.5 && b.y < a.y + a.h - 0.5;
+  const legendOverlaps = legendItems.flatMap((item, i) => legendItems.slice(i + 1).flatMap((other) =>
+    item.rects.some((r) => other.rects.some((o) => overlap(r, o))) ? [`${item.kind}/${other.kind}`] : []));
+  const hitFill = chart?.querySelector("[data-burndown-hit]");
+  const hatchLine = chart?.querySelector("pattern line");
+  const popover = document.querySelector<HTMLElement>("[data-burndown-window-popover]");
+  const bubble = popover?.closest<HTMLElement>('[role="tooltip"]') ?? null;
+  const readout = dialog?.querySelector("[data-burndown-readout]");
+  let popoverReport: Record<string, unknown> | null = null;
+  if (popover && bubble) {
+    const lines = [...popover.querySelectorAll<HTMLElement>("[data-line]")];
+    const rects = lines.flatMap((line) => textRects(line));
+    // The bubble ignores the pointer; let it answer elementFromPoint while it is measured.
+    const before = bubble.style.pointerEvents;
+    bubble.style.pointerEvents = "auto";
+    const covered = rects.some((r) => { const hit = document.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2); return !hit || !bubble.contains(hit); });
+    bubble.style.pointerEvents = before;
+    const raised = opaqueBackground(bubble);
+    popoverReport = {
+      state: popover.getAttribute("data-state"),
+      lines: lines.map((line) => (line.textContent ?? "").trim()),
+      rects,
+      covered,
+      overReadout: readout ? rects.some((r) => textRects(readout).some((o) => overlap(r, o))) : false,
+      contrast: lines.map((line) => ratio(parse(getComputedStyle(line).color), raised)),
+      box: (() => { const b = bubble.getBoundingClientRect(); return { x: b.x, y: b.y, w: b.width, h: b.height }; })(),
+    };
+  }
+  const column = dialog?.querySelector<HTMLElement>("[data-burndown-column]")?.getBoundingClientRect();
+  const plot = dialog?.querySelector<HTMLElement>("[data-burndown-plot]")?.getBoundingClientRect();
+  return {
+    windows: chart?.querySelectorAll("[data-burndown-window]").length ?? 0,
+    noData: [...(chart?.querySelectorAll("[data-burndown-nodata]") ?? [])].map((node) => node.getAttribute("data-reason")),
+    hits: [...(chart?.querySelectorAll("[data-burndown-hit]") ?? [])].map((node) => node.getAttribute("data-source")),
+    keys: legendItems.map((item) => item.kind),
+    legendOverlaps,
+    hitContrast: hitFill ? ratio(parse(getComputedStyle(hitFill).fill), card) : null,
+    /* The hatch at the opacity it is drawn with. */
+    hatchContrast: hatchLine && card ? (() => {
+      const ink = parse(getComputedStyle(hatchLine).stroke);
+      const alpha = Number(getComputedStyle(hatchLine).opacity);
+      const mix = (a: number, b: number) => a * alpha + b * (1 - alpha);
+      return ink ? ratio({ r: mix(ink.r, card.r), g: mix(ink.g, card.g), b: mix(ink.b, card.b) }, card) : null;
+    })() : null,
+    note: dialog?.querySelector("[data-burndown-grid-note]")?.textContent ?? null,
+    plot: plot ? { x: plot.x, y: plot.y, w: plot.width, h: plot.height } : null,
+    column: column ? { x: column.x, w: column.width } : null,
+    dialog: (() => { const b = dialog?.getBoundingClientRect(); return b ? { x: b.x, y: b.y, w: b.width, h: b.height } : null; })(),
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    popover: popoverReport,
+  };
 }
 
 /** Contrast of a text range against the first opaque background above it, and
@@ -6201,7 +6235,7 @@ function readLimitsChart() {
     const f = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
     return 0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b);
   };
-  const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label*="burndown" i], [role="dialog"][aria-label*="графік" i]');
+  const dialog = document.querySelector<HTMLElement>('[data-burndown-dialog][aria-label*="burndown" i], [data-burndown-dialog][aria-label*="графік" i]');
   const readout = dialog?.querySelector<HTMLElement>("[data-burndown-readout]") ?? null;
   const chart = dialog?.querySelector('svg[role="img"]') ?? null;
   let contrast: number | null = null;
@@ -6222,7 +6256,6 @@ function readLimitsChart() {
     for (const r of range.getClientRects()) rects.push({ x: Math.round(r.x), y: Math.round(r.y), w: Math.round(r.width), h: Math.round(r.height) });
   }
   const box = dialog?.getBoundingClientRect();
-  const trigger = (id: string | null) => id ? document.querySelector<HTMLElement>(`[data-footer-chart="${id}"]`)?.getBoundingClientRect().height ?? null : null;
   return {
     viewport: { w: window.innerWidth, h: window.innerHeight },
     pageOverflowX: document.documentElement.scrollWidth - window.innerWidth,
@@ -6241,8 +6274,72 @@ function readLimitsChart() {
     readoutCovered: rects.some((r) => { const hit = document.elementFromPoint(r.x + r.w / 2, r.y + r.h / 2); return !hit || !dialog?.contains(hit); }),
     text: dialog?.textContent ?? "",
     contrast,
-    triggerHeight: trigger(document.activeElement?.getAttribute("data-footer-chart") ?? null),
   };
+}
+
+/** The 5-hour grid of one grid account: its marks and legend, the popover over the
+    hit window (status first, inside the dialog, uncovered, clear of the readout, 4.5:1), the arrow
+    keys and the Escape order. Frames `limits-chart-{tag}.png` (taken by the caller) and `…-hover.png`. */
+async function checkLimitsGrid(page: Page, tag: string, accountId: string, lang: "en" | "uk", grid: ReturnType<typeof readLimitsGrid>,
+  must: (ok: boolean, message: string) => void): Promise<Record<string, unknown>> {
+  /* What the report keeps under the account's tag: each measured hover beside its frame. */
+  const evidence: Record<string, unknown> = {};
+  if (!isLimitsGridAccount(accountId)) return evidence;
+  const expected = LIMITS_GRID_EXPECT[accountId];
+  must(grid.windows === expected.windows, `${tag}: ${grid.windows} window marks, expected ${expected.windows}`);
+  must(JSON.stringify(grid.noData) === JSON.stringify(expected.noData), `${tag}: no-data spans ${JSON.stringify(grid.noData)}, expected ${JSON.stringify(expected.noData)}`);
+  must(JSON.stringify(grid.hits) === JSON.stringify(expected.hitSources), `${tag}: hit marks ${JSON.stringify(grid.hits)}, expected ${JSON.stringify(expected.hitSources)}`);
+  must(["window", "nodata", "hit"].every((kind) => grid.keys.includes(kind)), `${tag}: the legend keys ${JSON.stringify(grid.keys)}`);
+  must(grid.legendOverlaps.length === 0, `${tag}: legend items overlap: ${grid.legendOverlaps.join(", ")}`);
+  must(grid.hitContrast !== null && grid.hitContrast >= 3, `${tag}: the hit mark contrast ${grid.hitContrast}`);
+  must(grid.hatchContrast !== null && grid.hatchContrast >= 3, `${tag}: the hatch stroke contrast ${grid.hatchContrast}`);
+  must(grid.plot !== null && grid.plot.h >= 44, `${tag}: the plot is ${grid.plot?.h ?? "missing"} px high`);
+  /* Hover the centre of the hit window's column. */
+  const mark = page.locator('[data-burndown-dialog] svg[role="img"] [data-burndown-window]').nth(expected.hitWindow.index);
+  const box = await mark.boundingBox();
+  if (!box || !grid.plot) { must(false, `${tag}: the hit window has no box`); return evidence; }
+  await page.mouse.move(box.x + box.width / 2, grid.plot.y + grid.plot.h / 2);
+  await page.waitForSelector("[data-burndown-window-popover]", { timeout: 3_000 }).catch(() => {});
+  await page.waitForTimeout(120);
+  const hover = await page.evaluate(readLimitsGrid);
+  evidence.hover = { frame: `limits-chart-${tag}-hover.png`, ...hover };
+  const pop = hover.popover as { state: string; lines: string[]; rects: { x: number; y: number; w: number; h: number }[]; covered: boolean; overReadout: boolean; contrast: (number | null)[] } | null;
+  if (!pop) { must(false, `${tag}: hovering the hit window opened no popover`); return evidence; }
+  const stem = (key: Parameters<typeof translate>[1], params: Record<string, string>) =>
+    translate(lang, key, params).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
+  must(pop.state === "hit", `${tag}: the hovered popover is «${pop.state}»`);
+  must(pop.lines[0]!.includes(stem("burndown.grid.hit", { at: "\u0001" })), `${tag}: line 1 «${pop.lines[0]}» lacks the hit stem`);
+  must(pop.lines.includes(translate(lang, "burndown.grid.sourceProvider")) === expected.sources.includes("provider-event"), `${tag}: ${JSON.stringify(pop.lines)} does not match the sources ${JSON.stringify(expected.sources)}`);
+  if (expected.earlyEnd) must(pop.lines.includes(translate(lang, "burndown.grid.endedEarly")), `${tag}: ${JSON.stringify(pop.lines)} does not say the window ended early`);
+  must(pop.lines.length <= 4, `${tag}: the popover has ${pop.lines.length} lines`);
+  if (hover.dialog) {
+    const d = hover.dialog;
+    for (const r of pop.rects) {
+      must(r.x >= 0 && r.y >= 0 && r.x + r.w <= hover.viewport.w && r.y + r.h <= hover.viewport.h, `${tag}: a popover line at ${JSON.stringify(r)} leaves the viewport`);
+      must(r.x >= d.x - 1 && r.x + r.w <= d.x + d.w + 1 && r.y >= d.y - 1 && r.y + r.h <= d.y + d.h + 1, `${tag}: a popover line at ${JSON.stringify(r)} leaves the dialog`);
+    }
+  }
+  must(!pop.covered, `${tag}: something covers the popover`);
+  must(!pop.overReadout, `${tag}: the popover overlaps the readout`);
+  must(pop.contrast.every((c) => c !== null && c >= 4.5), `${tag}: popover line contrast ${JSON.stringify(pop.contrast)}`);
+  await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-hover.png`) });
+  /* Keys: focus selects the running window, ArrowLeft moves to the stretch before it, Escape closes only the popover. */
+  await page.mouse.move(1, 1);
+  await page.waitForSelector("[data-burndown-window-popover]", { state: "detached", timeout: 2_000 }).catch(() => must(false, `${tag}: leaving the plot did not close the popover`));
+  await page.focus("[data-burndown-dialog] [data-burndown-plot]");
+  await page.waitForTimeout(80);
+  const focused = await page.evaluate(readLimitsGrid);
+  must((focused.popover as { state?: string } | null)?.state === "running", `${tag}: focus selects «${(focused.popover as { state?: string } | null)?.state}», not the running window`);
+  await page.keyboard.press("ArrowLeft");
+  await page.waitForTimeout(80);
+  const moved = await page.evaluate(readLimitsGrid);
+  must(moved.popover !== null && moved.column !== null && focused.column !== null && moved.column.x < focused.column.x, `${tag}: ArrowLeft did not move the selection left (${JSON.stringify(focused.column)} → ${JSON.stringify(moved.column)})`);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(80);
+  const escaped = await page.evaluate(readLimitsGrid);
+  must(escaped.popover === null && escaped.dialog !== null, `${tag}: the first Escape left popover=${escaped.popover !== null} dialog=${escaped.dialog !== null}`);
+  evidence.keys = { focused: focused.popover, moved: moved.popover, movedColumn: moved.column, escaped: escaped.popover === null };
+  return evidence;
 }
 
 async function limitsChartMain(): Promise<void> {
@@ -6287,16 +6384,18 @@ async function limitsChartMain(): Promise<void> {
       });
       const page = await context.newPage();
       await page.goto(`${baseUrl}/`);
-      await page.waitForSelector('[data-footer-chart="claude-a"]', { timeout: 30_000 }).catch(() => {});
+      await page.waitForSelector('[data-account-open="claude-a"]', { timeout: 30_000 }).catch(() => {});
       const targets = LIMITS_CHART_ACCOUNTS.map((account) => account.id);
       for (const id of targets) {
         const account = LIMITS_CHART_ACCOUNTS.find((item) => item.id === id)!;
         const tag = `${shot.width}-${shot.lang}-${shot.colorScheme}-${account.state}`;
-        const trigger = page.locator(`[data-footer-chart="${id}"]`);
-        if (!(await trigger.count())) { must(false, `${tag}: no chart button for ${account.label}`); continue; }
-        await trigger.scrollIntoViewIfNeeded();
-        await trigger.click();
-        await page.waitForSelector('[role="dialog"] svg[role="img"]', { timeout: 10_000 }).catch(() => {});
+        const windowed = isLimitsGridAccount(id);
+        /* The value of the account's line opens its chart. */
+        const line = page.locator(`[data-account-chart-open="${id}"]`);
+        if (!(await line.count())) { must(false, `${tag}: no line for ${account.label}`); continue; }
+        await line.scrollIntoViewIfNeeded();
+        await line.click();
+        await page.waitForSelector('[data-burndown-dialog] svg[role="img"]', { timeout: 10_000 }).catch(() => {});
         await page.waitForTimeout(250);
         const open = await page.evaluate(readLimitsChart);
         must(open.hasChart, `${tag}: no chart drawn`);
@@ -6305,19 +6404,21 @@ async function limitsChartMain(): Promise<void> {
         must(!/No history yet|Історії ще немає/.test(open.text), `${tag}: the dialog says there is no history`);
         must(Boolean(open.readout), `${tag}: no readout`);
         /* The legend keys only the lines the chart draws: the remaining key needs a solid reading, the even-pace key a known window. */
-        must(account.known > 0 ? open.keys.actual !== null && open.keys.actual.dash === null : open.keys.actual === null, `${tag}: the remaining key reads ${JSON.stringify(open.keys.actual)} with ${account.known} solid runs`);
-        must(account.state === "none" ? open.keys.ideal === null : open.keys.ideal?.dash === "4 3", `${tag}: the even-pace key reads ${JSON.stringify(open.keys.ideal)}, not the chart's 4 3 dash`);
-        /* A dashed level is a line inside the plot: clear of the frame's top and bottom edge, never drawn on it. */
+        /* With windows on the chart the sentence below names the curve, and the hatch the dashes over it. */
+        if (windowed) must(open.keys.actual === null && open.keys.estimated === null, `${tag}: the legend keys the curve beside its windows: ${JSON.stringify(open.keys)}`);
+        else must(account.known > 0 ? open.keys.actual !== null && open.keys.actual.dash === null : open.keys.actual === null, `${tag}: the remaining key reads ${JSON.stringify(open.keys.actual)} with ${account.known} solid runs`);
+        must(account.state === "none" ? open.keys.ideal === null : open.keys.ideal !== null && open.keys.ideal.dash === null, `${tag}: the even-pace key reads ${JSON.stringify(open.keys.ideal)}, not the chart's solid hairline`);
+        /* 100% is the plot's top edge and 0% its bottom edge: a dashed span may touch either, and is whole there. */
         const levelGap = await page.evaluate(() => {
-          const frame = document.querySelector('[role="dialog"] svg[role="img"] rect')?.getBoundingClientRect();
-          const lines = [...document.querySelectorAll('[role="dialog"] svg[role="img"] [data-burndown-estimated]')].map((node) => node.getBoundingClientRect());
-          return frame && lines.length ? { top: Math.min(...lines.map((r) => r.top - frame.top)), bottom: Math.min(...lines.map((r) => frame.bottom - r.bottom)) } : null;
+          const plot = document.querySelector('[data-burndown-dialog] svg[role="img"]')?.getBoundingClientRect();
+          const lines = [...document.querySelectorAll<SVGPathElement>('[data-burndown-dialog] svg[role="img"] [data-burndown-estimated]')].map((node) => ({ box: node.getBBox(), half: Number.parseFloat(getComputedStyle(node).strokeWidth) / 2 }));
+          return plot && lines.length ? { top: Math.min(...lines.map(({ box, half }) => box.y - half)), bottom: Math.min(...lines.map(({ box, half }) => plot.height - box.y - box.height - half)) } : null;
         });
-        if (account.estimated > 0) must(levelGap !== null && levelGap.top >= 4 && levelGap.bottom >= 4, `${tag}: a dashed span sits on the plot frame ${JSON.stringify(levelGap)}`);
+        if (account.estimated > 0) must(levelGap !== null && levelGap.top >= -0.01 && levelGap.bottom >= -0.01, `${tag}: a dashed span is cut by the plot's edge ${JSON.stringify(levelGap)}`);
         /* The no-reading note keeps «100%» on the line of the word before it. */
         if (account.state === "none") {
           const glued = await page.evaluate(() => {
-            const readout = document.querySelector('[role="dialog"] [data-burndown-readout]');
+            const readout = document.querySelector('[data-burndown-dialog] [data-burndown-readout]');
             const walker = document.createTreeWalker(readout!, NodeFilter.SHOW_TEXT);
             for (let node = walker.nextNode(); node; node = walker.nextNode()) {
               const text = node.textContent ?? "";
@@ -6332,7 +6433,7 @@ async function limitsChartMain(): Promise<void> {
           });
           must(glued, `${tag}: «100%» wraps onto a line of its own`);
         }
-        must(account.estimated === 0 ? open.keys.estimated === null : open.keys.estimated?.dash === "2 3" && open.keys.estimated.width >= 12, `${tag}: the estimated key reads ${JSON.stringify(open.keys.estimated)} with ${account.estimated} dashed spans`);
+        if (!windowed) must(account.estimated === 0 ? open.keys.estimated === null : open.keys.estimated?.dash === "2 3" && open.keys.estimated.width >= 12, `${tag}: the estimated key reads ${JSON.stringify(open.keys.estimated)} with ${account.estimated} dashed spans`);
         must(!open.readoutCovered, `${tag}: another element covers the readout`);
         must(open.contrast !== null && open.contrast >= 4.5, `${tag}: readout contrast ${open.contrast}`);
         must(open.pageOverflowX <= 0, `${tag}: the page overflows sideways by ${open.pageOverflowX}px`);
@@ -6345,22 +6446,38 @@ async function limitsChartMain(): Promise<void> {
         const stem = translate(shot.lang, key, { pct: "\u0001", at: "\u0001" }).split("\u0001").map((part) => part.trim()).sort((x, y) => y.length - x.length)[0]!;
         must(Boolean(open.readout?.includes(stem)), `${tag}: the readout «${open.readout}» lacks «${stem}»`);
         await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}.png`) });
+        /* The grid is read on the weekly tab, where its note lives, before any tab switch below. */
+        const grid = await page.evaluate(readLimitsGrid);
+        let gridEvidence: Record<string, unknown> = {};
+        if (!windowed) {
+          must(grid.plot === null && grid.windows === 0, `${tag}: a grid is drawn for an account without one`);
+          if (account.state === "no-5h") must(grid.note === translate(shot.lang, "burndown.grid.unreported"), `${tag}: the no-window note reads «${grid.note}»`);
+        } else {
+          gridEvidence = await checkLimitsGrid(page, tag, account.id, shot.lang, grid, must);
+        }
         /* The tab a state names: the fresh 5h window draws, a plan with no 5h window says so. */
         if (account.state === "fresh-5h" || account.state === "no-5h") {
-          await page.locator('[role="dialog"] [role="tab"]').nth(1).click();
+          await page.locator('[data-burndown-dialog] [role="tab"]').nth(1).click();
           await page.waitForTimeout(150);
           const session = await page.evaluate(readLimitsChart);
           if (account.state === "fresh-5h") must(session.known === 1 && session.estimated === 0, `${tag}: the 5h tab draws ${session.known} solid and ${session.estimated} dashed spans`);
           else must(!session.hasChart && /5h|5 год/.test(session.text), `${tag}: the 5h tab does not name the missing window`);
+          /* The session tab draws no grid and carries no weekly note. */
+          const sessionGrid = await page.evaluate(readLimitsGrid);
+          must(sessionGrid.plot === null && sessionGrid.windows === 0 && sessionGrid.note === null, `${tag}: the 5h tab draws a grid or the weekly note (${JSON.stringify({ plot: sessionGrid.plot, windows: sessionGrid.windows, note: sessionGrid.note })})`);
           await page.screenshot({ path: path.join(OUT_DIR, `limits-chart-${tag}-5h.png`) });
         }
-        report[tag] = open;
+        report[tag] = { ...open, grid, ...gridEvidence };
         await page.keyboard.press("Escape");
-        await page.waitForSelector('[role="dialog"] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
+        await page.waitForSelector('[data-burndown-dialog] svg[role="img"]', { state: "detached", timeout: 5_000 }).catch(() => {});
+        await page.keyboard.press("Escape");
+        await page.waitForSelector("[data-engine-panel]", { state: "detached", timeout: 5_000 }).catch(() => {});
       }
       await context.close();
     }
-    must(historyRequests.length > 0 && historyRequests.every((request) => /^\/api\/limits\/history\?engine=(claude|codex)&account=[a-z-]+$/.test(request)), `history requests: ${JSON.stringify([...new Set(historyRequests)])}`);
+    /* Each chart reads its own account's history. The accounts panel it opens from reads the stored series for its sparklines. */
+    must(LIMITS_CHART_ACCOUNTS.every(({ engine, id }) => historyRequests.includes(`/api/limits/history?engine=${engine}&account=${id}`))
+      && historyRequests.every((request) => /^\/api\/limits\/history\?engine=(claude|codex)&account=[a-z-]+(&backfill=stored)?$/.test(request)), `history requests: ${JSON.stringify([...new Set(historyRequests)])}`);
     report.historyRequests = [...new Set(historyRequests)];
   } finally {
     if (browser) await browser.close().catch(() => {});
@@ -7786,7 +7903,9 @@ async function selfUpdateAutoMain(): Promise<void> {
         await openDialog();
         checkKept(`${tag}-reloaded`, await measure());
         await shot(page, `${tag}-reloaded`);
-        /* The standing Needs-you control carries the same decision; neither choice is submitted. */
+        /* «Needs you» lists the decision as a row of its own (the Legatus column on the desktop, its
+           sheet on the phone; docs/design/legatus/build-plan.md, slice 4), and the row opens the same
+           decision in the update dialog. Neither choice is submitted. */
         current = snapshot;
         if (width === 390) {
           // A hash change alone keeps the page, and with it the open dialog.
@@ -7797,22 +7916,20 @@ async function selfUpdateAutoMain(): Promise<void> {
           await page.goto(`${baseUrl}/`);
           await page.locator("[data-attention-island] > button").first().click();
         }
-        const fold = page.locator('[data-needs-you-fold="Delegatus"]');
-        if (await fold.count() && await fold.getAttribute("aria-expanded") === "false") await fold.click();
-        const choice = page.locator('[data-auto-drain-decision="drain-example"]').first();
-        await choice.waitFor({ state: "visible", timeout: 30_000 });
-        await choice.scrollIntoViewIfNeeded();
-        const choices = await choice.evaluate((element) => {
+        const waitRow = page.locator('[data-legatus-wait="update"]').first();
+        await waitRow.waitFor({ state: "visible", timeout: 30_000 });
+        await waitRow.scrollIntoViewIfNeeded();
+        const row = await waitRow.evaluate((element) => {
           const box = element.getBoundingClientRect();
-          const rows = [...element.querySelectorAll("li")].map((row) => row.textContent ?? "");
-          return { overflow: element.scrollWidth - element.clientWidth, left: box.left, right: box.right, rows, text: element.textContent ?? "",
-            choices: [...element.querySelectorAll("button")].map((button) => button.getBoundingClientRect().height) };
+          return { overflow: element.scrollWidth - element.clientWidth, left: box.left, right: box.right, height: box.height, text: element.textContent ?? "" };
         });
-        report.frames[`${tag}-needs-you`] = choices;
-        if (choices.overflow > 1 || opaque.test(choices.text) || choices.rows.length !== 5 || new Set(choices.rows).size !== 5
-          || choices.choices.length !== 2 || choices.choices.some((size) => size < 44)) report.failures.push(`${tag}: Needs-you decision is unreadable`);
-        if (width === 390 && (choices.left < 12 || choices.right > 378)) report.failures.push(`${tag}: Needs-you decision runs to the screen edge`);
+        report.frames[`${tag}-needs-you`] = row;
+        if (row.overflow > 1 || opaque.test(row.text) || row.height < 44) report.failures.push(`${tag}: the Needs-you row of the decision is unreadable`);
+        if (width === 390 && (row.left < 12 || row.right > 378)) report.failures.push(`${tag}: the Needs-you row of the decision runs to the screen edge`);
         await shot(page, `${tag}-needs-you`);
+        await waitRow.click();
+        await page.waitForSelector('[data-self-update-dialog] [data-auto-drain-decision="drain-example"]', { timeout: 30_000 });
+        await shot(page, `${tag}-needs-you-opened`);
       }
       await context.close();
     }
@@ -8907,7 +9024,7 @@ const TOKEN_SIZES: ReadonlyArray<{ width: number; height: number; phone: boolean
   { width: 1024, height: 768, phone: false },
   { width: 390, height: 844, phone: true },
 ];
-const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "empty-range", "loading", "error", "time-range", "nothing"] as const;
+const TOKEN_STATES = ["7d", "range-open", "range-applied", "project", "by-member", "by-account", "by-kind", "coverage", "drawer", "codex-outside", "codex-outside-uncertain", "empty-range", "loading", "error", "time-range", "nothing"] as const;
 type TokenState = typeof TOKEN_STATES[number];
 
 function readTokenFrame() {
@@ -8925,7 +9042,8 @@ function readTokenFrame() {
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
     const text = (node.textContent ?? "").trim();
     const parent = node.parentElement;
-    if (!text || !parent || parent.closest("svg, [aria-hidden=true], .sr-only, title, script, style") || !visible(parent)) continue;
+    /* A closed fold keeps its boxes for layout and draws none of them. */
+    if (!text || !parent || parent.closest("svg, [aria-hidden=true], .sr-only, title, script, style, details:not([open]) > :not(summary)") || !visible(parent)) continue;
     const range = document.createRange();
     range.selectNodeContents(node);
     const rects = Array.from(range.getClientRects()).filter((r) => r.width > 0);
@@ -9052,6 +9170,9 @@ function readTokenFrame() {
     rowCosts: Array.from(document.querySelectorAll<HTMLElement>("[data-token-row-cost]")).map((el) => el.textContent ?? ""),
     rowCostByKey: Object.fromEntries(Array.from(document.querySelectorAll<HTMLElement>("[data-token-row]")).map((el) => [el.dataset.tokenRow ?? "", el.querySelector("[data-token-row-cost]")?.textContent ?? null])),
     uncounted: document.querySelector("[data-token-uncounted]")?.textContent ?? null,
+    outside: document.querySelector('[data-token-card="outside"]')?.textContent ?? null,
+    outsideDays: Array.from(document.querySelectorAll<HTMLElement>("[data-token-outside-day]")).filter(visible).map((el) => el.dataset.tokenOutsideDay ?? ""),
+    cloudLine: document.querySelector("[data-token-cloud]")?.textContent ?? null,
     cardText: document.querySelector('[data-token-card="main"]')?.textContent ?? "",
     by: document.querySelector("[data-token-by] [aria-selected=true]")?.getAttribute("data-activity-option") ?? null,
     chips: Array.from(document.querySelectorAll("[data-activity-scope-chip]")).map((chip) => chip.textContent ?? ""),
@@ -9083,9 +9204,10 @@ async function activityTokensMain(): Promise<void> {
   /* The Viewer control URL on a closed port: nothing this run starts can reach a live Viewer. */
   SERVER_EXTRA_ENV.LLV_VIEWER_CONTROL_URL = "http://127.0.0.1:9";
   process.env.LLV_STATE_DIR = STATE_DIR;
-  const { seedTokenEvidence, markTokenBackfill, evidenceRange, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
+  const { seedTokenEvidence, markTokenBackfill, evidenceCodexTotals, evidenceRange, evidenceUncertainReadings, evidenceUncountedRange, EVIDENCE_TZ } = await import("../src/lib/activity/tokenEvidence.fixture");
   const { zonedDays } = await import("../src/lib/activity/method");
   const { exportLines, ledgerRowKey } = await import("../src/lib/activity/humanInput");
+  const { PRICE_TABLE_DATE } = await import("../src/lib/activity/tokenPrices");
   const activityDir = path.join(STATE_DIR, "activity");
   fs.mkdirSync(activityDir, { recursive: true, mode: 0o700 });
   fs.writeFileSync(path.join(activityDir, "settings.json"), JSON.stringify({ v: 1, tz: EVIDENCE_TZ, billable: [] }));
@@ -9094,6 +9216,31 @@ async function activityTokensMain(): Promise<void> {
   const seeded = seedTokenEvidence(store, now);
   const free = evidenceRange(now);
   const uncounted = evidenceUncountedRange(now);
+  /* A fake `codex` answers the signed-in account's totals (evidenceCodexTotals); one more
+     account is signed out, so it reads as not counted. */
+  process.env.LLV_CODEX_HOME = path.join(HOME, ".codex");
+  const { localCodexDays, utcDate } = await import("../src/lib/activity/codexOutside");
+  const { ActivityStore } = await import("../src/lib/activity/store");
+  const reader = ActivityStore.openReadOnly(store)!;
+  const counted = localCodexDays(reader.db, { from: utcDate(now - 29 * 86_400_000), to: utcDate(now) }).get("codex:default")!;
+  reader.close();
+  const buckets = evidenceCodexTotals(now, counted);
+  const fakeCodex = path.join(BASE, "codex-usage");
+  fs.writeFileSync(fakeCodex, `#!${CAPTURE_BUN}
+if (process.argv.includes("--version")) { console.log("codex-cli 0.178.0"); process.exit(0); }
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const message = JSON.parse(line);
+  if (message.id === undefined) return;
+  const answer = message.method === "initialize" ? { result: {} }
+    : message.method === "account/usage/read" ? { result: { summary: {}, dailyUsageBuckets: ${JSON.stringify(buckets)} } }
+    : { error: { code: -32601, message: "not answered by this fixture" } };
+  process.stdout.write(JSON.stringify({ id: message.id, ...answer }) + "\\n");
+}).on("close", () => process.exit(0));
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(HOME, ".codex/auth.json"), "{}", { mode: 0o600 });
+  const { createManagedCodexAccount } = await import("../src/lib/accounts/codex");
+  createManagedCodexAccount("Spare");
+  Object.assign(SERVER_EXTRA_ENV, { LLV_CODEX_BINARY: fakeCodex, LLV_ACCOUNT_QUOTA_DISABLED: "0" });
   /* Your input and agent runs for the Time tab over the free range and the year: a request ledger and one invented
      Claude conversation per workday over the last 200 days, the workstation's export covering all of them. */
   const history = zonedDays(now, 200, EVIDENCE_TZ);
@@ -9155,6 +9302,8 @@ async function activityTokensMain(): Promise<void> {
     "by-kind": "view=tokens&range=7d&stack=kind&list=model",
     coverage: "view=tokens&range=7d&stack=model&list=model",
     drawer: "view=tokens&range=7d&stack=model&list=model",
+    "codex-outside": "view=tokens&range=30d&stack=model&list=model",
+    "codex-outside-uncertain": "view=tokens&range=7d&stack=model&list=model",
     "by-account": "view=tokens&range=30d&stack=account&list=account",
     "empty-range": `view=tokens&from=${uncounted.from}&to=${uncounted.to}&stack=model&list=model`,
     loading: "view=tokens&range=7d&stack=model&list=model",
@@ -9177,10 +9326,15 @@ async function activityTokensMain(): Promise<void> {
     }
     const owner = mintSession(team, TEAM_MEMBERS[0]!.id, "claim", { surface: "desktop", browser: "chrome" }, now).value;
     const headers = { cookie: `llv_member=${owner}` };
-    const tokens = async (query: string) => (await (await fetch(`${baseUrl}/api/activity/tokens?${query}`, { headers })).json()) as { coverage: { countedFrom: number | null; complete: boolean }; member: { canChoose: boolean; members: unknown[] }; totals: Record<string, number> };
+    const tokens = async (query: string) => (await (await fetch(`${baseUrl}/api/activity/tokens?${query}`, { headers })).json()) as { coverage: { countedFrom: number | null; complete: boolean }; member: { canChoose: boolean; members: unknown[] }; totals: Record<string, number>; codexOutside: unknown };
     const first = await tokens("range=7d");
     must(first.coverage.countedFrom !== null && first.member.canChoose && first.member.members.length === 3, `the seeded store reads ${JSON.stringify({ coverage: first.coverage, member: first.member })}`);
     report.api = { totals7d: first.totals };
+    /* The read runs behind the answer and needs the host read once: every frame after this carries the estimate. */
+    let estimate: unknown = null;
+    for (const deadline = Date.now() + 420_000; !estimate && Date.now() < deadline; await Bun.sleep(2_000)) estimate = (await tokens("range=30d")).codexOutside;
+    must(estimate !== null, "the report offers no Codex estimate");
+    report.codexOutside = estimate;
 
     /* The Time tab's read over 366 days, five times, as the page asks it. */
     const { todayIn } = await import("../src/components/activity/pageParams");
@@ -9229,6 +9383,15 @@ async function activityTokensMain(): Promise<void> {
       /* Loading holds the tokens request open; the error answers it with a 500. */
       if (state === "loading") await page.route("**/api/activity/tokens**", () => new Promise(() => undefined));
       if (state === "error") await page.route("**/api/activity/tokens**", (route) => route.fulfill({ status: 500, contentType: "application/json", body: "{\"error\":\"fixture\"}" }));
+      if (state === "codex-outside-uncertain") {
+        const { activityTokensResponse } = await import("../src/lib/activity/tokenReport");
+        await page.route("**/api/activity/tokens**", async (route) => {
+          const query = new URL(route.request().url()).searchParams;
+          const body = await activityTokensResponse(query, { mode: "team", memberId: TEAM_MEMBERS[0]!.id, canChoose: true },
+            { now: () => now, file: () => store, projectNames: async () => new Map(), codexUsage: () => evidenceUncertainReadings(now, counted) });
+          await route.fulfill({ contentType: "application/json", body: JSON.stringify(body) });
+        });
+      }
       await page.goto(`${baseUrl}/activity?${queries[state]}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
       await page.waitForSelector(state === "time-range" ? "[data-activity-layout], [data-activity-days]" : state === "nothing" ? "[data-token-none]" : state === "empty-range" ? "[data-token-uncounted]" : state === "loading" ? "[data-activity-skeleton]" : state === "error" ? "[role=alert]" : "[data-token-hero]", { timeout: 120_000 });
       if (state === "time-range") await page.waitForSelector("[data-activity-loaded]", { timeout: 120_000 });
@@ -9248,6 +9411,10 @@ async function activityTokensMain(): Promise<void> {
       if (state === "drawer") {
         await page.click("[data-activity-how]");
         await page.waitForSelector("[data-token-drawer-lines]", { timeout: 10_000 });
+      }
+      if (state === "codex-outside") {
+        await page.click('[data-token-card="outside"] summary', { timeout: 60_000 });
+        await page.waitForTimeout(200);
       }
       const firstReading = await page.evaluate(readTokenFrame);
       /* Every frame is full-page: the popovers, the drawer and the tooltips are fixed or anchored, and no text is left under the window's edge. */
@@ -9336,7 +9503,23 @@ async function activityTokensMain(): Promise<void> {
         must(reading.coverage === "lower" && (reading.hero ?? "").startsWith("≥"), `${name}: coverage ${reading.coverage}, figure ${reading.hero}`);
         must(reading.tooltip !== null && reading.tooltip.inside && /2[,.]1/.test(reading.tooltipText ?? ""), `${name}: the coverage popover ${JSON.stringify(reading.tooltip)} reads ${reading.tooltipText}`);
       }
-      if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes("2026-10-18"), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
+      if (state === "codex-outside") {
+        const label = lang === "uk" ? "Codex поза цією машиною (оцінка)" : "Codex outside this machine (estimate)";
+        must((reading.outside ?? "").includes(label) && (reading.outside ?? "").includes("Codex · Spare"), `${name}: the estimate reads ${reading.outside}`);
+        must(reading.outsideDays.length > 7 && reading.outsideDays[0] === new Date(now).toISOString().slice(0, 10), `${name}: with the fold open, days ${JSON.stringify(reading.outsideDays)}`);
+        must(!reading.outsideDays.includes(new Date(now - 86_400_000).toISOString().slice(0, 10)) && !reading.outsideDays.includes(new Date(now - 3 * 86_400_000).toISOString().slice(0, 10)), `${name}: a day inside the threshold or below the count is shown`);
+        must(/Codex Cloud/.test(reading.cloudLine ?? "") && !/not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: the cloud line reads ${reading.cloudLine}`);
+      }
+      if (state === "codex-outside") must((reading.outside ?? "").includes(lang === "uk" ? "1 день без підсумку акаунта" : "1 day has no account total"), `${name}: the day the provider did not send is not named: ${reading.outside}`);
+      if (state === "codex-outside-uncertain") {
+        const said = reading.outside ?? "";
+        const yesterday = new Date(now - 86_400_000).toISOString().slice(0, 10);
+        must(JSON.stringify(reading.outsideDays) === JSON.stringify([yesterday]), `${name}: days ${JSON.stringify(reading.outsideDays)}`);
+        for (const text of lang === "uk" ? ["· ще не остаточно", "Жодного дня понад поріг", "Ще не остаточно (сьогодні)", "вхід не визначено"]
+          : ["· not final yet", "No day above the threshold", "Not final yet (today)", "could not be matched to a login"]) must(said.includes(text), `${name}: «${text}» is not in ${said}`);
+      }
+      if (state === "project") must(reading.outside === null && /not counted|не враховано/.test(reading.cloudLine ?? ""), `${name}: a project view offers ${reading.outside} under ${reading.cloudLine}`);
+      if (state === "drawer") must(reading.drawer !== null && reading.drawer.inside && (reading.drawerText ?? "").includes(PRICE_TABLE_DATE), `${name}: the drawer ${JSON.stringify(reading.drawer)}`);
       if (state === "time-range") {
         must(reading.timeChart || size.phone, `${name}: the Time tab draws no chart over the free range`);
         must(size.phone || !reading.cappedColumns.every((text) => text === "?"), `${name}: every column cap reads «?»: ${JSON.stringify(reading.cappedColumns)}`);
@@ -9437,7 +9620,231 @@ async function activityTokensMain(): Promise<void> {
   if (failures.length) process.exitCode = 1;
 }
 
+/* ------------------------------------------------------------------------- */
+/* BOARD_CAPTURE_CASE=wsl-picker: the create-project folder picker under WSL 2 */
+/* ------------------------------------------------------------------------- */
+
+/** The create-project folder picker (the rail's form on the desktop, the projects sheet on the phone)
+ * on the production build, twice: with every `/api/projects/directories` answer carrying the `wsl` part a
+ * Viewer inside WSL 2 adds (mount root `/mnt/`, two drives), the server's own `dirs` passed through; and
+ * with the server's answer untouched, which on this Linux machine is the off-WSL picker. Three states
+ * each — the list as it opens, `D:\projects\atlas` typed into the filter, and that root committed — at
+ * 1440, 900 and 390 px, en and uk, light and dark. Under WSL the open list must show the «Windows drives»
+ * group with both drives, the typed Windows path must be offered as `/mnt/d/projects/atlas`, and the drive
+ * line must be drawn whole inside the window, in the popup while typing and under the closed control once
+ * committed; off WSL there is no group, no line and no row for the Windows text. Every line is measured
+ * from its text ranges. WSL_PICKER_RENDER_DIR names the frame directory; WSL_PICKER_WIDTHS a subset of widths. */
+async function wslPickerMain(): Promise<void> {
+  seedHome();
+  const evidenceDir = process.env.WSL_PICKER_RENDER_DIR?.trim() || path.join(OUT_DIR, "wsl-picker");
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  const WSL = { mountRoot: "/mnt/", distro: "Ubuntu", drives: ["/mnt/c", "/mnt/d"] };
+  const TYPED = "D:\\projects\\atlas";
+  const port = await freePort();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const report: { commit: string; frames: Record<string, unknown>[]; failures: string[] } = { commit: captureCommit(), frames: [], failures: [] };
+  let server: ChildProcess | null = null;
+  let browser: Browser | null = null;
+  try {
+    server = startServer(port);
+    await waitForServer(baseUrl, server);
+    const guide = await fetch(`${baseUrl}/api/onboarding`, { method: "PUT", headers: { "content-type": "application/json", origin: baseUrl }, body: JSON.stringify({ completed: true, walk: "skipped" }) });
+    if (!guide.ok) throw new Error(`the setup guide could not be marked done: ${guide.status}`);
+    await waitForBoard(baseUrl, false);
+    browser = await chromium.launch({ executablePath: process.env.CHROME_BIN || undefined, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+    /* WSL_PICKER_WIDTHS runs a part of the matrix, e.g. `390`; the record names what it ran. */
+    const widths = (process.env.WSL_PICKER_WIDTHS?.split(",").map(Number).filter((value) => [1440, 900, 390].includes(value))) || [];
+    for (const mode of ["wsl", "native"] as const) for (const width of widths.length ? widths : [1440, 900, 390]) for (const lang of ["en", "uk"] as const) for (const colorScheme of ["light", "dark"] as const) {
+      const phone = width === 390;
+      const height = phone ? 844 : 900;
+      const context = await browser.newContext(phone
+        ? { viewport: { width, height }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, colorScheme, reducedMotion: "reduce" }
+        : { viewport: { width, height }, colorScheme, reducedMotion: "reduce" });
+      await context.addInitScript(seedInit);
+      await context.addInitScript((value: string) => localStorage.setItem("llv_lang", value), lang);
+      const page = await context.newPage();
+      const pageErrors: string[] = [];
+      page.on("pageerror", (error) => pageErrors.push(error.message));
+      await page.route("**/api/operator/settings*", (route) => route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, locale: { value: lang, source: "chosen" }, timeZone: null }) }));
+      await page.route("**/api/projects/directories*", async (route) => {
+        const answer = await route.fetch();
+        const body = await answer.json() as Record<string, unknown>;
+        if (mode === "native") return route.fulfill({ response: answer, json: body });
+        return route.fulfill({ response: answer, json: { ...body, wsl: WSL } });
+      });
+      const t = (name: Parameters<typeof translate>[1]) => translate(lang, name);
+      const base = `wsl-picker-${mode}-${width}-${lang}-${colorScheme}`;
+      try {
+        await page.goto(`${baseUrl}/?frame=${encodeURIComponent(base)}`, { waitUntil: "domcontentloaded", timeout: 120_000 });
+        await page.addStyleTag({ content: "[data-telemetry-notice] { display: none !important; }" });
+        if (phone) {
+          await page.locator('[data-mobile2-open="projects"]').click({ timeout: 60_000 });
+          await page.locator('[data-mobile2-sheet="projects"]').waitFor();
+          await page.locator("[data-mobile2-project-create]").click();
+          await page.locator("[data-mobile2-project-form]").getByRole("button", { name: t("rail.useExistingFolder"), exact: true }).click();
+        } else {
+          await page.locator(`button[aria-label="${t("rail.createProject")}"]`).first().click({ timeout: 60_000 });
+          await page.locator("[data-create-existing-toggle]").click();
+        }
+        const trigger = page.locator("[data-directory-trigger]");
+        await trigger.waitFor();
+        for (const state of ["open", "typed", "chosen"] as const) {
+          const tag = `${base}-${state}`;
+          if (state === "open") {
+            await trigger.click();
+            await page.locator('[data-directory-picker="open"]').waitFor();
+            if (mode === "wsl") await page.locator("[data-directory-drives]").waitFor({ timeout: 15_000 });
+            else await page.waitForTimeout(600);
+          } else if (state === "typed") {
+            await page.locator('[data-directory-picker="open"] input[role="combobox"]').fill(TYPED);
+            await page.waitForTimeout(500);
+          } else {
+            await page.locator('[data-directory-picker="open"] input[role="combobox"]').press("Enter");
+            await page.waitForTimeout(300);
+            /* Off WSL the Windows text is a filter word: Enter leaves the root empty, so the same path is
+               committed as Linux to show that a /mnt folder there gets no line. */
+            if (mode === "native") {
+              await trigger.click();
+              await page.locator('[data-directory-picker="open"] input[role="combobox"]').fill("/mnt/d/projects/atlas");
+              await page.locator('[data-directory-picker="open"] input[role="combobox"]').press("Enter");
+              await page.waitForTimeout(300);
+            }
+          }
+          /* The phone's sheet changes detent as the form grows; it is measured once it holds still. */
+          for (let wait = 0, last = ""; wait < 20; wait++) {
+            const now = await page.evaluate(() => JSON.stringify(document.querySelector("[data-mobile2-sheet]")?.getBoundingClientRect() ?? null));
+            if (now === last) break;
+            last = now;
+            await page.waitForTimeout(200);
+          }
+          /* The state's defining element is scrolled until it is whole: on the phone the form sits low in
+             the projects sheet, and the open popup reaches under the sheet's pinned System block. */
+          /* Only the form's own scroll container and the listbox move: `scrollIntoView` on a row nested in
+             the fixed sheet also scrolled the sheet itself and pushed the popup off the window. */
+          await page.evaluate(() => {
+            const picker = document.querySelector("[data-directory-picker]");
+            if (!picker) return;
+            const fit = (box: Element, target: Element) => {
+              const outer = box.getBoundingClientRect(), inner = target.getBoundingClientRect();
+              if (inner.bottom > outer.bottom) box.scrollTop += inner.bottom - outer.bottom + 4;
+              const moved = target.getBoundingClientRect();
+              if (moved.top < outer.top) box.scrollTop -= outer.top - moved.top + 4;
+            };
+            const list = picker.querySelector("[role='listbox']");
+            const group = picker.querySelector("[data-directory-drives]");
+            if (list && group) fit(list, group);
+            let scroller: HTMLElement | null = null;
+            /* The nearest scroller, overflowing or not: on the phone that is the sheet's body, and walking
+               past it to one that overflows scrolled the sheet's outer frame instead. */
+            for (let node = picker.parentElement; node && !scroller; node = node.parentElement) {
+              if (/(auto|scroll)/.test(getComputedStyle(node).overflowY)) scroller = node;
+            }
+            const subject = picker.querySelector(":scope > div.absolute") ?? picker.querySelector("[data-directory-wsl-hint]") ?? picker;
+            if (scroller) fit(scroller, subject);
+          });
+          await page.waitForTimeout(150);
+          const reading = await page.evaluate(() => {
+            const rects = (element: Element | null) => {
+              const out: DOMRect[] = [];
+              if (!element) return out;
+              const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange(); range.selectNodeContents(node);
+                out.push(...[...range.getClientRects()].filter((rect) => rect.width && rect.height));
+              }
+              return out;
+            };
+            /* A line is whole when every text rect sits inside the window and inside each clipping ancestor. */
+            const whole = (element: Element | null) => {
+              if (!element) return false;
+              const lines = rects(element);
+              if (!lines.length) return false;
+              const clips: DOMRect[] = [new DOMRect(0, 0, innerWidth, innerHeight)];
+              for (let node = element.parentElement; node; node = node.parentElement) {
+                const style = getComputedStyle(node);
+                if (/(hidden|auto|scroll|clip)/.test(style.overflowX + style.overflowY)) clips.push(node.getBoundingClientRect());
+              }
+              return lines.every((line) => clips.every((clip) => line.left >= clip.left - 0.5 && line.right <= clip.right + 0.5 && line.top >= clip.top - 0.5 && line.bottom <= clip.bottom + 0.5));
+            };
+            const picker = document.querySelector("[data-directory-picker]");
+            const popup = picker?.querySelector(":scope > div.absolute") ?? null;
+            const box = popup?.getBoundingClientRect() ?? null;
+            const hint = document.querySelector("[data-directory-wsl-hint]");
+            const group = document.querySelector("[data-directory-drives]");
+            const label = group ? document.getElementById(group.getAttribute("aria-labelledby") ?? "") : null;
+            /* Foreign text under the open popup would be drawn over. */
+            const covered = box ? [...document.querySelectorAll("form *")].filter((node) => !picker!.contains(node) && node.children.length === 0)
+              .flatMap((node) => rects(node)).filter((rect) => rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top).length : 0;
+            const hintRect = hint?.getBoundingClientRect() ?? null;
+            const hintOverlaps = hint ? [...document.querySelectorAll("form *, [data-directory-picker] *")]
+              .filter((node) => node !== hint && !hint.contains(node) && !node.contains(hint) && node.children.length === 0)
+              .flatMap((node) => rects(node)).filter((rect) => hintRect && rect.left < hintRect.right - 0.5 && rect.right > hintRect.left + 0.5 && rect.top < hintRect.bottom - 0.5 && rect.bottom > hintRect.top + 0.5).length : 0;
+            return {
+              open: picker?.getAttribute("data-directory-picker"),
+              value: document.querySelector("[data-directory-trigger]")?.getAttribute("data-directory-value") ?? "",
+              options: [...document.querySelectorAll("[data-directory-option]")].map((node) => node.getAttribute("data-directory-option")),
+              driveOptions: group ? [...group.querySelectorAll("[data-directory-option]")].map((node) => node.getAttribute("data-directory-option")) : [],
+              groupLabel: label?.textContent ?? null,
+              groupLabelWhole: whole(label),
+              hint: hint?.textContent ?? null,
+              hintWhole: whole(hint),
+              hintInPopup: Boolean(hint && popup?.contains(hint)),
+              hintOverlaps,
+              popupInView: box ? box.left >= 0 && box.top >= 0 && box.right <= innerWidth + 0.5 && box.bottom <= innerHeight + 0.5 : null,
+              covered,
+              overflowX: document.documentElement.scrollWidth - innerWidth,
+            };
+          });
+          const fail = (message: string) => report.failures.push(`${tag}: ${message}`);
+          const atlas = "/mnt/d/projects/atlas";
+          if (mode === "wsl") {
+            if (state === "open") {
+              if (reading.groupLabel !== t("dirPicker.windowsDrives")) fail(`group label «${reading.groupLabel}»`);
+              if (!reading.groupLabelWhole) fail("the group label is not whole on screen");
+              if (JSON.stringify(reading.driveOptions) !== JSON.stringify(WSL.drives)) fail(`drive rows ${JSON.stringify(reading.driveOptions)}`);
+              if (reading.hint) fail("a drive line with no drive chosen");
+            }
+            if (state === "typed") {
+              if (reading.options[0] !== atlas) fail(`the typed row is «${reading.options[0]}»`);
+              if (!reading.hintInPopup) fail("no drive line in the open popup");
+            }
+            if (state === "chosen") {
+              if (reading.value !== atlas) fail(`root committed as «${reading.value}»`);
+              if (reading.open !== "closed") fail("the picker stayed open");
+            }
+            if (state !== "open") {
+              if (reading.hint !== t("dirPicker.windowsDriveHint")) fail(`drive line «${reading.hint}»`);
+              if (!reading.hintWhole) fail("the drive line is cut by an edge");
+              if (reading.hintOverlaps) fail(`${reading.hintOverlaps} text lines under the drive line`);
+            }
+          } else {
+            if (reading.groupLabel !== null || reading.driveOptions.length) fail("a drive group off WSL");
+            if (reading.hint !== null) fail("a drive line off WSL");
+            if (state === "typed" && reading.options.length) fail(`rows for the Windows text: ${JSON.stringify(reading.options)}`);
+            if (state === "chosen" && reading.value !== atlas) fail(`root committed as «${reading.value}»`);
+          }
+          if (reading.popupInView === false) fail("the popup leaves the window");
+          if (reading.overflowX > 1) fail(`the page scrolls sideways by ${reading.overflowX}`);
+          if (pageErrors.length) fail(pageErrors.join("; "));
+          await page.screenshot({ path: path.join(evidenceDir, `${tag}.png`) });
+          report.frames.push({ tag, mode, width, lang, colorScheme, state, ...reading });
+          console.log(`wsl picker: ${tag}`);
+        }
+      } catch (error) {
+        report.failures.push(`${base}: ${String(error).split("\n")[0]}`);
+        await page.screenshot({ path: path.join(evidenceDir, `failed-${base}.png`) }).catch(() => {});
+      } finally { await context.close(); }
+    }
+  } finally { await browser?.close(); await stop(server); }
+  const scrub = (value: unknown) => JSON.parse(JSON.stringify(value).split(HOME).join("$HOME"));
+  fs.writeFileSync(path.join(evidenceDir, "readings.json"), JSON.stringify(scrub(report), null, 2) + "\n");
+  if (report.failures.length) throw new Error(report.failures.join("; "));
+  console.log(`wsl picker: ${report.frames.length} frames in ${evidenceDir}`);
+}
+
 if (process.env.BOARD_CAPTURE_CASE === "registry-history") await registryHistoryMain();
+else if (process.env.BOARD_CAPTURE_CASE === "wsl-picker") await wslPickerMain();
 else if (process.env.BOARD_CAPTURE_CASE === "hydration") await hydrationMain();
 else if (process.env.BOARD_CAPTURE_CASE === "twice-switched-link") await twiceSwitchedLinkMain();
 else if (process.env.BOARD_CAPTURE_CASE === "install-ping") await installPingMain();

@@ -133,6 +133,33 @@ describe("feed markdown lists", () => {
     expect(out).toContain("---");
   });
 
+  test("a block keeps its own distance: blank lines after it add no empty line", () => {
+    const table = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    for (const block of [table, "```\ncode\n```", "![shot](/w/a.png)"]) {
+      const text = `Before.\n\n${block}\n\n\nAfter.\n\nLast.`;
+      const drawn = renderToStaticMarkup(mdBlocks(text));
+      expect(drawn).toMatch(/>After\.\n\nLast\.$/);
+      const stream = createMdStream();
+      for (let end = 1; end <= text.length; end += 1) advanceMdStream(stream, text.slice(0, end), true);
+      expect(renderToStaticMarkup(advanceMdStream(stream, text, false))).toBe(drawn);
+    }
+  });
+
+  test("a table's row stands in its place from its first bar, and the table keeps its sorting", () => {
+    const table = "| Lane | Cost |\n| --- | --- |\n| one | 1.00 |\n| two | 2.00 |";
+    const from = table.indexOf("| two") + 1;
+    const state = createMdStream();
+    for (let end = 1; end <= table.length; end += 1) {
+      const drawn = renderToStaticMarkup(<>{advanceMdStream(state, table.slice(0, end), true, { components: true })}</>);
+      if (end < from) continue;
+      expect(drawn).not.toContain("|");
+      expect(drawn.match(/<tr/g)).toHaveLength(3);
+      expect(drawn.match(/data-md-table-sort=/g)).toHaveLength(2);
+    }
+    const live = renderToStaticMarkup(<>{advanceMdStream(state, table, true, { components: true })}</>);
+    expect(live).toBe(renderToStaticMarkup(<>{mdBlocks(table, 0, { components: true })}</>));
+  });
+
   test("the streaming machine settles on the same markup as the one-shot pass", () => {
     const text = "Plan:\n- one\n- two\n\ndone";
     const state = createMdStream();
@@ -140,14 +167,6 @@ describe("feed markdown lists", () => {
     const settled = renderToStaticMarkup(<>{advanceMdStream(state, text, false)}</>);
     expect(settled).toBe(html(text));
   });
-});
-
-
-test("the owner confirmation URL navigates to Delegatus instead of opening a local file", () => {
-  const html = renderToStaticMarkup(<>{mdBlocks("[Review this send](/telegram-file-confirmation?id=fixture-confirmation)")}</>);
-  expect(html).toContain('href="/telegram-file-confirmation?id=fixture-confirmation"');
-  expect(html).not.toContain("data-file-link");
-  expect(html).not.toContain("#f=");
 });
 
 

@@ -50,6 +50,8 @@ interface Words {
   notOnProdYet: string;
   andMore: (count: number) => string;
   hidden: (count: number) => string;
+  /** Labels of the link line on an owner-private copy. */
+  subject: { task: string; revision: string };
   dateLocale: string;
 }
 
@@ -76,6 +78,7 @@ const WORDS: Record<ReportLocale, Words> = {
     notOnProdYet: "(not on prod yet)",
     andMore: (count) => `and ${count} more`,
     hidden: (count) => `${count} hidden`,
+    subject: { task: "Task in Delegatus", revision: "checked revision" },
     dateLocale: "en-GB",
   },
   uk: {
@@ -100,6 +103,7 @@ const WORDS: Record<ReportLocale, Words> = {
     notOnProdYet: "(ще не на проді)",
     andMore: (count) => `і ще ${count}`,
     hidden: (count) => `${count} приховано`,
+    subject: { task: "Задача в Delegatus", revision: "перевірена версія" },
     dateLocale: "uk-UA",
   },
 };

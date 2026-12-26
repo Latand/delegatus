@@ -51,9 +51,9 @@ The pinned acceptance adds, in summary:
 | Document preview | One sheet mounted by the shell, opened through `previewBus`. It reads `GET /api/artifact?mode=meta`, then ranged content pinned by `If-Match`. Markdown renders through the feed's own grammar; HTML renders in a sandboxed frame; text, image and PDF panes exist. | `src/components/preview/ArtifactPreviewHost.tsx:159-452`, `src/components/preview/previewBus.ts:27`, `src/components/preview/DocumentPanes.tsx:59-124` |
 | Preview layer | The sheet paints at `above("reader")` = 65, below `modal` = 66. Opened from the album, it would sit under the album dialog. | `ArtifactPreviewHost.tsx:388-391`, `src/components/layers.ts:58-64` |
 | Markdown safety | `MarkdownDocument` builds React elements. Raw HTML in the text stays text. The only `dangerouslySetInnerHTML` is highlight.js output for code blocks, which escapes its input. React 19.2.8 replaces a `javascript:` href with a blocked URL. | `src/components/feed/markdownDocument.tsx:236-254`, `src/components/feed/markdown.tsx:100`; the guard string ships in `react-dom-client` |
-| Bytes on disk | `/api/artifact` admits registered project folders, worktrees and stage scratch; evidence roots serve rasters only. It applies lexical then realpath admission, the workspace check, an `O_NOFOLLOW` open pinned to its place, a sniff, a 64 MiB bound and sandboxing headers. | `src/app/api/artifact/route.ts:92-203`, `src/lib/artifact/localFile.ts:61-93`, `src/lib/artifact/serve.ts:86` |
-| A lane's changed files | `laneChangeFiles` lists `base..head` with `--numstat` and `--name-status`; `resolveLaneRevisions` pins head (branch tip, else last passed commit) and base (merge base with `origin/<base>`, else `baseRef`). The route is owner-only, opened from the lane's ⋯ menu, and is a diff review. | `src/lib/pipelines/laneChanges.ts:50-96`, `src/lib/team/workspaceRoutes.ts:117` |
-| Live worktree reads | `laneChangeSummary` also runs `git status --porcelain` inside a running stage's worktree. | `laneChanges.ts:104-108`, `src/lib/pipelines/git.ts:1065` |
+| Bytes on disk | `/api/artifact` admits registered project folders, worktrees and stage scratch; evidence roots serve rasters only, and answer any other type there with 415 `unsupported` (a path outside every root stays 403 `access-denied`; see [Where a document goes](#where-a-document-goes)). It applies lexical then realpath admission, the workspace check, an `O_NOFOLLOW` open pinned to its place, a sniff, a 64 MiB bound and sandboxing headers. | `src/app/api/artifact/route.ts:92-203`, `src/lib/artifact/localFile.ts:61-93`, `src/lib/artifact/serve.ts:86` |
+| A lane's changed files | `laneChangeFiles` lists `base..head` with `--numstat` and `--name-status`; `resolveLaneRevisions` pins head (branch tip, else last passed commit) and base (the interval in §6.3). The route is owner-only, opened from the lane's ⋯ menu, and is a diff review. | `src/lib/pipelines/laneChanges.ts:50-96`, `src/lib/team/workspaceRoutes.ts:145` |
+| Live worktree reads | `laneChangeSummary` also runs `git status --porcelain` inside a running stage's worktree. | `src/lib/pipelines/laneChanges.ts:213-217`, `src/lib/pipelines/git.ts:1065` |
 | Declared outputs | A read-only stage may declare repository-relative output files or directories; the controller alone commits them. The report's provenance records whether each was present. | `src/lib/pipelines/types.ts:129-131`, `:318-321` |
 | Workspace gate | `/api/tasks/[id]/…` routes check the task's project. Every route also reads the query keys `path`, `paths` and `src` as conversation identities and `pipelineId` through the hot pipeline list only. | `src/lib/team/workspaceRoute.ts:226`, `:194`, `:164`, `:79-82` |
 | Cache accounting | `MeasuredCache` charges entries to a named owner that `GET /api/onboarding/diagnostics?loop=1` reports. | `src/lib/cacheTelemetry.ts:88`, `docs/design/viewer-memory-telemetry.md` |
@@ -72,7 +72,7 @@ Two earlier lessons decide the content source:
 
 The album dialog gains a second view, **Files**, beside **Images**. Its list is
 derived on demand from each of the task's lanes at a pinned commit: the files
-the lane added, changed or deleted between its merge base and its head, with
+the lane added, changed or deleted between its selected base and its head, with
 each stage's declared outputs marked as that stage's result. The commit is the
 capture boundary. A builder's own commit and the controller's commit of a
 read-only stage's declared outputs both produce it, so the manifest needs no new
@@ -109,8 +109,7 @@ per request.
 
 **Which files.** For each lane:
 
-1. `resolveLaneRevisions(lane)` gives `{ base, head, headSource }`. It is
-   unchanged and reused.
+1. `resolveLaneRevisions(lane)` pins the same interval as the changes view (§6.3).
 2. `laneChangeFiles(lane, base, head)` gives every changed path with its op,
    line counts and binary flag. It is unchanged and reused. `git status` is
    never run.
@@ -238,12 +237,12 @@ Checks, in order. Each refusal reads no blob.
    (`git merge-base --is-ancestor`), else 409 `head_unknown`. An earlier head
    stays readable after the branch moves on, so an open preview keeps paging.
 7. Base for that head: `git merge-base <head> refs/remotes/origin/<baseBranch>`,
-   else `baseRef`; when `baseRef` is a descendant of that merge base (a base
-   branch that lags the lane's start, or a lane that landed) it starts the
-   interval instead. An earlier head must descend from the tip's `baseRef`,
-   else 409 `head_unknown`: the remote's base branch proves nothing about where
-   the task began. The pair's file list (list cache) must contain `file`, else
-   404 `not-listed`. An entry whose op is `delete` is 404 `not-found`.
+   bounded by the lane's start. After landing, recover the last incorporated
+   base as described in [Lane changes](lane-diff-comments.md#1-where-the-changes-come-from).
+   Fall back to the start when the fetched base is missing. An earlier head
+   must descend from the tip's `baseRef` or the route returns 409 `head_unknown`.
+   The pair's file list (list cache) must contain `file`, else 404 `not-listed`.
+   An entry whose op is `delete` is 404 `not-found`.
 8. `git --literal-pathspecs ls-tree -z -l <head> -- <file>` must print exactly
    one record whose path equals `file`. Mode `100644` or `100755` with type
    `blob` passes. Mode `120000` (a symlink) is 403 `symlink`. Mode `160000` (a
@@ -468,8 +467,8 @@ its behaviour:
   `contentUrl`. The sheet paints at `LAYER.overlay` when the request says so; a
   later request that names no layer (a link clicked inside the open document)
   keeps the open sheet's layer. The `#a=` fragment entry never carries a source
-  or a layer. The header subline adds `at <sha>` when `meta.revision` is
-  present.
+  or a layer. The menu under the file name names the revision when
+  `meta.revision` is present.
 - `artifactResource.ts`: `ArtifactMeta` gains optional `revision` and
   `baseDir`.
 - `DocumentPanes.tsx` (`MarkdownPane`, `HtmlPane`), `TextPane.tsx`,
@@ -493,10 +492,28 @@ PR #3705 is changing (§13).
 Tab and restores focus to the opener (`ArtifactPreviewHost.tsx:253-256`,
 `src/components/modalLayer.ts:86-106`). It is pushed after the album's escape
 entry, so Escape closes the sheet first and the album second. On the phone the
-sheet covers the screen with 44 px Download, Open and Close controls; Close
-returns to the list with focus on the row. Pinch zoom on images is existing
-behaviour. On desktop the list stays visible to the left of the sheet, and
-pressing another row switches the sheet, as conversation links already do.
+sheet covers the screen: the file fills it, and one 44 px bar holds the name,
+whose menu has Download, Open in a new tab and the file's facts, and Close.
+Close returns to the list with focus on the row. The row passes the lane's
+other files as `siblings`, so ←/→ or a sideways swipe opens the next one. Over a
+dialog (`layer: "overlay"`) the sheet always has the whole window, on a computer
+too: there is no conversation it could stand beside. A caller that knows a file
+cannot be opened passes `refused`, and `onLeave` hears which file was open when
+the person closed the sheet.
+
+**What the sheet does with each kind.** A picture is shown whole, except a page
+taken whole (`isPagePicture`): it opens as wide as the room, at its top, and
+scrolls. An HTML report stays in its sandbox. On a computer the sheet takes the
+keyboard back after a press inside it, unless the page has a use for keys
+(`readsKeyboard`) or the person walked in with Tab. On a phone the report
+keeps vertical scrolling. The sheet handles sideways swipes over the frame
+with the same gesture handler as the other documents.
+The page number and the size of a document float over it only while the person
+moves through it. A search reads the first 2 MiB by itself; with no match by then
+it says how far it looked, and «not found» only once the whole file is read.
+Opened from a conversation, and without a width the person
+chose, a picture takes the window and a document stands beside the conversation,
+at every step between them.
 
 ### 7.5 Strings (en / uk)
 
@@ -546,7 +563,7 @@ shapes. Retry and Loading reuse `album.retry` and `common.loadingCap`.
 | Panes | the host only | `contentUrl` defaults to today's URL |
 | `ArtifactMeta` | host, panes, `/api/artifact` meta | Optional fields only |
 | `artifactResponseHeaders` | `/api/artifact` and the new content route | Same header values; `route.test.ts` unmodified proves it |
-| `resolveLaneRevisions`, `laneChangeFiles` | lane review routes and the new routes | Called unchanged; `laneChangeSummary` is not used |
+| `resolveLaneRevisions`, `laneChangeFiles` | lane review routes and the new routes | Shared interval and file counts. Only the review calls `laneChangeSummary` |
 | `TaskAlbum`, `CardAlbumButton`, `PhoneAlbumRow` | `KanbanCard`, `MobileTaskScreen` | New props default to today's behaviour (`filesAvailable = false`, `initialView = "images"`) |
 | `WORKSPACE_ROUTES` | gate, proxy, coverage test | Two `"project"` entries |
 | `MeasuredCache` registry | loop diagnostics | One new owner, `taskFiles/cache`; add its row to `docs/design/viewer-memory-telemetry.md` |
@@ -797,8 +814,30 @@ costs about 30 ms of Git; a warm open of a cached blob spawns nothing after the
 ## Notes
 
 - `laneChangeSummary` runs `git status` without `GIT_OPTIONAL_LOCKS=0` in a
-  live stage's worktree (`laneChanges.ts:104-108`, `git.ts:1065`). That is the
+  live stage's worktree (`src/lib/pipelines/laneChanges.ts:213-217`, `git.ts:1065`). That is the
   owner's lane review, outside this scope, and worth its own look.
 - The existing album dialog has no Tab trap of its own (`TaskAlbum.tsx:106`
   uses only the escape stack). This design leaves that unchanged; the sheet it
   opens traps Tab while it is open.
+
+## Where a document goes
+
+A Markdown or text report that an operator should open from chat belongs where
+the preview serves documents: the project checkout (or a registered worktree)
+or the stage scratch (`$TMPDIR`, which lasts as long as the stage). The
+evidence directory (`$LLV_EVIDENCE_DIR`, `<state>/evidence/…`) is durable and
+kept by retention, but the reader serves only rasters from it; this was
+decided on purpose (`docs/security-audit-low-findings.md`,
+`docs/design/document-link-repair.md`), because an evidence root can be a
+shared, world-writable folder (the legacy `/var/tmp` root) and text served
+from it would reach files no project owns. HTML reports there keep their
+metadata-only admission and sandboxed frame.
+
+The refusal says which problem it is. A non-image path under an evidence root
+answers `415 unsupported` (the preview shows "This file type cannot be
+previewed"), judged from the path alone, so it is the same whether or not the
+file exists and no file is opened. A path outside the roots, a hidden name, a
+fenced store, or a link that leaves its root answers `403 access-denied`.
+`evidenceTypeRefused` in `src/lib/artifact/localFile.ts` is the one check, and
+only `src/app/api/artifact/route.ts` calls it; `/api/image`, the album and the
+report frame keep their admission unchanged.

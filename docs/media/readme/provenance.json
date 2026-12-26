@@ -1,8 +1,10 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "classification": "synthetic",
+  "runId": "llv-readme-34loyU",
+  "capturedAt": "2026-12-25T06:09:09.491Z",
   "generator": "scripts/capture-readme-media.ts",
-  "generatorSha256": "3d8d6d3334f58cd626a8f4e753d184e52edb51b5ba1b6ae9296b2918d44bc131",
+  "generatorSha256": "b2ff23412dc841fb22ca639c6436a5fb81ba8a8246af18da803576c3a5580f36",
   "seed": "scripts/readme-demo-state.ts",
   "seedSha256": "591ffb9ebec6872c8999e3eecd810ebc11046f211ebb47bb7f47735d2d0a4848",
   "command": "bun run build && bun scripts/capture-readme-media.ts",
@@ -28,7 +30,7 @@
         "meanDifference": 0.228,
         "ringsClipped": 1
       },
-      "sha256": "8de77b26a8d42b4b67f05baad904841a4bfcda58f2337513c6f88624742e54b9"
+      "sha256": "06571cb9cea808efa536a532a21073858faf9a284c4d1512a2dabe55f46cf2b2"
     },
     {
       "path": "orchestrator.svg",
@@ -44,14 +46,14 @@
         "height": 898
       },
       "colorScheme": "dark",
-      "rasterTiles": 14,
+      "rasterTiles": 17,
       "renderBack": {
         "worstTileMean": 13.513,
-        "changedTileShare": 0.033,
-        "meanDifference": 0.617,
+        "changedTileShare": 0.034,
+        "meanDifference": 0.637,
         "ringsClipped": 1
       },
-      "sha256": "891563ac8f8c39d620a01e20820a4ed3c04471a0f9e616260988b35944ea469c"
+      "sha256": "a93374faee29e09a1cc3dcc43a19b84b8d39be0415a7568e65c25741f6fa78b1"
     },
     {
       "path": "conversation.svg",
@@ -67,14 +69,14 @@
         "height": 1016
       },
       "colorScheme": "dark",
-      "rasterTiles": 16,
+      "rasterTiles": 23,
       "renderBack": {
         "worstTileMean": 14.152,
-        "changedTileShare": 0.006,
-        "meanDifference": 0.351,
+        "changedTileShare": 0.009,
+        "meanDifference": 0.526,
         "ringsClipped": 2
       },
-      "sha256": "caa63d1d0846e3e7c8044a32fdc1514f7cfa43ea9583c3a3da80f86f9f30a75a"
+      "sha256": "172e07c284148ffc41a1a39ee10e94b694cf73d17033d4c9e1fddb5f429d7805"
     },
     {
       "path": "pipeline.svg",
@@ -90,14 +92,14 @@
         "height": 920
       },
       "colorScheme": "dark",
-      "rasterTiles": 23,
+      "rasterTiles": 22,
       "renderBack": {
-        "worstTileMean": 8.39,
-        "changedTileShare": 0,
-        "meanDifference": 0.165,
+        "worstTileMean": 10.77,
+        "changedTileShare": 0.002,
+        "meanDifference": 0.206,
         "ringsClipped": 1
       },
-      "sha256": "e43f3f1661853798edf88a97169e48fc988bb0a00c61b8d148024f6641224138"
+      "sha256": "0007ad0885f0f7f9f109f23ca995f4d0a9f26e1397f114436761214a43edf79a"
     },
     {
       "path": "card-menu.svg",
@@ -120,7 +122,7 @@
         "meanDifference": 0.282,
         "ringsClipped": 1
       },
-      "sha256": "84f9e38984f190c709de81dc45e7f4efb4970efe0410af096c23fd8bee183fe5"
+      "sha256": "2b60435ae39dd76de7958794fb1fc69b9b2929d099d63bd6505a9e05775cbc10"
     },
     {
       "path": "accounts.svg",
@@ -140,44 +142,44 @@
       "renderBack": {
         "worstTileMean": 2.702,
         "changedTileShare": 0,
-        "meanDifference": 0.217,
+        "meanDifference": 0.222,
         "ringsClipped": 1
       },
-      "sha256": "9796a6e7bd04deb27fbb4809ae9b59f292b1e3cb02da507066b481c156453ff2"
+      "sha256": "b4f866c09cde59c4ae628dd778a0f3a72ee9925487d92addd9835451d2df5fb2"
     },
     {
       "path": "phone-conversation.svg",
       "description": "The same conversation on a phone screen, its test run expanded.",
       "viewport": {
         "width": 416,
-        "height": 848
+        "height": 896
       },
       "colorScheme": "dark",
       "rasterTiles": 1,
       "renderBack": {
         "worstTileMean": 11.718,
-        "changedTileShare": 0.018,
-        "meanDifference": 0.736,
+        "changedTileShare": 0.014,
+        "meanDifference": 0.754,
         "ringsClipped": 0
       },
-      "sha256": "a8373efa1d864be9921d32f3be3286f5b0c10ee0da5087fc750d19aeb5cc2cb7"
+      "sha256": "7cd5e3421b1399acc3e2a59513b39d584a143543bcaff701e519e958cc818ec4"
     },
     {
       "path": "phone-board.svg",
       "description": "A project's board on a phone: the four status columns as tabs, In progress counting the card that needs you and showing it first.",
       "viewport": {
         "width": 416,
-        "height": 848
+        "height": 896
       },
       "colorScheme": "dark",
       "rasterTiles": 10,
       "renderBack": {
         "worstTileMean": 12.37,
-        "changedTileShare": 0.022,
-        "meanDifference": 0.42,
+        "changedTileShare": 0.021,
+        "meanDifference": 0.397,
         "ringsClipped": 0
       },
-      "sha256": "1aa62cad8ce3f501e3cd44c0c4eaa609aad59d510d80998be5a5176d2e4d525e"
+      "sha256": "bcc4a5731e5e3a7da12bfd629f29941396111ab30477a99b273082ceccb5e79e"
     }
   ]
 }

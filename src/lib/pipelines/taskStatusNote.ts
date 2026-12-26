@@ -7,6 +7,8 @@ import { mutateTaskSummary, mutateTaskNote } from "@/lib/tasks/store";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
 export type ParkedTaskReason = { kind: "signed-out"; engine: "claude" | "codex" | "antigravity" } | { kind: "quota-reset" } | { kind: "review-budget" }
+  /** The stage names an account the operator hid; it waits to be reassigned. */
+  | { kind: "account-inactive" }
   | { kind: "provider-retry"; resumeAt: string; timeZone?: string };
 
 /** Keep host errors, paths and publication diagnostics out of the human note. */
@@ -26,12 +28,15 @@ export function parkedTaskNote(detail: string, locale: "en" | "uk", failed = fal
       ? `Для ${engine} не під’єднано обліковий запис. Під’єднайте його, щоб продовжити.`
       : `No ${engine} account is connected. Connect one to continue.`;
   }
+  if (reason?.kind === "account-inactive") return uk
+    ? "Акаунт схований — перепризначте етап."
+    : "Account hidden — reassign the stage.";
   if (reason?.kind === "quota-reset") return uk
     ? "Вичерпано ліміт використання. Очікуємо на його оновлення для повторної спроби."
     : "The usage limit was reached. Waiting for it to reset before retrying.";
   if (reason?.kind === "review-budget") return uk
-    ? "Бюджет рев’ю зафіксовано. Вирішіть залишене питання або закрийте цю лінію."
-    : "The review budget is fixed. Resolve the retained question or close this lane.";
+    ? "Повторне рев’ю після останнього виправлення зупинило лейн. Натисніть «Прийняти як є», щоб завершити його на поточному коміті."
+    : "The legacy review stopped after the final fix. Choose “Accept as is” to complete the lane on its current commit.";
   if (/budget|round limit|exhausted/i.test(detail)) return uk
     ? "Бюджет спроб вичерпано. Очікує рішення про продовження."
     : "The attempt budget is spent. Waiting for a decision on continuing.";

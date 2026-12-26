@@ -10,14 +10,14 @@ import { insertSeatRound, loadSeatRounds, SEAT_DECISIONS_COLLECTION } from "@/li
 import { saveTasks } from "@/lib/tasks/store";
 import { SqliteStateCollection } from "@/lib/state/sqliteStateStore";
 import { outboundState } from "@/lib/telegram/bot/outbound";
-import { cloneSenderIdentity } from "./cloneDirectory";
+import { cloneRouteId } from "./cloneDirectory";
 import { contextRequest } from "./request.fixture";
-import { resolveOwnerPublications } from "./ownerPublications";
+import { MAX_OWNER_PUBLICATION_BYTES, resolveOwnerPublications } from "./ownerPublications";
 import { openPublicationBot, ownerDecisionAt, publicationAt, publicationHead, publicationPr,
   publicationTask, rememberPublication, seedPublicationTask } from "./ownerPublications.fixture";
 import type { OwnerInstruction } from "./profile";
 import type { ExternalRelayRequest } from "./protocol";
-import { recordSentRelayReference } from "./publishedReferences";
+import { recordPublishedRelayReference } from "./publishedReferences";
 import type { PairedRelay } from "./store";
 
 const relay: PairedRelay = {
@@ -61,7 +61,7 @@ test("a missing reply ancestor resolves the resent form and its delivery lane by
   const records = await resolveOwnerPublications(request("answer", assistant("answer", "form")), owner, relay);
   expect(records).toEqual([{ message_id: "form", relation: "reply_chain", kind: "decision_form",
     project: { key: task.project, name: "project-b" }, task_id: task.id, review_id: round.id, state: "open",
-    source_seat: null, pipeline_id: lane.id, pr: publicationPr, lane_head: publicationHead }]);
+    source_seat: null, pipeline_id: lane.id, pr: publicationPr, link: null, checked_revision: publicationHead }]);
 });
 
 test("text, one-sided receipts, different routing and stale publications grant no record", async () => {
@@ -71,7 +71,8 @@ test("text, one-sided receipts, different routing and stale publications grant n
   await rememberPublication(relay, "wrong-route", 21, key, { target: wrong });
   await rememberPublication(relay, "stale", 22, key, { date: Date.parse(publicationAt) / 1000 - 31 * 86400 });
   await rememberPublication(relay, "wrong-topic", 23, key, { topicId: 6 });
-  recordSentRelayReference(relay.api_base, relay.targets[0]!.id, { messageKey: "reference-only", chatId: relay.owner.id, messageId: 24, topicId: null });
+  recordPublishedRelayReference(relay.api_base, `/targets/${relay.targets[0]!.id}/messages`, "POST",
+    { chat_id: Number(relay.owner.id), message_id: 24 }, 200, { message_key: "reference-only", replayed: false });
   expect(await resolveOwnerPublications(request("forged", assistant("forged", null, `#proto-${round.id}`),
     assistant("wrong-route", null), assistant("reference-only", null), assistant("stale", null),
     assistant("wrong-topic", null)), owner, relay)).toBeNull();
@@ -86,15 +87,16 @@ test("the same clone partnership resolves a report in its group topic without ex
   const bot = openPublicationBot();
   bot.recordLookedUpChat({ id: Number(chatId), type: "supergroup", title: "Orchard" }, null, new Date(publicationAt));
   bot.close();
-  const botId = cloneSenderIdentity({ relay, targetId: relay.targets[0]!.id });
+  const botId = cloneRouteId(relay.id, relay.targets[0]!.id);
   await rememberPublication(relay, "report", messageId, `text:source:bridge-report:${report.id}:r1`,
-    { botId, chatId, topicId, target: null, origin: "agent" });
+    { botId, chatId, topicId, origin: "agent" });
   const wire = { ...request("answer", assistant("answer", "report")), chat: { key: "group", type: "supergroup" as const } };
   expect(await resolveOwnerPublications(wire, owner, relay)).toEqual([{
     message_id: "report", relation: "reply_chain", kind: "bridge_report", project: { key: "project-b", name: "project-b" },
     task_id: null, source_seat: "source", pipeline_id: null, report_id: report.id, state: "question", pr: null,
+    link: null, checked_revision: null,
   }]);
-  expect(await resolveOwnerPublications(wire, owner, { ...relay, credential: "another-pairing" })).toBeNull();
+  expect(await resolveOwnerPublications(wire, owner, { ...relay, id: "another-pairing" })).toBeNull();
   expect(await resolveOwnerPublications(wire, { ...owner, entry: { ...owner.entry!, tier: "requester" } }, relay)).toBeNull();
   const adjacent = { ...wire, delivery: "guest" as const, input: {
     ...wire.input, conversation: [assistant("report", null), { ...wire.input.conversation.at(-1)!, reply_to: null }],
@@ -131,7 +133,7 @@ test("the candidate and result budgets prioritize reply ancestors and recent con
   const records = await resolveOwnerPublications(request("form-0", ...messages), owner, relay);
   expect(records?.length).toBeGreaterThan(1);
   expect(records?.length).toBeLessThanOrEqual(6);
-  expect(Buffer.byteLength(JSON.stringify(records))).toBeLessThanOrEqual(2048);
+  expect(Buffer.byteLength(JSON.stringify(records))).toBeLessThanOrEqual(MAX_OWNER_PUBLICATION_BYTES);
   expect(records?.slice(0, 2).map(record => [record.message_id, record.relation])).toEqual([["form-0", "replied_to"], ["form-13", "thread"]]);
   const only = request(null, ...messages.slice(1).map(message => ({ ...message, id: `unconfirmed-${message.id}` })), messages[0]!);
   expect(await resolveOwnerPublications(only, owner, relay)).toBeNull();

@@ -20,6 +20,8 @@ import { hardenedRedact } from "@/lib/view/compactText";
 import { parseMemory, type MemoryKind, type MemorySource } from "./parsers";
 import { nativeHookCursor, nativeOccurrenceAfter } from "./native";
 import { nativeMatch, queryFor, type Candidate } from "./selection";
+import { memoryQuery, rankMemory, rarestUnits, unitExpression, unitTerms, type MemoryMatch } from "./searchRank";
+import { yieldToRuntime } from "@/lib/cooperative";
 import { resolveShortId } from "@/lib/shortIds";
 import { searchRoleRules } from "./roleSearch";
 import { systemScheduler, type DeadlineScheduler } from "@/lib/deadline";
@@ -42,6 +44,10 @@ interface MemoryItem {
 type InjectionName = Pick<Candidate, "id" | "title"> & { score: number };
 
 export const MEMORY_RESPONSE_BYTES = 16_000;
+/** Engine entries that hold any query word, read for ranking. */
+const SEARCH_CANDIDATES = 60;
+/** How many index matches one search may put in order. */
+const SEARCH_REACH = 1_000;
 
 export class MemoryIdAmbiguousError extends Error {
   constructor() { super("memory id is ambiguous; pass more characters"); }
@@ -59,7 +65,9 @@ function displayPath(filename: string): string {
   return filename.startsWith(home + path.sep) ? "$HOME/" + path.relative(home, filename) : filename;
 }
 
+const legatusOpen = `channel='search' AND outcome='opened' AND substr(request_id,1,8)='legatus:' AND substr(request_id,73,1)=':'`;
 const memoryIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS memory_legatus_open ON memory_offers(conversation_id, memory_id, substr(request_id,9,64)) WHERE ${legatusOpen}`,
   `CREATE INDEX IF NOT EXISTS memory_entries_source ON memory_entries(engine, sourceKind, sourcePath)`,
   `CREATE INDEX IF NOT EXISTS memory_entries_kind ON memory_entries(engine, kind)`,
   `CREATE INDEX IF NOT EXISTS memory_terminal_pending ON memory_terminal_deliveries(conversation, request, digest)`,
@@ -272,28 +280,56 @@ export class MemoryIndex {
   }
 
   async search(input: { query: string; project?: string; reader?: "legatus"; kind?: MemoryKind; limit?: number; maxBytes?: number }) {
-    const terms = input.query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 16) ?? [];
-    if (!terms.length) return { items: [], truncated: false };
+    const asked = memoryQuery(input.query);
+    if (!asked.units.length) return { items: [], truncated: false };
+    const limit = Math.max(1, Math.min(20, input.limit ?? 10));
+    // Counting the words, reading the rules, reading the index and ranking are
+    // four turns of the loop.
+    const held = (expression: string) => this.database().query<{ n: number }, [string]>("SELECT count(*) AS n FROM memory_fts WHERE memory_fts MATCH ?").get(expression)!.n;
+    const { query, counts } = rarestUnits(asked, asked.units.map(unit => held(unitExpression(unit))));
+    await yieldToRuntime();
+    const rules = !input.kind || input.kind === "instruction"
+      ? searchRoleRules({ terms: unitTerms(query), project: input.project, reader: input.reader }) : { items: [], readable: 0 };
+    await yieldToRuntime();
     const db = this.database();
     this.normalizeProjects(db);
     const scope = input.project ? JSON.stringify([...this.scopeKeys(input.project)]) : null;
-    const items = db.query<MemoryItem, [string, string | null, string | null, string | null, string | null, number]>(`
-      SELECT e.*, bm25(memory_fts, 0, 5, 2, 1) AS score FROM memory_fts JOIN memory_entries e ON e.id = memory_fts.id
-      WHERE memory_fts MATCH ? AND (? IS NULL OR e.project IN (SELECT value FROM json_each(?)) OR e.scope = 'global')
-        AND (? IS NULL OR e.kind = ?)
-      ORDER BY bm25(memory_fts, 0, 5, 2, 1), e.writtenAt DESC, e.id LIMIT ?
-    `).all(terms.map(term => `"${term}"`).join(" AND "), scope, scope, input.kind ?? null, input.kind ?? null, Math.max(1, Math.min(20, input.limit ?? 10)));
-    const limit = Math.max(1, Math.min(20, input.limit ?? 10));
-    const roleItems = !input.kind || input.kind === "instruction"
-      ? searchRoleRules({ terms: terms.map(term => term.toLowerCase()), project: input.project, reader: input.reader, limit: limit + 1 }) : [];
-    const combined = [...roleItems, ...items];
-    const page = { items: [] as Array<Omit<MemoryItem, "body" | "flags"> & { flags: string[] }>, truncated: combined.length > limit };
-    for (const item of combined.slice(0, limit)) {
+    // The index orders its own matches first; entry rows are read only until
+    // enough of them are in scope. LIMIT -1 keeps that order through the join.
+    const found = db.query<MemoryItem & { searchable: string; rank: number }, [string, string | null, string | null, string | null, string | null, number]>(`
+      SELECT e.*, f.body AS searchable, ranked.score AS rank
+      FROM (SELECT rowid AS entry, bm25(memory_fts, 0, 5, 2, 1) AS score FROM memory_fts WHERE memory_fts MATCH ? ORDER BY score LIMIT -1) ranked
+      CROSS JOIN memory_fts f ON f.rowid = ranked.entry CROSS JOIN memory_entries e ON e.id = f.id
+      WHERE (? IS NULL OR e.project IN (SELECT value FROM json_each(?)) OR e.scope = 'global') AND (? IS NULL OR e.kind = ?)
+      LIMIT ?
+    `);
+    const candidates = (expression: string, count: number) => found.all(expression, scope, scope, input.kind ?? null, input.kind ?? null, count)
+      .sort((a, b) => a.rank - b.rank || b.writtenAt.localeCompare(a.writtenAt) || a.id.localeCompare(b.id));
+    // Entries that hold every word are read on their own, so a long entry that
+    // repeats one word cannot push them past the candidate limit.
+    const terms = input.query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 17) ?? [];
+    const complete = terms.length && terms.length < 17 ? candidates(terms.map(term => `"${term}"`).join(" AND "), limit + 1) : [];
+    const completeIds = new Set(complete.map(item => item.id));
+    // The rarest words choose the other candidates; one that most entries hold
+    // would order the whole index to add nothing.
+    let reach = 0;
+    const telling = query.units.map((unit, i) => ({ expression: unitExpression(unit), n: counts[i]! })).filter(({ n }) => n > 0)
+      .sort((a, b) => a.n - b.n).filter(({ n }, i) => (reach += n) <= SEARCH_REACH || i === 0);
+    const any = telling.map(({ expression }) => expression).join(" OR ");
+    const items = [...complete, ...(any ? candidates(any, SEARCH_CANDIDATES).filter(item => !completeIds.has(item.id)) : [])];
+    const entries = db.query<{ n: number }, []>("SELECT count(*) AS n FROM memory_entries").get()!.n;
+    await yieldToRuntime();
+    const combined = rankMemory(query, [
+      ...rules.items.map(item => ({ id: item.id, text: item.summary, item: item as MemoryItem })),
+      ...items.map(item => ({ id: item.id, text: `${item.title}\n${item.summary}`, body: item.searchable, complete: completeIds.has(item.id), item: item as MemoryItem })),
+    ], { units: counts, entries, rules: rules.readable });
+    const page = { items: [] as Array<Omit<MemoryItem, "body" | "flags"> & { flags: string[] } & MemoryMatch>, truncated: combined.length > limit };
+    for (const { document: { item }, result } of combined.slice(0, limit)) {
       const hit = {
         id: item.id, engine: item.engine, kind: item.kind, scope: item.scope, project: item.project,
         sourcePath: displayPath(item.sourcePath), sourceKind: item.sourceKind,
         title: item.title, summary: item.summary, writtenAt: item.writtenAt,
-        flags: parseSqliteJson(item.flags, this.database()) as string[],
+        flags: parseSqliteJson(item.flags, this.database()) as string[], ...result,
       };
       page.items.push(hit);
       if (Buffer.byteLength(JSON.stringify(page)) > Math.min(MEMORY_RESPONSE_BYTES, input.maxBytes ?? MEMORY_RESPONSE_BYTES)) {
@@ -303,11 +339,15 @@ export class MemoryIndex {
     return page;
   }
 
-  openedLegatusRule(id: string, conversationId: string, hash: string): boolean {
-    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return false;
-    return !!this.database().query(`SELECT 1 FROM memory_offers
-      WHERE memory_id=? AND conversation_id=? AND channel='search' AND outcome='opened'
-        AND request_id GLOB ? LIMIT 1`).get(id, conversationId, `legatus:${hash}:*`);
+  *openedLegatusRuleVersions(conversationId: string, ids: string[]) {
+    if (!fsSync.existsSync(statePath("memory-index.sqlite"))) return;
+    // The caller stops at the first proof. Release the native cursor before
+    // another citation binds a different conversation on this connection.
+    const statement = this.database().prepare<{ id: string; hash: string }, [string, string]>(`SELECT DISTINCT memory_id AS id, substr(request_id,9,64) AS hash
+      FROM memory_offers INDEXED BY memory_legatus_open WHERE ${legatusOpen} AND conversation_id=? AND memory_id=?`);
+    try {
+      for (const id of ids) yield* statement.iterate(conversationId, id);
+    } finally { statement.finalize(); }
   }
 
   async open(id: string, requestId: string, conversationId: string | null, project?: string, maxBytes = MEMORY_RESPONSE_BYTES, reader?: "legatus") {
@@ -325,7 +365,7 @@ export class MemoryIndex {
       resolvedId = resolution.value;
     }
     const item = /^r_[a-f0-9]{16}$/i.test(id)
-      ? searchRoleRules({ id: id.toLowerCase(), project, reader, limit: 1 })[0]
+      ? searchRoleRules({ id: id.toLowerCase(), project, reader, limit: 1 }).items[0]
       : db.query<MemoryItem, [string, string | null, string | null]>("SELECT * FROM memory_entries WHERE id = ? AND (? IS NULL OR project IN (SELECT value FROM json_each(?)) OR scope = 'global')").get(resolvedId, scope, scope);
     if (!item) return null;
     resolvedId = item.id;

@@ -1,5 +1,10 @@
 # Role avatars in conversations
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 Status: built (§10). The operator chose variant 1, costumes (§6), accepted the
 round-2 drawings as drawn (§9), and added two decisions at build time: the model
 stays everywhere it shows today, and the agent with no role wears sunglasses and
@@ -498,3 +503,57 @@ was, keyline included (on a light card the ring is the card's own colour).
   the dark card. The costumes already keep mid-to-light hats and the tuxedo's
   lifted charcoal (§9), and the glasses frames and the body's red edge are the
   figure's own shape.
+
+## 12. Legatus: a Roman legate's helmet
+
+Slice 14a of `docs/design/legatus/build-plan.md`. Until it, Legatus wore the
+neutral tuxedo and its seat was named and drawn as an orchestrator. Now
+Legatus wears its own costume over the same mark, by the rules of §9: one
+layer, flat colours, ink inside x 3–61 and y 2–62, the keyline in the light
+drawing only.
+
+- **The helmet** is a Roman galea from the front: a steel bowl (`#C3CDD9`)
+  that covers the hair and comes down to the glasses, and cheek guards that
+  hang below them. The guards start under the glasses: beside them they ran
+  into a grey band at 14 px. No band crosses the brow: a gold brow band sat
+  directly on the glasses and read as a goggle strap at 26 px.
+- **The crest** is a red horsehair crest that arches over the bowl from temple
+  to temple and stands out past the head on both sides. The arch alone carries
+  the shape at 14 and 18 px; the pleats are detail for 26 px and up. Its red
+  (`#DC2626`) is a step brighter than the role's crimson, 3.6:1 against the
+  dark card (`#191b23`), where `#B91C1C` lost its edge. The steel bowl keeps
+  it apart from the red body.
+- **Two earlier crests were dropped.** One swept back to the upper right; at
+  14 and 18 px that copied the plain mark's hair tip, and the helmet read as a
+  cap with a feather. One stood upright on a short gold holder, narrower than
+  the bowl and nearly flat on top; at 18 px it read as a red lid, and the
+  holder repeated the merger's gold badge.
+- **Against its neighbours.** The builder is all yellow with a straight brim,
+  the merger a blue cap with a flat top and a peak, the orchestrator an
+  indigo band with cups, the neutral agent and the plain mark grey hair swept
+  to one side. The helmet is the only grey dome under a wide red arch, and it
+  stays apart from them at 14, 18 and 26 px in both themes.
+
+The role's colour is `--rf-legatus` in `src/styles/roleFrames.css`: crimson
+`#b91c1c` (ink and fill `#991b1b`) on the light theme and `#f87171` (ink
+`#fca5a5`) on the dark one, at least 5.7:1 against the cards and canvases of
+its theme, with gold as its gradient partner. It is apart from the
+orchestrator's indigo.
+
+Which seat is Legatus's is decided in one place: `seatRole(project)` in
+`src/lib/roleFrames.ts`, by `isLegatusProject`. `conversationFrameRole` uses
+it for a seat, so the phone's conversation screen, the readers and the agent
+window, the seat and the dock, and the needs-you rows wear Legatus there and
+the orchestrator on every project's seat. A message a seat sends is still
+stamped `orchestrator`, which the relay's ownership checks read; the
+provenance routes (`/api/log/provenance`, `/api/structured-user/provenance`)
+name it Legatus when the sending conversation's project is Legatus's
+(`src/lib/runtime/seatSenderRole.ts`), so the internal card in another feed
+reads «Легат». The helmet replaces the Landmark glyph on the Legatus screen's
+bar (18 px) and seat cards (26 px), the rail's Legatus row (14 px), the
+phone's project switcher (18 px) and the author badge (14 px). «Start
+Legatus» keeps its glyph. The role frame's lucide emblem (`EMBLEM` in
+`src/components/RoleFrameMark.tsx`: the seat's corner ribbon, the agent
+window's ribbon, the open-agents tile, the needs-you rows' role tag) is a
+shield for Legatus, an emblem no other role or surface draws; the role-less
+agent keeps Bot and a project seat Waypoints.

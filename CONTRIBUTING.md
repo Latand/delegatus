@@ -272,65 +272,22 @@ shims are POSIX shell; on Windows a launched agent keeps the environment it had.
 
 ## Batch landing
 
-The shipped Merger lands reviewed pull requests through the batch procedure a
-project's instruction files name. This repository's procedure is
-`scripts/merge-batch.ts`. Install frozen dependencies in the caller checkout,
-then use the script: build with the pairs, gate, then land. The script owns a
-temporary batch worktree and records its run in `$TMPDIR/merge-batch.json`;
-inspect that record and its report. The script runs every gate command one at
-a time; follow the assembled gate guidance for checks you run yourself, using
-the project's own commands. After the batch lands, run `resolve N` for each
-deferred PR, resolve its conflicts in the recorded worktree, stage only those
-resolutions and run `resolve N` again to gate and fast-forward its branch.
+The Merger follows the project's batch procedure. For Delegatus use
+[automatic selection](docs/merge-batch.md) in a private run directory.
+Install frozen dependencies in the trusted checkout. Gather current lane
+evidence and run `bun scripts/merge-batch.ts select` within merge authority.
+Explicit pairs narrow discovery. Route main conflicts to integration even
+when selection is empty. Run `build --selected` and one full `gate --local`
+through `~/.local/bin/delegatus-heavy` for the chosen membership. The driver
+halves confirmed failures. Verify each repair handoff and validate the
+combined survivors once.
 
-Full local validation belongs to the ordered PR numbers, exact reviewed heads
-and immutable stable patch-ids. A main-only move rebuilds those same patches,
-preserves the actual validated tuple and records the carried main, tip and time.
-Trusted candidate and PR-body privacy run before each publication; all required
-hosted checks must finish green on the newest tip under strict protection.
-Any membership change voids the validation: restart every gate, native test
-inventory, changed reviewed detector snapshots and fresh native-main baseline;
-carry no corpus, samples, pass list or detector selection into that validation.
-Rebuild the touched-path union from the candidate diff and every input PR's immutable
-reviewed patch base and head, including withheld, moved and deferred PRs. Use
-`touchedTests` to select changed tests and adjacent `.test.ts`/`.test.tsx` files
-from the actual merged candidate. Select reviewed test blobs only for files a
-candidate PR changed in its immutable `reviewBase..head`; all other selected
-files retain their native merged contents. Rediscover restored native files.
-A reviewed detector of a PR outside the candidate is skipped with a note.
-See [the batch procedure](docs/merge-batch.md) for changed-detector contract
-adaptation and corpus selection. Full browser campaigns are opt-in
-(`gate --browser`): each UI PR ran its own browser checks in review. Unrelated repository tests are
-outside this gate. Deduplicate identical file versions only within that
-validation.
-
-Membership revalidation retains its three-round cap. Main-only refreshes spend
-the finite `land` polling budget, persisted across command restarts. An
-unattributable hosted red on a carried tip gets one full local attribution
-gate within the revalidation cap; a red on a locally validated tip still stops.
-Immediately before merging, the script rechecks paginated human reviews for
-each member and the batch PR. An outstanding member request returns that PR
-to its lane as a review culprit and fully gates the remainder. A human request
-on the batch PR prevents its merge; bot requests alone do not veto it.
-
-Failures, errors and between-test errors that a test file produces on native
-main are pre-existing and never stop the batch; a file main cannot complete is
-compared on the cases both sides completed. Candidate-only files and assertions
-have no baseline evidence. New failures need three subsequent file
-observations, including identities first seen during confirmation, within six
-total rounds. A passing observation permits intermittency; missing or skipped
-assertions provide no passing evidence. Removal probes preserve only the detector
-being judged: the native merged test or a reviewed test its PR actually changed,
-including any clean main-contract adaptation. All other files retain each
-removal subject's native contents, and each probe installs its own dependencies.
-This applies to single omissions, combined removals and the all-removed control.
-Clearing omissions name the culprit or integration: needs both. A case that
-passes on main and breaks on the candidate, a new between-test error included, drops only the PR
-whose removal clears it; the script rebuilds and lands the rest. Record
-attribution in an append-only log with its establishing tuple, failing
-identities, confirmations and removal evidence; retain and print it after every
-main refresh. A PR the batch landed is closed with a "Landed on main as <sha>
-through #B" comment.
+Run `land` directly. Only a main-only rebuild preserving ordered heads and
+patches carries the local receipt. Every new tip needs trusted privacy scans
+and green strict required checks. A hosted failure needs the same red check
+and App on the unchanged member. An unresolved failure stops landing.
+One checked batch merge supplies the ordered per-PR landing receipts.
+Use `resolve N` only for specifically assigned integration work.
 
 ## Review exports
 
@@ -383,15 +340,30 @@ On Unix the sandbox lives under `/var/tmp`, including when a pipeline inherits
 a `TMPDIR` under the operator's scratch tree. Browser tests keep their rendered
 capture drivers and are not selected by the hook.
 
-Touched tests run the branch first, with up to eight file workers on the head.
-Gate-harness and privacy files share a limit of two workers because they launch
-nested commands. Ordinary files can use the remaining workers in the same
-selection. When Linux portable runners share their parent service, a selection
+Pre-push prints and applies a cap of four concurrent Bun test runners per
+invocation. Set `LLV_GATE_TEST_RUNNERS` to an integer from 1 to 4 to supply an
+explicit cap. The touched-test, Linux and native shared-contract comparators
+each reserve the hook's test slots while they run, including both sides of
+retries and confirmations.
+
+Touched tests run the branch first.
+Gate-harness and privacy files reserve up to three slots. A file's Bun test
+runner occupies one of those slots. Its nested comparator shares the rest
+across all comparison phases. Ordinary files can use unreserved slots.
+Live nested process fixtures run in direct checks and nightly CI. A one-slot
+hook uses report-based or in-process fixtures for those contracts when
+available. When Linux portable runners share their parent service, a selection
 containing gate-harness or privacy files uses one worker. Each file runs
 in its own owned process and isolated roots. A green branch skips the baseline
-entirely. For a red branch, only failing files run on the merge base, filtered
-to failing assertions; runner diagnostics need the whole file. Both kinds share
-one three-worker baseline pool, with the filter chosen per file.
+entirely. For a red branch, the comparator samples whole files on the merge
+base, using up to three of the available slots for the initial baseline sample.
+When a gate fixture needs a baseline sample, the baseline comparator must
+support descendant reservations before that fixture can start.
+
+For Cloud runs, the setup checkout's trusted comparator must support the
+requested runner cap. The Cloud command checks compatibility before starting
+admitted checks. Update the setup checkout and rerun environment setup if
+the compatibility check fails.
 
 The publisher and direct hook share `src/lib/pipelines/gateBudget.ts`.
 Changes to `src/lib/pipelines/engine.ts` and its `engine.*.ts` siblings,
@@ -580,7 +552,8 @@ Outer gates have six slots by default,
 publisher passes both defaults to hooks on older branches; explicit caller
 settings take precedence. The slot locks live in
 `/var/tmp`, the files the installed `/var/tmp/llv-gate` uses, so both gates
-share one set of slots; `LLV_GATE_LOCK_DIR` overrides the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
+share one set of slots. Use an absolute path for `LLV_GATE_LOCK_DIR` to override
+the directory. Stage starts and gates share a durable FIFO CPU queue. After ten minutes,
 the head can start under sustained pressure, with two seconds between admissions.
 A prepared push gives its pre-push hook 180 seconds because the remote closes
 an idle SSH push after about 360 seconds.

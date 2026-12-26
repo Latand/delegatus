@@ -38,7 +38,7 @@ Object.assign(globalThis, {
 });
 
 const { ConversationMessageRow, OutboxBubblesView } = await import("@/components/conversation/OutboxBubbles");
-const { FeedItem } = await import("@/components/feed/FeedItem");
+const { TimelineItem } = await import("@/components/feed/timeline/Timeline");
 const {
   enqueueOutbox, outboxReceiptPatch, publishTranscriptEchoes, readOutbox,
   resetOutboxForTests, updateOutbox,
@@ -63,7 +63,7 @@ function reading(host: HTMLElement) {
     row,
     node: row,
     bubbleClass: bubble?.className ?? null,
-    bubbleText: bubble?.textContent ?? null,
+    bubbleText: bubble?.querySelector(".tl-own-body")?.textContent ?? null,
     /* Which child of the queue this row is: its conversational position. */
     position: row?.parentElement ? [...row.parentElement.children].indexOf(row) : -1,
     bubbles: host.querySelectorAll("[data-user-bubble]").length,
@@ -147,11 +147,11 @@ test("the row the outbox paints and the row the transcript paints are the same r
   const canonical = document.createElement("div");
   document.body.append(canonical);
   const canonicalRoot = createRoot(canonical);
-  await act(async () => canonicalRoot.render(<FeedItem item={{ kind: "user", ts: SUBMITTED_AT, text: TEXT }} />));
+  await act(async () => canonicalRoot.render(<TimelineItem item={{ kind: "user", ts: SUBMITTED_AT, text: TEXT }} />));
   const transcript = canonical.querySelector("[data-user-bubble]") as HTMLElement;
 
   expect(optimistic.bubbleClass).toBe(transcript.className);
-  expect(optimistic.bubbleText).toBe(transcript.textContent);
+  expect(optimistic.bubbleText).toBe(transcript.querySelector(".tl-own-body")!.textContent);
   await act(async () => { root.unmount(); canonicalRoot.unmount(); });
   host.remove();
   canonical.remove();
@@ -173,7 +173,7 @@ test("the transcript's own record is adopted into the row, never swapped for it"
   updateOutbox(CARD, "key-echo", { state: "delivering" });
   const entryNow = () => readOutbox(CARD).find((candidate) => candidate.id === "key-echo")!;
 
-  const row = (canonical: { text: string } | null) => (
+  const row = (canonical: { text: string; at: number } | null) => (
     <ConversationMessageRow
       key="msg:key-echo"
       entry={canonical ? null : entryNow()}
@@ -190,7 +190,7 @@ test("the transcript's own record is adopted into the row, never swapped for it"
   expect(host.querySelectorAll("[data-outbox-progress]")).toHaveLength(1);
 
   publishTranscriptEchoes(CARD, [{ id: "row:1:0", text: TEXT }]);
-  await act(async () => root.render(row({ text: TEXT })));
+  await act(async () => root.render(row({ text: TEXT, at: SUBMITTED_AT })));
   const after = reading(host);
   /* One copy, the same node, the same rendering — and the affordance gone. */
   expect(after.bubbles).toBe(1);
@@ -302,7 +302,7 @@ test("an attachment-bearing message keeps its caption when the transcript adopts
   enqueueOutbox(CARD, { id: "key-attached", text: TEXT, images: 1, at: SUBMITTED_AT });
   updateOutbox(CARD, "key-attached", { state: "delivering" });
   const staged = () => readOutbox(CARD).find((candidate) => candidate.id === "key-attached")!;
-  const row = (canonical: { text: string } | null) => (
+  const row = (canonical: { text: string; at: number } | null) => (
     <ConversationMessageRow
       key="msg:key-attached"
       entry={staged()}
@@ -316,7 +316,7 @@ test("an attachment-bearing message keeps its caption when the transcript adopts
   const caption = translate("en", "composer.imagesCount", { count: 1 });
   expect(before.bubbleText).toContain(caption);
 
-  await act(async () => root.render(row({ text: TEXT })));
+  await act(async () => root.render(row({ text: TEXT, at: SUBMITTED_AT })));
   const after = reading(host);
   expect(after.phase).toBe("confirmed");
   /* The same node, the same bubble, and the caption still on it: nothing about

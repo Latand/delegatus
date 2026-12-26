@@ -1,19 +1,20 @@
 # Inbound album budgets
 
-The client accepts ten media descriptors on a message, and ten descriptors
-across the request combined, including admitted history photos. Repeated descriptors
-still count toward the request count; distinct refs count toward the byte
-budget. An eleventh descriptor retains `too_large` (413) at media validation.
+The client accepts ten declared media descriptors on a message and ten across
+`request.input`, including admitted history photos. Repeated descriptors
+still count toward the declared limit. Distinct refs count toward the byte
+budget. An eleventh declared descriptor retains `too_large` (413) at media validation.
 The negotiated message schema also refuses it. MIME checks,
 lease authorization, expiration and cleanup retain their existing rules.
 
 | Budget | Before | After | Reason |
 |---|---|---|---|
 | Message descriptors | 4 | 10 | A complete photo album fits one message. |
-| Request descriptors/downloads | 4 | 10 | The whole album fits the request; downloads remain sequential and distinct refs download once. |
+| Declared request descriptors | 4 | 10 | The whole album fits the request. Downloads remain sequential and distinct refs download once. |
+| Read-tool media refs | shared with declared media | 10 per request | A full album leaves room for avatars and other tool images. |
 | Original bytes per file | 20 MiB | 20 MiB | Keeps existing document support and covers a Telegram photo. |
 | Distinct original bytes per request | 200 MiB | 200 MiB | Covers ten files at the 20 MiB file ceiling. Metadata, response lengths and streamed bytes enforce the same constants. |
-| Download deadline | min(30 seconds, remaining lease, ref lifetime) | unchanged | Ten transfers share the existing request deadline; there is no extra request lifetime. |
+| Download deadline | min(30 seconds, remaining lease, ref lifetime) | unchanged | All transfers share the existing request deadline. |
 | Image decode | 20 million pixels, 3 seconds per decode | unchanged | Originals are validated one at a time. Claude preview decoding uses the same limits. |
 | Claude image bytes | original, up to 20 MiB | at most 1 MiB per image | Small images at most 1568 pixels on either side stay byte-identical; larger images become JPEG previews at 1568 pixels, quality 80, falling back to 768 pixels, quality 70 when needed. |
 | Claude text block | no separate cap | shares the frame's remaining bytes | The full frame counts UTF-8, JSON escaping, wrappers and actual preview bytes together. Valid claim context can exceed 1 MiB after a second JSON encoding. |
@@ -60,11 +61,31 @@ Owner service-tool answers use the same request collector, downloader, validator
 and preview encoder as the hosted loop. MCP returns image blocks beside metadata,
 without structured content when images are present. Each result maps refs to the
 zero-based image block index in media_images. Each answer allows ten images
-and at most 14 MiB serialized, each preview at most 1 MiB. Its request-local cache
+and at most 14 MiB serialized, each preview at most 1 MiB. When an answer
+reaches ten previews, MCP explains each omission in that answer's notes.
+This leaves seed eligibility and later previews unchanged. The request-local cache
 holds at most ten encoded previews (10 MiB before base64, about 13.34 MiB
-after encoding) and is cleared on disposal. Initial and returned
-originals share ten distinct attempts and 200 MiB reserved bytes, including failed
-downloads. Downloads end after the earliest of 30 seconds, lease deadline and ref
+after encoding) and is cleared on disposal. When a native turn replays an album,
+tool images reserve space in the ten previews. The first inbound images fill the
+remaining places. All eligible originals remain available as seeds.
+
+Read tools can supply ten distinct ready image refs across all rounds.
+Each well-formed ready image ref takes a place even if it expires in the queue
+or exceeds the local file limit. Reusing an inbound or previously returned ref
+costs no additional place. A fresh ref for the same image takes another place.
+Negotiated video originals leave the image allowance intact. Declared and
+returned originals share the 200 MiB byte budget. A failed download keeps
+its place and reserved bytes.
+Each result limits downloads and individual notes to the first ten candidates
+and reports excess candidates by count. Ready photo refs beyond that cutoff
+still take a place. A later result can download them without a second charge.
+The service signals a count refusal with `availability: "missing"` and
+`reason: "request_image_limit"`. A size refusal uses `availability: "too_large"`.
+Neither descriptor has a ref or uses a place. A missing image without a reason
+on an older service stays unavailable. When a cached preview expires, MCP
+omits that image and updates only its note, preserving other refusal reasons.
+
+Downloads end after the earliest of 30 seconds, lease deadline and ref
 expiry. Invalid, unavailable and unsupported media retain bounded cause text.
 Small JPEG/PNG originals remain byte-identical; the pixel/decoder limits above
 apply to every image. The collector is request-local and clears files and caches
@@ -142,3 +163,74 @@ including owner/group/guest, native Claude/Codex, explicit Cloud handoff,
 individual descriptor drops, negotiation absence, overflow and failed downloads.
 Its consecutive-thread tests count real HTTP downloads and inspect delivered
 prompts before and after a real conversation reset.
+
+## Negotiated video originals
+
+`relay_media_video` is claimed only when the paired service's descriptor offers
+it together with `relay_media_in`. On a request that negotiates it, a
+`kind: "video"` descriptor (or a document with a `video/*` type) is admitted on
+the trigger, its direct parent and, with `relay_history_media`, on history
+messages. A ready video downloads through the same lease-bound
+`GET /requests/{id}/media/{ref}` path, file limit (20 MiB; see Large media below), request budget
+(ten descriptors, 200 MiB) and deadlines as a photo, and `<inbound_media>` lists
+it with its `local_path` (`.mp4`, `.mov`, `.webm` and similar by type). It is
+never an image seed. ffprobe checks each downloaded video; bytes that are not a
+video are named as an ordinary file. A restricted run (Claude, or ephemeral
+Codex) then receives up to twelve key frames of it as extra native images,
+within the ten-image input limit shared with photos, and a note with their
+timestamps and a transcript from the local faster-whisper helper, bounded by
+the request deadline less the answer reserve (`digestInboundVideos`). An owner
+Codex session reads the video by its `local_path`: a GPT-6.3 Astra session with
+the Video Understanding app watches it itself, and any other session gets its
+digest from the Codex host (`src/lib/videoInput.ts`). An oversized, unsupported or refused video stays
+on its message with that availability, and `<inbound_media>` names the reason
+(`readable: false`). A history video that fails structural checks is dropped
+like a history photo. A `get_media` result that returns a negotiated video
+descriptor downloads it the same way and tells the agent its local path in the
+result's media notes; refusals there name their reason too.
+
+Without the feature nothing changes: a history video is dropped with the
+index-only diagnostic, a video kind on an anchor refuses the claim as a
+contract violation, and a `video/*` document stays `unsupported_type`.
+`videoMedia.test.ts` builds these cases from the shape of recorded owner claims.
+The service side of this contract, with the recorded claims that showed Celestia
+sending no video descriptor, is in
+`docs/design/relay-video-media-celestia-handoff.md`.
+
+### Large media
+
+`relay_media_large` is claimed only when the service offers it together with
+`relay_media_in` and `relay_media_video`. It lifts the ceiling for video
+originals, anchors, parents and history alike, from the Bot API's 20 MiB to the
+large-media ceiling of the owner media fetch (`MAX_LARGE_MEDIA_FILE_BYTES`,
+2 GiB, the same constant as `OWNER_MEDIA_LIMIT` in `ownerMedia.ts`; see
+`docs/design/relay-media-fetch.md` §4). Photos and documents keep 20 MiB. The
+request budget grows by one large-media ceiling. The file still comes from the
+lease-bound `GET /requests/{id}/media/{ref}`, which then answers with the
+owner media fetch's transfer contract: the service reads files above 20 MB
+through TDLib, and while it prepares one it answers
+`202 {"status":"preparing","retry_after_s":n}` (n from 1 to 30). Delegatus
+waits as told and asks again under the same lease and descriptor expiry.
+
+A large transfer may use the request's own deadline less a 60-second answer
+reserve, where every other download has 30 seconds; a ref that expires sooner
+cuts the timer to its expiry. A `202` outside the strict preparing shape is
+malformed and ends the request, as does a lease lost while Delegatus waits.
+
+Before a file above 20 MiB, Delegatus reserves the file's declared size in the
+owner media fetch's per-filesystem disk budget (`diskBudget.ts`, one budget per
+`st_dev` shared by both): the probe passes only when free space covers the file,
+the 2 GiB reserve and every reservation other relay requests and owner media
+jobs already hold, with no await between that test and the debit. The
+reservation is released when the file is written or removed. A large video that
+runs out of time (`download_deadline`), whose ref expires during the wait
+(`media_unavailable`), or that finds no space in the probe or a full disk
+(`ENOSPC`) during the write (`insufficient_space`) stays on its message, and
+`<inbound_media>` names that reason; the request continues. Without
+`relay_media_large`, a `202` answer is malformed and a ready video above
+20 MiB is refused as before.
+
+The owner media fetch (`relay_owner_history` `action: "media"`) is not used for
+request media: it addresses a group by its chat id and a stored Telegram
+message id under owner-tools authority, while request media is addressed by
+opaque refs under the claim's lease and also covers private chats.

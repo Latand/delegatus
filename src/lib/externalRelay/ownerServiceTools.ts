@@ -6,6 +6,7 @@ import type { PairedRelay, RelayTargetSettings } from "./store";
 import { canonical, createToolLoop, RELAY_TOOL_ROUNDS, toolSleep, type ToolLoopRuntime, type ToolProjection } from "./toolLoop";
 import { compactToolIndex, describeToolIndex, type ToolGuidance } from "./toolIndex";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
+import { ExternalRelayError } from "./client";
 
 export const relayServiceToolsSchema = z.object({
   op: z.enum(["list", "describe", "call"]),
@@ -26,7 +27,7 @@ const note = (result: ToolProjection): string | undefined => {
   if (result.outcome === "verification_failed") return `Verification failed: the saved outcome for ${result.tool} could not be read.`;
   if (result.status === "confirmation_pending") return "Confirmation was requested in the chat; the action has not run. Tell the owner and make no further call.";
   if (result.status === "outcome_unknown" || result.status === "execution_unknown" || result.execution_unknown) return "The action may have happened. Say so; do not repeat it.";
-  if (result.effect === "action" && result.status === "denied") return "This denial may hide a completed effect. Do not repeat the action.";
+  if (result.effect === "action" && result.status === "denied" && !result.refused_before_execution) return "This denial may hide a completed effect. Do not repeat the action.";
   if (result.delivered) return "The service already posted this result in the chat.";
   if (result.truncated && result.next_cursor) return "The result is truncated. Use next_cursor with this same tool to read the next page.";
 };
@@ -99,7 +100,7 @@ export function openOwnerServiceTools(relay: PairedRelay, target: RelayTargetSet
         const round = ++rounds;
         batch = (async (): Promise<BatchReply> => {
           try {
-            await loop.runCalls(calls.map(call => ({ tool: call.tool, arguments: JSON.stringify(call.arguments), cursor: call.cursor ?? null })), round);
+            await loop.runCalls(calls.map(call => ({ tool: call.tool, arguments: JSON.stringify(call.arguments), cursor: call.cursor ?? null })), round, true);
             const identity = (tool: string, argumentsValue: unknown, cursor?: string | null) => canonical({ tool, arguments: cursor ? null : argumentsValue, cursor: cursor ?? null });
             const seen = new Set(loop.results.slice(0, start).filter(result => result.arguments || result.page_of)
               .map(result => identity(result.tool, result.arguments, result.page_of)));
@@ -120,7 +121,10 @@ export function openOwnerServiceTools(relay: PairedRelay, target: RelayTargetSet
             results.push(...repeated.slice(0, calls.length - added.length));
             const reply = { status: "completed", results, callsLeft: loop.callsLeft(), actionSent: loop.actionSent };
             mediaResults.set(reply, added); return reply;
-          } catch { return { status: "relay_tools_unavailable", results: [], callsLeft: 0, actionSent: loop.actionSent }; }
+          } catch (error) {
+            if (error instanceof ExternalRelayError && error.status === 409 && error.code === "lease_lost" && error.payload) lease.lose(true);
+            return { status: "relay_tools_unavailable", results: [], callsLeft: 0, actionSent: loop.actionSent };
+          }
         })();
         batches.set(key, batch);
         active = { key, promise: batch };
@@ -137,6 +141,8 @@ export function openOwnerServiceTools(relay: PairedRelay, target: RelayTargetSet
         const images = presentation?.content ?? [];
         const projections = presentation?.projections ?? originals;
         await check();
+        if (originals.some(row => row.code === "rights_read_required")) batches.delete(key);
+        loop.presented(originals);
         return withRelayImages({ ...reply, ...("results" in reply ? { results: reply.results.map((result, index) => ({ ...result, ...(projections[index] ? { media_notes: projections[index]!.media_notes, media_images: projections[index]!.media_images } : {}) })) } : {}) }, images,
           images.length ? () => { if (!adapter.available) throw new Error("media_unavailable"); media?.assertImages(projections); } : undefined);
       } catch (error) {

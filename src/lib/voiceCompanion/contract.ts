@@ -101,12 +101,14 @@ export type Payload =
   | { type: "context.updated"; project: string | null }
   | { type: "session.ready"; mode: CompanionMode }
   | { type: "session.closed"; reason: "operator" | "tool" | "cap" | "limit" | "transport" | "error" | "content"; incomplete?: boolean; cause?: DropCause; episode?: ConnectionEpisode }
+  | { type: "connection.unsteady"; unsteady: boolean }
   | { type: "input.speech.started"; itemId: Id }
   | { type: "input.speech.stopped"; itemId: Id }
   | { type: "transcript.delta"; speaker: "operator" | "companion"; itemId: Id; responseId?: Id; delta: string }
   | { type: "transcript.final"; speaker: "operator" | "companion"; itemId: Id; responseId?: Id; text: string }
-  /** Whole display segment; final marks a display boundary, never consent. */
-  | { type: "transcript.snapshot"; speaker: "operator" | "companion"; itemId: Id; text: string; final: boolean; startMs?: number; endMs?: number; audioMs?: number }
+  /** Whole display segment; final marks a display boundary, never consent.
+   * A companion snapshot after a fallback can no longer correct that cut. */
+  | { type: "transcript.snapshot"; speaker: "operator" | "companion"; itemId: Id; text: string; final: boolean; startMs?: number; endMs?: number; audioMs?: number; fallbackFor?: Id }
   | { type: "response.started"; responseId: Id; itemId: Id }
   | { type: "response.generated"; responseId: Id; status: "completed" | "cancelled" | "failed" }
   /** A started playback names the line it plays. The same response again names
@@ -154,9 +156,11 @@ export type CompanionEvent = Payload & {
 };
 
 export type CompanionCommand =
-  | ({ type: "episode" } & ConnectionEpisode)
+  | ({ type: "episode"; episodeId?: Id } & ConnectionEpisode)
+  | { type: "poll-recovered"; episodeId: Id; ms: number; failures: number }
+  | { type: "cut"; cutId: Id; cursor: ResumeCursor }
   | { type: "confirmation"; proposalId: Id; decision: "send" | "cancel"; via: "tap" | "speech"; confirmationItemId?: Id }
-  | { type: "interrupt"; responseId: Id }
+  | { type: "interrupt"; responseId: Id; cutId?: Id }
   | { type: "mute"; muted: boolean };
 
 /** A call that dropped and can go on as the same conversation. */
@@ -170,16 +174,19 @@ export interface ResumeCursor {
   heard?: { itemId: Id; playedMs: number };
   unplayed?: Id[];
   operatorOpen?: Id;
+  /** Playback began before its transcript arrived; keep the stop point unknown until that line is identified. */
+  uncertain?: true;
 }
 /** Shared by HTTP admission and the service; no text or authority comes from a cursor. */
 export function resumeCursorValid(value: unknown): value is ResumeCursor {
   const object = (row: unknown): row is Record<string, unknown> => !!row && typeof row === "object" && !Array.isArray(row);
   const id = (row: unknown) => typeof row === "string" && /^[A-Za-z0-9_-]{1,200}$/.test(row);
-  if (!object(value) || Object.keys(value).some(key => !["heard", "unplayed", "operatorOpen"].includes(key))) return false;
+  if (!object(value) || Object.keys(value).some(key => !["heard", "unplayed", "operatorOpen", "uncertain"].includes(key))) return false;
   return (value.heard === undefined || object(value.heard) && Object.keys(value.heard).every(key => ["itemId", "playedMs"].includes(key))
     && id(value.heard.itemId) && Number.isSafeInteger(value.heard.playedMs) && (value.heard.playedMs as number) >= 0)
     && (value.unplayed === undefined || Array.isArray(value.unplayed) && value.unplayed.length <= 64 && value.unplayed.every(id))
-    && (value.operatorOpen === undefined || id(value.operatorOpen));
+    && (value.operatorOpen === undefined || id(value.operatorOpen))
+    && (value.uncertain === undefined || value.uncertain === true);
 }
 
 export interface VoiceCompanionAdapter {

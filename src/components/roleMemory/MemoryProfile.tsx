@@ -6,20 +6,22 @@ import { modelDisplayName } from "@/lib/agent/models";
 import { roleNameById } from "@/components/builderCopy";
 import { useLocale, type TFunction } from "@/lib/i18n";
 import { isCrossProjectRoleScope } from "@/lib/memory/roleScopes";
-import type { RoleMemoryProjectView, ScopeKind } from "@/lib/memory/roleTypes";
+import type { ScopeKind } from "@/lib/memory/roleTypes";
 import type { MemoryProfileView, ProfilePartView } from "@/lib/memory/profileTypes";
+import { SCROLL_FADE } from "@/components/scrollFade";
 import { RoleMark } from "./RoleMark";
+import type { RulesReading } from "./projectRules";
 import type { useMemoryProfile } from "./useMemoryProfile";
 
 const BUTTON = "min-h-8 rounded-lg px-3 text-[12px] font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 [@media(pointer:coarse)]:min-h-11";
 const SOLID = "bg-accent text-white disabled:opacity-60";
 const OUTLINE = "border border-border text-accent hover:bg-sunken disabled:opacity-60";
 
-/** The last 28 px of a scroller fade out over 28 px of padding, so the last row is whole at the end and a row cut by the edge reads as continuing. The same 28 px is the scroller's bottom scroll padding, so a row brought into view lands above the fade. */
-export const SCROLL_FADE = "pb-7 scroll-pb-7 [-webkit-mask-image:linear-gradient(to_bottom,#000_calc(100%_-_28px),transparent)] [mask-image:linear-gradient(to_bottom,#000_calc(100%_-_28px),transparent)]";
-
 /** The profile hook's answer, as the window hands it to the left column. */
 export type ProfileState = ReturnType<typeof useMemoryProfile>;
+
+/** What the left column needs of the rules: their levels and counts, without a rule. */
+export type ProfileRules = Pick<RulesReading, "enabled"> & { scopes: readonly Pick<RulesReading["scopes"][number], "scope" | "kind" | "roleId" | "activeCount" | "leftCount">[] };
 
 /** One row of the level list: a scope that holds rules, or the project or machine, which are always there. */
 export type ProfileLevel = { scope: string; kind: ScopeKind; roleId: string | null; count: number; left: number; summary: ProfilePartView | null };
@@ -35,7 +37,7 @@ function Placeholder({ lines, className = "mt-3" }: { lines: number; className?:
 }
 
 /** Today's summaries read "today 14:02", older ones the short date and the time. */
-function stamp(createdAt: string, locale: string, today: string): string {
+export function stamp(createdAt: string, locale: string, today: string): string {
   const at = new Date(createdAt), tag = locale === "uk" ? "uk-UA" : "en-US", now = new Date();
   const time = at.toLocaleTimeString(tag, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
   return at.toDateString() === now.toDateString() ? `${today} ${time}` : `${at.toLocaleDateString(tag, { day: "numeric", month: "short" })}, ${time}`;
@@ -56,12 +58,12 @@ export function levelLabel(t: TFunction, level: { scope: string; kind: ScopeKind
  * Before the rules arrive the saved profile's own slices stand in, with no
  * departed rules known.
  */
-export function profileLevels(rules: RoleMemoryProjectView | null, profile: MemoryProfileView | null): ProfileLevel[] {
+export function profileLevels(rules: ProfileRules | null, profile: MemoryProfileView | null): ProfileLevel[] {
   const summaryOf = (scope: string) => profile?.slices.find(slice => slice.scope === scope)?.summary ?? null;
   const levels: ProfileLevel[] = rules
     ? rules.scopes
-      .filter(scope => scope.kind === "project" || scope.kind === "machine" || scope.active.length > 0 || (scope.kind === "role" && scope.left.length > 0))
-      .map(scope => ({ scope: scope.scope, kind: scope.kind, roleId: scope.roleId, count: scope.active.length, left: scope.left.length, summary: summaryOf(scope.scope) }))
+      .filter(scope => scope.kind === "project" || scope.kind === "machine" || scope.activeCount > 0 || (scope.kind === "role" && scope.leftCount > 0))
+      .map(scope => ({ scope: scope.scope, kind: scope.kind, roleId: scope.roleId, count: scope.activeCount, left: scope.leftCount, summary: summaryOf(scope.scope) }))
     : (profile?.slices ?? [])
       .filter(slice => slice.count > 0 || slice.kind === "project" || slice.kind === "machine")
       .map(slice => ({ scope: slice.scope, kind: slice.kind, roleId: slice.roleId, count: slice.count, left: 0, summary: slice.summary }));
@@ -84,7 +86,7 @@ const ROW = "flex w-full min-w-0 gap-2 rounded-lg px-2 py-1.5 text-left focus-vi
 
 /** The window's left column: the profile's summary, the levels and what the agents ran into. One scroller. */
 export function MemoryProfile({ rules, profile, levels, selected, mobile, onSelect }: {
-  rules: RoleMemoryProjectView | null;
+  rules: ProfileRules | null;
   profile: ProfileState;
   levels: ProfileLevel[];
   /** The row to draw as chosen: none on a phone, where a row opens a screen instead. */
@@ -97,7 +99,7 @@ export function MemoryProfile({ rules, profile, levels, selected, mobile, onSele
   /* The saved profile can be shown while its full rule records are still loading.
      Actions that need those records remain unavailable until they arrive. */
   const countKnown = rules !== null || view !== null;
-  const count = rules ? rules.scopes.reduce((n, scope) => n + scope.active.length, 0) : view?.ruleCount ?? 0;
+  const count = rules ? rules.scopes.reduce((n, scope) => n + scope.activeCount, 0) : view?.ruleCount ?? 0;
   const hasParts = !!view?.overall || !!view?.slices.some(slice => slice.summary);
   const code = countKnown && !count ? null : error ?? view?.run?.errors[0]?.code;
   const overall = count ? view?.overall : null;

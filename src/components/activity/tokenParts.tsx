@@ -236,6 +236,18 @@ export function trustKey(answer: ActivityTokensResponse): MessageKey {
   return answer.coverage.complete ? "activity.tokens.coverage.partial" : "activity.tokens.coverage.lower";
 }
 
+/** The gap the page always names: cloud work leaves no transcript to read.
+    Where an account's total was read, Codex use outside this machine is
+    estimated beside the totals; Codex Cloud is only one possible source of it. */
+export function cloudLine({ answer, locale, t }: TokenCtx): string {
+  const from = answer.coverage.claudeCloudFrom;
+  const estimated = Boolean(answer.codexOutside);
+  // An open tab can outlive a rollback to a server that does not send the date.
+  if (!from) return t(estimated ? "activity.tokens.coverage.cloudEstimatedCodex" : "activity.tokens.coverage.cloudCodex");
+  return t(estimated ? "activity.tokens.coverage.cloudEstimated" : "activity.tokens.coverage.cloud",
+    { date: zoned(from, locale, answer.params.tz, { day: "numeric", month: "long" }) });
+}
+
 /** The lines the coverage popover and the drawer both start with. */
 export function coverageLines(ctx: TokenCtx): string[] {
   const { answer, locale, t } = ctx;
@@ -243,6 +255,7 @@ export function coverageLines(ctx: TokenCtx): string[] {
   return [
     coverage.countedFrom !== null ? t("activity.tokens.coverage.from", { date: zoned(coverage.countedFrom, locale, answer.params.tz, { day: "numeric", month: "long" }) }) : null,
     !coverage.complete && coverage.pendingBytes > 0 ? t("activity.tokens.coverage.pending", { value: bytesText(coverage.pendingBytes, locale, t) }) : null,
+    cloudLine(ctx),
     t("activity.tokens.coverage.members"),
     t("activity.tokens.coverage.compaction"),
   ].filter((line): line is string => line !== null);
@@ -435,7 +448,8 @@ export function ColumnChart({ buckets, bucket, by, named, height, ctx }: {
   const [box, width] = useWidth<HTMLDivElement>();
   const [tip, setTip] = useState<{ index: number; anchor: TipAnchor } | null>(null);
   const clip = useId().replace(/:/g, "");
-  const left = 46;
+  /* Holds «500 млн», the widest scale label. */
+  const left = 54;
   const bottom = 20;
   const top = 6;
   const innerW = Math.max(0, width - left - 4);
@@ -461,7 +475,10 @@ export function ColumnChart({ buckets, bucket, by, named, height, ctx }: {
     else uncountedRuns.push({ from: index, to: index });
   });
 
-  /* A tick names its month where the month changes since the last tick drawn. */
+  /* A tick names its month where the month changes since the last tick drawn.
+     One that would stand closer than 4px to the last is left out; 6px is a
+     character's width at this size. */
+  const tickX = (index: number) => Math.max(left + index * band + band / 2, left + 14);
   const ticks: Array<{ index: number; text: string }> = [];
   let lastMonth = -1;
   buckets.forEach((entry, index) => {
@@ -469,7 +486,10 @@ export function ColumnChart({ buckets, bucket, by, named, height, ctx }: {
     if (hour) { ticks.push({ index, text: zoned(entry.start, locale, tz, { hour: "2-digit", hourCycle: "h23" }) }); return; }
     const date = bucketDate(entry.start, tz);
     const month = Number(date.slice(5, 7));
-    ticks.push({ index, text: month !== lastMonth ? zoned(entry.start + NOON, locale, tz, { day: "numeric", month: "short" }) : String(Number(date.slice(8))) });
+    const text = month !== lastMonth ? zoned(entry.start + NOON, locale, tz, { day: "numeric", month: "short" }) : String(Number(date.slice(8)));
+    const last = ticks.at(-1);
+    if (last && tickX(index) - tickX(last.index) < (last.text.length + text.length) * 3 + 4) return;
+    ticks.push({ index, text });
     lastMonth = month;
   });
   const bucketName = (entry: ChartBucket) => {
@@ -524,7 +544,7 @@ export function ColumnChart({ buckets, bucket, by, named, height, ctx }: {
             );
           })}
           {ticks.map(({ index, text }) => (
-            <text key={`l${index}`} x={Math.max(left + index * band + band / 2, left + 14)} y={height - 5} textAnchor="middle" fontSize={10} fill="var(--color-muted)" className="tabular-nums" aria-hidden data-token-tick="">
+            <text key={`l${index}`} x={tickX(index)} y={height - 5} textAnchor="middle" fontSize={10} fill="var(--color-muted)" className="tabular-nums" aria-hidden data-token-tick="">
               {text}
             </text>
           ))}

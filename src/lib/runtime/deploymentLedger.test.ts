@@ -83,6 +83,15 @@ test("the latest deployment is the newest one, not the one the id ordering happe
   expect(tail).toEqual({ state: "ok", value: [HISTORY[3]!.status] });
 });
 
+test("the projection window shares the latest read and bounds older payloads", () => {
+  const rows = Array.from({ length: 25 }, (_, i) => ({
+    status: status({ id: `deploy_${i}`, phase: "succeeded", createdAt: new Date(i * 1000).toISOString() }),
+    updatedAt: i * 1000,
+  }));
+  const result = latestLedgerDeployment(ledger("window", rows), true);
+  expect(result).toEqual({ state: "ok", value: rows[24]!.status, recent: rows.slice(-20).reverse().map(row => row.status) });
+});
+
 test("a ledger whose newest deployment did roll back still says so", () => {
   const env = ledger("regressed", [
     ...HISTORY,
@@ -139,6 +148,10 @@ test("a corrupt older record does not make the newest one unreadable, and a corr
   ]);
   const latest = latestLedgerDeployment(env);
   expect(latest.state === "ok" && latest.value?.deploymentId).toBe("deploy_a2");
+
+  const projected = latestLedgerDeployment(env, true);
+  expect(projected.state === "ok" && projected.value?.deploymentId).toBe("deploy_a2");
+  expect(projected.recent?.map(row => row.deploymentId)).toEqual(HISTORY.map(row => row.status.deploymentId).reverse());
 
   const broken = ledger("corrupt-newest", [
     ...HISTORY,

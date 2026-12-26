@@ -9,6 +9,7 @@ import { agentPublicationIdentityEnv } from "@/lib/git/agentPublicationIdentity"
 import { viewerControlOrigin, viewerControlToken, VIEWER_CONTROL_TOKEN_ENV } from "@/lib/mcp/controlEndpoint";
 import { mcpHttpAccessToken, mcpHttpLoopbackBound, MCP_HTTP_ACCESS_HEADER, MCP_HTTP_ACCESS_ENV } from "@/lib/mcp/httpAccess";
 import { stableMcpRuntimeRoot } from "@/runtime-host/mcpRuntimeRelease";
+import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 
 import { viewerMcpStateContext } from "../../../bin/mcp-state-paths.mjs";
 
@@ -42,6 +43,16 @@ const MCP_APPROVAL_SETTINGS = [
   "enabledMcpjsonServers",
   "disabledMcpjsonServers",
 ] as const;
+
+/** Claude Code asks an MCP server for protocol 2026-07-28 before `initialize`,
+    under its own 5 s deadline. The Viewer's server speaks up to 2025-11-25, so
+    the question can only cost a launch time: when it times out and the
+    `initialize` after it fails too, the CLI reports the question's timeout,
+    drops the real failure, and `assertViewerMcpTools` ends the launch with it.
+    `legacy` asks nothing: `initialize` has the whole `MCP_TIMEOUT` and a
+    refusal keeps the server's own text. The CLI retries a transient refusal,
+    and the stream host waits for those retries (`viewerMcpRetryMs`). */
+const CLAUDE_MCP_NEGOTIATION_ENV = "MCP_PROTOCOL_NEGOTIATION";
 
 /** Every native multi-agent entry point in the installed Claude CLI (#381 audit,
     CLI 2.1.214): subagent spawns (Task, Agent), Workflow orchestration scripts,
@@ -113,7 +124,7 @@ export function viewerMcpServerEnv(source: McpEnvironment = process.env, overrid
   for (const [name, value] of Object.entries(normalizedOverrides)) {
     // The launching installation owns these paths. Account registrations can
     // outlive an installation or retain an agent's throw-away config root.
-    if (["LLV_STATE_DIR", "XDG_CONFIG_HOME", "LLV_VIEWER_DEPLOY_TARGET", "LLV_STRUCTURED_HOST"].includes(name)) continue;
+    if (["LLV_STATE_DIR", "XDG_CONFIG_HOME", "LLV_VIEWER_DEPLOY_TARGET", "LLV_STRUCTURED_HOST", MCP_INITIALIZE_DEADLINE_ENV].includes(name)) continue;
     if (name !== "LLV_TOKEN" && name !== VIEWER_CONTROL_TOKEN_ENV) env[name] = value;
   }
   const effective = { ...source, ...env };
@@ -530,12 +541,17 @@ export function applyClaudeSpawnPolicy(
   ])];
   if (disabledMcpjsonServers.length > 0) approvalSettings.disabledMcpjsonServers = disabledMcpjsonServers;
   const memoryOff = engineMemoryOff(options);
+  /* `--settings` outranks the launch env and the account's own settings, which
+     a provider launch never reads, so it carries the value they name. */
+  const mcpNegotiation = record(sourceSettings.env)?.[CLAUDE_MCP_NEGOTIATION_ENV]
+    ?? ((options.publicationEnv ?? process.env)[CLAUDE_MCP_NEGOTIATION_ENV] || "legacy");
   atomicWrite(result.settingsPath, JSON.stringify({
     ...settingsWithoutMcp,
     ...approvalSettings,
     ...(memoryOff ? { autoMemoryEnabled: false } : {}),
     // Claude reapplies settings.env after startup, over the child's launch env.
     env: { ...(record(settingsWithoutMcp.env) ?? {}), ...publicationIdentity,
+      [CLAUDE_MCP_NEGOTIATION_ENV]: mcpNegotiation,
       ...(memoryOff ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
     hooks: { ...hooks, PreToolUse: preToolUse,
       ...(memoryHook ? { UserPromptSubmit: [...promptHooks, { hooks: [memoryHook] }] } : {}) },
