@@ -1,3 +1,4 @@
+import { providerThrottleAdmission } from "@/lib/limitsThrottle";
 import { claudeSpawnTier } from "@/lib/agent/models";
 import { LIMITS_RATE_LIMITED_REASON, modelTierWindows, tierWindowKey, type EngineLimits, type LimitWindow, type LimitsProvenance, type QuotaWindowKey } from "@/lib/types";
 
@@ -39,9 +40,12 @@ export function failedQuotaReading(previous: DurableQuotaObservation, now: numbe
   if (attempt?.throttleAt && prior.throttleAt === attempt.throttleAt && prior.reason === reason) return previous;
   const stale = prior.source === "live" && (previous.failedPollAt != null && previous.failedPollAt < now
     || now - Date.parse(previous.observedAt) > quotaFreshMs(prior));
-  const retryAt = attempt?.retryAt;
+  const wait = providerThrottleAdmission(prior, now);
+  const retryAt = wait && !(Date.parse(attempt?.retryAt ?? "") > Date.parse(wait.retryAt))
+    ? wait.retryAt : attempt?.retryAt;
   return { ...previous, failedPollAt: now, provenance: {
     ...prior, reason, retryAt: retryAt ?? null,
+    providerRetryAt: attempt?.providerRetryAt ?? wait?.retryAt ?? null,
     throttleAt: retryAt ? attempt?.throttleAt ?? new Date(now).toISOString() : null,
     ...(stale ? { source: "cache" as const, staleSince: previous.observedAt } : {}),
   } };

@@ -70,7 +70,18 @@ The shared disk cache and the quota row carry the deadline. The worker,
 footer and launch checks respect it. For freshness, a longer provider wait
 replaces the three-minute retry allowance, up to 15 minutes. A ten-minute
 wait therefore gives a busy reading at most 21 minutes. A longer provider
-deadline still blocks probes for its full duration.
+deadline still blocks probes for its full duration. The worker schedules a
+Claude wake when a deadline lands between minute ticks. A failed manual
+override keeps the outstanding provider deadline even when the new failure
+has another cause. The active account line keeps the retry time in its
+warning while the last reading is still fresh.
+
+Launch checks update the observation after credential validation. A new
+exhausted window or a demand to sign in takes effect before another launch
+can reuse the row during backoff. An operator read publishes its Claude
+snapshot only after checking the account and credentials again. A timeout
+counts as a miss, as does a failed Codex read with only an older transcript.
+Turbo checks a retained zero balance against its own observation time.
 
 The accounts panel, account limits tool, launch selection, automatic
 balancing, seat rotation and pause conditions, proactive reserve, footer,

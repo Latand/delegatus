@@ -40,6 +40,8 @@ export { createMigrationDeliveryPort } from "./deliveryPort";
 import { ACCOUNT_MIGRATION_PASS_INTERVAL_MS, HELD_DRAIN_PASS_BUDGET_MS, registerAccountMigrationTick } from "./controllerSignal";
 import type { SuccessorProviderPort } from "./contracts";
 import { RegisteredSuccessorProvider } from "./provider";
+import { providerThrottleAdmission } from "@/lib/limitsThrottle";
+import { QUOTA_RETRY_MS } from "./quotaPolicy";
 import { QuotaController } from "./quotaController";
 import { safeProviderDiagnostic } from "./safeHistoryCopy";
 import { requestStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySignal";
@@ -93,7 +95,7 @@ const quotaOwners = quotaHost.__llvMigrationQuotaEngineOwners ??= new WeakMap();
 
 /** Per-engine probe ownership survives a cycle deadline. A later cycle can
  * keep healthy engines moving while it reuses the timed-out engine's owner. */
-function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS, periodic = false): QuotaTickOwner {
+function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = QUOTA_TICK_DEADLINE_MS, periodic = false, claudeOnly = false): QuotaTickOwner {
   let owners = quotaOwners.get(registry);
   if (!owners) quotaOwners.set(registry, owners = new WeakMap());
   let active = owners.get(quota);
@@ -101,8 +103,12 @@ function ownedQuotaTick(registry: AgentRegistry, quota: QuotaPort, deadlineMs = 
   const owner: QuotaTickOwner = { outcomes: [null, null, null, null], settled: false, listeners: new Set() };
   void withoutOperationLease(() => Promise.all(
     QUOTA_ENGINES.map(async (engine, index) => {
+      if (claudeOnly && engine !== "claude") return;
       const alreadyRunning = active!.get(engine);
-      if (alreadyRunning) {
+      // A regular tick just before the deadline may still be reading a peer.
+      // Recheck the due accounts as soon as its engine slot is released.
+      if (claudeOnly && alreadyRunning) await alreadyRunning;
+      if (active!.has(engine)) {
         owner.outcomes[index] = { status: "fulfilled", value: undefined };
         return;
       }
@@ -514,15 +520,17 @@ const globalController = globalThis as unknown as {
   __llvAccountMaintenanceStopPolling?: () => void;
 };
 
+function schedulePoll(run: () => void, delayMs: number) {
+  const timer = setTimeout(run, delayMs);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
 /** Space inventory from completion so a slow pass always yields a full idle
     interval, even when it ran longer than the polling period (#1983). */
 export function pollAccountMigrationInventory(
   controller: Pick<AccountMigrationController, "poll">,
-  schedule: (run: () => void, delayMs: number) => () => void = (run, delayMs) => {
-    const timer = setTimeout(run, delayMs);
-    timer.unref?.();
-    return () => clearTimeout(timer);
-  },
+  schedule: (run: () => void, delayMs: number) => () => void = schedulePoll,
   report: (outcome: "done" | "failed", durationMs: number) => void = () => {},
 ): () => void {
   let stopped = false;
@@ -546,13 +554,34 @@ export function pollAccountMigrationInventory(
  * restarting or waiting for the transcript catalog. Request-driven passes
  * coalesce with this poll on the same quota owner. */
 export function pollAccountQuota(registry: AgentRegistry, quota: QuotaPort,
-  schedule?: Parameters<typeof pollAccountMigrationInventory>[1], deadlineMs = QUOTA_TICK_DEADLINE_MS,
+  schedule: Parameters<typeof pollAccountMigrationInventory>[1] = schedulePoll, deadlineMs = QUOTA_TICK_DEADLINE_MS,
   onStuck: (unsettledMs: number) => void = endStuckQuotaWorker): () => void {
-  return pollAccountMigrationInventory({ poll: async () => {
+  // Retry-After starts at response time. A minute tick can fall just before
+  // its deadline, so wake Claude separately within the coming minute.
+  const retries = new Set<() => void>();
+  const stop = pollAccountMigrationInventory({ poll: async () => {
     const unsettled = quota.unsettledForMs?.() ?? 0;
     if (unsettled >= QUOTA_STUCK_MS) onStuck(unsettled);
-    else ownedQuotaTick(registry, quota, deadlineMs, true);
+    else {
+      const now = Date.now();
+      const deadlines = new Set<number>();
+      for (const row of registry.quotaObservations("claude")) {
+        const wait = providerThrottleAdmission(row.provenance, now);
+        if (!wait) continue;
+        const due = Math.max(Date.parse(wait.retryAt), (row.failedPollAt ?? 0) + QUOTA_RETRY_MS);
+        if (due < now + ACCOUNT_MIGRATION_PASS_INTERVAL_MS) deadlines.add(due);
+      }
+      for (const due of deadlines) {
+        const cancel = schedule(() => {
+          retries.delete(cancel);
+          ownedQuotaTick(registry, quota, deadlineMs, true, true);
+        }, Math.max(0, due - Date.now()));
+        retries.add(cancel);
+      }
+      ownedQuotaTick(registry, quota, deadlineMs, true);
+    }
   } }, schedule);
+  return () => { stop(); for (const cancel of retries) cancel(); retries.clear(); };
 }
 
 /** Every read ends within its 20-second engine deadline unless something under

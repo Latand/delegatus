@@ -1,3 +1,4 @@
+import { providerThrottleAdmission } from "@/lib/limitsThrottle";
 import { quotaFreshMs, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime, quotaWindowExpired } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
@@ -98,7 +99,8 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
     ? now >= reachedAt && now - reachedAt <= freshMs && reachedSource === "live"
     : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
   if (codex && reached) return { kind: "exhausted", resetsAt: null };
-  if (authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
+  if (observation.authenticated === false && ((authFresh && observationFresh)
+    || (observation.engine === "claude" && providerThrottleAdmission(observation.provenance, now)))) return { kind: "unavailable" };
   if ((codex || observation.engine === "claude") && (!paidCredits || ranking)) {
     // A terminal window has its own clock. It can hold while auth is unknown
     // or another window's reading is stale.

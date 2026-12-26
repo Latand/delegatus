@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { accountProbeIdentity } from "./accountMutation";
+import { accountsCollectionRevision } from "./accountsStore";
 import { currentObservation } from "./accountProjection";
 import { creditGuardUsedPercent } from "./creditGuard";
 import { accountCreditGuardBlock } from "./creditPolicy";
@@ -105,27 +107,66 @@ export async function refreshAccountLimits(engine: MigrationEngine, accountId: s
     const row = (deps.registry ?? agentRegistry()).quotaObservations?.(engine).find(item => item.accountId === accountId);
     if (claudeProbeDeferred(accountId, now, row)) return { kind: "probe_failed", detail: "oauth-rate-limited" };
   }
+  const revision = accountsCollectionRevision();
   const found = probe.list(engine).find((candidate) => candidate.id === accountId);
   if (!found) return { kind: "unknown_account" };
-  const account: ClaudeAccount | CodexAccount = engine === "claude" ? found as ClaudeAccount : found as CodexAccount;
+  const account = found as ClaudeAccount | CodexAccount;
+  const registry = deps.registry ?? agentRegistry();
+  const failed = (error: unknown): LimitsRefreshResult => ({
+    kind: "probe_failed", detail: redactAppServerDetail(error instanceof Error ? error.message : String(error)),
+  });
+  const claude = engine === "claude";
+  const identity = claude ? accountProbeIdentity(account) : undefined;
+  let publish: (() => void) | undefined;
   try {
-    const observation = await Promise.race([
-      probe.probe(engine, account, now, deps.phase === "spawn-admission" && engine === "claude" ? { reset: true } : { force: true }),
-      probeTimeout(deps.timeoutMs ?? PROBE_TIMEOUT_MS),
-    ]);
-    return { kind: "refreshed", account, observation: await recordLiveObservationOffLoop(observation, account.kind, { ...deps, now }), probed: observation };
+    const credential = claude ? await probe.credentialIdentity?.(engine, account) : undefined;
+    if (credential === null || claude && revision !== accountsCollectionRevision()) return failed("credential-identity-changed");
+    let observation: QuotaObservation;
+    let failure: LimitsRefreshResult | undefined;
+    try {
+      observation = await Promise.race([
+        probe.probe(engine, account, now, claude ? {
+          ...(deps.phase === "spawn-admission" ? { reset: true } : { force: true }),
+          stageSnapshot: commit => { publish = commit; },
+        } : { force: true }),
+        probeTimeout(deps.timeoutMs ?? PROBE_TIMEOUT_MS),
+      ]);
+    } catch (error) {
+      failure = failed(error);
+      const reason = error instanceof Error && error.message === "quota-probe-timeout" ? "quota-probe-timeout" : "quota-probe-failed";
+      if (!claude) {
+        logQuotaEvent({ engine, accountId, accountKind: account.kind, envelope: null,
+          probePhase: deps.phase ?? "operator-refresh", provenance: "unavailable", reasonCode: reason });
+        return failure;
+      }
+      observation = { engine, accountId, observedAt: now, authenticated: null, limits: null,
+        provenance: { source: "unavailable", reason, staleSince: null } };
+    }
+    if (!claude) return { kind: "refreshed", account,
+      observation: await recordLiveObservationOffLoop(observation, account.kind, { ...deps, now }), probed: observation };
+
+    const catalog = await (probe.listAsync?.(engine, new Set([accountId])) ?? probe.list(engine));
+    const current = catalog.find(candidate => candidate.id === accountId);
+    const checked = await probe.credentialIdentity?.(engine, account);
+    const write = (): LimitsRefreshResult => {
+      if (!current || revision !== accountsCollectionRevision()) return failed("account-changed");
+      const changed = identity !== accountProbeIdentity(current) || checked !== credential
+        || observation.accountId !== accountId || observation.engine !== engine;
+      const attempt = changed ? { engine, accountId, observedAt: now, authenticated: false, limits: null,
+        provenance: { source: "unavailable" as const, reason: "credential-identity-changed", staleSince: null } } : observation;
+      const durable = recordLiveObservation(attempt, account.kind, { ...deps, registry, now });
+      if (changed) {
+        forgetCachedLimits(engine, accountId, now);
+        return failed("credential-identity-changed");
+      }
+      if (!failure && Date.parse(durable.observedAt) <= now && (durable.failedPollAt ?? 0) <= now) publish?.();
+      return failure ?? { kind: "refreshed", account, observation: durable, probed: observation };
+    };
+    return registry.deliveryWriteOrBusy
+      ? await registry.deliveryWriteOrBusy({ label: "quota.live-observation" }, write) : write();
   } catch (error) {
-    const detail = redactAppServerDetail(error instanceof Error ? error.message : String(error));
-    logQuotaEvent({
-      engine,
-      accountId,
-      accountKind: account.kind,
-      envelope: null,
-      probePhase: deps.phase ?? "operator-refresh",
-      provenance: "unavailable",
-      reasonCode: detail === "quota-probe-timeout" ? "quota-probe-timeout" : "quota-probe-failed",
-    });
-    return { kind: "probe_failed", detail };
+    // Writer or catalog failures are not additional provider attempts.
+    return failed(error);
   }
 }
 

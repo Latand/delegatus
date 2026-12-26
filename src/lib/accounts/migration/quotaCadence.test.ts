@@ -11,7 +11,7 @@ import * as events from "@/lib/events";
 import * as credentials from "../claudeCredentials";
 import { setSubscriptionApiConsent } from "../subscriptionApiConsent";
 import { resolvePinnedSpawnAdmission } from "@/lib/runtime/structuredSpawn";
-import { claudeAdmissionRead, readLimits } from "@/lib/limits";
+import { cachedLimitsProvenance, claudeAdmissionRead, claudeProbeDeferred, readLimits } from "@/lib/limits";
 import { accountLimitRows } from "@/lib/mcp/compactAnswers";
 import { AgentRegistry } from "@/lib/agent/registry";
 import * as cli from "@/lib/agent/claudeHeadless";
@@ -19,7 +19,7 @@ import { effectiveRemaining, quotaFreshMs } from "./quotaPolicy";
 import { accountProjection } from "../accountProjection";
 import { proactiveAccountReserveError } from "../proactiveReserve";
 import { creditGuardBlock } from "../creditGuard";
-import { seatQuotaTriggerUsedPercent, selectHeadlessAccount } from "../headlessSelection";
+import { accountQuotaVerdict, seatQuotaTriggerUsedPercent, selectHeadlessAccount } from "../headlessSelection";
 import { refreshAccountLimits } from "../liveLimits";
 import { QuotaController, claudeQuotaObservation, durableQuotaObservation, type QuotaProbePort } from "./quotaController";
 
@@ -525,4 +525,238 @@ test("admission backoff doubles across restarts, holds past reset and caps only 
       delete (globalThis as { __llvLimitsCache?: unknown }).__llvLimitsCache;
     }
   } finally { setSystemTime(); registry.mockRestore(); f.close(); }
+});
+
+test.each(["exhaustion", "reauth"] as const)("launch admission preserves %s during a later provider wait", async outcome => {
+  const f = fixture();
+  f.accounts.splice(1);
+  const registry = spyOn(registries, "agentRegistry").mockReturnValue(f.registry);
+  const account = f.accounts[0]!;
+  const pinned = () => resolvePinnedSpawnAdmission("claude", { engine: "claude", accountId: account.id, kind: account.kind,
+    home: account.home, transcriptRoot: account.projectsDir, env: { NODE_ENV: "test" } });
+  try {
+    await f.poll(0);
+    const row = () => f.registry.quotaObservations("claude")[0]!;
+    expect(row().provenance.pollMinutes).toBe(30);
+    setSystemTime(new Date(start + minute));
+    f.meter.weekly[0] = 90;
+    await pinned();
+    expect(row().provenance.pollMinutes).toBe(3);
+    setSystemTime(new Date(start + 2 * minute));
+    if (outcome === "exhaustion") {
+      f.meter.weekly[0] = 100;
+      expect((await pinned()).kind).toBe("retry-at");
+    } else {
+      await claudeAdmissionRead("0", async () => ({ source: "unavailable", data: null, reason: "oauth-reauthentication-required" }));
+      expect(row().authenticated).toBe(false);
+      expect(row().limits).toBeNull();
+    }
+    setSystemTime(new Date(start + 3 * minute));
+    await claudeAdmissionRead("0", async () => ({ source: "unavailable", data: null, reason: "oauth-rate-limited", retryAt: start + 23 * minute }));
+    const calls = f.calls.length;
+    for (const tick of [4, 22]) {
+      setSystemTime(new Date(start + tick * minute));
+      expect((await pinned()).kind).toBe(outcome === "exhaustion" ? "retry-at" : "unavailable");
+      expect(accountQuotaVerdict([row()], "0", Date.now()).capacity).toBe(outcome === "exhaustion" ? "exhausted" : "unavailable");
+    }
+    expect(f.calls.length).toBe(calls);
+  } finally { setSystemTime(); registry.mockRestore(); f.close(); }
+});
+
+test.each(["network", "timeout"] as const)("a failed force (%s) cannot shorten the provider deadline after restart", async failure => {
+  const f = fixture();
+  f.accounts.splice(1);
+  const account = f.accounts[0]!;
+  const registry = spyOn(registries, "agentRegistry").mockReturnValue(f.registry);
+  const active = spyOn(claude, "claudeAccountForSpawn").mockReturnValue(account);
+  const inactive = spyOn(codex, "accountForSpawn").mockReturnValue({ ...account, sessionsDir: account.projectsDir });
+  const { request, restore } = refuseUsage(600);
+  try {
+    await f.poll(0);
+    const force = (tick: number) => refreshAccountLimits("claude", "0", { registry: f.registry, probe: f.probe, now: start + tick * minute });
+    f.meter.timeout = true;
+    await force(2);
+    expect(request).toHaveBeenCalledTimes(1);
+    if (failure === "network") request.mockRejectedValueOnce(Error("offline"));
+    else setSubscriptionApiConsent(false);
+    await force(3);
+    const deadline = start + 12 * minute;
+    delete (globalThis as { __llvLimitsCache?: unknown }).__llvLimitsCache;
+    const row = f.registry.quotaObservations("claude")[0]!;
+    for (const meta of [row.provenance, cachedLimitsProvenance("claude", "0")]) {
+      expect(meta?.reason).not.toBe("oauth-rate-limited");
+      expect(meta?.retryAt).toBe(new Date(deadline).toISOString());
+    }
+    expect(claudeProbeDeferred("0", deadline - 1)).toBe(true);
+    expect(claudeProbeDeferred("0", deadline, row)).toBe(false);
+    expect(await restartedWorker(f, 6 * minute)).toBe("0");
+    const calls = f.calls.length;
+    setSystemTime(new Date(deadline - 1));
+    await f.poll(12 * minute - 1);
+    await readLimits({ now: () => f.meter.now, codexLiveReader: async () => { throw Error("offline"); } });
+    let launched = false;
+    await claudeAdmissionRead("0", async () => { launched = true; throw Error("early"); });
+    expect(launched).toBe(false);
+    expect(f.calls).toHaveLength(calls);
+    f.meter.timeout = false;
+    await f.poll(12 * minute);
+    expect(f.calls).toHaveLength(calls + 2);
+    expect(f.registry.quotaObservations("claude")[0]!.provenance.reason).toBeNull();
+  } finally { setSystemTime(); restore(); inactive.mockRestore(); active.mockRestore(); registry.mockRestore(); f.close(); }
+});
+
+test.each(["changed", "newer", "removed"] as const)("forced Claude refresh rechecks ownership before publishing (%s)", async mode => {
+  const f = fixture();
+  f.accounts.splice(1);
+  let generation = "first";
+  f.probe.credentialIdentity = () => generation;
+  const read = f.probe.probe;
+  const force = (tick: number) => refreshAccountLimits("claude", "0", { registry: f.registry, probe: f.probe, now: start + tick * minute });
+  try {
+    await f.poll(0);
+    f.meter.weekly[0] = 15;
+    f.probe.probe = async (...args) => {
+      const result = await read(...args);
+      generation = "second";
+      if (mode === "removed") f.accounts.splice(0);
+      if (mode === "newer") {
+        f.probe.probe = read;
+        f.meter.weekly[0] = 96;
+        expect((await force(2)).kind).toBe("refreshed");
+      }
+      return result;
+    };
+    expect((await force(1)).kind).toBe("probe_failed");
+    const row = f.registry.quotaObservations("claude")[0]!;
+    if (mode === "changed") {
+      expect(row.authenticated).toBe(false);
+      expect(accountQuotaVerdict([row], "0", start + minute).capacity).toBe("unavailable");
+      expect(cachedLimitsProvenance("claude", "0")).toBeNull();
+    } else {
+      const expected = mode === "newer" ? 96 : 49;
+      expect(row.limits?.weekly?.usedPercent).toBe(expected);
+      const cache = JSON.parse(fs.readFileSync(path.join(process.env.LLV_STATE_DIR!, "limits-cache.json"), "utf8"));
+      expect(cache.engines.claude["0"].data.weekly.usedPercent).toBe(expected);
+    }
+  } finally { f.close(); }
+});
+
+test("thrown refresh timeouts count once each and a late failure cannot overwrite a recovery", async () => {
+  const f = fixture();
+  f.accounts.splice(1);
+  const force = (tick: number) => refreshAccountLimits("claude", "0", { registry: f.registry, probe: f.probe, now: start + tick * minute });
+  const read = f.probe.probe;
+  try {
+    await force(1);
+    const row = () => f.registry.quotaObservations("claude")[0]!;
+    const good = row();
+    f.probe.probe = async () => { throw Error("quota-probe-timeout"); };
+    for (const tick of [2, 5]) {
+      expect((await force(tick)).kind).toBe("probe_failed");
+      const now = start + tick * minute;
+      expect(row()).toMatchObject({ observedAt: good.observedAt, authCheckedAt: good.authCheckedAt,
+        failedPollAt: now, limits: good.limits, provenance: { reason: "quota-probe-timeout" } });
+      expect(accountProjection(row(), true, now).limits.state).toBe(tick === 2 ? "fresh" : "stale");
+    }
+    f.probe.probe = async () => {
+      f.probe.probe = read;
+      await force(7);
+      throw Error("offline");
+    };
+    expect((await force(6)).kind).toBe("probe_failed");
+    expect(row().observedAt).toBe(new Date(start + 7 * minute).toISOString());
+    expect(row().failedPollAt).toBeUndefined();
+  } finally { f.close(); }
+});
+
+test.each([false, true])("an older Codex fallback counts both misses and preserves a paid stop (%s)", async paid => {
+  const f = fixture();
+  f.accounts.splice(1);
+  f.probe.probe = async (engine, account, now) => {
+    const live = now === start;
+    const observedAt = live ? start : start - minute;
+    return { engine, accountId: account.id, observedAt, authenticated: live ? true : null,
+      provenance: { source: live ? "live" : "transcript", reason: live ? null : "transcript-fallback", staleSince: null },
+      limits: { session: { usedPercent: live ? paid ? 99 : 91 : 15, resetsAt: null },
+        weekly: null, plan: null, capturedAt: observedAt / 1000,
+        credits: { hasCredits: live && paid, unlimited: false, balance: null, observedAt: observedAt / 1000 } } };
+  };
+  const worker = new QuotaController(f.registry, f.probe, "fixture", () => f.meter.now, undefined, async () => {});
+  try {
+    for (const tick of [0, 3, 6]) {
+      f.meter.now = start + tick * minute;
+      await worker.tick("codex", undefined, { periodic: true });
+      const row = f.registry.quotaObservations("codex")[0]!;
+      expect(row.observedAt).toBe(new Date(start).toISOString());
+      expect(row.authCheckedAt).toBe(row.observedAt);
+      expect(row.failedPollAt).toBe(tick ? f.meter.now : undefined);
+      expect(row.provenance.reason).toBe(tick ? "transcript-fallback" : null);
+      expect(accountProjection(row, true, f.meter.now).limits.state).toBe(tick === 6 ? "stale" : "fresh");
+      expect(accountQuotaVerdict([row], "0", f.meter.now).capacity).toBe(paid ? "exhausted" : tick === 6 ? "unknown" : "available");
+    }
+  } finally { f.close(); }
+});
+
+test("the quota poll wakes at a delayed refusal's exact deadline and keeps headroom while retrying", async () => {
+  const { pollAccountQuota } = await import("./controller");
+  const f = fixture();
+  f.accounts.splice(1);
+  f.meter.weekly[0] = 91;
+  const { restore } = refuseUsage(600);
+  const timers = new Map<number, () => void>();
+  const finish = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  const started = start + 3 * minute;
+  const retryAt = started + 8_000 + 10 * minute;
+  const read = f.probe.probe;
+  const worker = new QuotaController(f.registry, f.probe, "fixture", () => f.meter.now, undefined, async () => {});
+  let stop = () => {};
+  const ticks: Promise<unknown>[] = [];
+  try {
+    await f.poll(0);
+    f.meter.timeout = true;
+    f.probe.probe = (engine, account, now, options) => read(engine, account, now, { ...options, responseClock: () => started + 8_000 });
+    await f.poll(3 * minute);
+    const row = () => f.registry.quotaObservations("claude")[0]!;
+    expect(row().provenance.retryAt).toBe(new Date(retryAt).toISOString());
+    f.meter.timeout = false;
+    f.probe.probe = async (...args) => { entered.resolve(); await finish.promise; return read(...args); };
+    const clock = (at: number) => { f.meter.now = at; setSystemTime(new Date(at)); };
+    clock(retryAt - 9_000);
+    stop = pollAccountQuota(f.registry, { tick: async (engine, left, options) => {
+      if (engine !== "claude") return;
+      const tick = worker.tick(engine, left, options);
+      ticks.push(tick);
+      return tick;
+    } }, (run, delay) => {
+      const due = Date.now() + delay;
+      timers.set(due, run);
+      return () => { timers.delete(due); };
+    });
+    const wake = (at: number) => {
+      clock(at);
+      const run = timers.get(at)!;
+      timers.delete(at);
+      run();
+    };
+    wake(retryAt - 8_000);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    await Promise.all(ticks);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(f.calls).toHaveLength(4);
+    expect(Math.min(...timers.keys())).toBe(retryAt);
+    wake(retryAt);
+    await entered.promise;
+    clock(retryAt + 5_000);
+    expect(accountProjection(row(), true, Date.now()).limits.state).toBe("fresh");
+    expect(accountQuotaVerdict([row()], "0", Date.now()).capacity).toBe("available");
+    finish.resolve();
+    await Promise.all(ticks);
+    expect(row().observedAt).toBe(new Date(retryAt).toISOString());
+    expect(row().failedPollAt).toBeUndefined();
+    expect(f.calls).toHaveLength(6);
+  } finally {
+    stop(); finish.resolve(); await Promise.allSettled(ticks);
+    setSystemTime(); restore(); f.close();
+  }
 });

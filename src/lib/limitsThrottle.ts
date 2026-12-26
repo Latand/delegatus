@@ -13,8 +13,9 @@ export interface ProviderThrottleState {
 /** The provider's retry deadline as milliseconds, or null when this provenance
     carries no usable one. */
 function retryDeadline(provenance: LimitsProvenance | null | undefined): number | null {
-  if (provenance?.reason !== LIMITS_RATE_LIMITED_REASON || !provenance.retryAt) return null;
-  const retryAt = Date.parse(provenance.retryAt);
+  const deadline = provenance?.reason === LIMITS_RATE_LIMITED_REASON ? provenance.retryAt : provenance?.providerRetryAt;
+  if (!deadline) return null;
+  const retryAt = Date.parse(deadline);
   return Number.isFinite(retryAt) ? retryAt : null;
 }
 

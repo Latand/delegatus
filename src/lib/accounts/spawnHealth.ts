@@ -147,12 +147,12 @@ export function claudeValidityFromLimitRead(
   }, now);
 }
 
-async function liveValidityProbe(account: ClaudeAccount): Promise<ClaudeValidityProbeResult> {
+async function liveValidityProbe(account: ClaudeAccount, afterValidation: (commit: () => Promise<void>) => void): Promise<ClaudeValidityProbeResult> {
   const result = await claudeAdmissionRead(account.id, () => fetchClaudeLimits(
     path.join(account.home, ".credentials.json"),
     Date.now,
     CLAUDE_SPAWN_HEALTH_TIMEOUT_MS,
-  ));
+  ), account, afterValidation);
   return { ...claudeValidityFromLimitRead(result), limitRead: result };
 }
 
@@ -207,7 +207,8 @@ async function fencedLiveValidityProbe(account: ClaudeAccount, retryUnrelatedRev
     // or credential must retain its retryable refusal before any reservation.
     if (snapshot.identity !== original.identity) throw new AccountAdmissionChangedError();
     let result: ClaudeValidityProbeResult;
-    try { result = await liveValidityProbe(snapshot.account); }
+    let commit: (() => Promise<void>) | undefined;
+    try { result = await liveValidityProbe(snapshot.account, publish => { commit = publish; }); }
     catch (error) {
       // The admitted snapshot had readable credentials. Losing that evidence
       // inside the probe's own read invalidates admission before fallback can
@@ -227,7 +228,10 @@ async function fencedLiveValidityProbe(account: ClaudeAccount, retryUnrelatedRev
     // Keychain rotations have no filesystem metadata for the lease to fence.
     // Re-read outside the lease after waiting for the final revision check.
     if (await claudeProbeCredentialIdentityAsync(snapshot.account.home) !== credentialIdentity) throw new AccountAdmissionChangedError();
-    if (unchanged) return { ...result, revalidate: admissionRevalidation(snapshot, credentialIdentity) };
+    if (unchanged) {
+      await commit?.();
+      return { ...result, revalidate: admissionRevalidation(snapshot, credentialIdentity) };
+    }
   }
   throw new AccountAdmissionChangedError();
 }

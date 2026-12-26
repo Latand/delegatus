@@ -161,7 +161,7 @@ export async function resolvePinnedSpawnAdmission(
     path.join(account.home, ".credentials.json"),
     Date.now,
     PINNED_SPAWN_HEALTH_TIMEOUT_MS,
-  )), Date.now(), model);
+  ), account), Date.now(), model);
 }
 
 export interface StructuredHostAccessMaterialization {

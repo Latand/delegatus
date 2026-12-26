@@ -19,6 +19,7 @@ import type { AppServerResetCredits } from "@/lib/accounts/codexAppServer";
 import { agentRegistry, RegistryWriterBusyError, type AgentRegistry } from "@/lib/agent/registry";
 import { statePath } from "@/lib/configDir";
 import { logQuotaEvent } from "@/lib/events";
+import { providerThrottleAdmission } from "@/lib/limitsThrottle";
 import { claudeProbeDeferred, adoptClaudeLimitsSnapshot, readClaudeAccountLimits, readCodexLimits } from "@/lib/limits";
 import { readCopilotTranscriptLimits } from "@/lib/limits/copilotTranscriptLimits";
 import { antigravityObservationEventSec, isAntigravitySessionWindowActive } from "@/lib/limits/antigravityQuota";
@@ -48,6 +49,8 @@ export interface QuotaProbeOptions {
   reset?: boolean;
   /** Live requests measure provider waits from the response. */
   responseClock?: () => number;
+  /** Publish the shared cache only after the account passes revalidation. */
+  stageSnapshot?: (publish: () => void) => void;
 }
 
 /** The durable projection of a reset-credit summary (issue #1373): the count
@@ -120,14 +123,17 @@ export function reconcileClaudeQuota(observation: QuotaObservation, previous: Du
   const previousAt = Date.parse(previous?.observedAt ?? "");
   if (previous && (previousAt > now || Date.parse(previous.authCheckedAt ?? "") > now || (previous.failedPollAt ?? 0) > now)) return previous;
   const reason = incoming.provenance.reason;
+  const wait = providerThrottleAdmission(previous?.provenance, now);
+  const outstanding = wait ? { providerRetryAt: wait.retryAt, retryAt: wait.retryAt, throttleAt: previous?.provenance.throttleAt } : {};
   // A 401 can arrive with the last cached windows and a successful CLI status.
   if (reason === LIMITS_REAUTH_REQUIRED_REASON || reason === "credential-identity-changed"
     || reason === "credentials absent" || reason === "credentials missing access token") {
     const at = new Date(now).toISOString();
     return { ...incoming, authenticated: false, limits: null, observedAt: at, authCheckedAt: at,
-      provenance: { source: "unavailable", reason, staleSince: null } };
+      provenance: { source: "unavailable", reason, staleSince: null, ...outstanding } };
   }
-  if (incoming.authenticated === false || incoming.limitReached || reason === "provider limits unknown") return incoming;
+  if (incoming.authenticated === false) return { ...incoming, provenance: { ...incoming.provenance, ...outstanding } };
+  if (incoming.limitReached || reason === "provider limits unknown") return incoming;
   if (!previous) return incoming;
   const older = observation.observedAt < previousAt;
   if (older || observation.authenticated !== true || observation.provenance.source !== "live"
@@ -288,7 +294,7 @@ export async function claudeQuotaObservation(
       observedAt: now,
     };
   }
-  const limits = await readClaudeAccountLimits(account, { now: () => now, force: options.force, reset: options.reset, responseClock: options.responseClock });
+  const limits = await readClaudeAccountLimits(account, { ...options, now: () => now });
   return {
     engine: "claude",
     accountId: account.id,
@@ -552,7 +558,7 @@ export class QuotaController {
       // Stable offsets keep successive starts the same distance apart. Delay
       // outside the writer lease and within the existing per-account deadline.
       const credential = Promise.resolve().then(async () => {
-        if (automatic && action !== "reset") {
+        if (automatic && action !== "reset" && !previous.get(account.id)?.failedPollAt) {
           const offset = crypto.createHash("sha256").update(engine + account.id).digest().readUInt16BE() % 2500;
           await this.stagger(offset);
         }
@@ -641,8 +647,16 @@ export class QuotaController {
         || Date.parse(previous.authCheckedAt ?? "") > now || (previous.failedPollAt ?? 0) > now)) return [];
       const reconcile = () => {
         if (engine === "codex") {
-          if (observation) record(observation, reconcileCodexQuota(observation, previous, this.bootId));
-          else {
+          if (observation) {
+            const merged = reconcileCodexQuota(observation, previous, this.bootId);
+            // An older tail can fill a missing window, but cannot confirm the
+            // live sample or cancel a failed attempt.
+            const missed = busy !== undefined && previous && observation.authenticated === null
+              && observation.provenance.source === "transcript" && observation.observedAt <= Date.parse(previous.observedAt);
+            record(observation, missed
+              ? failedQuotaReading(merged, now, reason ?? observation.provenance.reason ?? "quota-probe-older")
+              : merged);
+          } else {
             // Report this attempt separately and retain the admitted reading as it stood.
             const failed = this.carryForward(engine, account.id, reason ?? "quota-probe-failed", now, undefined);
             record(failed, previous && busy !== undefined
