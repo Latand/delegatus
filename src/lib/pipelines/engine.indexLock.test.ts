@@ -43,7 +43,7 @@ afterEach(() => {
 /** Show the holder probe one process in another mount namespace. The probe
     scans the host's real process list, so every other Git writer on it has
     to keep the namespace it really has. */
-async function withForeignMount<T>(root: string, pid: number, run: () => Promise<T>): Promise<T> {
+async function withForeignMount<T>(root: string, pid: number, run: () => T | Promise<T>): Promise<T> {
   const bun = process.execPath;
   const shim = path.join(root, "foreign-mount.cjs");
   const probe = path.join(root, "foreign-mount-bun");
