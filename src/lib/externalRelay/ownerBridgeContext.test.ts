@@ -206,3 +206,15 @@ test("publication topic custody is immutable and invalid topics supply no mappin
     { message_key: "invalid-topic", replayed: false });
   expect(publishedRelayReference(apiBase, "target", "invalid-topic")).toBeNull();
 });
+
+test("a three-hop owner reply chain carries the earlier request's own reply link, in or outside the window", () => {
+  const request = replyRequest("What about this one?");
+  const earlier = request.input.conversation[0]!;
+  earlier.reply_to = "replied-feature";
+  const owner = ownerTierFor({ ownerTier: true }, request)!;
+  // Third hop outside the window: the link survives as the id to fetch.
+  expect(resolveOwnerReplyContext(request, owner)?.earlier_request).toEqual({ message_id: earlier.id, text: earlier.text, reply_to: "replied-feature" });
+  // Every hop in the window: the same link names a row the agent can read.
+  request.input.conversation.unshift({ ...earlier, id: "replied-feature", text: "Cap account usage per agent", reply_to: null });
+  expect(resolveOwnerReplyContext(request, owner)?.earlier_request).toEqual({ message_id: earlier.id, text: earlier.text, reply_to: "replied-feature" });
+});

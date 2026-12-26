@@ -468,6 +468,24 @@ test.each(["seat-recovery", "seat"] as const)("%s excludes disabled, fallback-on
     .toEqual({ kind: "unavailable", allowedAccountIds: [] });
 });
 
+test("only a rotation pinned to its incumbent can retain a fallback binding", () => {
+  const input = {
+    project: ATLAS, engine: "claude" as const, now: NOW, ranking: "seat-recovery" as const,
+    accounts: ACCOUNTS, observations: ACCOUNTS.map(({ id }) => observation(id, 10, NOW / 1000 + 3600)),
+    bindings: [binding(RESERVED), { ...binding(SPARE), fallback: true }],
+    incumbentId: SPARE, requestedId: SPARE, requireCapacity: true, inactiveIds: [] as string[],
+  };
+  expect(selectProjectAccount(input)).toEqual({ kind: "available", accountId: SPARE });
+  expect(selectProjectAccount({ ...input, requestedId: null })).toEqual({ kind: "available", accountId: RESERVED });
+  expect(selectProjectAccount({ ...input, incumbentId: RESERVED }).kind).toBe("not_allowed");
+  expect(selectProjectAccount({ ...input, ranking: "seat" }).kind).toBe("not_allowed");
+  expect(selectProjectAccount({ ...input, inactiveIds: [SPARE] }).kind).toBe("inactive");
+  expect(selectProjectAccount({ ...input, excludedIds: [SPARE] }).kind).toBe("not_allowed");
+  expect(selectProjectAccount({ ...input, bindings: [binding(RESERVED)] })).toEqual({
+    kind: "not_allowed", accountId: SPARE, allowedAccountIds: [RESERVED],
+  });
+});
+
 test("seat replacement requires subscription capacity even with approval to spend credits", () => {
   const reset = NOW / 1000 + 3600;
   const spent = { ...observation(RESERVED, 100, reset), engine: "codex" as const };

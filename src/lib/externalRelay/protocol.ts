@@ -242,6 +242,8 @@ export const inputSchema = z.object({
   format: relayFormatSchema.optional().catch(undefined),
   // Advertised as RELAY_INVOCATION; a malformed value reads as unknown, never as a refusal.
   invocation: invocationSchema.optional().catch(undefined),
+  // An absent map keeps legacy validation. A malformed declaration permits no mentions.
+  mentionable: z.array(id).optional().catch([]),
   instructions: boundedString(32000),
   owner_instructions: boundedString(16000).nullable(),
   documents: z
@@ -274,11 +276,16 @@ export const inputSchema = z.object({
 });
 const chatKey = z.string().regex(/^[A-Za-z0-9_-]{16,64}$/);
 export const RELAY_DM_TASK_CHOICES = "relay_dm_task_choices";
+export const RELAY_MENTIONABLE = "relay_mentionable";
 export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 /** The service says on each request whether somebody called the assistant (input.invocation). */
 export const RELAY_INVOCATION = "relay_invocation";
 /** The service sends chat service events (gifts, awards) as conversation messages with a service object. */
 export const RELAY_SERVICE_MESSAGES = "relay_service_messages";
+/** The service keeps a known reply target's id even outside the window and
+ * serves get_message for ids this request names (relay.md, 2026-12-08). */
+export const RELAY_REPLY_TARGETS = "relay_reply_targets";
+export const GET_MESSAGE_TOOL = "get_message";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
 // The service gets chat.type from Telegram's chat on the trigger or callback.
@@ -464,7 +471,8 @@ export const ownerRateLimitSchema = z.object({ error: z.object({
   retry_after_s: z.number().int().min(1).max(60),
 }) });
 const callId = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
-export const toolCallResultSchema = z.object({
+const toolResultCode = z.enum(["not_permitted", "unknown_tool", "quota_exhausted", "too_many_calls", "invalid_arguments", "unavailable"]);
+const toolResultSchema = z.object({
   call_id: callId,
   tool: z.string().max(64),
   status: z.enum(["ok", "error", "denied", "pending", "confirmation_pending", "outcome_unknown"]),
@@ -474,7 +482,7 @@ export const toolCallResultSchema = z.object({
   delivered: z.boolean(),
   replayed: z.boolean(),
   calls_remaining: z.number().int().min(0).max(16),
-  code: z.enum(["not_permitted", "unknown_tool", "quota_exhausted", "too_many_calls", "invalid_arguments", "unavailable"]).optional(),
+  code: toolResultCode.optional(),
   cursor: callId.optional(),
   audience: z.enum(["admin", "owner"]).optional(),
   retry_after_s: z.number().int().min(1).max(60).optional(),
@@ -486,7 +494,13 @@ export const toolCallResultSchema = z.object({
   reason_code: z.string().regex(/^[a-z][a-z0-9_]{0,63}$/).optional().catch(undefined),
   reason_text: boundedString(1000).optional().catch(undefined),
 });
-export const lookupResultSchema = toolCallResultSchema.extend({
+// A settled action error remains definitive even if the service adds a code.
+export const toolCallResultSchema = toolResultSchema.extend({
+  code: z.union([toolResultCode, z.string().transform(code => code === "insufficient_balance" ? code : "unrecognized_service_code")]).optional(),
+}).refine(({ code, status, effect }) =>
+  (code !== "insufficient_balance" && code !== "unrecognized_service_code") || (status === "error" && effect === "action"),
+  { path: ["code"], message: "This code requires a settled action error" });
+export const lookupResultSchema = toolResultSchema.extend({
   tools: z.array(toolSchema).max(128).optional(),
   guidance: z.array(z.object({ tools: z.array(z.string().max(64)).max(128), text: boundedString(24000) })).max(128).optional(),
 });

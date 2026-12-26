@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { ownerIndex, ownerRequest, x1Claim, x1Request, x1Results } from "./toolLoop.fixture";
 import { expect, test } from "bun:test";
-import { checkedAnswer, checkedRound, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
+import { checkedAnswer, checkedRound, lookupResultSchema, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
 import type { ExternalRelayRequest, ExternalRelayTarget } from "./protocol";
 import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 
@@ -344,6 +344,17 @@ test("X1 tool indexes keep their compact wire bytes and every result parses", ()
     .toEqual(checkedAnswer({ action: "reply", text: "Done", reply_to: null }, request));
 });
 
+test("only settled action errors normalize new service codes", () => {
+  const error = x1Results.action_error!;
+  expect(toolCallResultSchema.parse(error)).toEqual(error);
+  expect(toolCallResultSchema.parse({ ...error, code: "invalid_arguments" }).code).toBe("invalid_arguments");
+  for (const code of ["insufficient_balance", "future_error"]) {
+    expect(toolCallResultSchema.safeParse({ ...error, code, effect: "read" }).success).toBe(false);
+    expect(toolCallResultSchema.safeParse({ ...error, code, status: "ok" }).success).toBe(false);
+    expect(lookupResultSchema.safeParse({ ...error, code }).success).toBe(false);
+  }
+});
+
 test("all earlier fixtures and wire evidence retain their slice 2b hashes; X3 copies match the manifest", () => {
   const pins = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/switches-off-2b-hashes.json"), "utf8"));
   for (const [name, sha] of Object.entries(pins)) if (name.startsWith("src/") || name.startsWith("evidence/"))
@@ -392,4 +403,14 @@ test("target ownership survives list and pairing schemas; malformed ownership is
   expect(targetSchema.parse({ ...target, answered_elsewhere: false }).answered_elsewhere).toBe(false);
   const { answered_elsewhere: _, ...legacy } = target;
   expect(targetSchema.parse(legacy).answered_elsewhere).toBeUndefined();
+});
+
+test("a reply link to a message outside the conversation, a quote and an external reply without a quote all parse intact", () => {
+  const base = requestSchema.parse(contextRequest);
+  const row = { ...base.input.conversation[0]!, id: "outside-reply", reply_to: "m_before_window" };
+  const external = { ...row, id: "external-only", reply_to: null, external_reply_context: "A message from another chat" };
+  const quoted = { ...row, id: "quoted-outside", quote: { text: "the quoted part", position: 3 }, external_reply_context: "Another chat" };
+  const parsed = requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input,
+    conversation: [row, external, quoted, ...contextRequest.input.conversation] } });
+  expect(parsed.input.conversation.slice(0, 3)).toStrictEqual([row, external, quoted]);
 });
