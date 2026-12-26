@@ -8,8 +8,8 @@ import { canonicalProject } from "@/lib/projects/aliases";
 import { isoNow } from "./helpers";
 import { withTaskCompletion } from "./completion";
 import { internalConversationKind } from "./internalConversations";
-import { mutateTasks } from "./store";
-import { UNTITLED_TASK_TEXT, type BoardTask, type TaskAssignment, type TaskOrigin, type TaskStatus } from "./types";
+import { mutateTasks, mutateTasksAsync } from "./store";
+import { taskHasOwner, UNTITLED_TASK_TEXT, type BoardTask, type TaskAssignment, type TaskOrigin, type TaskStatus } from "./types";
 
 /**
  * Canonical task membership (#1586, design slice A).
@@ -122,6 +122,12 @@ export function identityHeldBy(tasks: readonly BoardTask[], identity: Membership
   return tasks.some((task) => task.assignments.some((assignment) => assignment.state !== "failed" && sameIdentity(assignment, identity)));
 }
 
+/** The one status rule of a start, a linked launch or a cloud submission:
+    Inbox work becomes Assigned and every other column is left as it is. */
+function statusOnStart(status: TaskStatus): TaskStatus {
+  return status === "inbox" ? "assigned" : status;
+}
+
 /** Upserts one assignment that carries the identity. An existing assignment
     (any state) keeps its state and gains the identifiers it lacked; a new one
     is `linked`, which claims membership only, never a delivery. */
@@ -156,8 +162,7 @@ function upsertLinked(task: BoardTask, identity: MembershipIdentity, now: string
     ...(identity.engine ? { engine: identity.engine } : {}),
     ...(identity.accountId ? { accountId: identity.accountId } : {}),
   };
-  const status = task.status === "inbox" ? "assigned" : task.status;
-  return { task: { ...task, status, assignments: [...task.assignments, assignment], updatedAt: now }, changed: true };
+  return { task: { ...task, status: statusOnStart(task.status), assignments: [...task.assignments, assignment], updatedAt: now }, changed: true };
 }
 
 /** The durable admission key of a launch: its launch id or client attempt id. */
@@ -332,7 +337,11 @@ export interface FailedLaunchIdentity {
   error: string | null;
 }
 
-const LIVE_ASSIGNMENT_STATES: ReadonlySet<TaskAssignment["state"]> = new Set(["delivered", "spawning", "handoff", "linked"]);
+/** The one status rule of a start that proved it never ran: the task goes back
+    to Inbox only when that start moved it and nothing else still holds it. */
+function statusOnRefusedStart(task: Pick<BoardTask, "status" | "assignments" | "cloudStarts">, movedFromInbox: boolean): TaskStatus {
+  return task.status === "assigned" && movedFromInbox && !taskHasOwner(task) ? "inbox" : task.status;
+}
 
 /**
  * A launch that fails leaves its task where it was (#2170). Admission linked
@@ -342,6 +351,7 @@ const LIVE_ASSIGNMENT_STATES: ReadonlySet<TaskAssignment["state"]> = new Set(["d
  * is live; a task already Assigned keeps its status. Legacy rows without a
  * recorded status retain the Inbox fallback. The failed row
  * stays on the task, so its card keeps the failed launch and its Retry.
+ * A cloud stage that started the task holds it too, without a row.
  *
  * Only the row this launch created is touched: a `linked` row naming this
  * launch id and, when it names one, this launch's conversation. The task a
@@ -369,8 +379,7 @@ export function failUnstartedLaunchMembership(
     });
     if (!matched) return task;
     changed = true;
-    const live = assignments.some((assignment) => LIVE_ASSIGNMENT_STATES.has(assignment.state));
-    const status = task.status === "assigned" && !live && restoreInbox ? "inbox" as const : task.status;
+    const status = statusOnRefusedStart({ ...task, assignments }, restoreInbox);
     moves.push({ taskId: task.id, from: task.status, to: status });
     return { ...task, status, assignments, updatedAt: now };
   });
@@ -389,6 +398,52 @@ export function commitFailedLaunchMembership(launch: FailedLaunchIdentity, fileP
     const result = failUnstartedLaunchMembership(tasks, launch);
     return { tasks: result.changed ? result.tasks : undefined, result: result.moves };
   }, filePath);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Starts without a launch                                                    */
+/* ------------------------------------------------------------------------- */
+
+/** Applies the start rule to the tasks of a cloud submission, which opens no
+    launch: no assignment row, and no named writer. The task records the start
+    in the same write as its status, so a repeated call for one attempt changes
+    nothing, whatever happened to the caller's own record in between. */
+export function commitCloudTaskStart(key: string, taskIds: readonly string[], assertCurrent: () => void): Promise<void> {
+  return mutateTasksAsync((tasks) => {
+    assertCurrent();
+    const now = isoNow();
+    let changed = false;
+    const next = tasks.map((task) => {
+      if (!taskIds.includes(task.id) || task.cloudStarts?.some((start) => start.key === key)) return task;
+      changed = true;
+      const status = statusOnStart(task.status);
+      return { ...task, status, cloudStarts: [...task.cloudStarts ?? [], { key, from: task.status }],
+        updatedAt: status === task.status ? task.updatedAt : now };
+    });
+    return { tasks: changed ? next : undefined, result: undefined };
+  });
+}
+
+/** Takes that start back wherever it is recorded, under the rule a refused
+    launch follows. The record goes with it, so a resumed submission of the same
+    attempt starts its tasks again. */
+export function withdrawCloudTaskStart(key: string, assertCurrent: () => void): Promise<void> {
+  return mutateTasksAsync((tasks) => {
+    assertCurrent();
+    const now = isoNow();
+    let changed = false;
+    const next = tasks.map((task) => {
+      const start = task.cloudStarts?.find((candidate) => candidate.key === key);
+      if (!start) return task;
+      changed = true;
+      const { cloudStarts, ...rest } = task;
+      const others = cloudStarts!.filter((candidate) => candidate !== start);
+      const kept: BoardTask = others.length ? { ...rest, cloudStarts: others } : rest;
+      const status = statusOnRefusedStart(kept, start.from === "inbox");
+      return { ...kept, status, updatedAt: status === task.status ? task.updatedAt : now };
+    });
+    return { tasks: changed ? next : undefined, result: undefined };
+  });
 }
 
 /* ------------------------------------------------------------------------- */

@@ -1248,11 +1248,13 @@ test("a duplicate claim leaves the held lease alone", async () => {
   const script = stub(
     `const a=process.argv.slice(2);await Bun.stdin.text();await Bun.sleep(500);await Bun.write(a[a.indexOf('--output-last-message')+1],JSON.stringify({action:'reply',text:'Done',reply_to:null}));`,
   );
+  const paired = relay(`${server.origin}/v1`);
+  const request = { ...sampleRequest, request_id: "rq_duplicate" };
+  const first = runClaimedRequest(paired, request, undefined, { command: script });
   try {
-    const paired = relay(`${server.origin}/v1`);
-    const request = { ...sampleRequest, request_id: "rq_duplicate" };
-    const first = runClaimedRequest(paired, request, undefined, { command: script });
-    for (let i = 0; i < 30 && readRunLedger().runs.length === 0; i++) await Bun.sleep(20);
+    // The ledger becomes visible before reserveRunAsync returns and marks the
+    // request active. Wait for the original module before checking its copy.
+    for (let i = 0; i < 30 && runningCount(paired.id, "target_1") === 0; i++) await Bun.sleep(20);
     expect(readRunLedger().runs.map((run) => run.requestId)).toContain(request.request_id);
     const routeCopy = await import("./runner.ts" + "?route-copy") as typeof import("./runner");
     expect(routeCopy.runningCount(paired.id, "target_1")).toBe(1);
@@ -1261,7 +1263,7 @@ test("a duplicate claim leaves the held lease alone", async () => {
     expect((await first)?.outcome).toBe("answered");
     expect(completions).toHaveLength(1);
   } finally {
-    await server.close();
+    try { await first; } finally { await server.close(); }
   }
 });
 test("newly confirmed targets default to a 30 minute hard cap and have no grants", async () => {
@@ -5423,9 +5425,12 @@ test(`owner ${mode} answers an oversized required parent through a context file`
 
 test.each([
   ["codex", "avatar"], ["claude", "avatar"],
+  ["codex", "album"], ["claude", "album"],
   ["codex", "frames"], ["claude", "frames"],
   ["codex", "bad-type"], ["claude", "bad-type"],
 ] as const)("read-tool result images reach the next %s turn with contract-bound seeds (%s)", async (engine, mode) => {
+  // Only a fresh session replays inbound photos alongside the tool result.
+  if (mode === "album") setRelaySwitch("chain_conversations", false);
   const capture = JSON.parse(fs.readFileSync(path.join(x1Dir, "tool_result_images.json"), "utf8"));
   const tool = mode === "frames" ? "get_media" : "get_profile_photo";
   const sample = capture[tool];
@@ -5436,6 +5441,12 @@ test.each([
     mime_type: mode === "bad-type" ? "image/svg+xml" : "image/png" });
   const request = x1Request("member"); request.request_id = `tool_images_${engine}_${mode}`;
   request.features = [...new Set([...(request.features ?? []), "requester_context", "relay_media_in"])];
+  const album = mode === "album" ? await (await import("sharp")).default({
+    create: { width: 2, height: 3, channels: 3, background: "blue" },
+  }).png().toBuffer() : null;
+  if (album) request.input.conversation[0]!.media = Array.from({ length: 10 }, (_, i) =>
+    ({ kind: "photo" as const, availability: "ready" as const, mime_type: "image/png",
+      ref: `album_${i}`, byte_size: album.length, expires_at: "2099-01-01T00:00:00Z" }));
   request.input.tools = [...request.input.tools!.filter(item => item.name !== "generate_image"),
     { name: "generate_image", summary: "Generate an image", mode: "direct", effect: "action", parameters: { type: "object", properties: { seed_media_refs: { type: "array" } } } }];
   let downloads = 0;
@@ -5453,14 +5464,16 @@ test.each([
       expect(req.url).toStartWith(`/v1/requests/${request.request_id}/media/`);
       expect(req.headers["delegatus-relay-lease"]).toBe(request.lease_id);
       downloads++;
-      return { raw: png, headers: { "content-type": "image/png", "content-length": String(png.length) } };
+      const bytes = album && req.url.includes("/media/album_") ? album : png;
+      return { raw: bytes, headers: { "content-type": "image/png", "content-length": String(bytes.length) } };
     }
     return { body: { status: "ok" } };
   });
   const paired = relay(`${server.origin}/v1`); paired.targets[0]!.engine = engine;
   paired.targets[0]!.id = request.target_id;
   const marker = path.join(root, `tool-result-paths-${engine}-${mode}`);
-  const expected = mode === "bad-type" ? 0 : descriptors.length;
+  const expected = mode === "bad-type" ? 0 : album ? 10 : descriptors.length;
+  const previews = Array.from({ length: expected }, (_, i) => (album && i < 9 ? album : png).toString("base64"));
   const fake = stub(`const a=process.argv.slice(2), input=await Bun.stdin.text();
     const frame=input.startsWith('{"type":"user"')?JSON.parse(input):null;
     const prompt=frame?frame.message.content.find(p=>p.type==='text').text:input;
@@ -5472,13 +5485,14 @@ test.each([
       const results=JSON.parse(prompt.match(/<tool_results>\\n([^]*?)\\n<\\/tool_results>/)[1]);
       if(${JSON.stringify(mode)}==='bad-type'&&!results[0].media_notes.join(' ').includes('unsupported_media_type'))process.exit(8);
       const paths=[];for(let i=0;i<a.length;i++)if(a[i]==='--image')paths.push(a[i+1]);
+      const previews=${JSON.stringify(previews)};
       if(${JSON.stringify(engine)}==='codex'){
-        if(paths.length!==${expected})process.exit(3);
-        for(const file of paths)if(Buffer.from(await Bun.file(file).arrayBuffer()).toString('base64')!==${JSON.stringify(png.toString("base64"))})process.exit(4);
+        if(paths.length!==previews.length)process.exit(3);
+        for(const [i,file] of paths.entries())if(Buffer.from(await Bun.file(file).arrayBuffer()).toString('base64')!==previews[i])process.exit(4);
       }else{
         const images=frame?.message.content.filter(p=>p.type==='image')??[];
-        if(images.length!==${expected})process.exit(5);
-        for(const image of images)if(image.source.data!==${JSON.stringify(png.toString("base64"))})process.exit(6);
+        if(images.length!==previews.length)process.exit(5);
+        for(const [i,image] of images.entries())if(image.source.data!==previews[i])process.exit(6);
       }
       await Bun.write(${JSON.stringify(marker)},JSON.stringify(paths));
     }
@@ -5490,8 +5504,8 @@ test.each([
   try {
     const result = await runClaimedRequest(paired, request, undefined, { command: fake });
     expect(result).toMatchObject({ outcome: "answered", answer: { text: "Photo inspected" } });
-    expect(downloads).toBe(expected);
-    expect(seeds).toEqual(mode === "avatar" ? [{ seed_media_refs: descriptors.map((media: { ref: string }) => media.ref) }] : []);
+    expect(downloads).toBe(album ? 11 : expected);
+    expect(seeds).toEqual(mode === "avatar" || album ? [{ seed_media_refs: descriptors.map((media: { ref: string }) => media.ref) }] : []);
     expect(fs.existsSync(marker)).toBe(true);
     for (const file of JSON.parse(fs.readFileSync(marker, "utf8"))) expect(fs.existsSync(file)).toBe(false);
   } finally { await server.close(); }

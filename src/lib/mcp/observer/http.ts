@@ -4,17 +4,19 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { z } from "zod";
 
 import { PRODUCT_NAME } from "@/lib/brand";
-import { MANAGE_CALLS_PER_MINUTE, MANAGE_SCOPE, OBSERVER_CALLS_PER_MINUTE, oauthNotFound, oauthOrigin, observerResource, scopeIncludes, withOAuthCors } from "@/lib/oauth/config";
+import { ACT_SCOPE, MANAGE_CALLS_PER_MINUTE, MANAGE_SCOPE, OBSERVER_CALLS_PER_MINUTE, oauthNotFound, oauthOrigin, observerResource, scopeIncludes, withOAuthCors } from "@/lib/oauth/config";
 import { insufficientScope, oauthNow, verifyObserverBearer } from "@/lib/oauth/server";
 import type { OAuthGrant, OAuthRecords } from "@/lib/team/oauthStore";
+import { sha256Hex } from "@/lib/team/sessions";
 import type { TeamStore } from "@/lib/team/store";
 import { hardenedRedact } from "@/lib/view/compactText";
 
 import { MCP_MAX_REQUEST_BODY_BYTES, MCP_MAX_TOOL_INPUT_ELEMENTS } from "../inputLimits";
 import {
-  isMutatingMcpTool, MCP_HTTP_CLIENT_ID, MCP_TOOL_NAMES, mcpTextResultClient, registerViewerMcpTools, viewerMcpInstructions,
+  isMutatingMcpTool, MCP_HTTP_CLIENT_ID, MCP_TOOL_NAMES, mcpTextResultClient, registerViewerMcpTools, TEXT_ONLY_MCP_TOOL_NAMES, viewerMcpInstructions,
   type McpToolName, type McpToolResult, type McpToolService,
 } from "../server";
+import { ACTIONS, ActionRefusal, callAction, isAction, type ActionName, type ActionPorts } from "./actions";
 import { observerPrincipal, productionObserverSources } from "./sources";
 import { callObserverTool, ObserverRefusal, OBSERVER_TOOL_NAMES, type ObserverPrincipal, type ObserverSources, type ObserverToolName } from "./tools";
 
@@ -25,9 +27,11 @@ import { callObserverTool, ObserverRefusal, OBSERVER_TOOL_NAMES, type ObserverPr
  * and a transport for itself, answers in JSON, and GET and DELETE answer 405.
  *
  * A `delegatus.read` grant serves the ten read-only observer tools. A
+ * `delegatus.act` grant adds only the actions in ./actions. An explicit
  * `delegatus.manage` grant serves those and the whole Delegatus MCP registry
  * (`registerViewerMcpTools`), through the same tool service `/api/mcp` uses, so
- * a tool added there appears here. Each call runs as the consenting member
+ * a tool added there appears here. `show_visual` alone does not: it draws in a
+ * Delegatus conversation, and these clients have a window of their own. Each call runs as the consenting member
  * (`McpHttpCaller.oauthMember`): never a conversation or a seat, so tools that
  * need one answer their own refusal; the owner acts with installation reach
  * and any other member within their workspaces (`withWorkspaceMcpFence`).
@@ -104,6 +108,7 @@ export interface ObserverHttpDependencies {
   principal?: (store: Parameters<typeof observerPrincipal>[0], memberId: string) => ObserverPrincipal;
   /** The Delegatus tool service a management grant reaches; production shares `/api/mcp`'s. */
   service?: () => Promise<McpToolService>;
+  actionPorts?: Partial<ActionPorts>;
 }
 
 let testDependencies: ObserverHttpDependencies | null = null;
@@ -147,12 +152,14 @@ function managementInstructions(): string {
   return `${PRODUCT_NAME}, connected through OAuth: every call acts as the person who approved this connection, with their rights `
     + "(the owner everywhere, another member in their workspaces). No conversation or orchestrator seat stands behind these calls, "
     + "so stage and seat tools refuse. Start with list_projects or list_tasks. Mutations take a clientRequestId; repeat the same key to "
-    + `learn what became of a call whose answer was lost.\n\n${viewerMcpInstructions()}`;
+    + `learn what became of a call whose answer was lost.\n\n${viewerMcpInstructions(undefined, false)}`;
 }
 
-function observerServer(principal: ObserverPrincipal, toolSources: ObserverSources, onCall: (name: string, outcome: "ok" | "refused" | "failed", ms: number) => void, manage: boolean): McpServer {
-  const server = new McpServer({ name: manage ? MANAGE_SERVER_NAME : OBSERVER_SERVER_NAME, version: "1.0.0" }, manage
+function observerServer(principal: ObserverPrincipal, toolSources: ObserverSources, onCall: (name: string, outcome: "ok" | "refused" | "failed", ms: number) => void, manage: boolean, act: boolean): McpServer {
+  const server = new McpServer({ name: manage || act ? MANAGE_SERVER_NAME : OBSERVER_SERVER_NAME, version: "1.0.0" }, manage
     ? { instructions: managementInstructions(), maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS }
+    : act ? { instructions: "Read with list_projects, list_cards and list_waiting_on_owner. Actions use the consenting member's current project permissions. Reuse clientRequestId only for an identical retry.",
+      maxToolInputElements: MCP_MAX_TOOL_INPUT_ELEMENTS }
     : { instructions: `${PRODUCT_NAME} observer: read-only views of the board, Legatus, lifecycle events, deployments and pull requests, `
       + "limited to the projects the person who connected this client can open. Nothing here changes anything." });
   for (const name of OBSERVER_TOOL_NAMES) {
@@ -246,13 +253,38 @@ function managedService(service: McpToolService, call: ManagedCall): McpToolServ
   } };
 }
 
-/** The Delegatus tools a read grant names in a tools/call, which it may not call. */
-function managementCalls(messages: Record<string, unknown>[]): string[] {
-  return messages.flatMap((message) => {
-    if (message.method !== "tools/call") return [];
-    const name = (message.params as { name?: unknown } | undefined)?.name;
-    return typeof name === "string" && VIEWER_TOOL_NAMES.has(name) ? [name] : [];
-  });
+function actionAudit({ grant, records }: ManagedCall, name: ActionName, args: Record<string, unknown>, outcome: string, code?: unknown) {
+  // IDs are untrusted too. Never retain free text, client request keys or
+  // opaque credentials smuggled in place of a target.
+  const target = name === "pipeline_action" ? args.pipelineId : name === "update_task" ? args.taskId
+    : name === "answer_decision" ? args.reviewId : args.project;
+  const safe = (value: unknown) => typeof value === "string" && /^[a-zA-Z0-9._:-]{1,200}$/.test(value)
+    && !/[a-zA-Z0-9_-]{43}/.test(value) ? value : null;
+  records.audit("mutation", oauthNow(), { grantId: grant.id, clientId: grant.clientId, memberId: grant.memberId,
+    detail: { tool: name, target: safe(target) ?? (typeof target === "string" ? `sha256:${sha256Hex(target)}` : null), outcome, ...(code ? { code: safe(code) } : {}),
+      ...(name === "pipeline_action" && { action: safe(args.action) }) } });
+}
+
+function registerActions(server: McpServer, call: ManagedCall, tokenHash: string, service: McpToolService, signal: AbortSignal) {
+  const { grant, store } = call;
+  const actor = { memberId: grant.memberId, grantId: grant.id, action: { tokenHash, resource: grant.resource, clientId: grant.clientId } };
+  for (const name of Object.keys(ACTIONS) as ActionName[]) {
+    const tool = ACTIONS[name];
+    server.registerTool(name, { description: tool.description, inputSchema: tool.input, annotations: { readOnlyHint: false } },
+      async (input: unknown) => {
+        const args = input as Record<string, unknown>;
+        let result: Record<string, unknown>;
+        let failed = false;
+        try {
+          result = await callAction(name, args, actor, store, service, signal, testDependencies?.actionPorts);
+        } catch (error) {
+          failed = !(error instanceof ActionRefusal);
+          result = { ok: false, code: error instanceof ActionRefusal ? error.code : "action_failed" };
+        }
+        actionAudit(call, name, args, result.ok ? "ok" : failed ? "failed" : "refused", result.code);
+        return { isError: !result.ok, content: [{ type: "text" as const, text: JSON.stringify(redacted(result)) }] };
+      });
+  }
 }
 
 export async function handleObserverMcpRequest(request: Request): Promise<Response> {
@@ -263,44 +295,65 @@ export async function handleObserverMcpRequest(request: Request): Promise<Respon
   if (!bearer.ok) return bearer.response;
   const { store, records, grant, member, tokenHash } = bearer;
   const manage = scopeIncludes(grant.scope, MANAGE_SCOPE);
+  const act = scopeIncludes(grant.scope, ACT_SCOPE);
+  const call = { store, records, grant, origin };
 
   const body = await readRequestBody(request, MCP_MAX_REQUEST_BODY_BYTES);
   if (body.tooLarge) return refusal(413, -32000, requestBodyTooLargeMessage(MCP_MAX_REQUEST_BODY_BYTES));
   let parsed: unknown;
   try { parsed = JSON.parse(body.text); } catch { return refusal(400, -32700, "Parse error: the request body is not JSON."); }
   const messages = jsonRpcMessages(parsed);
+  const tools = messages.flatMap(message => {
+    if (message.method !== "tools/call") return [];
+    const params = message.params as { name?: unknown; arguments?: Record<string, unknown> } | undefined;
+    return typeof params?.name === "string" ? [{ name: params.name, args: params.arguments ?? {} }] : [];
+  });
+  const denied = (code: string) => {
+    // Bound audit writes for oversized batches refused before dispatch.
+    for (const { name, args } of tools.slice(0, perMinute)) if (isAction(name)) actionAudit(call, name, args, "refused", code);
+  };
 
   /* Calls a minute per access token, counted in the team store, so a restart
      or a second Viewer process shares the same budget. Every request message
      counts; notifications are free. A management grant gets more, because an
      agent steering the board reads and writes in parallel bursts. */
   const perMinute = manage ? MANAGE_CALLS_PER_MINUTE : OBSERVER_CALLS_PER_MINUTE;
-  const weight = Math.max(1, messages.filter((message) => message.id !== undefined && message.id !== null).length);
+  const weight = Math.max(1, messages.filter((message) => message.method === "tools/call" || message.id !== undefined && message.id !== null).length);
   const calls = records.countCall(tokenHash, now, RATE_WINDOW_MS, weight);
   if (calls > perMinute) {
+    denied("rate_limited");
     if (calls - weight <= perMinute) records.audit("rate_limited", now, { grantId: grant.id, clientId: grant.clientId, memberId: member.id });
     return refusal(429, -32000, `Rate limit: at most ${perMinute} calls a minute per access token.`, { "retry-after": "60" });
   }
   records.touchGrant(grant.id, now);
 
-  /* A read grant calling a Delegatus tool is told to connect again for
-     management (RFC 6750 insufficient_scope), before anything runs. */
-  const wanted = manage ? [] : managementCalls(messages);
-  if (wanted.length) {
-    records.audit("call", now, { grantId: grant.id, clientId: grant.clientId, memberId: member.id, detail: { tool: wanted[0], outcome: "refused", code: "insufficient_scope" } });
-    return insufficientScope(origin, `${wanted[0]} needs the ${MANAGE_SCOPE} scope; connect this application again and allow it to act for you`);
+  const forbidden = tools.find(({ name }) => isAction(name) ? !act && !(manage && VIEWER_TOOL_NAMES.has(name))
+    : !manage && VIEWER_TOOL_NAMES.has(name));
+  if (forbidden) {
+    denied("insufficient_scope");
+    const required = isAction(forbidden.name) ? ACT_SCOPE : MANAGE_SCOPE;
+    if (!isAction(forbidden.name)) records.audit("call", now, { grantId: grant.id, clientId: grant.clientId, memberId: member.id,
+      detail: { tool: forbidden.name, outcome: "refused", code: "insufficient_scope" } });
+    return insufficientScope(origin, `${forbidden.name} needs the ${required} scope; reconnect and grant the requested permission`);
+  }
+  // The SDK refuses malformed arguments before the callback. Audit the
+  // refusal here and keep a mixed batch from partially executing.
+  if (act && tools.some(({ name, args }) => isAction(name) && !ACTIONS[name].input.safeParse(args).success)) {
+    denied("invalid_arguments");
+    return refusal(400, -32602, "Invalid action arguments. Check tools/list for the allowed fields and actions.");
   }
 
   const principal = (testDependencies?.principal ?? observerPrincipal)(store, member.id);
   const server = observerServer(principal, sources(), (name, outcome, ms) => {
     records.audit("call", oauthNow(), { grantId: grant.id, clientId: grant.clientId, memberId: member.id, detail: { tool: name, outcome, ms: Math.round(ms) } });
-  }, manage);
+  }, manage, act);
   try {
-    if (manage) {
+    if (manage || act) {
       let service: McpToolService;
       try { service = await viewerService(); }
-      catch { return refusal(503, -32002, `The ${PRODUCT_NAME} tool service is not available yet; retry the call.`, { "retry-after": "1" }); }
-      registerViewerMcpTools(server, managedService(service, { store, records, grant, origin }), MCP_TOOL_NAMES,
+      catch { denied("service_unavailable"); return refusal(503, -32002, `The ${PRODUCT_NAME} tool service is not available yet; retry the call.`, { "retry-after": "1" }); }
+      if (act) registerActions(server, call, tokenHash, service, request.signal);
+      else registerViewerMcpTools(server, managedService(service, call), TEXT_ONLY_MCP_TOOL_NAMES,
         mcpTextResultClient(request.headers.get("user-agent")?.split("/", 1)[0]));
     }
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true, maxRequestBodySize: MCP_MAX_REQUEST_BODY_BYTES });

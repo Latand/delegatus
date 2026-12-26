@@ -14,7 +14,7 @@ import {
   reduceOpenAiTranscript,
   type OpenAiTranscript,
 } from "./openaiLive";
-import { DICTATION_RETIRE_LIMIT, publishDictationTrace, type DictationRetireReason, type DictationTrace } from "./dictationTrace";
+import { DICTATION_RETIRE_LIMIT, publishDictationTrace, type DictationIdentityBranch, type DictationRetireReason, type DictationTrace } from "./dictationTrace";
 import {
   DICTATION_BYTES_PER_SAMPLE,
   DICTATION_CONNECT_MS,
@@ -28,7 +28,7 @@ import {
   quietestCut,
   reconnectDelay,
 } from "./dictationBuffer";
-import type { TranscriptionLanguage } from "./languages";
+import { hasTranscript, type TranscriptionLanguage } from "./languages";
 
 export { DICTATION_CONNECT_MS, DICTATION_PROBE_MS, DICTATION_STALL_MS, DICTATION_TOKEN_MS } from "./dictationBuffer";
 export const DICTATION_DRAIN_MS = 8_000;
@@ -67,14 +67,33 @@ const SEGMENT_WINDOW_SECONDS = 0.1;
  * transcription; "tail" and "recovery" lost the transcription of the retained audio. */
 export type DictationIssue = "tail" | "recovery" | "buffer" | "stored";
 
+export type BatchFailure = number | "signIn" | "missingKey" | "network" | "deadline" | "invalid" | "noSpeech";
+
+/** Stop and stored retries accept only known reasons or an HTTP status.
+ * Older servers and proxies may include private details in an error. */
+export async function batchResult(response: Response): Promise<{ text: string } | { failure: BatchFailure }> {
+  const json = await response.json().catch(() => null) as { text?: unknown; error?: unknown } | null;
+  if (response.ok) return hasTranscript(json) ? { text: json.text.trim() } : { failure: "invalid" };
+  const error = json?.error;
+  if (error === "ChatGPT sign-in required" || error === "ChatGPT session expired") return { failure: "signIn" };
+  if (error === "invalid transcription response") return { failure: "invalid" };
+  if (error === "missing transcription key") return { failure: "missingKey" };
+  if (error === "transcription backend: HTTP 0 (network)") return { failure: "network" };
+  const upstream = typeof error === "string" && /^transcription backend: HTTP ([45]\d{2})$/.exec(error);
+  return { failure: upstream ? Number(upstream[1]) : response.status };
+}
+
 export interface DictationSessionCallbacks {
   partial(text: string): void;
+  /** A reconnect can clear the provider overlay while the composer still shows words. */
+  hasPartial(): boolean;
   commit(text: string, language?: TranscriptionLanguage): void;
   /** `unrecognized` is the audio, in seconds, that no transcription accounted for when `text` is null. */
-  done(text: string | null, issue?: DictationIssue, unrecognized?: number): void;
+  done(text: string | null, issue?: DictationIssue, unrecognized?: number, failure?: BatchFailure): void;
   busy(): void;
   /** True while a dropped connection or a failed segment upload is being retried. */
   reconnecting?(active: boolean): void;
+  recognizing?(active: boolean): void;
   /** A fresh single-use live token for this provider for a reconnect; null when none could be minted. */
   token?(provider: DictationLiveProvider): Promise<string | null>;
   /** Every captured chunk, with the absolute sample it begins at, for a durable copy. */
@@ -158,6 +177,11 @@ export class DictationSession {
   private blockedSince: number | null = null;
   private segment: { abort: AbortController; generation: number } | null = null;
   private segmentGeneration = 0;
+  private identityBase: number | null = null;
+  private retiredBase: number | null = null;
+  /** Later frames cannot release words or silence ahead of an in-flight PCM prefix. */
+  private recovery: { frames: Array<{ data: string; sent: number }>; size: number } | null = null;
+  private batchThrough = 0;
 
   constructor(private stream: MediaStream, private trace: DictationTrace, private callbacks: DictationSessionCallbacks,
     ctx: AudioContext, worklet: AudioWorkletNode | null) {
@@ -195,7 +219,7 @@ export class DictationSession {
   private goOffline(): void {
     this.overflow = true;
     this.clearConnect(); this.clearRetry();
-    this.segment?.abort.abort(); this.segment = null;
+    this.cancelSegment();
     const ws = this.ws; this.ws = null;
     try { ws?.close(); } catch { /* Retired. */ }
     if (this.trace.connectOutcome === "pending") this.trace.connectOutcome = "error";
@@ -254,43 +278,7 @@ export class DictationSession {
         if (this.ended || this.ws !== ws) return;
         if (openAi) { this.onOpenAiFrame(event.data); return; }
         this.unansweredSince = null; this.probeAt = null;
-        const update = applySonioxFrame(this.state, event.data);
-        if (!update) return;
-        if (update.error) {
-          this.trace.closeReason = "error";
-          if (update.errorCode !== undefined) this.trace.providerErrorCode = update.errorCode;
-          this.lost(update.errorKind === "identity" ? "identity" : update.errorKind === "limit" ? "frame-limit" : "provider-error");
-          return;
-        }
-        this.state = update.state;
-        this.trace.finalSegments += update.finalSegments;
-        this.trace.replayedFinals += update.replayedFinals;
-        this.answered();
-        if (update.commit) {
-          // Missing identities cannot safely advance the recovery seam. Resend the retained audio.
-          const end = update.state.committedThroughMs;
-          const through = end === undefined ? undefined : this.streamBase + Math.floor(end * this.ctx.sampleRate / 1000);
-          if (!update.stableCommit || through === undefined || through > this.sentSample) { this.trace.closeReason = "error"; this.lost("identity"); return; }
-          this.trace.commits += update.segments;
-          this.confirmed();
-          this.trim(through);
-          this.callbacks.commit(update.commit, update.language);
-          publishDictationTrace(this.trace);
-        }
-        // With no final word pending, the audio the provider has finalised holds
-        // nothing unconfirmed: a pause moves the seam on, so silence is never
-        // retained and a long one cannot fill the buffer.
-        if (update.finalAudioMs !== undefined && !update.state.finalText.trim()) {
-          const through = Math.min(this.sentSample, this.streamBase + Math.floor(update.finalAudioMs * this.ctx.sampleRate / 1000));
-          if (through > this.baseSample) { this.confirmed(); this.trim(through); }
-        }
-        this.callbacks.partial(update.liveText);
-        if (update.finished) {
-          // The provider ended the stream on its own (its session cap): continue on a new one.
-          if (!this.inputStopped) { this.lost("provider-finished"); return; }
-          this.trace.drainOutcome = "ok";
-          this.finish("");
-        }
+        this.onSonioxFrame(event.data);
       });
       ws.addEventListener("close", event => {
         this.trace.closeCode = event.code;
@@ -307,6 +295,115 @@ export class DictationSession {
         this.lost("socket-error");
       });
     } catch { this.trace.connectOutcome = "error"; this.lost("socket-error"); }
+  }
+
+  private onSonioxFrame(data: unknown, sent = this.sentSample): void {
+    const pending = this.recovery;
+    if (pending) {
+      if (typeof data !== "string") return;
+      // Bound the backlog even when the upload is slow or the peer floods us.
+      if (pending.frames.length >= 512 || (pending.size += data.length) > 2_097_152) {
+        this.batchSeam();
+        return;
+      }
+      pending.frames.push({ data, sent });
+      return;
+    }
+    const update = applySonioxFrame(this.state, data);
+    if (!update) return;
+    if (update.identityBranch) {
+      this.recoverIdentity(update.identityBranch, update.recoveryEndMs, data, sent);
+      return;
+    }
+    if (update.error) {
+      this.trace.closeReason = "error";
+      if (update.errorKind === "provider") this.trace.providerErrorCode = update.errorCode ?? null;
+      this.lost(update.errorKind === "limit" ? "frame-limit" : "provider-error");
+      return;
+    }
+    this.state = update.state;
+    this.trace.finalSegments += update.finalSegments;
+    this.trace.replayedFinals += update.replayedFinals;
+    this.answered();
+    if (update.commit) {
+      const end = update.state.committedThroughMs;
+      const through = end === undefined ? undefined : this.streamBase + Math.floor(end * this.ctx.sampleRate / 1000);
+      if (!update.stableCommit || through === undefined || through > sent || through < this.baseSample) {
+        this.recoverIdentity("unstable-commit", update.finalAudioMs, data, sent);
+        return;
+      }
+      this.trace.commits += update.segments;
+      // A stable initial 0 ms endpoint delivers text once (committedThroughMs
+      // filters replays), without confirming audio or resetting the retry budget.
+      if (through > this.baseSample) { this.confirmed(); this.trim(through); }
+      this.callbacks.commit(update.commit, update.language);
+      publishDictationTrace(this.trace);
+    }
+    // With no final word pending, the audio the provider has finalised holds
+    // nothing unconfirmed: a pause moves the seam on, so silence is never
+    // retained and a long one cannot fill the buffer.
+    if (update.finalAudioMs !== undefined && !update.state.finalText.trim()) {
+      const through = Math.min(sent, this.streamBase + Math.floor(update.finalAudioMs * this.ctx.sampleRate / 1000));
+      if (through > this.baseSample) { this.confirmed(); this.trim(through); }
+    }
+    this.callbacks.partial(update.liveText);
+    if (update.finished) {
+      // The provider ended the stream on its own (its session cap): continue on a new one.
+      if (!this.inputStopped) { this.lost("provider-finished"); return; }
+      this.trace.drainOutcome = "ok";
+      this.finish("");
+    }
+  }
+
+  private recoverIdentity(branch: DictationIdentityBranch, endMs: number | undefined, data: unknown, sent: number): void {
+    this.answered();
+    const baseSample = this.baseSample;
+    if (this.trace.identityRecoveries.length < DICTATION_RETIRE_LIMIT) this.trace.identityRecoveries.push({ branch, baseSample });
+    this.trace.path = "live-batch";
+    if (this.inputStopped) { void this.recover(); return; }
+    if (sent <= baseSample) {
+      this.state = { finalText: "", committedThroughMs: (baseSample - this.streamBase) * 1000 / this.ctx.sampleRate };
+      publishDictationTrace(this.trace);
+      return;
+    }
+    if (this.identityBase === baseSample) { this.batchSeam(); return; }
+    this.identityBase = baseSample;
+    // Without a trustworthy endpoint freeze the sent prefix. Later capture continues
+    // on this socket. A timed collision can end earlier, inside a multi-turn frame.
+    const end = endMs === undefined ? 0 : this.streamBase + Math.floor(endMs * this.ctx.sampleRate / 1000);
+    const through = end > baseSample && end <= sent ? end : sent;
+    this.recovery = { frames: [], size: 0 };
+    const pending = this.recovery;
+    this.state = { finalText: "", committedThroughMs: end === through ? endMs : (through - this.streamBase) * 1000 / this.ctx.sampleRate };
+    this.callbacks.recognizing?.(true);
+    this.trace.batchOutcome = "pending";
+    publishDictationTrace(this.trace);
+    // Stop in this same turn owns the whole retained tail and needs only one POST.
+    queueMicrotask(() => {
+      if (this.recovery !== pending || !this.active) return;
+      void this.uploadSegment(through);
+    });
+    // Fold any later utterance in the same frame against the new watermark.
+    if (branch === "token-range" && end === through) this.onSonioxFrame(data, sent);
+  }
+
+  private cancelSegment(): void {
+    this.segment?.abort.abort(); this.segment = null;
+    if (this.recovery && this.trace.batchOutcome === "pending") this.trace.batchOutcome = "error";
+    this.recovery = null;
+    this.callbacks.recognizing?.(false);
+  }
+
+  /** An unproductive replay switches to segment uploads immediately, even for
+   * a short utterance below the normal batch threshold. */
+  private batchSeam(): void {
+    this.clearRetry();
+    this.cancelSegment();
+    this.fallBack();
+    if (!this.active) return;
+    this.setReconnecting(false);
+    this.batchThrough = this.baseSample + this.trace.bufferedSamples;
+    this.maybeSegment();
   }
 
   private flush(): void {
@@ -415,7 +512,7 @@ export class DictationSession {
     if (this.overflow) { this.finish(null, "stored"); return; }
     this.flush();
     // Audio still held back by a full socket is recovered through the batch route.
-    if (this.mode !== "live" || this.ws?.readyState !== WebSocket.OPEN || this.sentChunks < this.chunks.length) { void this.recover(); return; }
+    if (this.recovery || this.mode !== "live" || this.ws?.readyState !== WebSocket.OPEN || this.sentChunks < this.chunks.length) { void this.recover(); return; }
     this.trace.drainOutcome = "pending";
     this.drainDeadlineAt = Date.now() + DICTATION_DRAIN_MS;
     this.drainTimer = window.setTimeout(() => {
@@ -525,19 +622,29 @@ export class DictationSession {
     const ws = this.ws; this.ws = null;
     try { ws?.close(); } catch { /* Retired. */ }
     this.unansweredSince = null; this.blockedSince = null; this.probeAt = null;
+    if (this.recovery) this.cancelSegment();
+    // Bound replay of rejected audio. Transport outages, stalls and transient
+    // provider outages still use the continuous reconnect policy.
+    const code = this.trace.providerErrorCode;
+    const rejected = reason === "frame-limit" || reason === "provider-finished" ||
+      (reason === "provider-error" && code !== 429 && (code ?? 0) < 500);
+    if (this.provider === "soniox" && rejected && this.sentSample > this.baseSample) {
+      if (this.retiredBase === this.baseSample) { this.batchSeam(); return; }
+      this.retiredBase = this.baseSample;
+    }
     if (!this.callbacks.token) { this.fallBack(); return; }
     this.retry(() => void this.reconnect(), began);
   }
 
   /** Charges the budget from the start of the failing attempt or stall. */
-  private retry(run: () => void, began = Date.now()): void {
+  private retry(run: () => void, began = Date.now(), connected = false): void {
     this.clearRetry();
     const now = Date.now();
     this.outageAt ??= Math.min(now, began);
     const remaining = DICTATION_RECONNECT_MS - this.spentMs - (now - this.outageAt);
     // A spent budget no longer ends the recording; retries continue at the longest delay until Stop.
     if (remaining <= 0) this.exhausted = true;
-    this.setReconnecting(true);
+    this.setReconnecting(!connected);
     this.trace.reconnects++;
     publishDictationTrace(this.trace);
     const delay = reconnectDelay(this.attempt++, remaining > 0 ? remaining : Number.POSITIVE_INFINITY);
@@ -575,6 +682,14 @@ export class DictationSession {
   /** In batch mode a long recording transcribes in segments, so the buffer never fills while the route answers. */
   private maybeSegment(): void {
     if (this.mode !== "batch" || this.overflow || this.segment || this.retryTimer !== null || !this.active || this.inputStopped) return;
+    if (this.batchThrough > this.baseSample) {
+      this.setReconnecting(false);
+      this.callbacks.recognizing?.(true);
+      this.trace.batchOutcome = "pending";
+      publishDictationTrace(this.trace);
+      void this.uploadSegment(this.batchThrough);
+      return;
+    }
     const rate = this.ctx.sampleRate;
     const length = DICTATION_UNCONFIRMED_SECONDS * rate;
     if (this.trace.bufferedSamples < length) return;
@@ -583,6 +698,7 @@ export class DictationSession {
   }
 
   private async uploadSegment(through: number): Promise<void> {
+    if (this.recovery) this.trace.batchOutcome = "pending";
     const abort = new AbortController();
     const began = Date.now();
     const generation = ++this.segmentGeneration;
@@ -593,19 +709,42 @@ export class DictationSession {
       const form = new FormData(); form.append("file", this.wav(through), "dictation.wav"); form.append("language", this.callbacks.language);
       const response = await fetch("/api/transcribe", { method: "POST", body: form, signal: abort.signal });
       if (!owned()) return;
-      const json = await response.json() as { text?: unknown };
+      const result = await batchResult(response);
       if (!owned()) return;
-      if (!response.ok || typeof json.text !== "string") throw new Error("Segment unavailable");
+      if ("failure" in result || abort.signal.aborted) throw new Error("Segment unavailable");
+      const { text } = result;
+      if (!text && (this.recovery || this.callbacks.hasPartial())) throw new Error("Missing transcription");
+      const pending = this.recovery;
+      this.recovery = null;
       this.segment = null;
       this.confirmed();
       this.trim(through);
       // A silent segment transcribes to nothing and is simply confirmed.
-      const text = json.text.trim();
       if (text) { this.trace.finalSegments++; this.trace.commits++; this.callbacks.commit(text); }
+      if (pending || this.batchThrough === through) {
+        this.callbacks.recognizing?.(false);
+        this.trace.batchOutcome = "ok";
+        this.callbacks.partial("");
+      }
       publishDictationTrace(this.trace);
+      if (pending) {
+        const ws = this.ws;
+        for (const frame of pending.frames) {
+          if (!ws || this.ws !== ws) break;
+          this.onSonioxFrame(frame.data, frame.sent);
+        }
+      }
     } catch {
       if (!owned()) return;
       this.segment = null;
+      if (this.recovery || this.batchThrough === through) {
+        this.trace.batchOutcome = abort.signal.aborted ? "deadline" : "error";
+        if (this.recovery) {
+          this.retry(() => void this.uploadSegment(through), began, true);
+          return;
+        }
+        this.callbacks.recognizing?.(false);
+      }
       this.retry(() => this.maybeSegment(), began);
     } finally { window.clearTimeout(timer); }
   }
@@ -617,7 +756,7 @@ export class DictationSession {
     this.ending = true;
     this.stopInput(); this.clearConnect(); this.clearRetry();
     // An unfinished segment is uploaded again inside the whole retained audio; its late answer is ignored.
-    this.segment?.abort.abort(); this.segment = null;
+    this.cancelSegment();
     this.setReconnecting(false);
     if (this.drainTimer !== null) window.clearTimeout(this.drainTimer);
     this.drainTimer = null;
@@ -640,22 +779,27 @@ export class DictationSession {
     // did not drain, by close or by deadline, gets one bounded upload for its unreleased turns.
     const allowance = this.drainDeadlineAt === null ? DICTATION_BATCH_MS
       : this.openAi || this.drainExpired ? DICTATION_TAIL_BATCH_MS : Math.max(0, this.drainDeadlineAt - Date.now());
-    const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery"); }, allowance);
+    const timer = window.setTimeout(() => { this.trace.batchOutcome = "deadline"; abort.abort(); this.finish(null, "recovery", "deadline"); }, allowance);
     try {
       const form = new FormData(); form.append("file", this.wav(), "dictation.wav"); form.append("language", this.callbacks.language);
       const response = await fetch("/api/transcribe", { method: "POST", body: form, signal: abort.signal });
       if (this.ended) return;
-      const json = await response.json() as { text?: unknown };
+      const result = await batchResult(response);
       if (this.ended) return;
-      if (!response.ok || typeof json.text !== "string") throw new Error("Batch unavailable");
-      const text = json.text.trim();
+      if ("failure" in result) {
+        this.trace.batchOutcome = "error";
+        this.finish(null, "recovery", result.failure);
+        return;
+      }
+      const { text } = result;
       // After the provider confirmed earlier audio, a silent tail is simply the end of the speech.
-      const complete = text !== "" || this.baseSample > 0;
+      const complete = text !== "" || (this.trace.commits > 0 && !this.callbacks.hasPartial());
       this.trace.batchOutcome = complete ? "ok" : "error";
       if (text) { this.trace.finalSegments++; this.trace.commits++; }
-      this.finish(complete ? text : null, complete ? undefined : "recovery");
+      if (complete) this.finish(text);
+      else this.finish(null, "recovery", "noSpeech");
     } catch {
-      if (!this.ended) { this.trace.batchOutcome = "error"; this.finish(null, "recovery"); }
+      if (!this.ended) { this.trace.batchOutcome = "error"; this.finish(null, "recovery", "network"); }
     } finally { window.clearTimeout(timer); this.batchAbort = null; }
   }
   /** The retained audio from the seam up to `through` (all of it by default) as a 16-bit mono WAV
@@ -671,11 +815,15 @@ export class DictationSession {
     }
     return dictationWav(parts, this.ctx.sampleRate);
   }
-  private finish(text: string | null, issue?: DictationIssue): void {
+  private finish(text: string | null, issue?: DictationIssue, failure?: BatchFailure): void {
     if (this.ended) return;
+    if (text === "" && this.callbacks.hasPartial()) {
+      text = null;
+      failure = "noSpeech";
+    }
     const unrecognized = (this.endSample - this.baseSample) / this.ctx.sampleRate;
     this.ended = true; this.stopInput(); this.clearConnect(); this.clearRetry();
-    this.segment?.abort.abort(); this.segment = null;
+    this.cancelSegment();
     this.setReconnecting(false);
     if (this.drainTimer !== null) window.clearTimeout(this.drainTimer); this.drainTimer = null;
     const ws = this.ws; this.ws = null;
@@ -689,7 +837,7 @@ export class DictationSession {
     // A recovered text never claims a loss, and a lost one never claims recovery.
     if (this.discarded) { this.callbacks.done(text, issue); return; }
     if (text !== null) { this.callbacks.done(text, this.limit ? "buffer" : undefined); return; }
-    this.callbacks.done(null, issue ?? "recovery", unrecognized);
+    this.callbacks.done(null, issue ?? "recovery", unrecognized, failure);
   }
   /** Retire the early capture when handing ownership to ElevenLabs, whose socket captures on its own. */
   release(): boolean {

@@ -32,6 +32,8 @@ const { relayCall } = await import("./client");
 const { RELAY_DM_TASK_CHOICES, requestSchema, relayChoiceButtonsSchema } = await import("./protocol");
 const relayStore = await import("./store");
 const { updateRelayStore, writeRelayFile } = relayStore;
+const { UNPROVED_RELAY_TASK_HEADER } = await import("@/lib/bridge/directive");
+const { ChatDecisionRefusal, findQuotedMessage } = await import("@/lib/decisions/chatDecision");
 const { startTestRelay } = await import("./testRelay");
 const { sampleRequest } = await import("./request.fixture");
 const { formatGuide } = await import("./rich.fixture");
@@ -56,6 +58,8 @@ function validateWire(definition: string, value: unknown) {
 const owner = { key: "owner", is_admin: false, can_restrict_members: false, can_delete_messages: false, is_owner: true, is_anonymous_admin: false };
 const trusted = { ...owner, key: "trusted", is_owner: false };
 const guest = { ...trusted, key: "visitor" };
+/** Whose words the seat's message carries: only the installation owner's are the operator's. */
+const asOwner = { kind: "operator" as const }, asRequester = { kind: "agent" as const, role: "owner-relay" };
 const grant = { id: "grant", kind: "requester" as const, key: trusted.key, project: atlas, label: "Trusted requester", addedAt: stamp, source: "board" as const };
 let registry: InstanceType<typeof AgentRegistry>;
 let index = 0;
@@ -275,7 +279,7 @@ for (const [author, rich] of choiceLeases) test(`${rich ? "Rich and choice" : "C
     answer: { action: "reply", reply_to: null, text: `Task created and submitted to the orchestrator.\n${url}`,
       ...(rich ? { format: "plain" } : {}), buttons: [[{ text: "Open board card", url }]] },
   });
-  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: author.is_owner ? asOwner : asRequester }]);
   expect(directives[0]?.text).toContain(task!.id);
   expect(leaseCalls).toEqual([dm, press].flatMap(request => ["heartbeat", "complete"].map(action => ({
     path: `/v1/requests/${request.request_id}/${action}`, lease: request.lease_id,
@@ -384,17 +388,69 @@ test("a trusted requester's card link belongs to the acknowledged button claim",
   expect(repeatedDm.text).toBe("This project choice is unavailable. Resend the task request.");
   expect(repeatedDm.buttons).toBeUndefined();
   expect(newTasks()).toEqual([card!]);
-  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: asRequester }]);
 });
 
-test("a live trusted requester reaches only the granted project as an owner request", async () => {
+test("a live trusted requester reaches only the granted project, and never as the owner", async () => {
   const denied = await reply(claim(trusted, "Fix Beacon build output", "outside"));
   expect(denied.buttons).toEqual([]);
   expect(newTasks()).toEqual([]);
   const allowed = await reply(claim(trusted));
   expect(allowed.buttons?.[0]?.[0]?.url).toContain("#task=");
   expect(newTasks()).toMatchObject([{ project: atlas, status: "assigned" }]);
-  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: { kind: "operator" } }]);
+  expect(directives).toMatchObject([{ conversationId: "conversation_atlas", origin: asRequester }]);
+  expect(directives[0]!.text).not.toMatch(/^(?:Owner request|Request of the installation's owner)/u);
+});
+
+const refusedOnce = async () => ({ ok: false, structured: true, status: 503, outcome: "failed", error: "Fixture refusal" }) as const;
+/** Whether the seat can record the words of what was sent as the operator's. */
+function operatorSaid({ conversationId, text, clientMessageId, origin }: StructuredMessageRequest, quote: string): boolean {
+  const recipient = conversationId as `conversation_${string}`;
+  const delivery = registry.holdDelivery(recipient, text, clientMessageId!, "text", [], null, { operationId: `op-${clientMessageId}`, origin });
+  registry.recordDeliveryOutcome(delivery.id, "delivered");
+  try { return findQuotedMessage(registry.recentTerminalDeliveryOwners(recipient), quote).clientMessageId === clientMessageId; }
+  catch (error) { if (error instanceof ChatDecisionRefusal) return false; throw error; }
+}
+async function recover() {
+  const recovery = new DmTaskDeliveryRecovery(() => true);
+  try { await recovery.run(); } finally { await recovery.close(); }
+}
+/** Another pairing with another owner: the installation has no proved owner any more, and this one keeps one project. */
+const ownerTierGone = () => updateRelayStore(store => ({ ...store, relays: [
+  { ...paired, targets: [{ ...paired.targets[0]!, requesters: { revision: 2, entries: [{ id: "paired", kind: "paired-owner" as const, project: atlas, label: "Paired owner", addedAt: stamp, source: "board" as const }] } }] },
+  { ...paired, id: "other-relay", owner: { ...paired.owner, id: String(200 + 1) }, targets: [] }] }));
+
+for (const [name, author, recovered] of [["the owner", owner, false], ["the owner", owner, true], ["a requester", trusted, false], ["a requester", trusted, true]] as const) {
+  test(`words of ${name} ${recovered ? "sent by recovery" : "sent at once"} are the operator's only when the owner wrote them`, async () => {
+    if (recovered) send.mockImplementationOnce(refusedOnce).mockImplementationOnce(refusedOnce);
+    await reply(claim(author));
+    if (recovered) { expect(directives).toEqual([]); await recover(); }
+    expect(directives).toMatchObject([{ origin: author.is_owner ? asOwner : asRequester }]);
+    expect(operatorSaid(directives[0]!, "Fix Atlas build output")).toBe(author.is_owner);
+  });
+}
+
+test("a paired owner whose owner tier is gone is sent as a requester, also when it goes just before admission", async () => {
+  send.mockImplementationOnce(async message => {
+    ownerTierGone();
+    expect(() => message.admissionGuard?.()).toThrow();
+    return await refusedOnce();
+  });
+  await reply(claim(owner));
+  expect(directives).toMatchObject([{ origin: asRequester }]);
+  expect(operatorSaid(directives[0]!, "Fix Atlas build output")).toBe(false);
+});
+
+test("a request an earlier release already handed to a seat is not sent again in the new form", async () => {
+  let first: StructuredMessageRequest | undefined;
+  send.mockImplementationOnce(async message => { first = message; return await refusedOnce(); }).mockImplementationOnce(refusedOnce);
+  await reply(claim(trusted));
+  const old = `${UNPROVED_RELAY_TASK_HEADER}${newTasks()[0]!.id}.\n\nRequest: "Fix Atlas build output"`;
+  registry.holdDelivery("conversation_atlas", old, first!.clientMessageId!, "text", [], null, { operationId: "op-earlier", origin: asOwner });
+  await recover();
+  expect(dmFiles("dm-task-pending")).toEqual([]);
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(directives).toEqual([]);
 });
 
 test("seat delivery retries a temporary refusal with one durable directive identity", async () => {
@@ -542,9 +598,9 @@ test("pending owner delivery recovers after restart without Telegram replay and 
       const { DmTaskDeliveryRecovery } = await import("./src/lib/externalRelay/dmTask");
       const recovery = new DmTaskDeliveryRecovery(() => true);
       try {
-        await recovery.run(async (project, key, text, allowed) => {
+        await recovery.run(async (project, key, text, allowed, origin) => {
           if (!allowed()) return false;
-          await Bun.write(output, JSON.stringify({ project, key, text }) + "\\n");
+          await Bun.write(output, JSON.stringify({ project, key, text, origin }) + "\\n");
           return true;
         });
       } finally { await recovery.close(); }
@@ -559,7 +615,7 @@ test("pending owner delivery recovers after restart without Telegram replay and 
   await recoverInNewProcess();
   const recovered = fs.readFileSync(recoveryOutput, "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(recovered).toHaveLength(1);
-  expect(recovered[0]).toMatchObject({ project: atlas, key: first?.clientMessageId, text: first?.text });
+  expect(recovered[0]).toMatchObject({ project: atlas, key: first?.clientMessageId, text: first?.text, origin: asRequester });
   expect(newTasks()).toHaveLength(1);
   await recoverInNewProcess();
   expect(fs.readFileSync(recoveryOutput, "utf8").trim().split("\n")).toHaveLength(1);

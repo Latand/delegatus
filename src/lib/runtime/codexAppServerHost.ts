@@ -9,7 +9,8 @@ import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, t
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
-import { codexOperatorQuestionPolicy } from "@/lib/agent/operatorQuestionPolicy";
+import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
+import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
 import { memoryField, memoryKillText } from "./agentMemoryState";
 import type { AgentMemoryCell } from "./agentMemory";
 import { normalizeNativeQueueObservation } from "./nativeQueueContent";
@@ -50,7 +51,7 @@ import { STRUCTURED_HOST_STAMP_ENV, structuredHostStamp } from "@/lib/scanner/pr
 import { viewerMcpTransportForLaunch } from "@/lib/agent/spawnPolicy";
 import { MCP_INITIALIZE_DEADLINE_ENV } from "@/lib/mcp/initializeDeadline";
 import { headlessCodexThreadConfig } from "@/lib/codexHeadlessConfig";
-import { codexAppServerFeatureArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
+import { codexAppServerFeatureArgs, codexApprovalReviewer, codexReviewerArgs, codexSubagentConfig, codexVideoAppArgs, codexVideoAppModel, codexVideoAppThreadConfig, readCodexFeatures } from "@/lib/agent/codexSpawnPolicy";
 import { codexProcessCleanupArgs, codexProcessCleanupConfig } from "@/lib/agent/processCleanupPolicy";
 import { nativeCodexActivityMethod } from "./codexSubagentDetection";
 import { codexMemoryHookArgs, codexMemoryHookConfig, installCodexMemoryHook } from "@/lib/memory/hook";
@@ -68,7 +69,7 @@ import { LIVE_CONTEXT_PLACEMENT_UNAVAILABLE } from "./injectionReasons";
 import { NATIVE_INJECT_CAPABILITY, NATIVE_QUEUE_CAPABILITY, NATIVE_TURN_PROFILE_CAPABILITY } from "./codexCapabilityFlags";
 import { withAgentConfigSandbox } from "./agentConfigSandbox";
 import { assertViewerMcpTools } from "./viewerMcpLaunch";
-import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
+import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramGrantCheck, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   normalizeVoiceDeliveries,
   streamingVoiceDelivery,
@@ -251,8 +252,11 @@ export interface CodexAppServerHostOptions {
   model?: string;
   effort?: string;
   allowSubagents?: boolean;
-  /** Seats ask operator decisions through Delegatus forms. Workers keep native tools. */
+  /** Seats ask operator decisions through Delegatus forms. Workers keep the question tools. */
   operatorDecisionForms?: boolean;
+  /** Set when an agent or a pipeline launched this conversation: its native
+      message to the user would reach nobody, so the call is refused. */
+  launchedWorker?: LaunchedWorker | null;
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
   omitSkillsInstructions?: boolean;
@@ -266,7 +270,7 @@ export interface CodexAppServerHostOptions {
   /** Enforce returned cwd identity for the cleaner's disposable workspace. */
   cleanerDiskWorkspace?: boolean;
   mcpServers?: string[];
-  validateTelegramGrant?: () => void;
+  validateTelegramGrant?: TelegramGrantCheck;
   /** Codex plugins granted to this session (issue #687). Empty or absent
       denies the plugin subsystem, which is the default for every session. */
   plugins?: readonly string[];
@@ -1472,6 +1476,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private activeFlags: string[] = [];
   /** The launch kept the Video Understanding app (codexVideoAppArgs). */
   private videoAppLaunched = false;
+  telegramConnector = false;
   /** Whether `codex_apps` lists `video_understanding.video_view`; read once, on the first video. */
   private videoToolPresence: Promise<boolean> | null = null;
   /** Image capability learned from `model/list`. An RPC fault leaves the
@@ -1631,14 +1636,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     catch (error) { options.releaseCleanup?.(); throw error; }
     let features: ReturnType<typeof readCodexFeatures>;
     let cleanupArgs: string[];
-    let questionPolicy: ReturnType<typeof codexOperatorQuestionPolicy> | undefined;
+    let toolPolicy: ReturnType<typeof codexNativeToolPolicy>;
     try {
       options.assertCurrent?.();
       features = options.socketOwner || options.allowSubagents === true ? [] : readCodexFeatures(binary, options.env ?? process.env);
       cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
-      if (!options.socketOwner && options.operatorDecisionForms) {
-        questionPolicy = codexOperatorQuestionPolicy(options.codexHome);
-        cleanupArgs.push(...questionPolicy.args);
+      if (!options.socketOwner) {
+        toolPolicy = codexNativeToolPolicy(options, options.codexHome);
+        cleanupArgs.push(...toolPolicy?.args ?? []);
       }
     }
     catch (error) { options.releaseCleanup?.(); throw error; }
@@ -1654,13 +1659,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       && codexVideoAppModel(options.model);
     if (videoApp) { delete subagentFeatures.apps; delete subagentFeatures.connectors; }
     const featureArgs = codexAppServerFeatureArgs(subagentFeatures, features);
+    const approvalPolicy = options.approvalPolicy ?? "never";
+    const approvalReviewer = codexApprovalReviewer(options.codexHome, options.allowSubagents === true, approvalPolicy);
     const args = [
       "-c", `agents.enabled=${options.allowSubagents === true}`,
-      ...(options.allowSubagents === true ? [] : ["-c", 'approvals_reviewer="user"']),
+      ...codexReviewerArgs(approvalReviewer),
       ...featureArgs.config,
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
-      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
+      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
       ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
       ...(options.permissionProfile && options.permissionProfileConfig
         ? [
@@ -1721,6 +1728,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
     provisional.videoAppLaunched = videoApp;
+    // A reconnected process keeps the environment it was started with, which
+    // the durable grant bounds and this run's check cannot change.
+    provisional.telegramConnector = (options.socketOwner ? options.mcpServers : telegram.mcpServers)?.includes("telegram") === true;
     provisional.gateCheckRoot = child instanceof CodexSocketTransport
       ? socketGateCheckRoot({ endpoint: child.endpoint, process: { pid: child.pid,
         startIdentity: child.startIdentity, bootEpoch: child.bootEpoch } }, options.socketOwner ? undefined : gateCheckLaunchBinding)
@@ -1784,15 +1794,16 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         options.omitSkillsInstructions === true,
         options.env?.[MCP_INITIALIZE_DEADLINE_ENV],
       );
+      if (approvalReviewer !== null) config.approvals_reviewer = approvalReviewer;
       const viewer = record(record(config.mcp_servers)?.viewer);
       provisional.viewerMcpTransport = viewer?.enabled === true
         ? typeof viewer.command === "string" ? "stdio" : typeof viewer.url === "string" ? "http" : null
         : null;
       // A reconnected listener keeps its verified launch root across Viewer restarts.
       config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy,
-        options.env ?? process.env, provisional.gateCheckRoot);
-      const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
-      if (questionPolicy) config.tools = questionPolicy.tools;
+        options.env ?? process.env, provisional.gateCheckRoot, childEnv);
+      const cleanup = toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
+      if (toolPolicy?.tools) config.tools = toolPolicy.tools;
       Object.assign(config.features as Record<string, unknown>, cleanup.features);
       if (options.ownerRelayHandoffOnly) Object.assign(config.features as Record<string, unknown>, OWNER_HANDOFF_DISABLED_FEATURES);
       if (provisional.videoAppLaunched) {
@@ -1809,8 +1820,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         ...(options.permissionProfile
           ? { permissions: options.permissionProfile }
           : { sandbox: options.sandbox ?? "read-only" }),
-        approvalPolicy: options.approvalPolicy ?? "never",
-        ...(options.allowSubagents === true ? {} : { approvalsReviewer: "user" }),
+        approvalPolicy,
+        ...(approvalReviewer !== null ? { approvalsReviewer: approvalReviewer } : {}),
       };
       /* A new thread reads its developer instructions as it builds its first
          context. A resumed thread keeps the context it already has and sends
@@ -2091,6 +2102,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         }, this.requestTimeoutMs, true);
         const turnId = turnIdFromResult(result, expectedTurnId === null ? "turn/start" : "turn/steer");
         if (expectedTurnId !== null && turnId !== expectedTurnId) throw new Error("native steer returned a different turn identity");
+        /* As in `send`: the next input must see this turn before Codex
+           announces it, or it would count as opening a turn of its own. */
+        if (expectedTurnId === null && !this.turnBoundaries.some(event => event.kind === "turn-ended" && event.turnId === turnId)) {
+          this.activeTurnId = turnId;
+          this.selectModel(this.currentImageModel());
+          this.notifyStateListeners();
+        }
         return { turnId };
       },
     };
@@ -5325,12 +5343,15 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       return;
     }
     if (method === "item/agentMessage/delta") {
+      /* The agent message this fragment belongs to: one message is one text part. */
+      const partKey = stringField(params, "itemId");
       const delta = stringField(params, "delta") ?? "";
       const event = {
         kind: "delta" as const,
         turnId: turnId ?? this.activeTurnId ?? "unknown",
         text: delta,
         ...(silenceReceipt && delta.trim() ? { codexSilence: { ...silenceReceipt, output: true as const } } : {}),
+        ...(partKey ? { partKey } : {}),
       };
       if (!reconcileBufferedLifecycle || !this.consumeBufferedNotification(event)) {
         this.emit(event, source);

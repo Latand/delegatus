@@ -163,7 +163,9 @@ export interface CuePlayerOptions {
   /** Called after S6 or S7 actually starts — the ambient loop ducks. */
   onPriorityCue?: (cue: AudioCue) => void;
   /**
-   * Called after an event sound actually started and is audible (a non-null
+   * A message marked evenSilent is delivered once on receipt, independently
+   * of the audio owner, batching and speech. Other captions are delivered
+   * after an event sound actually started and is audible (a non-null
    * handle at a volume above zero), never for a preview: the caption that says
    * what it announced. `captions` is empty when no request carried one. A cut
    * sound's replay (captions null in the lane) already showed its toast and
@@ -221,8 +223,7 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
          waited in its window wins. */
       const prefs = options.prefs();
       const now = context();
-      if (!prefs.cuesEnabled) return null;
-      if (now.voiceCall && QUIET_DURING_CALL.has(sound)) return null;
+      if (!prefs.cuesEnabled || (now.voiceCall && QUIET_DURING_CALL.has(sound))) return null;
       const handle = options.transport.startEvent({
         sound,
         volume: clampVolume(prefs.cueVolume) * (now.voiceCall ? VOICE_CALL_FACTOR : 1),
@@ -230,7 +231,13 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
         batch,
       });
       if (handle && isPriorityCue(sound)) options.onPriorityCue?.(sound);
-      if (handle && captions && prefs.cueVolume > 0) options.onPlayed?.(sound, batch, captions);
+      if (handle && captions && prefs.cueVolume > 0) {
+        /* The sound still represents the entire batch. Count only events
+           that have not already shown a message in its caption. */
+        const ordinary = captions.filter(caption => !caption.evenSilent);
+        const remaining = batch - (captions.length - ordinary.length);
+        if (remaining > 0) options.onPlayed?.(sound, remaining, ordinary);
+      }
       return handle;
     },
   });
@@ -273,8 +280,11 @@ export function createCuePlayer(options: CuePlayerOptions): CuePlayer {
 
       if (request.occurredAt !== undefined && timers.now() - request.occurredAt >= (request.maxAgeMs ?? STALE_AFTER_MS)) return "stale";
       const prefs = options.prefs();
-      if (!prefs.cuesEnabled) return "disabled";
       const now = context();
+      if (request.caption?.evenSilent && !request.preview && !isTypingCue(request.cue) && !(now.phone && now.hidden)) {
+        options.onPlayed?.(request.cue, 1, [request.caption]);
+      }
+      if (!prefs.cuesEnabled) return "disabled";
       if (isTypingCue(request.cue)) return playTyping(request, prefs, now);
       if (request.preview) {
         const handle = options.transport.startEvent({ sound: request.cue, volume: clampVolume(prefs.cueVolume), pan: 0, batch: 1 });

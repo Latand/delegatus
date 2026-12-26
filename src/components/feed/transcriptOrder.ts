@@ -1,3 +1,4 @@
+import { timestampMilliseconds } from "./duration";
 import type { FeedEntry, Item } from "./parse";
 
 /**
@@ -18,10 +19,20 @@ import type { FeedEntry, Item } from "./parse";
 
 /** The row's own instant, or null when its record carries no usable timestamp. */
 export function transcriptInstant(item: Item): number | null {
-  const raw = item.kind === "cmd-group" ? (item.t1 ?? item.t0) : "ts" in item ? item.ts : undefined;
+  const raw = "ts" in item ? item.ts : undefined;
   if (typeof raw !== "string" || !raw) return null;
   const parsed = Date.parse(raw);
   return Number.isFinite(parsed) ? parsed : null;
+}
+
+/**
+ * When a message was sent, by its own record. A message Claude took through
+ * the SDK parses as a system row that keeps its time beside its engine id, and
+ * a picture keeps it on its entry; read as `item.ts` alone, both have none.
+ * For the clock on the row only: rows are ordered by `item.ts` as they were.
+ */
+export function messageInstant({ item, recordedAt }: Pick<FeedEntry, "item" | "recordedAt">): number | null {
+  return timestampMilliseconds("ts" in item ? item.ts : item.kind === "sysmsg" ? item.deliveredMessage?.ts : recordedAt);
 }
 
 /**

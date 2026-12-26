@@ -51,6 +51,16 @@ export function installedCodexVersion(binary: string, env: NodeJS.ProcessEnv): s
   return version;
 }
 
+/** The same probe without holding the event loop, for callers inside the serving Viewer. */
+export async function probeCodexVersion(binary: string, env: NodeJS.ProcessEnv): Promise<string> {
+  const stdout = await runCodexProbe(binary, ["--version"], env, 5_000, "--version", 4096).catch((error: Error) => {
+    throw new CodexAppServerProtocolError(`cannot identify executable version with --version; ${error.message}`);
+  });
+  const version = /^codex-cli (\d+\.\d+\.\d+)\s*$/.exec(stdout)?.[1];
+  if (!version) throw new CodexAppServerProtocolError("cannot identify executable version with --version");
+  return version;
+}
+
 /** The route checks the same executable before reserving a new launch. */
 export async function preflightCodexProtocol(env: NodeJS.ProcessEnv): Promise<void> {
   const binary = process.env.LLV_CODEX_BINARY ?? "codex";

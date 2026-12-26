@@ -55,6 +55,7 @@ export function workspacesFixture(options: WorkspacesFixtureOptions) {
   };
   let view: TeamWorkspaces = {
     mode: "team",
+    reader: { id: me.id, role: me.role },
     canManage: !options.member && !options.manager,
     managedWorkspaceIds: options.manager ? [FIXTURE_WORKSPACE_IDS.client] : options.member ? [] : Object.values(FIXTURE_WORKSPACE_IDS),
     workspaces: options.empty ? [] : [

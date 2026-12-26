@@ -119,13 +119,47 @@ for (const action of ["retry-stage", "resolve-decision"] as const) {
   );
 }
 
-test("a report from a settled provider cut directs the seat to retry", async () => {
-  const { f, lane, attempt } = await parkedProviderErrorFixture("report");
-  const report = await engineModule.reportStageCompletion({ verdict: "pass", summary: "Stage finished" },
-    { kind: "agent", role: "builder", conversationId: attempt.conversationId }, f.h.ports);
-  expect(report).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED", error: expect.stringContaining("retry-stage") });
-  expect(pipelineRevision(loadPipelines()[0]!)).toBe(pipelineRevision(lane));
-});
+async function lateReportFixture(name: string) {
+  const fixture = await parkedProviderErrorFixture(name);
+  const { attempt } = fixture;
+  fixture.f.h.ports.conversationGeneration = id => id === attempt.conversationId ? { engine: "codex", model: attempt.effectiveRole.model,
+    effort: attempt.effectiveRole.effort, serviceTier: null, accountId: attempt.accountId ?? null, sessionId: attempt.sessionId!, agentPath: attempt.agentPath } : null;
+  const report = () => engineModule.reportStageCompletion({ verdict: "pass", summary: "Stage finished" },
+    { kind: "agent", role: "builder", conversationId: attempt.conversationId! }, fixture.f.h.ports);
+  return { ...fixture, report };
+}
+
+for (const action of ["retry-stage", "resolve-decision"] as const) {
+  test(`a late report after a provider cut and ${action} settle the attempt once, whichever comes first`, async () => {
+    const first = await lateReportFixture(`report-then-${action}`);
+    expect((await first.report()).report?.verdict.status).toBe("pass");
+    expect(await first.recover(action)).toMatchObject({ status: 409 });
+    expect(first.stops).toHaveLength(0);
+    expect(loadPipelines()[0]).toMatchObject({ state: "running", cursor: { stageId: "plan", state: "running" } });
+    expect(loadPipelines()[0]!.runs[0]!.attempts).toHaveLength(1);
+
+    const second = await lateReportFixture(`${action}-then-report`);
+    expect((await second.recover(action)).error).toBeUndefined();
+    const taken = loadPipelines();
+    expect(await second.report()).toMatchObject({ status: 409, code: "STAGE_REPORT_SETTLED" });
+    expect(loadPipelines()).toEqual(taken);
+  });
+
+  test(`a late report racing ${action} settles once`, async () => {
+    const f = await lateReportFixture(`report-races-${action}`);
+    const [report, recovered] = await Promise.all([f.report(), f.recover(action)]);
+    expect([!!report.report, !recovered.error].filter(Boolean)).toHaveLength(1);
+    const current = loadPipelines()[0]!;
+    if (report.report) {
+      expect(current.runs[0]!.attempts).toHaveLength(1);
+      expect(current.runs[0]!.attempts[0]).toMatchObject({ state: "running", report: { verdict: { status: "pass" } } });
+    } else {
+      expect(report.status).toBe(409);
+      expect(current.runs[0]!.attempts[0]!.report).toBeUndefined();
+      expect(current.cursor).toMatchObject({ stageId: "plan", state: "pending" });
+    }
+  });
+}
 
 test("an explicit launch retry uses the idle fence for a provider-cut attempt with a path-pending receipt", async () => {
   const { f, lane, stops } = await parkedProviderErrorFixture("path-pending", "path-pending");
@@ -252,9 +286,11 @@ for (const engine of ["claude", "codex"] as const) {
   });
 }
 
-for (const engine of ["claude", "codex"] as const) {
+/* Claude work never moves to another account by itself (operator decision,
+   2026-12-19; engine.claudeAccountStays.test.ts); Codex keeps this recovery. */
+for (const engine of ["codex"] as const) {
   test.each(["human", "operator-control", "automatic"] as const)(`${engine} zero-time successor preserves its first cut across %s activity`, async author => {
-    const f = await providerRecoveryHarness(engine, engine === "claude" ? "rate_limit" : "usage_limit_exceeded", "You've hit your session limit", 120_000);
+    const f = await providerRecoveryHarness(engine, "usage_limit_exceeded", "You've hit your session limit", 120_000);
     const third = "fixture-account-c";
     f.h.ports.allowedAccountIds = () => [LIMITED_ACCOUNT, SPARE_ACCOUNT, third];
     f.h.ports.accountForTranscript = (_engine, pathname) => ({ accountId: pathname.includes("stage-1") ? LIMITED_ACCOUNT : pathname.includes("stage-2") ? SPARE_ACCOUNT : third, label: "selected account" });
@@ -273,9 +309,7 @@ for (const engine of ["claude", "codex"] as const) {
     const automatic = author === "automatic" || author === "operator-control";
     const first = providerQuotaRecord(engine, firstAt);
     const latest = providerQuotaRecord(engine, firstAt + 2_000);
-    const prompt = engine === "claude" ? { type: "user", timestamp: new Date(firstAt + 1_000).toISOString(),
-      ...(automatic ? { origin: { kind: "task-notification" }, promptSource: "system" } : { promptSource: "sdk" }), message: { content: "Continue the same stage" } }
-      : { type: "event_msg", timestamp: new Date(firstAt + 1_000).toISOString(), payload: { type: "user_message", message: automatic
+    const prompt = { type: "event_msg", timestamp: new Date(firstAt + 1_000).toISOString(), payload: { type: "user_message", message: automatic
         ? await (await import("@/lib/runtime/codexStructuredUserText.server")).encodeCodexStructuredUserText("Continue the same stage", undefined, null, { kind: "agent", role: "pipeline" })
         : "Continue the same stage" } };
     const file = stageTranscript(`successor-first-cut-${engine}-${author}`, [first, prompt, latest]);

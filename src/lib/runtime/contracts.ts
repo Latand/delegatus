@@ -266,6 +266,10 @@ export interface RuntimeRetirementClaim {
   process: import("@/lib/processIdentity").ProcessIdentity;
 }
 
+/** The longest reason a failed delivery or launch keeps: room for a refusal
+    code and the five processes it may name. */
+export const DELIVERY_REASON_LIMIT = 1_200;
+
 /** The journal's original refusal, retained beside the canonical settlement reason. */
 export interface RuntimeDeliveryFailure { status: "failed" | "rejected"; reason: string | null }
 export function normalizeRuntimeDeliveryFailure(value: unknown): RuntimeDeliveryFailure | undefined {
@@ -614,6 +618,9 @@ export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
   attentionId: string;
   resolution: unknown;
+  /** Who answered, stamped by the admission surface. Absent on answers
+      journaled before it was recorded. */
+  origin?: MessageOrigin;
 }
 
 export interface RuntimeSpawnCommand extends RuntimeCommandBase {
@@ -1078,7 +1085,7 @@ export interface DeploymentWorkVerdict {
   owed: number;
   givenUp: number;
   inventoryError?: string;
-  /** A bounded sample, with unresolved identities first. */
+  /** Status replies expand the stored preview to every counted identity, unresolved first. */
   items: DeploymentWorkItem[];
   /** Relative to the installation state directory. */
   inventory: string;

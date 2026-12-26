@@ -6,6 +6,11 @@ This document preserves the original measurement and design record. References t
 
 # Send latency and message states
 
+> Since 2026-12-22 the conversation's rows are drawn by the timeline feed
+> ([conversation-rewrite](conversation-rewrite/README.md), `src/components/feed/timeline/`).
+> `FeedItem`, `ToolCard`, `CmdGroupCard`, `McpCallCard`, `LiveTurnRows` and
+> `TurnStatusBar` below are the parts it replaced.
+
 ## 1. Measurements and their limits
 
 Observed on 2026-09-20, approximately 15:43–15:54 UTC. Historical source references below are at `a641fd597a2691c9f3dc7a710db9cc1943f6e0cf`. Checkout HEAD and the local `origin/main` reference agree. Both serving container image tags identify that revision. The journal reports session-host metadata schema version 1 and `session_host_metadata_ready=1`. This establishes that indexed selection is available on the serving release; it does not independently establish the exact 15:17 cutover minute supplied in the assignment.

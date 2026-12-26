@@ -1,3 +1,4 @@
+import { trustedRightsRule } from "./chatRights";
 import { createHash } from "node:crypto";
 import { ExternalRelayError, relayCall } from "./client";
 import { lookupResultSchema, relayToolAudience, visibleRelayTools, type ExternalRelayRequest, type ExternalRelayTool } from "./protocol";
@@ -31,6 +32,8 @@ export function describeToolIndex(request: ExternalRelayRequest, names: string[]
     const direct = tools.filter(tool => tool.mode === "direct").map(tool => tool.name);
     const guidance = blocks.length ? projectGuidance(blocks, new Set(direct))
       : request.input.tool_guidance && direct.length ? [{ tools: direct, text: request.input.tool_guidance }] : [];
+    if (request.input.requester?.is_owner === false && tools.some(tool => tool.name === "change_chat_rights" && tool.mode === "direct" && tool.effect === "action" && tool.parameters))
+      guidance.push({ tools: ["change_chat_rights"], text: trustedRightsRule });
     return { tools: [...tools], guidance, missing, truncated };
   };
   let truncated = false;

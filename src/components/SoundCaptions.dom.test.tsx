@@ -32,6 +32,7 @@ Object.assign(globalThis, {
 });
 
 const { SoundCaptions, captionText } = await import("./SoundCaptions");
+const { CONTROL_WEIGHT, readObstacles } = await import("./soundCaptionPlacement");
 const { configureSoundCaptionsForTests, pushSoundCaption, resetSoundCaptionsForTests, soundCaptionsSnapshot } = await import("@/lib/audio/captions");
 const { createFakeTimers } = await import("@/lib/audio/fakeTimers.fixture");
 const { setLocale, translate } = await import("@/lib/i18n");
@@ -351,6 +352,40 @@ describe("the stack", () => {
     expect(text(view.toasts()[0]!)).toContain("Other");
   });
 
+  test("a wide answer in the column of forms is kept off whole, a wide control elsewhere by what it shows", () => {
+    const proto = Object.getPrototypeOf(document) as object;
+    const had = Object.getOwnPropertyDescriptor(proto, "elementsFromPoint");
+    const width = document.documentElement.clientWidth;
+    const clientWidth = Object.getOwnPropertyDescriptor(document.documentElement, "clientWidth");
+    if (!width) Object.defineProperty(document.documentElement, "clientWidth", { configurable: true, get: () => 1024 });
+    const box = new dom.DOMRect(700, 300, 300, 36) as unknown as DOMRect;
+    const wide = (parent: Element) => {
+      const button = document.createElement("button");
+      button.getBoundingClientRect = () => box;
+      parent.append(button);
+      document.elementsFromPoint = () => [button];
+      const read = readObstacles(null, 16);
+      button.remove();
+      return read;
+    };
+    /* This DOM leaves `overflow` unset, which reads as a clip of no size. */
+    const computed = globalThis.getComputedStyle;
+    globalThis.getComputedStyle = ((element: Element) => new Proxy(computed(element), { get: (style, key) => (key === "overflowX" || key === "overflowY" ? "visible" : Reflect.get(style, key)) })) as typeof getComputedStyle;
+    const forms = document.createElement("div");
+    forms.setAttribute("data-decision-column", "decisions");
+    document.body.append(forms);
+    try {
+      expect(wide(forms)).toEqual([{ x: 700, y: 300, width: 300, height: 36, weight: CONTROL_WEIGHT }]);
+      expect(wide(document.body)).toEqual([]);
+    } finally {
+      globalThis.getComputedStyle = computed;
+      forms.remove();
+      Reflect.deleteProperty(document, "elementsFromPoint");
+      if (had) Object.defineProperty(proto, "elementsFromPoint", had);
+      if (!width) { if (clientWidth) Object.defineProperty(document.documentElement, "clientWidth", clientWidth); else Reflect.deleteProperty(document.documentElement, "clientWidth"); }
+    }
+  });
+
   test("a phone-class window mounts nothing at all", async () => {
     const view = await mount({ mobile: true });
     await push([{ what: "reply", subject: "T", target: null }]);
@@ -366,5 +401,110 @@ describe("the stack", () => {
     expect(column.getAttribute("aria-live")).toBe("polite");
     expect(column.style.right).toBe("336px");
     expect(document.querySelector("style")!.textContent).toContain("z-index: 84");
+  });
+});
+
+describe("an agent notice while writing", () => {
+  const target: CaptionTarget = { kind: "conversation", path: "/sessions/report.jsonl" };
+  const notice = {
+    cue: "your-move", eventId: "attention:report", obligation: "attention:report",
+    caption: { what: "attention", subject: "Review the export", target, evenSilent: true, visibleMs: 8_000 },
+  } as const;
+
+  async function tab(id: string, muted = false, onCaption = pushSoundCaption) {
+    const { createCuePlayer } = await import("@/lib/audio/cuePlayer");
+    const { createFocusOwner } = await import("@/lib/audio/focusOwner");
+    const owner = createFocusOwner({ tabId: id, now: timers.now, storage: () => localStorage });
+    const sounds: number[] = [];
+    const player = createCuePlayer({
+      timers,
+      prefs: () => ({ cuesEnabled: !muted, cueVolume: 1, typingEnabled: false }),
+      context: () => ({ hidden: document.hidden, phone: false, voiceCall: true, ownsEvents: owner.owns }),
+      transport: {
+        startTyping: () => null, startTones: () => false,
+        startEvent: ({ batch }) => { sounds.push(batch); return { cut: noop }; },
+      },
+      onPlayed: (sound, batch, captions) => onCaption({ sound, batch, captions }),
+    });
+    return { player, owner, sounds };
+  }
+
+  for (const muted of [false, true]) test(`focus changes between polls, muted=${muted}`, async () => {
+    const view = await mount();
+    const editor = document.createElement("textarea");
+    document.body.append(editor);
+    editor.value = "writing";
+    editor.focus();
+    editor.setSelectionRange(1, 1);
+    const other: CueCaption[] = [];
+    const a = await tab("a", muted, item => { other.push(...item.captions); });
+    const b = await tab("b", muted);
+    a.owner.claim();
+    await act(async () => { b.player.play(notice); });
+    b.owner.claim();
+    a.player.play(notice);
+    await advance(4_000);
+    expect(b.player.play(notice)).toBe("deduped");
+    expect(a.player.play(notice)).toBe("deduped");
+    expect(other).toEqual([notice.caption]);
+    expect(view.toasts().map(text)).toEqual([expect.stringContaining("Review the export")]);
+    expect([...a.sounds, ...b.sounds]).toEqual([]);
+    expect(document.activeElement).toBe(editor);
+    expect([editor.value, editor.selectionStart, editor.selectionEnd]).toEqual(["writing", 1, 1]);
+    b.owner.release();
+  });
+
+  test("a long speaking turn can outlast the queued sound without losing or repeating the request", async () => {
+    const opened: CaptionTarget[] = [];
+    const view = await mount({ onOpen: item => opened.push(item) });
+    const { player, owner, sounds } = await tab("call");
+    owner.claim();
+    player.setSpeaking(true);
+    await act(async () => { player.play(notice); });
+    expect(view.toasts().map(text)).toEqual([expect.stringContaining("Review the export")]);
+    await act(async () => { view.toasts()[0]!.click(); });
+    expect(opened).toEqual([target]);
+    await advance(20_000);
+    player.setSpeaking(false);
+    expect(player.play(notice)).toBe("deduped");
+    await advance(4_000);
+    expect(sounds).toEqual([]);
+    expect(view.toasts()).toEqual([]);
+    owner.release();
+  });
+
+  for (const first of ["question", "request"]) test(`one sound leaves both targets actionable, ${first} first`, async () => {
+    const opened: CaptionTarget[] = [];
+    const view = await mount({ onOpen: item => opened.push(item) });
+    const { player, owner, sounds } = await tab("batch");
+    owner.claim();
+    const question = {
+      cue: "your-move", eventId: "question", obligation: "question",
+      caption: { what: "question", subject: "Pick a date", target: { kind: "conversation", path: "/sessions/calendar.jsonl" } },
+    } as const;
+    await act(async () => {
+      for (const item of first === "question" ? [question, notice] : [notice, question]) player.play(item);
+    });
+    await advance(3_001);
+    expect(sounds).toEqual([2]);
+    expect(view.toasts()).toHaveLength(2);
+    for (const item of [question, notice]) {
+      const button = view.toasts().find(row => text(row).includes(item.caption.subject));
+      expect(button?.tagName).toBe("BUTTON");
+      await act(async () => { button!.click(); });
+    }
+    expect(opened).toEqual([question.caption.target, target]);
+    expect(view.toasts()).toEqual([]);
+    owner.release();
+  });
+
+  test("a question on the same path leaves the distinct request readable and clickable", async () => {
+    const opened: CaptionTarget[] = [];
+    const view = await mount({ suppressPath: target.path, onOpen: item => opened.push(item) });
+    await push([{ what: "question", subject: "Choose a format", target }], "your-move");
+    await push([notice.caption], "your-move");
+    expect(view.toasts().map(text)).toEqual([expect.stringContaining("Review the export")]);
+    await act(async () => { view.toasts()[0]!.click(); });
+    expect(opened).toEqual([target]);
   });
 });

@@ -11,7 +11,7 @@ import { EffortScale } from "@/components/EffortPills";
 import { EngineMark } from "@/components/EngineMark";
 import { BAR_MENU_ROW, BarMenuGroup, BarMoreMenu } from "@/components/ProjectBar";
 import { SettingSwitch } from "@/components/ProjectSettingRow";
-import { MeterLine } from "@/components/railFooterDensity";
+import { MeterLine } from "@/components/meters";
 import { Select } from "@/components/ui/Select";
 import { accountConnected } from "@/components/onboarding/EnginesStep";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
@@ -474,6 +474,9 @@ function ProjectField({ target, projects, actions }: { target: Target; projects:
   const [asked, setAsked] = useState<{ from: string | null; to: string | null } | null>(null);
   const pending = asked && asked.from === target.project ? asked : null;
   const listed = target.project === null || projects.some(option => option.project === target.project);
+  const chosen = pending ? pending.to : target.project;
+  const chosenName = chosen === null ? t("externalRelay.target.projectNone")
+    : projects.find(option => option.project === chosen)?.label ?? t("externalRelay.target.projectUnavailable");
   const choose = (project: string | null) => {
     setAsked(null);
     if (project === target.project) return;
@@ -483,7 +486,7 @@ function ProjectField({ target, projects, actions }: { target: Target; projects:
   return (
     <>
       <SettingLine label={t("externalRelay.target.project")}>
-        <Select aria-label={`${t("externalRelay.target.project")} · ${target.name}`} value={(pending ? pending.to : target.project) ?? ""} disabled={actions.busy}
+        <Select aria-label={`${t("externalRelay.target.project")} · ${target.name}`} title={chosenName} value={chosen ?? ""} disabled={actions.busy}
           data-external-relay-project="" className={`min-w-0 max-w-[60%] sm:w-56 ${PHONE_SELECT}`}
           onChange={(event) => choose(event.target.value || null)}>
           <option value="">{t("externalRelay.target.projectNone")}</option>
@@ -532,6 +535,8 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
   const { t } = useLocale();
   const localEngine = target.engine === "codex-cloud" ? "codex" : target.engine;
   const scale = localEngine ? effortScale(localEngine, target.model) ?? [] : [];
+  const models = target.engine === "codex-cloud" ? ENGINE_MODELS.codex.filter(model => CODEX_CLOUD_MODEL_IDS.includes(model.id))
+    : localEngine ? listedModels(localEngine, target.model) : [];
   const noAccount = target.engine !== null && target.engine !== "codex-cloud" && !signedIn[target.engine];
   const canAnswer = target.engine !== null && target.model !== null && !noAccount;
   const limit = target.memberLimitPerHour === undefined ? RELAY_MEMBER_ANSWERS_PER_HOUR : target.memberLimitPerHour;
@@ -607,12 +612,12 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
                 className={QUIET} onClick={() => actions.patchTarget(target, { engine: "codex-cloud", model: "gpt-6.1-sol", effort: null })}>Codex Cloud</button>
             </div>
             <div className="flex min-w-0 flex-1 items-center gap-1.5">
-              <Select aria-label={name("externalRelay.target.model")} title={t("externalRelay.target.model")} value={target.model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
+              <Select aria-label={name("externalRelay.target.model")} title={models.find(model => model.id === target.model)?.label ?? t("externalRelay.target.choose")} value={target.model ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 flex-1 ${PHONE_SELECT}`}
                 onChange={(event) => { const model = event.target.value; actions.patchTarget(target, { model, effort: target.effort && target.engine && effortScale(localEngine!, model)?.includes(target.effort) ? target.effort : null }); }}>
                 {target.model ? null : <option value="" disabled>{t("externalRelay.target.choose")}</option>}
-                {target.engine === "codex-cloud" ? ENGINE_MODELS.codex.filter(model => CODEX_CLOUD_MODEL_IDS.includes(model.id)).map(model => <option key={model.id} value={model.id}>{model.label}</option>) : localEngine ? listedModels(localEngine, target.model).map((model) => <option key={model.id} value={model.id}>{model.label}</option>) : null}
+                {models.map(model => <option key={model.id} value={model.id}>{model.label}</option>)}
               </Select>
-              <Select aria-label={name("externalRelay.target.effort")} title={t("externalRelay.target.effort")} value={target.effort ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 max-sm:flex-1 sm:w-28 ${PHONE_SELECT}`}
+              <Select aria-label={name("externalRelay.target.effort")} title={target.effort ? effortTierLabel(t, target.effort) : t("externalRelay.target.effortDefault")} value={target.effort ?? ""} disabled={actions.busy || !target.engine} className={`min-w-0 max-sm:flex-1 sm:w-28 ${PHONE_SELECT}`}
                 onChange={(event) => actions.patchTarget(target, { effort: event.target.value || null })}>
                 <option value="">{t("externalRelay.target.effortDefault")}</option>
                 {scale.map((effort) => <option key={effort} value={effort}>{effortTierLabel(t, effort)}</option>)}
@@ -634,7 +639,7 @@ function TargetRow({ relay, target, projects, savedProject, refusal, running, si
           {refusalUnder("memberLimit")}
           <ProjectField target={target} projects={projects} actions={actions} />
           {refusalUnder("project")}
-          <TrustedRequesters relay={relay.id} target={target.id} project={savedProject} grantStatus={target.grantStatus ?? "none"} />
+          <TrustedRequesters relay={relay.id} target={target.id} project={savedProject} projects={projects} grantStatus={target.grantStatus ?? "none"} />
           {noAccount ? (
             <p data-external-relay-no-account="" className="flex items-start gap-1.5 text-caption leading-4 text-warning">
               <AlertTriangle className="mt-px h-3 w-3 shrink-0" aria-hidden />

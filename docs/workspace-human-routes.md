@@ -71,8 +71,15 @@ snapshots load one ownership resolver for the whole batch.
 - **peer**: authenticated linked-install transport; its existing peer grant applies.
 - **oauth-bearer**: the external MCP endpoint. Only an OAuth access token this
   install issued, on the configured public origin, reaches it. A
-  `delegatus.read` grant serves the ten read-only observer tools; a
-  `delegatus.manage` grant also serves every Delegatus MCP tool, acting as the
+  `delegatus.read` grant serves the ten read-only observer tools.
+  `delegatus.act` adds messaging a project orchestrator, creating and editing
+  tasks, answering decision forms and reviews, pausing, resuming, retrying a
+  stage, closing and publishing pipelines, and requesting seat rotation.
+  Actions require current `workspaceScope(member).canAct` on the target.
+  The UI decision and rotation handlers retain their own admission rules.
+  No OAuth credential is forwarded to another API. See the [tool and
+  authority table](design/observer-mcp-oauth.md#51-project-actions).
+  The separate `delegatus.manage` grant also serves every Delegatus MCP tool, acting as the
   member who consented. That member, the grant and its scope are read again on
   every request and before every Delegatus tool call. The owner acts with
   installation reach; any other member is held by the MCP workspace fence to
@@ -114,7 +121,6 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/accounts/claude/limits` | POST | owner |
 | `/api/accounts/claude/login/[operationId]` | DELETE | owner |
 | `/api/accounts/claude/login/[operationId]/input` | POST | owner |
-| `/api/accounts/claude/policy` | PATCH | owner |
 | `/api/accounts/claude/terminal` | POST | owner |
 | `/api/accounts/cli` | GET | owner |
 | `/api/accounts/codex` | DELETE, POST | owner |
@@ -333,6 +339,7 @@ served API route has no declared decision or a project handler loses its gate.
 | `/api/tts` | GET, POST | owner |
 | `/api/tts/backend` | GET, POST | owner |
 | `/api/tts/voices` | GET | owner |
+| `/api/view/phone-open` | POST | team |
 | `/api/view/presence` | POST | owner |
 | `/api/view/typing-latency` | POST | owner |
 | `/api/voice-companion/calls` | GET | owner |

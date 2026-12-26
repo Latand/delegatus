@@ -1,3 +1,4 @@
+import { DEFAULT_CPU_PRESSURE_POLICY } from "@/lib/runtime/cpuPressure";
 import { seedForgeCommitAccount } from "@/test-helpers/forgeCommitAccount";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
 import { afterAll, expect, spyOn, test } from "bun:test";
@@ -58,12 +59,12 @@ const engineModule = await import("./engine");
 // PR delivery regressions use a GitHub target and execute the real helper.
 const pullRequestModule = await import("./stagePullRequest");
 const realEnsureStagePullRequest = pullRequestModule.ensureStagePullRequest;
-const fixturePullRequests = spyOn(pullRequestModule, "ensureStagePullRequest").mockImplementation(async (pipeline, attempt, exec, acceptedHead, timing) => {
+const fixturePullRequests = spyOn(pullRequestModule, "ensureStagePullRequest").mockImplementation(async (pipeline, ...args) => {
   if (pipeline.delivery && /^(?:\/|file:|git@example\.invalid:)/.test(pipeline.delivery.target.remote)) {
     pipeline.delivery.target.pr ??= 17;
     return { ok: true };
   }
-  return realEnsureStagePullRequest(pipeline, attempt, exec, acceptedHead, timing);
+  return realEnsureStagePullRequest(pipeline, ...args);
 });
 afterAll(() => fixturePullRequests.mockRestore());
 const { IDLE_TURN_QUIET_MS, interruptedTurnRecoveryParkDetail } = engineModule;
@@ -354,7 +355,7 @@ function finishReported(h: ReturnType<typeof harness>, pathname: string, verdict
   return finished;
 }
 
-async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string } = {}) {
+async function realWorktreeLane(name: string, stages: unknown[], publication?: "remote-branch", legacyReview = false, defaultOwner = false, { launchError, ...brief }: { task?: string; spec?: string; launchError?: string; mergeHold?: boolean } = {}) {
   savePipelines([]);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), `llv-${name}-`));
   const origin = path.join(root, "origin.git");
@@ -452,6 +453,14 @@ async function successorOnPullRequestBranch(name: string, previousState: Pipelin
   (await git(worktree, "add", "build.txt"));
   (await git(worktree, "commit", "-m", "successor stage work"));
   return { ...fixture, lane, previous, prBranch, head: (await git(worktree, "rev-parse", "HEAD")) };
+}
+
+// Provisioning can dispatch the first stage in the same pass. Hold just
+// that dispatch while the fixture installs its launch hooks or creates the cwd.
+export async function provisionBeforeLaunch(ports: PipelinePorts) {
+  await tickPipelines([], { ...ports, cpuPressureHold: () => ({
+    since: 0, avg10: 90, deferred: false, policy: DEFAULT_CPU_PRESSURE_POLICY,
+  }) });
 }
 
 /** A review-loop stage in these fixtures stands for a lane stored before
@@ -1142,7 +1151,7 @@ async function driveWithController(
 }
 
 /** Reconstruct the durable terminal re-check cursor written by older controllers. */
-function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptNumber?: number } = {}): void {
+function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean } = {}): void {
   const lane = loadPipelines()[0]!;
   if (lane.cursor?.activatedBy?.budgetRecheck) return;
   expect(lane.state).toBe("completed");
@@ -1160,7 +1169,7 @@ function seedLegacyTerminalRecheck(options: { alreadyStarted?: boolean; attemptN
     const reviewRun = lane.runs.find(run => run.stageId === gateId)!;
     const prior = reviewRun.attempts.at(-1)!;
     const attempt = structuredClone(prior);
-    attempt.n = options.attemptNumber ?? prior.n + 1;
+    attempt.n = prior.n + 1;
     attempt.state = "running";
     attempt.activatedBy = structuredClone(lane.cursor.activatedBy);
     attempt.verdict = null;
@@ -1822,13 +1831,14 @@ function expectPipelineLeaseFree() {
 async function reserveActivationOnly(stages = RUN_STAGES as never) {
   const h = harness();
   const lane = await create(h.ports, stages);
+  // Provisioning can reserve and dispatch in the first tick. Hold delivery
+  // as soon as the real reservation is persisted, including on that tick.
   const reservation = () => findPipelineRecord(lane.id)?.runs[0]?.attempts[0]?.activation;
-  // Let admission persist its intent, then hold dispatch at that exact boundary.
   h.ports.structuredDeliveryPublication = () => reservation() ? "unbound" : "ready";
-  await tickPipelines([], h.ports);
-  if (!reservation()) await tickPipelines([], h.ports);
-  expect(reservation()?.phase).toBe("reserved");
+  for (let tick = 0; tick < 2 && !reservation(); tick++) await tickPipelines([], h.ports);
   h.ports.structuredDeliveryPublication = () => "ready";
+  expect(reservation()?.phase).toBe("reserved");
+  expect(h.spawnInputs).toHaveLength(0);
   return h;
 }
 

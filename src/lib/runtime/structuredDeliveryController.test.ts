@@ -4,12 +4,15 @@ import type { ViewerMcpObservation, QueueEntry, DeliveryReceipt } from "./engine
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
+import net from "node:net";
+import { statePath } from "@/lib/configDir";
 import path from "node:path";
 
 import { expect, setSystemTime, spyOn, test } from "bun:test";
 
+import { claudeAccountsRoot, sharedClaudeProjectsRoot } from "@/lib/accounts/claude";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
-import { AgentRegistry, type AgentRegistryEntry, setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, normalizeRegistry, setAgentRegistryForTests, type AgentRegistryEntry } from "@/lib/agent/registry";
 import { SqliteAgentRegistryStore } from "@/lib/agent/sqliteRegistryStore";
 import { readAgentProjection, subjectId } from "@/lib/agentState/store";
 import { AgentStateService } from "@/lib/agentState/service";
@@ -17,15 +20,21 @@ import { conversationDeliverabilityFromRecord } from "@/lib/conversation/deliver
 import { captureProcessIdentity } from "@/lib/processIdentity";
 import { procBackend } from "@/lib/proc";
 import { registryLockHolder } from "@/lib/agent/registryLockHolderFixture";
-import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import { currentLegatusSeat, ensureLegatusProject, legatusTaskAuthority } from "@/lib/orchestrator/legatusSeat";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { updateOperatorSettings } from "@/lib/operator/settings";
-import type { RuntimeHostClient } from "./client";
+import { failHeldSwitch, migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
+import { STOPPED_MIGRATION_DELIVERY_REASON } from "@/lib/accounts/migration/intentLiveness";
+import { FileClaudeDeliveryLedger } from "./claudeStreamBrokerHost";
+import { deliveryDedupToken } from "./deliveryDedup";
+import { structuredContent } from "./structuredContent";
+import { UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
+import { SEND_UNSETTLEABLE_REASON, sendReceiptFor } from "./sendSettlement";
 import {
   structuredDeliveryMcpObservation,
   bindStructuredDeliveryQueue,
   completeStructuredDeliveryQueueStartup,
+  reconcileOlderFailedDeliveries,
   structuredDeliveryHeapCounts,
   releaseIdleStructuredHostEventWindows,
   publishStructuredHostProjection,
@@ -197,6 +206,103 @@ for (const revoked of [false, true]) test(`an addressed startup host retains its
     expect(prepare.mock.calls[0]?.[3]).toBe(operationId);
     expect(f.host.ledger.writes).toHaveLength(revoked ? 0 : 1);
     expect(f.journal.operationResult(operationId)?.receipt.status).toBe(revoked ? "queued" : "delivered");
+  } finally { prepare.mockRestore(); await f.cleanup(); }
+});
+
+/* The 15.12 deploy: the startup census never completed, so the pass that
+   issued a recipient's proof never moved on. A proof refused at dispatch was
+   only renewed by a later pass, and the same queued send was deferred for
+   hours with no terminal answer. The startup pass stays pending in each case
+   below; nothing ends it. */
+for (const renewable of [true, false]) test(`a queued send behind a refused startup proof ${renewable ? "is delivered once after the proof is renewed" : "settles as not delivered and safe to resend after its bound"} while the census never completes`, async () => {
+  const f = migrationDeliveryFixture();
+  const operationId = `startup-stalled-${renewable}`;
+  const startup = await import("./startup");
+  const { StructuredRecoveryHeldForUpdateError } = await import("./structuredRecovery");
+  const { STARTUP_RECIPIENT_REFUSAL_BOUND_MS, STARTUP_RECIPIENT_RENEW_INTERVAL_MS, STARTUP_RECIPIENT_UNAVAILABLE } =
+    await import("./structuredDeliveryController");
+  let clock = Date.parse("2026-12-15T16:59:16.000Z");
+  let current = true;
+  const guard = () => { if (!current) throw new StructuredRecoveryHeldForUpdateError("fixture recipient authority changed"); };
+  const refreshes: ({ force?: boolean } | undefined)[] = [];
+  const prepare = spyOn(startup, "prepareStructuredStartupRecipient").mockImplementation(async () => ({
+    admissionGuard: guard, authorityGuard: guard, acceptSuccessorClaim: guard,
+    // The fixture's startup pass never advances: only a forced renewal can
+    // read fresh authority, and only the renewable case finds it restored.
+    refreshForRetry: async (options?: { force?: boolean }) => {
+      refreshes.push(options);
+      if (options?.force && renewable) current = true;
+    },
+  }));
+  try {
+    f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+      producer: { kind: "codex-app-server" }, payload: {
+        conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      watchdogIntervalMs: 0, settlementSweepMs: 0, hostlessSettleIntervalMs: 0, now: () => clock,
+      recover: async () => {
+        await publishStructuredDeliveryHost({ key: f.key, host: f.host });
+        // Startup authority moves after the proof was taken (a host adopted,
+        // a membership revised) and the pass that took it never ends.
+        current = false;
+        return { target: null, path: f.conversation.generations.at(-1)!.path, conversationId: f.conversation.id,
+          spawned: true, admissionGuard: guard };
+      },
+    });
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // Within one interval of the refusal only a new startup attempt renews it.
+    clock += STARTUP_RECIPIENT_RENEW_INTERVAL_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.length).toBeGreaterThan(0);
+    expect(refreshes.every(options => options?.force === false)).toBe(true);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.at(-1)).toEqual({ force: true });
+    if (renewable) {
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+      await kickStructuredDeliveryQueue();
+      expect(f.host.ledger.writes.map(write => write.id)).toEqual([operationId]);
+      return;
+    }
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+    const forced = refreshes.filter(options => options?.force).length;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced);
+
+    // One millisecond short of the bound the send is still owed.
+    clock = Date.parse("2026-12-15T16:59:16.000Z") + STARTUP_RECIPIENT_REFUSAL_BOUND_MS - 1;
+    await kickStructuredDeliveryQueue();
+    expect(refreshes.filter(options => options?.force).length).toBe(forced + 1);
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("queued");
+
+    clock += 1;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(operationId)?.receipt).toMatchObject({
+      status: "failed", reason: STARTUP_RECIPIENT_UNAVAILABLE, operationId, conversationId: f.conversation.id,
+    });
+    expect(f.host.ledger.writes).toHaveLength(0);
+
+    // A resend gets a window of its own, and is delivered once authority returns.
+    f.journal.executeOperation({ kind: "send", operationId: `${operationId}-resend`, idempotencyKey: `${operationId}-resend`,
+      conversationId: f.conversation.id, text: "queued across the deploy", policy: "queue" });
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("queued");
+    current = true;
+    await kickStructuredDeliveryQueue();
+    expect(f.journal.operationResult(`${operationId}-resend`)?.receipt.status).toBe("delivered");
+    expect(f.journal.operationResult(operationId)?.receipt.status).toBe("failed");
+    expect(f.host.ledger.writes.map(write => write.id)).toEqual([`${operationId}-resend`]);
   } finally { prepare.mockRestore(); await f.cleanup(); }
 });
 
@@ -830,4 +936,598 @@ test("startup checks an archived recipient when its first message arrives", asyn
     recover.mockRestore();
     await f.cleanup();
   }
+});
+
+function seedRecipient(f: ReturnType<typeof migrationDeliveryFixture>) {
+  f.journal.append({ scope: { type: "session", id: f.conversation.id }, kind: "session-status",
+    producer: { kind: "codex-app-server" }, payload: {
+      conversationId: f.conversation.id, sessionKey: f.key, hostKind: "codex-app-server", host: "hosted", turn: "idle",
+      provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+      artifactPath: f.conversation.generations.at(-1)!.path, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+    } });
+}
+
+for (const backlog of [2, 2000]) test(`startup reconciles recent failures and uncertainty before ready (historical failures: ${backlog})`, async () => {
+  const { runStructuredHostStartup } = await import("@/lib/viewerInstrumentation");
+  const { structuredStartupStatus } = await import("./startupStatus");
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 2 * 86_400_000);
+  const f = migrationDeliveryFixture();
+  try {
+    seedRecipient(f);
+    const reserve = (operationId: string) => {
+      const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: operationId, policy: "queue" });
+      f.journal.transitionOperation(operationId, "delivering");
+      f.journal.transitionOperation(operationId, "delivered");
+      return row.id;
+    };
+    const old = reserve("old");
+    f.registry.recordDeliveryOutcome(old, "failed", "fixture failure");
+    const uncertain = reserve("uncertain");
+    const recent = reserve("recent");
+    const undated = reserve("undated");
+    setSystemTime(now - 86_400_000);
+    for (const id of [recent, undated]) f.registry.recordDeliveryOutcome(id, "failed", "fixture failure");
+    setSystemTime(now);
+    const peer = new SqliteAgentRegistryStore(path.join(f.root, "registry.sqlite"), {
+      initialSnapshot: f.registry.readOnlySnapshot(), normalize: normalizeRegistry,
+    });
+    try {
+      peer.mutate(file => {
+        file.deliveryOperationOwners.undated!.settledAt = "invalid";
+        const row = file.heldDeliveries[old]!;
+        for (let i = 1; i < backlog; i++) {
+          const id = `old-${i}`;
+          const command = { ...row.command, operationId: id };
+          // Stay below the registry's per-conversation compaction threshold.
+          const conversationId = `conversation_history_${Math.floor(i / 40)}` as const;
+          const target = { conversationId, runtimeConversationId: conversationId, clientMessageId: id, command };
+          file.heldDeliveries[id] = { ...row, ...target, id };
+          file.deliveryOperationOwners[id] = { ...file.deliveryOperationOwners.old!, ...target, deliveryId: id };
+        }
+      }, false);
+    } finally { peer.close(); }
+    const select = f.registry.terminalDeliveryCandidates.bind(f.registry);
+    let visited = 0;
+    let atTimer = -1;
+    f.registry.terminalDeliveryCandidates = (...args) => {
+      const rows = select(...args);
+      expect(rows.length).toBeLessThanOrEqual(16);
+      if (!visited) setTimeout(() => { atTimer = visited; }, 0);
+      visited += rows.length;
+      return rows;
+    };
+    const reads: string[] = [];
+    let fail = true;
+    const client = { ...f.client, operationStatus: async (id: string) => {
+      reads.push(id);
+      if (id === "old" && fail) { fail = false; throw new Error("fixture unavailable"); }
+      return f.journal.operationResult(id);
+    } };
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    const status = (id: string) => f.registry.heldDeliveryById(id)?.state;
+    await runStructuredHostStartup(async () => {
+      await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+    }, console.error, { schedule: () => ({ unref() {} }) });
+    expect([status(recent), status(uncertain), status(undated)]).toEqual(["delivered", "delivered", "delivered"]);
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    expect(visited).toBe(backlog + 3);
+    if (backlog > 16) expect(atTimer).toBe(16);
+    expect(reads.sort()).toEqual(["recent", "uncertain", "undated"]);
+    expect(status(old)).toBe("failed");
+    reads.length = 0;
+    const active = () => { if (backlog > 16 && reads.length >= 16) throw new Error("fixture retired"); };
+    await Promise.all([reconcileOlderFailedDeliveries(active), reconcileOlderFailedDeliveries(active)]);
+    expect(reads).toHaveLength(Math.min(16, backlog));
+    expect(status(old)).toBe("failed");
+    expect(structuredStartupStatus()?.state).toBe("ready");
+    if (backlog === 2) {
+      reads.length = 0;
+      await reconcileOlderFailedDeliveries(active);
+      expect(reads).toEqual(["old"]);
+      expect(status(old)).toBe("delivered");
+    }
+    expect(visited).toBe(backlog + 3);
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { setSystemTime(); await f.cleanup(); }
+}, 60_000);
+
+test("compaction between startup pages preserves the last confirmation", async () => {
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 7 * 86_400_000 + 1000);
+  const f = migrationDeliveryFixture();
+  try {
+    seedRecipient(f);
+    const rows = Array.from({ length: 17 }, (_, index) => {
+      const operationId = "sample-" + index;
+      const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+      f.registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+      return { id: row.id, operationId };
+    });
+    const { id, operationId } = rows.sort((a, b) => a.id < b.id ? -1 : 1).at(-1)!;
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: operationId, policy: "queue" });
+    f.journal.transitionOperation(operationId, "delivering");
+    f.journal.transitionOperation(operationId, "delivered");
+    setSystemTime(now);
+    const select = f.registry.terminalDeliveryCandidates.bind(f.registry);
+    const sizes: number[] = [];
+    f.registry.terminalDeliveryCandidates = (...args) => {
+      const page = select(...args);
+      sizes.push(page.length);
+      if (sizes.length === 1) {
+        setSystemTime(now + 2000);
+        f.registry.holdDelivery(f.conversation.id, "new", "new", "text", [], null,
+          { operationId: "new", kind: "send", policy: "queue", turnId: null });
+        expect(f.registry.heldDeliveryById(id)).toBeFalsy();
+      }
+      return page;
+    };
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client: f.client, deferStartupWork: true,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+    expect(sizes).toEqual([16, 1, 0]);
+    await reconcileOlderFailedDeliveries(() => {});
+    expect(f.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]?.terminalState).toBe("delivered");
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { setSystemTime(); await f.cleanup(); }
+});
+
+test.each(["current", "retired", "release"] as const)("historical projection checks socket admission (%s)", async scenario => {
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 2 * 86_400_000);
+  const f = migrationDeliveryFixture();
+  const socket = path.join(f.root, "ack.sock");
+  let writes = 0;
+  const server = net.createServer(peer => peer.once("data", chunk => {
+    const request = JSON.parse(chunk.toString());
+    writes++;
+    const result = f.journal.acknowledgeTerminalProjection(request.params.operationIds);
+    peer.end(JSON.stringify({ id: request.id, ok: true, result }) + "\n");
+  }));
+  try {
+    await new Promise<void>((resolve, reject) => server.once("error", reject).listen(socket, resolve));
+    const real = new UnixRuntimeHostClient(socket, 2000);
+    seedRecipient(f);
+    const operationId = "project";
+    const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+      { operationId, kind: "send", policy: "queue", turnId: null });
+    f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+    f.registry.recordDeliveryOutcome(row.id, "failed", "unverified", "unverified");
+    f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+      conversationId: f.conversation.id, text: operationId, policy: "queue" });
+    f.journal.transitionOperation(operationId, "delivering");
+    f.journal.transitionOperation(operationId, "delivered", {}, { awaitProjection: true });
+    setSystemTime(now);
+    let stopped: Promise<void> | undefined;
+    let active = true;
+    let calls = 0;
+    const client: RuntimeHostClient = { ...f.client, acknowledgeTerminalProjection: (...args) => {
+      calls++;
+      const result = real.acknowledgeTerminalProjection(...args);
+      if (scenario === "retired") stopped = bindStructuredDeliveryQueue([], { client: null });
+      if (scenario === "release") active = false;
+      return result;
+    } };
+    await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
+      hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+    await reconcileOlderFailedDeliveries(() => { if (!active) throw new Error("release retired"); });
+    await stopped;
+    expect(calls).toBe(1);
+    expect(writes).toBe(scenario === "current" ? 1 : 0);
+    expect(f.journal.unprojectedTerminalOperationIds()).toEqual(scenario === "current" ? [] : [operationId]);
+  } finally { server.close(); setSystemTime(); await f.cleanup(); }
+});
+
+async function waitForHistory(done: () => boolean) {
+  for (let turn = 0; turn < 500 && !done(); turn++) await new Promise(resolve => setTimeout(resolve, 2));
+  expect(done()).toBe(true);
+}
+
+test.each(["before sweep", "during backoff", "replacement", "mid-page", "lost reply", "discard", "cancel"] as const)(
+  "historical confirmation survives retention and respects final decisions (%s)", async scenario => {
+    const { runStructuredHostStartup } = await import("@/lib/viewerInstrumentation");
+    const { structuredStartupStatus } = await import("./startupStatus");
+    const now = Date.parse("2026-12-25T10:00:00Z");
+    setSystemTime(now - 7 * 86_400_000 + 1000);
+    const f = migrationDeliveryFixture();
+    const real = globalThis.setTimeout;
+    let scheduled = 0;
+    const timers = spyOn(globalThis, "setTimeout").mockImplementation(((run: () => void, delay = 0, ...args: unknown[]) => {
+      if (delay === 60_000) {
+        scheduled++;
+        if (scenario === "during backoff") delay = 0;
+      }
+      return (real as unknown as (...args: unknown[]) => ReturnType<typeof setTimeout>)(run, delay, ...args);
+    }) as typeof setTimeout);
+    try {
+      seedRecipient(f);
+      const operationId = "historical";
+      const row = f.registry.holdDelivery(f.conversation.id, operationId, operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(row.id, row.generationId!);
+      f.registry.recordDeliveryOutcome(row.id, "failed", "fixture failure", scenario === "before sweep" ? undefined : "unverified");
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: operationId, policy: "queue" });
+      f.journal.transitionOperation(operationId, "delivering");
+      if (scenario === "discard") f.journal.transitionOperation(operationId, "uncertain");
+      const reason = scenario === "discard" ? "delivery-discarded" : scenario === "cancel" ? STOPPED_MIGRATION_DELIVERY_REASON : "unverified";
+      if (scenario === "before sweep" || scenario === "mid-page") f.journal.transitionOperation(operationId, "delivered");
+      else {
+        f.journal.transitionOperation(operationId, "failed", { reason });
+        fs.appendFileSync(f.conversation.generations.at(-1)!.path, JSON.stringify({ type: "event_msg", payload: {
+          type: "user_message", message: `<!-- llv:structured-user dedup=${deliveryDedupToken(operationId)} -->\n${operationId}`,
+        } }) + "\n");
+      }
+      setSystemTime(now);
+      let transitions = 0;
+      let reads = 0;
+      const bind = async (client: RuntimeHostClient) => {
+        await bindStructuredDeliveryQueue([], { registry: f.registry, client, deferStartupWork: true,
+          hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+        await completeStructuredDeliveryQueueStartup([{ key: f.key, host: f.host }]);
+      };
+      const client = { ...f.client,
+        operationStatus: async (id: string) => {
+          reads++;
+          if (scenario === "mid-page") await bind(f.client);
+          return f.journal.operationResult(id);
+        },
+        transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => {
+          transitions++;
+          if (transitions === 1 && (scenario === "replacement" || scenario === "during backoff")) throw new Error("writer unavailable");
+          const result = await f.client.transitionOperation(...args);
+          if (scenario === "lost reply") throw new Error("reply unavailable");
+          return result;
+        },
+      } as RuntimeHostClient;
+      await runStructuredHostStartup(() => bind(client), console.error, { schedule: () => ({ unref() {} }) });
+      const compact = () => {
+        setSystemTime(now + 2000);
+        f.registry.holdDelivery(f.conversation.id, "new", "new", "text", [], null,
+          { operationId: "new", kind: "send", policy: "queue", turnId: null });
+        expect(f.registry.heldDeliveryById(row.id)).toBeFalsy();
+      };
+      const owner = () => f.registry.deliverySnapshotForOperation(operationId).deliveryOperationOwners[operationId]!;
+      if (scenario === "before sweep") compact();
+      await reconcileOlderFailedDeliveries(() => {});
+      if (scenario === "during backoff" || scenario === "replacement") {
+        expect(scheduled).toBe(1);
+        expect(owner().terminalState).toBe("failed");
+        if (scenario === "during backoff") compact();
+        else await bind(f.client);
+      }
+      if (scenario === "discard" || scenario === "cancel") {
+        expect(scheduled).toBe(0);
+        expect(transitions).toBe(1);
+        expect(f.journal.operationResult(operationId)?.receipt.reason).toBe(reason);
+        expect(owner().terminalState).toBe("failed");
+      } else {
+        await waitForHistory(() => owner().terminalState === "delivered");
+        expect(f.journal.operationResult(operationId)?.receipt.status).toBe("delivered");
+        expect(reads).toBe(1);
+        if (scenario === "during backoff") expect(transitions).toBe(2);
+        if (scenario === "lost reply") {
+          expect(transitions).toBe(1);
+          expect(scheduled).toBe(0);
+        }
+      }
+      expect(structuredStartupStatus()?.state).toBe("ready");
+      expect(f.host.ledger.writes).toEqual([]);
+    } finally { timers.mockRestore(); setSystemTime(); await f.cleanup(); }
+  },
+);
+
+test.each(["retire", "release", "replace"] as const)("a shared legacy Claude scan checks authority before allocation (%s)", checkClaudeScan);
+test("an interrupted Claude scan retries the unconfirmed operation", () => checkClaudeScan("append"));
+
+const nativeScans = ["missing", "moved", "unreadable", "moving", "shared", "stale", "restored",
+  "journal", "journal retry", "no write", "foreign", "unreadable first", "contended"] as const;
+const legacyScans = ["legacy missing", "legacy moved", "legacy unreadable", "legacy ambiguous", "legacy empty", "legacy foreign"] as const;
+test.each([...nativeScans])("native Claude receipt with a %s transcript", checkClaudeScan);
+test.each([...legacyScans])("Claude receipt recovery with a %s transcript", checkClaudeScan);
+
+async function checkClaudeScan(scenario: "retire" | "release" | "replace" | "append"
+  | typeof nativeScans[number] | typeof legacyScans[number]) {
+  const now = Date.parse("2026-12-25T10:00:00Z");
+  setSystemTime(now - 2 * 86_400_000);
+  const f = migrationDeliveryFixture();
+  const fixtureUuid = (index: number) => "00000000-0000-4000-8000-" + String(index).padStart(12, "0");
+  const sessionId = fixtureUuid({
+    retire: 33, release: 34, replace: 35, append: 36, missing: 37, moved: 38, unreadable: 39, moving: 40, shared: 41,
+    stale: 42, restored: 43, journal: 44, "journal retry": 45, "no write": 46, foreign: 47, "unreadable first": 48,
+    contended: 49, "legacy missing": 71, "legacy moved": 72, "legacy unreadable": 73, "legacy ambiguous": 74,
+    "legacy empty": 75, "legacy foreign": 76,
+  }[scenario]);
+  const slug = path.basename(f.root);
+  const transcript = scenario === "shared"
+    ? path.join(claudeAccountsRoot(), "fixture", "projects", slug, sessionId + ".jsonl")
+    : path.join(f.root, sessionId + ".jsonl");
+  const ledger = new FileClaudeDeliveryLedger();
+  try {
+    const id = f.registry.ensureConversation("claude", transcript, null).id;
+    f.journal.append({ scope: { type: "session", id }, kind: "session-status",
+      producer: { kind: "claude-broker" }, payload: {
+        conversationId: id, sessionKey: { engine: "claude", sessionId }, hostKind: "claude-broker", host: "hosted", turn: "idle",
+        provenance: "structured", accountId: null, parentConversationId: null, cwd: f.root,
+        artifactPath: transcript, capabilities: { steer: true, structuredAttention: true }, activeTurnId: null,
+      } });
+    const native = nativeScans.some(name => name === scenario);
+    const noWrite = scenario === "no write";
+    const journalProof = scenario === "journal" || scenario === "journal retry";
+    const count = scenario === "replace" ? 16 : 1;
+    const turns: string[] = [];
+    for (let i = 0; i < count; i++) {
+      const input = structuredContent("Check the queue " + i, []);
+      const operationId = "op" + i;
+      const row = f.registry.holdDelivery(id, input.content.text, "key-" + i, "text", [], input.contentDigest,
+        { operationId, kind: "send", policy: "queue", origin: { kind: "operator" } });
+      f.registry.beginDeliveryAttempt(row.id, sessionId);
+      f.registry.recordDeliveryOutcome(row.id, "failed", noWrite ? "not dispatched" : "unverified", noWrite ? "lost" : "unverified");
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: id, text: input.content.text, policy: "queue" });
+      if (native) {
+        f.journal.transitionOperation(operationId, "delivering");
+        f.journal.transitionOperation(operationId, journalProof ? "delivered" : noWrite ? "failed" : "uncertain");
+        await ledger.recordNativeIntent(sessionId, { id: operationId, ...input }, "turn-started", {
+          version: 1, sessionId, writerId: fixtureUuid(50), process: { pid: 4100, startIdentity: "4100:fixture" },
+          inputUuid: fixtureUuid(51), intent: "may-have-written",
+        });
+        if (noWrite) await ledger.recordNativeNoWrite(sessionId, operationId, fixtureUuid(51));
+        turns.push(JSON.stringify({ type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn",
+          sessionId, commandUuid: fixtureUuid(51), content: input.content.text, timestamp: new Date(now).toISOString() }));
+        continue;
+      }
+      f.journal.transitionOperation(operationId, "failed", { reason: "unverified" });
+      ledger.recordQueued(sessionId, { id: operationId, origin: { kind: "operator" }, ...input }, "turn-started");
+      turns.push(JSON.stringify({ type: "user", sessionId, uuid: fixtureUuid(i),
+        timestamp: new Date(now).toISOString(), message: { role: "user", content: input.content.text } }));
+    }
+    setSystemTime(now);
+    const padding = JSON.stringify({ type: "assistant", message: { role: "assistant", content: "x".repeat(8192) } }) + "\n";
+    if (scenario !== "shared") fs.writeFileSync(transcript, padding.repeat(count === 16 ? 2048 : 1) + turns.join("\n") + "\n");
+    const bind = (client: RuntimeHostClient) => bindStructuredDeliveryQueue([], { registry: f.registry, client,
+      deferStartupWork: true, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+    if (native || scenario.startsWith("legacy ")) {
+      const moved = path.join(scenario === "shared" ? path.join(sharedClaudeProjectsRoot(), slug) : path.join(f.root, "moved"), path.basename(transcript));
+      fs.mkdirSync(path.dirname(moved), { recursive: true });
+      if (scenario === "shared") fs.writeFileSync(moved, turns.join("\n") + "\n");
+      else fs.renameSync(transcript, moved);
+      const missing = scenario === "missing" || scenario === "legacy missing";
+      const unreadable = scenario === "unreadable" || scenario === "legacy unreadable";
+      const foreign = scenario === "foreign" || scenario === "legacy foreign";
+      if (missing) {
+        const unrelated = path.join(f.root, fixtureUuid(60) + ".jsonl");
+        fs.renameSync(moved, unrelated);
+        f.registry.recordConversationContinuityPath(id, unrelated);
+      }
+      if (unreadable || scenario === "unreadable first") fs.mkdirSync(transcript);
+      if (scenario === "stale") fs.writeFileSync(transcript, padding);
+      if (scenario === "legacy empty") fs.writeFileSync(transcript, "");
+      if (foreign) fs.writeFileSync(moved, turns[0]!.replace(sessionId, fixtureUuid(60)) + "\n");
+      if (scenario === "legacy ambiguous") fs.writeFileSync(transcript, turns[0]!.replace(fixtureUuid(0), fixtureUuid(61)) + "\n");
+      if (foreign || ["moved", "stale", "unreadable first", "legacy moved", "legacy ambiguous"].includes(scenario)) {
+        f.registry.recordConversationContinuityPath(id, moved);
+      }
+      const start = async () => {
+        await bind(f.client);
+        await completeStructuredDeliveryQueueStartup([]);
+      };
+      await start();
+      if (scenario === "moving" || scenario === "restored") {
+        const write = f.registry.deliveryWrite.bind(f.registry);
+        f.registry.deliveryWrite = (correlation, callback, correlate) => {
+          if (correlation.label === "delivery.missing-transcript") {
+            if (scenario === "moving") f.registry.recordConversationContinuityPath(id, moved);
+            else fs.renameSync(moved, transcript);
+          }
+          return write(correlation, callback, correlate);
+        };
+      }
+      if (scenario === "contended") {
+        const write = f.registry.deliveryWriteNow.bind(f.registry);
+        f.registry.deliveryWriteNow = (correlation, callback, options) => {
+          if (correlation.label === "delivery.missing-transcript") {
+            fs.renameSync(moved, transcript);
+            return { acquired: false };
+          }
+          return write(correlation, callback, options);
+        };
+      }
+      const receipt = () => sendReceiptFor(f.registry.deliverySnapshotForOperation("op0"), "op0");
+      const status = spyOn(f.client, "operationStatus");
+      const opens = spyOn(fs.promises, "open");
+      try {
+        if (scenario === "journal retry") status.mockRejectedValueOnce(new Error("journal unavailable"));
+        await reconcileOlderFailedDeliveries(() => {});
+        if (noWrite) expect(opens.mock.calls.some(([name]) => name === transcript)).toBe(false);
+      } finally { status.mockRestore(); opens.mockRestore(); }
+      if (unreadable || ["moving", "restored", "contended", "journal retry"].includes(scenario)) {
+        expect(receipt()).toMatchObject({ state: "failed", reason: "unverified" });
+        if (unreadable) {
+          fs.rmdirSync(transcript);
+          fs.renameSync(moved, transcript);
+        }
+        await reconcileOlderFailedDeliveries(() => {});
+      }
+      const failed = { state: "failed", duplicateRisk: true, resend: "verify-first" };
+      if (missing) {
+        expect(receipt()).toMatchObject(failed);
+        expect(receipt()?.reason).toContain("transcript is missing");
+        expect(f.registry.rearmUncertainDeliveryForOperation("op0")?.rearmed).toBe(false);
+        const roundTrip = normalizeRegistry(JSON.parse(JSON.stringify(f.registry.readOnlySnapshot())));
+        expect(sendReceiptFor(roundTrip, "op0")).toEqual(receipt());
+      } else if (noWrite) {
+        expect(receipt()).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe", reason: "not dispatched" });
+        const owner = f.registry.deliverySnapshotForOperation("op0").deliveryOperationOwners.op0!;
+        expect(f.registry.closeMissingDeliveryTranscript(owner, [transcript])).toBe(false);
+      } else if (foreign || scenario === "legacy ambiguous" || scenario === "legacy empty") {
+        expect(receipt()).toMatchObject({ ...failed, reason: "unverified" });
+        expect(ledger.load(sessionId)[0]?.delivered).toBeFalsy();
+      } else {
+        expect(receipt()?.state).toBe("delivered");
+        expect(f.journal.operationResult("op0")?.receipt.status).toBe("delivered");
+        if (!native) expect(ledger.load(sessionId)[0]?.engineMessageId).toBe(fixtureUuid(0));
+      }
+      const before = receipt();
+      await bindStructuredDeliveryQueue([], { client: null });
+      f.registry.close();
+      f.registry = new AgentRegistry(path.join(f.root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+      const reads = spyOn(FileClaudeDeliveryLedger.prototype, "load");
+      const journal = spyOn(f.client, "operationStatus");
+      try {
+        await start();
+        await reconcileOlderFailedDeliveries(() => {});
+        if (missing) {
+          expect(reads.mock.calls.some(([key]) => key === sessionId)).toBe(false);
+          expect(journal.mock.calls.some(([op]) => op === "op0")).toBe(false);
+          expect(f.journal.operationResult("op0")?.receipt.status).toBe(native ? "uncertain" : "failed");
+        }
+        expect(receipt()).toEqual(before);
+        expect(f.host.ledger.writes).toEqual([]);
+      } finally {
+        journal.mockRestore();
+        reads.mockRestore();
+        await bindStructuredDeliveryQueue([], { client: null });
+        f.registry.close();
+      }
+      return;
+    }
+    if (scenario === "append") {
+      const { runStructuredHostStartup } = await import("@/lib/viewerInstrumentation");
+      const { structuredStartupStatus } = await import("./startupStatus");
+      await bind(f.client);
+      await runStructuredHostStartup(() => completeStructuredDeliveryQueueStartup([]), console.error, { schedule: () => ({ unref() {} }) });
+      const create = fs.createReadStream;
+      let scans = 0;
+      const streams = spyOn(fs, "createReadStream").mockImplementation((name, options) => {
+        if (name === transcript && ++scans === 1) fs.appendFileSync(transcript, padding);
+        return create(name, options);
+      });
+      const timers = spyOn(globalThis, "setTimeout");
+      try {
+        await reconcileOlderFailedDeliveries(() => {});
+        expect(structuredStartupStatus()?.state).toBe("ready");
+        expect(timers.mock.calls.filter(([, ms]) => ms === 60_000)).toHaveLength(1);
+        expect(f.journal.operationResult("op0")?.receipt.status).toBe("failed");
+        await reconcileOlderFailedDeliveries(() => {});
+        expect(scans).toBe(2);
+        expect(f.registry.deliverySnapshotForOperation("op0").deliveryOperationOwners.op0?.terminalState).toBe("delivered");
+        expect(f.host.ledger.writes).toEqual([]);
+      } finally { timers.mockRestore(); streams.mockRestore(); }
+      return;
+    }
+    let writes = 0;
+    await bind({ ...f.client, transitionOperation: async () => { writes++; throw new Error("retired"); } } as RuntimeHostClient);
+    await completeStructuredDeliveryQueueStartup([]);
+    const read = f.registry.deliverySnapshotForOperation.bind(f.registry);
+    let active = true;
+    let replacement: Promise<void> | undefined;
+    f.registry.deliverySnapshotForOperation = (key, options) => {
+      const snapshot = read(key, options);
+      if (key === "op0") queueMicrotask(() => {
+        if (scenario === "release") active = false;
+        else replacement = scenario === "replace" ? bind(f.client) : bindStructuredDeliveryQueue([], { client: null });
+      });
+      return snapshot;
+    };
+    await reconcileOlderFailedDeliveries(() => { if (!active) throw new Error("release retired"); });
+    await replacement;
+    f.registry.deliverySnapshotForOperation = read;
+    expect(ledger.load(sessionId).every(row => !row.delivered)).toBe(true);
+    expect(writes).toBe(0);
+    expect(read("op0").deliveryOperationOwners.op0?.terminalState).toBe("failed");
+    expect(f.journal.operationResult("op0")?.receipt.status).toBe("failed");
+    if (scenario === "replace") {
+      const filename = statePath("claude-delivery-ledger", sessionId + ".jsonl");
+      fs.appendFileSync(filename, Array.from({ length: 512 }, (_, i) => JSON.stringify({
+        kind: "queued", entry: { id: "other-" + i, origin: { kind: "operator" }, ...structuredContent("q".repeat(4096) + i, []) },
+        disposition: "turn-started", queuedAt: new Date(now - 86_400_000).toISOString(),
+      }) + "\n").join(""));
+      expect(ledger.load(sessionId)).toHaveLength(528);
+      const streams = spyOn(fs, "createReadStream");
+      const allocations = spyOn(FileClaudeDeliveryLedger.prototype, "confirmDelivered");
+      const ticks = new Set<number>();
+      const timer = setInterval(() => { ticks.add(allocations.mock.calls.length); }, 1);
+      try {
+        await completeStructuredDeliveryQueueStartup([]);
+        await waitForHistory(() => read("op0").deliveryOperationOwners.op0?.terminalState === "delivered");
+        expect(f.journal.operationResult("op0")?.receipt.status).toBe("delivered");
+        expect(streams.mock.calls.filter(([name]) => name === transcript)).toHaveLength(1);
+        expect(allocations.mock.calls).toHaveLength(count);
+        expect([...ticks].filter(n => n > 0 && n < count).length).toBeGreaterThan(1);
+        for (const row of ledger.load(sessionId).filter(row => row.entry.id.startsWith("op"))) {
+          expect(row.engineMessageId).toBe(fixtureUuid(Number(row.entry.id.slice(2))));
+        }
+      } finally { clearInterval(timer); allocations.mockRestore(); streams.mockRestore(); }
+    }
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally {
+    setSystemTime();
+    if (scenario === "shared") fs.rmSync(path.join(sharedClaudeProjectsRoot(), slug), { recursive: true, force: true });
+    await f.cleanup();
+  }
+}
+
+test.each(["reserved", "compacted", "taken meanwhile"] as const)(
+  "a send an outage ended before its host saw it is named as not sent (%s)", async (state) => {
+    const f = migrationDeliveryFixture();
+    const operationId = "ended-by-outage";
+    try {
+      const client = state !== "taken meanwhile" ? f.client : { ...f.client,
+        transitionOperation: async (...args: Parameters<RuntimeHostClient["transitionOperation"]>) => {
+          /* Another executor takes and requeues it between the read and the write. */
+          if (args[1] === "failed") {
+            f.journal.transitionOperation(operationId, "delivering");
+            f.journal.transitionOperation(operationId, "queued");
+          }
+          return f.journal.transitionOperation(...args);
+        } } as RuntimeHostClient;
+      await bindStructuredDeliveryQueue([{ key: f.key, host: f.host }],
+        { registry: f.registry, client, hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 });
+      const held = f.registry.holdDelivery(f.conversation.id, "check the build", operationId, "text", [], null,
+        { operationId, kind: "send", policy: "queue", turnId: null });
+      f.registry.beginDeliveryAttempt(held.id, held.generationId!);
+      f.journal.executeOperation({ kind: "send", operationId, idempotencyKey: operationId,
+        conversationId: f.conversation.id, text: "check the build", policy: "queue" });
+      /* The journal could not be asked, so the record ended the send unverified. */
+      f.registry.recordDeliveryOutcome(held.id, "failed", SEND_UNSETTLEABLE_REASON, "unverified");
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(1);
+      if (state === "compacted") {
+        setSystemTime(new Date(Date.now() + 8 * 24 * 60 * 60_000));
+        f.registry.compactDeliveryReservations();
+        setSystemTime();
+        expect(f.registry.heldDeliveryById(held.id)).toBeUndefined();
+      }
+      await kickStructuredDeliveryQueue();
+      await kickStructuredDeliveryQueue();
+
+      const unsent = state !== "taken meanwhile";
+      expect(f.host.ledger.writes).toEqual([]);
+      expect(f.journal.effectBatch(100, ["runtime.send"])).toEqual([]);
+      expect(f.journal.operationResult(operationId)?.receipt.status).toBe(unsent ? "failed" : "uncertain");
+      expect(sendReceiptFor(f.registry.readOnlySnapshot(), operationId)).toMatchObject(unsent
+        ? { state: "failed", duplicateRisk: false, resend: "safe", reason: expect.stringContaining("never handed to the recipient") }
+        : { state: "failed", duplicateRisk: true, resend: "verify-first" });
+      expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(unsent ? 0 : 1);
+    } finally { await f.cleanup(); }
+  });
+
+test("a message a failed account switch withdrew is not counted as unconfirmed", async () => {
+  const f = migrationDeliveryFixture();
+  try {
+    const { failed } = await failHeldSwitch(f);
+    expect(failed.status).toBe("failed");
+    expect(sendReceiptFor(f.registry.readOnlySnapshot(), "held-send")).toMatchObject({ state: "failed", duplicateRisk: false, resend: "safe" });
+    expect(f.registry.incomingDeliveryHealth(f.conversation.id)?.uncertain).toBe(0);
+    expect(f.host.ledger.writes).toEqual([]);
+  } finally { await f.cleanup(); }
 });

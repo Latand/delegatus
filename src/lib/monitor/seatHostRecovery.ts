@@ -544,7 +544,7 @@ export async function recoverFailedSeatDeliveries(context: {
  * The synchronous authority check is retained before each signal; the liveness
  * read is repeated asynchronously while the original host is still untouched.
  */
-async function cleanupFailedSeatHost(conversationId: string, guard: () => boolean, idle: () => Promise<boolean>): Promise<boolean> {
+export async function cleanupFailedSeatHost(conversationId: string, guard: () => boolean, idle: () => Promise<boolean>): Promise<boolean> {
   const { agentRegistry } = await import("@/lib/agent/registry");
   const { recordedAgentScope } = await import("@/lib/runtime/agentScope");
   const { terminateStructuredHostTree } = await import("@/lib/runtime/structuredHostControl");
@@ -572,6 +572,14 @@ async function cleanupFailedSeatHost(conversationId: string, guard: () => boolea
       return { status: 409 as const, error: "seat recovery host changed" };
     return null;
   };
+  /* An engine that exited on its own leaves only the work the seat started.
+     That work is released and runs on, as in every other recovery. */
+  const { processIdentityProvenDead } = await import("@/lib/processIdentity");
+  if (processIdentityProvenDead(process)) {
+    if (authorize()) return false;
+    const { stopTerminalStructuredOrphan } = await import("@/lib/runtime/registry");
+    if (await stopTerminalStructuredOrphan(registry, key)) return true;
+  }
   const source = "seat-delivery-recovery";
   let capture: ReturnType<typeof registry.captureStructuredTerminationSurvivors> = null;
   const result = await terminateStructuredHostTree(ref, { stopOrigin: { path: source, operationId: conversationId },
@@ -579,6 +587,7 @@ async function cleanupFailedSeatHost(conversationId: string, guard: () => boolea
     registryCustody: { claimEpoch: entry.claimEpoch, claimOwner: entry.claimOwner,
       writerClaimEpoch: entry.structuredHost?.writerClaimEpoch ?? null, process },
     terminateOwnedHost: async () => false,
+    keepReleasedScopes: true,
     authorize, authorizeAsync: async () => authorize() ?? (!effected && !await idle()
       ? { status: 409 as const, error: "seat recovery work changed" } : null),
     onFirstEffect: () => { effected = true; },

@@ -98,3 +98,115 @@ test.each([false, true])("done.sweep appears in active and completed gap records
     expect(gaps[1].operations[0]).toMatchObject({ name: "done.sweep", durationMs: 1000, completed: true, count: 1 });
   } finally { run.mockRestore(); monitor.stop(); }
 });
+
+test("the sweep retains finished lanes across an archive move even when the journal has no keys", async () => {
+  const { buildPipeline, savePipelines, archiveSettledPipelines, loadArchivedPipelinesForListAsync } = await import("@/lib/pipelines/store");
+  const { SqliteStateCollection } = await import("@/lib/state/sqliteStateStore");
+  const { Database } = await import("bun:sqlite");
+  const { runDoneSweepOnce } = await import("./sweep");
+  const { doneActivation, readDoneRowsReadonly } = await import("./store");
+  const aliases = await import("@/lib/projects/aliases");
+  const now = Date.parse("2026-07-12T00:00:00Z");
+  const sweep = () => runDoneSweepOnce({ ownsTraffic: async () => true, world: () => ({ ...productionDoneWorld(), now: () => now }) });
+  function lane(id: string, state: "closed" | "completed") {
+    const value = buildPipeline({ id, task: id === "finished" ? "A   long " + "t".repeat(700) : id, project: "fixture", repoDir: "/repo", spec: "s".repeat(12_000),
+      stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+        effectiveRole: { roleId: null, engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now: "2026-07-01T00:00:00.000Z" });
+    value.state = state;
+    value.closedAt = "2026-07-06T00:00:00.000Z";
+    value.cursor = null;
+    return value;
+  }
+  doneActivation(Date.parse("2026-07-05T00:00:00Z"));
+  savePipelines([lane("finished", "completed"), lane("abandoned", "closed")]);
+  expect(await archiveSettledPipelines(now)).toBe(2);
+  savePipelines([lane("new-a", "completed"), lane("new-b", "completed")]);
+  await loadArchivedPipelinesForListAsync();
+  const initial = spyOn(JSON, "parse");
+  try {
+    await sweep();
+    expect(initial.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"spec":"sss') && raw.includes('"id":"finished"'))).toHaveLength(0);
+  } finally { initial.mockRestore(); }
+  const title = () => readDoneRowsReadonly().find(item => item.key === "pipeline:finished:done")?.title;
+  expect(title()).toBe("A long " + "t".repeat(192) + "…");
+  const keys = () => readDoneRowsReadonly().map(item => item.key).sort();
+  const before = keys();
+  expect(before).toEqual(["pipeline:finished:done", "pipeline:new-a:done", "pipeline:new-b:done"]);
+  expect(await archiveSettledPipelines(now)).toBe(2);
+  const db = new Database(path.join(root, "state.sqlite"));
+  try { db.exec("DELETE FROM state_changes WHERE collection='pipelines_archive'"); }
+  finally { db.close(); }
+  const parse = spyOn(JSON, "parse");
+  const remotes = spyOn(aliases, "recordedProjectRemotes");
+  const sync = spyOn(SqliteStateCollection.prototype, "loadReadonly");
+  try {
+    const world = productionDoneWorld();
+    const rows = await world.pipelines();
+    expect(rows.map(item => item.id).sort()).toEqual(["abandoned", "finished", "new-a", "new-b"]);
+    expect(sync).not.toHaveBeenCalled();
+    await runDoneSweepOnce({ ownsTraffic: async () => true, world: () => ({ ...world, now: () => now }) });
+    expect(keys()).toEqual(before);
+    expect(title()).toBe("A long " + "t".repeat(192) + "…");
+    expect(remotes).toHaveBeenCalledTimes(1);
+    expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"spec":"sss'))).toHaveLength(2);
+  } finally { parse.mockRestore(); remotes.mockRestore(); sync.mockRestore(); }
+});
+
+test("a racing archive read retries once and a second race defers the sweep", async () => {
+  const pipelines = await import("@/lib/pipelines/store");
+  const { StateSnapshotChangedError } = await import("@/lib/state/sqliteStateStore");
+  const archive = spyOn(pipelines, "loadArchivedPipelinesForListAsync");
+  try {
+    archive.mockRejectedValueOnce(new StateSnapshotChangedError()).mockResolvedValueOnce([]);
+    await productionDoneWorld().pipelines();
+    expect(archive).toHaveBeenCalledTimes(2);
+    archive.mockRejectedValue(new StateSnapshotChangedError());
+    await expect(Promise.resolve(productionDoneWorld().pipelines())).rejects.toThrow("snapshot changed");
+    expect(archive).toHaveBeenCalledTimes(4);
+  } finally { archive.mockRestore(); }
+});
+
+test.each(["before", "after"])("a live write %s live completion during a cold archive fill retries with one shared archive graph", async timing => {
+  const { buildPipeline, savePipelines, loadPipelinesForListAsync, loadArchivedPipelinesForListAsync } = await import("@/lib/pipelines/store");
+  const { Database } = await import("bun:sqlite");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "done-live-race-"));
+  process.env.LLV_STATE_DIR = dir;
+  try {
+    const lane = (id: string) => buildPipeline({ id, task: id, project: "fixture", repoDir: "/repo",
+      stages: [{ id: "build", kind: "run", prompt: "Build", next: null,
+        effectiveRole: { roleId: null, engine: "codex", model: "gpt-6.1-sol", effort: "high", access: "read-only", promptScaffold: null } }],
+      srcPath: null, srcConversationId: null, now: "2026-07-01T00:00:00.000Z" });
+    savePipelines([lane("old-live")]);
+    await loadPipelinesForListAsync();
+    const db = new Database(path.join(dir, "state.sqlite"));
+    try {
+      const insert = db.query("INSERT INTO state_rows(collection,row_key,value_json,row_order,row_revision,controller_active) VALUES('pipelines_archive',?,?,?,1,0)");
+      for (let i = 0; i < 64; i++) {
+        const archived = { ...lane("archived-" + i), state: "closed", cursor: null, closedAt: "2026-07-02T00:00:00.000Z" };
+        insert.run(archived.id, JSON.stringify(archived), i);
+      }
+    } finally { db.close(); }
+    const pipelines = await import("@/lib/pipelines/store");
+    const liveRead = spyOn(pipelines, "loadPipelinesForListAsync");
+    if (timing === "after") liveRead.mockImplementationOnce(async () => {
+      const live = await loadPipelinesForListAsync();
+      savePipelines([lane("new-live")]);
+      return live;
+    });
+    const parse = spyOn(JSON, "parse");
+    try {
+      const pending = productionDoneWorld().pipelines();
+      if (timing === "before") savePipelines([lane("new-live")]);
+      const rows = await pending;
+      expect(rows).toHaveLength(65);
+      expect(rows[0]!.id).toBe("new-live");
+      const cached = await loadArchivedPipelinesForListAsync();
+      expect(parse.mock.calls.filter(([raw]) => typeof raw === "string" && raw.includes('"id":"archived-'))).toHaveLength(64);
+      expect(cached.every((row, i) => row === rows[i + 1])).toBe(true);
+    } finally { parse.mockRestore(); liveRead.mockRestore(); }
+  } finally {
+    process.env.LLV_STATE_DIR = root;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

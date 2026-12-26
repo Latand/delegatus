@@ -6,10 +6,12 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNod
 
 import { RoleAvatar } from "@/components/brand/RoleAvatar";
 import { AnsweredForYou } from "@/components/decisions/AnsweredForYou";
+import { NearestDeadline, noticeTimers } from "@/components/decisions/AnswerTimer";
 import { DecisionList, DecisionTabs, SavedAnswers, type DecisionTab } from "@/components/decisions/DecisionColumn";
 import { DecisionOriginProvider, type DecisionOrigin } from "@/components/decisions/decisionOrigin";
 import { openOperatorDecisions, takeLegatusNeedsRequest, useLegatusNeedsRequest } from "@/components/decisions/decisionSurface";
 import { ALL_DECISIONS } from "@/components/decisions/useOperatorDecisions";
+import { useAllPrototypeNotices } from "@/components/prototypeReview/prototypeReviewStore";
 import { KanbanSeat } from "@/components/kanban/KanbanSeat";
 import { MobileBarTitle, MobileShell, type MobileShellHost } from "@/components/mobile/MobileShell";
 import { MobileSeatCard } from "@/components/mobile/MobileSeatCard";
@@ -31,6 +33,7 @@ import { LegatusIncident } from "./LegatusIncident";
 import { LegatusAutonomy, LegatusSeatLines } from "./LegatusSeatLines";
 import { OrchestratorGrid } from "./OrchestratorGrid";
 import { startLegatus, useLegatusScreen, type LegatusScreenState } from "./useLegatusScreen";
+import { SidebarRestore } from "@/components/navigation/SidebarRestore";
 
 /*
  * The Legatus screen (docs/design/legatus/build-plan.md, slice 4; accepted
@@ -155,9 +158,12 @@ function LegatusFacts({ project, now, engine, workers }: { project: string; now:
   );
 }
 
-/** «Needs you N», the Legatus card's action, on the card's left edge; muted with no number at zero, as the header's button is. */
+/** «Needs you N», the Legatus card's action, on the card's left edge; muted with no number at zero, as the header's button is.
+    The nearest deadline follows as its ring and time alone, so the label, the count and the
+    deadline keep one line on a 390 px phone in both languages. */
 function NeedsYouAction({ count, onOpen }: { count: number; onOpen: () => void }) {
   const { t } = useLocale();
+  const notices = useAllPrototypeNotices();
   return (
     <button
       type="button"
@@ -167,8 +173,9 @@ function NeedsYouAction({ count, onOpen }: { count: number; onOpen: () => void }
       className={`inline-flex min-h-11 items-center gap-2 self-start rounded-control px-3 text-ui font-semibold focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${count ? "bg-accent-soft text-accent" : "bg-sunken text-muted"}`}
     >
       <MessageCircleQuestionMark className="h-4 w-4 shrink-0" aria-hidden />
-      {t("decisions.tab")}
+      <span data-legatus-needs-label="" className="whitespace-nowrap">{t("decisions.tab")}</span>
       {count ? <span className="rounded-full bg-accent px-1.5 text-caption font-bold leading-4 tabular-nums text-white">{count}</span> : null}
+      {count ? <NearestDeadline timers={noticeTimers(notices)} short /> : null}
       <ChevronRight className="h-4 w-4 shrink-0" aria-hidden />
     </button>
   );
@@ -376,10 +383,13 @@ export function LegatusScreen({ files, projectDisplayNames, needsByProject, wait
       <div className="kb flex h-full min-h-0 min-w-0 flex-1 flex-col" data-legatus-screen={state} aria-label={t("legatus.screenAria")}>
         <DashboardBar
           lead={() => (
+            <>
+            <SidebarRestore />
             <h1 data-bar-whole="" className="m-0 flex min-w-0 items-center gap-1.5 text-body font-bold text-primary">
               <span className="truncate">{t("legatus.title")}</span>
               <span data-legatus-mark="" className="inline-flex shrink-0"><RoleAvatar role="legatus" size={18} /></span>
             </h1>
+            </>
           )}
           status={null}
           find={null}

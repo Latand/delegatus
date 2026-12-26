@@ -4,14 +4,13 @@ import { useState, type ReactNode } from "react";
 
 import { useLocale } from "@/lib/i18n";
 import { seatRole } from "@/lib/roleFrames";
+import { seatKey } from "@/lib/seatWords";
 import type { FileEntry } from "@/lib/types";
 
 import { ConversationRoleScope } from "../brand/RoleAvatar";
 import { HintScope } from "../Hint";
-import { ProcessStatusControls } from "../TaskHeader";
 import { AgentControlStrip } from "../AgentControlStrip";
 import { LogFeed } from "../LogFeed";
-import { ToolDisclosurePolicy } from "../feed/toolDisclosure";
 import { ConversationComposer } from "../ConversationComposer";
 import { useAgentCapabilities } from "../useAgentCapabilities";
 
@@ -29,15 +28,12 @@ const noop = () => undefined;
  * conversation also has a card on the board behind the panel, and the one
  * hoisted composer must render HERE while both are on screen.
  */
-export function OrchestratorConversation({ file, projectName, hostControls = true, transcriptSlot }: {
+export function OrchestratorConversation({ file, projectName, transcriptSlot }: {
   file: FileEntry;
   projectName: string;
   /** Drawn in the transcript's place with the composer kept under it: the
       report log, where the panel is too narrow to hold it beside (#2146). */
   transcriptSlot?: ReactNode;
-  /** False where the surface's own header carries the host control (the
-      kanban seat, #1695), so it is not a second row here. */
-  hostControls?: boolean;
 }) {
   const { t } = useLocale();
   const { caps } = useAgentCapabilities(file);
@@ -54,27 +50,24 @@ export function OrchestratorConversation({ file, projectName, hostControls = tru
         {/* The one row here that gives room up to a growing draft, named so the
             kanban seat can hold it at its minimum and grow past it (#1734). */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-composer-yields="">
+          {/* The seat's answers wear its holder's costume: the orchestrator's
+              headset, Legatus's helmet on Legatus's seat (docs/design/role-avatars.md). */}
           {transcriptSlot ?? (
-            <ToolDisclosurePolicy value="collapsed">
-              {/* The seat's answers wear its holder's costume: the orchestrator's
-                  headset, Legatus's helmet on Legatus's seat (docs/design/role-avatars.md). */}
-              <ConversationRoleScope value={seatRole(file.project)}>
-              <LogFeed
-                file={file}
-                showSvc={false}
-                lineFilter=""
-                onStatus={noop}
-                paused={false}
-                follow
-                setFollow={noop}
-                compact
-                stepsMount={stepsMount}
-              />
-              </ConversationRoleScope>
-            </ToolDisclosurePolicy>
+            <ConversationRoleScope value={seatRole(file.project)}>
+            <LogFeed
+              file={file}
+              showSvc={false}
+              lineFilter=""
+              onStatus={noop}
+              paused={false}
+              follow
+              setFollow={noop}
+              compact
+              stepsMount={stepsMount}
+            />
+            </ConversationRoleScope>
           )}
         </div>
-        {hostControls ? <ProcessStatusControls file={file} hideChip /> : null}
         {/* The agent's controls sit in the composer's bottom row (2026-10-11);
             the strip is left for a seat whose composer stands down. */}
         {sendCap.state === "hidden" ? <AgentControlStrip file={file} /> : null}
@@ -83,7 +76,7 @@ export function OrchestratorConversation({ file, projectName, hostControls = tru
           file={file}
           deadHost={deadHost}
           sendBlockedReason={sendBlockedReason}
-          placeholder={t("composer.placeholderOrchestrator", { project: projectName })}
+          placeholder={t(seatKey(file.project, "composer.placeholderOrchestrator"), { project: projectName })}
           primaryPlace
           taskChipsFor={file.project}
         />

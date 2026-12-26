@@ -65,7 +65,8 @@ export function stageDraftStateKey(started: boolean, ended: boolean): "kanban.dr
   return ended ? "kanban.draft.stateEnded" : started ? "kanban.draft.stateStarted" : "kanban.draft.state";
 }
 
-export function openAgents(t: TFunction, views: readonly ReaderView[], open: readonly { key: string }[], now: number): OpenAgent[] {
+/** `stale` names the cloud conversations whose reads are late: none of them is drawn as at work now. */
+export function openAgents(t: TFunction, views: readonly ReaderView[], open: readonly { key: string }[], now: number, stale?: ReadonlySet<string>): OpenAgent[] {
   const byKey = new Map(views.map((view) => [view.readerKey, view] as const));
   return open.flatMap(({ key }) => {
     const view = byKey.get(key);
@@ -78,7 +79,7 @@ export function openAgents(t: TFunction, views: readonly ReaderView[], open: rea
       card,
       role: readerFrameRole(view),
       tone: row.dot,
-      live: row.key === "working",
+      live: row.key === "working" && !stale?.has(view.file.path),
       state: row.key,
       activity: row.activity,
       badge: row.badge,

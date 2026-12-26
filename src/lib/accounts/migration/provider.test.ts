@@ -26,6 +26,7 @@ import type { AgentMemoryCell } from "@/lib/runtime/agentMemory";
 
 import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE } from "@/lib/runtime/telegramConnectorEnv";
 import { setTelegramLaunchRepairForTests } from "@/lib/telegram/launchReadiness";
+import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/store";
 import { clearTelegramConnection, deleteTelegramSession, saveTelegramSession, writeTelegramConnection, TELEGRAM_CONNECTOR_TOKEN_ENV } from "@/lib/telegram/sessionStore";
 import * as structuredSpawn from "@/lib/runtime/structuredSpawn";
 import { advanceConversationMigration } from "./coordinator";
@@ -604,7 +605,7 @@ test("Claude publication waits for controller startup before replacing its verif
 /** A conversation that holds the Telegram tool, and the migrated successor of
     it, driven to the engine through the real host builder. Only the engine
     process is synthetic: it records what it was started with and stops. */
-async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn" | "withdrawn while reconnecting") {
+async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn" | "withdrawn while reconnecting" | "teammate writes" | "owner writes") {
   const source = accountRoot("claude", base, "source");
   const target = accountRoot("claude", base, "target");
   const registryPath = path.join(base, "provider-registry.json");
@@ -678,6 +679,14 @@ async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn
   controller.registerActiveHost = async () => async () => {};
   clearTelegramConnection();
   const repair = { checks: 0 };
+  if (grant === "teammate writes" || grant === "owner writes") {
+    for (const role of ["owner", "member"] as const) teamStore().insertMember({ id: `m_${role}`, name: role, role, status: "active",
+      color: "teal", telegram: null, createdAt: "2026-01-01T00:00:00.000Z", createdBy: "claim", revokedAt: null });
+    teamStore().admitConversationMember(conversationId, grant === "teammate writes" ? "m_member" : "m_owner");
+    const session = saveTelegramSession("placeholder-session-for-telegram-successor-test");
+    writeTelegramConnection({ version: 1, status: "connected", credentialRef: session.credentialRef, identity: null,
+      lastHealthCheckAt: null, errorCode: null, identityIdUpgradedAt: null });
+  }
   if (grant === "withdrawn while reconnecting") {
     /* A credential is stored and the last health check failed. The check the
        launch waits for brings the connection back, and the grant is withdrawn
@@ -699,7 +708,11 @@ async function publishTelegramSuccessor(base: string, grant: "held" | "withdrawn
   } catch (error) {
     refusal = error instanceof Error ? error.message : String(error);
   } finally {
-    if (grant === "withdrawn while reconnecting") {
+    if (grant.endsWith("writes")) {
+      resetTeamStoreForTests();
+      fs.rmSync(path.dirname(teamStoreFile()), { recursive: true, force: true });
+    }
+    if (grant !== "held" && grant !== "withdrawn") {
       setTelegramLaunchRepairForTests(null);
       deleteTelegramSession();
       clearTelegramConnection();
@@ -741,6 +754,17 @@ test("a migrated Claude successor whose Telegram grant is withdrawn while Telegr
   expect(refusal).toBe(TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH);
   expect(engine.reached).toBe(false);
   expect(engine.telegramDefinition).toBeNull();
+});
+
+test("a migrated Claude successor carries Telegram only while the owner drives the conversation", async () => {
+  for (const [grant, held] of [["teammate writes", false], ["owner writes", true]] as const) {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "llv-provider-telegram-successor-team-"));
+    roots.push(base);
+    const { engine, refusal, stored } = await publishTelegramSuccessor(base, grant);
+    expect(refusal).toBe("synthetic Claude protocol stopped after launch capture");
+    expect({ token: engine.tokenPresent, server: engine.telegramDefinition !== null }).toEqual({ token: held, server: held });
+    expect(stored).toEqual(["viewer", "telegram"]);
+  }
 });
 
 test.each([false, true])("a migrated Claude successor preserves predecessor identity through publication and discard (restart: %s)", async (restart) => {

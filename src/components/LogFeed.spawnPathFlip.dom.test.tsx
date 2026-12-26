@@ -237,12 +237,14 @@ function mount(): { host: HTMLElement; paint: (file: FileEntry) => void } {
 }
 
 function liveRows(host: HTMLElement): string[] {
-  return [...host.querySelectorAll<HTMLElement>("[data-live-turn]")].map((row) =>
-    row.dataset.liveTool ? `tool:${row.dataset.liveTurnItemId}:${row.dataset.liveToolStatus}` : `prose:${row.dataset.liveTurnItemId ?? "streaming"}`);
+  return [...host.querySelectorAll<HTMLElement>("[data-live-turn], [data-live-call]")].map((row) =>
+    row.hasAttribute("data-tool-row") ? `tool:${row.dataset.call}:${row.dataset.callState}` : `prose:${row.dataset.liveTurnItemId || "streaming"}`);
 }
 
 function canonicalRows(host: HTMLElement): string[] {
-  return [...host.querySelectorAll<HTMLElement>("[data-feed-kind]")].map((row) => row.dataset.feedKind ?? "");
+  return [...host.querySelectorAll<HTMLElement>("[data-feed-kind]")]
+    .filter((row) => !row.hasAttribute("data-live-turn") && !row.querySelector("[data-live-call]"))
+    .map((row) => row.dataset.feedKind ?? "");
 }
 
 function oneRendering(host: HTMLElement): void {
@@ -256,7 +258,7 @@ function oneRendering(host: HTMLElement): void {
   expect(all.filter((row) => row.textContent?.includes("git status --short")).length).toBe(1);
   const canonical = canonicalRows(host);
   expect(canonical.length).toBeGreaterThan(0);
-  expect(canonical.some((kind) => kind === "tool" || kind === "cmd-group")).toBeTrue();
+  expect(canonical.some((kind) => kind === "block")).toBeTrue();
 }
 
 test("first turn, card still spawn:<launchId>, runtime session names the artifact: the one tail reads it at once, canonical rows land during the spawn phase, live tool rows retire once, and the later card flip neither re-subscribes nor duplicates", async () => {
@@ -287,7 +289,7 @@ test("a placeholder whose host has not named an artifact yet reads nothing and s
      turn from the host stream — tool call included. */
   expect(bus.events).toEqual([`subscribe:${LAUNCH_PATH}`]);
   expect(canonicalRows(host)).toEqual([]);
-  expect(liveRows(host)).toEqual(["prose:uuid-flip-text", "tool:toolu_flip_status:ok", "prose:streaming"]);
+  expect(liveRows(host)).toEqual(["prose:uuid-flip-text", "tool:toolu_flip_status:done", "prose:streaming"]);
 
   /* The scanner carried the transcript: the same pane now receives the
      artifact path. The tail re-subscribes on its own and reads the file. */

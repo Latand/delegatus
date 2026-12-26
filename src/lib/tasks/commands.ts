@@ -28,7 +28,7 @@ import { assignmentAdmissionOrigin, assignmentIdentity, ensureTaskMembership, id
 import { applyLineEdits, LINE_EDIT_KEYS, type LineEdits } from "@/lib/lineEdits";
 import type { PauseResumeActor } from "@/lib/pauseResumeActor";
 import { editStoredWorkLinks, normalizeWorkLinkInput, workLinkInputs, type NormalizedWorkLink, type StoredWorkLink, type WorkLinkKind, type WorkLinkVia } from "@/lib/forge/workLinks";
-import { TASK_NOTE_LIMIT, type TaskNoteAuthor, LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, TASK_DETAILS_LIMIT, TASK_PRIORITIES, TASK_TEXT_LIMIT, type AssignmentRef, type BoardTask, type TaskAttachment, type TaskAssignment, type TaskBoardVisibility, type TaskColor, type TaskGroupHidden, type TaskSource, type TaskStatus } from "./types";
+import { TASK_NOTE_LIMIT, type TaskNoteAuthor, LAUNCH_NOT_STARTED_ERROR, TASK_COLORS, TASK_DETAILS_LIMIT, TASK_PRIORITIES, TASK_TEXT_LIMIT, taskHasOwner, type AssignmentRef, type BoardTask, type TaskAttachment, type TaskAssignment, type TaskBoardVisibility, type TaskColor, type TaskGroupHidden, type TaskSource, type TaskStatus } from "./types";
 
 /* The caps live beside the type, which a client component can import without
    pulling this module's node dependencies into the browser bundle. */
@@ -810,7 +810,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   }
   const restoringHold = Object.hasOwn(input, "restoreHold");
   const writingHold = Object.hasOwn(input, "hold");
-  const ownerColumn = (): TaskStatus => task.assignments.some(a => ["delivered", "spawning", "handoff", "linked"].includes(a.state)) ? "assigned" : "inbox";
+  const ownerColumn = (): TaskStatus => taskHasOwner(task) ? "assigned" : "inbox";
   const hasCurrentDecision = (writingHold || patch.status === "blocked")
     && (task.prototypeReviews?.length || task.prototypeReviewReplica || task.prototypeReview)
     && prototypeWaitsOnOperator(resolvedPrototypeSummary(task), task);
@@ -1186,12 +1186,11 @@ export function applyAssignmentPatches(
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
   const assignments = mergeAssignments(task.assignments, patches);
-  const hasOwner = assignments.some(
-    (assignment) => assignment.state === "delivered" || assignment.state === "spawning" || assignment.state === "handoff" || assignment.state === "linked",
-  );
   let status = task.status;
   if (status === "inbox" || status === "assigned") {
-    status = hasOwner ? "assigned" : "inbox";
+    /* A cloud stage keeps its task in Assigned. It never pulls one out of the
+       Inbox here: somebody returned that task while the stage ran. */
+    status = taskHasOwner({ assignments, cloudStarts: status === "assigned" ? task.cloudStarts : undefined }) ? "assigned" : "inbox";
   }
   const updated: BoardTask = {
     ...task,

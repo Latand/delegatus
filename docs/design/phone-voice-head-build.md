@@ -1,6 +1,11 @@
 # Voice Delegatus on the phone: the floating head (build of variant 1)
 
-Status: build design. Nothing in `src/` is changed by this document.
+Status: built. Since December 2026 the head stands in the row over the message
+field while a conversation is open, and its actions open as a sheet
+([the conversation, rewritten](conversation-rewrite/README.md), "The field").
+There it covers nothing and keeps no band. The placement, the bubble and the
+popover below hold for the board and the other screens, and for a live call
+that a sheet or a viewer lies over.
 Base: `main` at `0f9a382e0`. Design input: the prototype on commit `de58480ba` (the prototype lane 8a952634), its `docs/design/mobile-voice-floating/README.md`,
 `FRAMES.md`, `geometry.json`, `PhoneVoiceHead.tsx` and `harness/`. Those files were never merged; read them with
 `git show de58480ba:<path>`.
@@ -130,12 +135,16 @@ variant 1).
 The head reads the phone shell's own boxes, as the prototype's `readShell` does:
 
 - **Top chrome:** `[data-mobile2-bar]`, `[data-mobile2-seat-card]`, `[data-mobile2-seat-invitation]`,
-  `[data-phone-kanban-tabs]`. **Bottom chrome:** `[data-mobile2-composer]`, `[data-mobile2-dock]`,
-  `[data-mobile2-receipt]`, measured from the line the eye reads as the chrome's top (the dock's border, the composer
+  `[data-phone-kanban-tabs]`. **Bottom chrome:** `[data-composer-box]` (the composer's whole form, with the
+  row that steps through the own messages), `[data-mobile2-composer]`, `[data-mobile2-dock]`, `[data-mobile2-receipt]`, measured from the line the eye reads as the chrome's top (the dock's border, the composer
   footer's border 7 px above the field: the prototype's `lineAbove`).
 - **Rest:** x = 8 px from the chosen side (plus `env(safe-area-inset-left|right)` in landscape), y = bottom line − 8 −
   52. Measured: (330, 665) on the conversation at 390 × 844, (330, 727) on the board; (315, 488) and (315, 550) at
   375 × 667.
+- **Forms on screen** (`[data-decision-column]`): with no call, nothing to continue, no notice and no transcript open the
+  head is not drawn, because every corner there lies on a form. A call keeps it.
+- **Before the first conversation** the head covers no message and no card. Where its place lies on one (a full column
+  of the board) it is not drawn; at the end of the list, in the band kept there, it is.
 - **Keyboard:** the composer's box moves with the keyboard and the head moves with it; `visualViewport` gives the
   height.
 - **Sheet open** (`[data-mobile2-sheet]`, at most 88 % high): the head rides the dimmed strip above the sheet's top

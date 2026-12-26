@@ -54,6 +54,10 @@ export interface RegistryPerformanceDatasetShape {
       its receipt the way a spawn records them. A live installation keeps one
       for most launches it ever made. Defaults to none. */
   spawnMessages?: number;
+  /** Repeats of the settled owners' evidence sentence. Defaults to 270, the
+      payload the managed-update census measured; a shape with many more owners
+      lowers it, because its tests count rows. */
+  ownerEvidenceRepeats?: number;
   startupCensus?: {
     archived: number;
     failedDead: number;
@@ -84,6 +88,23 @@ export const REGISTRY_PERFORMANCE_SHAPE: RegistryPerformanceDatasetShape = Objec
   workers: 4,
   transcripts: 320,
   projects: 8,
+});
+
+/** The collections the loop-gap readings of 2026-12-22 found walked on the
+    main loop, at the size they had there: 78 200 delivery owners and 28 400
+    conversations, nearly all archived. The collections those walks did not
+    touch stay small, so a test can build it. */
+export const REGISTRY_BUSY_SHAPE: RegistryPerformanceDatasetShape = Object.freeze({
+  ...REGISTRY_PERFORMANCE_SHAPE,
+  conversations: 28_400,
+  entries: 3_000,
+  receipts: 3_000,
+  heldDeliveries: 28_000,
+  deliveryOperationOwners: 78_200,
+  lineageEdges: 2_000,
+  memberships: 1_000,
+  hotTerminalRows: 1_000,
+  ownerEvidenceRepeats: 4,
 });
 
 /** A small shape with the same structure, for fast tests. */
@@ -422,7 +443,7 @@ export function buildRegistryPerformanceDataset(
          it: retained history ended long before the run. */
       ...(delivered
         ? {
-          terminalState: "delivered", terminalDisposition: "delivered", terminalReason: "synthetic retained evidence ".repeat(270),
+          terminalState: "delivered", terminalDisposition: "delivered", terminalReason: "synthetic retained evidence ".repeat(shape.ownerEvidenceRepeats ?? 270),
           settledAt: new Date(seededAt - 30 * 86_400_000 - (shape.deliveryOperationOwners - index) * 60_000).toISOString(),
         }
         : {}),

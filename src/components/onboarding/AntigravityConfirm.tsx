@@ -28,7 +28,7 @@ export function roleWriteRefusal(body: { error?: string; code?: string } | null,
   return body?.error || `HTTP ${status}`;
 }
 
-export function AntigravityConfirm({ labels, onConfirm, onCancel }: { labels: readonly string[]; onConfirm: () => void; onCancel: () => void }) {
+export function AntigravityConfirm({ labels, project = false, onConfirm, onCancel }: { labels: readonly string[]; /** The move is one project's own row. */ project?: boolean; onConfirm: () => void; onCancel: () => void }) {
   const { t } = useLocale();
   const titleId = useId();
   const bodyId = useId();
@@ -40,7 +40,7 @@ export function AntigravityConfirm({ labels, onConfirm, onCancel }: { labels: re
         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" aria-hidden />
         <span className="flex flex-col gap-1">
           <span id={titleId} className="font-semibold">{t("onboarding.agents.agyConfirmTitle")}</span>
-          <span id={bodyId} data-mapping-agy-rows="">{t("onboarding.agents.agyConfirmBody", { rows: rowNames(labels, t) })}</span>
+          <span id={bodyId} data-mapping-agy-rows="">{t(project ? "onboarding.agents.agyConfirmBodyProject" : "onboarding.agents.agyConfirmBody", { rows: rowNames(labels, t) })}</span>
         </span>
       </p>
       <div className="flex flex-wrap items-center gap-2 max-sm:flex-col max-sm:items-stretch">

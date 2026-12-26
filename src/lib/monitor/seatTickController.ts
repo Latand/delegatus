@@ -11,11 +11,12 @@ import { structuredDeliveryMcpObservation } from "@/lib/runtime/structuredDelive
 import { AsyncLocalStorage } from "node:async_hooks";
 import { bindResumedSeatTick } from "./resumedSeatTick";
 import { seatTickCheckErrorAlarm, seatTickDeliveryAlarm } from "./seatTickWatchdog";
-import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, assertSeatTickWork, guardedSeatTickPort, seatTickYield as yieldToRuntime } from "./seatTickWork";
+import { SeatTickWork, outsideSeatTickWork, seatTickMutation, seatTickWorkRemainingMs, seatTickWorkDetail, seatTickSkippedSources, seatTickIntervalNote, noteSeatTickInterval, seatTickOwedSources, settleSeatTickOwedSources, clearSeatTickOwedSources, assertSeatTickWork, guardedSeatTickPort, seatTickBoundedSource, seatTickYield as yieldToRuntime } from "./seatTickWork";
 import { waitForStateLock } from "@/lib/state/lockWait";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { DeadlineScheduler } from "@/lib/deadline";
-import type { SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickInstructionSections, type SeatTickInstructionLine } from "./seatTickInstructions";
+import { seatTickOrders, type SeatTickOrders } from "./seatTickOrders";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 import { seatMessageKeys } from "@/lib/orchestrator/seatDeliveryKeys";
 import { pendingAutonomyReports, autonomyActive } from "./autonomy";
@@ -38,6 +39,7 @@ import { ORPHANED_HOST_REAP } from "@/lib/runtime/hostExit";
 import { sameRecordedProcessIdentity } from "@/lib/processIdentity";
 import { recoverSeatAuthentication, type SeatAuthRecoveryPorts } from "./seatAuthRecovery";
 import { openSeatAuthIncident } from "./seatAuthIncident";
+import { reconcileSeatWakeStop, seatAuthRefusal, seatWakesAnswered, seatWakeStopDue } from "./seatWakeStop";
 import { curationForSweep, productionCurationController, type CurationController } from "@/lib/memory/curation/run";
 import { machinePass } from "@/lib/memory/curation/store";
 import { productionBoardMaintenanceController, type BoardMaintenanceController } from "@/lib/boardMaintenance/run";
@@ -109,6 +111,8 @@ import {
 } from "./seatTickRefusal";
 import { SEAT_TICK_RETIRED_WAKE_LIMIT, type SeatTickRefusalRun } from "./types";
 import type {
+  SeatProviderRefusal,
+  SeatWakeEvidence,
   SeatQuotaWaitReason,
   SeatTickCard,
   SeatTickCheckInput,
@@ -669,16 +673,18 @@ function wakeClientMessageId(
   project: string,
   seatEpoch: number,
   verdict: SeatTickVerdict,
-  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; releasedWake?: SeatTickProjectState["releasedWake"] },
+  context: { fingerprint: string; lastWakeAt: string | null; monitorPrompt: string | null; operatorInstructions: string | null; instructionLines?: SeatTickInstructionLine[]; instructionReview?: string; orders?: readonly string[]; releasedWake?: SeatTickProjectState["releasedWake"] },
 ): string {
   const shape = verdict.kind === "wake"
     ? verdict.reasons.map((reason) => reason.kind).sort().join(",")
     : "proposal";
   // Fold instructions into the fixed-size board digest so edits change the
   // payload identity without lengthening a key already near the runtime bound.
-  const fingerprint = context.operatorInstructions
+  const instructed = context.operatorInstructions
     ? crypto.createHash("sha512").update(JSON.stringify([context.fingerprint, context.operatorInstructions, context.instructionLines, ...(context.instructionReview ? [context.instructionReview] : [])])).digest("hex").slice(0, context.fingerprint.length)
     : context.fingerprint;
+  const fingerprint = context.orders?.length
+    ? crypto.createHash("sha512").update(JSON.stringify([instructed, context.orders])).digest("hex").slice(0, context.fingerprint.length) : instructed;
   const agenda = verdict.kind === "wake" ? verdict.items.filter(item => item.kind === "agenda").map(item => item.itemVersion) : [];
   const agendaSignature = agenda.length ? ":" + crypto.createHash("sha256").update(JSON.stringify(agenda)).digest("hex").slice(0, 16) : "";
   return boundedWakeIdentity(`${seatMessageKeys.tick}${project}:${seatEpoch}:${context.lastWakeAt ?? "first"}:${shape}:${fingerprint}`
@@ -971,9 +977,17 @@ interface UnresolvedAttempt {
   fencing: boolean;
 }
 
+/** Retired attempts one check asks about, and the time they may take. Each
+    answer can be a full read of the destination transcript, and nothing in the
+    check waits on it. */
+const RETIRED_WAKES_PER_CHECK = 3;
+const RETIRED_WAKES_MS = 15_000;
+/** How long an attempt whose holder proves nothing is kept after it retired. */
+const RETIRED_WAKE_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
 /**
- * Ask, every check, what became of the attempts a superseded seat left behind
- * (#1594).
+ * Ask what became of the attempts a superseded seat left behind (#1594), a few
+ * per check in rotation and after the check has decided and sent its own wake.
  *
  * This is the whole of what retirement keeps: the holder is still asked, a
  * holder that still HAS the payload is still asked to give it back, and a wait
@@ -986,6 +1000,8 @@ interface UnresolvedAttempt {
  */
 async function reconcileRetiredWakes(context: {
   project: string;
+  /** The attempts this check opened with. One it retired itself was just asked. */
+  keys: ReadonlySet<string>;
   state: SeatTickProjectState;
   sources: SeatTickSources;
   appendRecord: typeof appendSeatTickRecord;
@@ -998,10 +1014,24 @@ async function reconcileRetiredWakes(context: {
   wakeIntervalMs: number;
 }): Promise<SeatTickProjectState> {
   let state = context.state;
-  const entries = [...state.retiredWakes];
-  if (!entries.length) return state;
-  for (const entry of entries) {
+  const entries = state.retiredWakes.filter(entry => context.keys.has(entry.wake.clientMessageId));
+  const next = entries.findIndex(entry => entry.wake.clientMessageId === state.retiredWakeCursor) + 1;
+  const preparedAt = (entry: SeatTickRetiredWake) => Date.parse(entry.wake.preparedAt ?? entry.retiredAt);
+  const overdue = (entry: SeatTickRetiredWake) => context.now - preparedAt(entry) >= context.wakeIntervalMs;
+  for (const entry of [...entries.slice(next), ...entries.slice(0, next)].slice(0, RETIRED_WAKES_PER_CHECK)) {
     const wake = entry.wake;
+    // Moved before the read, so an answer that outlasts the check still gives way.
+    if (entries.length > 1) {
+      const moved = { ...state, retiredWakeCursor: wake.clientMessageId };
+      if (state.accounting) {
+        const accounting = tickAccounting(state.accounting.filename, context.project);
+        await seatTickMutation("writeState", () => accounting.writeState(moved));
+        state = accounting.readState();
+      } else {
+        await seatTickMutation("writeState", () => context.writeState(context.project, moved));
+        state = moved;
+      }
+    }
     const observation = await observeWake(context.sources, wake);
     const observed = observation.observed;
     let settlement: RetiredSettlement | null = null;
@@ -1048,6 +1078,11 @@ async function reconcileRetiredWakes(context: {
         detail: `the layer holding a wake ${retiredAs(entry)} affirms it holds nothing under its key and no transport call is outstanding: the attempt is released unsent, and it is never re-dispatched because `
           + (entry.supersededBy ? "the seat it was prepared for has been replaced" : "the check that retired it already re-derived every obligation it named") };
     }
+    if (!settlement && observed !== "retained" && !wake.commit.urgentLegatus && wake.dispatch?.state !== "active"
+      && context.now - Date.parse(entry.retiredAt) >= Math.max(RETIRED_WAKE_RETENTION_MS, seatTickFenceBoundMs(context.wakeIntervalMs))) {
+      settlement = { verdict: "retired", outcome: "retention-expired",
+        detail: `a wake ${retiredAs(entry)} is released on the seven-day retention rule, on its age and not on proof: the layer holding it last ${holderAnswer(observation)}, so whether it arrived stays unknown; it is never re-sent, nothing it named was credited, and every obligation it named was already re-derived` };
+    }
     /* An answer that settles nothing leaves the board and no journal line —
        which is where this path parts company with the outstanding one, and on
        purpose. There a keep-verdict (`too-late`, `unknown`, `uncertain`) writes
@@ -1060,9 +1095,9 @@ async function reconcileRetiredWakes(context: {
        card's to carry, and the retirement line already recorded what the holder
        last answered at the moment the attempt was retired. */
     if (!settlement) {
-      const preparedAt = Date.parse(wake.preparedAt ?? entry.retiredAt);
-      const overdue = Number.isFinite(preparedAt) && context.now - preparedAt >= context.wakeIntervalMs;
-      if (overdue || observed === "uncertain") {
+      // The card describes the newest overdue attempt, whichever was asked now.
+      if ((overdue(entry) || observed === "uncertain")
+        && !state.retiredWakes.some(other => overdue(other) && preparedAt(other) > preparedAt(entry))) {
         const detail = `A wake prepared ${(wake.preparedAt ?? entry.retiredAt).slice(0, 16).replace("T", " ")} UTC for seat epoch ${wake.seatEpoch},`
           + `${entry.supersededBy ? ` which epoch ${entry.supersededBy.seatEpoch} has since replaced,` : " retired unresolved on its age bound,"}`
           + ` is still unresolved under its original key; the layer holding it last ${holderAnswer(observation)}.`
@@ -1563,6 +1598,7 @@ async function runSeatTickCheckWithJournal(
   project = canonicalOrchestratorProject(project);
   const work = new SeatTickWork(project, Math.min(dependencies.workBudgetMs ?? policy.checkIntervalMs / 4, policy.checkIntervalMs / 4),
     dependencies.workClock, dependencies.workScheduler);
+  work.owedSources = seatTickOwedSources(project);
   dependencies.workStarted?.(work);
   let journaled = true;
   const writeRecord = dependencies.appendRecord ?? (async (row: SeatTickRunRecord) => {
@@ -1646,10 +1682,10 @@ async function runSeatTickCheckWithJournal(
   } catch (error) {
     record = { schemaVersion: 1, at: new Date().toISOString(), project,
       seatEpoch: null, verdict: "error", reasons: [], items: 0, deferred: 0, eventsThrough: 0, delivery: null,
-      detail: `the check overflowed or was canceled: ${work.detail()}; ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}; retry within one interval` };
+      detail: `the check overflowed or was canceled: ${work.detail()}; ${redactMonitorText(error instanceof Error ? error.message : "unknown error")}; retry within one interval${work.intervalNote ? `; ${work.intervalNote}` : ""}` };
     console.error(`[seat tick] ${record.detail}`);
     append(record);
-  } finally { work.close(); flushRecord(); await journalWrites; }
+  } finally { work.close(); settleSeatTickOwedSources(work); flushRecord(); await journalWrites; }
   // An alarm needs the check's complete journal history, which may still be
   // queued. The check result itself is already in the pending journal.
   if (record && journaled) {
@@ -1714,7 +1750,10 @@ async function runSeatTickAttempt(
   const canonical = canonicalOrchestratorProject(project);
 
   try {
-    await seatTickMutation("state.open", () => (dependencies.readState ?? readSeatTickState)(canonical));
+    const opened = await seatTickMutation("state.open", () => (dependencies.readState ?? readSeatTickState)(canonical));
+    /* The roster runs one project at a time; when it outgrows the interval a
+       project's checks drift apart. Say so on the check's own line. */
+    noteSeatTickInterval(opened?.lastCheckAt, policy.checkIntervalMs, dependencies.sources?.now() ?? Date.now());
     try { return await withViewerOperation("seat-tick.check", () => check(canonical, policy, dependencies, appendRecord)); }
     finally { resumeAfterLegatusTick(canonical); }
   } catch (error) {
@@ -1778,7 +1817,7 @@ function wakeDeliveryPolicy(project: string, commit: import("./types").SeatTickW
       ...(commit.legatusTaskAuthority ? { legatusTaskAuthority: commit.legatusTaskAuthority } : {}) }, policy: "context-or-queue" as const };
 }
 
-function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString()) {
+function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdict, { kind: "wake" | "proactive" }>, issues: readonly ProposalIssue[] = [], snapshotAt = new Date(input.now).toISOString(), orders?: SeatTickOrders) {
   const autonomyShown = autonomyActive(input.settings.autonomy, input.now) ? `${input.settings.autonomy!.startedAt}:${input.settings.autonomy!.updatedAt}` : undefined;
   const turboShown = turboShownRevision(input.settings.turbo, input.now);
   const noteShown = seatTickNoteRevision(input.settings.monitorPrompt);
@@ -1787,7 +1826,9 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   const renderedVerdict = verdict.kind === "wake" ? { ...verdict, items: withChildFinalMessages(verdict.items) } : verdict;
   const urgent = renderedVerdict.kind === "wake" ? renderedVerdict.urgentLegatus : undefined;
   const payload = urgent && renderedVerdict.kind === "wake"
-    ? { items: renderedVerdict.items, text: `A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}` }
+    ? { items: renderedVerdict.items, text: [`A queued message from Legatus.\n\nItems:\n${renderedVerdict.items.map(renderedSeatTickBullet).join("\n")}`,
+      // What stands for every wake stands for this one: the seat acts on the message under the same orders.
+      ...seatTickInstructionSections({ reason: input.settings.reason, instructionLines: input.settings.instructionLines, orders: orders?.lines }).map(line => redactMonitorText(line))].join("\n") }
     : verdict.kind === "wake" ? seatTickWakePayload({
       autonomy: input.settings.autonomy,
       autonomyUnchanged: !!autonomyShown && input.state.autonomyShown === autonomyShown,
@@ -1824,6 +1865,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
@@ -1842,6 +1884,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
@@ -1850,8 +1893,9 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
   if (renderedVerdict.kind === "wake") {
     renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
-      renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true,
-        after: seatTickCatchUpItemCursor(payload.items.at(-1)!) };
+      const reached = seatTickCatchUpItemCursor(payload.items.at(-1)!);
+      const before = renderedVerdict.catchUp.after;
+      renderedVerdict.catchUp = { ...renderedVerdict.catchUp, pending: true, after: before && before > reached ? before : reached };
     }
     renderedVerdict.items = [...payload.items];
   }
@@ -1862,13 +1906,14 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     eventsThrough: urgent ? input.state.eventsThrough ?? 0 : input.events.at(-1)?.seq ?? input.state.eventsThrough ?? 0,
     terminalChildren,
     ...(urgent ? {} : { noteShown }),
+    ...(orders?.shown ? { ordersShown: orders.shown } : {}),
     ...(!urgent && autonomyShown ? { autonomyShown } : {}),
     ...(!urgent && turboShown ? { turboShown } : {}),
     ...(verdict.kind === "wake" && verdict.reasons.some(reason => reason.kind === "autonomy-ended") ? { autonomySummaryFor: pendingAutonomyReports(input.settings, input.now)[0]?.startedAt } : {}),
     bridgeReports: input.reports?.bridgeReports === true,
     reportCoverage: input.reports ? { ...input.reports, acknowledgedOutcomeKeys: input.state.reportsAcknowledged } : undefined,
-    reportRequest: !urgent && renderedVerdict.kind === "wake" && !renderedVerdict.catchUp
-      ? seatTickReportRequest(input, input.state, renderedVerdict.items) : undefined,
+    reportRequest: !urgent && verdict.kind === "wake" && !verdict.catchUp
+      ? seatTickReportRequest(input, input.state, verdict.items) : undefined,
     priorReportKeys: input.state.reportsOwed?.map(entry => entry.key),
     frozenText: text,
   });
@@ -2664,9 +2709,12 @@ async function check(
   let quotaHeld = false;
   let quotaDiagnostic: string | null = null;
   let quotaReason: SeatQuotaWaitReason = "capacity";
+  let quotaRefusal: SeatProviderRefusal | null = null;
+  let quotaTurn: Extract<SeatWakeEvidence, { kind: "turn" }> | null = null;
   const quotaIncumbent = sources.recoverQuota ? sources.seatFor(canonical).active : null;
   try { quotaHeld = !!sources.recoverQuota && await sources.recoverQuota(canonical, quotaSeatRotation,
-    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation); }
+    (detail, reason) => { quotaDiagnostic = detail; quotaReason = reason; }, undefined, reconcileQuotaPendingRotation,
+    evidence => { if (evidence.kind === "refused") quotaRefusal = evidence.refusal; else quotaTurn = evidence; }); }
   catch { quotaHeld = true; quotaReason = "evidence"; quotaDiagnostic = "control or capacity evidence unavailable; sends remain fenced"; }
   if (!quotaHeld) await responseRecovery?.();
 
@@ -2768,23 +2816,19 @@ async function check(
      is the one that has to close the card the run left open. */
   const openedRun = !!openingRow.refusals;
   const openedStanding = !!(opened.outstandingWake || opened.retiredWakes?.length || openedRun);
-  /* Retired attempts first (#1594), so an attempt this check is about to retire
-     is asked of its holder by the NEXT check rather than twice by this one. */
-  const drained = await reconcileRetiredWakes({
-    project: canonical,
-    state: opened,
-    sources,
-    appendRecord,
-    writeState,
-    unresolved,
-    at: new Date(opening).toISOString(),
-    now: opening,
-    wakeIntervalMs: openingInterval,
-  });
-  await yieldToRuntime();
+  const openedRetired = new Set(opened.retiredWakes.map(entry => entry.wake.clientMessageId));
+  /* Asked last on every path that ends the check, a hold included: the seat may
+     stay busy or limited for days, and no wake is waiting behind the reads. */
+  const askRetired = async () => {
+    if (!openedRetired.size) return null;
+    const asked = readState(canonical);
+    return await seatTickBoundedSource("retired-wakes", () => reconcileRetiredWakes({ project: canonical, keys: openedRetired, state: asked,
+      sources, appendRecord, writeState, unresolved, at: new Date(opening).toISOString(), now: opening,
+      wakeIntervalMs: openingInterval }), null, RETIRED_WAKES_MS) ?? readState(canonical);
+  };
   let settled = await reconcileOutstandingWake({
     project: canonical,
-    state: drained,
+    state: opened,
     seat: openingSeat,
     sources,
     appendRecord,
@@ -2809,7 +2853,7 @@ async function check(
       const verdict = seatTickDecision(input).verdict;
       if (!input.seat || input.seat.seatEpoch !== wake.seatEpoch || input.seat.conversationId !== wake.conversationId
         || (verdict.kind !== "wake" && verdict.kind !== "proactive")) return null;
-      const { text, commit } = alarmPayload(input, verdict, issues);
+      const { text, commit } = alarmPayload(input, verdict, issues, undefined, seatTickOrders(sources, input.project, input.seat.conversationId, input.state.ordersShown));
       return { text, commit };
     },
     mayDispatch: async wake => {
@@ -2860,6 +2904,26 @@ async function check(
     writeState(canonical, { ...readState(canonical), quotaAlarmPending: false });
     return true;
   };
+  /* Legatus and the operator learn once that a refusal stopped the wakes, and
+     once that the account answered or changed. A seat replaced in this check
+     has not stopped. */
+  const tellWakeStop = async () => {
+    const active = sources.seatFor(canonical).active;
+    if (!active?.conversationId || activeDrain()) return;
+    try {
+      const { wakeStop: stop } = readState(canonical);
+      const now = sources.now();
+      const refusal = quotaHeld && active.seatEpoch === quotaIncumbent?.seatEpoch ? quotaRefusal : null;
+      await reconcileSeatWakeStop({ project: canonical, now, stop,
+        refusal: refusal && seatWakeStopDue(refusal, quotaReason, now) ? refusal : null,
+        resumed: !quotaHeld && !!stop && !!quotaTurn && seatWakesAnswered(stop, quotaTurn),
+        save: stop => seatTickMutation("seat wake stop", () => writeState(canonical, { ...readState(canonical), wakeStop: stop })),
+        telegram: dependencies.seatAuth?.telegram });
+    } catch (error) {
+      assertSeatTickWork();
+      console.error("[seat wakes] notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  };
   if (quotaHeld) {
     const quota = readSeatQuotaObligation(canonical);
     const active = sources.seatFor(canonical).active;
@@ -2882,7 +2946,13 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at, project: canonical,
       seatEpoch: active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: settled.eventsThrough ?? 0, delivery: null, detail };
+    await tellWakeStop();
+    await askRetired();
     appendRecord(record); return record;
+  }
+  if (settled.wakeStop) {
+    await tellWakeStop();
+    settled = { ...settled, wakeStop: readState(canonical).wakeStop };
   }
   if (sources.recoverQuota && !legatus && readState(canonical).quotaAlarmPending !== false) {
     await seatTickMutation("quota card", () => quotaCard(false, "", new Date(sources.now()).toISOString()));
@@ -2919,6 +2989,7 @@ async function check(
     const record: SeatTickRunRecord = { schemaVersion: 1, at: new Date(sources.now()).toISOString(), project: canonical,
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: 0, delivery: null, detail: failedDeliveryRecovery };
+    await askRetired();
     appendRecord(record); return record;
   }
 
@@ -2946,6 +3017,23 @@ async function check(
   // Outcomes are visible even when the seat needs no wake or operator answer.
   if (!legatus && !priorityInput) await sources.recordRuleReports?.(input.project, new Date(input.now).toISOString());
   const authDetail = await recoverSeatAuthentication(input, sources, readState, writeState, ensureCard, dependencies.seatAuth ?? {});
+  /* The operator has the sign-in notice; Legatus learns here that the incident
+     stopped the wakes, and that it ended. */
+  const authRefusal = seatAuthRefusal(input.state.authIncident);
+  if ((authRefusal || input.state.authWakeStop) && !activeDrain()) {
+    try {
+      await reconcileSeatWakeStop({ project: canonical, now: sources.now(), stop: input.state.authWakeStop, refusal: authRefusal, resumed: !authRefusal,
+        save: async stop => {
+          input = { ...input, state: { ...input.state, authWakeStop: stop } };
+          await seatTickMutation("seat sign-in stop", () => writeState(canonical, input.state));
+          // The write advanced the row's revision; later writes start from it.
+          input = { ...input, state: { ...input.state, accounting: readState(canonical).accounting } };
+        } });
+    } catch (error) {
+      assertSeatTickWork();
+      console.error("[seat wakes] sign-in notice deferred", error instanceof Error ? error.name : "unknown");
+    }
+  }
   const autoRotateDetail = priorityInput ? null : await runSeatAutoRotation(input, sources, readState, writeState, ensureCard, deliver, dependencies.seatAutoRotation ?? {});
   input = withAgenda(input);
   const agendaDecision = seatTickDecision(input);
@@ -2955,6 +3043,7 @@ async function check(
       seatEpoch: sources.seatFor(canonical).active?.seatEpoch ?? null, verdict: "refused", reasons: [], items: 0,
       deferred: 0, eventsThrough: fresh.eventsThrough ?? 0, delivery: null,
       detail: [responseDetail ?? "Delivered wake remains unanswered. Ordinary agenda sends remain fenced.", authDetail, autoRotateDetail].filter(Boolean).join("; ") };
+    await askRetired();
     appendRecord(record); return record;
   }
   let proposalIssues: readonly ProposalIssue[] = [];
@@ -3056,6 +3145,7 @@ async function check(
     /* The note is shown in full only when this seat's last landed wake did not
        already carry this exact text (#2030). The row is the epoch-scoped one,
        so a successor's first wake still carries it. */
+    const orders = seatTickOrders(sources, input.project, input.seat.conversationId, state.ordersShown);
     const clientMessageId = wakeClientMessageId(input.project, input.seat.seatEpoch, verdict, {
       fingerprint: input.changeFingerprint,
       lastWakeAt: input.state.lastWakeAt,
@@ -3066,11 +3156,12 @@ async function check(
       operatorInstructions: input.settings.reason,
       instructionLines: input.settings.instructionLines,
       instructionReview: input.instructionReview,
+      orders: orders?.lines,
       monitorPrompt: input.settings.monitorPrompt,
     });
     state = { ...state, wakeDecidedSince: state.wakeDecidedSince ?? state.outstandingWake?.preparedAt ?? at };
     const payloadVerdict = verdict;
-    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString()));
+    const { text, commit, renderedVerdict } = withViewerOperation("seat-tick.payload", () => alarmPayload({ ...input, state }, payloadVerdict, proposalIssues, new Date(gathered.now).toISOString(), orders));
     verdict = renderedVerdict;
 
     /* The prompt above came off the settings row this check read, not out of
@@ -3252,6 +3343,7 @@ async function check(
   }
 
   await seatTickMutation("writeState", () => writeState(input.project, state));
+  state = await askRetired() ?? state;
   const alarm = seatTickDeliveryAlarm(state, input.now);
   const blockerCard = standingWakeCard(state,
     seatTickActiveRefusalRun(state, input.seat ? refusalBasis(input.seat.seatEpoch, state, input.settings.updatedAt) : null),
@@ -3283,7 +3375,7 @@ async function check(
     deferred: verdict.kind === "wake" ? verdict.deferred : 0,
     eventsThrough: state.eventsThrough ?? 0,
     delivery,
-    detail: [alarm?.detail, rollbackDetail, authDetail, autoRotateDetail, recoveryDetail, admissionDetail, verdictDetail(verdict), fenceDetail, sendDetail, ...maintenanceDetails, seatTickSkippedSources()].filter((part): part is string => !!part).join("; ") || null,
+    detail: [alarm?.detail, rollbackDetail, authDetail, autoRotateDetail, recoveryDetail, admissionDetail, verdictDetail(verdict), fenceDetail, sendDetail, ...maintenanceDetails, seatTickSkippedSources(), seatTickIntervalNote()].filter((part): part is string => !!part).join("; ") || null,
   };
   appendRecord(record);
   return record;
@@ -3772,6 +3864,7 @@ export function stopSeatTick(): void {
   tickHost.__llvSeatTickQueueNext = 0;
   tickHost.__llvSeatTickProjects?.clear();
   tickHost.__llvSeatTickPasses?.clear();
+  clearSeatTickOwedSources();
   const timer = tickHost.__llvSeatTickTimer;
   if (timer) clearInterval(timer);
   tickHost.__llvSeatTickTimer = undefined;

@@ -13,7 +13,7 @@ import { privateOwnerQuotaRequest } from "./ownerQuota";
 import { createOwnerRunDirectory, resolveOwnerRunDirectory } from "./runDirectory";
 import { hasInboundMedia, prepareInboundMedia, writeInboundAgentInput } from "./mediaInput";
 import { createToolResultMedia } from "./toolResultMedia";
-import { isInboundImage, RELAY_HISTORY_MEDIA, validateMediaInput } from "./mediaInputValidation";
+import { isInboundImage, MAX_INPUT_MEDIA_REFS, RELAY_HISTORY_MEDIA, validateMediaInput } from "./mediaInputValidation";
 import { validateAnswerComposition } from "./composition";
 import { answerCapabilities, checkedAnswerV2, checkedRoundV2, withAnswerParts, answerFiles, type AnswerDrop } from "./answerV2";
 import { ownerAnswerFileInstructions, stageGeneratedAttachments, uploadAnswerAttachments, type StagedAttachment } from "./attachments";
@@ -66,6 +66,7 @@ import {
   type ExternalRelayAnswer,
   type ExternalRelayDecision,
   handoffAnswerSchema,
+  AUTOMATED_TRIGGER_DETAIL,
   INVALID_REQUESTER_DETAIL,
   offersHandoff,
   requestSchema,
@@ -165,8 +166,10 @@ function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerIns
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
   const quoted = request.input.conversation.filter(message => message.id !== owner.messageId && chain.has(message.id))
     .map(message => {
-      const { id, reply_to, author, text, kind, sticker_format, media_description } = promptConversationMessage(message);
-      return { id, reply_to, assistant: author.self, text, kind, sticker_format, media_description, ...promptReplyContext(message) };
+      const rendered = promptConversationMessage(message);
+      const { id, reply_to, author, bot_reply, text, kind, sticker_format, media_description } = rendered;
+      const service_event = "service_event" in rendered ? rendered.service_event : undefined;
+      return { id, reply_to, assistant: author.self, bot_reply, text, kind, service_event, sticker_format, media_description, ...promptReplyContext(message) };
     });
   return [
     "Decide whether the verified owner's current instruction asks to send work to a Delegatus project orchestrator.",
@@ -279,7 +282,7 @@ export async function runClaimedRequest(
   const parsed = requestSchema.safeParse(raw);
   const refusalDetail = parsed.success
     ? ownerBindingRefusal(relay, parsed.data)
-    : parsed.error.issues.find(issue => issue.message === INVALID_REQUESTER_DETAIL)?.message ?? null;
+    : parsed.error.issues.find(issue => issue.message === AUTOMATED_TRIGGER_DETAIL || issue.message === INVALID_REQUESTER_DETAIL)?.message ?? null;
   const verified = parsed.success && !refusalDetail ? parsed.data : null;
   const request = verified ? { ...verified, input: redactRequesterCodes(verified.input) } : null;
   const caps = request ? answerCapabilities(request, relay.targets.find(t => t.id === request.target_id)?.engine ?? "") : null;
@@ -1463,7 +1466,11 @@ export async function runClaimedRequest(
         const turnInbound = !conversation || rounds === 1 ? inbound : null;
         const agentPrompt = persistentPrompt + (!owner && turnInbound?.prompt ? "\n" + turnInbound.prompt : "");
         const roundDirectory = loop ? path.join(runDir, `round-${rounds}`) : runDir;
-        const inputFiles = [...(turnInbound?.files ?? []), ...(turnInbound?.videoFrames ?? []), ...(toolMedia?.files ?? [])];
+        // A fresh turn can replay a full album alongside new tool images.
+        // Reserve preview space for those images without removing any seeds.
+        const toolImages = (toolMedia?.files ?? []).filter(file => isInboundImage(file.mime_type));
+        const inboundImages = [...(turnInbound?.files ?? []), ...(turnInbound?.videoFrames ?? [])].filter(file => isInboundImage(file.mime_type));
+        const inputFiles = [...inboundImages.slice(0, MAX_INPUT_MEDIA_REFS - toolImages.length), ...toolImages];
         let inputFile: string | undefined;
         if (!owner && target.engine === "claude" && inputFiles.length) {
           await fs.promises.mkdir(roundDirectory, { recursive: true, mode: 0o700 });
@@ -1539,7 +1546,7 @@ export async function runClaimedRequest(
             account: selectedAccount(),
             ["prompt"]: agentPrompt,
             ...(inputFile ? { inputFile } : {}),
-            ...(inputFiles.length ? { inputImages: inputFiles.filter(file => isInboundImage(file.mime_type)).map(file => file.path) } : {}),
+            ...(inputFiles.length ? { inputImages: inputFiles.map(file => file.path) } : {}),
             schema,
             runDir: loop ? path.join(localRunDir, `round-${rounds}`) : localRunDir,
             hardCapMs: target.hardCapMinutes * 60_000,

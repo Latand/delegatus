@@ -31,6 +31,7 @@ import { engineMemoryOff } from "@/lib/memory/source";
 import { claudeTranscriptPath } from "@/lib/agent/transcript";
 import { procBackend } from "@/lib/proc";
 import { processIdentityStatus } from "@/lib/processIdentity";
+import { claudeArrivalMembers, readClaudeArrivals, type ClaudeArrival, type ClaudeTranscriptMark } from "./claudeTranscriptArrival";
 import { readStableTailRecords, type StableTailRead } from "@/lib/scanner/activity";
 import { globalCache } from "@/lib/scanner/caches";
 import { openClaudeApiRequest } from "./claudeApiRequest";
@@ -73,7 +74,7 @@ import { assertViewerMcpTools } from "./viewerMcpLaunch";
 import { pendingPermissionFrom, pendingQuestionFrom, pendingToolUseFrom, type PendingPermissionRequest, type PendingQuestionRequest } from "./permissionRequests";
 import { NATIVE_MULTI_AGENT_DENY_FLAG } from "./hostActivityFlags";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
-import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
+import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramGrantCheck, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   STRUCTURED_IMAGE_CAPABILITY,
   structuredContent,
@@ -111,6 +112,8 @@ type PendingDelivery = {
   reject(error: Error): void;
   /** Null while the input waits behind another turn in the CLI's own queue. */
   timer: ReturnType<typeof setTimeout> | null;
+  /** A native input written during a turn: when it was written, and that turn until it ends. */
+  queued?: { since: number; behind: string | null; expired?: boolean };
 };
 type PendingAnswer = {
   resolve(): void;
@@ -134,7 +137,7 @@ export interface ClaudeDeliveryState {
   confirmation?: "operation-bound" | "inferred" | "unverified";
   native?: ClaudeNativeInput;
   nativeUnverified?: boolean;
-  /** A dead writer's interrupted input still fences its own id. */
+  /** The writer process is proven dead; the input still fences its own id. */
   nativeInterrupted?: boolean;
   nativeNoWrite?: boolean;
   nativeResult?: ClaudeNativeResult;
@@ -143,6 +146,9 @@ export interface ClaudeDeliveryState {
   nativeConsumed?: ClaudeNativeConsumed;
   /** Volatile admission from a validated owned echo; never delivery proof. */
   nativeEchoAdmission?: boolean;
+  /** Volatile answer to a repeated send: the transcript already proved this
+   * input was read. Its result still decides which batch consumed it. */
+  nativeArrival?: DeliveryReceipt;
   /** Scalar replay checks survive releasing a closed/zero-byte payload. */
   nativeReplayShape?: { textDigest: string; imageCount: number };
 }
@@ -182,10 +188,26 @@ class ClaudeNativeCapacityRefusal extends Error {
 }
 
 export class FileClaudeDeliveryLedger implements ClaudeDeliveryLedger {
-  constructor(private readonly directory = statePath("claude-delivery-ledger")) {}
+  constructor(private readonly directory = statePath("claude-delivery-ledger"), private readonly reconciliation = false) {}
+
+  // Only a reconciliation page shares immutable replays. Revalidate at every
+  // allocation check, including the ones before and after the durable append.
+  private replay?: { revision: string; states: ClaudeDeliveryState[] };
 
   load(sessionId: string): ClaudeDeliveryState[] {
-    return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    if (!this.reconciliation) return replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    const filename = this.filename(sessionId);
+    const revision = () => {
+      const stat = fs.statSync(filename, { bigint: true, throwIfNoEntry: false });
+      return stat && `${filename}:${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    };
+    const before = revision();
+    if (!before) return [];
+    if (this.replay?.revision === before) return this.replay.states;
+    const states = replayClaudeDeliveries(this.readRecords(sessionId), sessionId);
+    if (revision() !== before) throw new Error("Claude ledger changed during reconciliation");
+    this.replay = { revision: before, states };
+    return states;
   }
 
   /** A concurrently visible line can precede the writer's fsync. Positive
@@ -513,7 +535,7 @@ export interface ClaudeStreamBrokerHostOptions {
   cleanMemory?: boolean;
   appendSystemPrompt?: string;
   mcpServers?: string[];
-  validateTelegramGrant?: () => void;
+  validateTelegramGrant?: TelegramGrantCheck;
   mcpStatePath?: string;
   readOnly?: boolean;
   /** Confine tools and network to Claude's engine-owned restricted boundary. */
@@ -532,9 +554,15 @@ export interface ClaudeStreamBrokerHostOptions {
   forwardGitHubConfig?: boolean;
   releaseCleanup?: () => void;
   requestTimeoutMs?: number;
+  /** How long startup waits for the CLI's own retries once it reports the Viewer failed. */
+  viewerMcpRetryMs?: number;
   shutdownGraceMs?: number;
   /** How long an unattributed startup stream waits for the assistant frame that names its input. */
   heldStreamMs?: number;
+  /** How often the transcript is checked while an input written during a turn waits to be read. */
+  arrivalCheckMs?: number;
+  /** One settlement window for such an input; renewed while its turn runs. */
+  queuedConfirmationMs?: number;
   initialEventCursor?: number;
   onEventCursorRecovery?: RuntimeEventCursorRecoveryReporter;
   memoryCell?: AgentMemoryCell | null;
@@ -576,10 +604,21 @@ const CHILD_ENV_ALLOWLIST = [
   "LLV_STATE_DIR", "LLV_VIEWER_DEPLOY_TARGET", "LLV_VIEWER_PORT",
 ] as const;
 const DEFAULT_TIMEOUT_MS = 30_000;
-// A queued native send needs the result's member list, which arrives at a
-// turn boundary. Give it the delivery settlement window instead of the
-// short budget for an idle-origin input's replay echo.
+/** Claude Code 2.1.354 reports an MCP server as `failed` between its own
+    connection attempts, which start 0.5, 2 and 6 s after the first refusal.
+    The window leaves the last one 4 s to answer. The status names no end of
+    the retries, so a permanent refusal waits it out too. */
+const DEFAULT_VIEWER_MCP_RETRY_MS = 10_000;
+// A native input written during a turn is read at a tool boundary, and one tool
+// call can outlast any fixed budget. It gets the delivery settlement window
+// instead of the short budget for an idle-origin input's replay echo. The
+// window renews while that turn runs, exactly as the queue renews the send's
+// `turn-boundary` deadline, and once more when the turn ends.
 const NATIVE_QUEUED_CONFIRMATION_MS = 10 * 60_000;
+/** An unchanged transcript costs one stat per check. */
+const ARRIVAL_CHECK_MS = 2_000;
+/** The CLI flushes its transcript about 100 ms after the replay echo. */
+const ARRIVAL_AFTER_ECHO_MS = 150;
 const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
 const DEFAULT_TERMINATION_CAPTURE_RETRY_MS = 1_000;
 
@@ -726,6 +765,19 @@ export function redactClaudeHostDiagnostic(value: unknown): string {
 }
 
 const safeError = redactClaudeHostDiagnostic;
+
+/**
+ * Startup could not read the event ledger earlier generations left. Every
+ * later start reads the same file, so the refusal names the session and the
+ * file: the sender's receipt and the seat then say which conversation cannot
+ * come back and why, instead of a bare ledger error. The file is left as it
+ * is; nothing here rewrites history.
+ */
+function priorLedgerRefusal(sessionId: string, ledgerPath: string | undefined, error: unknown): Error {
+  const file = ledgerPath ? ` (${path.basename(path.dirname(ledgerPath))}/${path.basename(ledgerPath)})` : "";
+  return new Error(`Claude session ${sessionId} cannot start: its runtime event ledger${file} is unreadable and was left unchanged: ${safeError(error)}`,
+    { cause: error });
+}
 
 function subscriptionEnv(
   source: NodeJS.ProcessEnv,
@@ -907,50 +959,66 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw error;
   }
+  const scan = transcriptUserScan();
+  for (const line of contents.split("\n")) scan.add(line);
+  return scan.users;
+}
+
+/** A reconciliation page shares one stable scan. A replacement or append
+ * during the scan cannot establish a unique canonical turn. */
+export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[] | null> {
+  const before = await fs.promises.stat(filename).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  });
+  // Only an initially absent path is a candidate for an independent open
+  // check. An empty file is readable, disappearance mid-scan is retryable.
+  if (!before) return null;
+  if (!before.size) return [];
+  const scan = transcriptUserScan();
+  let remainder = "";
+  for await (const chunk of fs.createReadStream(filename, { encoding: "utf8", end: before.size - 1 })) {
+    const lines = (chunk as string).split("\n");
+    lines[0] = remainder + lines[0];
+    remainder = lines.pop()!;
+    for (const line of lines) scan.add(line);
+  }
+  scan.add(remainder);
+  const after = await fs.promises.stat(filename);
+  if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
+    throw new Error("Claude transcript changed during reconciliation");
+  }
+  return scan.users;
+}
+
+function transcriptUserScan() {
   const users: ClaudeTranscriptUser[] = [];
   const seen = new Set<string>();
-  for (const line of contents.split("\n")) {
-    if (!line) continue;
+  const add = (line: string) => {
+    if (!line) return;
     let value: JsonObject | null = null;
-    try { value = record(JSON.parse(line)); } catch { continue; }
+    try { value = record(JSON.parse(line)); } catch { return; }
     const user = value && claudeTranscriptUserFromRecord(value);
-    if (!user) continue;
+    if (!user) return;
     // One input can have both an attachment and a user record. Allocate its
     // engine UUID once, retaining the first observation. Content matching
     // already accepts equal text and image counts across image transcoding.
     const identity = user.uuid ? JSON.stringify([user.uuid, user.text, user.imageCount]) : null;
-    if (identity && seen.has(identity)) continue;
+    if (identity && seen.has(identity)) return;
     if (identity) seen.add(identity);
     users.push(user);
-  }
-  return users;
+  };
+  return { users, add };
 }
 
-/** An open request after a tool result belongs to the severed process.
- * No arrival is inferred for an input missing from that transcript. A
- * later writer's durable result also proves the session advanced beyond it
- * when the original cut has scrolled out of the native tail. */
-function isolateInterruptedInputs(states: ClaudeDeliveryState[], tail: StableTailRead, sessionId: string): void {
-  const request = openClaudeApiRequest(tail);
-  const messages = request ? tail.records.slice(0, request.index)
-    .filter(row => row.type === "user" || row.type === "assistant") : [];
-  const result = messages.at(-1), tool = messages.at(-2);
-  const main = (row: JsonObject) => !row.isSidechain && row.parent_tool_use_id == null && row.agent_id == null
-    && (row.sessionId ?? row.session_id ?? sessionId) === sessionId;
-  const results = record(result?.message)?.content, calls = record(tool?.message)?.content;
-  const cut = request && main(tail.records[request.index]!)
-    && result?.type === "user" && main(result) && tool?.type === "assistant" && main(tool)
-    && Array.isArray(results) && Array.isArray(calls) && results.some(block => {
-      const item = record(block);
-      return item?.type === "tool_result" && typeof item.tool_use_id === "string" && item.tool_use_id.length > 0
-        && calls.some(call => record(call)?.type === "tool_use" && record(call)?.id === item.tool_use_id);
-    });
-  let successor: ClaudeNativeResult | undefined;
-  for (let index = states.length - 1; index >= 0; index--) {
-    const state = states[index]!;
-    if (state.nativeResult) successor = state.nativeResult;
-    if (!state.native || state.delivered || state.nativeNoWrite || state.nativeTerminal || state.nativeTurnBoundary) continue;
-    if ((cut || successor && !sameNativeWriter(state.native, successor))
+/** A writer process proven dead can read nothing more from its stdin. Its
+ * unresolved inputs keep their own fence, whatever the transcript shows, while
+ * new inputs may go to the successor. Their receipts can still settle from
+ * records that name them. A process that is
+ * alive or cannot be identified keeps the session closed. */
+function isolateDeadWriterInputs(states: ClaudeDeliveryState[]): void {
+  for (const state of states) {
+    if (state.native && !state.delivered && !state.nativeNoWrite && !state.nativeTerminal && !state.nativeTurnBoundary
       && processIdentityStatus(state.native.process) === "dead") state.nativeInterrupted = true;
   }
 }
@@ -1177,8 +1245,15 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private readonly readImage: (ref: StructuredImageRef) => Buffer;
   private readonly compactEvidenceTimeoutMs: number;
   private readonly requestTimeoutMs: number;
+  private readonly viewerMcpRetryMs: number;
   private readonly shutdownGraceMs: number;
   private readonly heldStreamMs: number;
+  private readonly arrivalCheckMs: number;
+  private readonly queuedConfirmationMs: number;
+  private arrivalTimer: { handle: ReturnType<typeof setTimeout>; at: number } | null = null;
+  private arrivalChecking = false;
+  private arrivalSoon = false;
+  private arrivalMark: { end: ClaudeTranscriptMark; version: string } | undefined;
   private readonly onEventCursorRecovery: RuntimeEventCursorRecoveryReporter | undefined;
   private readonly signalProcess: ProcessSignal;
   private readonly processIdentity: (pid: number) => string | null;
@@ -1267,6 +1342,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   /** The underlying stream resumes after an interrupting replay. A discarded
    * start still owns its unwritten tail during a replay verdict or shutdown. */
   private assistantCandidate: { id: string | null; userUuid: string | null } | "discard" | null = null;
+  /** The main assistant message whose content blocks are streaming: the prefix of each text delta's part key. */
+  private streamedMessageId: string | null = null;
   private activeUserUuid: string | null = null;
   /** A discovery-time stream that cannot yet be told from a replay; nothing of it is written until it can. */
   private heldStream: HeldStream | null = null;
@@ -1312,6 +1389,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private resolveReaped!: () => void;
   private readonly launchFlags: readonly string[];
 
+  telegramConnector = false;
+
   private constructor(
     child: ChildProcessWithoutNullStreams,
     identity: ClaudeSessionIdentity,
@@ -1342,8 +1421,11 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     this.readImage = options.readImage ?? ((ref) => runtimeImageStore().read(ref));
     this.compactEvidenceTimeoutMs = options.compactEvidenceTimeoutMs ?? DEFAULT_COMPACT_EVIDENCE_TIMEOUT_MS;
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.viewerMcpRetryMs = options.viewerMcpRetryMs ?? DEFAULT_VIEWER_MCP_RETRY_MS;
     this.shutdownGraceMs = options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS;
     this.heldStreamMs = options.heldStreamMs ?? HELD_STREAM_MS;
+    this.arrivalCheckMs = options.arrivalCheckMs ?? ARRIVAL_CHECK_MS;
+    this.queuedConfirmationMs = options.queuedConfirmationMs ?? NATIVE_QUEUED_CONFIRMATION_MS;
     this.onEventCursorRecovery = options.onEventCursorRecovery;
     this.signalProcess = options.signalProcess ?? process.kill;
     this.processIdentity = options.processIdentity ?? ((pid) => procBackend.processIdentity(pid));
@@ -1582,14 +1664,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         ? await options.deliveryLedger!.loadDurable(sessionId, supportsClaudeNativeDelivery(auth.version))
         : options.deliveryLedger!.load(sessionId);
       initialDeliveries = await loadDeliveries();
-      if (resume && initialDeliveries.some(state => owesClaudeTurn(state)
-        || state.native && !state.delivered && !state.nativeNoWrite && !state.nativeTerminal && !state.nativeTurnBoundary)) {
+      if (resume && initialDeliveries.some(owesClaudeTurn)) {
         const tail = await readStableTailRecords(claudeTranscriptPath(options.cwd, sessionId, options.claudeProjectsDir));
         const recovery = await recoverStalledClaudeInput(sessionId, initialDeliveries, options, tail);
         if (recovery?.reload) initialDeliveries = await loadDeliveries();
         stalledTurn = recovery?.turnId;
-        isolateInterruptedInputs(initialDeliveries, tail, sessionId);
       }
+      if (resume) isolateDeadWriterInputs(initialDeliveries);
       options.assertCurrent?.();
       child = await spawnManagedEngine(binary, args, {
         cwd: options.cwd,
@@ -1605,6 +1686,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const host = new ClaudeStreamBrokerHost(child, { sessionId }, auth, {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
+    host.telegramConnector = telegram.mcpServers?.includes("telegram") === true;
     try {
       // The CLI can report background work while discovery is pending. Read the
       // earlier generations' ledger and the stored deliveries first, so the
@@ -1646,12 +1728,13 @@ export class ClaudeStreamBrokerHost implements EngineHost {
 
   private async verifyViewerMcp(): Promise<void> {
     const deadline = Date.now() + this.requestTimeoutMs;
+    let refused: { error: Error; until: number } | null = null;
     const request = (subtype: string) => new Promise<JsonObject>((resolve, reject) => {
       if (this.unavailable()) return reject(new Error("Viewer MCP launch failed: Claude closed during startup"));
       const requestId = crypto.randomUUID();
       const timer = setTimeout(() => {
         this.pendingControls.delete(requestId);
-        reject(new Error("Viewer MCP launch failed: Claude tool discovery timed out"));
+        reject(refused?.error ?? new Error("Viewer MCP launch failed: Claude tool discovery timed out"));
       }, Math.max(1, deadline - Date.now()));
       this.pendingControls.set(requestId, { resolve: value => resolve(value ?? {}), reject, timer, interruptTurnId: null });
       this.write({ type: "control_request", request_id: requestId, request: { subtype } });
@@ -1664,12 +1747,21 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         const status = await request("mcp_status");
         const viewer = Array.isArray(status.mcpServers)
           ? status.mcpServers.find(entry => stringField(entry, "name") === "viewer") : null;
-        if (stringField(viewer, "status") !== "pending") {
-          assertViewerMcpTools(status.mcpServers, structuredHostStamp());
-          return;
+        const viewerStatus = stringField(viewer, "status");
+        let until = deadline;
+        try {
+          if (viewerStatus !== "pending") {
+            assertViewerMcpTools(status.mcpServers, structuredHostStamp());
+            return;
+          }
+        } catch (error) {
+          // The CLI may still be retrying a failed server. Nothing else recovers.
+          if (viewerStatus !== "failed") throw error;
+          until = refused?.until ?? Math.min(deadline, Date.now() + this.viewerMcpRetryMs);
+          refused = { error: error as Error, until };
         }
-        const remaining = deadline - Date.now();
-        if (remaining <= 0) throw new Error("Claude Viewer tool discovery timed out while pending");
+        const remaining = until - Date.now();
+        if (remaining <= 0) throw refused?.error ?? new Error("Claude Viewer tool discovery timed out while pending");
         await new Promise<void>(resolve => setTimeout(resolve, Math.min(250, remaining)));
       }
     } catch (error) {
@@ -1932,6 +2024,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       if (existing && !sameNormalizedEntry(existing.entry, normalized)) throw new Error("Claude queue entry id belongs to a different payload");
       if (existing?.nativeResult) return { receipt: { outcome: existing.nativeResult.turnId === entry.id ? existing.disposition : "steered", turnId: existing.nativeResult.turnId } };
       if (existing?.nativeConsumed?.turnId) return { receipt: { outcome: existing.disposition, turnId: existing.nativeConsumed.turnId } };
+      if (existing?.nativeArrival) return { receipt: existing.nativeArrival };
       const pending = this.pendingDeliveries.get(entry.id);
       if (pending) return { pending };
       // Adoption of a possibly written input never grants another write.
@@ -2037,7 +2130,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       let reject!: PendingDelivery["reject"];
       const promise = new Promise<DeliveryReceipt>((yes, no) => { resolve = yes; reject = no; });
       void promise.catch(() => {});
-      const waiting: PendingDelivery = { promise, resolve, reject, timer: null };
+      const waiting: PendingDelivery = { promise, resolve, reject, timer: null,
+        ...(observedTurn ? { queued: { since: Date.now(), behind: observedTurn } } : {}) };
       this.pendingDeliveries.set(entry.id, waiting);
       this.turnQueue.push(entry.id);
       this.nativeOutstanding.set(entry.id, state);
@@ -2054,7 +2148,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       } catch (error) { this.nativeUncertain = this.nativePersistenceUncertain = true; waiting.reject(error as Error); throw error; }
       mark("claude-write-end");
       if (startsTurn) this.emit({ kind: "turn-started", turnId: entry.id, accountingAt: new Date().toISOString() });
-      this.armDeliveryConfirmation(entry.id, startsTurn ? undefined : NATIVE_QUEUED_CONFIRMATION_MS);
+      this.armDeliveryConfirmation(entry.id, startsTurn ? undefined : this.queuedConfirmationMs);
+      if (!startsTurn) this.scheduleArrivalCheck(this.arrivalCheckMs);
       this.notifyStateListeners();
       return { pending: waiting };
     }, true);
@@ -2127,7 +2222,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
             waiting.resolve({ outcome: state.disposition, turnId: evidence.turnId });
           }
           echo = state.entry.id;
-        }
+        } else this.scheduleArrivalCheck(ARRIVAL_AFTER_ECHO_MS);
       }
     }
     this.emit({ kind: "item", turnId: this.activeTurnId, item: sanitizedUserReplay(message, content),
@@ -2283,6 +2378,74 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         && (!this.nativeOutstanding.has(state.entry.id) || this.nativeObservationUncertain.has(state.entry.id)));
   }
 
+  private awaitedArrivals(): Array<[string, PendingDelivery]> {
+    return [...this.pendingDeliveries].filter(([, pending]) => pending.queued && !pending.queued.expired);
+  }
+
+  /** One timer serves every input that waits; an earlier due time wins. */
+  private scheduleArrivalCheck(delayMs: number): void {
+    if (this.dead || this.released || !this.awaitedArrivals().length) return;
+    if (this.arrivalChecking) { this.arrivalSoon ||= delayMs < this.arrivalCheckMs; return; }
+    const at = Date.now() + delayMs;
+    if (this.arrivalTimer) {
+      if (this.arrivalTimer.at <= at) return;
+      clearTimeout(this.arrivalTimer.handle);
+    }
+    const handle = setTimeout(() => { this.arrivalTimer = null; void this.checkArrivals(); }, delayMs);
+    handle.unref?.();
+    this.arrivalTimer = { handle, at };
+  }
+
+  /** Settles the receipts of inputs the transcript shows as read, long before
+   * the result that names them. It settles nothing else: turn ownership, the
+   * outstanding inputs and their slots still wait for that result. */
+  private async checkArrivals(): Promise<void> {
+    const awaited = this.awaitedArrivals();
+    if (!awaited.length) return;
+    this.arrivalChecking = true;
+    try {
+      const stat = await fs.promises.stat(this.eventTranscriptPath, { bigint: true });
+      const version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`;
+      if (version !== this.arrivalMark?.version) {
+        const uuids = new Set(awaited.flatMap(([id]) => this.deliveries.find(state => state.entry.id === id)?.native?.inputUuid ?? []));
+        const read = await readClaudeArrivals(this.eventTranscriptPath, uuids,
+          Math.min(...awaited.map(([, pending]) => pending.queued!.since)), this.arrivalMark?.end);
+        for (const arrival of read.arrivals) this.acceptArrival(arrival);
+        // An input written during this read was not looked for in it.
+        const known = new Set(awaited.map(([id]) => id));
+        if (this.awaitedArrivals().every(([id]) => known.has(id))) this.arrivalMark = { end: read.end, version };
+      }
+    } catch { /* Absent or changing history proves nothing yet; the next check reads it again. */ }
+    finally {
+      this.arrivalChecking = false;
+      const soon = this.arrivalSoon;
+      this.arrivalSoon = false;
+      this.scheduleArrivalCheck(soon ? ARRIVAL_AFTER_ECHO_MS : this.arrivalCheckMs);
+    }
+  }
+
+  private acceptArrival(arrival: ClaudeArrival): void {
+    const members = claudeArrivalMembers(this.deliveries, arrival, this.identity.sessionId);
+    if (!members) return;
+    for (const state of members) {
+      const id = state.entry.id;
+      const pending = this.pendingDeliveries.get(id);
+      if (!pending?.queued || pending.queued.expired) continue;
+      const running = this.activeTurnId !== id ? this.activeTurnId : null;
+      const turnId = arrival.midTurn ? running ?? pending.queued.behind ?? id : members[0]!.entry.id;
+      const receipt: DeliveryReceipt = { outcome: turnId === id ? state.disposition : "steered", turnId };
+      state.nativeArrival = receipt;
+      if (pending.timer) clearTimeout(pending.timer);
+      this.pendingDeliveries.delete(id);
+      pending.resolve(receipt);
+    }
+  }
+
+  private turnUnseen(turnId: string): boolean {
+    const opening = this.deliveries.find(state => state.entry.id === turnId);
+    return Boolean(opening?.native && !opening.delivered && !opening.nativeConsumed && !opening.nativeArrival);
+  }
+
   /* Legacy queued inputs start their echo budget with their own turn. Native
      inputs retain their write fence when this observation budget expires. */
   private armDeliveryConfirmation(id: string, timeoutMs = this.requestTimeoutMs): void {
@@ -2290,6 +2453,17 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     if (!pending || pending.timer) return;
     pending.timer = setTimeout(() => {
       if (this.pendingDeliveries.get(id) !== pending) return;
+      // The turn this input waits behind still runs, so the input can still be
+      // read: a passed timer alone settles nothing. Once that turn has ended
+      // one last window remains. A turn whose own input was never seen to
+      // arrive is not known to run and extends nothing.
+      if (pending.queued?.behind && !this.turnUnseen(pending.queued.behind)) {
+        if (pending.queued.behind !== this.activeTurnId) pending.queued.behind = null;
+        pending.timer = null;
+        this.armDeliveryConfirmation(id, timeoutMs);
+        return;
+      }
+      if (pending.queued) pending.queued.expired = true;
       // A missing replay echo says nothing about the incumbent turn's liveness.
       // Keep the original ledger entry and transport for late canonical evidence.
       // Retain the rejected promise too: another call with this id must not
@@ -2676,7 +2850,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       // The window is a contiguous suffix of the ledger: what discovery appends extends it.
       this.eventWindow.restore(events);
     } catch (error) {
-      return this.refuseLedger(error);
+      return this.refuseLedger(priorLedgerRefusal(this.identity.sessionId, this.eventStore.ledgerPath?.(this.identity.sessionId), error));
     }
     if (!this.eventStore.loadPinned) this.eventStore.invalidate?.(this.identity.sessionId);
     this.startup = { prior, writes: 0, pending: [], pendingBytes: 0, endedTurns: new Set(), resolvedAttentions: new Set(), ownTerminal: false };
@@ -3169,6 +3343,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
         if (main && assistant?.role === "assistant" && !userUuid && !this.manualCompaction && this.startup && !fromHold && this.mayReplayStoredWork()
           && this.beginHeldStream(messageId, line)) return;
         if (main) {
+          this.streamedMessageId = assistant?.role === "assistant" ? messageId : null;
           this.assistantCandidate = assistant?.role === "assistant" && !this.manualCompaction ? { id: messageId, userUuid } : null;
           if (this.activeTurnId) this.partialTurns.delete(this.activeTurnId);
         }
@@ -3190,7 +3365,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       if (event?.type === "content_block_delta" && text !== null) {
         if (this.activeTurnId) this.partialTurns.add(this.activeTurnId);
-        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text });
+        /* The text part this fragment belongs to: the message being streamed
+           and the content block's index in it. */
+        const partKey = main && this.streamedMessageId && Number.isSafeInteger(event.index) ? `${this.streamedMessageId}:${event.index as number}` : null;
+        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text, ...(partKey ? { partKey } : {}) });
       }
       if (main && event?.type === "message_stop") this.assistantCandidate = null;
       return;
@@ -3213,7 +3391,10 @@ export class ClaudeStreamBrokerHost implements EngineHost {
       }
       const text = claudeTextContent(assistant?.content);
       if (text && (!this.activeTurnId || !this.partialTurns.has(this.activeTurnId))) {
-        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text });
+        /* A record that arrives whole is one text part of its message. */
+        const messageId = this.mainAssistantEnvelope(message) ? stringField(assistant, "id") : null;
+        const recordId = stringField(message, "uuid");
+        this.emit({ kind: "delta", turnId: this.activeTurnId ?? "unknown", text, ...(messageId && recordId ? { partKey: `${messageId}:record:${recordId}` } : {}) });
       }
       this.emit({ kind: "item", turnId: this.activeTurnId, item: message, phase: "completed", accountingAt: new Date().toISOString() });
       return;
@@ -4149,6 +4330,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   }
 
   private rejectPending(error: Error): void {
+    if (this.arrivalTimer) clearTimeout(this.arrivalTimer.handle);
+    this.arrivalTimer = null;
     for (const pending of this.pendingDeliveries.values()) {
       if (pending.timer) clearTimeout(pending.timer);
       pending.reject(new Error(safeError(error)));

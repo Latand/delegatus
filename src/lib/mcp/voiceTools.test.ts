@@ -12,6 +12,7 @@ process.env.XDG_CONFIG_HOME = path.join(root, "config");
 const { POST } = await import("@/app/api/voice-tools/proposals/route");
 const { VoiceToolHub, setVoiceToolHubForTests } = await import("@/lib/voiceTools/hub");
 const { VoiceToolsStore } = await import("@/lib/voiceTools/store");
+const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
 setVoiceToolHubForTests(new VoiceToolHub(new VoiceToolsStore(path.join(root, "state"))));
 const { viewerMcpBindings, productionViewerControlDependencies, viewerMcpToolPolicy } = await import("./bindings");
 const { createViewerMcpServer, createMcpToolService, MemoryMcpReceiptStore } = await import("./server");
@@ -25,10 +26,11 @@ const listener = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
 } });
 process.env.LLV_VIEWER_CONTROL_URL = `http://127.0.0.1:${listener.port}`;
 internalServiceHeaders("mcp");
-afterAll(async () => { setVoiceToolHubForTests(undefined); await listener.stop(true); await fs.rm(root, { recursive: true, force: true }); });
+afterAll(async () => { setVoiceToolHubForTests(undefined); await listener.stop(true); closeAgentRegistryForTests(); await fs.rm(root, { recursive: true, force: true }); });
 const proposal = { name: "music", title: "Music", capability: "Search music", transport: { type: "http", url: "https://example.invalid/mcp" } };
 
 test("a delegated caller proposes through the real registration, binding and control transport; approval and removal are refused", async () => {
+  calls.length = 0;
   const dependencies = { attentionAuthority: () => ({ kind: "worker", conversationId: "conversation_worker", role: "builder" }),
     callerAttribution: () => ({ kind: "agent", conversationId: "conversation_worker", role: "builder" }), authorizedSeats: () => [] } as unknown as ViewerMcpDomainDependencies;
   const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(true), dependencies), new MemoryMcpReceiptStore(), viewerMcpToolPolicy(dependencies));
@@ -40,7 +42,7 @@ test("a delegated caller proposes through the real registration, binding and con
     const listed = await client.listTools(); expect(listed.tools.map(t => t.name)).toEqual(["voice_tools"]);
     const result = await client.callTool({ name: "voice_tools", arguments: { action: "propose", proposal, clientRequestId: "proposal-one" } });
     expect(result.isError).not.toBe(true);
-    expect(JSON.stringify(result)).toContain("pending");
+    expect(JSON.stringify(result)).toContain('"proposed":"music"');
     const before = await fs.readFile(path.join(root, "state/voice-tools.json"), "utf8");
     expect(JSON.parse(before).servers.music.proposedBy.conversationId).toBe("conversation_worker");
     expect(calls).toEqual(["/api/voice-tools/proposals"]);
@@ -55,6 +57,10 @@ test("a delegated caller proposes through the real registration, binding and con
     expect(await fs.readFile(path.join(root, "state/voice-tools.json"), "utf8")).toBe(before);
     const status = await client.callTool({ name: "voice_tools", arguments: { action: "status", clientRequestId: "read-one" } });
     expect(status.isError).not.toBe(true);
+    expect(JSON.stringify(status)).not.toContain("music");
+    const statusCalls = calls.length;
+    await client.callTool({ name: "voice_tools", arguments: { action: "status", clientRequestId: "read-one" } });
+    expect(calls).toHaveLength(statusCalls + 1);
     const secretAttempt = await client.callTool({ name: "voice_tools", arguments: { action: "propose", proposal: { ...proposal, secrets: { token: "synthetic-credential" } }, clientRequestId: "secret-refused" } });
     expect(secretAttempt.isError).toBe(true);
     expect(JSON.stringify(secretAttempt)).not.toContain("synthetic-credential");
@@ -95,6 +101,50 @@ test("a delegated caller proposes through the real registration, binding and con
       expect(stored.servers[valid.name].lastDryRun).toBeNull();
     }
   } finally { await client.close(); await server.close(); }
+});
+
+test("the shared MCP transport separates proposal keys and checks the caller again on reads", async () => {
+  const { runAsMcpHttpCaller } = await import("./callerContext");
+  const { agentRegistry } = await import("@/lib/agent/registry");
+  const { beginLegacySpawnFixture } = await import("@/lib/agent/registryTestFixtures");
+  const registry = agentRegistry();
+  const receipts = new MemoryMcpReceiptStore();
+  const worker = (sessionId: string) => {
+    const begun = beginLegacySpawnFixture(registry, { engine: "claude", cwd: root, role: "builder", origin: { kind: "operator" } });
+    if (begun.kind !== "created") throw new Error("worker reservation failed");
+    const settled = registry.settleSpawn(begun.receipt.launchId, { key: { engine: "claude", sessionId },
+      artifactPath: path.join(root, `${sessionId}.jsonl`), cwd: root, accountId: "fixture-account", status: "idle", host: null,
+      claimEpoch: 0, claimOwner: null, pendingAction: null });
+    if (settled.kind !== "settled") throw new Error("worker settlement failed");
+    const conversationId = settled.conversation.id;
+    const capability = registry.rotateSpawnCapabilityForReceipt(begun.receipt.launchId);
+    const dependencies = { attentionAuthority: () => ({ kind: "worker", conversationId, role: "builder" }),
+      authorizedSeats: () => [] } as unknown as ViewerMcpDomainDependencies;
+    const service = createMcpToolService(viewerMcpBindings(undefined, productionViewerControlDependencies(true), dependencies),
+      receipts, viewerMcpToolPolicy(dependencies));
+    return {
+      call: (action: string, name?: string) => runAsMcpHttpCaller({ capability }, () => service.callTool("voice_tools", {
+        action, clientRequestId: `shared-${action}`, ...(name ? { proposal: { ...proposal, name, private: true } } : {}),
+      })),
+      rotate: () => registry.rotateSpawnCapabilityForReceipt(begun.receipt.launchId),
+    };
+  };
+  const first = worker("first");
+  const second = worker("second");
+  expect(await first.call("propose", "first_tool")).toMatchObject({ ok: true, proposed: "first_tool", replayed: false });
+  expect(await second.call("propose", "second_tool")).toMatchObject({ ok: true, proposed: "second_tool", replayed: false });
+  expect(await first.call("propose", "first_tool")).toMatchObject({ ok: true, proposed: "first_tool", replayed: true });
+  for (const action of ["status", "list"]) {
+    const status = await first.call(action);
+    if (!status.ok) throw new Error(status.code);
+    expect(Object.keys(status.servers as object)).toEqual(["first_tool"]);
+  }
+  first.rotate();
+  for (const action of ["status", "list"]) {
+    const stale = await first.call(action);
+    expect(stale.ok).toBe(false);
+    expect(JSON.stringify(stale)).not.toContain("first_tool");
+  }
 });
 
 test("specialized agent roles retain the operator's any-agent proposal permission", () => {

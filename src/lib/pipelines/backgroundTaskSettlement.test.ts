@@ -353,8 +353,9 @@ test("a background task that never reports parks the lane at the deadline, namin
   expect(parked.state).toBe("needs_decision");
   expect(parked.stateDetail).toContain(`background task ${TASK_ID}`);
   expect(parked.stateDetail).toContain("exceeded 60 min");
-  expect(parked.stateDetail).toContain("waiting for the agent's stage_report");
-  expect(parked.stateDetail).toContain("the same live generation can still report and resume this attempt");
+  /* The report while the agent runs, the retry once its host is gone. */
+  expect(parked.stateDetail).toContain("call stage_report");
+  expect(parked.stateDetail).toContain("If its host has exited, use retry-stage");
   expect(attempt().error).toBe(parked.stateDetail!);
   /* The park stamps no completion, so the terminal-host reaper leaves the
      agent and its task alone. */
@@ -373,7 +374,11 @@ test("a background-bound park accepts its own agent's later report and settles t
   const before = loadPipelines();
   const unfinished = await reportStageCompletion({ verdict: "pass", summary: "Still waiting." }, agent, h.ports);
   expect(unfinished.code).toBe("STAGE_REPORT_BACKGROUND_TASK_RUNNING");
-  expect(loadPipelines()).toEqual(before);
+  // The refused report is kept aside; the lane, its park and its journal stay as they were.
+  expect(attempt().refusedReport).toMatchObject({ verdict: { status: "pass" }, summary: "Still waiting." });
+  const kept = loadPipelines();
+  delete kept[0]!.runs[0]!.attempts[0]!.refusedReport;
+  expect(kept).toEqual(before);
 
   append(records.notification(h.now() + 1_000, TASK_ID, "completed"));
   h.advance(2_000);
@@ -393,7 +398,7 @@ test("a background-bound park accepts its own agent's later report and settles t
   expect(loadPipelines()[0]!.delivery?.target.pr).toBe(1);
 });
 
-test.each(["skipped", "retried", "superseded", "closed", "other-park", "settled", "wrong-conversation", "new-generation", "stale-receipt"] as const)(
+test.each(["skipped", "retried", "superseded", "closed", "settled", "wrong-conversation"] as const)(
   "a background-bound report keeps %s fenced and records nothing", async (scenario) => {
     const h = harness();
     await runningStage(h);
@@ -404,13 +409,10 @@ test.each(["skipped", "retried", "superseded", "closed", "other-park", "settled"
     const pipeline = pipelines[0]!;
     const original = pipeline.runs[0]!.attempts[0]!;
     if (scenario === "skipped") original.state = "skipped";
-    if (scenario === "retried") pipeline.runs[0]!.attempts.push({ ...original, n: 2, state: "running", conversationId: "conversation_replacement" });
+    if (scenario === "retried") pipeline.runs[0]!.attempts.push({ ...original, n: 2, state: "running", conversationId: "conversation_replacement", accounting: undefined });
     if (scenario === "superseded") original.historical = true;
     if (scenario === "closed") { pipeline.state = "closed"; pipeline.cursor = null; pipeline.closedAt = h.ports.now(); }
-    if (scenario === "other-park") original.error = pipeline.stateDetail = "Another decision is required.";
     if (scenario === "settled") { original.verdict = { status: "fail" }; original.completedAt = h.ports.now(); }
-    if (scenario === "new-generation") h.ports.conversationGeneration = () => ({ engine: "claude", model: "opus", effort: "high", serviceTier: null, accountId: "default", sessionId: "session-2", agentPath: transcript });
-    if (scenario === "stale-receipt") h.ports.spawnReceipt = () => ({ state: "completed", launchId: "launch-1", conversationId: STAGE_CONVERSATION, sessionId: "session-1", transcript, paneId: null, accountId: "default", currentGeneration: false });
     savePipelines(pipelines);
     const before = loadPipelines();
     const commandCount = h.commands.length;
@@ -421,6 +423,31 @@ test.each(["skipped", "retried", "superseded", "closed", "other-park", "settled"
     expect(loadPipelines()).toEqual(before);
     expect(h.commands).toHaveLength(commandCount);
     expect(h.requests).toEqual([]);
+    expect(h.stops).toEqual([]);
+  },
+);
+
+test.each(["another park's wording", "a moved session", "a host the launch did not start"] as const)(
+  "a background-bound park still takes its own agent's report after %s", async (change) => {
+    const h = harness();
+    await runningStage(h);
+    await backgroundPark(h);
+    append(records.notification(h.now() + 1_000, TASK_ID, "completed"));
+    h.advance(2_000);
+    if (change === "another park's wording") {
+      const pipelines = loadPipelines();
+      pipelines[0]!.stateDetail = pipelines[0]!.runs[0]!.attempts[0]!.error = "The stage stopped without an answer.";
+      savePipelines(pipelines);
+    } else if (change === "a moved session") {
+      const generation = h.ports.conversationGeneration!;
+      h.ports.conversationGeneration = id => ({ ...generation(id)!, sessionId: "session-2" });
+    } else {
+      h.ports.spawnReceipt = () => ({ state: "completed", launchId: "launch-1", conversationId: STAGE_CONVERSATION, sessionId: "session-1",
+        "transcript": transcript, paneId: null, accountId: "default", currentGeneration: false });
+    }
+    const accepted = await reportStageCompletion({ verdict: "pass", summary: "Finished." }, agent, h.ports);
+    expect(accepted.report?.verdict.status).toBe("pass");
+    expect(attempt()).toMatchObject({ state: "running", error: null, sessionId: change === "a moved session" ? "session-2" : "session-1" });
     expect(h.stops).toEqual([]);
   },
 );
@@ -708,6 +735,7 @@ test("stage_report refuses a verdict while a background task runs, records nothi
   h.advance(2_000);
   const accepted = await reportStageCompletion({ verdict: "pass", summary: "capture passed" }, agent, h.ports);
   expect(accepted.code).toBeUndefined();
+  expect(attempt().refusedReport).toBeUndefined();
   expect(accepted.report?.verdict).toMatchObject({ status: "pass" });
 
   append(records.endTurn(h.now() + 1_000, "Done: the capture passed."));

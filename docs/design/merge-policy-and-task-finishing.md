@@ -435,7 +435,10 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    still pending or failed. A required failure is caught by the green rule.
    `BLOCKED` after the checks have settled green means protection wants
    something the runner cannot give (an approving review, a signed commit),
-   and blocks with GitHub's reason.
+   and blocks with GitHub's reason. A failed PR read retries under the
+   existing backoff. A linked delivery always goes through PR readiness,
+   including when an older release saved a Git fallback. An interrupted Git
+   push can still be reconciled by reading the base.
 2. **Head fence.** Each lane merges its reviewed head, with local declared
    output commits admitted by their existing proof. A completed refresh lane
    owns its newly reviewed merge head and starts its own check clock. Reads use
@@ -470,13 +473,19 @@ queued → checking ─┬─ head in chain, CLEAN/HAS_HOOKS/UNSTABLE, required 
    The branch is kept, because worktree cleanup owns lane branches.
 5. **One at a time per repository.** Each merge moves main and puts every other
    PR behind it, so the runner keeps a FIFO per repository (ordered by
-   completion time). A blocked lane leaves the queue. While a refresh lane is
+   completion time). A blocked lane or a lane waiting for another PR's base
+   update yields its merge turn to the next selected peer. A batch hold keeps
+   the update reservation and other PRs keep rotating. While a refresh lane is
    outstanding, bounded readiness reads rotate by the persisted last-read time,
    with expired check holds first. Clean, green PRs may merge while refreshes
    run. Refresh capacity applies only to the refresh attempt's preparation and
    execution, until its verdict; settlement, publication, a park, a seat retry
    or publish, review and any later stages release it. Each sweep still makes
    at most one merge per repository, and a PR keeps its own check-settle clock.
+   A live merger holds its members against updates, refreshes and merges.
+   Before the batch saves its selection, the queue recognizes `#N`,
+   `N@reviewedSha` and GitHub pull URLs in the pinned task and specification,
+   stage prompt, relayed input and current generation's launch brief.
 6. **Merged elsewhere**: when the forge sweep or a read sees the PR `MERGED`,
    whoever merged it, the record becomes `merged` with `by: "outside"`.
    For a closed PR the watcher first reads the merger's retained run record.
@@ -590,12 +599,12 @@ A marked pipeline finishes its tasks when:
 
 | Merge setting | Lane has a PR | Finishes when |
 |---|---|---|
-| off | any | the lane is `completed` (the PR stays open) |
+| off | no | the lane is `completed` |
 | on | no, exact base/head equality proves no commits | the lane is `completed` |
 | on | no, executed stages are read-only or a later output settlement proves writers left the accepted head at the base | the lane is `completed`, including controller-committed declared outputs |
 | on | no, its terminal passed attempt published a prototype decision form at the final head | the lane is `completed` |
 | on | no, commits remain or the base is unproved | waits for its PR to be opened or attached and merged |
-| on | yes | the lane is `completed` **and** `merge.state` is `merged` (by the runner or anyone) |
+| either | yes | the lane is `completed` and the merge record or forge cache confirms the PR merged |
 
 A completed reviewed implementation lane with changes and no uniquely linked PR records a
 blocked merge with `prNumber: null` and the reason to open or attach its PR.
@@ -604,7 +613,9 @@ no PR returns to the block without calling GitHub; after a PR is attached,
 the retry resolves its number and uses the usual reviewed-head and green-check
 gates. Missing or symbolic legacy bases cannot prove that a lane is unchanged.
 An existing merge record retains its PR identity when the usual lookup loses
-it, so the task still waits for that PR to merge.
+it, so the task still waits for that PR to merge. When several PRs are linked,
+each needs landing evidence. A merge record covers only the PR it names.
+A delivery PR number keeps the task pending while its repository is unresolved.
 Lanes proved to need no PR skip queue admission, and the watcher removes their
 older missing-PR stops. A prototype form must belong to this lane's latest
 terminal passed attempt; a form from another lane or an earlier attempt does
@@ -655,10 +666,9 @@ on, which is still open while they do.
 
 The mandate (`prompt.ts`) gains one paragraph: "Set `finishesTask: true` when
 this lane's PR delivers the whole task. For a task split into slices, mark only
-the lane of the last slice, or mark none and move the task yourself. With the
-merge setting on, a marked lane's task moves to Done when its PR merges;
-with it off, when the lane completes. Either way it waits for every other
-started lane on the task to end." Nothing is backfilled for pipelines already
+the lane of the last slice, or mark none and move the task yourself. Done waits
+for lane completion, any linked PR to merge even with automatic merging off,
+and every other started lane on the task to end." Nothing is backfilled for pipelines already
 in flight.
 
 ## 6. Part 4: board and phone

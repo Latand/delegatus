@@ -6,7 +6,7 @@ import { Window } from "happy-dom";
 import { createRoot, type Root } from "react-dom/client";
 
 import type { FileEntry } from "@/lib/types";
-import { setLocale } from "@/lib/i18n";
+import { setLocale, translate } from "@/lib/i18n";
 import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 import { composerSubmissionSaving } from "@/lib/composerSubmissionPayloads";
 import type { NativeQueueDependencies } from "@/hooks/useNativeQueue";
@@ -22,7 +22,6 @@ import { CONTEXT_AUTO_STORAGE_KEY } from "./composerContextMode";
 import { resetRetainedQueueAdmissionsForTests } from "./retainedQueueAdmissions";
 import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
 import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
-import { accessoryReserve, mobileComposerCeiling, mobileComposerUnitMax } from "@/lib/composerScroll";
 
 /**
  * The composer's injection action, driven through the real component (#1560).
@@ -335,19 +334,9 @@ function press(textarea: HTMLTextAreaElement, key: string, modifiers: { altKey?:
 const menuAction = (host: HTMLElement, label: string) =>
   [...host.ownerDocument.querySelectorAll("button")].find((button) => button.textContent?.includes(label));
 
-/** The send menu opens on the send control's context menu, which is how the
-    composer has always exposed its secondary submissions. */
+/** The other ways to send stand in «⋯» of the field's row of tools. */
 async function openSendMenu(host: HTMLElement): Promise<void> {
-  for (const node of host.querySelectorAll("span")) {
-    const propsKey = Object.keys(node).find((candidate) => candidate.startsWith("__reactProps$"));
-    const props = propsKey
-      ? (node as unknown as Record<string, { onContextMenu?: (event: unknown) => void }>)[propsKey]
-      : null;
-    if (typeof props?.onContextMenu !== "function") continue;
-    await settle(() => props.onContextMenu!({ preventDefault() {}, stopPropagation() {} }));
-    return;
-  }
-  throw new Error("the send control exposed no context menu");
+  await settle(() => host.querySelector<HTMLButtonElement>("[data-composer-more-actions]")!.click());
 }
 
 
@@ -562,17 +551,18 @@ test.each([
   } finally { root.unmount(); }
 });
 
-test("every send-menu action stays reachable: the menu scrolls instead of overflowing", async () => {
+test("every way to send stays reachable: the menu scrolls instead of overflowing", async () => {
   turn = "running";
   const { host, root } = await mount();
   await type(host, "four actions now");
   await openSendMenu(host);
 
-  const menu = host.ownerDocument.querySelector('[data-testid="composer-send-menu"]') as HTMLElement;
+  const menu = host.ownerDocument.querySelector('[data-testid="composer-more-actions-menu"]') as HTMLElement;
   expect(menu).toBeTruthy();
   const items = [...menu.querySelectorAll('[role="menuitem"]')];
-  /* Queue, inject, steer and quick-ack: the most a Codex conversation offers. */
-  expect(items.length).toBe(4);
+  /* Queue, inject, steer and quick-ack, the most a Codex conversation offers, after the agent's own actions. */
+  const labels = items.map((item) => item.textContent ?? "");
+  for (const key of ["queue.queueMessage", "inject.action", "queue.steerMessage", "composer.quickAckLabel"] as const) expect(labels.some((label) => label.includes(translate("en", key)))).toBe(true);
   /* Bounded and scrollable, so the head of the list cannot be pushed past the
      top of a short viewport with no way to reach it. */
   expect(menu.style.maxHeight).toContain("100dvh");

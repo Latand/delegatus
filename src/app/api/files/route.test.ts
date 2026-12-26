@@ -1,7 +1,7 @@
 import { readAttentionDismissals } from "@/lib/attention/dismissals";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -44,7 +44,11 @@ import { deepFreeze } from "@/lib/deepFreeze";
 import { createFilesProjectionQueue, type FilesProjectionQueue } from "./projectionQueue";
 import { BoardEncoder } from "@/lib/boardEncoding";
 import { SUMMARY_BOOTSTRAP_FILE, writeSummaryBootstrap } from "@/lib/scanner/summaryBootstrap";
+import { createWorkspaceFilesResponder } from "@/lib/team/workspaceFilesResponse";
 import { stopFixtureProcess } from "@/lib/testing/fixtureProcess";
+import { captureProcessIdentity } from "@/lib/processIdentity";
+import { emptyAgentStateMetrics } from "@/lib/agentState/model";
+import { emptyRepositoryEntry, updateForgeCache } from "@/lib/forge/cache";
 import { setFilesResponseDependenciesForTests } from "./dependencies";
 
 let scans = 0;
@@ -116,7 +120,11 @@ beforeEach(() => {
   setFileCatalogMembershipProbeForTests(async () => null);
   setFilesResponseDependenciesForTests({
     loadFlows: () => flowsStore() as never,
-    loadPipelinesForProjection: () => pipelinesStore() as never,
+    loadPipelinesForProjection: onSource => {
+      const rows = pipelinesStore() as Pipeline[];
+      if (onSource) for (const row of rows) onSource(row);
+      return rows;
+    },
     loadArchivedPipelinesForOwnership: (ids) => archivedOwnershipStore(ids),
     filterPipelinesForFileScan: (pipelines: readonly Pipeline[]) => pipelineVisibility([...pipelines]) as Pipeline[],
     /* Frozen as production hands it out: the shared task list. A files read
@@ -204,7 +212,7 @@ const { buildResourceSnapshot, lastResourceTargetRefs, noteSessionTargets, readR
 // The HTTP adapter supplies Next after(); these direct handler tests own its
 // completion scheduler. Compiled HTTP and browser replays exercise the adapter.
 const { GET, prepareBoardSummary, operatorBoardRepresentation, setFilesProjectionCoalescingForTests,
-  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS } = await import("./operatorProjection");
+  FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS, FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS, FILES_PROJECTION_UNREAD_STATE_COLLECTIONS } = await import("./operatorProjection");
 const { FILES_BUILT_HEADER, parseFilesBuilt } = await import("@/lib/filesBuilt");
 const { buildFilesResponse, consolidateProjectCatalogByRepository } = await import("./response");
 const { GET: attentionGET } = await import("@/app/api/attention/route");
@@ -898,6 +906,135 @@ describe("registry-only advances coalesce under a rebuild floor", () => {
     expect((await read()).sequence).toBe(first.sequence + 1);
   });
 
+  /* An agent's state journal and metrics are most registry writes, and no part
+     of the body comes from them: with a view open each one used to buy a
+     rebuild of a board that had not changed. */
+  describe("a write the body reads nothing from, with the board view visible", () => {
+    beforeEach(() => { visible = true; });
+    const PAST_THE_FLOOR = FILES_PROJECTION_REGISTRY_FLOOR_VISIBLE_MS + 500;
+    let wrote = 0;
+    const agentStateChurn = () => agentRegistry().agentStateWrite(rows => {
+      rows.agentStateMetrics.current = { ...emptyAgentStateMetrics(), revision: ++wrote, at: Date.now() };
+    });
+    const seedStore = (collection: string) => initializeStateCollections(path.join(stateDir, "state.sqlite"), [{ collection,
+      migrationId: `${collection}-test`, schemaVersion: 1, key: (row: { id: string }) => row.id, loadRecords: () => [{ id: "one" }] }]);
+    const rebuilds = async (sequence: number) => {
+      expect((await read()).status).not.toBe("coalesced");
+      await settled();
+      const rebuilt = await warm();
+      expect(rebuilt.sequence).toBeGreaterThan(sequence);
+      return rebuilt.sequence;
+    };
+    /** A hosted agent whose turn is open: this process is its host. */
+    const workingAgent = (event: Record<string, unknown> = { type: "tool_use", id: "t1", name: "Bash" }) => {
+      const sessionId = randomUUID();
+      const transcript = path.join(registryRoot, `${sessionId}.jsonl`);
+      fs.writeFileSync(transcript, `${JSON.stringify({ type: "assistant", timestamp: new Date().toISOString(), message: { content: [event] } })}\n`);
+      const begun = beginLegacySpawnFixture(agentRegistry(), { engine: "claude", cwd: registryRoot, transport: "structured", accountId: null });
+      if (begun.kind !== "created") throw new Error("spawn fixture was unavailable");
+      const host = { pid: process.pid, startIdentity: captureProcessIdentity(process.pid).startIdentity };
+      agentRegistry().settleSpawn(begun.receipt.launchId, {
+        key: { engine: "claude", sessionId }, artifactPath: transcript, cwd: registryRoot, accountId: null, status: "live", host: null,
+        structuredHost: { kind: "claude-broker", endpoint: `stdio:${host.pid}`, process: host, eventCursor: 0, protocolVersion: "test",
+          writerClaimEpoch: 1, activeTurnRef: null, pendingAttention: [], activeFlags: [] },
+        claimEpoch: 1, claimOwner: null, pendingAction: null,
+      });
+      scannedFiles = [{ ...file(transcript), root: "claude-projects", engine: "claude", fmt: "claude", pid: host.pid, proc: "running" }];
+      return transcript;
+    };
+
+    test("costs no build until the idle floor, and one build then", async () => {
+      workingAgent();
+      // The database itself exists on any installation that has run.
+      seedStore("held-since-before");
+      const first = await warm();
+      const start = clock;
+      for (let write = 1; write <= 5; write++) {
+        agentStateChurn();
+        seedStore(FILES_PROJECTION_UNREAD_STATE_COLLECTIONS[write]!);
+        clock = start + write * PAST_THE_FLOOR;
+        expect(await read()).toEqual({ ...first, status: "coalesced" });
+      }
+      clock = start + FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+      await rebuilds(first.sequence);
+    });
+
+    test("changes nothing in the body but the registry's own counters", async () => {
+      const bodyOf = async () => {
+        await settled();
+        await warm();
+        const { systemHealth, ...body } = await (await GET(new Request("http://127.0.0.1/api/files"))).json() as { systemHealth: { registry: object } };
+        return { body, health: { ...systemHealth, registry: Object.keys(systemHealth.registry) } };
+      };
+      workingAgent();
+      const before = await bodyOf();
+      agentRegistry().agentStateWrite(rows => {
+        const subject = "a".repeat(48), evidence = { source: "host-memory", ref: "seq:1", observedAt: Date.now(), subjectRevision: "1" };
+        const unread = { determined: false, why: "planted", evidence };
+        rows.agentStates[subject] = { version: 1, subject, revision: 1, verdict: { state: "stuck" }, facts: { subject, engine: "claude", revision: "1",
+          process: unread, owner: unread, turn: unread, attention: unread, transcript: unread, obligations: unread, activity: unread } } as never;
+        rows.agentStateJournal.planted = { version: 1, id: "planted", subject, at: Date.now(), from: null, to: "stuck", reason: "planted", evidence: [evidence] } as never;
+        rows.agentStateMetrics.current = { ...emptyAgentStateMetrics(), revision: 9_999, at: Date.now() };
+      });
+      clock += FILES_PROJECTION_REGISTRY_FLOOR_IDLE_MS;
+      expect(await bodyOf()).toEqual(before);
+    });
+
+    test("the stores named as unread are not asked for by a build", async () => {
+      workingAgent();
+      for (const collection of FILES_PROJECTION_UNREAD_STATE_COLLECTIONS) seedStore(collection);
+      const asked = new Set<string>();
+      const { query } = Database.prototype;
+      const spy = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+        const statement = query.call(this, sql);
+        // The signature itself names them, as what it leaves out.
+        if (/NOT IN/.test(sql)) return statement;
+        return new Proxy(statement, { get: (target, key) => {
+          const value = Reflect.get(target, key, target) as unknown;
+          return typeof value !== "function" ? value : (...bound: unknown[]) => {
+            for (const item of bound.flat()) if (typeof item === "string") asked.add(item);
+            return value.apply(target, bound) as unknown;
+          };
+        } });
+      } as typeof query);
+      try { await warm(); } finally { spy.mockRestore(); }
+      expect([...asked]).toEqual(expect.arrayContaining(["flows", "forge_links", "session_titles"]));
+      expect(FILES_PROJECTION_UNREAD_STATE_COLLECTIONS.filter(collection => asked.has(collection))).toEqual([]);
+    });
+
+    test.each([
+      ["an entry", () => heartbeat()],
+      ["a store nobody named here", () => seedStore("a-store-added-later")],
+      ["an operator setting", () => { fs.writeFileSync(path.join(stateDir, "operator-settings.json"), "{}"); }],
+      ["a pull request link", () => { updateForgeCache(data => { data.repositories["example/repo"] = emptyRepositoryEntry(); }); }],
+    ] as const)("%s that changed with it is built past the visible floor", async (_name, change) => {
+      const first = await warm();
+      change();
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+
+    test("a transcript that grew with no scan yet is built past the visible floor", async () => {
+      const transcript = workingAgent();
+      const first = await warm();
+      fs.appendFileSync(transcript, `${JSON.stringify({ type: "user", timestamp: new Date().toISOString(), message: { content: [{ type: "tool_result", tool_use_id: "t1" }] } })}\n`);
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+
+    test("a verdict that also follows the clock keeps the visible floor", async () => {
+      const transcript = workingAgent();
+      // Nothing written since the host's own launch: the verdict weighs its CPU and its age.
+      fs.writeFileSync(transcript, `${JSON.stringify({ type: "assistant", timestamp: "2020-01-01T00:00:00.000Z", message: { content: [{ type: "tool_use", id: "t1", name: "Bash" }] } })}\n`);
+      const first = await warm();
+      agentStateChurn();
+      clock += PAST_THE_FLOOR;
+      await rebuilds(first.sequence);
+    });
+  });
+
   test("without a coalescing clock every registry write rebuilds, as before", async () => {
     setFilesProjectionCoalescingForTests(null);
     const first = await warm();
@@ -1393,7 +1530,9 @@ test("production-sized SQLite registry answers cold and warm files probes beside
   /* Reported, never asserted: how fast a shared runner reads 18 000 rows says
      nothing about the route (#1761). */
   console.log(JSON.stringify({ probe: "production-sqlite-files", coldMs: Math.round(coldDuration), warmMs: Math.round(warmDuration) }));
-});
+  /* Seeding 18 000 rows and the writer child pass Bun's 5 s default on a
+     loaded runner, so the time is bounded like the file's other heavy cases. */
+}, 60_000);
 
 test("concurrent cold files reads share one scan and one projection", async () => {
   const registry = agentRegistry();
@@ -1773,8 +1912,9 @@ test("a fresh resource snapshot fences a pre-kill refresh before reading hosts",
     return payload;
   });
 
-  expect(filesFresh).toBeTrue();
+  // The system memory sample completes asynchronously before readFiles.
   for (let attempt = 0; attempt < 20 && scans < 2; attempt += 1) await Promise.resolve();
+  expect(filesFresh).toBeTrue();
   expect(scans).toBe(2);
   const payload = await payloadPromise;
   expect(resourceSettled).toBeTrue();
@@ -3987,7 +4127,7 @@ test("full and summary files representations never share ETags or cached bodies"
   expect((await fullAgain.json()).readProjection).toBeUndefined();
 });
 
-test("summary clears only attempt scaffolds while full reads retain frozen provenance", async () => {
+test("summary clears scaffolds and attempt bodies while full reads retain frozen provenance", async () => {
   const role = { roleId: "builder" as const, engine: "codex" as const, model: "model", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions" };
   const lane = buildPipeline({ id: "summary-history", task: "Task", project: "project", repoDir: "/fixture",
     srcPath: null, srcConversationId: null, now: "2026-11-03T00:00:00Z",
@@ -4008,7 +4148,12 @@ test("summary clears only attempt scaffolds while full reads retain frozen prove
     });
     const summary = await GET(request());
     const data = await summary.json();
-    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages);
+    /* The board summary (docs/design/board-cold-load-summary.md): stage
+       scaffolds have no browser reader, and an editable lane keeps its prompt. */
+    expect(data.pipelines[0].stages).toEqual(full.pipelines[0].stages.map((stage: { effectiveRole: object }) => ({ ...stage, effectiveRole: { ...stage.effectiveRole, promptScaffold: null } })));
+    const { pipelineRevision } = await import("@/lib/pipelines/store");
+    expect(data.pipelines[0].boardRevision).toBe(pipelineRevision(original));
+    expect(data.pipelines[0].omitted).toEqual({ texts: true });
     expect(data.pipelines[0].runs[0].attempts[0]).toEqual({
       ...full.pipelines[0].runs[0].attempts[0], input: null, output: null,
       effectiveRole: { ...full.pipelines[0].runs[0].attempts[0].effectiveRole, promptScaffold: null },
@@ -4176,7 +4321,11 @@ test("board v2 route keeps the client's certified ETag across warm cache hits an
     for (const patch of JSON.parse(delta).deltas) applied = applyBoardDelta(applied, patch);
     expect(applied.files.find((entry: FileEntry) => entry.path === "/sessions/retained-123.jsonl").mtime).toBe(9_999);
     expect(applied).toEqual(await (await GET(request())).json());
-    expect(fs.readdirSync(path.join(stateDir, "files-response-results"))).toEqual([]);
+    const { handoverDirectory } = await import("@/lib/scanner/filesResponseHandover");
+    const results = path.join(stateDir, "files-response-results");
+    for (const directory of [results, handoverDirectory(results)]) {
+      if (directory && fs.existsSync(directory)) expect(fs.readdirSync(directory)).toEqual([]);
+    }
   } finally {
     now.mockRestore();
     if (previousSetting === undefined) delete process.env[setting];
@@ -4336,17 +4485,49 @@ test.each([1, 4, 8])("board v2 shares a changed poll across %s tabs with exact f
   expect(await reset.json()).toEqual(expected);
 });
 
-/* Next drops a route response's own `content-encoding` and encodes the answer
-   itself (its compression layer, which skips a response that already names an
-   encoding). A route that gzips its body is therefore encoded twice behind one
-   label, and the browser reads gzip bytes where it expects JSON. Every board
-   answer leaves the route unencoded, whatever the caller accepts. */
-test("board bodies leave the route unencoded for a caller that accepts gzip", async () => {
+/* Next drops a route response's own `content-encoding`, so a route that only
+   gzips its body is encoded twice behind one label. The route marks its answer
+   instead, and the Node response names the encoding (gzipResponse.ts). */
+test("a board body reaches the Node response as the gzip its build made, and stays plain where nothing names the encoding", async () => {
+  const { ServerResponse } = await import("node:http");
+  const { gunzipSync } = await import("node:zlib");
   scannedFiles = retainedHistory(500);
-  const plain = await (await GET(new Request("http://127.0.0.1/api/files?view=summary"))).text();
-  const response = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "accept-encoding": "gzip, deflate, br" } }));
-  expect(response.headers.get("content-encoding")).toBeNull();
-  expect(await response.text()).toBe(plain);
+  const url = "http://127.0.0.1/api/files?view=summary";
+  const accepting = () => GET(new Request(url, { headers: { "accept-encoding": "gzip, deflate, br" } }));
+  const send = async (response: Response) => {
+    const node = new ServerResponse({ method: "GET", headers: {} } as never);
+    response.headers.forEach((value, name) => { node.setHeader(name, value); });
+    return { encoding: node.getHeader("content-encoding"), vary: String(node.getHeader("vary")), etag: node.getHeader("etag"), bytes: Buffer.from(await response.arrayBuffer()) };
+  };
+  const first = await GET(new Request(url));
+  const plain = await first.text();
+  const unnamed = await accepting();
+  expect(unnamed.headers.get("content-encoding")).toBeNull();
+  expect(await unnamed.text()).toBe(plain);
+
+  const [one, two] = [await send(await accepting()), await send(await accepting())];
+  expect(one.encoding).toBe("gzip");
+  expect(one.vary).toContain("accept-encoding");
+  expect(one.etag).toBe(first.headers.get("etag")!);
+  expect(gunzipSync(one.bytes).toString()).toBe(plain);
+  expect(two.bytes.equals(one.bytes)).toBe(true);
+  for (const accept of ["br", "gzip;q=0"]) {
+    const refused = await send(await GET(new Request(url, { headers: { "accept-encoding": accept } })));
+    expect(refused.encoding).toBeUndefined();
+    expect(refused.bytes.toString()).toBe(plain);
+  }
+  const unchanged = await GET(new Request(url, { headers: { "accept-encoding": "gzip", "if-none-match": first.headers.get("etag")! } }));
+  expect(unchanged.status).toBe(304);
+  expect(await unchanged.text()).toBe("");
+
+  // A changed board is never sent under the bytes of the one before it.
+  scannedFiles = retainedHistory(500, 3);
+  await currentFileScan({ fresh: true });
+  let changed = await send(await accepting());
+  // A read may answer the held board while its successor builds.
+  for (let attempt = 0; attempt < 200 && changed.etag === one.etag; attempt++) { await Bun.sleep(20); changed = await send(await accepting()); }
+  expect(changed.etag).not.toBe(one.etag);
+  expect(gunzipSync(changed.bytes).toString()).toContain("9999");
 });
 
 test("#1994: deltas are negotiated only within the exact summary scope that certified the base", async () => {
@@ -4354,7 +4535,7 @@ test("#1994: deltas are negotiated only within the exact summary scope that cert
   scannedFiles = retainedHistory(200);
   const global = await GET(new Request("http://127.0.0.1/api/files?view=summary"));
   const globalEtag = global.headers.get("etag")!;
-  expect(global.headers.get("vary")).toBe("accept-encoding, x-llv-files-delta, x-llv-board-protocol");
+  expect(global.headers.get("vary")).toBe("accept-encoding, cookie, authorization, sec-fetch-site, x-llv-files-delta, x-llv-board-protocol");
   const full = await GET(new Request("http://127.0.0.1/api/files"));
   const fullEtag = full.headers.get("etag")!;
   scannedFiles = retainedHistory(200, 9);
@@ -4865,6 +5046,38 @@ test("a persisted v2 summary bootstraps exact bytes before the current board ref
   expect((await refined.json()).boardProtocol).toBe(2);
 });
 
+test("a board read does not wait for a slow directory walk, and the next one sees what it found", async () => {
+  const url = "http://127.0.0.1/api/files?view=summary";
+  setFileCatalogMembershipProbeForTests(async () => "before");
+  await (await GET(new Request(url), () => undefined)).text();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const settled = await GET(new Request(url), () => undefined);
+    await settled.body?.cancel();
+    if (settled.headers.get("x-llv-files-generation") === settled.headers.get("x-llv-files-target-generation")
+      && settled.headers.get("x-llv-files-projection-cache") === "hit") break;
+    await Bun.sleep(20);
+  }
+  let finish!: (membership: string) => void;
+  let walks = 0;
+  setFileCatalogMembershipProbeForTests(() => { walks++; return new Promise(resolve => { finish = resolve; }); });
+  const generation = async () => {
+    const response = await GET(new Request(url), () => undefined);
+    expect(response.status).toBe(200);
+    expect((await response.json()).readProjection).toBe("board-summary");
+    return [Number(response.headers.get("x-llv-files-generation")), Number(response.headers.get("x-llv-files-target-generation"))];
+  };
+  const [served, target] = await generation();
+  expect(target).toBe(served);
+  // Readers share the walk that is still running.
+  await generation();
+  expect(walks).toBe(1);
+  finish("after");
+  await Bun.sleep(0);
+  setFileCatalogMembershipProbeForTests(async () => "after");
+  const [, next] = await generation();
+  expect(next).toBeGreaterThan(served!);
+});
+
 test("a large saved summary yields to queued work while its body is consumed", async () => {
   const saved = JSON.parse(await seedSummaryBootstrap());
   const body = JSON.stringify({ ...saved, padding: "x".repeat(4 * 1024 * 1024) });
@@ -4954,6 +5167,131 @@ for (const headers of bootstrapRequiredHeaders) {
 }
 
 
+
+describe("a browser's first board read after the server's own readers built the plain board", () => {
+  const boardRequest = (headers: Record<string, string> = {}) => new Request("http://127.0.0.1/api/files?view=summary", {
+    headers: { "x-llv-board-protocol": "2", ...headers },
+  });
+  const inflight = () => (globalThis as typeof globalThis & { __llvFilesProjectionInflight: Map<string, Promise<unknown>> }).__llvFilesProjectionInflight;
+  const plainScope = JSON.stringify([null, "summary"]);
+
+  test("it is answered with that board, marked stale, and its own board follows", async () => {
+    scannedFiles = [file("/sessions/current.jsonl")];
+    await seedSummaryBootstrap();
+    const plain = await operatorBoardRepresentation();
+    const work: Array<() => Promise<void>> = [];
+    const first = await GET(boardRequest(), callback => { work.push(callback); });
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("stale");
+    // The plain body has no board marker, so a header claiming one would be refused by the browser.
+    expect(first.headers.get("x-llv-board-protocol")).toBeNull();
+    expect(parseFilesBuilt(first.headers.get(FILES_BUILT_HEADER))).toBeDefined();
+    expect(await first.json()).toEqual(plain as never);
+    expect(work).toHaveLength(1);
+    await work[0]!();
+    const own = await GET(boardRequest({ "if-none-match": first.headers.get("etag")!, "x-llv-files-delta": "1" }));
+    expect(own.headers.get("x-llv-board-protocol")).toBe("2");
+    expect(own.headers.get("x-llv-files-projection-cache")).toBe("hit");
+    expect(own.headers.get("x-llv-files-delta-base")).toBeNull();
+    expect((await own.json()).boardProtocol).toBe(2);
+  });
+
+  test("without a saved copy it joins the running build", async () => {
+    let release!: () => void;
+    scanGates = [new Promise<void>(resolve => { release = resolve; })];
+    const preparing = operatorBoardRepresentation();
+    const reading = GET(boardRequest(), () => undefined);
+    release();
+    const plain = await preparing;
+    const first = await reading;
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("stale");
+    expect(await first.json()).toEqual(plain as never);
+  });
+
+  test("a read ahead of the startup build keeps its place", async () => {
+    let release!: () => void;
+    scanGates = [new Promise<void>(resolve => { release = resolve; })];
+    const before = scans;
+    const sequence = (globalThis as { __llvFilesProjectionSequence?: number }).__llvFilesProjectionSequence ?? 0;
+    const reading = GET(boardRequest(), () => undefined);
+    // The read must be the first one waiting for the scan.
+    while (scans === before) await Bun.sleep(1);
+    const preparing = prepareBoardSummary(true);
+    release();
+    const first = await reading;
+    await preparing;
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect(parseFilesBuilt(first.headers.get(FILES_BUILT_HEADER))!.sequence).toBe(sequence + 1);
+  });
+
+  test("a failed build of the plain board leaves the ordinary read", async () => {
+    const failed = Promise.reject(new Error("fixture build failed"));
+    failed.catch(() => undefined);
+    inflight().set(plainScope, failed);
+    const first = await GET(boardRequest());
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect((await first.json()).boardProtocol).toBe(2);
+  });
+
+  test.each([
+    ["an agent", "?view=summary", { [VIEWER_SPAWN_CAPABILITY_HEADER]: "fixture-agent" }],
+    ["a pinned read", "?view=summary&path=/fixture/pinned.jsonl", {}],
+    ["a required revision", "?view=summary", { "x-llv-files-revision": "1" }],
+    ["a completion read", "?view=summary", { "x-llv-files-generation": "1" }],
+  ] as [string, string, Record<string, string>][])("%s never gets it", async (_name, query, headers) => {
+    await operatorBoardRepresentation();
+    const response = await GET(new Request(`http://127.0.0.1/api/files${query}`, { headers: { "x-llv-board-protocol": "2", ...headers } }));
+    expect(response.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect((await response.json()).boardProtocol).toBe(2);
+  });
+
+  test("a full disk is reported by an ordinary read", async () => {
+    await operatorBoardRepresentation();
+    noteStateDiskFull("fixture write failure");
+    const response = await GET(boardRequest());
+    expect((await response.json()).systemHealth.storage.writes.state).toBe("disk-full");
+  });
+});
+
+test.each(["missing", "damaged", "foreign"])("a %s saved copy falls back to the current board", async (kind) => {
+  scannedFiles = [file("/sessions/saved.jsonl")];
+  await seedSummaryBootstrap();
+  const copy = path.join(stateDir, "board-summary-bootstrap.bin");
+  const bytes = fs.readFileSync(copy);
+  if (kind === "missing") fs.rmSync(copy);
+  if (kind === "damaged") { bytes[bytes.readUInt32BE(0) + 20]! ^= 1; fs.writeFileSync(copy, bytes); }
+  if (kind === "foreign") fs.writeFileSync(copy, Buffer.from(bytes.toString("latin1").replace("operator-global-summary", "another-server-summary!"), "latin1"));
+  scannedFiles = [file("/sessions/current.jsonl")];
+  fs.rmSync(path.join(stateDir, "files-scan-snapshot.json"), { force: true });
+  const warn = spyOn(console, "warn").mockImplementation(() => undefined);
+  try {
+    const response = await GET(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "x-llv-board-protocol": "2" } }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get("x-llv-files-projection-cache")).toBe("miss");
+    expect((await response.json()).files.map((entry: FileEntry) => entry.path)).toEqual(["/sessions/current.jsonl"]);
+  } finally { warn.mockRestore(); }
+});
+
+test("a member's first read of the saved copy carries only their own project", async () => {
+  scannedFiles = [{ ...file("/sessions/own.jsonl"), project: "dir-own" }, { ...file("/sessions/foreign.jsonl"), project: "dir-foreign" }];
+  const saved = await seedSummaryBootstrap();
+  expect(saved).toContain("dir-foreign");
+  const own = (project: string | null | undefined) => project === "dir-own";
+  const scope = { memberId: "member", owner: false, manager: false, projectFilter: { allowed: ["dir-own"] }, workspaces: [],
+    role: () => "member", canAct: own, canReadFile: own, access: (project: string | null | undefined) => own(project) ? "member" : "none" } as unknown as Parameters<ReturnType<typeof createWorkspaceFilesResponder>>[1];
+  const sources: string[] = [];
+  const respond = createWorkspaceFilesResponder(async (request, after) => {
+    const response = await GET(request, after);
+    sources.push(response.headers.get("x-llv-files-projection-cache")!);
+    return response;
+  }, () => scope);
+  const response = await respond(new Request("http://127.0.0.1/api/files?view=summary", { headers: { "x-llv-board-protocol": "2" } }), scope, () => undefined);
+  const text = await response.text();
+  expect(text).toContain("/sessions/own.jsonl");
+  expect(text).not.toContain("foreign");
+  expect(sources).toEqual(["bootstrap"]);
+});
 
 async function refinedBootstrapSummary(): Promise<Response> {
   // The ordinary scan protocol can answer generation zero while the shared

@@ -15,7 +15,7 @@ import { learnedRulesForLaunchProfile } from "@/lib/memory/roleLaunch";
 import { spyOn } from "bun:test";
 import { deadlineChild, deadlineReport, heldCloudAcknowledgement, superviseCloudDeadline } from "./fixtures/cloudDeadline";
 
-import { taskId, stage, lane, attempt, fixture, step, submitted } from "./engine.cloud.fixture";
+import { taskId, stage, lane, attempt, fixture, provisionBeforeDispatch, step, submitted } from "./engine.cloud.fixture";
 
 for (const expired of [false, true]) for (const size of [4_000, 70_000]) {
   const name = `the Cloud runtime enforces the remaining stage deadline: expired=${expired} size=${size}`;
@@ -23,7 +23,7 @@ for (const expired of [false, true]) for (const size of [4_000, 70_000]) {
     const budgetMs = expired ? 12_123 : 90_123;
     if (!deadlineChild(name)) return superviseCloudDeadline(import.meta.path, name, expired, budgetMs);
     const { h } = await fixture({ accountId: "fixture", stages: [{ ...stage, role: { roleId: "builder" }, access: "read-write" }] });
-    await step(h);
+    const record = await provisionBeforeDispatch(h);
     const backend = stubCloudBackend({ repository: "sample/project", ref: "main" });
     const { roleMemoryCollection } = await import("@/lib/memory/roleStore");
     const { memoryDeliveries } = await import("@/lib/memory/deliveryLedger");
@@ -52,7 +52,6 @@ for (const expired of [false, true]) for (const size of [4_000, 70_000]) {
       return handle;
     }) as typeof setTimeout);
     try {
-      const record = lane();
       record.spec = "Acceptance 界🙂\n".repeat(4000);
       record.inputContext = { taskDetails: rule + "\n" + "Accepted detail 界🙂. ".repeat(size), handoffDigest: "Keep the accepted API stable." };
       record.delivery!.target.remote = "https://github.com/sample/project.git";

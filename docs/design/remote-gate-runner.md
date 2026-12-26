@@ -782,7 +782,11 @@ so a local run carries no extra process. Everything else is the client's job,
    caller that ends the command at a deadline of its own is found in the
    process ancestry (`scripts/gate-runner/callers.ts`): an owned runner, whose
    allowance is in its launch record or `LLV_OWNED_RUN_TIMEOUT_MS`, and a GNU
-   `timeout` command. The scan then gets at most half of what the tightest of
+   `timeout` command. The service deletes its launch record before starting
+   the command, whose initial environment retains the allowance. Each owned
+   runner appends a private wait ledger to its direct child's environment.
+   The client credits overlapping waits there once per supervisor. A GNU
+   `timeout` still measures wall time. The scan gets at most half of what the tightest of
    them has left, at least 10 s, so that deadline does not land inside the
    scan and a fallback here keeps the other half. On 2026-12-16, 14 of 37
    offers stayed here because such a deadline (a pre-commit's 900 s owned run,
@@ -1827,7 +1831,12 @@ unchanged, and so does the privacy-publication gate.
    scanned tree. They are never hard links: the three steps prepare their
    copies from one checkout at the same time, a new link moves the ctime of
    the shared inode, and dg-run refuses a file whose ctime moved while it
-   hashed it ("source changed during snapshot"). For eslint and touched tests the copy also carries
+   hashed it ("source changed during snapshot"). For the compiler and eslint
+   the copy also leaves out recorded evidence, prose and media, which neither
+   opens (286 MB becomes 178 MB on 2026-12-22); a test may read any tracked
+   file, so every other step gets them all. The copy is removed when the step
+   ends or is stopped, and the next step removes the copy of one that was
+   killed. For eslint and touched tests the copy also carries
    `.delegatus-gate/base.patch`, a binary diff from the base tree (less the
    same paths) to that tree. The base is public main content; a step gets it
    only when its command names the base. Before sending,
@@ -1869,14 +1878,21 @@ unchanged, and so does the privacy-publication gate.
    (slot and cache wait) and `--timeout` (execution), so dg-run's three-hour
    queue default never applies. The queue budget comes from the runner's own
    account of the step's slot class, read with `dg-run -p NAME status` just
-   before the launch: one typical job length (8 minutes regular, 3 light) for
+   before the launch: one typical job length (24 minutes regular, 8 light) for
    every wave of jobs ahead (the queued requests divided by the slots, plus
-   one when the class is full), plus one job length of headroom, at least 10
-   and at most 45 minutes, and 20 when the status names no load. Lane
+   one when the class is full), plus one job length of headroom. The minimum
+   is 10 minutes with a free slot and 24 minutes when queued. The maximum is
+   90 minutes. An unknown load gets 20 minutes. Lane
    publications and hand pushes get the same budget from the same rule, so a
    request keeps its place in the runner's first-come queue: on 2026-12-18 a
    fixed budget of about 400 seconds gave that place up on four of four
-   merge-batch pushes while the regular slots stayed full.
+   merge-batch pushes while the regular slots stayed full. On 2026-12-23 a
+   light estimate of 3 minutes gave two steps 1440 seconds behind 39 light
+   jobs; after 1354 seconds they stood at places 21 and 22, near 8 minutes a
+   job over six slots, and lost their places.
+   The same day a regular estimate of 8 minutes gave two steps 2400 seconds;
+   the queue moved about 10 places in that time over six slots, near 24
+   minutes a job, and both lost their places at 1 and 2.
    While the job waits for a slot the wrapper records the wait in every CPU
    wait ledger its caller named (`LLV_CPU_WAIT_ROOTS`), exactly as a CPU
    admission wait is recorded. The step's timer, the hook, its slot
@@ -1886,7 +1902,17 @@ unchanged, and so does the privacy-publication gate.
    timeout is all that is left of the deadline at launch less a finish
    margin of up to 15 seconds, and the wrapper stops dg-run at that deadline
    moved by the credited wait. A later step's deadline includes the waits
-   already credited earlier in the plan. Without a ledger the wait cannot be
+   already credited earlier in the plan. Its privacy scan uses that same
+   deadline. Any new wait for privacy admission also moves the first launch.
+   Shared scans wait up to 30 minutes for the privacy slot. Each follower
+   credits the overlap between its own wait and the owner's measured slot
+   wait. The scan itself consumes each caller's own scan allowance.
+
+   The local queue timer starts at the slot request. Only elapsed queue time
+   confirmed by progress or admission records counts toward wait credit.
+   Setup and silence spend execution time. Cancellation and expiry drain
+   the client and its detached transport under the step cleanup bound.
+   Without a ledger the wait cannot be
    credited, so the queue comes out of the deadline and leaves the step's
    execution reserve (types 8 minutes, touched tests and Linux tests 6,
    eslint 2, Linux backend and audit retry tests 1, at most half). Without a
@@ -1897,6 +1923,9 @@ unchanged, and so does the privacy-publication gate.
    the runner's last queue position.
 5. **The verdict.** The exit status is the command's own, taken from dg-run's
    result record and only after the remote side said the command started.
+   The result must match the initial job, project and snapshot, and the
+   client's exit must agree. Each hook attempt requires a fresh matching
+   success report before it can record a reusable pass.
    The hook prints `pre-push: <step>: test machine receipt: dg-run job <id>,
    queued <n>s, exit <n>, status <line>`. The queued seconds come from the
    receipt's `queue_seconds`.

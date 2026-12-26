@@ -17,13 +17,13 @@ if (phase === "legacy") {
   for (const state of Object.values(ledger.actionVerifications[request.request_id]) as { sent?: true }[]) delete state.sent;
   fs.writeFileSync(file, JSON.stringify(ledger));
 }
-const loop = createToolLoop({ api_base: `${origin}/v1`, credential: "x".repeat(43) } as PairedRelay, request, {
+const loop = createToolLoop({ id: "paired-clone-fixture", api_base: `${origin}/v1`, credential: "x".repeat(43) } as PairedRelay, request, {
   signal: new AbortController().signal,
   ack: async () => true,
   beforeSend: () => { if (phase === "before_send_crash") process.exit(0); },
   lose: () => { throw new Error("unexpected lease loss"); },
   verificationBudget: (id, until, consume) => reserveRelayActionVerificationAsync(request.request_id, request.lease_id, id, until, consume),
 }, { sleep: async () => { if (phase === "crash") process.exit(0); } });
-await loop.runCalls([{ tool: genericTool ?? "request_trigger_rule_update", arguments: JSON.stringify({ name: "Sample" }), cursor: null }], 1);
+await loop.runCalls([{ tool: genericTool ?? "request_trigger_rule_update", arguments: process.argv[6] ?? JSON.stringify({ name: "Sample" }), cursor: null }], 1);
 await settleRelayRequestClaimAsync(request.request_id, request.lease_id, process.pid, procBackend.processIdentity(process.pid)!, "release", null, Date.now() + 5000);
 console.log(JSON.stringify(loop.results));

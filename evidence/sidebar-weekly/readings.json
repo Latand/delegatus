@@ -5,51 +5,39 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main week 77%",
-        "value": "week 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5h left 36% · Week left 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work week 41%",
-        "value": "week 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Week left 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night no weekly data",
         "value": "no weekly data",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5h left 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal week 78%",
-        "value": "week 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Week left 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review week 23%",
-        "value": "week 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Week left 23%",
         "overflow": false
       }
-    ],
-    "allWindows": {
-      "line": "week 77%",
-      "windows": [
-        "5h left 36% reset in 3h · 14:44",
-        "Week left 77% reset in 3d · Oct 15 11:04"
-      ]
-    }
+    ]
   },
   {
     "shot": "sidebar-1440-light-en",
@@ -57,51 +45,39 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main week 77%",
-        "value": "week 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5h left 36% · Week left 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work week 41%",
-        "value": "week 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Week left 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night no weekly data",
         "value": "no weekly data",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5h left 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal week 78%",
-        "value": "week 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Week left 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review week 23%",
-        "value": "week 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Week left 23%",
         "overflow": false
       }
-    ],
-    "allWindows": {
-      "line": "week 77%",
-      "windows": [
-        "5h left 36% reset in 3h · 14:44",
-        "Week left 77% reset in 3d · Oct 15 11:04"
-      ]
-    }
+    ]
   },
   {
     "shot": "sidebar-1000-dark-en",
@@ -109,51 +85,39 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main week 77%",
-        "value": "week 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5h left 36% · Week left 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work week 41%",
-        "value": "week 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Week left 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night no weekly data",
         "value": "no weekly data",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5h left 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal week 78%",
-        "value": "week 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Week left 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review week 23%",
-        "value": "week 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Week left 23%",
         "overflow": false
       }
-    ],
-    "allWindows": {
-      "line": "week 77%",
-      "windows": [
-        "5h left 36% reset in 3h · 14:45",
-        "Week left 77% reset in 3d · Oct 15 11:05"
-      ]
-    }
+    ]
   },
   {
     "shot": "sidebar-1000-light-en",
@@ -161,79 +125,37 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main week 77%",
-        "value": "week 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5h left 36% · Week left 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work week 41%",
-        "value": "week 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Week left 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night no weekly data",
         "value": "no weekly data",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5h left 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal week 78%",
-        "value": "week 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Week left 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review week 23%",
-        "value": "week 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Week left 23%",
         "overflow": false
-      }
-    ],
-    "allWindows": {
-      "line": "week 77%",
-      "windows": [
-        "5h left 36% reset in 3h · 14:45",
-        "Week left 77% reset in 3d · Oct 15 11:05"
-      ]
-    }
-  },
-  {
-    "shot": "accounts-390-en",
-    "cards": [
-      {
-        "id": "default",
-        "corner": null,
-        "inside": null
-      },
-      {
-        "id": "work",
-        "corner": "41% left Week",
-        "inside": true
-      },
-      {
-        "id": "night",
-        "corner": "no weekly data",
-        "inside": true
-      },
-      {
-        "id": "default",
-        "corner": null,
-        "inside": null
-      },
-      {
-        "id": "review",
-        "corner": "23% left Week",
-        "inside": true
       }
     ]
   },
@@ -243,51 +165,39 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main тиждень 77%",
-        "value": "тиждень 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5 год лишилось 36% · Тиждень лишилось 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work тиждень 41%",
-        "value": "тиждень 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Тиждень лишилось 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night немає тижневих даних",
         "value": "немає тижневих даних",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5 год лишилось 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal тиждень 78%",
-        "value": "тиждень 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Тиждень лишилось 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review тиждень 23%",
-        "value": "тиждень 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Тиждень лишилось 23%",
         "overflow": false
       }
-    ],
-    "allWindows": {
-      "line": "тиждень 77%",
-      "windows": [
-        "5 год лишилось 36% скид через 3 год · 14:45",
-        "Тиждень лишилось 77% скид через 3 д · 15 жовт. 11:05"
-      ]
-    }
+    ]
   },
   {
     "shot": "sidebar-1440-light-uk",
@@ -295,51 +205,39 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main тиждень 77%",
-        "value": "тиждень 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5 год лишилось 36% · Тиждень лишилось 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work тиждень 41%",
-        "value": "тиждень 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Тиждень лишилось 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night немає тижневих даних",
         "value": "немає тижневих даних",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5 год лишилось 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal тиждень 78%",
-        "value": "тиждень 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Тиждень лишилось 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review тиждень 23%",
-        "value": "тиждень 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Тиждень лишилось 23%",
         "overflow": false
       }
-    ],
-    "allWindows": {
-      "line": "тиждень 77%",
-      "windows": [
-        "5 год лишилось 36% скид через 3 год · 14:45",
-        "Тиждень лишилось 77% скид через 3 д · 15 жовт. 11:05"
-      ]
-    }
+    ]
   },
   {
     "shot": "sidebar-1000-dark-uk",
@@ -347,51 +245,39 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main тиждень 77%",
-        "value": "тиждень 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5 год лишилось 36% · Тиждень лишилось 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work тиждень 41%",
-        "value": "тиждень 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Тиждень лишилось 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night немає тижневих даних",
         "value": "немає тижневих даних",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5 год лишилось 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal тиждень 78%",
-        "value": "тиждень 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Тиждень лишилось 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review тиждень 23%",
-        "value": "тиждень 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Тиждень лишилось 23%",
         "overflow": false
       }
-    ],
-    "allWindows": {
-      "line": "тиждень 77%",
-      "windows": [
-        "5 год лишилось 36% скид через 3 год · 14:45",
-        "Тиждень лишилось 77% скид через 3 д · 15 жовт. 11:05"
-      ]
-    }
+    ]
   },
   {
     "shot": "sidebar-1000-light-uk",
@@ -399,79 +285,37 @@
       {
         "engine": "claude",
         "id": "default",
-        "text": "Main тиждень 77%",
-        "value": "тиждень 77%",
-        "bar": "77",
+        "value": "77%",
+        "windows": "Claude · Main · Max · 5 год лишилось 36% · Тиждень лишилось 77%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "work",
-        "text": "Work тиждень 41%",
-        "value": "тиждень 41%",
-        "bar": "41",
+        "value": "41%",
+        "windows": "Claude · Work · Max · Тиждень лишилось 41%",
         "overflow": false
       },
       {
         "engine": "claude",
         "id": "night",
-        "text": "Night немає тижневих даних",
         "value": "немає тижневих даних",
-        "bar": null,
+        "windows": "Claude · Night · Pro · 5 год лишилось 70%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "default",
-        "text": "Personal тиждень 78%",
-        "value": "тиждень 78%",
-        "bar": "78",
+        "value": "78%",
+        "windows": "Codex · Personal · Pro · Тиждень лишилось 78%",
         "overflow": false
       },
       {
         "engine": "codex",
         "id": "review",
-        "text": "Review тиждень 23%",
-        "value": "тиждень 23%",
-        "bar": "23",
+        "value": "23%",
+        "windows": "Codex · Review · Plus · Тиждень лишилось 23%",
         "overflow": false
-      }
-    ],
-    "allWindows": {
-      "line": "тиждень 77%",
-      "windows": [
-        "5 год лишилось 36% скид через 3 год · 14:45",
-        "Тиждень лишилось 77% скид через 3 д · 15 жовт. 11:05"
-      ]
-    }
-  },
-  {
-    "shot": "accounts-390-uk",
-    "cards": [
-      {
-        "id": "default",
-        "corner": null,
-        "inside": null
-      },
-      {
-        "id": "work",
-        "corner": "41% лишилось Тиждень",
-        "inside": true
-      },
-      {
-        "id": "night",
-        "corner": "немає тижневих даних",
-        "inside": true
-      },
-      {
-        "id": "default",
-        "corner": null,
-        "inside": null
-      },
-      {
-        "id": "review",
-        "corner": "23% лишилось Тиждень",
-        "inside": true
       }
     ]
   }

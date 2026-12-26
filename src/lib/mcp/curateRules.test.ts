@@ -1,6 +1,7 @@
 import { ownFixtureChild, reapFixtureChildren } from "./ownedFixtureChildren";
 import { awaitFixtureFile } from "./fixtureBarrier";
-import { ROLE_MEMORY_BOUND } from "@/lib/memory/roleTypes";
+import { ROLE_MEMORY_BOUNDS } from "@/lib/memory/roleTypes";
+import { scopeBound } from "@/lib/memory/roleScopes";
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { afterEach, beforeEach, expect, test, spyOn, setSystemTime } from "bun:test";
 import fs from "node:fs";
@@ -19,6 +20,7 @@ import { productionDomainDependencies, viewerMcpBindings, viewerMcpToolPolicy } 
 import { createMcpToolService, MemoryMcpReceiptStore, McpToolTimingAggregate, requestDigest, TOOL_INPUT_SCHEMAS } from "./server";
 import type { ViewerMcpDomainDependencies } from "./bindings";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.roleHere;
 
 let root: string, previous: string | undefined;
 beforeEach(() => { previous = process.env.LLV_STATE_DIR; root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-curate-mcp-")); process.env.LLV_STATE_DIR = root; });
@@ -55,6 +57,9 @@ test("real MCP binding checks the live pass before dispatch and receipt replay",
   expect(resolutions).toBe(1);
   expect(read.ok).toBe(true); expect(read).toHaveProperty("revision", 1);
   const args = { clientRequestId: "apply-fixture", action: "apply", scopes: [{ scope, revision: 1, order: [id] }] };
+  const expired = await service.callTool("curate_rules", { ...args, clientRequestId: "expired-apply" }, { deadlineAt: 0 });
+  expect(expired.ok).toBe(false);
+  expect(readPass(pass.id)!.counts.calls).toBe(0);
   expect((await call(args)).ok).toBe(true);
   expect((await call(args)).ok).toBe(true);
   expect(readPass(pass.id)!.counts.calls).toBe(1);
@@ -111,6 +116,13 @@ test("curate_rules rewrites a working script-naming rule, refuses a file stateme
   expect(await call({ clientRequestId: "script-working-rewrite", action: "apply", scopes: [{ scope, revision: 1, order: [id] }],
     rewrite: [{ id, rule: rewritten, note: "Keep the executable procedure as a working rule." }] })).toMatchObject({ ok: true, counts: { rewritten: 1 } });
   expect(await read()).toMatchObject({ ok: true, revision: 2, rules: [{ id, rule: rewritten }] });
+
+  const layered = (requestId: string, layer: unknown) => call({ clientRequestId: requestId, action: "apply", scopes: [{ scope, revision: 2, order: [id] }], layer: [layer] });
+  // A project scope holds no principles, and no parent exists yet.
+  expect(await layered("layer-principle", { id, layer: "principle" })).toMatchObject({ ok: false, details: { code: "CURATE_LAYER" } });
+  expect(await layered("layer-parent", { id, layer: "practice", parent: "r_ffffffffffffffff" })).toMatchObject({ ok: false, details: { code: "CURATE_LAYER" } });
+  expect(await layered("layer-specific", { id, layer: "specific" })).toMatchObject({ ok: true });
+  expect(await read()).toMatchObject({ ok: true, revision: 3, holdsPrinciples: false, principles: [], rules: [{ id, rule: rewritten, layer: "specific" }] });
 });
 
 test("MCP schema keeps read and apply fields separate and requires widening notes at apply", () => {
@@ -122,6 +134,8 @@ test("MCP schema keeps read and apply fields separate and requires widening note
   const scopes = [{ scope: "role:fixture:builder", revision: 1, order: [] }];
   expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, move: [{ id: "rule-one", to: "role:*:builder" }] }).success).toBe(false);
   expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, move: [{ id: "rule-one", to: "role:*:builder", note: "Builders in every project use this." }] }).success).toBe(true);
+  expect(schema.safeParse({ clientRequestId: "fixture", action: "read", layer: [{ id: "rule-one", layer: "practice" }] }).success).toBe(false);
+  expect(schema.safeParse({ clientRequestId: "fixture", action: "apply", scopes, layer: [{ id: "rule-one", layer: "rule" }] }).success).toBe(false);
 });
 
 test("the real import binding refreshes known values through the worker and operator Undo is durable and replayable", async () => {
@@ -220,7 +234,7 @@ test.each(["read", "apply"] as const)("scheduled custody keeps SDK HTTP %s past 
     } finally { chooseSource("unchosen"); }
     f.setNow(CUSTODY_NOW + 60 * 60_000);
     expect(await call(args)).toMatchObject({ ok: false, details: { code: "CURATE_CALLER" } });
-    expect(readPass(pass.id)).toMatchObject({ state: "failed", failure: "timed-out", counts: { calls: 1, changed: 1 } });
+    expect(readPass(pass.id)).toMatchObject({ state: "partial", failure: null, counts: { calls: 1, changed: 1 } });
   } finally {
     await client?.close(); listener?.stop(true);
     setMcpHttpDependenciesForTests(null); clock.mockRestore(); f.registry.close();
@@ -230,7 +244,7 @@ test.each(["read", "apply"] as const)("scheduled custody keeps SDK HTTP %s past 
 
 /** All new cases use the exported HTTP route, SDK schema, production policy
  * and bindings with a registry-minted capability and the real custody guard. */
-async function committedSdkFixture(store = new MemoryMcpReceiptStore()) {
+async function committedSdkFixture(store = new MemoryMcpReceiptStore(), seed?: (scope: string, id: string, project: string) => void) {
   const { scheduledCustodyFixture, CUSTODY_PROJECT, CUSTODY_NOW } = await import("@/lib/memory/curation/custody.fixture");
   const admission = await import("@/lib/monitor/seatTickAdmissionSources");
   const { Client } = await import("@modelcontextprotocol/sdk/client/index.js");
@@ -247,6 +261,7 @@ async function committedSdkFixture(store = new MemoryMcpReceiptStore()) {
     tx.put({ kind: "rule", id, scope, rule: "Inspect the current scope before committing stored guidance.", why: "A previous change used an obsolete scope revision.", state: "active", hints: [], source: { project: CUSTODY_PROJECT, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" }, createdAt: stamp, changedAt: stamp });
     tx.put({ kind: "scope", scope, revision: 1, active: [id], history: [] });
   });
+  seed?.(scope, id, CUSTODY_PROJECT);
   const clock = spyOn(admission, "defaultSeatTickAdmissionSources").mockImplementation(() => f.sources);
   const { pass, capability } = await f.start();
   const service = createMcpToolService(viewerMcpBindings(), store, viewerMcpToolPolicy());
@@ -270,6 +285,140 @@ async function committedSdkFixture(store = new MemoryMcpReceiptStore()) {
     await client.close(); listener.stop(true); setMcpHttpDependenciesForTests(null); clock.mockRestore(); f.registry.close();
   } };
 }
+
+test("SDK curator can retain and layer all 513 active rules in one role-wide scope", async () => {
+  const scope = "role:*:builder";
+  const order = Array.from({ length: 513 }, (_, i) => `r_${i.toString(16).padStart(16, "0")}`);
+  const f = await committedSdkFixture(undefined, (_, seedId) => {
+    roleMemoryCollection()!.boundedPatch(600, tx => {
+      const seed = tx.get(`r:${seedId}`);
+      if (seed?.kind !== "rule") throw Error("missing fixture rule");
+      order.forEach((id, i) => tx.put({ ...seed, id, scope, rule: `Check the ledger for record ${String(i).padStart(3, "0")}.` }));
+      tx.put({ kind: "scope", scope, revision: 1, active: order.slice().reverse(), history: [] });
+    });
+  });
+  try {
+    const layer = [{ id: order[0], layer: "principle" }];
+    const scopes = [{ scope, revision: 1, order }];
+    const args = { action: "apply", clientRequestId: "full-role-order", scopes, layer };
+    const schema = TOOL_INPUT_SCHEMAS.curate_rules;
+    expect(schema.safeParse({ ...args, layer: order.map(id => ({ id, layer: "practice" })) }).success).toBe(true);
+    expect(schema.safeParse({ ...args, scopes: [{ scope, revision: 1, order: order.concat(order, order) }] }).success).toBe(false);
+    expect(schema.safeParse({ ...args, layer: Array(2000).fill(layer[0]) }).success).toBe(false);
+    expect(await f.call({ ...args, clientRequestId: "incomplete-role-order", scopes: [{ scope, revision: 1, order: order.slice(1) }] }))
+      .toMatchObject({ ok: false, details: { code: "CURATE_PARTITION" } });
+    expect(await f.call(args)).toMatchObject({ ok: true, counts: { changed: 1, archived: 0 } });
+    expect(readPass(f.pass.id)!.counts.changed).toBe(1);
+    expect(roleMemoryCollection()!.get(`s:${scope}`)).toMatchObject({ revision: 2, active: order.slice().reverse() });
+    expect(roleMemoryCollection()!.get(`r:${order[0]}`)).toMatchObject({ layer: "principle" });
+  } finally { await f.close(); }
+});
+
+test("SDK curator reads a live-sized backlog of budget archives at a deliberate pace and commits the scope", async () => {
+  const { CUSTODY_NOW } = await import("@/lib/memory/curation/custody.fixture");
+  const { readAttribution } = await import("@/lib/readAttribution");
+  const viewSource = await import("@/lib/memory/roleViewSource");
+  const at = new Date(CUSTODY_NOW).toISOString();
+  const archiveIds = Array.from({ length: 1_261 }, (_, i) => `r_archive-${String(i).padStart(4, "0")}`);
+  const extraActive = Array.from({ length: 67 }, (_, i) => `r_active-${String(i).padStart(2, "0")}`);
+  const baseRule = {
+    kind: "rule" as const, rule: "Read the current scope before applying the recorded change. ".repeat(5).trim(),
+    why: "The scope revision records the evidence used to authorize the change.", hints: [], createdAt: at, changedAt: at,
+  };
+  const f = await committedSdkFixture(undefined, (scope, id, project) => {
+    roleMemoryCollection()!.boundedPatch(1_400, tx => {
+      const source = { project, pipelineId: "fixture", stageId: "build", attempt: 1, roleId: "builder", fixRound: false, conversationId: "conversation_fixture" as const };
+      for (const id of extraActive) tx.put({ ...baseRule, id, scope, source, state: "active" });
+      for (const id of archiveIds) tx.put({ ...baseRule, id, scope, source, state: "archived", reason: "budget" });
+      tx.put({ kind: "scope", scope, revision: 1, active: [id, ...extraActive], history: [] });
+    });
+  });
+  const usageReads = spyOn(viewSource, "ruleUsageCounts");
+  try {
+    const started = performance.now();
+    const inventory = await f.call({ action: "read", clientRequestId: "large-inventory" });
+    const listed = (inventory.scopes as Array<{ scope: string; chars: number; revision: number }>).find(row => row.scope === f.scope)!;
+    expect(listed).toMatchObject({ revision: 1, active: 68, left: archiveIds.length, bound: ROLE_MEMORY_BOUND });
+    expect(listed.chars).toBeGreaterThan(ROLE_MEMORY_BOUND);
+    expect(inventory.budgetSweep).toContainEqual({ scope: f.scope, candidates: 64 });
+
+    const read = (clientRequestId: string, cursor?: string) =>
+      f.call({ action: "read", scope: f.scope, clientRequestId, ...(cursor ? { cursor } : {}) });
+    let page = await read("large-first-page"), pages = 0, reviewPages = 0;
+    const firstCursor = page.cursor as string;
+    const active: string[] = [], archived: string[] = [], candidates: string[] = [];
+    const authorityBytes = () => readAttribution.snapshot(30_000).operations.find(row => row.name === "memory.curation-authority")?.decodedJsonBytes ?? 0;
+    const before = authorityBytes();
+    let now = CUSTODY_NOW + 6 * 60_000;
+    for (;;) {
+      expect(page).toMatchObject({ ok: true, pass: f.pass.id, scope: f.scope, revision: listed.revision });
+      expect(page.cursorReset).toBeUndefined();
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(24_000);
+      for (const rule of page.rules as Array<{ id: string; kind: string; reason?: string; sweepCandidate?: boolean }>) {
+        if (rule.sweepCandidate) candidates.push(rule.id);
+        if (rule.kind === "active") active.push(rule.id);
+        else {
+          expect(rule).toMatchObject({ kind: "left", reason: "budget" });
+          archived.push(rule.id);
+        }
+      }
+      if (page.reviewComplete && !reviewPages) {
+        expect(candidates).toEqual(archiveIds.slice(0, 64));
+        reviewPages = pages + 1;
+      }
+      if (!page.cursor) break;
+      if (++pages > 200) throw Error("scope pagination did not end");
+      f.f.setNow(now);
+      setSystemTime(new Date(now));
+      now += 10_000;
+      page = await read(`large-page-${pages}`, page.cursor as string);
+    }
+    expect(active).toEqual([...extraActive].reverse().concat(f.id));
+    expect(archived).toEqual(archiveIds);
+    expect(candidates).toEqual(archiveIds.slice(0, 64));
+    const elapsed = performance.now() - started;
+    console.info(`Curator inventory and ${pages + 1} pages in ${Math.round(elapsed)} ms, review complete after ${reviewPages} pages`);
+    expect(elapsed).toBeLessThan(30_000);
+    expect(reviewPages).toBeGreaterThan(0);
+    expect(reviewPages).toBeLessThan(pages);
+    expect(usageReads).toHaveBeenCalledTimes(1);
+    expect(authorityBytes() - before).toBeLessThan(128 * 1024);
+
+    roleMemoryCollection()!.boundedPatch(2, tx => tx.put({
+      kind: "request", pipelineId: "usage-fixture", stageId: "build", attempt: 1, project: f.pass.project, roleId: "builder",
+      conversationId: "conversation_fixture", at, ruleIds: [], none: "No new rule.", applied: [active[0]!],
+    }));
+    const refreshed = await read("refreshed-usage");
+    expect((refreshed.rules as unknown[])[0]).toMatchObject({ id: active[0], applied: 1 });
+    expect(await read("same-order-after-usage", firstCursor)).toMatchObject({ ok: true, revision: 1 });
+
+    // Foreign comparisons can move the offset independently of the local revision.
+    const foreign = roleScope("curator-comparison", "builder");
+    roleMemoryCollection()!.boundedPatch(2, tx => {
+      const source = tx.get(`r:${f.id}`);
+      if (source?.kind !== "rule") throw Error("missing fixture rule");
+      tx.put({ ...source, scope: foreign, id: "r_comparison" });
+    });
+    expect(await read("changed-comparisons", firstCursor)).toMatchObject({ ok: false, details: { code: "CURATE_STALE" } });
+
+    const restored = candidates[0]!;
+    expect(await f.call({ action: "apply", clientRequestId: "invalid-archive",
+      scopes: [{ scope: f.scope, revision: listed.revision, order: active }],
+      archive: [{ id: restored, reason: "stale", note: "The rule is already archived." }],
+    })).toMatchObject({ ok: false, details: { code: "CURATE_INVALID" } });
+    expect(await f.call({ action: "apply", clientRequestId: "large-dispositions",
+      scopes: [{ scope: f.scope, revision: listed.revision, order: [...active.slice(0, 40), restored] }],
+      archive: active.slice(40).map(id => ({ id, reason: "stale", note: "The retained guidance covers this scope check." })),
+      restore: [restored],
+      reviewArchive: candidates.slice(1).map(id => ({ id, reason: "stale", note: "The earlier procedure has been retired." })),
+    })).toMatchObject({ ok: true, disposition: "committed", revisions: [{ scope: f.scope, input: 1, result: 2 }],
+      counts: { calls: 1, archived: 28, restored: 1 } });
+    const revised = await read("large-revised");
+    expect(revised).toMatchObject({ ok: true, revision: 2 });
+    expect(Number(revised.chars)).toBeLessThanOrEqual(ROLE_MEMORY_BOUND);
+    expect(await read("stale-large-cursor", firstCursor)).toMatchObject({ ok: false, details: { code: "CURATE_STALE" } });
+  } finally { usageReads.mockRestore(); await f.close(); }
+}, 35_000);
 
 test("SDK lost acknowledgement replays the immutable editorial disposition after a later write", async () => {
   const f = await committedSdkFixture();
@@ -500,10 +649,10 @@ test("SDK accepts four feasible scopes above the advisory aggregate and refuses 
     let aggregate = 0;
     for (const [index, scope] of scopes.entries()) {
       const read = await f.call({ action: "read", scope, clientRequestId: `aggregate-read-${index}` });
-      expect(read).toMatchObject({ ok: true, bound: ROLE_MEMORY_BOUND });
+      expect(read).toMatchObject({ ok: true, bound: scopeBound(scope) });
       const rule = roleMemoryCollection()!.get(`r:${ids[index]}`);
       if (rule?.kind !== "rule") throw Error("missing aggregate rule");
-      expect(scopeChars([rule])).toBeLessThan(ROLE_MEMORY_BOUND);
+      expect(scopeChars([rule])).toBeLessThan(scopeBound(scope));
       aggregate += Buffer.byteLength(rule.rule);
     }
     expect(aggregate).toBeGreaterThan(16_000);

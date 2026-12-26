@@ -15,7 +15,7 @@
  * saved when it was not.
  */
 
-import { DICTATION_BATCH_MS, dictationWav } from "./dictationSession";
+import { batchResult, DICTATION_BATCH_MS, dictationWav, type BatchFailure } from "./dictationSession";
 
 const DATABASE = "delegatus-dictation-audio-v1";
 const RECORDINGS = "recordings";
@@ -45,6 +45,8 @@ export interface StoredRecordingMeta {
   end: number;
   /** The unconfirmed words that were on screen for this audio, which the composer kept in the field. */
   shownText: string;
+  /** UTF-16 offset where the composer inserted shownText. Older rows have no verified position. */
+  shownStart?: number;
 }
 
 interface ChunkRow {
@@ -207,14 +209,29 @@ export class DictationAudioStore {
 
   /** The recording ended without a transcription for its retained audio: keep it for a retry.
    * Resolves whether every sample of it reached the store. */
-  async fail(id: string, shownText: string, status: "failed" | "unclaimed" = "failed"): Promise<boolean> {
+  async fail(id: string, shownText: string, status: "failed" | "unclaimed" = "failed", shownStart?: number): Promise<boolean> {
     const active = this.active.get(id);
     if (!active) return false;
     active.meta.shownText = shownText;
+    active.meta.shownStart = shownStart;
     active.meta.status = status;
     const saving = this.flush(id);
     this.active.delete(id);
     return (await saving) && !this.broken;
+  }
+
+  /** A later edit invalidated the original position. Queue this after fail()
+   * even when its write is still pending. Never recreate a deleted recording. */
+  forgetPosition(id: string): Promise<boolean> {
+    return this.write(async db => {
+      const tx = db.transaction(RECORDINGS, "readwrite");
+      const store = tx.objectStore(RECORDINGS);
+      const row = await request(store.get([id]) as IDBRequest<unknown>);
+      if (validMeta(row) && row.status === "failed" && row.shownStart !== undefined) {
+        store.put({ ...row, shownStart: undefined });
+      }
+      await done(tx);
+    });
   }
 
   /** Forgets a recording and every chunk of it. */
@@ -312,20 +329,20 @@ export function dictationAudioStore(): DictationAudioStore | null {
 export const DICTATION_RETRY_SEGMENT_SECONDS = 300;
 
 /** Transcribes stored audio through the batch route, in order, in segments the route accepts.
- * Null when any segment fails: a partial answer is never taken for the whole. */
-export async function transcribeStoredAudio(pcm: Int16Array, sampleRate: number, language: string): Promise<string | null> {
+ * Return the first failure: a partial answer is never taken for the whole. */
+export async function transcribeStoredAudio(pcm: Int16Array, sampleRate: number, language: string): Promise<string | { failure: BatchFailure }> {
   const step = Math.max(1, Math.floor(DICTATION_RETRY_SEGMENT_SECONDS * sampleRate));
   const texts: string[] = [];
   for (let from = 0; from < pcm.length; from += step) {
     const form = new FormData();
     form.append("file", dictationWav([pcm.subarray(from, Math.min(pcm.length, from + step))], sampleRate), "dictation.wav");
     form.append("language", language);
+    const signal = AbortSignal.timeout(DICTATION_BATCH_MS);
     try {
-      const response = await fetch("/api/transcribe", { method: "POST", body: form, signal: AbortSignal.timeout(DICTATION_BATCH_MS) });
-      const json = await response.json().catch(() => null) as { text?: unknown } | null;
-      if (!response.ok || typeof json?.text !== "string") return null;
-      if (json.text.trim()) texts.push(json.text.trim());
-    } catch { return null; }
+      const result = await batchResult(await fetch("/api/transcribe", { method: "POST", body: form, signal }));
+      if ("failure" in result) return result;
+      if (result.text) texts.push(result.text);
+    } catch { return { failure: signal.aborted ? "deadline" : "network" }; }
   }
-  return texts.join(" ");
+  return texts.length ? texts.join(" ") : { failure: "noSpeech" };
 }

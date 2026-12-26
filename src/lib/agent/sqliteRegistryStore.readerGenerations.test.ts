@@ -18,10 +18,13 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(extraOpen = 0) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-generations-"));
   directories.push(directory);
-  const dataset = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.05));
+  const shape = scaledRegistryPerformanceShape(0.05);
+  shape.pendingDeliveries += extraOpen;
+  shape.heldDeliveries += extraOpen;
+  const dataset = buildRegistryPerformanceDataset(directory, shape);
   let completeLoads = 0;
   const counts = { reads: 0, parses: 0 };
   const open = (counted: boolean) => {
@@ -223,10 +226,40 @@ test("preparing a snapshot after a peer write seeks the journal bounds without s
   } finally { db.close(); }
 });
 
+test("a short journal yields between pages and a cancelled waiter leaves its peer a complete view", async () => {
+  const { reader, writer, receipt, completeLoads } = fixture();
+  const initial = await reader.prepareReadOnlySnapshot();
+  const loaded = completeLoads();
+  const template = initial.file.receipts[receipt]!;
+  const keys = Array.from({ length: 192 }, (_, index) => `short-replay-${index}`);
+  writer.mutate(file => {
+    for (const launchId of keys) file.receipts[launchId] = { ...template, launchId };
+  }, false);
+
+  const controller = new AbortController();
+  const cancelled = reader.prepareReadOnlySnapshot(controller.signal, { recoveryIndexes: false });
+  let pages = 0;
+  let between = false;
+  const peer = reader.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false, onSlice: () => {
+    if (++pages === 1) {
+      controller.abort(new Error("reader withdrew"));
+      setImmediate(() => { between = true; });
+    }
+  } });
+  await expect(cancelled).rejects.toThrow("reader withdrew");
+  const current = await peer;
+  expect(pages).toBeGreaterThan(1);
+  expect(between).toBe(true);
+  expect(completeLoads()).toBe(loaded);
+  expect(current.revision).toBe(writer.revision());
+  expect(Object.keys(current.file.receipts)).toEqual([...Object.keys(initial.file.receipts), ...keys]);
+  expect(initial.file.receipts[keys[0]!]).toBeUndefined();
+  expect(current.file.receipts[keys.at(-1)!]).toEqual(writer.snapshot().file.receipts[keys.at(-1)!]);
+});
+
 /* Agents rewrite the same few rows (agent state, metrics, the revision) about
    ten times a second, so the half minute between two preparations journals
-   some 300 entries on a few dozen rows. The replay folds them; only many
-   distinct rows take the cooperative path. */
+   some 300 entries on a few dozen rows. The replay folds them into one change per row. */
 test("a preparation after many commits to a few rows replays them without a whole load", async () => {
   const { reader, writer, judge, receipt, completeLoads } = fixture();
   await reader.prepareReadOnlySnapshot();
@@ -342,7 +375,9 @@ test("closing the store during a sliced replay refuses the preparation and leave
    preparation, and that preparation parses only what changed: the writer
    and every reader share one parse per stored row. */
 test("a trimmed journal takes the whole preparation, which reuses the shared parse of every unchanged row", async () => {
-  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
+  // Settled grant checks now parse only authority fields. Keep the
+  // original minimum workload of 500 full payload parses.
+  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture(100);
   const first = await reader.prepareReadOnlySnapshot();
   const hotRows = counts.reads;
   const firstParses = counts.parses;
@@ -397,10 +432,10 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
   const writer = open(false);
   const wholeLoad = async (key: string) => {
     const judge = open(false);
-    const file = (await judge.prepareReadOnlySnapshot()).file;
+    const receipt = (await judge.prepareReadOnlySnapshot()).file.receipts[key];
     judge.close();
     stores.splice(stores.indexOf(judge), 1);
-    return file.receipts[key];
+    return receipt;
   };
   const first = (await reader.prepareReadOnlySnapshot()).file;
   /* Hot rows only: writing an archived row moves its archive version, which

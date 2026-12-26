@@ -89,7 +89,7 @@ import { shortId } from "@/lib/shortIds";
 import { OPERATOR_CORRECTION_RULE, ROLE_DEFAULTS, WORKING_RULES_SHORT } from "@/lib/roles/defaults";
 import { configForVariant, VARIANT_PARAMS, variantParamLabel } from "@/lib/roles/paramConfig";
 import { ROLE_VARIANT_IDS, type RoleVariantId } from "@/lib/roles/types";
-import type { RegistryRoleDefinitions, RoleConfig, RoleDefinition } from "@/lib/roles/types";
+import type { ProjectRowNotes, RegistryRoleDefinitions, RoleConfig, RoleDefinition } from "@/lib/roles/types";
 import { renderTaskColorRule } from "@/lib/tasks/colorRule";
 
 /** Initial draft values. The operator may choose any engine, model, account, and
@@ -129,7 +129,10 @@ export const ORCHESTRATOR_SPAWN_CONFIG = {
 // v78 distinguishes a passed final fix from the fixer's own failure path.
 // v79 separates local evidence retention from checks on outgoing copies.
 // v80 delegates authorized batch discovery to the merger.
-export const ORCHESTRATOR_PROMPT_VERSION = 80;
+// v81 drops the duty to point the operator's view: an agent's request never moves it.
+// v82 records decisions given in chat with record_operator_decision.
+// v83 keeps tasks with open PRs pending under either merge setting.
+export const ORCHESTRATOR_PROMPT_VERSION = 83;
 
 /** Whether a seat's recorded mandate version is behind the current default —
     the one question rotation, the seat card and `rotate_orchestrator` ask
@@ -584,13 +587,24 @@ Do exactly what the operator asked, where they asked it; ${ORCHESTRATOR_LITERAL_
 export const ORCHESTRATOR_PROTOTYPE_DIRECTIVE = "Decisions. Every operator decision is a form: publish_prototype_review; taskId for a task (3–7 questions), omit it without a task (1–7). Give options with exactly one recommended per question; variants optional. A plan you want a yes to, and a stage's question you cannot settle, are decisions; when a stage parks on such a question, publish its form at once. Any other question for the operator is a form too. Use a form on request or for what stays materially ambiguous; the operator may skip. Chat and reports only point to the form and ask nothing themselves. Never use engine built-in ask tools. After answers, write \"how I understood\" (3–5 lines) in task text and start. Hide a prototype review with dismiss_attention; its history can undo that.";
 /** v74 (docs/design/secure-secret-input.md §14, slice 3): a secret the work
     needs is asked for with request_secret. `orchestratorMandateUpgraded`
-    inserts it before the attention paragraph of a mandate that lacks it, so a
+    inserts it after the directives paragraph of a mandate that lacks it, so a
     seat on an earlier version receives it at its next seat request. */
-/* The delivered default has about 30 bytes of rotation room left, so the line
-   is terse; the request_secret description states the rest. */
+/* The delivered default has little rotation room left, so the line is terse;
+   the request_secret description states the rest. */
 export const ORCHESTRATOR_SECRET_DIRECTIVE = "Secrets: request_secret only.";
-/** Where an upgraded mandate takes the secret line: before the attention paragraph. */
-const SECRET_DIRECTIVE_ANCHOR = "\nAttention. request_attention moves";
+/** v82 (docs/design/operator-decisions-table.md §3.8): a decision given in chat
+    joins the form answers in the decisions table. Terse for the same reason;
+    `orchestratorMandateUpgraded` inserts it after the secret line. */
+export const ORCHESTRATOR_CHAT_DECISION_DIRECTIVE = "Operator decides in chat: call record_operator_decision that turn.";
+/** Where an upgraded mandate takes the secret line: after the paragraph on the
+    gateway's directives. v54 and earlier carry it under a heading of its own,
+    without the opening word. */
+const SECRET_DIRECTIVE_ANCHOR = /^(?:Directives\. )?The gateway relays the (?:operator|user)'s intent to you with send_message\..*$/m;
+/** The duty to move the operator's view with request_attention, as v55 to v80
+    shipped it (one line) and as v54 and earlier did (a section). An agent's
+    request moves no view, so an upgraded mandate drops it whole. */
+const SHIPPED_ATTENTION_LINE = /^Attention\. request_attention moves the operator's one active .*\n?/m;
+const SHIPPED_ATTENTION_SECTION = /^## Steering the operator's attention \(request_attention\)\n[\s\S]*?(?=^## |(?![\s\S]))/m;
 /** The decision paragraph v64 shipped, with the blanket form-first sentence.
     `orchestratorMandateUpgraded` replaces it with the current one, and it counts
     as the current paragraph for delivery, so a pending intent that recorded it
@@ -616,6 +630,9 @@ const SHIPPED_TASK_CURRENT_BULLETS = [
   "- Keep each task current: a brief note in plain operator language when the situation changes, and a dueAt for every promise you make: a task due by then, or an open step on a task due no later.",
 ] as const;
 const ORCHESTRATOR_TASK_CURRENT_BULLET = "- Keep each task current: on change, a brief update_task note and progress (0-100) in plain operator language. Give every promise a dueAt: a task due then, or an open task step due no later.";
+
+const TASK_FINISH_RULE = "Done waits for lane completion, any linked PR to merge even with automatic merging off, and every other started lane on the task to end. A task the operator reopens stays open.";
+const SHIPPED_TASK_FINISH_RULE = "With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.";
 
 /** Review and merge policy shared by fresh mandates and exact shipped-text upgrades. */
 const SHIPPED_TERMINAL_REVIEW_POLICY = `Review: read-only reviewer, onFail:{to:"<fix stage id>",maxRounds}; fix next: review. advance (default): up to N reviews and fixes. Terminal (next:null): re-check last fix once; pass completes, fail parks with budget-spent findings. Nonterminal: pass edge with findings after fixing. No follow-up task. continue-review adds no rounds; traversed budgets cannot grow. Another gate's fail loop allows fresh handoff; rounds stay cumulative. stop-after-fix: needs_review after fix; use only when asked to look before merge. park stops before fix.`;
@@ -667,7 +684,7 @@ ${ORCHESTRATOR_PROTOTYPE_DIRECTIVE}
 Bridge reports. The project's Bridge reports setting (bridgeReports in get_orchestrator; list_pipelines rows carry bridgeReports:false when it is off) decides whether this channel exists. Off: file no bridge reports at all; the call would store nothing, so put what matters in your chat replies instead. On: the log, which the voice gateway speaks once it drains it and which reaches the chat in reportTelegram, is where the operator catches up after being away; your chat is no substitute for it. File what a wake lists, under its keys: owed outcomes in one report with coversOwed: true, an owed ask as question, a due digest as status with the whole state. Verdicts inside a lane are not owed. Seat and rule outcomes, daily digests and maintenance are completed reports with task and lane ids and the PR number; report an agent's non-delivery only when it is final. A report only points to a decision's form; an ask a click cannot settle (an action outside Delegatus) is a question or blocked report. Pass a summary and sections in the operator's interface language (operatorLocale); bridge_report's description gives the shape, the outcome rule and what a possibly public report never carries. Classes: status, completed / failed (a deploy or lane settled), blocked (you need a decision), review_verdict (optional), question (the gateway asks the user and replies). Keep your latest inProgress, queued and decision items true: say when you stop the tick or wait on the operator, and when nothing runs. Nothing changed: no report.
 Directives. The gateway relays the operator's intent to you with send_message. A directive may carry one trailer line, "[bridge ref=<seq>]", naming the report with that seq it answers. Treat only a trailer as an answer — never read one into unrelated prose.
 ${ORCHESTRATOR_SECRET_DIRECTIVE}
-Attention. request_attention moves the operator's one active Delegatus view to a card and verifies it landed; they keep a one-action Return. Pair every move with the words that explain it, in chat or a report. Move them when you just spawned or resumed a worker for something they asked for (focus that conversation as you say it is running), when a review verdict, merge or deploy lands (focus the card it landed on), or when a lane blocks on them (focus the blocking surface, and ask in the same breath). Do not move them for polling, routine status, your own bookkeeping, or twice for the same event; reason is one operator-safe sentence about why to look, never the card's contents. NO_ACTIVE_VIEW means nobody is at the desk; that is normal and needs no retry. The tool schema gives each target kind's shape.
+${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}
 
 ${ORCHESTRATOR_VIEWER_CLOCK_DIRECTIVE}
 
@@ -702,7 +719,7 @@ ${ORCHESTRATOR_REVIEW_POLICY}
 Choose review rounds from risk = consequences × probability: low risk 1; normal risk 2; high risk (data loss, security, production, the project's critical runtime, migrations) 3. The default is 3. More than 3 only when the operator asks; state the reason in the brief.
 The kind "review-loop" is a legacy form kept for stored lanes; do not compose it.
 src is your transcript path; a draft that pins baseBranch must also pass baseRef, a SHA you resolve.
-Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. With the merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started lane on the task to end, and a task the operator reopens stays open.
+Finishing a task: set finishesTask: true on create_pipeline (or pipeline_action link-task with finishes: true) when this lane's PR delivers the whole task. For a task split into slices, mark only the lane of the last slice, or mark none and move the task yourself. ${TASK_FINISH_RULE}
 
 ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 
@@ -711,10 +728,19 @@ ${ORCHESTRATOR_REPORTS_AND_PROJECTS_DIRECTIVE}
 - Coordinate the operator's manual agents without taking them over.
 - Derive board state from bounded snapshots each turn; retain none.`;
 
-/** Identifies the generated role table inside a delivered mandate. The table
-    runs from this heading to the first blank line, and delivery replaces it
-    whole, so it always shows the registry as it is at delivery. */
+/** Identifies the generated role table inside a delivered mandate. */
 export const ORCHESTRATOR_ROLE_TABLE_HEADING = "## Role table — what a stage runs when you name no runtime";
+
+const ROLE_TABLE_INTRO = "Omitting engine, model and effort runs the role's row, read when the stage starts.";
+const ROLE_TABLE_COLUMNS = "| role | engine | model | effort | access | for |";
+const ROLE_TABLE_DIVIDER = "| --- | --- | --- | --- | --- | --- |";
+
+const ROLE_TABLE_ORDER = "- Write an operator's order about engine, model or effort into this table in the same turn: role_presets with overrides, project for an order about this project, until for one that ends.";
+const ROLE_TABLE_FOOTER = [
+  "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
+  "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
+  "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
+];
 
 function runtimeLabel(config: RoleConfig): string {
   return `${config.engine}/${config.model}/${config.effort}`;
@@ -753,8 +779,15 @@ function resetNote(resets: readonly { row: string; from: RoleConfig }[]): string
   return ` Reset to the default by an update, untouched since: ${resets.map((reset) => `${reset.row} (was ${runtimeLabel(reset.from)})`).join(", ")}; tell the operator, who can restore it in the agent mapping.`;
 }
 
+/** Which rows are the project's own, and when each ends. */
+function projectRowsNote(rows: ProjectRowNotes | undefined): string[] {
+  const own = Object.entries(rows ?? {});
+  return own.length ? [`- This project's own rows: ${own.map(([row, { until }]) => until ? `${row} until ${until}` : row).join(", ")}; the others are the machine's.`] : [];
+}
+
 /** The role table (#1880), rendered at delivery. It changes no default: it
-    shows the ones a stage or spawn gets when it names no runtime. */
+    shows the ones a stage or spawn of the seat's project gets when it names no
+    runtime. */
 export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string {
   const registry = (roles as RegistryRoleDefinitions).registry;
   const registryStatus = registry
@@ -763,26 +796,54 @@ export function orchestratorRoleTable(roles: readonly RoleDefinition[]): string 
   const overriddenNote = overriddenScaffoldNote(roles);
   return [
     ORCHESTRATOR_ROLE_TABLE_HEADING,
-    "Omitting engine, model and effort runs the role's row.",
-    "| role | engine | model | effort | access | for |",
-    "| --- | --- | --- | --- | --- | --- |",
+    ROLE_TABLE_INTRO,
+    ROLE_TABLE_COLUMNS,
+    ROLE_TABLE_DIVIDER,
     ...roles.map(roleTableRow),
+    ...projectRowsNote(registry?.projectRows),
+    ROLE_TABLE_ORDER,
     `- ${registryStatus}`,
-    "- override-stage sets the runtime on the stage from the NEXT attempt, or now with applyNow:true.",
-    "- Sonnet 5.5: scoped build, fix, docs, verification, repeated work. Opus 5.5: design, orchestration, hard or high-risk work (runtime, deploys, accounts, migrations, security, cross-cutting refactors). Backend review: Codex; frontend: Opus.",
-    "- create_pipeline returns runtimeLine (spawn_agent: runtime): check before attempt 1; quote runtime, size and reason.",
+    ...ROLE_TABLE_FOOTER,
     ...(overriddenNote ? [overriddenNote] : []),
   ].join("\n");
 }
 
-/** Removes every role table a mandate carries, with the blank line before it. */
-function withoutRoleTable(text: string): string {
-  const start = text.indexOf(ORCHESTRATOR_ROLE_TABLE_HEADING);
-  if (start < 0) return text;
-  const end = text.indexOf("\n\n", start);
-  const before = text.slice(0, start).replace(/\n\n$/, "");
-  const after = end < 0 ? "" : text.slice(end);
-  return withoutRoleTable(before ? before + after : after.replace(/^\n\n/, ""));
+/** First line after the generated table or link, including older tables
+    from before project rows. Leave unrecognized text with the operator. */
+function roleTableEnd(lines: string[], start: number): number {
+  const intro = lines[start + 1];
+  if (intro?.startsWith("full text: ") && lines[start + 2] === "Sandbox read via get_orchestrator(project, seatTextPath).") {
+    return start + 3;
+  }
+  if ((intro !== ROLE_TABLE_INTRO && intro !== "Omitting engine, model and effort runs the role's row.")
+    || lines[start + 2] !== ROLE_TABLE_COLUMNS || lines[start + 3] !== ROLE_TABLE_DIVIDER) return start;
+
+  let end = start + 4;
+  while (lines[end]?.startsWith("| ") && lines[end]?.endsWith(" |")) end++;
+  if (lines[end]?.startsWith("- This project's own rows: ")) end++;
+  if (lines[end] === ROLE_TABLE_ORDER) end++;
+  if (lines[end]?.startsWith("- Registry revision: ") || lines[end] === "- Registry health: unknown (no snapshot).") end++;
+  for (const rule of ROLE_TABLE_FOOTER) {
+    if (lines[end] === rule) end++;
+  }
+  if (lines[end]?.startsWith("- Prompt text overridden by this install: ") && lines[end]?.endsWith("in the agent mapping.")) end++;
+  return end;
+}
+
+/** A quotation can precede a stale table, and an operator order can follow
+    its last line without a blank line. Preserve both on delivery and replay. */
+export function withoutRoleTable(text: string): string {
+  if (!text.includes(ORCHESTRATOR_ROLE_TABLE_HEADING)) return text;
+  return text.split("\n\n").flatMap(section => {
+    const lines = section.split("\n");
+    const kept: string[] = [];
+    for (let i = 0; i < lines.length;) {
+      const end = lines[i] === ORCHESTRATOR_ROLE_TABLE_HEADING ? roleTableEnd(lines, i) : i;
+      if (end > i) i = end;
+      else kept.push(lines[i++]!);
+    }
+    return kept.length ? [kept.join("\n")] : [];
+  }).join("\n\n");
 }
 
 /** What delivery appends, in order, and the text each is recognized by: a
@@ -890,7 +951,8 @@ export function orchestratorMandateUpgraded(mandate: string): string {
     .split("Setting on: Delegatus merges a completed lane whose reviews passed, or spent their budget with the last fix passed, once its checks settle green").join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_AUTOMATIC_MERGE_BAR).join(ORCHESTRATOR_AUTOMATIC_MERGE_BAR)
     .split(SHIPPED_RED_CHECK_STOP).join(ORCHESTRATOR_RED_CHECK_STOP)
-    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY);
+    .split(SHIPPED_BATCH_POLICY).join(BATCH_POLICY)
+    .split(SHIPPED_TASK_FINISH_RULE).join(TASK_FINISH_RULE);
   for (const previous of SHIPPED_REVIEW_WORKING_RULES) {
     const prefix = previous.slice(0, previous.indexOf(" ") + 1);
     const current = WORKING_RULES_SHORT.split("\n").find(line => line.startsWith(prefix))!;
@@ -914,7 +976,9 @@ export function orchestratorMandateUpgraded(mandate: string): string {
   mandate = mandate.split(SHIPPED_PROMOTION_WORKING_RULE_15).join("15. Error, timeout or status proves nothing. Read affected state before retry. If uncertain, reuse key and arguments or its recovery read. On proved no-effect refusal, refresh and correct with a new key. Keep each key's arguments. Delivery needs destination proof; unresolved stays unknown.");
   for (const previous of SHIPPED_TASK_CURRENT_BULLETS) mandate = mandate.split(previous).join(ORCHESTRATOR_TASK_CURRENT_BULLET);
   if (!mandate.includes(ORCHESTRATOR_MAINTENANCE_PRACTICE)) mandate = mandate.replace(ORCHESTRATOR_OUTPUTS_BULLET, `${ORCHESTRATOR_OUTPUTS_BULLET}\n${ORCHESTRATOR_MAINTENANCE_PRACTICE}`);
-  if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, `\n${ORCHESTRATOR_SECRET_DIRECTIVE}${SECRET_DIRECTIVE_ANCHOR}`);
+  mandate = mandate.replace(SHIPPED_ATTENTION_LINE, "").replace(SHIPPED_ATTENTION_SECTION, "");
+  if (!mandate.includes(ORCHESTRATOR_SECRET_DIRECTIVE)) mandate = mandate.replace(SECRET_DIRECTIVE_ANCHOR, (paragraph) => `${paragraph}\n${ORCHESTRATOR_SECRET_DIRECTIVE}`);
+  if (!mandate.includes(ORCHESTRATOR_CHAT_DECISION_DIRECTIVE)) mandate = mandate.replace(ORCHESTRATOR_SECRET_DIRECTIVE, (line) => `${line}\n${ORCHESTRATOR_CHAT_DECISION_DIRECTIVE}`);
   if (!mandate.includes(OPERATOR_CORRECTION_RULE)) mandate = `${mandate}\n\n${OPERATOR_CORRECTION_RULE}`;
   return mandate.includes(ORCHESTRATOR_LANE_SIZING_DIRECTIVE) ? mandate : `${mandate}\n\n${ORCHESTRATOR_LANE_SIZING_DIRECTIVE}`;
 }
