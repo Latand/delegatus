@@ -104,7 +104,7 @@ import {
 import { claudeProjectRoots, listClaudeAccounts, mirroredClaudeTranscriptPath } from "@/lib/accounts/claude";
 import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { requestAccountMigrationTick } from "@/lib/accounts/migration/controllerSignal";
-import { AUTO_BALANCE_FRESH_MS, effectiveRemaining } from "@/lib/accounts/migration/quotaPolicy";
+import { AUTO_BALANCE_FRESH_MS, effectiveRemaining, quotaFreshMs } from "@/lib/accounts/migration/quotaPolicy";
 import { freshSpecFor } from "@/lib/agent/cli";
 import { agentRegistry, conversationIdsResolvingTo, deliveryMayHaveArrived, failedUnstagedLaunchSetup, identityMaterializationFence, resolveConversationAlias, RegistryWriterBusyError, REGISTRY_WRITER_BUSY, type AgentRegistryEntry, type DurableMembershipInput, type RegistryFile, type StructuredTerminationCapture } from "@/lib/agent/registry";
 import { registryConversationsForPath, registryRowProjection, registryRowsMatching, type RegistryRowProjector } from "@/lib/agent/sqliteRegistryStore";
@@ -3512,8 +3512,8 @@ export function defaultPipelinePorts(
       const authAge = now - authCheckedAt;
       const observationAge = now - Date.parse(observation.observedAt);
       if (!observation.authenticated || authCheckedAt <= cutAt
-        || !Number.isFinite(authAge) || authAge < 0 || authAge > 5 * 60_000
-        || !Number.isFinite(observationAge) || observationAge < 0 || observationAge > 5 * 60_000) return false;
+        || !Number.isFinite(authAge) || authAge < 0 || authAge > quotaFreshMs(observation.provenance)
+        || !Number.isFinite(observationAge) || observationAge < 0 || observationAge > quotaFreshMs(observation.provenance)) return false;
       // Quota provenance can be unavailable after a successful live sign-in.
       if (condition === "auth_required" && observation.limits === null)
         return observation.provenance.source === "live" || observation.provenance.source === "unavailable";
@@ -12033,7 +12033,7 @@ function accountHoldEnded(engine: FlowEngine, hold: PipelineAccountHold, quota: 
   const now = unixMs(ports.now());
   if (hold.resetsAt !== null && now >= hold.resetsAt * 1_000) return true;
   if (engine === "codex" && !(quota.paidBalance ?? hold.paidBalance) && quota.capacity === "unknown" && quota.observedAt && hold.observedAt
-    && now - unixMs(hold.observedAt) > AUTO_BALANCE_FRESH_MS) return true;
+    && now - unixMs(hold.observedAt) > (quota.observedAt === hold.observedAt && quota.freshMs || AUTO_BALANCE_FRESH_MS)) return true;
   return quota.capacity === "available" && quota.observedAt !== null
     && (hold.observedAt === null || unixMs(quota.observedAt) > unixMs(hold.observedAt));
 }

@@ -7,7 +7,7 @@ import type { ClaudeAccount } from "@/lib/accounts/claude";
 import type { CodexAccount } from "@/lib/accounts/codex";
 import { redactAppServerDetail } from "@/lib/accounts/codexAppServerProtocol";
 import type { DurableQuotaObservation, MigrationEngine } from "@/lib/accounts/migration/contracts";
-import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileClaudeQuota, reconcileCodexQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
+import { durableQuotaObservation, liveQuotaProbe, PROBE_TIMEOUT_MS, probeTimeout, reconcileClaudeQuota, reconcileCodexQuota, scheduledQuota, type QuotaProbePort } from "@/lib/accounts/migration/quotaController";
 import { codexSignOutConfirmed, gatingWindows, type QuotaObservation } from "@/lib/accounts/migration/quotaPolicy";
 import { agentRegistry, type AgentRegistry } from "@/lib/agent/registry";
 import { logQuotaEvent } from "@/lib/events";
@@ -17,15 +17,14 @@ import { kickStructuredDeliveryQueue } from "@/lib/runtime/structuredDeliverySig
 /**
  * A live re-read of one account's limits, including after login (issue #1418).
  *
- * The background controller probes every account once a minute; until now the
- * only way to a fresh number was to wait for it. This runs the SAME probe for
+ * The background controller schedules probes per account. This runs the same probe for
  * one named account right now and records the result where the controller
  * records its own — the registry's durable quota observation — so the accounts
  * dialog, the capacity gate every spawn consults, and the limits footer all
  * see the reading taken at that moment. A Claude read goes through the
  * snapshot `/api/limits` answers from (issue #1849), so the footer already
- * holds it; a Codex account's short-lived `/api/limits` cache is dropped, so
- * the footer's next poll goes live.
+ * holds it. Dropping the short-lived Codex entry lets the footer use the
+ * newly recorded reading on its next poll.
  */
 
 /** Which reader took the observation, for the quota telemetry line. */
@@ -61,11 +60,14 @@ export function recordLiveObservation(
 ): DurableQuotaObservation {
   const registry = deps.registry ?? agentRegistry();
   const previous = registry.quotaObservations?.(observation.engine).find(item => item.accountId === observation.accountId);
-  const durable = observation.engine === "codex"
+  const merged = observation.engine === "codex"
     ? reconcileCodexQuota(observation, previous, LIVE_READ_BOOT_ID)
     : observation.engine === "claude" ? reconcileClaudeQuota(observation, previous, LIVE_READ_BOOT_ID)
       : durableQuotaObservation(observation, LIVE_READ_BOOT_ID);
-  if (durable === previous) return durable;
+  if (merged === previous) return merged;
+  const durable = observation.engine === "claude" || observation.engine === "codex"
+    ? scheduledQuota(merged, deps.now ?? observation.observedAt, previous?.provenance.pollMinutes === 10)
+    : merged;
   registry.recordQuotaObservation(durable);
   if (observation.engine === "codex") void Promise.resolve(kickStructuredDeliveryQueue()).catch(error => {
     console.error("[account limits] paid-credit guard reconciliation deferred", error);
@@ -107,7 +109,7 @@ export async function refreshAccountLimits(engine: MigrationEngine, accountId: s
       probe.probe(engine, account, now, { force: true }),
       probeTimeout(deps.timeoutMs ?? PROBE_TIMEOUT_MS),
     ]);
-    return { kind: "refreshed", account, observation: await recordLiveObservationOffLoop(observation, account.kind, deps), probed: observation };
+    return { kind: "refreshed", account, observation: await recordLiveObservationOffLoop(observation, account.kind, { ...deps, now }), probed: observation };
   } catch (error) {
     const detail = redactAppServerDetail(error instanceof Error ? error.message : String(error));
     logQuotaEvent({

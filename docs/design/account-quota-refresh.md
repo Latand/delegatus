@@ -20,28 +20,59 @@ journalctl --user -u delegatus.service --since '2026-12-02 03:24 UTC' \
 
 ## Refresh ownership
 
-The serving Viewer runs one resident quota worker beside the inventory, catalog and reaper workers (`startAccountWorker("quota")` in `src/lib/accounts/migration/controller.ts`). It starts with the Viewer, also when automatic account migration is switched off, and reads every account of every engine once a minute. Inventory shares neither its process nor its memory limit, so an inventory worker that keeps dying no longer stops the readings. When the quota worker itself exits, for a memory limit or any other reason, the Viewer starts it again after a second.
+The serving Viewer runs one resident quota worker beside the inventory, catalog and reaper workers (`startAccountWorker("quota")` in `src/lib/accounts/migration/controller.ts`). It starts with the Viewer, also when automatic account migration is switched off, and checks which accounts are due once a minute. Inventory shares neither its process nor its memory limit, so an inventory worker that keeps dying no longer stops the readings. When the quota worker itself exits, for a memory limit or any other reason, the Viewer starts it again after a second.
 
 Each account has a 15-second probe timeout and each engine a 20-second deadline. Engines commit their results independently. A failed account retains its previous evidence, including its original timestamp. `state/maintenance/account-quota.json` keeps the last 32 outcomes per engine.
 
 If a Codex probe times out, the worker can still read session `rate_limits` for the verified generation and account. The transcript keeps its event time and cannot renew authentication or establish live headroom.
 
-A deadline stops the wait for a read, not the read. One that never settles keeps its engine, or its account's probe slot, for the life of the process, and every later poll skips it. The worker therefore checks before each poll how long its oldest unsettled read has run. At 90 seconds, which the second poll after the read started is the first to see, it logs the stall and exits. The fresh worker reads every account again, well inside the five minutes after which a reading counts as old. As it exits, the worker ends every Codex app-server process group it started. These groups are detached, so nothing else would end one that ignores its closed input. A worker killed outright cannot run that cleanup; its app-servers then see their input close.
+A deadline stops the wait for a read, not the read. One that never settles keeps its engine, or its account's probe slot, for the life of the process, and every later poll skips it. The worker therefore checks before each poll how long its oldest unsettled read has run. At 90 seconds, which the second poll after the read started is the first to see, it logs the stall and exits. The fresh worker resumes from the saved observation times and retry deadlines. As it exits, the worker ends every Codex app-server process group it started. These groups are detached, so nothing else would end one that ignores its closed input. A worker killed outright cannot run that cleanup; its app-servers then see their input close.
 
 The accounts panel shows a reading that stops advancing as stale. No other surface reports the refresh.
 
 An earlier revision of this change started a new worker process for every pass. It was dropped on 2026-12-24 in favour of the resident worker, which had reached main in the meantime (#4930, #5230). On that day the serving installation's ledger showed 32 passes a minute apart for each engine, none cut at its deadline. The resident worker also keeps the registry open, where a new process per pass paid 1.5 seconds to open it.
 
+## Claude and Codex polling
+
+The worker checks the indexed busy conversations and the latest launch per
+account. An admitted launch counts for ten minutes, including when a short turn
+ends between polls. The registry prunes those timestamps on the next launch.
+The session and general weekly windows take priority over activity.
+
+| Account at the last successful read | Probe interval | Maximum age for live decisions |
+| --- | ---: | ---: |
+| Either window at or above 90% | 3 min | 4 min |
+| Running work or a recent launch | 10 min | 11 min |
+| Idle | 30 min | 31 min |
+
+An account moving to a shorter interval is due on the first poll that sees
+the change. A stable offset under 2.5 seconds spreads CLI starts within a poll.
+A passed reset skips the delay and the cache on that poll. Operator refresh
+runs immediately. The footer reuses the saved observation between probes.
+A failed probe rests for three minutes across worker restarts. The worker keeps
+the observation and authentication clocks independent of that retry clock.
+
+The panel, account limits tool, launch selection, automatic balancing,
+proactive reserve, seat pause conditions, pipeline recovery and unknown-reset
+parks use the same one-minute margin. Evidence without a known interval keeps
+the five-minute bound. A retained window keeps its timestamp and can use at
+most five minutes. A predicted reset or an old observation cannot release a
+paid-credit stop. Turbo still treats missing or stale balance evidence as paid.
+
+These are intervals between probe attempts. A crossing first becomes visible
+when a probe returns it. Claude still runs `/usage` on the signed-in account,
+so a single read can still scan the full local history.
+
 ## Decisions from a stale observation
 
 | Consumer | Earlier behavior | Current behavior |
 | --- | --- | --- |
-| Project and headless selection, Codex | A recent reading could still exclude the account after the window's reset. | A window whose reset passed after it was read, or an observation older than five minutes, supplies unknown capacity. A reading taken after the reset is current. Within the allowed pool, confirmed headroom wins over unknown capacity. A still-current governing window can independently prove exhaustion. The provider's own answer that the limit is reached also holds through a passed reset, for the five minutes that answer is current. |
+| Project and headless selection, Codex | A recent reading could still exclude the account after the window's reset. | A window whose reset passed after it was read, or an observation past its freshness bound, supplies unknown capacity. A reading taken after the reset is current. Within the allowed pool, confirmed headroom wins over unknown capacity. A still-current governing window can independently prove exhaustion. The provider's own answer that the limit is reached also holds through a passed reset, while that answer is current. |
 | Project and headless selection, Claude | A spent window excludes the account until its named reset, at any age of the reading. A passed reset ends that. | The same. Claude work waits on its account until the reset and asks the operator, so an aged reading must not end the wait. A window with room left whose reset has passed supplies unknown capacity, unless a current reading says the limit is reached. |
 | Next chosen, accounts panel and account limits tool | Selection inherited those exclusions. Freshness followed the observation and authentication clocks, even across a window reset. | The selector applies the same eligibility as launch. The panel and tool retain the last values and their timestamp and report the expired quota as stale. |
 | Launch admission and suspended stages, Codex | A confirmed subscription cutoff could continue blocking a replacement on an aged reading. | Capacity-required launches and replacements can use an authenticated account with unknown capacity, except a replacement whose hold rests on a paid balance (below). Existing project bindings and authentication checks still apply. Admission uses a bounded live recheck for ambiguous exhaustion. |
 | Paid-credit guard | A retained paid balance at the configured usage cutoff held a launch until fresh evidence of headroom or spending approval. An aged live reading with a future reset could skip the admission recheck. | The spending hold survives both age and predicted reset. Admission can re-read the account once its live evidence ages. A failed read cannot authorize spending. |
-| Suspended Codex stage below the paid-credit cutoff | The provider can say the limit is reached while the windows still show room, so the guard does not apply. The stage's hold ended only at a named reset or on a newer reading with capacity. | The same while the account's last known balance is paid and spending is not approved. The hold remembers the balance, so a later reading without one does not end it. Without a paid balance the hold ends once its reading is over five minutes old. |
+| Suspended Codex stage below the paid-credit cutoff | The provider can say the limit is reached while the windows still show room, so the guard does not apply. The stage's hold ended only at a named reset or on a newer reading with capacity. | The same while the account's last known balance is paid and spending is not approved. The hold remembers the balance, so a later reading without one does not end it. Without a paid balance the hold can end when the observation expires and current capacity is unknown. |
 | Codex auto-balance, proactive reserve and seat quota conditions | A clock-fresh reading could still describe an expired window. | A reset invalidates that evidence. Automatic moves and discretionary reservations require confirmed headroom. A seat condition waits for a current reading of the named window. |
 
 ## Handler measurement

@@ -1,6 +1,8 @@
 import { subscriptionApiConsent } from "@/lib/accounts/subscriptionApiConsent";
 import { runHeadlessClaudeOnce } from "@/lib/agent/claudeHeadless";
 import { readClaudeCredentialsAsync } from "@/lib/accounts/claudeCredentials";
+import { QUOTA_RETRY_MS } from "@/lib/accounts/migration/quotaPolicy";
+import { freshQuotaObservation } from "@/lib/accounts/accountProjection";
 import { paidCredits } from "@/lib/accounts/creditGuard";
 import { claudeTierDisplayName, normalizeClaudeLaunchModel } from "@/lib/agent/models";
 import fs from "node:fs";
@@ -43,9 +45,7 @@ const MAX_FILES = 12;
 const MAX_RECENT_SESSION_DAYS = 8;
 const CACHE_MS = 30_000;
 /** One Claude usage read per account per window, whichever path asks first —
-    the footer's poll or the quota controller's minute tick (issue #1849). It is
-    shorter than the controller's 60-second cadence, so each tick still reads
-    unless a footer poll already did inside the window. */
+    the footer's fallback or the quota controller (issue #1849). */
 const CLAUDE_REFRESH_WINDOW_MS = 50_000;
 const FAILURE_COOLDOWN_MS = 60_000;
 const MAX_RATE_LIMIT_BACKOFF_MS = 15 * 60_000;
@@ -431,6 +431,24 @@ function noAccountRead(engine: string): Pick<ResolvedRead, "data" | "meta"> {
   return { data: null, meta: { source: "unavailable", reason: `no ${engine} account`, staleSince: null } };
 }
 
+/** An open footer must not start another CLI on each browser poll. Prefer a
+ * newer local answer and respect existing provider backoff. With no scheduled
+ * reading (including older installations), retain the ordinary cache path. */
+function scheduledLimits(engine: EngineName, accountId: string, now: number) {
+  const row = agentRegistry().quotaObservations(engine).find(item => item.accountId === accountId);
+  if (!row) return null;
+  const resting = row.failedPollAt != null && now >= row.failedPollAt && now - row.failedPollAt < QUOTA_RETRY_MS;
+  const at = Date.parse(row.observedAt);
+  const minutes = row.provenance.pollMinutes;
+  const scheduled = minutes === 3 || minutes === 10 || minutes === 30;
+  const fresh = scheduled && freshQuotaObservation(row, now);
+  if (!resting && !fresh && !(scheduled && now >= at && now - at < minutes * 60_000)) return null;
+  const cached = lastCache(engine, accountId);
+  if (cached && (cached.at > at || (cached.retryAt ?? 0) > now)) return cachedRead(cached);
+  return { data: row.limits, meta: fresh ? row.provenance
+    : { ...row.provenance, source: "cache" as const, staleSince: row.provenance.staleSince ?? row.observedAt } };
+}
+
 /** Claude Code + Codex plan limits, cached briefly so UI polling stays cheap. */
 export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsReader; now?: () => number } = {}): Promise<LimitsPayload> {
   const clock = options.now ?? Date.now;
@@ -502,9 +520,9 @@ export async function readLimits(options: { codexLiveReader?: CodexLiveLimitsRea
       ? Promise.resolve(noAccountRead("Claude"))
       : claudeAccount.provider
       ? Promise.resolve({ data: null, meta: { source: "unavailable" as const, reason: "provider limits unknown", staleSince: null } })
-      : resolveClaudeRead(claudeAccount, now, clock),
+      : scheduledLimits("claude", claudeAccount.id, now) ?? resolveClaudeRead(claudeAccount, now, clock),
     codexAccount
-      ? resolveEngineRead("codex", codexAccount.id, now, clock, () => readCodexLimits({ account: codexAccount, liveReader: options.codexLiveReader, now: clock }))
+      ? scheduledLimits("codex", codexAccount.id, now) ?? resolveEngineRead("codex", codexAccount.id, now, clock, () => readCodexLimits({ account: codexAccount, liveReader: options.codexLiveReader, now: clock }))
       : Promise.resolve(noAccountRead("Codex")),
   ]);
   return {

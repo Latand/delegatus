@@ -364,6 +364,8 @@ export interface TurnState {
 }
 
 export interface DurableQuotaObservation {
+  /** Failed automatic probe, Unix ms. Never advances either evidence clock. */
+  failedPollAt?: number;
   engine: QuotaEngine;
   accountId: string;
   /** Null with no confirmed authentication check. */

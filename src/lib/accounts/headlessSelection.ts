@@ -1,10 +1,9 @@
-import { AUTO_BALANCE_FRESH_MS, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime, quotaWindowExpired } from "./migration/quotaPolicy";
+import { quotaFreshMs, AUTO_BALANCE_THRESHOLD, codexSignOutConfirmed, codexWindowsAreLive, gatingWindows, quotaWindowTime, quotaWindowExpired } from "./migration/quotaPolicy";
 import type { DurableQuotaObservation } from "./migration/contracts";
 import type { LimitWindow } from "@/lib/types";
 import { accountHasSpendableCredits, accountCreditGuardBlock, codexAccountSpendsCredits } from "./creditPolicy";
 import { currentObservation, liveFreshObservation } from "./accountProjection";
 
-const FRESH_QUOTA_MS = AUTO_BALANCE_FRESH_MS;
 export const SEAT_QUOTA_ROTATION_PERCENT = 95;
 export type AccountCapacityRanking = "seat" | "seat-recovery";
 
@@ -37,11 +36,12 @@ function validReset(window: LimitWindow): boolean {
  * did report, the model-specific one included, must be live, fresh and valid. */
 export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined, now: number, model?: string | null): number | null {
   if (!sample?.limits?.weekly || !liveFreshObservation(sample, now)) return null;
+  const freshMs = quotaFreshMs(sample.provenance);
   const observedAt = Date.parse(sample.observedAt);
   const windows = gatingWindows(sample.engine, sample.limits, model).flatMap(({ value }) => value ? [value] : []);
   if (!windows.length || windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
-    return !validWindow(window) || quotaWindowExpired(window, now, observedAt) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS);
+    return !validWindow(window) || quotaWindowExpired(window, now, observedAt, freshMs) || (window.source ?? "live") !== "live" || !(age >= 0 && age <= freshMs);
   })) return null;
   return Math.max(...windows.map(window => window.usedPercent));
 }
@@ -52,12 +52,13 @@ export function seatQuotaUsedPercent(sample: DurableQuotaObservation | undefined
  * all-windows freshness check above. */
 export function seatQuotaFreshWindows(sample: DurableQuotaObservation | undefined, now: number, model?: string | null) {
   if (!sample || sample.authenticated !== true || !currentObservation(sample, now)) return [];
+  const freshMs = quotaFreshMs(sample.provenance);
   return gatingWindows(sample.engine, sample.limits, model).flatMap(({ window, value }) => {
     if (!value) return [];
     const observedAt = quotaWindowTime(value, Date.parse(sample.observedAt));
     const age = now - observedAt;
-    return validWindow(value) && !quotaWindowExpired(value, now, observedAt) && (value.source ?? sample.provenance.source) === "live"
-      && age >= 0 && age <= FRESH_QUOTA_MS ? [{ window, observedAt, usedPercent: value.usedPercent }] : [];
+    return validWindow(value) && !quotaWindowExpired(value, now, Date.parse(sample.observedAt), freshMs) && (value.source ?? sample.provenance.source) === "live"
+      && age >= 0 && age <= freshMs ? [{ window, observedAt, usedPercent: value.usedPercent }] : [];
   });
 }
 
@@ -77,23 +78,24 @@ function exhaustedCapacity(windows: LimitWindow[], nowSeconds: number): Extract<
 function capacity(observation: DurableQuotaObservation | undefined, now: number, model?: string | null,
   paidCredits = false, ranking?: AccountCapacityRanking): Capacity {
   if (!observation) return { kind: "unknown" };
+  const freshMs = quotaFreshMs(observation.provenance);
   const observedAt = Date.parse(observation.observedAt);
   const authCheckedAt = Date.parse(observation.authCheckedAt ?? "");
   const authAge = now - authCheckedAt;
-  const authFresh = authAge >= 0 && authAge <= FRESH_QUOTA_MS;
+  const authFresh = authAge >= 0 && authAge <= freshMs;
   const codex = observation.engine === "codex";
   if (codex && authFresh && codexSignOutConfirmed(observation)) return { kind: "unavailable" };
   paidCredits = paidCredits || accountHasSpendableCredits(observation.engine, observation.accountId, observation.limits);
   const guarded = accountCreditGuardBlock(observation.engine, observation.accountId, observation.limits);
   if (guarded && !paidCredits) return { kind: "exhausted", ...guarded };
-  const observationFresh = now >= observedAt && now - observedAt <= FRESH_QUOTA_MS;
+  const observationFresh = now >= observedAt && now - observedAt <= freshMs;
   const nowSeconds = Math.floor(now / 1_000);
   /* A retained live provider-wide hold survives a newer partial transcript,
      even when that transcript cannot confirm authentication. */
   const reachedAt = Date.parse(observation.limitReachedObservedAt ?? observation.observedAt);
   const reachedSource = observation.limitReachedSource ?? observation.provenance.source;
   const reached = observation.engine === "codex" && observation.limitReached === true
-    ? now >= reachedAt && now - reachedAt <= FRESH_QUOTA_MS && reachedSource === "live"
+    ? now >= reachedAt && now - reachedAt <= freshMs && reachedSource === "live"
     : observationFresh && observation.provenance.source === "live" && observation.limitReached === true;
   if (codex && reached) return { kind: "exhausted", resetsAt: null };
   if (authFresh && observationFresh && observation.authenticated === false) return { kind: "unavailable" };
@@ -104,11 +106,11 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
       if (!value || !Number.isFinite(value.usedPercent) || value.usedPercent < 100) return [];
       const source = value.source ?? observation.provenance.source;
       const age = now - quotaWindowTime(value, observedAt);
-      const recent = (source === "live" || source === "transcript") && age >= 0 && age <= FRESH_QUOTA_MS;
+      const recent = (source === "live" || source === "transcript") && age >= 0 && age <= freshMs;
       const window = validReset(value) ? value : { ...value, resetsAt: null };
       if (codex) {
         const capturedAt = source === "transcript" ? observation.limits?.capturedAt : null;
-        return recent && !quotaWindowExpired(window, now, capturedAt ? capturedAt * 1_000 : observedAt) ? [window] : [];
+        return recent && !quotaWindowExpired(window, now, capturedAt ? capturedAt * 1_000 : observedAt, freshMs) ? [window] : [];
       }
       // A passed reset expires evidence captured before the reset. A fresh
       // provider reading taken after it can still report the window as spent.
@@ -137,7 +139,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
      to read beside it (a workspace member's reading can carry none); it names
      no reset, and holds only while the live reading is fresh. */
   if (!observation.limits) return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
-  if (codex && !codexWindowsAreLive(observation.limits, observedAt, now)) {
+  if (codex && !codexWindowsAreLive(observation.limits, observedAt, now, freshMs)) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
   /* A tier weekly (issues #1358, #1796) gates an unattended spawn like the
@@ -149,10 +151,10 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   if (!windows.length || windows.some(window => !validWindow(window))) {
     return reached ? { kind: "exhausted", resetsAt: null } : { kind: "unknown" };
   }
-  if (!reached && (codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now, observedAt))) return { kind: "unknown" };
+  if (!reached && (codex || observation.engine === "claude") && windows.some(window => quotaWindowExpired(window, now, observedAt, freshMs))) return { kind: "unknown" };
   if (observation.engine === "claude" && !reached && windows.some(window => {
     const age = now - quotaWindowTime(window, observedAt);
-    return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= FRESH_QUOTA_MS)
+    return (window.source ?? observation.provenance.source) !== "live" || !(age >= 0 && age <= freshMs)
       || (window.usedPercent >= 100 && window.resetsAt !== null && window.resetsAt > 0
         && window.resetsAt <= nowSeconds && quotaWindowTime(window, observedAt) <= window.resetsAt * 1_000);
   })) return { kind: "unknown" };
@@ -164,7 +166,7 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
   const staleCopilotExhaustion = copilotTranscript && !observationFresh && remaining <= 0
     && exhaustedWindows.length > 0
     && exhaustedWindows.every((window) => window.resetsAt !== null && window.resetsAt > nowSeconds)
-    && now - authCheckedAt <= FRESH_QUOTA_MS;
+    && now - authCheckedAt <= freshMs;
   if (!observationFresh && !staleCopilotExhaustion) {
     return { kind: "unknown" };
   }
@@ -193,13 +195,14 @@ function capacity(observation: DurableQuotaObservation | undefined, now: number,
  * is absent when the reading carries no balance.
  */
 export function accountQuotaVerdict(observations: DurableQuotaObservation[], accountId: string, now = Date.now(),
-  model?: string | null): { capacity: Capacity["kind"]; resetsAt: number | null; observedAt: string | null; paidBalance?: boolean } {
+  model?: string | null): { capacity: Capacity["kind"]; resetsAt: number | null; observedAt: string | null; paidBalance?: boolean; freshMs?: number } {
   const observation = observations.find((item) => item.accountId === accountId);
   const verdict = capacity(observation, now, model);
   const credits = observation?.engine === "codex" ? observation.limits?.credits : undefined;
   return { capacity: verdict.kind, resetsAt: verdict.kind === "exhausted" ? verdict.resetsAt ?? verdict.passedResetsAt ?? null : null,
     observedAt: verdict.kind === "exhausted" && verdict.observedAt !== undefined
       ? new Date(verdict.observedAt).toISOString() : observation?.observedAt ?? null,
+    ...(observation?.provenance.pollMinutes ? { freshMs: quotaFreshMs(observation.provenance) } : {}),
     ...(credits ? { paidBalance: credits.hasCredits && !codexAccountSpendsCredits(accountId) } : {}) };
 }
 
