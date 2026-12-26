@@ -71,7 +71,7 @@ function snapshotFacts(file: RegistryFile, entry: AgentRegistryEntry) {
     artifactBound: Boolean(conversations.some(row => row.generations.some(g => g.id === entry.key.sessionId && g.path === entry.artifactPath))) };
 }
 const SAMPLE_INTERVAL_MS = 60_000;
-type Publication = Pick<AgentProjection, "subject" | "revision"> & { current: () => boolean };
+type Publication = Pick<AgentProjection, "subject" | "revision">;
 type Scan = { metrics: AgentScanMetrics; failures: number; maintenanceAfter: string | null; savedAt?: number };
 
 export class AgentStateService {
@@ -131,7 +131,7 @@ export class AgentStateService {
           for (const result of results) if (result.status === "rejected") console.error("[agent state] changed subject deferred", result.reason);
           await yieldToRuntime();
         }
-        if (allowed()) await this.acknowledge(published);
+        if (allowed()) await this.acknowledge(published, allowed);
       });
       this.running = pending;
       void pending.finally(() => {
@@ -199,7 +199,7 @@ export class AgentStateService {
         await yieldToRuntime();
       }
       if (!allowed()) return;
-      try { await this.acknowledge(published); }
+      try { await this.acknowledge(published, allowed); }
       catch (error) {
         // The entire page remains pending and can be replayed.
         failures += published.length;
@@ -265,12 +265,14 @@ export class AgentStateService {
     latestAgentScan.set(registry, progress);
   }
 
-  private async acknowledge(published: Publication[]) {
+  private async acknowledge(published: Publication[], allowed: () => boolean) {
     if (!published.length) return;
     const { registry, now } = this.ports;
     await registry.deliveryWriteOrBusy({ label: "agent-state.publish-ack" }, () => {
-      // Admission and later siblings may have invalidated an earlier result.
-      acknowledgeAgentProjections(registry, published.filter(item => item.current()), now());
+      // Each publication was verified current when it was made. An active agent's
+      // cursor and transcript move on before the page ends, and that is owed to
+      // the next pass. Only lost custody or a newer stored revision refuses here.
+      if (allowed()) acknowledgeAgentProjections(registry, published, now());
     });
   }
 
@@ -562,9 +564,9 @@ export class AgentStateService {
         return true;
       };
       if (await this.ports.publish(committed, stillCurrent) && stillCurrent()) {
-        const publication = { subject: committed.subject, revision: committed.revision, current: stillCurrent };
+        const publication = { subject: committed.subject, revision: committed.revision };
         if (published) published.push(publication);
-        else await this.acknowledge([publication]);
+        else await this.acknowledge([publication], allowed);
       }
     }
     return committed;

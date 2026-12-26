@@ -21,7 +21,7 @@ import { cachedAgentObservation, clearAgentObservations } from "./projectionCach
 import { AGENT_STATE_POLICY, centralIdleEligible } from "./model";
 import { copyAgentStateRow, readAgentProjection, readAgentStateMetrics, subjectId } from "./store";
 import { VerifiedBackgroundWorkCache } from "@/lib/pipelines/backgroundTasks";
-import { FIXTURE_CONVERSATION, FIXTURE_NOW, FIXTURE_SESSION, fixtureRegistry, fixtureRecords, currentClaudeRecords, type FixtureEngine } from "./testFixture";
+import { FIXTURE_CONVERSATION, FIXTURE_NOW, FIXTURE_SESSION, FIXTURE_TURN, fixtureRegistry, fixtureRecords, currentClaudeRecords, type FixtureEngine } from "./testFixture";
 
 const roots: string[] = [], registries: AgentRegistry[] = [];
 afterEach(() => { clearAgentObservations(); for (const registry of registries.splice(0)) registry.close(); for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -756,14 +756,54 @@ test("one publication batch acknowledges all current subjects in a single regist
   } finally { admission.mockRestore(); }
 });
 
-test("a later publication invalidating an earlier sibling leaves just that sibling pending", async () => {
+test("an active agent's stream events before the page ends keep every publication acknowledged", async () => {
+  const f = await publicationPeers();
+  const active = { engine: "codex" as const, sessionId: FIXTURE_SESSION.slice(0, -1) + 1 }, later = FIXTURE_SESSION.slice(0, -1) + 5;
+  const transcript = path.join(f.root, "active.jsonl");
+  fs.writeFileSync(transcript, fixtureRecords("codex").open.map(row => JSON.stringify(row)).join("\n") + "\n");
+  await f.registry.deliveryWriteOrBusy({ label: "fixture.active" }, () => f.registry.agentStateWrite(file => {
+    const entry = file.entries[`codex:${active.sessionId}`]!;
+    entry.artifactPath = transcript;
+    entry.claimOwner = `structured-host:${JSON.stringify(captureProcessIdentity(process.pid))}`;
+    file.conversations.conversation_peer_1!.generations[0].path = transcript;
+  }));
+  let eventCursor = 1, activeTurnRef = FIXTURE_TURN;
+  f.service.ports.memory = entry => {
+    // The fifth subject is reconciled in a later group than the active one.
+    if (entry.key.sessionId === later) eventCursor++;
+    return entry.key.sessionId === active.sessionId ? { activeTurnRef, pendingAttention: [], eventCursor, startedAt: FIXTURE_NOW } : null;
+  };
+  const filesRevisions: (boolean | undefined)[] = [];
+  f.service.ports.publish = async (row, current) => {
+    if (row.conversationId === "conversation_peer_1") filesRevisions.push(row.pendingFilesRevision);
+    return current();
+  };
+  const cycle = async () => {
+    const before = eventCursor;
+    await f.service.request();
+    f.advance(2_000);
+    expect(eventCursor).toBeGreaterThan(before);
+    expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(0);
+    const row = readAgentProjection(f.registry, subjectId(f.registry.hostEntry(active)!))!;
+    expect(row).toMatchObject({ pendingPublication: false, turnPublished: true, facts: { turn: { value: { localRef: activeTurnRef } } } });
+    expect(row.handoffTurns ?? []).toEqual([]);
+  };
+  for (let index = 0; index < 4; index++) await cycle();
+  expect(filesRevisions).toEqual([true, false, false, false]);
+  activeTurnRef = "native-turn-two";
+  await cycle();
+  await cycle();
+});
+
+test("a newer stored revision of an earlier sibling stays pending when the batch is acknowledged", async () => {
   const f = await publicationPeers();
   let first = "", calls = 0;
   f.service.ports.publish = async row => {
-    if (++calls === 1) first = row.conversationId!;
-    if (calls === 5) await f.registry.deliveryWriteOrBusy({ label: "fixture.invalidate-earlier" }, () => f.registry.agentStateWrite(file => {
-      const conversation = file.conversations[first]!;
-      conversation.turn = { ...conversation.turn, state: "busy" };
+    if (++calls === 1) first = row.subject;
+    if (calls === 5) await f.registry.deliveryWriteOrBusy({ label: "fixture.newer-revision" }, () => f.registry.agentStateWrite((file, readMetrics) => {
+      const metrics = readMetrics();
+      file.agentStates[first]!.revision = ++metrics.revision;
+      file.agentStateMetrics.current = metrics;
     }));
     return true;
   };
@@ -771,7 +811,21 @@ test("a later publication invalidating an earlier sibling leaves just that sibli
   expect(calls).toBe(6);
   expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(1);
   expect(f.registry.agentStateRead(file => Object.values(file.agentStates)
-    .filter(row => row.pendingPublication).map(row => row.conversationId))).toEqual([first]);
+    .filter(row => row.pendingPublication).map(row => row.subject))).toEqual([first]);
+});
+
+test("custody lost while the batch waits for admission acknowledges nothing", async () => {
+  const f = await publicationPeers();
+  const admit = f.registry.deliveryWriteOrBusy.bind(f.registry);
+  const admission = spyOn(f.registry, "deliveryWriteOrBusy").mockImplementation(((options, write) => {
+    if (options.label === "agent-state.publish-ack") f.demote();
+    return admit(options, write);
+  }) as typeof f.registry.deliveryWriteOrBusy);
+  try {
+    await f.service.request();
+    expect(f.publications()).toBe(6);
+    expect(readAgentStateMetrics(f.registry).pendingProjectionPublications).toBe(6);
+  } finally { admission.mockRestore(); }
 });
 
 test("an acknowledgement error rolls back the batch and leaves all six publications eligible for retry", async () => {
