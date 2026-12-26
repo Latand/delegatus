@@ -181,6 +181,13 @@ afterEach(async () => {
   process.kill = realKill;
   setAgentRegistryForTests(null);
   for (const created of tracked.splice(0)) await created.end();
+  // This suite deletes the lanes without a controller reap. Their hosts
+  // are now proven gone, so retire their reservations before deleting them.
+  const { activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+  const owners = new Set(loadPipelines().map(lane => "lane:" + lane.id));
+  for (const worker of activeWorkers()) {
+    if (owners.has(worker.owner)) await releaseWorker(worker.grant_id, "verified-exit");
+  }
   savePipelines([]);
 });
 
