@@ -408,7 +408,7 @@ for (const worker of [false, true]) test(`attach checks the account and launcher
   fs.writeFileSync(file, "");
   const begun = agentRegistry().beginSpawnRequest({
     engine: "codex", cwd: root, transport: "structured", accountId: account.id, origin: { kind: "operator" },
-    explicitProject: "repo-alpha", launchProfile: emptyLaunchProfile({ cwd: root, project: "repo-alpha" }),
+    explicitProject: "repo-alpha", launchProfile: emptyLaunchProfile({ cwd: root, project: "repo-alpha", title: "Resume a terminal session" }),
     launcher: worker ? { conversationId: launcher.conversationId, notify: true } : null,
   });
   if (begun.kind !== "created") throw new Error("expected a launch");
@@ -449,10 +449,24 @@ for (const worker of [false, true]) test(`attach checks the account and launcher
     expect((await attach(member, `spawn:${launcher.launchId}`)).status).toBe(403);
     await check(member, false, false);
     await check(owner, true, true);
+    bindAccountToProject("claude", account.id, "repo-alpha");
+    await check(member, false, false);
     bindAccountToProject("codex", account.id, "repo-alpha");
     await check(member, true, false);
     store.putWorkspaceMember(OTHER, member.id, "member", owner.id, STAMP);
     await check(member, true, true);
+    // The registry still names the listed account, but the CLI follows the
+    // transcript to its actual home. A refusal must survive receipt fallback.
+    const hidden = createManagedCodexAccount("Other terminal", { id: OUTSIDE });
+    const moved = path.join(hidden.sessionsDir, path.basename(file));
+    fs.mkdirSync(hidden.sessionsDir, { recursive: true });
+    fs.renameSync(file, moved);
+    fs.symlinkSync(moved, file);
+    for (const target of [file, launch]) {
+      const response = await attach(member, target);
+      expect(response.status).toBe(403);
+      expect(await response.text()).not.toContain(hidden.id);
+    }
   } finally { scan.mockRestore(); }
 });
 
