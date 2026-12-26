@@ -38643,6 +38643,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
         const retry = page.locator("[data-load-failure] button");
         const shot = (name: string) => page.screenshot({ path: path.join(OUT, `${name}-${size.width}-${scheme}-${lang}.png`) });
         try {
+          page.setDefaultTimeout(5000);
           await page.waitForSelector("[data-account-line-of=default] [data-account-open]");
           for (const [name, trigger, ready] of [
             ["accounts", "[data-account-open]", "[data-account-row]"],
@@ -38664,7 +38665,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
             if (scheme === "dark") {
               await page.keyboard.press("Escape");
               await panel.waitFor({ state: "detached" });
-              await opener.evaluate((el) => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+              await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
               expect(await opener.evaluate((el) => el === document.activeElement)).toBe(true);
             }
             await answer(true);
@@ -38694,8 +38695,9 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
           await retry.focus();
           await page.keyboard.press("Enter");
           await retry.waitFor({ state: "detached" });
+          expect(await sheet.evaluate((el) => el === document.activeElement)).toBe(true);
           await page.keyboard.press("f");
-          expect(await sheet.getAttribute("data-preview-wide")).toBe("true");
+          await page.locator("[data-artifact-preview][data-preview-wide=true]").waitFor({ timeout: 3000 });
           if (lang === "uk") {
             await sheet.locator("[data-preview-about]").click();
             const item = sheet.locator("[data-preview-file='2']");
@@ -38718,6 +38720,7 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
               await page.mouse.move(handle.x + 2, 300);
               await page.mouse.down();
             };
+            await sheet.locator("[role=separator]").waitFor({ timeout: 3000 });
             await drag();
             await page.mouse.move(size.width - 641, 300);
             expect((await sheet.boundingBox())!.width).toBe(641);

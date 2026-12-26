@@ -23,9 +23,10 @@ export function LimitsCaption({ className }: { className: string }) {
 
 /** The sidebar opens one account with its controls, plus a compact row for
     each other account. Bound the list just as the real scroller is bounded. */
-export function AccountsPanelShell({ state, placement = "footer", onClose, pending = false, children }: {
+export function AccountsPanelShell({ state, placement = "footer", focusAccountId, onClose, pending = false, children }: {
   state: EngineAccountsState;
   placement?: "footer" | "header";
+  focusAccountId?: string | null;
   onClose: () => void;
   pending?: boolean;
   children: ReactNode;
@@ -33,10 +34,13 @@ export function AccountsPanelShell({ state, placement = "footer", onClose, pendi
   const { t } = useLocale();
   const phone = useIsMobile();
   const { engine, mutation } = state;
-  const rows = state.accounts.length + (state.inactive?.length ? 1 : 0);
-  const height = placement === "footer" && !phone
-    ? 141 + Math.min(140 + 70 * Math.max(0, rows - 1), 560)
-    : undefined;
+  // Reserve the header and add/cleanup rows (Claude also has a provider
+  // row), one expanded account, then the compact rows with or without meters.
+  const controls = engine === "claude" ? 161 : 119;
+  const expanded = focusAccountId ?? state.active;
+  const compact = state.accounts.reduce((px, account) => account.id === expanded ? px : px + (account.limits ? 72 : 34), 0);
+  const list = 154 + compact + (state.inactive?.length ? 34 : 0);
+  const height = placement === "footer" && !phone ? controls + Math.min(list, 560) : undefined;
   const closeRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   /* The whole dialog stays inside the viewport: it is anchored by one edge

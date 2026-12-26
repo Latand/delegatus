@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { FileGrantContext } from "@/components/feed/fileGrant";
 import { LoadFailure } from "@/components/onDemand/LoadFailure";
@@ -48,6 +48,12 @@ export function PreviewSheet({ open, mobile, onClose, onGo, onWide }: {
   const [again, setAgain] = useState(0);
   const request = `${open.nonce}:${again}`;
   const body = usePart(previewBody);
+  // The keyboard may be on Retry when its button leaves the sheet.
+  useLayoutEffect(() => {
+    if (!body.ready && !body.failure && isTopLayer() && document.activeElement === document.body) {
+      containerRef.current?.focus({ preventScroll: true });
+    }
+  }, [body, containerRef, isTopLayer]);
   const read = useArtifact(file, request, body.ready);
   const { meta, failure } = read;
 
