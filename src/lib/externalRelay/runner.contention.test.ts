@@ -162,7 +162,7 @@ test("a reply below a long bot answer resumes the same owner conversation and re
       // A continuation replays the recent window and reply chain even when the
       // conversation already saw those rows; the trigger's text travels once.
       expect(JSON.parse(prompt.match(/<conversation>\n([\s\S]*?)\n<\/conversation>/)![1]!)).toEqual([
-        { ...root, sent_at_local: expect.any(String) }, { ...parent, sent_at_local: expect.any(String) },
+        { ...root, sent_at_local: expect.any(String) }, { ...parent, author: { ...parent.author, name: "self" }, sent_at_local: expect.any(String) },
         { ...next, sent_at_local: expect.any(String), text: undefined, text_reference: "owner_request.text" }]);
       expect(JSON.parse(prompt.match(/<owner_request>\n([\s\S]*?)\n<\/owner_request>/)![1]!))
         .toEqual({ message_id: next.id, text: next.text, request_text: followup.input.request_text });
@@ -223,18 +223,22 @@ for (const language of ["en", "uk"] as const) test(`an oversized ${language} ins
   } finally { selected.mockRestore(); await service.close(); }
 });
 
-test("owner keeps executing after an early lost service lease and sends one keyed answer", async () => {
+test("owner lease loss stops execution while the ledger is locked and survives replay in a new process", async () => {
   let beats = 0, stops = 0, observing = false;
-  const keys: string[] = [];
+  let releaseLedger: (() => void) | undefined;
+  const deliveryRoutes: string[] = [];
   let lost!: () => void;
   const leaseLost = new Promise<void>(resolve => { lost = resolve; });
-  const service = await startTestRelay((req, body) => {
+  const service = await startTestRelay(async req => {
     if (req.url!.endsWith("/heartbeat")) {
-      if (++beats > 1) { return { status: 409, body: { error: { code: "lease_lost" } } }; }
+      if (++beats > 1) {
+        releaseLedger ??= await holdLedger();
+        return { status: 409, body: { error: { code: "lease_lost" } } };
+      }
       return { body: { status: "ok" } };
     }
-    if (req.url!.endsWith("/send")) { keys.push((body as { client_key: string }).client_key); return { body: cloneReceipt() }; }
-    throw new Error("a lost lease must use the keyed answer path");
+    deliveryRoutes.push(req.url!);
+    return { body: { status: "ok" } };
   });
   const relay = clonePairing(service.origin);
   relay.targets[0] = { ...relay.targets[0]!, id: "target_1", enabled: true, ownerTier: true, engine: "codex", model: "auto", hardCapMinutes: 30 };
@@ -249,30 +253,44 @@ test("owner keeps executing after an early lost service lease and sends one keye
   });
   const clock = requestClock();
   let settled = false;
+  let pending: ReturnType<typeof runClaimedRequest> | undefined;
   try {
     const request = { ...contextRequest, request_id: "contention_lease_lost", answer: { ...contextRequest.answer, max_chars: 4000 }, owner_delivery: { chat_id: -1000000000101, reply_to_message_id: 51, message_thread_id: null },
       liveness: { ...contextRequest.liveness, heartbeat_interval_s: 2, stall_window_s: 30 }, input: { ...contextRequest.input, conversation: contextRequest.input.conversation.map(message => ({ ...message, text: "Дай зведення новин" })), tools: [], requester: { ...contextRequest.input.requester, is_owner: true } } };
-    const pending = runClaimedRequest(relay, request, undefined, { leaseWorker: false, ownerPorts: {
+    pending = runClaimedRequest(relay, request, undefined, { leaseWorker: false, ownerPorts: {
       launch: async () => ({ status: 202, body: { conversationId: "conversation_contention_lost", initialMessage: "delivered" } }),
       observe: async () => { observing = true; await leaseLost; return { state: "ended", finalText: relayReply("Збережена відповідь") }; },
       stop: async () => { stops++; },
     } }).then(value => { settled = true; return value; }, error => { settled = true; throw error; });
     await clock.drive(() => observing);
     clock.advance(2100);
+    await clock.drive(() => stops > 0);
+    expect(settled).toBe(false);
+    const turn = readRunLedger().runs.find(row => row.requestId === request.request_id)?.ownerTurn;
+    expect(turn).toMatchObject({ admissionComplete: true });
+    expect(turn?.cancel).toBeUndefined();
+    expect(deliveryRoutes).toEqual([]);
+    releaseLedger?.();
     await clock.drive(() => settled);
-    expect(await pending).toMatchObject({ outcome: "answered", answer: { text: "Збережена відповідь" } });
-    expect(stops).toBe(0);
-    expect(keys).toHaveLength(1);
+    expect(await pending).toBeNull();
+    expect(stops).toBe(1);
+    expect(deliveryRoutes).toEqual([]);
     const replay = Bun.spawn([process.execPath, "-e", `
       Date.now = () => Number(process.env.FIXTURE_NOW);
       const { runClaimedRequest } = await import("./src/lib/externalRelay/runner");
-      const result = await runClaimedRequest(JSON.parse(process.env.FIXTURE_RELAY), JSON.parse(process.env.FIXTURE_REQUEST));
-      console.log(JSON.stringify({ outcome: result?.outcome }));
+      const { readAnswerRecord } = await import("./src/lib/externalRelay/answers");
+      const relay = JSON.parse(process.env.FIXTURE_RELAY), request = JSON.parse(process.env.FIXTURE_REQUEST);
+      const result = await runClaimedRequest(relay, request);
+      const record = readAnswerRecord(relay.id, request.target_id, request.request_id);
+      console.log(JSON.stringify({ result, state: record?.state, outcome: record?.outcome, delivery: record?.delivery }));
     `], { cwd: process.cwd(), env: { ...process.env, FIXTURE_NOW: String(clock.now()), FIXTURE_RELAY: JSON.stringify(relay), FIXTURE_REQUEST: JSON.stringify(request) },
       stdout: "pipe", stderr: "pipe" });
     const [output, errors, code] = await Promise.all([new Response(replay.stdout).text(), new Response(replay.stderr).text(), replay.exited]);
     expect({ code, errors }).toEqual({ code: 0, errors: "" });
-    expect(output.trim().split("\n").at(-1)).toBe(JSON.stringify({ outcome: "answered" }));
-    expect(keys).toHaveLength(1);
-  } finally { clock.close(); journal.mockRestore(); selected.mockRestore(); await service.close(); }
+    expect(output.trim().split("\n").at(-1)).toBe(JSON.stringify({ result: null, state: "finished", outcome: "lease_lost", delivery: null }));
+    expect(deliveryRoutes).toEqual([]);
+  } finally {
+    try { releaseLedger?.(); if (pending) { await clock.drive(() => settled); await pending; } }
+    finally { clock.close(); journal.mockRestore(); selected.mockRestore(); await service.close(); }
+  }
 }, 60000);

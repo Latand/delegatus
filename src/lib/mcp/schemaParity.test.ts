@@ -1,3 +1,5 @@
+import { OWNER_CHAT_ACTIONS } from "@/lib/externalRelay/ownerChats";
+import { ownerHistoryInputSchema } from "@/lib/externalRelay/ownerHistory";
 import { withTaskDue } from "@/lib/tasks/taskDue.fixture";
 import { expect, test } from "bun:test";
 import { registerPipelineTick } from "@/lib/pipelines/controllerSignal";
@@ -117,6 +119,11 @@ test("relay_owner_history advertises and dispatches optional message filters thr
     expect(properties).toMatchObject({ since: { type: "string", maxLength: 32 }, sinceMessageId: id, topicId: id,
       order: { enum: ["oldest-first", "newest-first"] }, cursor: { maxLength: 400 } });
     expect(tool.inputSchema.required).toEqual(["action"]);
+    // Every action an implementation accepts is advertised, and nothing else is.
+    const { action, kind } = properties as Record<string, { enum: string[] }>;
+    const implemented = [...ownerHistoryInputSchema.shape.action.options, "media", "owner_tools", ...OWNER_CHAT_ACTIONS];
+    expect([...action!.enum].sort()).toEqual([...implemented].sort());
+    expect([...kind!.enum].sort()).toEqual(["business", "clone_private", "group", "pinned", "searchable"]);
 
     const args = { action: "messages", chat: "-101" };
     const timestamp = { ...args, since: "2026-10-12T09:00:00.123456+03:00", topicId: 1, order: "newest-first" };

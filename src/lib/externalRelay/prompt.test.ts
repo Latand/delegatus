@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { actionTargetRule, addressingStep, answerPrompt, serviceEventRule, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
+import { actionTargetRule, addressingStep, answerPrompt, promptConversationMessage, replyTargetRule, serviceEventRule, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
 import { richRequest } from "./rich.fixture";
 import type { RelayConversation } from "./conversations";
 import { ownerRequest, x1Request } from "./toolLoop.fixture";
@@ -14,6 +14,30 @@ type OwnerPromptMessage = Omit<ExternalRelayRequest["input"]["conversation"][num
   text?: string;
   text_reference?: "owner_request.text" | "bridge_report.reportText";
 };
+
+test("clone prompt labels only messages the service marked as self", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const current = contextRequest.input.conversation[0]!;
+  const history = [
+    { ...current, id: "own-reply", author: { key: "assistant", self: true, origin: "bot", name: "User" }, text: "My previous answer." },
+    { ...current, id: "participant-reply", author: { key: "member", self: false, origin: "user", name: "User" }, text: "Participant's reply." },
+    { ...current, id: "other-bot-reply", author: { key: "other-bot", self: false, origin: "bot", name: "Other Bot" }, text: "Other bot's reply." },
+  ];
+  const raw = { ...contextRequest, input: { ...contextRequest.input, conversation: [...history, current] } };
+  const request = requestSchema.parse(raw);
+  const owner = { messageId: current.id, text: current.text, requestText: null };
+  for (const prompt of [answerPrompt(request), ownerRunPrompt(request, owner, 1),
+    ownerContinuationPrompt(request, owner, 1, { seen: [], staticDigest: null }).prompt]) {
+    const rows = section(prompt, "conversation") as OwnerPromptMessage[];
+    expect(rows.filter(row => history.some(message => message.id === row.id))
+      .map(({ id, text, author }) => ({ id, text, author }))).toEqual([
+      { id: "own-reply", text: "My previous answer.", author: { key: "assistant", self: true, name: "self" } },
+      { id: "participant-reply", text: "Participant's reply.", author: { key: "member", self: false, name: "User" } },
+      { id: "other-bot-reply", text: "Other bot's reply.", author: { key: "other-bot", self: false, name: "Other Bot" } },
+    ]);
+  }
+  expect(request.input.conversation[0]?.author.name).toBe("User");
+});
 
 function longReplyRequest() {
   const request = requestSchema.parse(contextRequest);
@@ -44,7 +68,7 @@ test("structured owner prompt builders fit escaped history while preserving the 
     expect(Buffer.byteLength(prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
     const messages = section(prompt, "conversation") as OwnerPromptMessage[];
     expect(messages.find(message => message.id === current.id)).toEqual({ ...current, text: undefined, text_reference: "owner_request.text" });
-    expect(messages.find(message => message.id === parent.id)).toEqual(parent);
+    expect(messages.find(message => message.id === parent.id)).toEqual(promptConversationMessage(parent));
     expect(messages.length).toBeLessThan(request.input.conversation.length);
   }
   const initial = ownerRunPrompt(request, owner, 1);
@@ -61,7 +85,7 @@ test("structured owner prompt builders fit escaped history while preserving the 
   const next = { ...current, id: "reply-to-omitted", reply_to: omitted.id };
   const followup = { ...request, input: { ...request.input, respond_to: next.id, conversation: [omitted, next] } };
   const continued = ownerContinuationPrompt(followup, { ...owner, messageId: next.id }, 1, { seen: cursor.seen, staticDigest: cursor.digest }).prompt;
-  expect((section(continued, "conversation") as typeof sent).find(message => message.id === omitted.id)).toEqual(omitted);
+  expect((section(continued, "conversation") as typeof sent).find(message => message.id === omitted.id)).toEqual(promptConversationMessage(omitted));
   expect(JSON.stringify(request)).toBe(original);
 });
 
@@ -78,7 +102,7 @@ test("owner continuation retains inbound context and oversized memory without ad
   expect(section(turn.context!, "short_term_memory")).toBe(request.input.short_term_memory!);
   const retained = section(turn.context!, "conversation") as OwnerPromptMessage[];
   expect(retained.find(message => message.id === current.id)).toEqual({ ...current, text: undefined, text_reference: "owner_request.text" });
-  expect(retained.find(message => message.id === parent.id)).toEqual(parent);
+  expect(retained.find(message => message.id === parent.id)).toEqual(promptConversationMessage(parent));
   expect(turn.seen).toContain(current.id);
   expect(turn.seen).not.toContain(parent.id);
   expect(turn.seen).not.toContain("earlier-0");
@@ -108,7 +132,17 @@ test("a witnessed agent answer stays visible when it is the current reply target
   const record = { seen: cursor.seen, staticDigest: cursor.digest, anchors: [root.id, parent.id], conversationId: "conversation_current",
     answerWitness: { conversationId: "conversation_current", inReplyTo: root.id, textSha256: createHash("sha256").update(parent.text).digest("hex") } };
   const turn = ownerContinuationPrompt(followup, instruction, 1, record);
-  expect(section(turn.prompt, "conversation")).toEqual([root, parent, { ...next, text: undefined, text_reference: "owner_request.text" }]);
+  expect(section(turn.prompt, "conversation")).toStrictEqual([
+    root,
+    { ...parent, author: { ...parent.author, name: "self" } },
+    {
+      id: next.id,
+      author: next.author,
+      sent_at: next.sent_at,
+      reply_to: next.reply_to,
+      text_reference: "owner_request.text",
+    },
+  ]);
   expect(section(turn.prompt, "owner_reply_context")).toMatchObject({ message_id: parent.id });
   expect(Buffer.byteLength(turn.prompt)).toBeLessThanOrEqual(MAX_STRUCTURED_TEXT_BYTES);
   expect(turn.seen).toContain(parent.id);
@@ -420,7 +454,7 @@ test("every legacy request retains its conversation and search guidance section"
   for (const item of cases) {
     const request = requestSchema.parse(item.request);
     const prompt = answerPrompt(request);
-    expect(section(prompt, "conversation")).toEqual(request.input.conversation);
+    expect(section(prompt, "conversation")).toEqual(request.input.conversation.map(message => promptConversationMessage(message)));
     expect(prompt.match(/<search_guidance>\n[\s\S]+?\n<\/search_guidance>/g)).toHaveLength(1);
   }
 });
@@ -649,4 +683,71 @@ test("a progress line is requested only where the runner shows it as a note", ()
     expect(answerPrompt(notes, "claude", { progressNote: true })).not.toBe(answerPrompt(notes, "claude"));
     expect(toolRoundPrompt(notes, 1, { ...round, progressNote: true }, "codex")).not.toBe(toolRoundPrompt(notes, 1, round, "codex"));
   } finally { setSystemTime(); }
+});
+
+function replyTargetCase(triggerTarget: string) {
+  const base = requestSchema.parse(sampleRequest);
+  const template = base.input.conversation[0]!;
+  const inWindow = { ...template, id: "in-window-target", text: "The target is here", reply_to: null };
+  const earlier = { ...template, id: "earlier-reply", text: "Earlier reply", reply_to: inWindow.id };
+  const trigger = { ...template, id: "outside-reply", text: "Is this implemented already?", reply_to: triggerTarget,
+    quote: { text: "the quoted part", position: 4 }, external_reply_context: "Context from another chat" };
+  const request: ExternalRelayRequest = { ...base, input: { ...base.input, conversation: [inWindow, earlier, trigger], respond_to: trigger.id } };
+  return { request, earlier, trigger, owner: { messageId: trigger.id, text: trigger.text, requestText: null } };
+}
+const emptyRecord = () => ({ seen: [], staticDigest: null }) as unknown as RelayConversation;
+const occurrences = (text: string, part: string) => text.split(part).length - 1;
+
+test("a reply whose target is outside the window is marked with the fetch rule in every prompt; an in-window reply is not", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const { request, earlier, trigger, owner } = replyTargetCase("outside-target");
+  const prompts = [answerPrompt(request), toolRoundPrompt(request, 1, { results: [], callsLeft: 16, final: false }),
+    conversationTurnPrompt(request, emptyRecord(), "[round]").prompt,
+    ownerRunPrompt(request, owner, 1), ownerContinuationPrompt(request, owner, 1, { seen: [], staticDigest: null }).prompt];
+  for (const prompt of prompts) {
+    const rows = section(prompt, "conversation") as Record<string, unknown>[];
+    expect(rows.find(row => row.id === trigger.id)).toMatchObject({ reply_to: "outside-target", reply_target: "not_in_conversation",
+      quoted_part_of_replied_to_message: trigger.quote, untrusted_external_reply_context_from_another_chat: trigger.external_reply_context });
+    expect(rows.find(row => row.id === earlier.id)).toEqual(earlier);
+    expect(occurrences(prompt, replyTargetRule)).toBe(1);
+  }
+});
+
+test("an in-window or already-seen reply target adds neither the marker nor the rule", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const inWindow = replyTargetCase("in-window-target");
+  const seen = replyTargetCase("outside-target");
+  const seenRecord = { seen: ["outside-target"], staticDigest: null };
+  const prompts = [answerPrompt(inWindow.request), toolRoundPrompt(inWindow.request, 1, { results: [], callsLeft: 16, final: false }),
+    conversationTurnPrompt(inWindow.request, emptyRecord(), "[round]").prompt,
+    ownerRunPrompt(inWindow.request, inWindow.owner, 1), ownerContinuationPrompt(inWindow.request, inWindow.owner, 1, { seen: [], staticDigest: null }).prompt,
+    // A row shown in an earlier turn of the same conversation still resolves the link.
+    conversationTurnPrompt(seen.request, { ...emptyRecord(), seen: seenRecord.seen }, "[round]").prompt,
+    ownerContinuationPrompt(seen.request, seen.owner, 1, seenRecord).prompt];
+  for (const prompt of prompts) {
+    expect(prompt).not.toContain("reply_target");
+    expect(occurrences(prompt, replyTargetRule)).toBe(0);
+  }
+});
+
+test("an owner reply to an answer whose request replied outside the window names that hop and marks its row", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const base = requestSchema.parse(contextRequest);
+  const template = base.input.conversation[0]!;
+  const asked = { ...template, id: "group-request", text: "Is this feature implemented?", reply_to: "replied-feature",
+    author: { key: "another-member", name: "Member", self: false } };
+  const answer = { ...template, id: "assistant-answer", text: "I could not tell which feature.", reply_to: asked.id,
+    author: { key: "assistant", name: "Assistant", self: true } };
+  const current = { ...template, id: "owner-followup", text: "There was a reply there", reply_to: answer.id };
+  base.input.conversation = [asked, answer, current];
+  base.input.respond_to = current.id;
+  base.input.tools = [];
+  const owner = { messageId: current.id, text: current.text, requestText: null };
+  for (const prompt of [ownerRunPrompt(base, owner, 1), ownerContinuationPrompt(base, owner, 1, { seen: [], staticDigest: null }).prompt]) {
+    expect(section(prompt, "owner_reply_context")).toEqual({ message_id: answer.id, reply_to: asked.id,
+      earlier_request: { message_id: asked.id, reply_to: "replied-feature" } });
+    expect((section(prompt, "conversation") as Record<string, unknown>[]).find(row => row.id === asked.id))
+      .toMatchObject({ reply_to: "replied-feature", reply_target: "not_in_conversation" });
+    expect(occurrences(prompt, replyTargetRule)).toBe(1);
+  }
 });

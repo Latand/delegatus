@@ -500,6 +500,27 @@ test("an explicitly named Claude account outside the pool goes THROUGH the healt
   expect((refused as { accountIds?: string[] }).accountIds).toContain(claudeSpare);
 });
 
+test("the incumbent fallback reaches the health check and remains excluded from new seats", async () => {
+  registryWith(reserved, [observation(reserved, 25), observation(spare, 5)], claudeReserved);
+  seedAccountSource(BINDINGS_SOURCE, { schemaVersion: 1, bindings: [
+    { engine: "codex", accountId: reserved, project: ATLAS, createdAt: new Date(NOW).toISOString() },
+    { engine: "codex", accountId: spare, project: ATLAS, createdAt: new Date(NOW).toISOString(), fallback: true },
+    { engine: "claude", accountId: claudeReserved, project: ATLAS, createdAt: new Date(NOW).toISOString(), fallback: true },
+  ] });
+  const rotate = (id?: string, incumbent?: string) =>
+    resolveHealthySpawnAccount("codex", id, ATLAS, null, undefined, "seat-recovery", incumbent);
+  expect((await rotate(spare, spare)).accountId).toBe(spare);
+  expect((await rotate()).accountId).toBe(reserved);
+  await expect(rotate(spare, reserved)).rejects.toThrow("is not allowed");
+  // No valid credentials in this fixture. A retained Claude account must
+  // still reach the normal authentication check.
+  const refused = await resolveHealthySpawnAccount("claude", claudeReserved, ATLAS, null, undefined, "seat-recovery", claudeReserved)
+    .then(() => null, (error: unknown) => error);
+  expect((refused as { accountIds?: string[] }).accountIds).toContain(claudeReserved);
+  await expect(resolveHealthySpawnAccount("claude", claudeSpare, ATLAS, null, undefined, "seat-recovery", claudeSpare))
+    .rejects.toThrow(`allowed claude accounts: ${claudeReserved}`);
+});
+
 test("a damaged binding record refuses the AUTOMATIC pick and stands out of an explicit choice's way", async () => {
   registryWith(spare, []);
   fs.mkdirSync(STATE, { recursive: true });

@@ -356,13 +356,14 @@ function cardText(project: string, card: SeatTickCard, at: string, existing?: Bo
     host-recovery keep their monitor ref here as well. */
 function cardDetails(card: SeatTickCard): string {
   const fact = `${CARD_FACT_PREFIX} ${cardFact(card)}`;
-  if (card.kind === "disk-pressure" && card.cleanupReport) return `${fact}\n${DISK_CLEANER_CARD_MARKER}`;
+  if (card.kind === "disk-pressure" && card.cleanupReport) return [fact, DISK_CLEANER_CARD_MARKER, ...(card.cleanupReport === "success" ? [CLEAN_REPORT] : [])].join("\n");
   if (card.kind !== "auto-rotation" && card.kind !== "host-recovery") return fact;
   const marker = `${MONITOR_REF_PREFIX} ${card.ref}`;
   return [fact, card.record ? redactBounded(card.record, CARD_TEXT_LIMIT) : "", marker].filter(Boolean).join("\n\n");
 }
 
 const CARD_FACT_PREFIX = "monitor-fact:";
+const CLEAN_REPORT = "monitor-cleaner-success";
 const DISK_CLEANER_CARD_MARKER = "monitor-cleaner-report";
 
 /** Stable across checks and restarts, including after the create receipt expires.
@@ -381,7 +382,7 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
     if (task.status !== "done" || canonicalOrchestratorProject(task.project) !== project || taskMonitorRef(task) !== card.ref) return false;
     // A monitor-resolved condition can recur. A later board move replaces its
     // timestamp or names its actor, so a seat/operator dismissal still holds.
-    if (!task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
+    if (card.kind !== "auto-rotation" && !task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
     const fact = task.details?.match(/^monitor-fact: ([a-f0-9]{64})$/m)?.[1];
     if (fact) return fact === expected;
     // Legacy creates stored their occurrence identity in the receipt. Use it
@@ -467,14 +468,15 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       const previous = existing ?? state.tasks.findLast(task => canonicalOrchestratorProject(task.project) === project && taskMonitorRef(task) === card.ref);
       const text = cardText(project, card, at, previous);
       const details = cardDetails(card);
-      if (previous?.text === text && previous.details === details && (card.state !== "resolved" || previous.status === "done")) return unchanged;
+      const board = card.state === "resolved" && card.cleanupReport === "success" ? "hidden" : "shown";
+      if (previous?.text === text && previous.details === details && previous.board === board && (card.state !== "resolved" || previous.status === "done")) return unchanged;
       const created = previous ? null : createTask(state.tasks, { project, text, details, placement: "unplaced",
         clientRequestId: monitorClientRequestId(`${card.ref}:${project}`) }, state.recentCreates, { allowBoardOverflow: true });
       if (created && !created.ok) return { state: undefined, result: false };
       const id = previous?.id ?? (created?.ok ? created.task.id : null);
       if (!id) return { state: undefined, result: false };
       const patched = patchTask(created?.ok ? created.tasks : state.tasks, id,
-        { text, details, ...(card.state === "resolved" ? { status: "done" } : {}) }, at, { allowBoardOverflow: true });
+        { text, details, board, ...(card.state === "resolved" ? { status: "done" } : {}) }, at, { allowBoardOverflow: true });
       return patched.ok ? { state: { ...state, tasks: patched.tasks, recentCreates: created?.ok ? created.recentCreates : state.recentCreates }, result: true }
         : { state: undefined, result: false };
     }
@@ -482,8 +484,10 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       if (!existing) return unchanged;
       const resolvedAt = new Date().toISOString();
       const closed = patchTask(state.tasks, existing.id, { status: "done",
+        ...(card.kind === "disk-pressure" && existing.details?.split("\n").includes(CLEAN_REPORT) ? { board: "hidden" } : {}),
         details: `monitor-resolved-at: ${resolvedAt}\n\n${existing.details ?? ""}`.trim(),
       }, resolvedAt);
+      if (!closed.ok && card.kind === "auto-rotation") throw new Error(closed.error);
       return closed.ok
         ? { state: { tasks: closed.tasks, recentCreates: state.recentCreates }, result: true }
         : { state: absorbed ? state : undefined, result: false };
@@ -502,6 +506,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       if (card.kind === "check-errors" && existing.details?.split("\n").includes(details)) return unchanged;
       if (existing.text === text && existing.details === details) return unchanged;
       const updated = patchTask(state.tasks, existing.id, { text, details });
+      if (!updated.ok && card.kind === "auto-rotation") throw new Error(updated.error);
       return updated.ok
         ? { state: { tasks: updated.tasks, recentCreates: state.recentCreates }, result: true }
         /* The condition is on the board either way; only its wording is stale. */
@@ -517,6 +522,7 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
         && taskMonitorRef(task) === card.ref);
       if (completed) {
         const reopened = patchTask(state.tasks, completed.id, { status: "inbox", text, details });
+        if (!reopened.ok && card.kind === "auto-rotation") throw new Error(reopened.error);
         return reopened.ok
           ? { state: { tasks: reopened.tasks, recentCreates: state.recentCreates }, result: true }
           : { state: absorbed ? state : undefined, result: false };
@@ -529,7 +535,8 @@ export function ensureSeatTickCard(project: string, card: SeatTickCard, at: stri
       placement: "unplaced",
       // New facts have independent receipts even while a completed fact's receipt remains.
       clientRequestId: monitorClientRequestId(`${card.ref}:${project}:${cardFact(card)}`),
-    }, state.recentCreates, { allowBoardOverflow: card.ref === "seat-recovery-blocked" });
+    }, state.recentCreates, { allowBoardOverflow: true });
+    if (!created.ok && card.kind === "auto-rotation") throw new Error(created.error);
     if (!created.ok) return { state: absorbed ? state : undefined, result: false };
     if (created.replay) return unchanged;
     return { state: { tasks: created.tasks, recentCreates: created.recentCreates }, result: true };
@@ -1880,7 +1887,8 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
       monitorPromptUnchanged,
       mandateCarriesContract: input.seat?.mandateCarriesTickContract === true,
     }) };
-  const text = payload.text;
+  const refusal = input.state.autoRotation?.wakeRefusal;
+  const text = refusal ? `Automatic rotation notice refused: ${refusal}\n\n${payload.text}` : payload.text;
   if (renderedVerdict.kind === "wake") {
     renderedVerdict.deferred += renderedVerdict.items.length - payload.items.length;
     if (renderedVerdict.catchUp && payload.items.length < renderedVerdict.items.length) {
@@ -1908,6 +1916,7 @@ function alarmPayload(input: SeatTickCheckInput, verdict: Extract<SeatTickVerdic
     priorReportKeys: input.state.reportsOwed?.map(entry => entry.key),
     frozenText: text,
   });
+  if (refusal) commit!.rotationRefusalShown = refusal;
   return { text, commit: commit!, renderedVerdict };
 }
 
@@ -3135,7 +3144,9 @@ async function check(
        so a successor's first wake still carries it. */
     const orders = seatTickOrders(sources, input.project, input.seat.conversationId, state.ordersShown);
     const clientMessageId = wakeClientMessageId(input.project, input.seat.seatEpoch, verdict, {
-      fingerprint: input.changeFingerprint,
+      fingerprint: state.autoRotation?.wakeRefusal
+        ? crypto.createHash("sha256").update(JSON.stringify([input.changeFingerprint, state.autoRotation.wakeRefusal])).digest("hex")
+        : input.changeFingerprint,
       lastWakeAt: input.state.lastWakeAt,
       releasedWake: input.state.releasedWake ?? null,
       /* The same row the message below reads its prompt from, read once: the

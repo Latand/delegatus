@@ -13,7 +13,7 @@ import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import { ExternalRelayError } from "./errors";
 import { selectOwnerDestination } from "./ownerDestination";
-import { hasRequesterRelayCustody, liveOwnerRelayConversation } from "./ownerAuthority";
+import { hasRequesterRelayCustody, ownerRelayTurnOpen } from "./ownerAuthority";
 import type { RelayStore } from "./store";
 
 const ownerRequired = () => new ExternalRelayError("owner_required", 403);
@@ -39,7 +39,7 @@ export function requesterMcpAuthority(req: NextRequest) {
   const conversation = callerConversationId(req);
   if (!conversation) throw ownerRequired();
   const authorize = (store?: RelayStore) => {
-    if (req.signal.aborted || callerConversationId(req) !== conversation || liveOwnerRelayConversation(conversation)
+    if (req.signal.aborted || callerConversationId(req) !== conversation || ownerRelayTurnOpen(conversation)
       || hasRequesterRelayCustody(conversation)) throw ownerRequired();
     const registry = agentRegistry();
     const snapshot = registry.readOnlySnapshot();

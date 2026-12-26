@@ -156,26 +156,33 @@ function listItemContentIndent(marker: string) {
   return indentColumns(leading) + Array.from(itemMarker).length + Math.min(4, Math.max(1, indentColumns(padding)));
 }
 
+function mentionableAuthors(input: ExternalRelayRequest["input"]): Set<string> {
+  if (input.mentionable !== undefined) return new Set(input.mentionable);
+  const allowed = new Set<string>(), denied = new Set<string>();
+  for (const { author } of input.conversation) {
+    if (author.self || author.tags?.some(tag => ["bot", "assistant", "channel", "anonymous"].includes(tag))) denied.add(author.key);
+    else allowed.add(author.key);
+  }
+  if (input.requester) {
+    const who = input.requester;
+    if (who.is_anonymous_admin) denied.add(who.key); else allowed.add(who.key);
+  }
+  for (const key of ["assistant", "bot", "channel", "anonymous", ...denied]) allowed.delete(key);
+  return allowed;
+}
+
 export function checkedMentions(value: unknown, text: string, format: string, request: ExternalRelayRequest): RelayMention[] {
   if (value === undefined) return [];
   if (!Array.isArray(value) || value.length > Math.min(16, request.input.format?.mentions?.max_items ?? 16)) return malformed();
   if (!value.length) return [];
   if (format !== "rich_markdown" || !request.features?.includes("relay_rich_messages") || Array.from(text).length > 32000 || /\p{Cs}/u.test(text)) return malformed();
   const { points, leaves } = sourceLeaves(text);
-  const allowed = new Set<string>(), denied = new Set<string>();
-  for (const { author } of request.input.conversation) {
-    if (author.self || author.tags?.some(tag => ["bot", "assistant", "channel", "anonymous"].includes(tag))) denied.add(author.key);
-    else allowed.add(author.key);
-  }
-  if (request.input.requester) {
-    const who = request.input.requester;
-    if (who.is_anonymous_admin) denied.add(who.key); else allowed.add(who.key);
-  }
+  const allowed = mentionableAuthors(request.input);
   let previousEnd = 0;
   return value.map(raw => {
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || Object.keys(raw).sort().join(",") !== "author_key,length,offset") return malformed();
     const { author_key, offset, length } = raw;
-    if (typeof author_key !== "string" || !opaque.test(author_key) || /^\d+$/.test(author_key) || !allowed.has(author_key) || denied.has(author_key) || ["assistant", "bot", "channel", "anonymous"].includes(author_key)
+    if (typeof author_key !== "string" || !opaque.test(author_key) || /^\d+$/.test(author_key) || !allowed.has(author_key)
       || !Number.isInteger(offset) || !Number.isInteger(length) || offset < previousEnd || offset > 31999 || length < 1 || length > Math.min(128, request.input.format?.mentions?.max_label_chars ?? 128) || offset + length > points.length) return malformed();
     const label = points.slice(offset, offset + length).join("");
     if (!label.trim() || /[\p{Cc}\p{Cs}]/u.test(label) || leaves[offset]! <= 0) return malformed();

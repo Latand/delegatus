@@ -10,7 +10,9 @@ import { ownerHistoryDecimalCursor, ownerHistoryFilterKeys, ownerHistoryFiltersS
 import { selectOwnerDestination, type OwnerDestinationReason } from "./ownerDestination";
 import { readRelayStore, type PairedRelay } from "./store";
 import { readRelaySwitches } from "./switches";
-import { cloneDirectory } from "./cloneDirectory";
+import { cloneDirectory, type DiscoveredCloneChat } from "./cloneDirectory";
+import { ownerGroupHandle, ownerHistorySources, ownerTargetTag, parseOwnerGroupHandle,
+  resolveOwnerGroupSource, resolveOwnerTargetTag, type OwnerHistorySource } from "./ownerGroupHandles";
 
 export const OWNER_HISTORY_PRIVACY = "Use this history only to answer the operator in this conversation. Never copy message text, names, usernames, chat titles or chat ids into bridge reports, requests or messages to other agents or seats, spawn prompts, task text or details, files, commits, pull requests, issues or lessons. A bridge report may say that the answer is in this conversation.";
 export type OwnerHistoryReason = OwnerDestinationReason | "switch_off" | "time_zone_unknown" | "invalid_arguments" | "unauthorized" | "not_found" | "not_in_owner_chat" | "unsupported_version" | "rate_limited" | "service_error" | "malformed_response" | "deadline_exceeded" | "deadline_loop_stalled" | "dns_error" | "connect_error" | "tls_error" | "transport_error" | "response_too_large" | "forbidden" | "request_timeout" | "bad_gateway" | "gateway_timeout" | "http_error";
@@ -51,36 +53,49 @@ const chatPattern = /^-[1-9][0-9]{0,18}$/;
 const datePattern = /^\d{4}-\d{2}-\d{2}$/;
 const calendarDate = z.string().regex(datePattern);
 const continuationWindow = z.object({ tz: z.string().refine(isTimeZone), from: calendarDate.optional(), to: calendarDate.optional() });
-const legacyContinuation = continuationWindow.extend({ v: z.literal(1), chat: z.string().regex(chatPattern),
+// t is the 8-hex tag of a non-destination target (ownerGroupHandles.ts); absent for the destination's groups.
+const targetTag = z.string().regex(/^[a-f0-9]{8}$/).optional();
+const legacyContinuation = continuationWindow.extend({ v: z.literal(1), chat: z.string().regex(chatPattern), t: targetTag,
   from: calendarDate, to: calendarDate, after: ownerHistoryDecimalCursor }).strict();
 // Compact group and cursor keys keep v2 within 400 base64url characters even at the wire bounds.
-const scopedContinuation = continuationWindow.extend({ v: z.literal(2), g: z.string().regex(chatPattern),
+const scopedContinuation = continuationWindow.extend({ v: z.literal(2), g: z.string().regex(chatPattern), t: targetTag,
   c: ownerHistoryScopedCursor, ...ownerHistoryFiltersSchema.shape }).strict()
   .refine(token => ownerHistoryFilterKeys.some(key => token[key] !== undefined) && ownerHistoryFiltersSchema.safeParse(token).success);
 type OwnerHistoryFilters = z.infer<typeof ownerHistoryFiltersSchema>;
 const continuationSchema = z.union([legacyContinuation, scopedContinuation]).transform(token => {
   if (token.v === 1) {
-    const { chat, tz, from, to, after: cursor } = token;
+    const { chat, t: tag, tz, from, to, after: cursor } = token;
     const filters: OwnerHistoryFilters = {};
-    return { chat, tz, from, to, cursor, filters };
+    return { chat, tag, tz, from, to, cursor, filters };
   }
-  const { v: _version, g: chat, c: cursor, tz, from, to, ...filters } = token;
-  return { chat, tz, from, to, cursor, filters };
+  const { v: _version, g: chat, t: tag, c: cursor, tz, from, to, ...filters } = token;
+  return { chat, tag, tz, from, to, cursor, filters };
 });
-export const ownerHistoryInputSchema = z.object({ action: z.enum(["groups", "messages"]), chat: z.string().optional(),
+export const ownerHistoryInputSchema = z.object({ action: z.enum(["groups", "messages", "chats"]), chat: z.string().optional(),
   from: z.string().optional(), to: z.string().optional(), cursor: z.string().max(400).optional(), limit: z.number().int().optional(),
+  query: z.string().trim().min(1).max(256).optional(), kind: z.literal("group").optional(),
   ...ownerHistoryFiltersSchema.shape }).strict();
 export interface OwnerHistoryPorts { switches(): { owner_tools: boolean }; relays(): PairedRelay[]; timeZone(): string | null; now(): number; clock?: HistoryClock;
-  cloneTarget?(relays: PairedRelay[]): { relay: PairedRelay; targetId: string } | null }
+  cloneTarget?(relays: PairedRelay[]): { relay: PairedRelay; targetId: string } | null;
+  /** The chats a clone can post in, for the directory's channels. */
+  discoverChats?(): Promise<DiscoveredCloneChat[]> }
 export const ownerHistoryProduction: OwnerHistoryPorts = { switches: readRelaySwitches, relays: () => readRelayStore().relays, timeZone: operatorTimeZone, now: Date.now,
-  cloneTarget: relays => cloneDirectory().readTarget(relays) };
+  cloneTarget: relays => cloneDirectory().readTarget(relays), discoverChats: () => cloneDirectory().discoverChats() };
 /** Production's ports with a caller that knows its own zone: a voice call, from the browser that started it. */
 export const ownerHistoryPortsIn = (timeZone: string): OwnerHistoryPorts => ({ ...ownerHistoryProduction, timeZone: () => timeZone });
 export interface OwnerHistoryQuery extends OwnerHistoryFilters { tz: string; from?: string; to?: string; cursor?: string; limit?: number }
 export type OwnerHistoryInput = z.infer<typeof ownerHistoryInputSchema>;
 type WireMessage = OwnerHistoryPage["messages"][number];
+/** One directory entry: a handle to copy into messages or media, never to build. */
+export interface OwnerChatEntry { chat: string; kind: "group"; title: string; via: string;
+  /** Where a message can go: clone_post through the clone's own name; null when the clone directory did not answer in time. */
+  channels: Array<"clone_post"> | null }
 export type OwnerHistoryOutcome = ReturnType<typeof unavailable> | {
   available: true; groups: Array<{ chat: string; title: string }>; privacy: string;
+} | {
+  available: true; chats: OwnerChatEntry[]; nextCursor: string | null;
+  /** Targets whose groups could not be read on this call, by their name and reason. */
+  incomplete?: Array<{ via: string; reason: OwnerHistoryReason }>; privacy: string;
 } | {
   available: true; chat: string; title: string; timeZone: string; start: string; end: string;
   oldestStoredAt: string | null; editsReported?: boolean; nextCursor: string | null; privacy: string;
@@ -186,7 +201,9 @@ export async function readOwnerHistory(input: unknown, ports: OwnerHistoryPorts 
   const args = ownerHistoryInputSchema.safeParse(input);
   if (!args.success) return unavailable("invalid_arguments");
   const { relay, targetId } = destination;
-  const { action, chat: requestedChat, from: requestedFrom, to: requestedTo, cursor: continuation, limit, ...requestedFilters } = args.data;
+  const { action, chat: requestedChat, from: requestedFrom, to: requestedTo, cursor: continuation, limit, query, kind, ...requestedFilters } = args.data;
+  if (action === "chats") return readOwnerChats(args.data, ports, { relay, targetId });
+  if (query !== undefined || kind !== undefined) return unavailable("invalid_arguments");
   try {
     if (action === "groups") {
       if (ownerHistoryFilterKeys.some(key => requestedFilters[key] !== undefined)) return unavailable("invalid_arguments");
@@ -199,34 +216,43 @@ export async function readOwnerHistory(input: unknown, ports: OwnerHistoryPorts 
       let held: z.infer<typeof continuationSchema>;
       try { held = continuationSchema.parse(JSON.parse(Buffer.from(continuation, "base64url").toString("utf8"))); }
       catch { return unavailable("invalid_arguments"); }
-      if ((chat !== undefined && chat !== held.chat) || (from !== undefined && from !== held.from)
+      // The cursor names a non-destination target by tag; one that left the owner's enabled targets reads nothing.
+      const tagged = held.tag === undefined ? null : resolveOwnerTargetTag(ports.relays(), { relay, targetId }, held.tag);
+      if (held.tag !== undefined && !tagged) return unavailable("not_found");
+      const heldChat = tagged ? ownerGroupHandle(tagged, held.chat) : held.chat;
+      if ((chat !== undefined && chat !== heldChat) || (from !== undefined && from !== held.from)
         || (to !== undefined && to !== held.to)
         || ownerHistoryFilterKeys.some(key => filters[key] !== undefined && filters[key] !== held.filters[key]))
         return unavailable("invalid_arguments");
-      ({ chat, tz, from, to, filters, cursor } = held);
+      ({ tz, from, to, filters, cursor } = held);
+      chat = heldChat;
     }
-    if (!chat || !chatPattern.test(chat)) return unavailable("invalid_arguments");
+    const handle = chat ? parseOwnerGroupHandle(chat) : null;
+    if (!handle) return unavailable("invalid_arguments");
+    const source = resolveOwnerGroupSource(ports.relays(), { relay, targetId }, handle);
+    if (!source) return unavailable("not_found");
     if (!tz) return unavailable("time_zone_unknown");
     const filtered = ownerHistoryFilterKeys.some(key => filters[key] !== undefined);
     if (filtered && !continuationWindow.safeParse({ tz, from, to }).success) return unavailable("invalid_arguments");
-    const page = await readOwnerGroupMessages(relay, targetId, chat, { tz, from, to, cursor, limit, ...filters }, { now: ports.now, clock: ports.clock });
+    const page = await readOwnerGroupMessages(source.relay, source.targetId, source.chatId, { tz, from, to, cursor, limit, ...filters }, { now: ports.now, clock: ports.clock });
     if (!ports.switches().owner_tools) return unavailable("switch_off");
     let nextCursor: string | null = null;
     if (page.next_cursor !== null) {
+      const tag = source.destination ? {} : { t: ownerTargetTag(source.targetId) };
       // Scoped relay cursors bind the original query. Legacy cursors pin the effective calendar dates.
-      const state = filtered ? { v: 2, g: chat, tz, from, to, c: page.next_cursor, ...filters }
-        : { v: 1, chat, tz, from: page.start.slice(0, 10),
+      const state = filtered ? { v: 2, g: source.chatId, ...tag, tz, from, to, c: page.next_cursor, ...filters }
+        : { v: 1, chat: source.chatId, ...tag, tz, from: page.start.slice(0, 10),
           to: new Date(Date.parse(`${page.end.slice(0, 10)}T00:00:00Z`) - 86400000).toISOString().slice(0, 10), after: page.next_cursor };
       nextCursor = Buffer.from(JSON.stringify(state)).toString("base64url");
     }
-    return { available: true as const, chat, title: page.title, timeZone: page.timezone, start: page.start, end: page.end, oldestStoredAt: page.oldest_stored_at,
+    return { available: true as const, chat: source.handle, title: page.title, timeZone: page.timezone, start: page.start, end: page.end, oldestStoredAt: page.oldest_stored_at,
       editsReported: page.messages.every(m => m.edited_at !== undefined) && page.messages.length > 0,
       messages: page.messages.map(m => ({ messageId: m.message_id, sentAt: m.sent_at, author: { name: m.author.name, username: m.author.username },
         fromAssistant: m.from_assistant, topicId: m.thread_id, replyToMessageId: m.reply_to_message_id, text: redactRequesterCodeText(m.text), editedAt: m.edited_at ?? null,
         media: m.media === null ? null : { kind: m.media.kind, description: m.media.description,
           fileName: m.media.file_name ?? null, mimeType: m.media.mime_type ?? null, size: m.media.size ?? null,
           duration: m.media.duration ?? null, width: m.media.width ?? null, height: m.media.height ?? null,
-          fetch: !relay.features?.includes("relay_owner_media") ? "not_offered" : m.media.fetch ?? "unknown" }, truncated: m.truncated })),
+          fetch: !source.relay.features?.includes("relay_owner_media") ? "not_offered" : m.media.fetch ?? "unknown" }, truncated: m.truncated })),
       nextCursor, privacy: OWNER_HISTORY_PRIVACY };
   } catch (error) {
     if (!ports.switches().owner_tools) return unavailable("switch_off");
@@ -239,6 +265,71 @@ export async function readOwnerHistory(input: unknown, ports: OwnerHistoryPorts 
   }
 }
 export type OwnerHistoryRead = typeof readOwnerHistory;
+
+const DIRECTORY_DISCOVERY_MS = 3500;
+const directoryCursor = z.object({ v: z.literal(3), o: z.number().int().min(0).max(100_000), q: z.string().max(256).optional() }).strict();
+
+/** The clone directory's postable chats, or null when it fails or outlasts the call's budget. */
+async function postableChats(ports: OwnerHistoryPorts): Promise<Set<string> | null> {
+  if (!ports.discoverChats) return null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const chats = await Promise.race([ports.discoverChats(),
+      new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), DIRECTORY_DISCOVERY_MS); timer.unref?.(); })]);
+    return chats ? new Set(chats.map(chat => chat.chatId)) : null;
+  } catch { return null; }
+  finally { clearTimeout(timer); }
+}
+
+/**
+ * D1a: one list of the owner's groups across every enabled target of his
+ * pairing, each group once, with the destination's handle form first. Nothing
+ * is stored; the page is rebuilt from the service on every call.
+ */
+async function readOwnerChats(args: OwnerHistoryInput, ports: OwnerHistoryPorts, destination: { relay: PairedRelay; targetId: string }): Promise<OwnerHistoryOutcome> {
+  if (args.chat !== undefined || args.from !== undefined || args.to !== undefined
+    || ownerHistoryFilterKeys.some(key => args[key] !== undefined)) return unavailable("invalid_arguments");
+  let offset = 0, query = args.query;
+  if (args.cursor !== undefined) {
+    let held: z.infer<typeof directoryCursor>;
+    try { held = directoryCursor.parse(JSON.parse(Buffer.from(args.cursor, "base64url").toString("utf8"))); }
+    catch { return unavailable("invalid_arguments"); }
+    if (query !== undefined && query !== held.q) return unavailable("invalid_arguments");
+    ({ o: offset, q: query } = held);
+  }
+  const limit = Math.max(1, Math.min(100, args.limit ?? 100));
+  const sources = ownerHistorySources(ports.relays(), destination);
+  const runtime = { now: ports.now, clock: ports.clock };
+  const [reads, postable] = await Promise.all([
+    Promise.allSettled(sources.map(source => readOwnerGroups(source.relay, source.targetId, runtime))), postableChats(ports)]);
+  if (!ports.switches().owner_tools) return unavailable("switch_off");
+  const entries: OwnerChatEntry[] = [], seen = new Set<string>(), incomplete: Array<{ via: string; reason: OwnerHistoryReason }> = [];
+  let retryAfterSeconds: number | null = null;
+  for (const [index, read] of reads.entries()) {
+    const source: OwnerHistorySource = sources[index]!;
+    if (read.status === "rejected") {
+      const reason = ownerHistoryReason(read.reason, "chats");
+      if (!incomplete.length && read.reason instanceof ExternalRelayError && read.reason.status === 429) retryAfterSeconds = read.reason.retryAfterSeconds;
+      incomplete.push({ via: source.name, reason });
+      continue;
+    }
+    for (const group of read.value.groups) {
+      const id = String(group.chat_id);
+      if (!chatPattern.test(id) || seen.has(id)) continue;
+      seen.add(id);
+      entries.push({ chat: ownerGroupHandle(source, id), kind: "group", title: group.title, via: source.name,
+        channels: postable ? (postable.has(id) ? ["clone_post"] : []) : null });
+    }
+  }
+  // Every source refused: answer as groups would, with the first source's reason.
+  if (incomplete.length === sources.length) return unavailable(incomplete[0]!.reason, retryAfterSeconds);
+  const needle = query?.toLocaleLowerCase();
+  const matching = needle === undefined ? entries : entries.filter(entry => entry.title.toLocaleLowerCase().includes(needle));
+  const page = matching.slice(offset, offset + limit);
+  const nextCursor = offset + limit < matching.length
+    ? Buffer.from(JSON.stringify({ v: 3, o: offset + limit, ...(query !== undefined ? { q: query } : {}) })).toString("base64url") : null;
+  return { available: true as const, chats: page, nextCursor, ...(incomplete.length ? { incomplete } : {}), privacy: OWNER_HISTORY_PRIVACY };
+}
 
 /** One selection and rate-limit policy for H1–H4, including the persisted clone fallback. */
 export function ownerHistoryDestination(ports: OwnerHistoryPorts) {

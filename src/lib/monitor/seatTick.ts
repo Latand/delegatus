@@ -2566,6 +2566,9 @@ export function seatTickWakeCommit(
       later than the truth, which can cost one extra ask and never a missed one. */
   reachedAt?: string | null,
 ): SeatTickProjectState {
+  if (commit.rotationRefusalShown && state.autoRotation?.wakeRefusal === commit.rotationRefusalShown) {
+    state = { ...state, autoRotation: { ...state.autoRotation, wakeRefusal: undefined } };
+  }
   commit = visibleWakeAcknowledgments(state, commit);
   const formPageAfter = visibleFormCursor(state, commit);
   const at = new Date(now).toISOString();

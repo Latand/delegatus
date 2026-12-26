@@ -6,7 +6,7 @@ export type CompletionRefusal = { status: number; code: string; reason: string }
 // protocol vocabulary; never copy a free-form message or response body.
 const codes = new Set([
   "invalid_format", "attachment_not_ready", "malformed", "invalid_answer",
-  "lease_lost", "already_completed", "handoff_after_action", "unauthorized",
+  "lease_lost", "already_completed", "requester_unavailable", "handoff_after_action", "unauthorized",
   "unsupported_version", "unknown_feature", "unsupported_feature", "not_found",
   "too_large", "rate_limited", "unreachable", "internal_error", "server_error",
   "unsupported_media_type", "unsupported_format", "attachment_conflict",

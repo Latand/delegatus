@@ -16,12 +16,13 @@ import { ownerMediaPreparingSchema, ownerMediaRefusalSchema } from "./protocol";
 import { assertOwnerHistoryCooldown, ownerChatMembershipNote, ownerHistoryDestination, ownerHistoryProduction, ownerHistoryReason,
   OWNER_HISTORY_PRIVACY, setOwnerHistoryCooldown, type OwnerHistoryPorts } from "./ownerHistory";
 import type { PairedRelay } from "./store";
+import { ownerGroupHandlePattern, parseOwnerGroupHandle, resolveOwnerGroupSource } from "./ownerGroupHandles";
 import { MAX_LARGE_MEDIA_FILE_BYTES } from "./mediaInputValidation";
 import { reserveDiskSpace } from "./diskBudget";
 
 export const OWNER_MEDIA_LIMIT = MAX_LARGE_MEDIA_FILE_BYTES;
 const DEADLINE_MS = 15 * 60_000;
-export const ownerMediaInputSchema = z.object({ action: z.literal("media"), chat: z.string().regex(/^-[1-9][0-9]{0,18}$/),
+export const ownerMediaInputSchema = z.object({ action: z.literal("media"), chat: z.string().regex(ownerGroupHandlePattern),
   messageId: z.number().int().min(1).max(2147483647), directory: z.string().max(4096).optional() }).strict();
 type Input = z.infer<typeof ownerMediaInputSchema>;
 const kinds = ["photo", "document", "video", "animation", "audio", "voice", "video_note"] as const;
@@ -59,7 +60,7 @@ const errno = (error: unknown): string | null => {
 const sameIdentity = (a: { dev: number; ino: number }, b: { dev: number; ino: number }) => a.dev === b.dev && a.ino === b.ino;
 interface Directory { real: string; original: string; root: string; dev: number; ino: number }
 interface Job {
-  key: string; input: Input; directory: Directory; relay: PairedRelay; targetId: string;
+  key: string; input: Input; directory: Directory; relay: PairedRelay; targetId: string; chatId: string;
   controller: AbortController; timer: ReturnType<typeof setTimeout>; started: boolean; finishedAt?: number;
   phase: "queued" | "preparing" | "downloading"; receivedBytes: number; totalBytes: number | null;
   release?: (revoke: boolean) => Promise<void>;
@@ -87,16 +88,21 @@ export class OwnerMediaRegistry {
   private readonly history: OwnerHistoryPorts;
   constructor(private readonly options: OwnerMediaOptions = {}) { this.history = options.history ?? ownerHistoryProduction; }
 
-  private destination() {
+  /** The target a chat handle reads through (ownerGroupHandles.ts); without a chat, the destination itself. */
+  private destination(chat?: string) {
     if (!this.history.switches().owner_tools) fail("switch_off");
     const destination = ownerHistoryDestination(this.history);
     if (destination.reason) fail(destination.reason);
-    if (!destination.relay!.features?.includes("relay_owner_media")) fail("not_offered");
-    return { relay: destination.relay!, targetId: destination.targetId! };
+    const handle = chat === undefined ? { chatId: "", targetId: null } : parseOwnerGroupHandle(chat);
+    if (!handle) fail("invalid_arguments");
+    const source = resolveOwnerGroupSource(this.history.relays(), { relay: destination.relay!, targetId: destination.targetId! }, handle);
+    if (!source) fail("not_found");
+    if (!source.relay.features?.includes("relay_owner_media")) fail("not_offered");
+    return { relay: source.relay, targetId: source.targetId, chatId: source.chatId };
   }
   private assertCurrent(job: Job) {
     job.controller.signal.throwIfAborted();
-    const current = this.destination();
+    const current = this.destination(job.input.chat);
     if (current.relay.id !== job.relay.id || current.relay.api_base !== job.relay.api_base || current.targetId !== job.targetId
       || current.relay.credential !== job.relay.credential || current.relay.pairedAt !== job.relay.pairedAt) fail("not_found");
   }
@@ -121,20 +127,21 @@ export class OwnerMediaRegistry {
 
   async fetch(input: unknown, caller: string): Promise<OwnerMediaOutcome> {
     try {
-      const selected = this.destination();
+      this.destination();
       const parsed = ownerMediaInputSchema.safeParse(input);
       if (!parsed.success) return refused("invalid_arguments");
+      const selected = this.destination(parsed.data.chat);
       // A job active when this request arrived can finish during directory IO.
       // Preserve that join without making completed jobs available to new reads.
       const joining = [...this.jobs.values()].filter(job => !job.result);
       const directory = await this.directory(parsed.data);
       // Every await may have changed pairing, switch, directory or admission.
-      const current = this.destination();
+      const current = this.destination(parsed.data.chat);
       if (current.relay.id !== selected.relay.id || current.targetId !== selected.targetId || current.relay.credential !== selected.relay.credential) return refused("not_found");
       if (this.closed) return refused("service_error");
       this.prune();
       const key = createHash("sha256").update(JSON.stringify([caller, current.relay.id, current.relay.api_base,
-        current.relay.credential, current.relay.pairedAt, current.targetId, parsed.data.chat, parsed.data.messageId, directory.real, directory.dev, directory.ino])).digest("hex");
+        current.relay.credential, current.relay.pairedAt, current.targetId, current.chatId, parsed.data.messageId, directory.real, directory.dev, directory.ino])).digest("hex");
       let job = joining.find(candidate => candidate.key === key) ?? this.jobs.get(key);
       if (!job) {
         assertOwnerHistoryCooldown(current.relay, this.history.now());
@@ -142,7 +149,7 @@ export class OwnerMediaRegistry {
         const controller = new AbortController();
         let resolve!: Job["resolve"];
         const promise = new Promise<OwnerMediaOutcome>(r => { resolve = r; });
-        job = { key, input: parsed.data, directory, relay: structuredClone(current.relay), targetId: current.targetId,
+        job = { key, input: parsed.data, directory, relay: structuredClone(current.relay), targetId: current.targetId, chatId: current.chatId,
           controller, promise, resolve, started: false, phase: "queued", receivedBytes: 0, totalBytes: null,
           timer: setTimeout(() => controller.abort(new MediaFailure(refused("deadline_exceeded"))), this.options.deadlineMs ?? DEADLINE_MS) };
         const admitted = job;
@@ -232,7 +239,7 @@ export class OwnerMediaRegistry {
     try {
       for (;;) {
         this.assertCurrent(job); assertOwnerHistoryCooldown(job.relay, this.history.now()); job.phase = "preparing";
-        const route = `/targets/${encodeURIComponent(job.targetId)}/owner/groups/${job.input.chat}/messages/${job.input.messageId}/media`;
+        const route = `/targets/${encodeURIComponent(job.targetId)}/owner/groups/${job.chatId}/messages/${job.input.messageId}/media`;
         const result = await relayStreamGet(job.relay.api_base, route, job.relay.credential, async (response, signal) => {
           status = response.statusCode ?? null;
           return this.write(job, response, signal);
@@ -310,7 +317,7 @@ export class OwnerMediaRegistry {
       await this.sweepParts(anchor, job); check(); await this.checkDirectory(job.directory);
       const ext = ({ "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "video/mp4": "mp4", "application/pdf": "pdf",
         "audio/ogg": "ogg", "audio/mpeg": "mp3" } as Record<string, string>)[mediaType] ?? "bin";
-      const stem = `relay-${createHash("sha256").update(job.input.chat).digest("hex").slice(0, 12)}-${job.input.messageId}`;
+      const stem = `relay-${createHash("sha256").update(job.chatId).digest("hex").slice(0, 12)}-${job.input.messageId}`;
       part = path.join(anchor, `${stem}-${randomUUID()}.${ext}.part`);
       file = await fs.open(part, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
       const identity = await file.stat();
