@@ -211,6 +211,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
   const directory = attempt.launchId ? stageGitReceiptDirectory(attempt.launchId) : null;
   const refuse = (detail: string): PipelineGitResult => ({ ok: false, error: `settling the stage push: ${detail}; both tips are preserved` });
   const exec: ExecPort = (command, args, cwd, env, options) => execute(command, args, cwd, pipelineLiteralGitEnv(env), options);
+  exec.authoritySignal = execute.authoritySignal;
   try {
     const refusal = await stageAttemptPushRefusal(attempt.launchId);
     if (refusal !== null) return refuse(refusal);

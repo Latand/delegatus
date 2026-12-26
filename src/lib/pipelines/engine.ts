@@ -192,6 +192,7 @@ import { classifyProviderCondition, CODEX_CYBERSECURITY_REFUSAL, CODEX_WORKSPACE
 import { equivalentConfig } from "@/lib/roles/equivalents";
 import { clampEffortToScale } from "@/lib/agent/efforts";
 import { isStagePromptContext, keptReportText, renderCutRetryInput, renderKeptReportInput, renderDecisionInput, renderOutOfMemoryRetryInput } from "./prompts";
+import { withLaneIndexLockRecovery } from "./indexLock";
 import { composeStageInput, composeStageMessage } from "./stageInput";
 import { publicationDecisionQuestion, publicationRefusalHandoff, publicationRefusalText, publicationRepairInput, withoutPublicationRefusals } from "./publicationRefusal";
 import { composeCloudStageInput } from "./cloudStageInput";
@@ -7770,7 +7771,7 @@ async function stagePublicationRepairText(pipeline: Pipeline, stage: PipelineSta
     "Never bypass the hook: no --no-verify, skip variable, hook path change or disabled check. This is the only publication repair turn; a second refusal parks with its cause.",
     "If you cannot repair it within your scope, end with the reason in this fenced block. stage_report is closed for the accepted stage:",
     '```json\n{"status":"fail","blocked":true,"blockedReason":"<why this refusal cannot be repaired>"}\n```',
-  ].join("\n\n"), "publication refusal", refusal, pipeline.worktreeDir, exec);
+  ].join("\n\n"), "publication refusal", refusal, pipeline.worktreeDir, withLaneIndexLockRecovery(pipeline, exec));
 }
 
 async function requestStagePublicationRepair(
@@ -7987,6 +7988,11 @@ async function settlePublicationRepairWithCustody(
     if (!await stageCommitRepairSettled(pipeline, stage, attempt, ports, persist, true)) return false;
   }
   const fail = async (why: string) => {
+    if (why.startsWith("index.lock ")) {
+      pipeline.stateDetail = publicationRepairParkDetail(repair, why);
+      ports.scheduleTick?.(5_000);
+      return false;
+    }
     const reason = why + await unpublishedRepairCommit(pipeline, repair, ports);
     repair.outcome = { status: "rejected", reason };
     await persist();
@@ -8061,8 +8067,9 @@ async function settlePublicationRepairWithCustody(
           return { code: 1, stdout: "", stderr: custodyMoved };
         }
         if (repair.commitCustody) {
-          const tree = await ports.exec("git", ["write-tree"], cwd, pipelineLiteralGitEnv());
+          const tree = await withLaneIndexLockRecovery(pipeline, ports.exec)("git", ["write-tree"], cwd, pipelineLiteralGitEnv());
           const unstaged = await ports.exec("git", ["diff", "--quiet", "--no-ext-diff", "--no-textconv"], cwd, pipelineLiteralGitEnv());
+          if (tree.code !== 0 && tree.stderr.startsWith("index.lock ")) return tree;
           if (tree.code !== 0 || tree.stdout.trim() !== repair.commitCustody.tree || unstaged.code !== 0) {
             return { code: 1, stdout: "", stderr: "The repair custody index or worktree changed; preserve its contents before retrying." };
           }
@@ -8070,6 +8077,8 @@ async function settlePublicationRepairWithCustody(
       }
       return ports.exec(command, args, cwd, pipelineLiteralGitEnv(env), options);
     };
+    exec.authoritySignal = ports.exec.authoritySignal;
+    const update = withLaneIndexLockRecovery(pipeline, exec);
     const branch = await exec("git", ["branch", "--show-current"], pipeline.worktreeDir);
     const deliveryBranch = pipeline.delivery!.target.branch.replace(/^refs\/heads\//, "");
     if (branch.code !== 0 || ![pipeline.branch, deliveryBranch].includes(branch.stdout.trim())) {
@@ -8134,8 +8143,8 @@ async function settlePublicationRepairWithCustody(
         repair.outcome ??= { status: "rejected", reason, source: "abandonment" };
         await persist();
         if (paths.length) {
-          const restored = await exec("git", ["restore", "--worktree", "--", ...paths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
-          if (restored.code !== 0) return fail(restored.stderr.includes(custodyMoved) ? custodyMoved
+          const restored = await update("git", ["restore", "--worktree", "--", ...paths.map(file => `:(top,literal)${file}`)], pipeline.worktreeDir);
+          if (restored.code !== 0) return fail(restored.stderr.startsWith("index.lock ") ? restored.stderr : restored.stderr.includes(custodyMoved) ? custodyMoved
             : "The dead producer's unstaged repair could not be discarded; staged work is preserved.");
           attempt.publicationRepairAbandonment!.reason = attempt.publicationRepairAbandonment!.reason
             .replace("; discarding unstaged repair", "; discarded unstaged repair");
@@ -8143,8 +8152,9 @@ async function settlePublicationRepairWithCustody(
         }
       }
       if (deadProducer) {
-        const tree = await exec("git", ["write-tree"], pipeline.worktreeDir);
+        const tree = await update("git", ["write-tree"], pipeline.worktreeDir);
         const paths = await exec("git", ["diff", "--cached", "--name-only", "--no-renames", "-z"], pipeline.worktreeDir);
+        if (tree.code !== 0 && tree.stderr.startsWith("index.lock ")) return fail(tree.stderr);
         if (tree.code !== 0 || !/^[0-9a-f]{40}$/.test(tree.stdout.trim()) || paths.code !== 0) {
           return fail("The dead producer's staged repair custody cannot be pinned; preserve the index and worktree.");
         }
@@ -8163,8 +8173,9 @@ async function settlePublicationRepairWithCustody(
       const head = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir);
       if (head.code !== 0) return fail("The repair custody head cannot be read; preserve the checkout.");
       if (head.stdout.trim() === repair.commitStartedHead) {
-        const tree = await exec("git", ["write-tree"], pipeline.worktreeDir);
+        const tree = await update("git", ["write-tree"], pipeline.worktreeDir);
         const unstaged = await exec("git", ["diff", "--quiet", "--no-ext-diff", "--no-textconv"], pipeline.worktreeDir);
+        if (tree.code !== 0 && tree.stderr.startsWith("index.lock ")) return fail(tree.stderr);
         if (tree.code !== 0 || tree.stdout.trim() !== custody.tree || unstaged.code !== 0) {
           return fail("The repair custody index or worktree changed; preserve its contents before retrying.");
         }
@@ -8358,7 +8369,7 @@ async function settleRejectedPublicationRepair(
     const head = await ports.exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir, pipelineLiteralGitEnv());
     let conflict = false;
     if (repair.commitCustody) {
-      const tree = await ports.exec("git", ["write-tree"], pipeline.worktreeDir, pipelineLiteralGitEnv());
+      const tree = await withLaneIndexLockRecovery(pipeline, ports.exec)("git", ["write-tree"], pipeline.worktreeDir, pipelineLiteralGitEnv());
       const diff = await ports.exec("git", ["diff", "--quiet", "--no-ext-diff", "--no-textconv"], pipeline.worktreeDir, pipelineLiteralGitEnv());
       conflict = head.code === 0 && head.stdout.trim() !== repair.commitStartedHead
         || tree.code === 0 && tree.stdout.trim() !== repair.commitCustody.tree || diff.code === 1;
@@ -13505,7 +13516,7 @@ async function tickCloudStage(pipeline: Pipeline, stage: PipelineStage, attempt:
       };
       try {
         await applyCloudPatch(cloudPatchDirectory(pipeline, stage, attempt), cloud.patch, cloud.headSha,
-          pipeline.worktreeDir, ports.exec, assertCurrent, persist, label);
+          pipeline.worktreeDir, withLaneIndexLockRecovery(pipeline, ports.exec), assertCurrent, persist, label);
         assertCurrent();
       }
       catch (error) {
@@ -16986,6 +16997,7 @@ export async function settlePendingRemoteActions(ports: PipelinePorts = defaultP
       if (abort.signal.aborted) return { code: null, stdout: "", stderr: "remote action superseded" };
       return await ports.exec(command, args, cwd, env, { ...options, signal: abort.signal, inheritFd: descriptor, timeoutMs: args.includes("fetch") || args[0] === "commit" ? 60_000 : 5_000 });
     };
+    exec.authoritySignal = () => abort.signal;
     let result: import("./git").PipelineGitResult = { ok: false, error: "remote action superseded" };
     try {
       revalidate();

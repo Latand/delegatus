@@ -1,9 +1,8 @@
 import fs from "node:fs";
+import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import path from "node:path";
 import { promisify } from "node:util";
-import { procBackend } from "@/lib/proc";
-import { captureProcessIdentity, processIdentityMayRun, processIdentityStatus } from "@/lib/processIdentity";
 import { performanceSpans } from "@/lib/performanceSpans";
 import type { ExecOptions, ExecPort, ExecResult } from "@/lib/workflows/provision";
 import { pipelineArtifactsDir } from "./store";
@@ -12,98 +11,108 @@ import { readWorktreeProvenance, worktreeRegistration } from "./worktreeProvenan
 
 type Lane = Pick<Pipeline, "id" | "repoDir" | "worktreeDir">;
 const sameInode = (a: fs.BigIntStats, b: fs.BigIntStats) => a.dev === b.dev && a.ino === b.ino;
-const within = (target: string, directory: string) => target === directory || target.startsWith(directory + path.sep);
 const missing = (error: unknown) => ["ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "");
 const syncFile = promisify(fs.fsync);
 const INDEX_WRITERS = new Set(["add", "am", "apply", "checkout", "checkout-index", "cherry-pick", "commit", "merge", "mv",
-  "read-tree", "rebase", "reset", "restore", "revert", "rm", "stash", "switch", "update-index", "worktree"]);
+  "read-tree", "rebase", "reset", "restore", "revert", "rm", "stash", "switch", "update-index", "write-tree", "worktree"]);
 
-function gitSubcommand(argv: string[]): string | undefined {
-  for (let index = 1; index < argv.length;) {
-    const arg = argv[index]!;
-    if (["-C", "-c", "--config-env"].includes(arg)) { index += 2; continue; }
-    if (arg.startsWith("-")) { index++; continue; }
-    return arg;
+// The Viewer only enumerates PID names asynchronously. All per-process
+// reads and the lease live in one bounded child. A lease-break SIGIO thus
+// cannot reach the Viewer. FD 3 pins the inode the parent verified.
+const HOLDER_PROBE = String.raw`
+const fs = require("node:fs"), path = require("node:path");
+const { gitDir, worktree, parent, skip, writers, pids } = JSON.parse(fs.readFileSync(0, "utf8"));
+const lock = fs.fstatSync(3, { bigint: true });
+const within = (file, root) => file === root || file.startsWith(root + "/");
+const read = file => {
+  try { return fs.readFileSync(file, "utf8").split("\0").filter(Boolean); }
+  catch { return []; }
+};
+const writer = (argv, cwd, proc) => {
+  if (!/^git(?:-|$)/.test(path.basename(argv[0] || ""))) return false;
+  let i = 1;
+  while (argv[i]?.startsWith("-")) i += ["-C", "-c", "--config-env"].includes(argv[i]) ? 2 : 1;
+  if (!writers.includes(argv[i])) return false;
+  // Git can close its descriptor before it installs the index.
+  const dir = read(proc + "/environ").find(arg => arg.startsWith("GIT_DIR="))?.slice(8);
+  if (dir && cwd) {
+    try { return fs.realpathSync(path.resolve(cwd, dir)) === gitDir; } catch {}
   }
-}
-
-/** Linux exposes descriptors and cwd in the Viewer's PID namespace. A writer
-    tied to this checkout or an uninspectable same-UID process can block
-    recovery even when its descriptors cannot be read. */
-async function indexLockHolder(gitDir: string, worktree: string, index: fs.BigIntStats,
-  exec: ExecPort, signal?: AbortSignal, recoveryDirFd?: number): Promise<string | null> {
-  if (process.platform !== "linux" || procBackend.name !== "linux") return "open-file evidence is unavailable on this platform";
-  const deadline = performance.now() + 5_000;
-  const checkDeadline = () => {
-    if (signal?.aborted || performance.now() >= deadline) throw new Error("the open-file check was interrupted");
-  };
-  let unreadablePid: number | undefined;
-  for (const entry of await fs.promises.readdir("/proc")) {
-    if (!/^\d+$/.test(entry)) continue;
-    checkDeadline();
-    const pid = Number(entry);
-    const identity = captureProcessIdentity(pid);
-    if (!processIdentityMayRun(identity)) continue;
-    const proc = `/proc/${pid}`;
-    const argv = procBackend.readArgv(pid);
-    const git = /^git(?:-|$)/.test(path.basename(argv[0] ?? ""));
-    const gitWriter = git && INDEX_WRITERS.has(gitSubcommand(argv) ?? "");
-    let cwd: string | undefined;
-    try {
-      cwd = await fs.promises.readlink(`${proc}/cwd`);
-      let held: string | null = null;
-      // Git may close its descriptor before installing the index. Retain a
-      // live Git writer's claim while it is still bound to this checkout.
-      let gitInCheckout = false;
-      if (!held && gitWriter) {
-        const dir = procBackend.readEnvVar(pid, "GIT_DIR");
-        if (dir) {
-          try { gitInCheckout = fs.realpathSync(path.resolve(cwd, dir)) === gitDir; }
-          catch { gitInCheckout = false; }
-        }
-        else {
-          const actual = await exec("git", ["rev-parse", "--path-format=absolute", "--absolute-git-dir"], cwd,
-            undefined, { timeoutMs: 1_000, signal });
-          try { gitInCheckout = actual.code === 0 && fs.realpathSync(actual.stdout.trim()) === gitDir; }
-          catch { gitInCheckout = false; }
-        }
+  if (argv.includes(worktree) || argv.includes(gitDir)) return true;
+  if (!cwd || !within(cwd, worktree)) return false;
+  for (let at = cwd; at !== worktree; at = path.dirname(at)) {
+    if (fs.existsSync(path.join(at, ".git"))) return false;
+  }
+  return true;
+};
+function scan() {
+  for (const pid of pids) {
+    const proc = "/proc/" + pid;
+    const argv = read(proc + "/cmdline");
+    let cwd;
+    try { cwd = fs.readlinkSync(proc + "/cwd"); } catch {}
+    if (writer(argv, cwd, proc)) return "PID " + pid + " is running an index-writing Git command in the linked worktree";
+    const unavailable = () => {
+      if ((cwd && (within(cwd, worktree) || within(cwd, gitDir))) ||
+          argv.some(arg => within(arg, worktree) || within(arg, gitDir))) {
+        return "open-file evidence for PID " + pid + " is unavailable";
       }
-      for (const fd of held ? [] : await fs.promises.readdir(`${proc}/fd`)) {
-        checkDeadline();
-        // The caller keeps this directory descriptor open to anchor the recovery paths.
-        if (pid === process.pid && fd === String(recoveryDirFd)) continue;
-        const descriptor = `${proc}/fd/${fd}`;
-        try {
-          const target = await fs.promises.readlink(descriptor);
-          if (!within(target, gitDir)) continue;
-          const descriptorStat = await fs.promises.stat(descriptor, { bigint: true });
-          held = sameInode(index, descriptorStat) ? "index.lock" : "the worktree Git directory";
-          break;
-        } catch (error) { if (!missing(error)) throw error; }
+    };
+    let fds;
+    try { fds = fs.readdirSync(proc + "/fd"); }
+    catch {
+      const refusal = unavailable();
+      if (refusal) return refusal;
+      continue;
+    }
+    for (const fd of fds) {
+      if (Number(pid) === parent && skip.includes(Number(fd))) continue;
+      const link = proc + "/fd/" + fd;
+      try {
+        if (!within(fs.readlinkSync(link), gitDir)) continue;
+        const held = fs.statSync(link, { bigint: true });
+        return "PID " + pid + " holds " + (held.dev === lock.dev && held.ino === lock.ino
+          ? "index.lock" : "the worktree Git directory");
+      } catch (error) {
+        if (error.code === "EACCES" || error.code === "EPERM") {
+          const refusal = unavailable();
+          if (refusal) return refusal;
+        } else if (error.code !== "ENOENT" && error.code !== "ESRCH") throw error;
       }
-      if ((held || (gitWriter && gitInCheckout)) && processIdentityMayRun(identity)) {
-        return held ? `PID ${pid} holds ${held}` : `PID ${pid} is running an index-writing Git command in the linked worktree`;
-      }
-    } catch (error) {
-      checkDeadline();
-      if (!processIdentityMayRun(identity)) continue;
-      if (!["EACCES", "EPERM", "ENOENT", "ESRCH"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
-      const bound = (cwd && (within(cwd, worktree) || within(cwd, gitDir))) || argv.some(arg => path.isAbsolute(arg)
-        && (within(arg, gitDir) || within(arg, worktree)));
-      if (bound) { unreadablePid ??= pid; continue; }
-      const status = await fs.promises.readFile(`${proc}/status`, "utf8").catch(error => {
-        if (!missing(error)) throw error;
-        return "";
-      });
-      if (processIdentityStatus(identity) === "dead") continue;
-      const uids = /^Uid:\s*([\d\t ]+)$/m.exec(status)?.[1]?.trim().split(/\s+/);
-      const sameUid = !uids || uids.includes(String(process.geteuid?.()));
-      // A readable non-Git argv does not prove that an open descriptor is
-      // absent when procfs denies access to cwd/fd for a same-UID process.
-      if (sameUid) unreadablePid ??= pid;
     }
   }
-  return unreadablePid === undefined ? null : `open-file evidence for PID ${unreadablePid} is unavailable`;
+  // Procfs can hide a process entirely. Linux grants a write lease only
+  // with exclusive access across PID namespaces. F_SETLEASE, F_WRLCK, F_UNLCK.
+  const { fcntl } = require("bun:ffi").dlopen("libc.so.6", {
+    fcntl: { args: ["i32", "i32", "i32"], returns: "i32" },
+  }).symbols;
+  if (fcntl(3, 1024, 1) !== 0 || fcntl(3, 1024, 2) !== 0)
+    return "the kernel could not exclude an open index.lock in another scope or container";
+  return "clear";
+}
+process.stdout.write(scan());
+`;
+
+async function indexLockHolder(gitDir: string, worktree: string, pin: number, deadline: number,
+  signal?: AbortSignal, directoryFd?: number): Promise<string | null> {
+  const pids = (await fs.promises.readdir("/proc")).filter(name => /^\d+$/.test(name));
+  const timeout = Math.ceil(deadline - performance.now());
+  if (!pids.includes(String(process.pid)) || timeout <= 0 || signal?.aborted) throw new Error("holder scan interrupted");
+  const child = spawn(process.execPath, ["-e", HOLDER_PROBE], {
+    cwd: "/", env: {}, stdio: ["pipe", "pipe", "ignore", pin], signal, timeout, killSignal: "SIGKILL",
+  });
+  return new Promise((resolve, reject) => {
+    let output = "";
+    child.stdout!.setEncoding("utf8").on("data", chunk => { output += chunk; });
+    child.once("error", reject);
+    child.stdin!.once("error", reject);
+    child.once("close", code => {
+      if (code !== 0 || !output || signal?.aborted) reject(new Error("holder scan interrupted"));
+      else resolve(output === "clear" ? null : output);
+    });
+    child.stdin!.end(JSON.stringify({ gitDir, worktree, parent: process.pid,
+      skip: [pin, directoryFd], writers: [...INDEX_WRITERS], pids }));
+  });
 }
 
 /** Accept the command's EEXIST diagnostic for an absolute index.lock path. */
@@ -211,7 +220,9 @@ function reconcileRecoveryJournal(gitDir: string, journalPath: string, operation
 export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecPort, operation: string,
   env?: Partial<NodeJS.ProcessEnv>, options?: ExecOptions, remove = true, authorize?: () => boolean): Promise<string | null> {
   const refused = "index.lock recovery refused because this lane's worktree ownership could not be verified";
-  const authority = options?.signal ?? exec.authoritySignal?.();
+  const fenced = exec.authoritySignal?.();
+  const authority = fenced && options?.signal ? AbortSignal.any([fenced, options.signal]) : fenced ?? options?.signal;
+  let pin: number | undefined;
   try {
     const worktree = fs.realpathSync(lane.worktreeDir);
     const registration = worktreeRegistration(worktree);
@@ -224,7 +235,11 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
     if (!index?.isFile() || index.nlink !== BigInt(1)) return "index.lock changed before recovery; retry with fresh evidence";
     const uid = process.geteuid?.();
     if (uid !== undefined && (index.uid !== BigInt(uid) || directory.uid !== BigInt(uid))) return refused;
-    const probe = { ...options, stdoutEncoding: "utf8" as const, timeoutMs: Math.min(options?.timeoutMs ?? 5_000, 5_000) };
+    if (process.platform !== "linux") return "index.lock recovery blocked: open-file evidence is unavailable on this platform";
+    // Pin the original inode across every await, including the Git probes.
+    pin = fs.openSync(lock, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    if (!sameInode(index, fs.fstatSync(pin, { bigint: true }))) return "index.lock changed during recovery";
+    const probe = { ...options, signal: authority, stdoutEncoding: "utf8" as const, timeoutMs: Math.min(options?.timeoutMs ?? 5_000, 5_000) };
     const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], lane.repoDir, undefined, probe);
     if (common.code !== 0 || !path.isAbsolute(common.stdout.trim())) return refused;
     const commonDir = fs.realpathSync(common.stdout.trim());
@@ -232,6 +247,7 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
       const current = worktreeRegistration(worktree);
       if (!current || fs.realpathSync(current.admin) !== gitDir || fs.realpathSync(lane.worktreeDir) !== worktree
         || !sameInode(directory, fs.lstatSync(gitDir, { bigint: true }))) return false;
+      if (fs.realpathSync(path.dirname(gitDir)) !== path.join(commonDir, "worktrees")) return false;
       if (authorize) return authorize();
       const owner = readWorktreeProvenance(worktree, { commonDir });
       return owner?.creator === "pipeline" && owner.id === lane.id;
@@ -248,7 +264,12 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
     const [topLevel, effectiveIndex] = location.stdout.trimEnd().split("\n");
     if (location.code !== 0 || !topLevel || `${effectiveIndex}.lock` !== lock || fs.realpathSync(topLevel) !== worktree) return refused;
     // Leave the lock in place when a holder is already visible.
-    const holder = await performanceSpans.wait("proc.scan", () => indexLockHolder(gitDir, worktree, index, exec, authority));
+    if (!unchangedLock(lock, index)) return "index.lock changed during recovery; retry with fresh evidence";
+    const deadline = performance.now() + 5_000;
+    const fd = pin;
+    const scan = (directoryFd?: number) => performanceSpans.wait("proc.scan",
+      () => indexLockHolder(gitDir, worktree, fd, deadline, authority, directoryFd));
+    const holder = await scan();
     if (holder) return `index.lock recovery blocked: ${holder}`;
     if (!remove) return "index.lock blocked the Git retry; inspect the worktree before retrying the stage";
     if (authority?.aborted || !ownsRegistration()) return refused;
@@ -282,15 +303,24 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
           return moved && sameInode(index, moved) && moved.mtimeNs === index.mtimeNs
             && moved.size === index.size && moved.nlink === index.nlink ? moved : null;
         };
+        // The last lstat and rename are separate syscalls. Restore a writer
+        // that won between them before installing any fence of our own.
         fs.renameSync(anchored, quarantined);
-        // Reclaim Git's conventional exclusion name before inspecting the
+        const moved = movedLock();
+        if (!moved) {
+          const unexpected = fs.lstatSync(quarantined, { bigint: true, throwIfNoEntry: false });
+          if (unexpected?.isFile() && restoreQuarantine(quarantined, anchored, unexpected)) {
+            return "index.lock changed during quarantine; the competing claim was restored";
+          }
+          return unresolved;
+        }
+        // Reclaim Git's conventional exclusion name before rescanning the
         // quarantined inode. A concurrent writer either won the tiny rename
         // window (and makes O_EXCL fail) or sees this fence and cannot write.
         let fenceFd: number;
         try { fenceFd = fs.openSync(anchored, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o600); }
         catch (error) {
-          const moved = movedLock();
-          if (!moved || !restoreQuarantine(quarantined, anchored, moved)) return unresolved;
+          if (!restoreQuarantine(quarantined, anchored, moved)) return unresolved;
           return `index.lock recovery could not establish the Git writer fence: ${(error as NodeJS.ErrnoException).code ?? "error"}`;
         }
         let fenceIdentity: fs.BigIntStats;
@@ -305,11 +335,9 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
           fs.unlinkSync(fence.aside);
           return true;
         };
-        const moved = movedLock();
-        if (!moved) return unresolved;
         let refusal: string | null = null;
         try {
-          const movedHolder = await indexLockHolder(gitDir, worktree, index, exec, authority, dirFd);
+          const movedHolder = await scan(dirFd);
           if (movedHolder) refusal = `index.lock recovery blocked: ${movedHolder}`;
           else if (authority?.aborted || !ownsRegistration()) refusal = refused;
         } catch {
@@ -345,23 +373,24 @@ export async function recoverLaneIndexLock(lane: Lane, lock: string, exec: ExecP
     return null;
   } catch {
     return "index.lock recovery could not verify or record the worktree lock state";
-  }
+  } finally { if (pin !== undefined) fs.closeSync(pin); }
 }
 
 /** Retry the exact failed command once. Use the same executor so the lane's
     existing authority checks, cancellation and inherited fence still apply. */
-export function withLaneIndexLockRecovery(lane: Lane, exec: ExecPort): ExecPort {
+export function withLaneIndexLockRecovery(lane: Lane, exec: ExecPort, authorize?: () => boolean): ExecPort {
   const recover: ExecPort = async (command, args, cwd, env, options) => {
+    if (command !== "git" || !INDEX_WRITERS.has(args[0]!) || env?.GIT_INDEX_FILE
+      || path.resolve(cwd) !== path.resolve(lane.worktreeDir)) return exec(command, args, cwd, env, options);
     const result = await exec(command, args, cwd, env, options);
-    if (command !== "git" || path.resolve(cwd) !== path.resolve(lane.worktreeDir)) return result;
     const lock = refusedIndexLock(result);
     if (!lock) return result;
-    const refusal = await recoverLaneIndexLock(lane, lock, exec, args[0]!, env, options);
+    const refusal = await recoverLaneIndexLock(lane, lock, exec, args[0]!, env, options, true, authorize);
     if (refusal) return { ...result, stderr: refusal };
     const retry = await exec(command, args, cwd, env, options);
     const next = refusedIndexLock(retry);
     if (!next) return retry;
-    const detail = await recoverLaneIndexLock(lane, next, exec, args[0]!, env, options, false);
+    const detail = await recoverLaneIndexLock(lane, next, exec, args[0]!, env, options, false, authorize);
     return { ...retry, stderr: detail ?? retry.stderr };
   };
   recover.authoritySignal = exec.authoritySignal;

@@ -59,7 +59,11 @@ export const realExec: ExecPort = (command, args, cwd, env, options = {}) => new
   let stderr = "";
   let bytes = 0;
   let stopped: string | null = null;
-  const budget = cpuWaitBudget({ ...process.env, GIT_TERMINAL_PROMPT: "0", ...env });
+  // Controller observations must not take the worktree index lock just to
+  // refresh Git's stat cache. Only explicit writes need lock recovery.
+  const observe = command === "git" && (args[0] === "status" || args[0] === "diff");
+  const budget = cpuWaitBudget({ ...process.env, GIT_TERMINAL_PROMPT: "0", ...env,
+    ...(observe ? { GIT_OPTIONAL_LOCKS: "0" } : {}) });
   const child = spawn(command, args, {
     cwd, detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe", ...(options.inheritFd === undefined ? [] : [options.inheritFd]), ...options.additionalInheritedFds ?? []],

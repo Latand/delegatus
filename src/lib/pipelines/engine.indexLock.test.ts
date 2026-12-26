@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { captureProcessIdentity, processIdentityStatus } from "@/lib/processIdentity";
 import { expect, test, fs, path, spawn, stopFixtureProcess, loadPipelines, realWorktreeLane, finishReported, tickPipelines } from "./engine.fixture";
 import { pipelineArtifactsDir } from "./store";
-import { commitPipelineStage, provisionPipelineWorktreeAsync, realProvisionExec } from "./git";
+import { alignPipelineSkipHead, resetPipelineStage, commitPipelineStage, provisionPipelineWorktreeAsync, realProvisionExec } from "./git";
 import { recoverLaneIndexLock, withLaneIndexLockRecovery } from "./indexLock";
 
 const linuxTest = process.platform === "linux" ? test : test.skip;
@@ -27,14 +27,20 @@ afterEach(() => {
   fixturePids.add(process.pid);
 });
 
-async function holdOpen(file: string, flag: "wx" | "r") {
+async function holdOpen(file: string, flag: "wx" | "r", privateProcess = false) {
   const child = spawn(process.execPath, ["-e", `
     const fs = require("node:fs");
     const fd = fs.openSync(process.argv[1], process.argv[2]);
+    if (process.argv[3] === "private") {
+      const { prctl } = require("bun:ffi").dlopen("libc.so.6", {
+        prctl: { args: ["i32", "i32", "i32", "i32", "i32"], returns: "i32" },
+      }).symbols;
+      if (prctl(4, 0, 0, 0, 0) !== 0) process.exit(1); // PR_SET_DUMPABLE
+    }
     process.stdout.write(String(process.pid) + "\\n");
     process.stdin.resume();
     process.stdin.once("end", () => fs.closeSync(fd));
-  `, file, flag], { stdio: ["pipe", "pipe", "inherit"] });
+  `, file, flag, privateProcess ? "private" : "visible"], { stdio: ["pipe", "pipe", "inherit"] });
   try {
     const [ready] = await once(child.stdout, "data", { signal: AbortSignal.timeout(5_000) });
     const identity = captureProcessIdentity(Number(ready.toString().trim()));
@@ -198,28 +204,28 @@ linuxTest("does not attribute a live Git process in a nested repository to the l
   }
 });
 
-linuxTest("preserves the lock when another same-UID process cannot be inspected", async () => {
+linuxTest.each(["unrelated", "denied", "hidden"] as const)("checks kernel ownership when a process is %s", async visibility => {
   const box = await realWorktreeLane("index-lock-unreadable", stages);
   let holder: Awaited<ReturnType<typeof holdOpen>> | undefined;
-  const list = fs.promises.readdir;
   try {
     const lane = loadPipelines().find(row => row.id === box.id)!;
     const lock = path.join(await box.git(box.worktree, "rev-parse", "--absolute-git-dir"), "index.lock");
     fs.writeFileSync(lock, "stale lock\n", { flag: "wx" });
     const original = fs.lstatSync(lock, { bigint: true });
-    holder = await holdOpen(path.join(box.root, "unrelated"), "wx");
+    holder = visibility === "unrelated" ? await holdOpen(path.join(box.root, "unrelated"), "wx", true) : await holdOpen(lock, "r", true);
     const pid = holder.identity.pid;
-    fs.promises.readdir = new Proxy(list, {
-      apply(target, receiver, args) {
-        if (args[0] === `/proc/${pid}/fd`) return Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" }));
-        return Reflect.apply(target, receiver, args);
-      },
-    });
+    if (visibility === "hidden") fixturePids.delete(pid);
     const refusal = await recoverLaneIndexLock(lane, lock, box.h.ports.exec, "unreadable process");
-    expect(refusal).toContain(`open-file evidence for PID ${pid} is unavailable`);
+    if (visibility === "unrelated") {
+      expect(refusal).toBeNull();
+      expect(fs.existsSync(lock)).toBe(false);
+      return;
+    }
+    if (visibility === "hidden") expect(refusal).toContain("another scope or container");
+    else expect(refusal).toContain(`PID ${pid}`);
+    expect(fs.readFileSync(lock, "utf8")).toBe("stale lock\n");
     expect(fs.lstatSync(lock, { bigint: true })).toMatchObject({ dev: original.dev, ino: original.ino, ctimeNs: original.ctimeNs });
   } finally {
-    fs.promises.readdir = list;
     if (holder) await stopFixtureProcess(holder.child);
     fs.rmSync(box.root, { recursive: true, force: true });
   }
@@ -464,4 +470,78 @@ linuxTest.each(["intent", "outcome"] as const)("keeps a durable recovery journal
     fs.writeFileSync = originalWrite;
     fs.rmSync(box.root, { recursive: true, force: true });
   }
+});
+
+linuxTest("restores a competing lock taken at the initial quarantine rename", async () => {
+  const box = await realWorktreeLane("index-lock-move", stages);
+  const rename = fs.renameSync;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const lock = path.join(await box.git(box.worktree, "rev-parse", "--absolute-git-dir"), "index.lock");
+    fs.writeFileSync(lock, "original", { flag: "wx" });
+    fs.writeFileSync(lock + ".next", "competing claim", { flag: "wx" });
+    const next = fs.statSync(lock + ".next", { bigint: true });
+    fs.renameSync = ((from, to) => {
+      if (String(from).endsWith("/index.lock") && String(to).includes("-recovery-")) rename(lock + ".next", lock);
+      rename(from, to);
+    }) as typeof fs.renameSync;
+    const run = withLaneIndexLockRecovery(lane, box.h.ports.exec);
+    const result = await run("git", ["reset", "--quiet", "HEAD", "--", "stage.txt"], box.worktree);
+    expect(result.stderr).toContain("competing claim was restored");
+    expect(fs.statSync(lock, { bigint: true }).ino).toBe(next.ino);
+    expect(fs.readFileSync(lock, "utf8")).toBe("competing claim");
+  } finally {
+    fs.renameSync = rename;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest("only a refused lane index writer starts a holder scan", async () => {
+  const box = await realWorktreeLane("index-lock-scan", stages);
+  const list = fs.promises.readdir;
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    const lock = path.join(await box.git(box.worktree, "rev-parse", "--absolute-git-dir"), "index.lock");
+    let scans = 0;
+    fs.promises.readdir = new Proxy(list, {
+      apply(target, receiver, args) {
+        if (args[0] === "/proc") scans++;
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    const run = withLaneIndexLockRecovery(lane, box.h.ports.exec);
+    expect((await run("git", ["write-tree"], box.worktree)).code).toBe(0);
+    expect((await run("git", ["add", "--", "missing.txt"], box.worktree)).code).not.toBe(0);
+    fs.writeFileSync(lock, "leftover", { flag: "wx" });
+    const fake = withLaneIndexLockRecovery(lane, () => ({ code: 128, stdout: "",
+      stderr: `fatal: Unable to create '${lock}': File exists.\n` }));
+    await fake("git", ["status"], box.worktree);
+    await fake("git", ["reset"], box.repo);
+    await fake("git", ["add"], box.worktree, { GIT_INDEX_FILE: lock + ".private" });
+    expect(scans).toBe(0);
+    expect((await run("git", ["write-tree"], box.worktree)).code).toBe(0);
+    expect(scans).toBe(2);
+    expect(fs.existsSync(lock)).toBe(false);
+  } finally {
+    fs.promises.readdir = list;
+    fs.rmSync(box.root, { recursive: true, force: true });
+  }
+});
+
+linuxTest.each(["skip", "discard"] as const)("recovers a stale index on %s and keeps the selected head", async mode => {
+  const box = await realWorktreeLane("index-lock-align", stages);
+  try {
+    const lane = loadPipelines().find(row => row.id === box.id)!;
+    fs.writeFileSync(path.join(box.repo, "extra"), "selected\n");
+    await box.git(box.repo, "add", "extra");
+    await box.git(box.repo, "commit", "-m", "Selected head");
+    const head = await box.git(box.repo, "rev-parse", "HEAD");
+    const lock = path.join(await box.git(box.worktree, "rev-parse", "--absolute-git-dir"), "index.lock");
+    fs.writeFileSync(lock, "leftover", { flag: "wx" });
+    const result = mode === "skip" ? await alignPipelineSkipHead(lane, head, box.h.ports.exec)
+      : await resetPipelineStage(lane, box.h.ports.exec);
+    expect(result).toMatchObject({ ok: true, sha: mode === "skip" ? head : box.base });
+    expect(fs.existsSync(lock)).toBe(false);
+    expect(fs.existsSync(path.join(box.worktree, "extra"))).toBe(mode === "skip");
+  } finally { fs.rmSync(box.root, { recursive: true, force: true }); }
 });

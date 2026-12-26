@@ -39,7 +39,7 @@ import { decisiveRefusal, pipelineCommitDestination, publicationApp403, publicat
 import type { Pipeline, PipelinePublicationFailure, PipelinePublicationResult } from "./types";
 import { pathIsDeclaredOutput } from "./stageAccess";
 import { readWorktreeProvenance, recordWorktreeProvenance, worktreeRegistration } from "./worktreeProvenance";
-import { recoverLaneIndexLock, withLaneIndexLockRecovery } from "./indexLock";
+import { withLaneIndexLockRecovery } from "./indexLock";
 import { PUBLICATION_PENDING_DETAIL, settleContinuationDetail } from "./headContinuation";
 import { CpuContainmentUnavailable, wrapWorkCommand } from "@/lib/runtime/cpuPlacement";
 import { cpuPriorityEnv } from "@/lib/runtime/cpuPriority";
@@ -541,7 +541,9 @@ export async function ensurePipelineCheckout(pipeline: Pipeline, plan: PipelineC
   }
   if (signal?.aborted) return { ok: false, error: "pipeline provisioning cancelled" };
   if (expectedHead !== start && (inspected?.state !== "ready" || inspected.sha !== expectedHead)) {
-    const merged = await exec("git", ["merge", "--ff-only", "--no-overwrite-ignore", expectedHead], pipeline.worktreeDir, signal);
+    const update = checkoutWriter(pipeline, branch, exec, signal, custody?.addAdmitted || (add.code === 0 && (!inspected || inspected.state === "absent"))
+      ? worktreeRegistration(pipeline.worktreeDir)?.admin : undefined);
+    const merged = await update("git", ["merge", "--ff-only", "--no-overwrite-ignore", expectedHead], pipeline.worktreeDir, undefined, { signal });
     if (merged.code !== 0) return failure("fast-forwarding the delivery branch before production", merged);
   }
   const base = await exec("git", ["rev-parse", "HEAD"], pipeline.worktreeDir, signal);
@@ -634,15 +636,41 @@ export async function prepareProvisionedPipeline(pipeline: Pipeline, sha: string
     a previous attempt began. The controller retries it; nothing is touched. */
 export const WORKTREE_INITIALIZATION_HELD = "the pipeline worktree is still being initialized by git process";
 
+// A checkout interrupted during an admitted add can predate its provenance
+// record. Only the exact registered branch can use that admission.
+function checkoutWriter(pipeline: Pipeline, branch: string, exec: ProvisionExecPort, signal?: AbortSignal, admittedAdmin?: string) {
+  const run: ExecPort = (command, args, cwd, env, options) => exec(command, args, cwd,
+    options?.signal ?? signal, { env, timeoutMs: options?.timeoutMs });
+  const authorized = admittedAdmin ? () => {
+    const current = worktreeRegistration(pipeline.worktreeDir);
+    if (!current || fs.realpathSync(current.admin) !== fs.realpathSync(admittedAdmin)) return false;
+    const owner = readWorktreeProvenance(pipeline.worktreeDir);
+    return (!owner || (owner.creator === "pipeline" && owner.id === pipeline.id))
+      && fs.readFileSync(path.join(admittedAdmin, "HEAD"), "utf8").trim() === `ref: refs/heads/${branch}`;
+  } : undefined;
+  return withLaneIndexLockRecovery(pipeline, run, authorized);
+}
+
 /** A live Git process working on this checkout: the add that created it
     names it in its argv, its checkout child carries it as GIT_WORK_TREE, and
     anything else runs inside it. Only Git writes a checkout's index. */
-function liveGitOwner(worktreeDir: string): number | null {
+async function liveGitOwner(worktreeDir: string): Promise<number | null> {
   const inside = (candidate: string | null) => candidate === worktreeDir || Boolean(candidate?.startsWith(`${worktreeDir}${path.sep}`));
-  for (const candidate of procBackend.listProcesses()) {
-    if (!/^git(?:-|$)/.test(path.basename(candidate.argv[0] ?? ""))) continue;
-    if (candidate.argv.includes(worktreeDir) || inside(candidate.cwd)
-      || procBackend.readEnvVar(candidate.pid, "GIT_WORK_TREE") === worktreeDir) return candidate.pid;
+  const matches = (pid: number, argv: string[], cwd: string | null) => argv.includes(worktreeDir)
+    || inside(cwd) || procBackend.readEnvVar(pid, "GIT_WORK_TREE") === worktreeDir;
+  // This initialization check also runs before read-tree. Keep it separate
+  // from the descriptor scan and yield during large Linux process lists.
+  if (procBackend.name === "linux") {
+    for (const entry of await fs.promises.readdir("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      const argv = (await fs.promises.readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "")).split("\0");
+      if (/^git(?:-|$)/.test(path.basename(argv[0] ?? "")) && matches(pid, argv, procBackend.readCwd(pid))) return pid;
+    }
+  } else {
+    for (const { pid, argv, cwd } of procBackend.listProcesses()) {
+      if (/^git(?:-|$)/.test(path.basename(argv[0] ?? "")) && matches(pid, argv, cwd)) return pid;
+    }
   }
   return null;
 }
@@ -662,7 +690,7 @@ function liveGitOwner(worktreeDir: string): number | null {
  */
 async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, start: string, exec: ProvisionExecPort, signal?: AbortSignal,
   custody?: ProvisionCheckoutCustody): Promise<PipelineGitResult> {
-  const owner = liveGitOwner(pipeline.worktreeDir);
+  const owner = await liveGitOwner(pipeline.worktreeDir);
   if (owner !== null) return { ok: false, error: `${WORKTREE_INITIALIZATION_HELD} ${owner}` };
 
   // A worktree path can be occupied by another clone that happens to have
@@ -777,7 +805,7 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
   const stagedAtStart = await exec("git", ["diff", "--cached", "--quiet", "--diff-filter=ACMRT", "HEAD", "--"], pipeline.worktreeDir, signal);
   if (stagedAtStart.code === 1) return { ok: false, error: "the interrupted pipeline checkout contains staged tracked changes; preserve them, move them aside, then retry-stage" };
   if (stagedAtStart.code !== 0) return failure("checking staged changes in the interrupted pipeline checkout", stagedAtStart);
-  const stillOwned = liveGitOwner(pipeline.worktreeDir);
+  const stillOwned = await liveGitOwner(pipeline.worktreeDir);
   if (stillOwned !== null) return { ok: false, error: `${WORKTREE_INITIALIZATION_HELD} ${stillOwned}` };
   const gitDir = await exec("git", ["rev-parse", "--path-format=absolute", "--git-dir"], pipeline.worktreeDir, signal);
   if (gitDir.code !== 0 || !gitDir.stdout.trim()) return failure("locating the interrupted pipeline checkout", gitDir);
@@ -785,7 +813,7 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
   let originalLock: string | null;
   try {
     const stat = fs.lstatSync(indexLock, { bigint: true });
-    originalLock = `${stat.dev}:${stat.ino}`;
+    originalLock = `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false, error: `checking interrupted checkout index custody: ${error instanceof Error ? error.message : "filesystem read failed"}` };
     originalLock = null;
@@ -794,51 +822,34 @@ async function finishInterruptedCheckout(pipeline: Pipeline, branch: string, sta
   // The lock removal is itself a destructive effect. Recheck the live Git
   // owner and acquire the lane's native add fence after the keyed admission,
   // so a close or takeover that wins first cannot unlink another writer's lock.
-  const ownerBeforeAdmission = liveGitOwner(pipeline.worktreeDir);
+  const ownerBeforeAdmission = await liveGitOwner(pipeline.worktreeDir);
   if (ownerBeforeAdmission !== null) return { ok: false, error: `${WORKTREE_INITIALIZATION_HELD} ${ownerBeforeAdmission}` };
   await custody.prepareInterruptedIndexRepair();
   if (signal?.aborted) return { ok: false, error: "pipeline provisioning cancelled" };
-  const ownerAfterAdmission = liveGitOwner(pipeline.worktreeDir);
+  const ownerAfterAdmission = await liveGitOwner(pipeline.worktreeDir);
   if (ownerAfterAdmission !== null) return { ok: false, error: `${WORKTREE_INITIALIZATION_HELD} ${ownerAfterAdmission}` };
   const stagedAfterAdmission = await exec("git", ["diff", "--cached", "--quiet", "--diff-filter=ACMRT", "HEAD", "--"], pipeline.worktreeDir, signal);
   if (stagedAfterAdmission.code === 1) return { ok: false, error: "the interrupted pipeline checkout acquired staged changes during repair admission; preserve them and retry-stage" };
   if (stagedAfterAdmission.code !== 0) return failure("rechecking staged interrupted checkout paths", stagedAfterAdmission);
-  const ownerAfterStagedCheck = liveGitOwner(pipeline.worktreeDir);
+  const ownerAfterStagedCheck = await liveGitOwner(pipeline.worktreeDir);
   if (ownerAfterStagedCheck !== null) return { ok: false, error: `${WORKTREE_INITIALIZATION_HELD} ${ownerAfterStagedCheck}` };
   let currentLock: string | null;
   try {
     const stat = fs.lstatSync(indexLock, { bigint: true });
-    currentLock = `${stat.dev}:${stat.ino}`;
+    currentLock = `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return { ok: false, error: `checking interrupted checkout index custody: ${error instanceof Error ? error.message : "filesystem read failed"}` };
     currentLock = null;
   }
   if (currentLock !== originalLock) return { ok: false, error: "the interrupted pipeline checkout index lock changed during repair admission; preserve it and retry-stage" };
-  if (currentLock !== null) {
-    const absoluteGitDir = fs.realpathSync(gitDir.stdout.trim());
-    const recoveryRegistration = worktreeRegistration(pipeline.worktreeDir);
-    if (!recoveryRegistration || fs.realpathSync(recoveryRegistration.admin) !== absoluteGitDir) {
-      return { ok: false, error: "the interrupted pipeline checkout Git directory could not be tied to its registration; preserve its index" };
-    }
-    const recoveryExec: ExecPort = (command, args, cwd, env, options) => exec(command, args, cwd,
-      options?.signal ?? signal, { env, timeoutMs: options?.timeoutMs });
-    const recovery = await recoverLaneIndexLock(pipeline, indexLock, recoveryExec,
-      "interrupted checkout initialization", undefined, { signal }, true, () => {
-        try {
-          const current = worktreeRegistration(pipeline.worktreeDir);
-          return fs.realpathSync(pipeline.worktreeDir) === registeredPath
-            && current !== null && fs.realpathSync(current.admin) === absoluteGitDir
-            && fs.readFileSync(path.join(absoluteGitDir, "HEAD"), "utf8").trim() === `ref: refs/heads/${branch}`;
-        } catch { return false; }
-      });
-    if (recovery) return { ok: false, error: `the interrupted pipeline checkout index could not be safely recovered: ${recovery}` };
-  }
-  const index = await exec("git", ["read-tree", "HEAD"], pipeline.worktreeDir, signal);
+  const absoluteGitDir = fs.realpathSync(gitDir.stdout.trim());
+  const update = checkoutWriter(pipeline, branch, exec, signal, custody.addAdmitted ? absoluteGitDir : undefined);
+  const index = await update("git", ["read-tree", "HEAD"], pipeline.worktreeDir, undefined, { signal });
   if (index.code !== 0) return failure("rebuilding the interrupted pipeline checkout index", index);
   // Checkout only files proven missing. If one appears after the scan, Git
   // refuses to overwrite it; every already-present path stays untouched.
   if (missingTrackedPaths.length > 0) {
-    const checkout = await exec("git", ["checkout-index", "--", ...missingTrackedPaths], pipeline.worktreeDir, signal);
+    const checkout = await update("git", ["checkout-index", "--", ...missingTrackedPaths], pipeline.worktreeDir, undefined, { signal });
     if (checkout.code !== 0) return failure("finishing the interrupted pipeline checkout", checkout);
   }
   const tracked = await exec("git", ["diff", "--quiet", "HEAD", "--"], pipeline.worktreeDir, signal);
@@ -1035,8 +1046,9 @@ async function commitStageTree(pipeline: Pipeline, parent: string, tree: string,
     // Keep a blocked commit from spending its durable hook/repair intent.
     if (!worktreeRegistration(cwd)) return { ok: false, deferred: true,
       error: "stage index custody is held by another Git writer; retrying later" };
-    const refusal = await recoverLaneIndexLock(pipeline, lock, exec, "commit");
-    if (refusal) return { ok: false, error: `committing the passed stage: ${refusal}` };
+    const verified = await exec("git", ["write-tree"], cwd);
+    if (verified.code !== 0) return failure("committing the passed stage", verified);
+    if (verified.stdout.trim() !== tree || fs.existsSync(lock)) return changed();
   }
   if (outputPaths) {
     const changedPaths = await exec("git", ["diff", "--name-only", "--no-renames", "-z", parent, tree, "--"], cwd);
@@ -1828,7 +1840,7 @@ export async function reconcilePipelineStageHead(pipeline: Pipeline, head: strin
 
 export async function resetPipelineStage(pipeline: Pipeline, exec: ExecPort): Promise<PipelineGitResult> {
   if (!pipeline.lastPassedCommit) return { ok: false, error: "the pipeline has no passed-stage commit" };
-  const reset = (await exec("git", ["reset", "--hard", pipeline.lastPassedCommit], pipeline.worktreeDir));
+  const reset = await withLaneIndexLockRecovery(pipeline, exec)("git", ["reset", "--hard", pipeline.lastPassedCommit], pipeline.worktreeDir);
   if (reset.code !== 0) return failure("resetting the pipeline stage", reset);
   const clean = (await exec("git", ["clean", "-fd"], pipeline.worktreeDir));
   if (clean.code !== 0) return failure("cleaning the pipeline stage", clean);
@@ -1894,7 +1906,7 @@ async function cleanPipelineCheckout(pipeline: Pipeline, exec: ExecPort, exact =
 export async function alignPipelineSkipHead(pipeline: Pipeline, sha: string, exec: ExecPort): Promise<PipelineGitResult> {
   if (!/^[0-9a-f]{40}$/.test(sha)) return { ok: false, error: "skip-stage requires the full accepted commit SHA" };
   const { worktreeDir: cwd, delivery, lastPassedCommit } = pipeline;
-  const git = withLiteralGitObjects(exec);
+  const git = withLiteralGitObjects(withLaneIndexLockRecovery(pipeline, exec));
   const local = await cleanPipelineCheckout(pipeline, exec, true);
   if (!local.ok) return local;
   const resolvesToCommit = async () => {
