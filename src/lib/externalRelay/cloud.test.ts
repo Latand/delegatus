@@ -528,9 +528,8 @@ test("owner Cloud heartbeat lease loss cancels delivery without local fallback",
     const result = await running;
     expect(result).toBeNull();
     expect(cloudCalls).toBe(1); expect(localCalls).toBe(0); expect(deliveryRoutes).toEqual([]);
-    expect(readAnswerRecord(relay.id, request.target_id, request.request_id)).toMatchObject({
-      state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String),
-    });
+    expect(readAnswerRecord(relay.id, request.target_id, request.request_id))
+      .toMatchObject({ state: "finished", outcome: "lease_lost", delivery: null, finishedAt: expect.any(String) });
   } finally { release(); heartbeat.mockRestore(); await server.close(); }
 });
 
