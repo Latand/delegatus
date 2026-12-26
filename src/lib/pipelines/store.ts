@@ -1,3 +1,4 @@
+import { retainArchivedTitle } from "@/lib/done/title";
 import { issueDeliveryHoldsArchive } from "@/lib/forge/issueDelivery";
 import { loadTasksByIds } from "@/lib/tasks/store";
 import { withdrawPipelineMerge } from "./mergeSuccessor";
@@ -313,6 +314,11 @@ function evidenceFileIdentity(filename: string): string {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return "missing"; throw error; }
 }
 class PipelineEvidenceChangedError extends PipelineStoreError {}
+
+/** An earlier-finishing list can change while its sibling is still preparing. */
+export function pipelineListSignature(): string {
+  return JSON.stringify([evidenceSignature(), projectAliasSnapshot()]);
+}
 
 function evidenceSignature(): string {
   return performanceSpans.sync("pipeline.identity", readEvidenceSignature);
@@ -904,7 +910,9 @@ function stores(): { active: SqliteStateCollection<Pipeline>; archive: SqliteSta
   const archive = new SqliteStateCollection<Pipeline>(filename, {
     ...common,
     collection: "pipelines_archive",
+    readCacheKey: JSON.stringify(["pipeline-archive-v2", PIPELINE_ROLE_IDS]),
     decode: (value) => decodePipeline(value, "pipelines_archive"),
+    retainProjection: lane => lane.task.length > ARCHIVED_PIPELINE_INLINE_TEXT ? retainArchivedTitle(lane) : 0,
     strictDecode: true,
     deferTextLongerThan: ARCHIVED_PIPELINE_INLINE_TEXT,
   });
@@ -993,11 +1001,12 @@ export function loadPipelinesForList(): readonly Pipeline[] {
   return registerPipelineProjects(cachedPipelines());
 }
 
-function registerPipelineProjects(pipelines: readonly Pipeline[]): readonly Pipeline[] {
-  const aliases = JSON.stringify(projectAliasSnapshot().aliases);
+function registerPipelineProjects(pipelines: readonly Pipeline[], snapshot = projectAliasSnapshot()): readonly Pipeline[] {
+  const aliases = JSON.stringify(snapshot.aliases);
   let membership = pipelineProjectKeys.get(pipelines);
   if (membership?.aliases !== aliases) {
-    membership = { aliases, projects: canonicalProjectKeys(pipelines.map(pipeline => pipeline.project)) };
+    const canonical = projectAliasResolver(snapshot);
+    membership = { aliases, projects: new Set(pipelines.map(pipeline => canonical(pipeline.project))) };
     pipelineProjectKeys.set(pipelines, membership);
   }
   replaceProjectKeySource("pipelines", membership.projects);
@@ -1007,6 +1016,7 @@ function registerPipelineProjects(pipelines: readonly Pipeline[]): readonly Pipe
 /** Seat startup fills and freezes the shared list with timer opportunities. */
 export async function loadPipelinesForListAsync(): Promise<readonly Pipeline[]> {
   const store = pipelineStore();
+  const authority = JSON.stringify(projectAliasSnapshot());
   const identity = evidenceFileIdentity(store.filename), revision = store.revision();
   const rows = await store.loadReadonlyAsync();
   if (!Object.isFrozen(rows)) {
@@ -1015,8 +1025,11 @@ export async function loadPipelinesForListAsync(): Promise<readonly Pipeline[]> 
     await forEachCooperatively(rows.filter(row => !Object.isFrozen(row)), row => { deepFreeze(row); }, { batchSize: 1, timeBudgetMs: 8 });
     Object.freeze(rows);
   }
-  if (store.revision() !== revision || evidenceFileIdentity(store.filename) !== identity) throw new StateSnapshotChangedError();
-  return registerPipelineProjects(rows);
+  const snapshot = projectAliasSnapshot();
+  if (JSON.stringify(snapshot) !== authority || store.revision() !== revision || evidenceFileIdentity(store.filename) !== identity) {
+    throw new StateSnapshotChangedError();
+  }
+  return registerPipelineProjects(rows, snapshot);
 }
 
 /** How long a pipeline mutation waits for the registry lease before it refuses

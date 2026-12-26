@@ -330,12 +330,17 @@ for (const state of ["cold", "warm", "evicted", "stale", "added", "removed", "ch
   }));
 }
 
-test("a missing intermediate change revision rebuilds even with later changes", () => fixture(async filename => {
+test.each(["alone", "with sync peer"])("a missing intermediate change revision rebuilds even with later changes (%s)", mode => fixture(async filename => {
   const store = new SqliteStateCollection(filename, options(value => value as Row));
   await store.loadReadonlyAsync();
   store.boundedPatch(1, tx => tx.put(row("a", "first")));
   execute(filename, "DELETE FROM state_changes WHERE collection='fixture'");
   store.boundedPatch(1, tx => tx.delete("b"));
+  if (mode === "with sync peer") {
+    const peer = new SqliteStateCollection(filename, options(value => value as Row));
+    expect(peer.loadReadonly()).toEqual([row("a", "first")]);
+  }
+  Object.assign(store, { loadFull: () => { throw Error("synchronous fallback"); } });
   expect(await store.loadReadonlyAsync()).toEqual([row("a", "first")]);
 }));
 
@@ -439,4 +444,73 @@ test("an archive edit during a delta refuses publication even with the same coll
   await expect(store.loadReadonlyAsync()).rejects.toThrow("snapshot changed");
   expect(held).toEqual([row("a")]);
   expect(await store.loadReadonlyAsync()).toEqual([row("b")]);
+}));
+
+test.each(["archive", "live"])("validation sees a coherent clock when %s keys advance twice", source => fixture(async filename => {
+  const collection = "pipelines_archive";
+  initializeStateCollections(filename, [collection, "pipelines"].map(name => ({
+    collection: name, schemaVersion: 1, migrationId: name, key: (r: Row) => r.id,
+    loadRecords: () => [row("a"), row("b")],
+  })));
+  const peer = new Database(filename);
+  const write = peer.query("UPDATE state_rows SET value_json=? WHERE collection=? AND row_key=?");
+  const advance = (tag: string) => {
+    for (const id of ["a", "b"]) write.run(JSON.stringify(row(id, tag)), source === "archive" ? collection : "pipelines", id);
+  };
+  let validating = false, armed = true;
+  const store = new SqliteStateCollection(filename, { ...options(value => value as Row), collection,
+    onIncrementalReadSnapshot: () => {
+      if (!armed) return;
+      armed = false;
+      advance("first");
+      validating = true;
+    } });
+  const query = Database.prototype.query;
+  try {
+    await store.loadReadonlyAsync();
+    write.run(JSON.stringify(row("b", "start")), collection, "b");
+    // Move both keys beyond the clock just read, before the final index lookup.
+    Database.prototype.query = function (this: Database, sql: string) {
+      if (validating && sql.includes("pipeline_evidence_changed")) {
+        validating = false;
+        advance("second");
+      }
+      return query.call(this, sql);
+    } as typeof query;
+    const pending = store.loadReadonlyAsync();
+    if (source === "archive") await expect(pending).rejects.toThrow("snapshot changed");
+    else expect(await pending).toEqual([row("a"), row("b", "start")]);
+    expect(validating).toBe(false);
+  } finally { Database.prototype.query = query; peer.close(); }
+  if (source === "archive") expect(await store.loadReadonlyAsync()).toEqual([row("a", "second"), row("b", "second")]);
+}));
+
+test.each(["rewrite", "reinsert"])("deferred archive text follows its generation after %s at the same row revision", mode => fixture(async filename => {
+  const collection = "pipelines_archive";
+  const record = (tag: string) => ({ ...row("a", tag.repeat(700)), tag });
+  initializeStateCollections(filename, [{ collection, schemaVersion: 1, migrationId: collection,
+    key: (r: Row) => r.id, loadRecords: () => [record("old")] }]);
+  const opts = { ...options(value => value as Row), collection, deferTextLongerThan: 512 };
+  const reader = new SqliteStateCollection(filename, opts);
+  const other = new SqliteStateCollection(filename, opts);
+  const [held] = await reader.loadReadonlyAsync();
+  expect(held!.nested.text).toBe(record("old").nested.text);
+  const db = new Database(filename);
+  try {
+    if (mode === "reinsert") {
+      db.exec("DELETE FROM state_rows WHERE collection='pipelines_archive'");
+      expect(await other.loadReadonlyAsync()).toEqual([]);
+      expect(() => JSON.stringify(held)).toThrow("snapshot changed");
+      db.query("INSERT INTO state_rows(collection,row_key,row_order,row_revision,value_json,controller_active) VALUES('pipelines_archive','a',0,1,?,0)")
+        .run(JSON.stringify(record("new")));
+    } else {
+      db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive'").run(JSON.stringify(record("new")));
+    }
+    expect(() => held!.nested.text).toThrow("snapshot changed");
+    const [fresh] = await reader.loadReadonlyAsync();
+    expect(fresh).toEqual(record("new"));
+    expect(() => held!.nested.text).toThrow("snapshot changed");
+    expect(JSON.parse(JSON.stringify(held))).toEqual(record("new"));
+    expect(() => held!.nested.text).toThrow("snapshot changed");
+  } finally { db.close(); }
 }));

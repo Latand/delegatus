@@ -7,7 +7,7 @@ import { readForgeCache } from "@/lib/forge/cache";
 import { pipelineRepository } from "@/lib/forge/resolve";
 import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { readHistory } from "@/lib/limitsHistoryStore";
-import { findPipelineRecord, loadArchivedPipelinesForListAsync, loadPipelinesForListAsync } from "@/lib/pipelines/store";
+import { findPipelineRecord, loadArchivedPipelinesForListAsync, loadPipelinesForListAsync, pipelineListSignature } from "@/lib/pipelines/store";
 import { StateSnapshotChangedError } from "@/lib/state/sqliteStateStore";
 import type { Pipeline } from "@/lib/pipelines/types";
 import { recordedProjectRemotes } from "@/lib/projects/aliases";
@@ -71,14 +71,18 @@ export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWo
   let pipelines: Promise<readonly Pipeline[]> | null = null;
   // A lane can move between the two sources. Retry both together on a
   // revision race and defer the projection if the second snapshot also moves.
-  const unavailable = (error: unknown): readonly Pipeline[] => {
-    if (error instanceof StateSnapshotChangedError) throw error;
+  const available = (result: PromiseSettledResult<readonly Pipeline[]>): readonly Pipeline[] => {
+    if (result.status === "fulfilled") return result.value;
+    if (result.reason instanceof StateSnapshotChangedError) throw result.reason;
     return [];
   };
-  const readLanes = () => Promise.all([
-    loadPipelinesForListAsync().catch(unavailable),
-    loadArchivedPipelinesForListAsync().catch(unavailable),
-  ]).then(([live, archived]) => [...live, ...archived]);
+  const readLanes = async () => {
+    const start = quietly(pipelineListSignature, null);
+    // Let the first archive fill publish before retrying a failed live read.
+    const [live, archived] = await Promise.allSettled([loadPipelinesForListAsync(), loadArchivedPipelinesForListAsync()]);
+    if (start !== quietly(pipelineListSignature, null)) throw new StateSnapshotChangedError();
+    return [...available(live), ...available(archived)];
+  };
   const laneList = () => (pipelines ??= readLanes().catch(error => {
     if (error instanceof StateSnapshotChangedError) return readLanes();
     throw error;
