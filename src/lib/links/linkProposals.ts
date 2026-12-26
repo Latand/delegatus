@@ -14,8 +14,8 @@ import { isStagingMode } from "@/lib/staging";
 import { viewerReleaseOwnsTraffic } from "@/lib/viewerReleaseTraffic";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
 
-import { call, connectPeer, LinkError, peerTarget, syncPeer } from "./client";
-import { challengeOf, confirmPath, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
+import { call, connectPeer, LinkError, linkErrorDetail, peerTarget, refuseTakenLabel, syncPeer } from "./client";
+import { challengeOf, confirmPath, LINK_REQUEST_PROJECTS, LINK_REQUEST_TTL_MS, machineName, matchCode, REQUEST_ID, VERIFIER } from "./handoff";
 import { ensureSelf } from "./self";
 import { atomicWrite, isSharedProject, knownProjects, patchShared, readPeers, shareable, type SharedProject } from "./state";
 
@@ -26,6 +26,10 @@ export type LinkProposal = {
   status: ProposalStatus;
   /** Why it failed, or why the other install cannot hand out a code yet. */
   error?: string;
+  /** The machine a refused name clashes with. */
+  detail?: string;
+  /** This machine's name, when the other install refused it. */
+  ownLabel?: string;
   /** The link this proposal made. */
   peer?: string;
   /** The seat's decision form, and whether the seat has heard the outcome. */
@@ -33,7 +37,7 @@ export type LinkProposal = {
   created: number; expires: number; updated: number;
 };
 export type ProposalView = { id: string; url: string; host: string; match: string; status: ProposalStatus; expiresAt: number; projects: string[]; source: "operator" | "seat";
-  error?: string; name?: string; peer?: string; reviewId?: string; confirmUrl?: string };
+  error?: string; detail?: string; ownLabel?: string; name?: string; peer?: string; reviewId?: string; confirmUrl?: string };
 
 /** What the seat side of a proposal needs; absent for the operator's own. */
 export interface ProposalSeatPorts {
@@ -104,7 +108,7 @@ export function proposalView(row: LinkProposal): ProposalView {
   const url = new URL(row.url);
   return { id: row.id, url: row.url, host: url.host, match: matchCode(challengeOf(row.verifier)), status: row.status, expiresAt: row.expires,
     projects: row.projects.map((project) => project.name), source: row.source.kind,
-    ...(row.error ? { error: row.error } : {}), ...(row.name ? { name: row.name } : {}), ...(row.peer ? { peer: row.peer } : {}),
+    ...(row.error ? { error: row.error } : {}), ...(row.detail ? { detail: row.detail } : {}), ...(row.ownLabel ? { ownLabel: row.ownLabel } : {}), ...(row.name ? { name: row.name } : {}), ...(row.peer ? { peer: row.peer } : {}),
     ...(row.reviewId ? { reviewId: row.reviewId } : {}),
     ...(row.status === "waiting" ? { confirmUrl: `${row.url}${confirmPath(row.request)}` } : {}) };
 }
@@ -124,6 +128,8 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
   if (projects.length > LINK_REQUEST_PROJECTS) throw new LinkError("cannot-share");
   const linked = () => readPeers().peers.some((peer) => peer.url === url && peer.state !== "revoked");
   if (linked()) throw new LinkError("already-linked");
+  const known = readPeers().peers.find((peer) => peer.url === url)?.install ?? null;
+  refuseTakenLabel(machineName(input.name ?? "", known), known);
   const self = ensureSelf();
   if (!self) throw new LinkError("this-install-unset");
   const same = (row: LinkProposal) => proposalOpen(row) && row.url === url && ports.now() < row.expires;
@@ -137,6 +143,7 @@ export async function startLinkProposal(input: { url: string; name?: string; pro
   const answer = await ports.call(target, "/api/peer/v1/link/request", "POST", { v: 1, install: self.installId, label: self.label, challenge, projects });
   // An install without this route answers a stranger's POST with 401.
   if (answer.status === 401 || answer.status === 404) throw new LinkError("peer-old");
+  if (answer.status === 409 && answer.body.error === "label-taken") throw new LinkError("own-label-taken", target.url.host, self.label);
   // 503: the other install is between releases and takes no writes just now.
   if (answer.status === 409 || answer.status === 503) throw new LinkError("peer-not-ready");
   if (answer.status === 429) throw new LinkError("rate-limited");
@@ -207,7 +214,7 @@ async function advance(row: LinkProposal, ports: ProposalPorts): Promise<void> {
     if (row.projects.length) await syncPeer(peer.id).catch(() => {});
     transition(row.id, ["connecting"], { status: "linked", peer: peer.id, ...(unshared ? { error: "cannot-share" } : {}) }, ports.now());
   } catch (error) {
-    transition(row.id, ["connecting"], { status: "failed", error: error instanceof LinkError ? error.code : "unreachable" }, ports.now());
+    transition(row.id, ["connecting"], { status: "failed", error: error instanceof LinkError ? error.code : "unreachable", ...linkErrorDetail(error) }, ports.now());
   } finally { connecting.delete(row.id); }
 }
 

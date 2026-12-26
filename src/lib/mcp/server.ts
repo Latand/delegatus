@@ -5063,7 +5063,7 @@ const curatorArchiveSchema = z.array(z.object({ id: z.string(), reason: z.enum([
 export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
   link_check_address: z.object({ clientRequestId: clientRequestIdSchema.optional() }).strict(),
   link_propose: z.object({ clientRequestId: clientRequestIdSchema, address: z.string().min(1).max(2048).describe("The other install's https address, with no path."),
-    name: z.string().min(1).max(100).optional().describe("What to call the other machine here."),
+    name: z.string().min(1).max(100).optional().describe("A name for the other machine here, used while the name it gives itself is already taken here."),
     project: z.string().min(1).max(512).optional().describe("A repository key or name to share on both machines with this link; a seat names its own project.") }).strict(),
   link_share_project: z.object({ clientRequestId: clientRequestIdSchema, project: z.string().min(1).max(512).optional(),
     machine: z.string().min(1).max(100).optional().describe("A linked machine's name or install id.") }).strict(),

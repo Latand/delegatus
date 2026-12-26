@@ -28,10 +28,22 @@ export function matchCode(challenge: string): string {
   return `${text.slice(0, 4)}-${text.slice(4)}`;
 }
 
-/** Control, line-separator and direction-override characters. */
-const UNSAFE_LABEL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069]", "g");
-/** A label another install sent, as one bounded line. */
-export const peerLabel = (value: string) => value.replace(UNSAFE_LABEL, " ").replace(/\s+/g, " ").trim().slice(0, 100);
+/** Control, line-separator and direction-override characters, and the blank Braille cell. */
+const UNSAFE_LABEL = new RegExp("[\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\u202a-\\u202e\\u2066-\\u2069\\u2800]", "g");
+/** Characters nobody sees: zero-width, joiners, marks, soft hyphens. */
+const UNSEEN = /[\p{Cf}\p{Default_Ignorable_Code_Point}]/gu;
+/** A label as one bounded line that holds only what a reader can see. */
+export const peerLabel = (value: string) => value.replace(UNSAFE_LABEL, " ").replace(UNSEEN, "").normalize("NFC").replace(/\s+/g, " ").trim().slice(0, 100).trim();
+/** Every character NFKC reads as a parenthesis, for use inside a character class. */
+const OPENING = "(\uff08\ufe35\ufe59\u207d\u208d", CLOSING = ")\uff09\ufe36\ufe5a\u207e\u208e";
+export const PARENTHESES = OPENING + CLOSING;
+const PARENTHESISED = new RegExp(`[${OPENING}]([^${PARENTHESES}]*)[${CLOSING}]`, "g");
+/** The label taken in for the machine `install`. "(8 hex)" is how this product
+    writes an authenticated id, so a label keeps that form for its own id only. */
+export const machineName = (value: string, install: string | null) => peerLabel(peerLabel(value).replace(PARENTHESISED, (form, inner: string) => {
+  const id = inner.normalize("NFKC").trim().toLowerCase();
+  return /^[0-9a-f]{8}$/.test(id) && !install?.startsWith(id) ? " " : form;
+}));
 
 /** The confirm page of one request on the accepting install. */
 export const confirmPath = (request: string) => `/links/authorize?request=${request}`;

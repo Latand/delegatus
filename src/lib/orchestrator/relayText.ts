@@ -13,7 +13,7 @@ export function relayMessageText(text: string, project: string): string {
 }
 
 /** `author` is the frozen origin.project, which already names the source
- * installation label ("<project> on <label>"); it is not repeated here. */
+ * installation ("<project> on <label> (<short id>)"); it is not repeated here. */
 export function linkedSeatRelayMessageText(text: string, author: string, seat: LinkedSeatOrigin): string {
   const source = seat.source;
   const scope = source

@@ -18,8 +18,9 @@ const { challengeOf, peerLabel } = await import("./handoff");
 const { listCodes } = await import("./protocol");
 const { atomicWrite, linkFile, readGrants, writePeers } = await import("./state");
 const { proxySnippets, snippetHost } = await import("./proxySnippet");
+const { LinkError } = await import("./client");
 const { listProposals, pollLinkProposals, proposalPorts, readProposals } = await import("./linkProposals");
-const { LINK_QUESTION, publishLinkProposalForm } = await import("./linkProposalSeat");
+const { LINK_QUESTION, linkProposalNotice, publishLinkProposalForm } = await import("./linkProposalSeat");
 const { mutateSeatRound } = await import("@/lib/prototypeReview/seatRounds");
 const { claimInstall } = await import("@/lib/team/members");
 const { resetTeamStoreForTests, teamStore } = await import("@/lib/team/store");
@@ -158,6 +159,17 @@ test("a release without the traffic collects nothing and still owes a later pass
   expect(claims).toBe(0);
   expect(await pollLinkProposals({ ...ports, ownsTraffic: () => true })).toBe(true);
   expect(claims).toBe(1);
+});
+
+test("a proposal that ends on this machine's own taken name keeps that name for the page and the agent", async () => {
+  const row = { id: "own", url: "http://127.0.0.1:1", request: "a".repeat(32), verifier: "b".repeat(43), projects: [], source: { kind: "operator" },
+    status: "waiting", created: Date.now(), expires: Date.now() + 60_000, updated: Date.now() };
+  atomicWrite(path.join(path.dirname(linkFile("peers")), "proposals.json"), { v: 1, proposals: [row] });
+  await pollLinkProposals({ ...proposalPorts, ownsTraffic: () => true,
+    call: async () => ({ status: 200, body: { state: "approved", code: "fixture" }, bytesRead: 0, bytesWritten: 0 }),
+    connect: async () => { throw new LinkError("own-label-taken", "127.0.0.1:1", "work"); } });
+  expect(listProposals()[0]).toMatchObject({ status: "failed", error: "own-label-taken", detail: "127.0.0.1:1", ownLabel: "work" });
+  expect(linkProposalNotice(readProposals()[0]!)).toContain("This machine's name, work, is already used by 127.0.0.1:1");
 });
 
 test("a proxy configuration names only a safe host", () => {

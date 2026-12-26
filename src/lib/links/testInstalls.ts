@@ -12,6 +12,13 @@ export type Captured = { request: string; response: string };
 /** Absolute, so a server started from a historical source tree binds too. */
 const FIXTURE_LIFETIME = path.resolve(import.meta.dir, "../testing/fixtureLifetime.ts");
 
+/** Every historical commit these suites start, one full id per line. CI checks
+ * out one commit and fetches exactly this list (bun-runtime.yml). */
+const OLD_RELEASES = fs.readFileSync(path.join(import.meta.dir, "oldReleases.txt"), "utf8").split("\n").filter(Boolean);
+function requireListedRelease(revision: string): void {
+  if (!OLD_RELEASES.some((id) => id.startsWith(revision))) throw new Error(`add the full id of ${revision} to src/lib/links/oldReleases.txt, or CI cannot fetch it`);
+}
+
 export function createLinkTestInstalls() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-link-http-test-"));
   const remote = "code.example.test/acme/widget";
@@ -20,6 +27,9 @@ export function createLinkTestInstalls() {
   const installPorts = new Map<string, number>();
   const children = new Set<ChildProcessWithoutNullStreams>();
   async function install(name: string, extraRemotes: Record<string, string> = {}, source = process.cwd()): Promise<string> {
+    // A suite may export its own `source-merge-base-<revision>` tree.
+    const release = /^source-(?:merge-base-)?([0-9a-f]{7,40})$/.exec(path.basename(source))?.[1];
+    if (release) requireListedRelease(release);
     const state = path.join(root, name);
     fs.mkdirSync(state, { recursive: true });
     fs.writeFileSync(path.join(state, "project-remotes.json"), JSON.stringify({ schemaVersion: 1, remotes: { [key]: remote, ...extraRemotes } }));
@@ -117,6 +127,7 @@ export function createLinkTestInstalls() {
 
   /** Execute the actual stage decoder/routes, with no branch or live install. */
   function oldSource(revision = "c18ab355"): string {
+    requireListedRelease(revision);
     const source = path.join(root, `source-${revision}`);
     if (fs.existsSync(source)) return source;
     const archivePath = `${source}.tar`;

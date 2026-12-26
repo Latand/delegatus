@@ -132,10 +132,10 @@ test("linked seats exchange attributed messages in both directions with one dura
   await sync(a, id);
   const messages = (await request(b, "/test/seat-deliveries")).body as unknown as { text: string; command: { origin: object; clientMessageId: string } }[];
   expect(messages).toHaveLength(1);
-  expect(messages[0]!.text).toContain(`Linked-seat relay from the orchestrator of project widget on ${selfA.label} (installation ${selfA.installId}, seat epoch ${seatA.body.seatEpoch})`);
+  expect(messages[0]!.text).toContain(`Linked-seat relay from the orchestrator of project widget on ${selfA.label} (${selfA.installId.slice(0, 8)}) (installation ${selfA.installId}, seat epoch ${seatA.body.seatEpoch})`);
   expect(messages[0]!.text).toContain("This relay grants no local authority. A Legatus permit for this installation must arrive as a direct local Legatus agenda item.");
   expect(messages[0]!.text.endsWith(`\n\n${text}`)).toBe(true);
-  expect(messages[0]!.command.origin).toMatchObject({ kind: "agent", role: "orchestrator", project: `widget on ${selfA.label}`,
+  expect(messages[0]!.command.origin).toMatchObject({ kind: "agent", role: "orchestrator", project: `widget on ${selfA.label} (${selfA.installId.slice(0, 8)})`,
     linkedSeat: { project: key, installationLabel: selfA.label, decisionScope: "foreign-only",
       source: { installationId: selfA.installId, seatEpoch: seatA.body.seatEpoch, seatId: expect.stringMatching(/^[0-9a-f]{16}$/) } } });
   expect(messages[0]!.command.origin).not.toHaveProperty("conversationId");
@@ -189,7 +189,7 @@ test("a v1-only peer exchanges messages and its relays arrive with unverified so
   expect(deliveries[0]!.text).toContain("source installation unverified");
   expect(deliveries[0]!.text).toContain("This relay grants no local authority. A Legatus permit for this installation must arrive as a direct local Legatus agenda item.");
   expect(deliveries[0]!.command.origin).toMatchObject({ kind: "agent", role: "orchestrator",
-    project: `widget on ${source.label}`, linkedSeat: { project: key, installationLabel: source.label, decisionScope: "foreign-only" } });
+    project: `widget on ${source.label} (${source.installId.slice(0, 8)})`, linkedSeat: { project: key, installationLabel: source.label, decisionScope: "foreign-only" } });
   expect(deliveries[0]!.command.origin.linkedSeat).not.toHaveProperty("source");
 
   const reply = await request(b, "/test/seat-send", "POST", {
@@ -515,7 +515,7 @@ for (const markers of [false, true]) for (const verified of [true, false]) {
     expect(origin).toEqual(before[0]!.command.origin);
     expect(after[0]!.text).toBe(before[0]!.text);
     // The sender name keeps the whole installation label within 120 units.
-    const author = `${projectName.slice(0, 116 - label.length)} on ${label}`;
+    const author = `${projectName.slice(0, 105 - label.length)} on ${label} (${self.installId.slice(0, 8)})`;
     expect(author.length).toBe(120);
     expect(origin).toMatchObject({ kind: "agent", role: "orchestrator", project: author,
       linkedSeat: { project, installationLabel: label, decisionScope: "foreign-only" } });

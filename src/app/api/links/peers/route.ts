@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { connectPeer, LinkError, projectLinkStates } from "@/lib/links/client";
+import { connectPeer, LinkError, linkErrorDetail, projectLinkStates } from "@/lib/links/client";
 import { peerRows } from "@/lib/links/protocol";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { accessKeyWithheld } from "@/lib/team";
@@ -23,6 +23,6 @@ export async function POST(req: NextRequest) {
     const { token: _token, ...publicPeer } = peer;
     return NextResponse.json({ peer: publicPeer, states: projectLinkStates() });
   } catch (error) {
-    return NextResponse.json({ error: error instanceof LinkError ? error.code : "unreachable", ...(error instanceof LinkError && error.detail ? { detail: error.detail } : {}) }, { status: 409 });
+    return NextResponse.json({ error: error instanceof LinkError ? error.code : "unreachable", ...linkErrorDetail(error) }, { status: 409 });
   }
 }

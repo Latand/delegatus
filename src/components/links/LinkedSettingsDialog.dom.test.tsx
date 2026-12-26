@@ -646,3 +646,78 @@ test("one press asks the other machine, opens its confirmation, and shows the wa
   expect(fx.requests.some((sent) => sent.method === "DELETE" && sent.url === "/api/links/connect?id=proposal-1")).toBe(true);
   expect(document.querySelector('[data-linked-proposal="cancelled"]')).not.toBeNull();
 });
+
+for (const where of ["propose", "failed proposal", "code"] as const) test(`a refusal of this machine's own name carries the field that changes it (${where})`, async () => {
+  const taken = { error: "own-label-taken", detail: "work.example.test" };
+  const fx = serve({ status: 200, body: {} }, { links: view("ok", false, null), connect: { status: 409, body: taken } });
+  const failed = { id: "proposal-1", url: "https://work.example.test", host: "work.example.test", match: "ABCD-EFGH", status: "failed", expiresAt: 0, projects: [], source: "seat", ...taken };
+  const answered = globalThis.fetch;
+  let refusal: string | null = "label-taken";
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input), method = init?.method ?? "GET";
+    if (url === "/api/links/connect") return method === "POST" ? Response.json(taken, { status: 409 }) : Response.json({ proposals: where === "failed proposal" ? [failed] : [] });
+    if (url !== "/api/links" || method !== "POST") return answered(input as never, init);
+    const body = JSON.parse(String(init!.body)) as { label: string };
+    fx.requests.push({ method, url, body });
+    return refusal ? Response.json({ error: refusal, detail: "Mill (bbbbbbbb)" }, { status: 409 }) : Response.json({ ...fx.fixture.links, self: { ...fx.fixture.links.self, label: body.label } });
+  }) as typeof fetch;
+  await mount();
+  if (where !== "failed proposal") {
+    expect(document.querySelector("[data-linked-own-name]")).toBeNull();
+    const form = where === "propose" ? panel("connect").querySelector("form")! : document.querySelector('[data-linked-code="connect"] form')!;
+    const inputs = form.querySelectorAll("input");
+    await type(inputs[0]!, "https://work.example.test");
+    if (where === "code") await type(inputs[1]!, "AAAA");
+    await act(async () => { form.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+    await settle();
+  }
+  const own = () => panel("connect").querySelector("[data-linked-own-name]");
+  expect(document.querySelectorAll("[data-linked-own-name]")).toHaveLength(1);
+  expect(own()!.querySelector("label")!.textContent).toBe(en("links.ownName"));
+  const save = async (name: string) => { await type(own()!.querySelector("input")!, name); await click(byText(en("links.ownNameSave"))!); };
+  await save("Mill");
+  expect(own()!.querySelector('[role="alert"]')!.textContent).toBe(en("links.state.label-taken", { name: "Mill (bbbbbbbb)" }));
+  refusal = null;
+  await save("Quarry");
+  expect(fx.requests.filter((sent) => sent.url === "/api/links" && sent.method === "POST").map((sent) => sent.body)).toEqual(["Mill", "Quarry"].map((label) => ({ action: "save", publicUrl: "", label })));
+  expect(own()).toBeNull();
+  expect(document.querySelector("[data-linked-renamed]")!.textContent).toBe(en("links.ownNameSaved", { name: "Quarry" }));
+});
+
+for (const locale of ["en", "uk"] as const) for (const where of ["propose", "failed proposal", "code"] as const) test(`a machine with no saved name is shown the name that was refused (${where}, ${locale})`, async () => {
+  setLocale(locale);
+  const taken = { error: "own-label-taken", detail: "work.example.test", ownLabel: "DEPOT" };
+  serve({ status: 200, body: {} }, { links: { ...view("ok", false, null), self: null }, connect: { status: 409, body: taken } });
+  const waiting = { id: "proposal-1", url: "https://work.example.test", host: "work.example.test", match: "ABCD-EFGH", status: "waiting", expiresAt: 0, projects: [], source: "operator", confirmUrl: "https://work.example.test/links/authorize" };
+  const answered = globalThis.fetch;
+  let proposals: object[] = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = String(input), method = init?.method ?? "GET";
+    if (!url.startsWith("/api/links/connect")) return answered(input as never, init);
+    if (method === "GET") return Response.json({ proposals });
+    if (method === "DELETE") { proposals = [{ ...waiting, status: "failed", confirmUrl: undefined, ...taken }]; return Response.json({ removed: false }); }
+    if (where !== "failed proposal") return Response.json(taken, { status: 409 });
+    proposals = [waiting];
+    return Response.json({ proposal: waiting });
+  }) as typeof fetch;
+  (dom as unknown as { open: () => unknown }).open = () => null;
+  await mount();
+  const form = where === "code" ? document.querySelector('[data-linked-code="connect"] form')! : panel("connect").querySelector("form")!;
+  const inputs = form.querySelectorAll("input");
+  await type(inputs[0]!, "https://work.example.test");
+  if (where === "code") await type(inputs[1]!, "AAAA");
+  await act(async () => { form.dispatchEvent(new dom.Event("submit", { bubbles: true, cancelable: true }) as unknown as Event); });
+  await settle();
+  // The link failed while the operator still saw it waiting; the next read brings that.
+  if (where === "failed proposal") await click(document.querySelector("[data-linked-propose-cancel]")!);
+  const alert = document.querySelector(where === "propose" ? "[data-linked-propose-error]" : where === "code" ? "[data-linked-connect-error]" : '[data-linked-proposal="failed"]')!;
+  expect(alert.textContent).toContain(translate(locale, "links.error.ownLabelTaken", { own: "DEPOT", name: "work.example.test" }));
+  const own = document.querySelector("[data-linked-own-name]")!;
+  expect(own.querySelector("input")!.value).toBe("DEPOT");
+  expect(own.querySelector("button")!.disabled).toBe(false);
+  // Clearing the field to type another name leaves it clear.
+  await type(own.querySelector("input")!, "");
+  await settle();
+  expect(own.querySelector("input")!.value).toBe("");
+  setLocale("en");
+});

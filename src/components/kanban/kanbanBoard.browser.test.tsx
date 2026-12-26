@@ -8637,6 +8637,103 @@ describe("one-click linking", () => {
     fs.writeFileSync(evidence, JSON.stringify({ command: "LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=<chromium> bun test src/components/kanban/kanbanBoard.browser.test.tsx -t 'one-click linking' (isolated roots, gate-slot.sh)", readings }, null, 2) + "\n");
   }, 240_000);
 
+  browserTest("a 100-character machine name without a break stays inside every refusal and row", async () => {
+    const frames = path.join(out, "long-names");
+    fs.mkdirSync(frames, { recursive: true });
+    const long = "W".repeat(100), holder = `${"M".repeat(89)} (5f0c2a91)`;
+    let fail = "label-taken", linked = false;
+    const refuse = () => Response.json(fail === "label-taken" ? { error: fail, detail: holder } : { error: fail, detail: `${"h".repeat(60)}.example.test`, ownLabel: long }, { status: 409 });
+    const row = { label: long, lastCall: null, error: "unreachable" };
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/links/authorize": { id: request, state: "pending", peer: long, peerId: "5f0c2a91", match: "7KQ4-M2XD", expiresAt: Date.parse("2026-11-30T09:10:00.000Z"), here: { label: long, url: "https://work.example.test" }, projects: [], refusal: "label-taken", labelHolder: holder },
+      "/api/links": (asked: Request) => asked.method === "POST" ? Response.json({ error: "label-taken", detail: holder }, { status: 409 })
+        // The refusal of this machine's own name reaches one that never saved a name.
+        : Response.json({ ...settings(null, null, "ok"), ...(fail === "own-label-taken" ? { self: null } : {}) }),
+      "/api/links/connect": (asked: Request) => asked.method === "POST" ? refuse() : Response.json({ proposals: [] }),
+      "/api/links/peers": (asked: Request) => asked.method === "POST" ? refuse() : Response.json({ peers: linked ? [{ ...row, id: "peer", url: "https://work.example.test", state: "failing" }] : [] }),
+      "/api/links/grants": () => Response.json({ grants: linked ? [{ ...row, id: "grant", created: 1, requests: 12, today: 3, sevenDays: 12, lastUsed: null }] : [] }),
+      "/api/links/shared": () => Response.json({ shared: { v: 1, all: false, projects: [key] }, known: [{ key, name: "widget" }], states: linked ? [{ id: "peer", label: long, projects: [{ key, state: "linked" }] }] : [] }),
+    });
+    const browser = await chromium.launch(LAUNCH);
+    /* Text and controls past the surface or the page, and boxes their content outgrows. */
+    const beyond = (page: Page, root: string) => page.evaluate((root) => {
+      const surface = document.querySelector<HTMLElement>(root)!, limit = Math.min(innerWidth, surface.getBoundingClientRect().right) + 0.5;
+      const nodes = [surface, ...surface.querySelectorAll<HTMLElement>("*")];
+      /* A phone keeps the role hints for screen readers, in a box one pixel wide. */
+      const found = nodes.filter((node) => node.clientWidth > 1 || node.tagName === "BUTTON").flatMap((node) => {
+        const boxes = [node.getBoundingClientRect(), ...[...node.childNodes].filter((child) => child.nodeType === Node.TEXT_NODE).flatMap((child) => {
+          const range = document.createRange();
+          range.selectNodeContents(child);
+          return [...range.getClientRects()];
+        })];
+        const edge = Math.max(...boxes.map((box) => box.right));
+        return edge > limit ? [`${node.tagName} ${(node.textContent ?? "").slice(0, 30)} ${Math.round(edge)}>${Math.round(limit)}`] : [];
+      });
+      const wide = nodes.filter((node) => node.clientWidth > 1 && node.tagName !== "INPUT" && node.scrollWidth > node.clientWidth + 1).map((node) => `${node.tagName} ${node.scrollWidth}>${node.clientWidth}`);
+      return [...found, ...wide, ...(document.documentElement.scrollWidth > innerWidth ? ["page"] : [])];
+    }, root);
+    try {
+      for (const width of [1440, 768, 390]) for (const lang of ["en", "uk"] as const) {
+        const theme = lang === "en" ? "light" : "dark";
+        const shoot = async (name: string, root: string, query: string, drive: (page: Page) => Promise<string>) => {
+          const { context, page, pageErrors } = await openFixture(browser, `${server.base}${query}`, { width, height: 844 }, theme, lang, "reduce", width === 390);
+          try {
+            const target = await drive(page);
+            await page.locator(target).first().scrollIntoViewIfNeeded();
+            await page.screenshot({ path: path.join(frames, `${name}-${width}-${lang}.png`) });
+            expect([name, width, lang, await beyond(page, root)]).toEqual([name, width, lang, []]);
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        };
+        const dialog = "[data-linked-settings]", connect = '[data-linked-panel="connect"]';
+        const open = async (page: Page) => {
+          await page.evaluate(() => { window.open = () => null; window.dispatchEvent(new Event("delegatus:open-linked-settings")); });
+          await page.locator('[data-linked-role][aria-checked="true"]').waitFor();
+        };
+        const propose = async (page: Page) => {
+          await open(page);
+          await page.locator(`${connect} form input`).first().fill("https://work.example.test");
+          await page.locator("[data-linked-propose]").click();
+          await page.locator("[data-linked-propose-error]").waitFor();
+          return "[data-linked-propose-error]";
+        };
+        linked = false;
+        fail = "label-taken";
+        await shoot("confirm", "[data-link-authorize]", `?scenario=link-authorize&request=${request}`, async (page) => { await page.locator('[data-link-authorize-blocked="label-taken"]').waitFor(); return "[data-link-authorize-blocked]"; });
+        await shoot("propose", dialog, "", propose);
+        fail = "own-label-taken";
+        await shoot("propose-own", dialog, "", async (page) => {
+          await propose(page);
+          const field = page.getByLabel(translate(lang, "links.ownName"), { exact: true });
+          expect(await field.inputValue()).toBe(long);
+          await page.getByRole("button", { name: translate(lang, "links.ownNameSave") }).click();
+          await page.locator('[data-linked-own-name] [role="alert"]').waitFor();
+          return "[data-linked-own-name]";
+        });
+        for (const [name, refusal] of [["code-own", "own-label-taken"], ["code", "label-taken"]] as const) await shoot(name, dialog, "", async (page) => {
+          fail = refusal;
+          await open(page);
+          await page.locator('[data-linked-code="connect"] > summary').click();
+          const inputs = page.locator('[data-linked-code="connect"] form input');
+          await inputs.nth(0).fill("https://work.example.test");
+          await inputs.nth(1).fill("AAAA");
+          await page.locator('[data-linked-code="connect"] form button').click();
+          await page.locator("[data-linked-connect-error]").waitFor();
+          return "[data-linked-connect-error]";
+        });
+        await shoot("save", dialog, "", async (page) => {
+          await open(page);
+          await page.locator('[data-linked-role="accept"]').click();
+          await page.locator('[data-linked-panel="accept"]').getByRole("button", { name: translate(lang, "links.save"), exact: true }).click();
+          await page.locator('[data-linked-panel="accept"] [data-linked-severity="error"]').waitFor();
+          return '[data-linked-panel="accept"] [data-linked-severity="error"]';
+        });
+        linked = true;
+        await shoot("rows", dialog, "", async (page) => { await open(page); await page.locator("[data-linked-grant]").waitFor(); await page.locator('[data-share-state="linked"]').waitFor(); return "[data-linked-grant]"; });
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
+
   browserTest("the rail's project menu carries both entries, whole beside the rail", async () => {
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, quiet);

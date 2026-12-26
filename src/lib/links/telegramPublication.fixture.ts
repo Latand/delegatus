@@ -87,7 +87,7 @@ const server = http.createServer(async (req, res) => {
 await new Promise<void>(resolve => server.listen(Number(process.env.PUBLICATION_PORT ?? 0), "127.0.0.1", resolve));
 const address = server.address() as { port: number };
 const origin = `http://127.0.0.1:${address.port}`;
-await saveAddress(origin, "Fixture");
+await saveAddress(origin, `Fixture ${process.env.PUBLICATION_SIDE}`);
 console.log(JSON.stringify({ origin }));
 process.on("SIGTERM", () => { void (async () => {
   server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));

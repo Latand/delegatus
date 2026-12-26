@@ -163,14 +163,14 @@ test("a request expires, its code collects once, and only for the install that a
 
   // Five wrong secrets end a request for good.
   const other = randomBytes(32).toString("base64url");
-  const burned = String((await request(b, "/api/peer/v1/link/request", "POST", { ...asking, install: randomUUID(), challenge: challengeOf(other) })).body.request);
+  const burned = String((await request(b, "/api/peer/v1/link/request", "POST", { ...asking, install: randomUUID(), label: "another asker", challenge: challengeOf(other) })).body.request);
   for (let n = 0; n < 5; n++) expect((await request(b, "/api/peer/v1/link/claim", "POST", { v: 1, request: burned, verifier: randomBytes(32).toString("base64url") })).status).toBe(401);
   expect((await request(b, "/api/peer/v1/link/claim", "POST", { v: 1, request: burned, verifier: other })).body).toEqual({ state: "refused" });
   expect((await decide(b, burned, "link", [])).body.error).toBe("already-decided");
 
   // A late confirmation and a late collection both find it expired.
   const late = randomBytes(32).toString("base64url");
-  const lateId = String((await request(b, "/api/peer/v1/link/request", "POST", { ...asking, install: randomUUID(), challenge: challengeOf(late) })).body.request);
+  const lateId = String((await request(b, "/api/peer/v1/link/request", "POST", { ...asking, install: randomUUID(), label: "late asker", challenge: challengeOf(late) })).body.request);
   await request(b, "/test/clock?offset=660000");
   const refused = await decide(b, lateId, "link", []);
   expect([refused.status, refused.body.error]).toEqual([410, "expired"]);

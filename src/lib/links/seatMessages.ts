@@ -79,7 +79,8 @@ export function resolveSeatMessageMachine(machine: string, project: string, opti
   // target opts into exact identity so a vanished install cannot resolve to a
   // different peer whose label happens to equal that install ID.
   const byName = exact.length === 0 && !options.exactInstallOnly;
-  const matches = byName ? context.links.filter(link => wanted === link.label.trim().toLowerCase() || wanted === link.prefix) : exact;
+  // A name two machines give themselves selects neither, whichever one shows it.
+  const matches = byName ? context.links.filter(link => wanted === link.label.trim().toLowerCase() || wanted === link.reported?.toLowerCase() || wanted === link.prefix) : exact;
   const self = context.self;
   const selfLabel = readSelf()?.label.trim().toLowerCase();
   const local = byName && (wanted === "this machine" || wanted === selfLabel || wanted === self?.id);
@@ -109,7 +110,7 @@ export function seatMessageMachineAddress(link: LinkedPeer): string {
   const selfLabel = readSelf()?.label.trim().toLowerCase();
   const collidesWithSelector = label === "here" || label === "this machine" || label === selfLabel || label === context.self?.id;
   const collidesWithLink = context.links.some(candidate => candidate.install !== link.install && (
-    label === candidate.label.trim().toLowerCase() || label === candidate.install || label === candidate.prefix
+    label === candidate.label.trim().toLowerCase() || label === candidate.reported?.toLowerCase() || label === candidate.install || label === candidate.prefix
   ));
   // Labels shaped like an install ID are reserved for exact identity routing.
   return collidesWithSelector || collidesWithLink || UUID.test(label) ? link.install : link.label;
@@ -257,7 +258,7 @@ export function acceptSeatMessages(link: LinkedPeer, part: SeatMessagePart, auth
       tx.put({ key, dir: "in", id: message.id, link: link.install, connection: connection(link), p: malformed ? "" : message.p, at: malformed ? Date.now() : message.at,
         k: malformed ? "" : message.k, receivedAt: Date.now(), digest: sha(JSON.stringify(message)),
         ...(code ? { st: "refused", code, ackPending: true } : {
-          st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel), linkedSeat,
+          st: "received", t: message.t, prelude: linkedSeatAuthor(display, installationLabel, link.install), linkedSeat,
         }) }); moved++;
     });
   }

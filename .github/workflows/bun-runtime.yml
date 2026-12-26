@@ -615,6 +615,19 @@ jobs:
           printf 'PR_MERGE_BASE=%s\n' "$merge_base" >> "$GITHUB_ENV"
           printf 'PR head %s, event base %s, merge base %s\n' "$PR_HEAD_SHA" "$PR_BASE_SHA" "$merge_base"
 
+      - name: Fetch the old releases the linked-install tests start
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t releases < src/lib/links/oldReleases.txt
+          test "${#releases[@]}" -gt 0
+          for release in "${releases[@]}"; do
+            [[ "$release" =~ ^[0-9a-f]{40}$ ]]
+            # A branch, so the comparator's clones for the base run copy it too.
+            git fetch --no-tags --depth=1 origin "$release:refs/heads/old-release-$release"
+            printf 'Old release %s\n' "$release"
+          done
+
       - name: Resolve the image's Bun pin
         id: pin
         shell: bash

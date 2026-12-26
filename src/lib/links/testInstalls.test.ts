@@ -68,3 +68,12 @@ test.each(["this checkout", "another source directory"] as const)("a server star
   while (Date.now() < deadline && await answers(url)) await Bun.sleep(50);
   expect(await answers(url)).toBe(false);
 }, 30_000);
+
+test("an old release starts only from oldReleases.txt, the list CI fetches", async () => {
+  const refusal = "add the full id of 0123456789ab to src/lib/links/oldReleases.txt";
+  expect(() => fixtures.oldSource("0123456789ab")).toThrow(refusal);
+  for (const tree of ["source-0123456789ab", "source-merge-base-0123456789ab"]) {
+    await expect(fixtures.install("unlisted", {}, path.join(fixtures.root, tree))).rejects.toThrow(refusal);
+  }
+  expect(fs.existsSync(path.join(fixtures.oldSource("7b5cc5fe"), "src/lib/links/testServer.ts"))).toBe(true);
+});
