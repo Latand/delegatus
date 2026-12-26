@@ -141,10 +141,66 @@ const LIVENESS_PROJECTION_OBJECTS = [
   "registry_liveness_insert", "registry_liveness_update", "registry_liveness_delete",
 ] as const;
 
+const deliveryBitSql = (row: string) => `CASE COALESCE(json_extract(${row}.value_json,'$.state'),'held')
+  WHEN 'held' THEN 1 WHEN 'failed' THEN 2 WHEN 'delivered' THEN 4 ELSE 0 END`;
+
+/** One change position and two small masks on a current delivery. Old rows
+ * need no backfill. On first edit OLD supplies the pre-upgrade state. The
+ * ordinal is independent of wall time, archive moves and log retention. */
+function installLifecycleDeliveryIndex(db: BunDatabase): void {
+  db.exec(`CREATE TABLE IF NOT EXISTS registry_lifecycle_deliveries (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, row_key TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL, pending INTEGER NOT NULL
+  )`);
+  // This clock belongs to the data. A backup restored to a new inode
+  // carries both the sequence and its lineage.
+  db.exec(`CREATE TABLE IF NOT EXISTS registry_lifecycle_origin (id INTEGER PRIMARY KEY CHECK(id=1), lineage TEXT NOT NULL);
+    INSERT OR IGNORE INTO registry_lifecycle_origin VALUES(1,hex(randomblob(16)));
+    CREATE TABLE IF NOT EXISTS registry_lifecycle_pending (seq INTEGER PRIMARY KEY, row_key TEXT NOT NULL, value_json TEXT NOT NULL)`);
+  const next = deliveryBitSql("NEW");
+  // A retry can overwrite the outcome and retention can remove the whole
+  // reservation. Save only displaced terminal headers, never message bodies.
+  for (const action of ["UPDATE", "DELETE"]) {
+    db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_preserve_${action.toLowerCase()}
+      BEFORE ${action} ON registry_rows WHEN OLD.collection='heldDeliveries'
+        AND ${deliveryBitSql("OLD")} IN (2,4)
+        ${action === "UPDATE" ? "AND " + deliveryBitSql("OLD") + "!=" + next : ""}
+      BEGIN
+        INSERT INTO registry_lifecycle_pending(seq,row_key,value_json)
+          SELECT seq,row_key,json_object('id',row_key,'state',json_extract(OLD.value_json,'$.state'),
+            'conversationId',json_extract(OLD.value_json,'$.conversationId'),'attempts',json_extract(OLD.value_json,'$.attempts'),
+            'createdAt',json_extract(OLD.value_json,'$.createdAt'),'assignedAt',json_extract(OLD.value_json,'$.assignedAt'),
+            'deliveredAt',json_extract(OLD.value_json,'$.deliveredAt'))
+          FROM registry_lifecycle_deliveries WHERE row_key=OLD.row_key AND pending=${deliveryBitSql("OLD")}
+          ON CONFLICT(seq) DO NOTHING;
+      END`);
+  }
+  for (const action of ["INSERT", "UPDATE"]) {
+    const before = action === "UPDATE" ? deliveryBitSql("OLD") : "0";
+    // A requeue never puts a hold after an outcome. A failed delivery
+    // can still succeed, which advances its position exactly once. On
+    // the first edit of a legacy row retain OLD even when NEW is assigned.
+    // Such an insertion has no pending event of its own.
+    db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_${action.toLowerCase()}
+      AFTER ${action} ON registry_rows WHEN NEW.collection='heldDeliveries'
+        AND ${before} != ${next}
+      BEGIN
+        INSERT INTO registry_lifecycle_deliveries(row_key,seen,pending)
+          VALUES(NEW.row_key,${before} | ${next},CASE WHEN ${before}!=0 AND ${next}=1 THEN 0 ELSE ${next} END)
+          ON CONFLICT(row_key) DO UPDATE SET seq=excluded.seq, seen=seen | excluded.seen, pending=excluded.pending
+            WHERE (seen & excluded.pending)=0 AND excluded.pending IN (2,4);
+      END`);
+  }
+  db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_delete AFTER DELETE ON registry_rows
+    WHEN OLD.collection='heldDeliveries' BEGIN
+      DELETE FROM registry_lifecycle_deliveries WHERE row_key=OLD.row_key;
+    END`);
+}
+
 /** The archive schema and the triggers installed with it, in one startup transaction. */
 function installRegistryArchiveSchema(db: BunDatabase): void {
   installRegistryArchive(db);
   installDeliveryVersions(db);
+  installLifecycleDeliveryIndex(db);
   // Older normalizers omit this field. Keep active namespace authority
   // until a current writer has proved and recorded its retirement.
   db.exec(`CREATE TRIGGER IF NOT EXISTS registry_signal_domain_update BEFORE UPDATE ON registry_rows
@@ -6676,12 +6732,32 @@ export class SqliteAgentRegistryStore {
       ORDER BY d.row_key`).all(MISSING_DELIVERY_TRANSCRIPT, ...keys);
   }
 
-  /** Seek the insertion tail independently of the held-state page. A long
-      history of settled sends must neither hide a stuck send nor be decoded. */
-  recentDeliveryKeys(limit: number): string[] {
-    return this.db.query<{ row_key: string }, [number]>(
-      "SELECT row_key FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order DESC LIMIT ?",
-    ).all(limit).map(row => row.row_key);
+  /** Pin the cursor with the values. A later commit has a larger seq,
+   * even when it edits an older delivery or the change log was pruned. */
+  lifecycleDeliveryChanges(previous?: { identity: string; seq: number }) {
+    if (!this.db.inTransaction) throw new Error("missing registry snapshot for lifecycle projection");
+    const identity = this.db.query<{ lineage: string }, []>("SELECT lineage FROM registry_lifecycle_origin WHERE id=1").get()!.lineage;
+    const seq = this.db.query<{ seq: number }, []>(
+      "SELECT seq FROM sqlite_sequence WHERE name='registry_lifecycle_deliveries'").get()?.seq ?? 0;
+    const full = !previous || previous.identity !== identity || previous.seq > seq;
+    const displaced = this.db.query<{ row_key: string; value_json: string }, [number]>(
+      "SELECT row_key,value_json FROM registry_lifecycle_pending WHERE seq>? ORDER BY seq").iterate(full ? 0 : previous.seq);
+    const rows = full
+      ? this.db.query<{ value_json: string }, []>(
+        "SELECT value_json FROM registry_rows WHERE collection='heldDeliveries' ORDER BY row_order").iterate()
+      : this.db.query<{ value_json: string }, [number]>(`
+        SELECT d.value_json FROM registry_lifecycle_deliveries c
+        CROSS JOIN registry_rows d ON d.collection='heldDeliveries' AND d.row_key=c.row_key
+        WHERE c.seq>? AND c.pending!=0 AND c.pending=${deliveryBitSql("d")} ORDER BY c.seq`).iterate(previous.seq);
+    return { cursor: { identity, seq }, rows, displaced };
+  }
+
+  /** The journal has committed this cut. A crash before cleanup leaves
+   * headers below the cursor, which the next successful read also removes. */
+  retireLifecycleDeliveries({ identity, seq }: { identity: string; seq: number }): void {
+    if (!this.db.query("SELECT 1 FROM registry_lifecycle_pending WHERE seq<=? LIMIT 1").get(seq)) return;
+    this.db.query(`DELETE FROM registry_lifecycle_pending WHERE seq<=?
+      AND (SELECT lineage FROM registry_lifecycle_origin WHERE id=1)=?`).run(seq, identity);
   }
 
   /** One seek per filter value; limit before merging, decoding or sorting.

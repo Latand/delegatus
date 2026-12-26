@@ -4414,3 +4414,48 @@ test("a native wake observer waits for durable original-key proof without mutati
     expect(JSON.stringify(registry.readOnlySnapshot())).toBe(before);
   } finally { setAgentRegistryForTests(null); }
 });
+
+test("a digest after journal eviction leaves the seat quiet until the next merge", async () => {
+  const { mergedLane } = await import("@/lib/lifecycle/journal.fixture");
+  const { savePipelines } = await import("@/lib/pipelines/store");
+  const { defaultSeatTickSources } = await import("./seatTickSources");
+  const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
+  const { shutdownFilesResponseWorker } = await import("@/lib/scanner/filesResponseWorker");
+  const { appendLifecycleEvents, readLifecycleJournal } = await import("@/lib/lifecycle/journal");
+  const { closeAgentRegistryForTests } = await import("@/lib/agent/registry");
+  const previous = process.env.LLV_STATE_DIR!;
+  process.env.LLV_STATE_DIR = fs.mkdtempSync(path.join(SANDBOX, "merge-"));
+  const at = new Date(NOW - DAY_MS).toISOString();
+  const old = mergedLane("old", 17, PROJECT, at), fresh = mergedLane("fresh", 18, PROJECT, at);
+  const control = { get: async () => ({ deployments: [] }), post: async () => { throw Error("unexpected write"); } };
+  const poll = (key: string) => viewerMcpBindings(undefined, control).lifecycle_events({
+    clientRequestId: key, mode: "digest", subscriberId: "observer", acknowledge: false,
+  });
+  try {
+    savePipelines([old]);
+    expect((await poll("first")).journaled).toBe(1);
+    appendLifecycleEvents(Array.from({ length: 10_001 }, (_, i) => ({ key: "filler-" + i, at, type: "stage_started" as const })));
+    const state = withCursor(readLifecycleJournal().lastSeq, { ...OVERDUE, lastProposalAt: new Date(NOW).toISOString() });
+    const check = (lanes: typeof old[]) => {
+      const ports = sources({ pipelines: lanes.map(lane => ({ ...lane })) });
+      ports.refreshLifecycle = defaultSeatTickSources().refreshLifecycle;
+      ports.lifecycleJournal = readLifecycleJournal;
+      return gatherSeatTickInput(PROJECT, state, DEFAULT_SEAT_TICK_POLICY, ports);
+    };
+    expect((await poll("again")).journaled).toBe(0);
+    const idle = await check([old]);
+    expect(idle.events).toEqual([]);
+    expect(reasonsOf(seatTickDecision(idle))).not.toContain("lane-event");
+    savePipelines([old, fresh]);
+    expect((await poll("new")).journaled).toBe(1);
+    const next = await check([old, fresh]);
+    expect(next.events.map(event => event.pipelineId)).toEqual(["fresh"]);
+    const { verdict } = seatTickDecision(next);
+    expect(verdict.kind).toBe("wake");
+    expect(verdict.kind === "wake" && verdict.items.some(item => item.kind === "event" && item.id === "fresh")).toBe(true);
+  } finally {
+    shutdownFilesResponseWorker();
+    closeAgentRegistryForTests();
+    process.env.LLV_STATE_DIR = previous;
+  }
+}, 60_000);

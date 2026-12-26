@@ -69,7 +69,19 @@ export type FilesResponseWorkerRequest = {
   boardEpoch?: string;
 };
 
+export type LifecycleRead = { completeLedger?: boolean; deployments: import("@/lib/runtime/contracts").ViewerDeploymentStatus[] } & (
+  | { mode: "refresh" }
+  | { mode: "query"; query: import("@/lib/lifecycle/journal").LifecycleEventQuery }
+  | { mode: "digest"; request: import("@/lib/lifecycle/digest").LifecycleDigestRequest }
+);
+
+export async function readLifecycleInWorker(read: LifecycleRead) {
+  const result = await runSeatSourceInWorker({ type: "lifecycle", read });
+  return JSON.parse(result.body) as { journaled: number };
+}
+
 export type SeatSourceWorkerRequest =
+  | { type: "lifecycle"; read: LifecycleRead }
   | { type: "seat-liveness"; query: Parameters<import("@/lib/monitor/seatTickSources").SeatTickSources["liveness"]>[0]; scan: import("./scanCache").PersistedFileScanGeneration & { snapshotFile: string } }
   /** The board is the one this worker built last for `boardScope`, or the body in `bodyFile`.
       A worker that holds no such board refuses with DELTA_BASE_MISSING. */
@@ -326,6 +338,12 @@ function answer(worker: ResidentWorker, frame: string): void {
   }
   if (!record(parsed) || typeof parsed.id !== "string") {
     retire(worker, "unaddressed answer");
+    return;
+  }
+  // Forward adoption immediately, even when the subsequent page read
+  // fails or the caller has already abandoned its answer.
+  if (typeof parsed.lifecycleDiagnostic === "string" && (worker.pending?.id === parsed.id || worker.abandoned.has(parsed.id))) {
+    console.warn(parsed.lifecycleDiagnostic);
     return;
   }
   if (typeof parsed.rssBytes === "number") worker.rssBytes = parsed.rssBytes;
