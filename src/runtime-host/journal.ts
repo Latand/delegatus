@@ -616,6 +616,8 @@ export class RuntimeJournal {
   private readonly now: () => number;
   private readonly structuredHosts: boolean;
   private readonly secretKey: Buffer;
+  private effectPublished = false;
+  private effectWake: (() => void) | null = null;
   private readonly waiters = new Set<() => void>();
   private fault: string | null = null;
   // Only the full and summary representations are retained. Targeted voice
@@ -2372,12 +2374,23 @@ export class RuntimeJournal {
   /** Register before accepting publications. This durable prefix hold also
    * protects appends made during restart before the consumer is reconstructed.
    * A new consumer starts at the retained anchor; registration never resets it. */
-  registerConsumer(consumer: string): void {
+  registerConsumer(consumer: string, onEffect?: () => void): void {
     this.assertHealthy();
     if (!consumer.trim()) throw new Error("runtime consumer name is required");
     this.db.query(`INSERT INTO consumer_cursors(consumer, completed_seq)
       VALUES (?, CAST((SELECT value FROM journal_meta WHERE key = 'anchor_seq') AS INTEGER))
       ON CONFLICT(consumer) DO NOTHING`).run(consumer);
+    // Runtime effects can be nested in any publication. Wake only after its
+    // transaction commits, through the same notification as replay readers.
+    if (onEffect) {
+      if (this.effectWake) this.waiters.delete(this.effectWake);
+      this.effectWake = () => {
+        if (!this.effectPublished) return;
+        this.effectPublished = false;
+        onEffect();
+      };
+      this.waiters.add(this.effectWake);
+    }
   }
 
   consumerCompleted(eventId: string, consumer: string, eventSeq?: number): boolean {
@@ -2394,13 +2407,19 @@ export class RuntimeJournal {
   }
 
   markConsumerCompleted(eventId: string, consumer: string): void {
+    this.markConsumerBatch([eventId], consumer);
+  }
+
+  markConsumerBatch(eventIds: readonly string[], consumer: string): void {
     this.assertHealthy();
     this.db.exec("BEGIN IMMEDIATE");
     try {
       this.registerConsumer(consumer);
-      this.db.query(`INSERT INTO consumer_checkpoints(event_id, consumer, completed_at)
+      const insert = this.db.query(`INSERT INTO consumer_checkpoints(event_id, consumer, completed_at)
         SELECT ?, ?, ? WHERE EXISTS (SELECT 1 FROM events WHERE event_id = ?)
-        ON CONFLICT(event_id, consumer) DO NOTHING`).run(eventId, consumer, this.now(), eventId);
+        ON CONFLICT(event_id, consumer) DO NOTHING`);
+      const at = this.now();
+      for (const id of eventIds) insert.run(id, consumer, at, id);
       // Recursive projections may finish before their parent. Only advance over
       // a contiguous completed prefix, preserving every hole for ordered replay.
       const pending = this.db.query<{ seq: number }, [number, string]>(`
@@ -3025,6 +3044,7 @@ export class RuntimeJournal {
     this.metaSet("seq", String(seq));
     this.metaSet("published_seq", String(seq));
     this.metaSet("hash", hash);
+    if (input.producer.kind === "runtime-effect") this.effectPublished = true;
     return toEvent(event);
   }
 

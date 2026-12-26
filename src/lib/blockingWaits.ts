@@ -27,6 +27,7 @@ export type BlockingWaitSite =
   | "registry-lock-async"
   | "state-lease"
   | "state-write-lock"
+  | "state-write-step"
   | "snapshot-collect"
   | "snapshot-serialize"
   | "snapshot-transfer"
@@ -477,7 +478,7 @@ export function recordBlockingWait(input: {
     deferWaitLog(sample);
     return;
   }
-  if (sample.durationMs >= (sample.site === "state-write-lock" || sample.site === "state-lease" || sample.site === "file-transaction" ? 50 : BLOCKING_WAIT_LOG_MS) || (sample.site === "state-write-lock" && sample.refused)) {
+  if (sample.durationMs >= (sample.site === "state-write-lock" || sample.site === "state-lease" || sample.site === "file-transaction" ? 50 : BLOCKING_WAIT_LOG_MS) || ((sample.site === "state-write-lock" || sample.site === "state-write-step") && sample.refused)) {
     writeWaitLog(sample);
   }
 }
