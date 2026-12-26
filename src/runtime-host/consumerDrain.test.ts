@@ -165,3 +165,69 @@ test("runtime-effect transitions start recovery without another command", async 
     expect(journal.unconsumedEvents("orchestration")).toEqual([]);
   } finally { journal.close(); }
 });
+
+function appendTask(host: RuntimeHost, taskId: string) {
+  return host.handle({ id: taskId, method: "append", params: { event: {
+    scope: "task:fixture", kind: "task.delivery.acked", payload: { taskId, assignmentId: "assignment" },
+  } } });
+}
+
+test("a live append during recovery stays behind a deferred head across restart", async () => {
+  const { journal, filename, noop, effect } = fixture();
+  const calls: string[] = [];
+  const host = new RuntimeHost(journal, { taskDeliveryAcknowledged(id) {
+    if (id === "A") throw new RuntimeConsumerDeferredError("busy");
+    calls.push(id);
+  } });
+  try {
+    for (let n = 0; n < 64; n++) noop();
+    effect("A");
+    const during = new Promise<void>(resolve => setImmediate(resolve)).then(() => appendTask(host, "B"));
+    expect(await host.recoverConsumers()).toBe(64);
+    expect((await during).ok).toBe(true);
+    expect(calls).toEqual([]);
+    expect(journal.unconsumedEvents("orchestration").map(event => event.payload.taskId)).toEqual(["A", "B"]);
+  } finally { journal.close(); }
+  const reopened = new RuntimeJournal(filename);
+  try {
+    const next = new RuntimeHost(reopened, { taskDeliveryAcknowledged(id) { calls.push(id); } });
+    expect(await next.recoverConsumers()).toBe(2);
+    expect(await next.recoverConsumers()).toBe(0);
+    expect(calls).toEqual(["A", "B"]);
+  } finally { reopened.close(); }
+});
+
+test("each live append answers after its checkpoint while the next consumer is held", async () => {
+  const { journal, noop } = fixture();
+  const started = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const gates = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+  const replies: string[] = [];
+  const host = new RuntimeHost(journal, { async taskDeliveryAcknowledged(id) {
+    const index = id === "A" ? 0 : 1;
+    started[index]!.resolve();
+    await gates[index]!.promise;
+  } });
+  for (let n = 0; n < 64; n++) noop();
+  const during = new Promise<void>(resolve => setImmediate(resolve)).then(() => Promise.all(
+    ["A", "B"].map(async id => {
+      const response = await appendTask(host, id);
+      replies.push(id);
+      expect(response.ok).toBe(true);
+    }),
+  ));
+  const recovery = host.recoverConsumers();
+  try {
+    await started[0]!.promise;
+    expect(replies).toEqual([]);
+    gates[0]!.resolve();
+    await started[1]!.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(replies).toEqual(["A"]);
+    expect(journal.unconsumedEvents("orchestration").map(event => event.payload.taskId)).toEqual(["B"]);
+  } finally {
+    for (const gate of gates) gate.resolve();
+    await Promise.all([during, recovery]);
+    journal.close();
+  }
+  expect(replies).toEqual(["A", "B"]);
+});

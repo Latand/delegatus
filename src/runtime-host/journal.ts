@@ -2445,18 +2445,18 @@ export class RuntimeJournal {
     }
   }
 
-  unconsumedEvents(consumer: string, limit = 128): RuntimeEvent[] {
+  unconsumedEvents(consumer: string, limit = 128, through = Number.MAX_SAFE_INTEGER): RuntimeEvent[] {
     this.assertHealthy();
-    return this.db.query<EventRow, [number, string, number]>(`
+    return this.db.query<EventRow, [number, number, string, number]>(`
       SELECT events.* FROM events
-      WHERE events.seq > ? AND NOT EXISTS (
+      WHERE events.seq > ? AND events.seq <= ? AND NOT EXISTS (
         SELECT 1 FROM consumer_checkpoints
         WHERE consumer_checkpoints.event_id = events.event_id
           AND consumer_checkpoints.consumer = ?
       )
       ORDER BY events.seq
       LIMIT ?
-    `).all(this.consumerCursor(consumer), consumer, Math.min(Math.max(limit, 1), 128)).map(toEvent);
+    `).all(this.consumerCursor(consumer), through, consumer, Math.min(Math.max(limit, 1), 128)).map(toEvent);
   }
 
   claimHostEpoch(): number {

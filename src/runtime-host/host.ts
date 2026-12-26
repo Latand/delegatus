@@ -70,10 +70,16 @@ export class RuntimeHost {
 
   async recoverConsumers(): Promise<number> {
     if (!this.consumers) return 0;
+    return this.consumeThrough(this.journal.publishedSeq());
+  }
+
+  // Capture the upper bound before joining the FIFO. An append during a
+  // yield gets its own ordered prefix and never waits on a later effect.
+  private consumeThrough(through: number): Promise<number> {
     return this.runConsumerExclusive(async () => {
       let recovered = 0;
       while (true) {
-        const events = this.journal.unconsumedEvents("orchestration", 64);
+        const events = this.journal.unconsumedEvents("orchestration", 64, through);
         if (events.length === 0) return recovered;
         const pending: string[] = [];
         const flush = () => {
@@ -103,11 +109,6 @@ export class RuntimeHost {
     const run = this.consumerQueue.then(work);
     this.consumerQueue = run.then(() => undefined, () => undefined);
     return run;
-  }
-
-  private consumeExclusive(event: RuntimeEvent): Promise<void> {
-    if (!this.consumers) return Promise.resolve();
-    return this.runConsumerExclusive(() => this.consume(event));
   }
 
   private async consume(event: RuntimeEvent, batch?: { pending: string[]; flush(): void }): Promise<void> {
@@ -247,18 +248,17 @@ export class RuntimeHost {
           try { this.signalFlowPipelineProgress?.(); }
           catch { console.error("[flow pipeline controller] committed terminal wake failed"); }
         }
-        // Enqueue before answering, on the same FIFO as terminal/operation work.
-        // The journal's durable checkpoints still own completion and replay.
-        const consumption = this.consumeExclusive(appended).catch(() => {
-          console.error("[runtime consumer] committed event will retry asynchronously");
-        });
         const durableEnginePublication = request.method === "append"
           && event.effect === undefined && event.operationId === undefined
           && appended.scope.type === "session"
           && isStructuredHostKind(appended.producer.kind)
           && appended.producer.eventKey?.startsWith("engine-host:") === true
           && DURABLE_ENGINE_PUBLICATIONS.has(appended.kind);
-        if (!durableEnginePublication) await consumption;
+        if (durableEnginePublication) this.scheduleRecovery();
+        else if (this.consumers) await this.consumeThrough(appended.seq).catch(() => {
+          console.error("[runtime consumer] committed event will retry asynchronously");
+          this.scheduleDeferredRetry();
+        });
         result = request.method === "operation" && event.operationId
           ? { operationId: event.operationId, state: "accepted", seq: appended.seq, revision: appended.revision }
           : appended;
