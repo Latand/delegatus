@@ -51,7 +51,7 @@ export interface AutoRotationAttempt {
   state: "pending" | "rotated" | "failed" | "superseded";
   successorConversationId?: string;
   error?: string;
-  told: { report: boolean; card: boolean; opened?: true };
+  told: { report: boolean; card: boolean; opened?: true; boardRefused?: true; reportRefused?: true };
 }
 export interface SeatAutoRotationState {
   overSince?: { seatEpoch: number; at: string };
@@ -263,24 +263,34 @@ export async function runSeatAutoRotation(
     writeState(input.project, input.state);
     input.state = { ...input.state, accounting: readState(input.project).accounting };
   };
-  const refused = (source: "board" | "report", error: unknown) => {
+  const refused = (source: "board" | "report", error: unknown, notice?: AutoRotationAttempt) => {
     const detail = error instanceof Error ? error.message || error.name : String(error);
     const reason = `${source}: ${redactBounded(detail, 300) || "write refused"}`;
-    if (auto?.noticeRefusal?.[source] === reason) return;
+    // Logs follow the reason across attempts. Each new occurrence still
+    // owes the seat one wake, even when it hits the same outage.
+    const changed = auto?.noticeRefusal?.[source] !== reason;
+    const receipt = source === "board" ? "boardRefused" : "reportRefused";
+    if (!changed && (!notice || notice.told[receipt])) return;
+    if (notice) notice.told[receipt] = true;
     auto = { ...auto, noticeRefusal: { ...auto?.noticeRefusal, [source]: reason }, wakeRefusal: reason };
     persist();
-    console.error("[seat auto-rotation] rotation notice refused", reason);
+    if (changed) console.error("[seat auto-rotation] rotation notice refused", reason);
   };
-  const card = (id: string, notice: AutoRotationCardNotice | null, state: "open" | "resolved") => {
+  const card = (id: string, notice: AutoRotationCardNotice | null, state: "open" | "resolved", occurrence?: AutoRotationAttempt) => {
     try {
-      if (ensureCard(input.project, { ref: "seat-auto-rotation", kind: "auto-rotation", instance: id, detail: notice?.text ?? "", record: notice?.record, state }, at)) return true;
-    } catch (error) { refused("board", error); return false; }
-    refused("board", "card write refused");
+      if (ensureCard(input.project, { ref: "seat-auto-rotation", kind: "auto-rotation", instance: id,
+        // A provisional success and its rollback share a card, with distinct facts.
+        attempt: occurrence?.state === "failed" ? id + ":failed" : undefined, detail: notice?.text ?? "", record: notice?.record, state }, at)) return true;
+    } catch (error) { refused("board", error, occurrence); return false; }
+    refused("board", "card write refused", occurrence);
     return false;
   };
   const closeFailure = () => {
     const failure = auto?.failureTold;
-    if (failure && !failure.resolved && card(failure.id, null, "resolved")) { auto = { ...auto, failureTold: { ...failure, resolved: true } }; persist(); }
+    if (!failure || failure.resolved) return;
+    if (auto?.lastAttempt?.id === failure.id && !auto.lastAttempt.told.card
+      || auto?.pendingNotices?.some(a => a.id === failure.id && !a.told.card)) return;
+    if (card(failure.id, null, "resolved")) { auto = { ...auto, failureTold: { ...failure, resolved: true } }; persist(); }
   };
   const attempt = auto?.lastAttempt;
   const owed = attempt && (attempt.state === "rotated" || attempt.state === "failed") && (!attempt.told.report || !attempt.told.card);
@@ -348,15 +358,16 @@ export async function runSeatAutoRotation(
           if (!recorded) throw new Error("report write refused");
         }
         a.told.report = true; persist();
-      } catch (error) { refused("report", error); }
+      } catch (error) { refused("report", error, a); }
     }
     const notice = autoRotationCardNotice(a, locale, operatorTimeZone());
-    const resolved = a.state === "rotated" || current?.conversationId !== a.conversationId;
-    if (!a.told.card && (a.told.opened || card(a.id, notice, "open"))) {
-      if (resolved && !card(a.id, notice, "resolved")) {
+    const resolved = !input.settings.autoRotate?.enabled || a.state === "rotated" || current?.conversationId !== a.conversationId;
+    if (!a.told.card && (a.told.opened || card(a.id, notice, "open", a))) {
+      if (resolved && !card(a.id, notice, "resolved", a)) {
         if (!a.told.opened) { a.told.opened = true; persist(); }
       } else {
         a.told.card = true;
+        if (resolved && auto?.failureTold?.id === a.id) auto.failureTold.resolved = true;
         delete a.told.opened;
         persist();
       }

@@ -171,6 +171,57 @@ describe("seat auto-rotation through production seams", () => {
     expect(calls).toEqual(["open", "resolved", "resolved"]);
     expect(f.reports()).toHaveLength(1);
   }));
+  test("a lost close receipt cannot reopen a queued success after restart", () => fixture(async f => {
+    await f.check();
+    const state = f.state(), attempt = state.autoRotation!.lastAttempt!;
+    expect(f.cards()[0]?.status).toBe("done");
+    writeSeatTickState(PROJECT, { ...state, autoRotation: { pendingNotices: [
+      { ...attempt, told: { report: true, card: false } },
+    ] } });
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { readSeatTickState, writeSeatTickState } from "./src/lib/monitor/seatTickState";
+      import { ensureSeatTickCard } from "./src/lib/monitor/seatTickController";
+      import { runSeatAutoRotation } from "./src/lib/monitor/seatAutoRotation";
+      const project = process.argv[1];
+      await runSeatAutoRotation({ project, state: readSeatTickState(project), now: Number(process.argv[2]), settings: {} },
+        { seatFor: () => ({}) }, readSeatTickState, writeSeatTickState,
+        (project, card, at) => card.state === "open" && ensureSeatTickCard(project, card, at), undefined, {});
+    `, PROJECT, String(TS)], { stderr: "pipe" });
+    expect(await child.exited, await new Response(child.stderr).text()).toBe(0);
+    expect(f.cards().map(card => card.status)).toEqual(["done"]);
+  }));
+  test("a new refused occurrence with the same reason owes a fresh wake after recovery", () => fixture(async f => {
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const refuse = () => { throw new Error("board offline"); };
+      f.rig.deps.ensureCard = refuse;
+      f.refuse(500); await f.check(); await f.check();
+      expect(f.rig.sent.filter(message => message.text.includes("board offline"))).toHaveLength(1);
+      expect(f.state().autoRotation?.wakeRefusal).toBeUndefined();
+      delete f.rig.deps.ensureCard;
+      await f.check();
+      expect(f.state().autoRotation?.lastAttempt?.told.card).toBeTrue();
+      f.rig.deps.ensureCard = refuse;
+      f.advance(60); f.refuse(200); await f.check();
+      expect(f.state().autoRotation?.lastAttempt?.state).toBe("rotated");
+      expect(f.state().autoRotation?.wakeRefusal).toContain("board offline");
+      expect(log.mock.calls.filter(args => args.join(" ").includes("notice refused"))).toHaveLength(1);
+    } finally { log.mockRestore(); }
+  }));
+  test("a delayed failure closes on delivery after disabling rotation", () => fixture(async f => {
+    const { writeSeatTickSettings } = await import("./seatTickSettings");
+    const { ensureSeatTickCard } = await import("./seatTickController");
+    f.rig.deps.ensureCard = (project, card, at) =>
+      !(card.kind === "auto-rotation" && card.state === "open") && ensureSeatTickCard(project, card, at);
+    f.refuse(500); await f.check();
+    writeSeatTickSettings(PROJECT, { ...f.settings(), autoRotate: { ...f.settings().autoRotate!, enabled: false } });
+    await f.check();
+    expect(f.cards()).toHaveLength(0);
+    delete f.rig.deps.ensureCard;
+    await f.check(); await f.check();
+    expect(f.cards().map(card => card.status)).toEqual(["done"]);
+    expect(f.state().autoRotation?.failureTold?.resolved).toBeTrue();
+  }));
   test("an unwritten card cannot veto the next due rotation", () => fixture(async f => {
     f.rig.deps.ensureCard = () => false;
     f.refuse(500); await f.check();
@@ -219,6 +270,33 @@ describe("seat auto-rotation through production seams", () => {
       expect(task.status).toBe("done");
       expect(taskShowsOnBoard(task, false, { now: TS })).toBe(errors > 0);
     }
+  }));
+  test.each(["error then success", "early recovery", "late delivery"])("cleanup during pressure retains the right records after %s", scenario => fixture(async () => {
+    const { diskCleanerCard } = await import("@/lib/cleaner/diskReport");
+    const { loadTasks } = await import("@/lib/tasks/store");
+    const { taskShowsOnBoard } = await import("@/lib/tasks/boardVisibility");
+    const { reconcileDiskPressure, productionDiskPressureActions } = await import("@/lib/state/diskPressureActions");
+    const ports = productionDiskPressureActions();
+    ports.project = async () => PROJECT;
+    ports.report = async () => { throw new Error("premature warning"); };
+    const pressure = { at: AT, episode: AT, consumers: [], volumes: [], warningBytes: 100, criticalBytes: 50 };
+    await reconcileDiskPressure(pressure, ports);
+    const deliver = (id: string, errors: number, at: number) => ports.card(PROJECT, diskCleanerCard({
+      id, project: PROJECT, episode: AT, mode: "on", startedAt: TS, before: [],
+      finished: { at, after: [], kept: [], removed: { evidence: 0, release: 0, "attempt-temp": 0 }, errors, uncertain: 0, incomplete: errors > 0 },
+    }, AT), new Date(at).toISOString());
+    const errors = scenario === "error then success";
+    if (errors) expect(await deliver("failed-pass", 1, TS)).toBeTrue();
+    const end = TS + (errors ? 120 * MINUTE : 10000);
+    if (scenario !== "late delivery") expect(await deliver("clean-pass", 0, end)).toBeTrue();
+    const now = end + 20000;
+    await reconcileDiskPressure({ ...pressure, at: new Date(now).toISOString(), episode: null }, ports);
+    if (scenario === "late delivery") expect(await deliver("clean-pass", 0, end)).toBeTrue();
+    const tasks = loadTasks(statePath("tasks.json"));
+    const visible = tasks.filter(task => taskShowsOnBoard(task, false, { now }));
+    if (errors) expect(visible.some(task => task.text.includes("failed-pass"))).toBeTrue();
+    expect(visible).toHaveLength(errors ? 1 : 0);
+    expect(tasks.find(task => task.text.includes("clean-pass"))?.status).toBe("done");
   }));
   test("idle reported usage rotates through the normal command once, preserving handoff, lineage and project settings", () => fixture(async f => {
     const record = await f.check();

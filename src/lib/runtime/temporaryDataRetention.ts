@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { statePath } from "@/lib/configDir";
 import { attemptTempJournalPath, finishTreeTrash, mountPointsUnder, removeTreeViaTrash } from "@/lib/tempSweep";
+import { databaseFileIdentity, openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { readEnvelope } from "@/lib/recordedChecks/wire";
 import { withFileTransactionAsync } from "@/lib/state/fileTransaction";
@@ -39,6 +40,37 @@ export type TemporaryDataPorts = {
 };
 const identity = (stat: fs.Stats) => `${stat.dev}:${stat.ino}`;
 const signature = (stat: fs.BigIntStats) => [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+
+/** Sample before matching paths. Take the writer slot only for the final
+ * comparison and native removal dispatch, never for the walk or an await. */
+function evidenceAdmission(lanes: readonly string[] = []) {
+  const file = statePath("state.sqlite");
+  const { Database } = process.getBuiltinModule("bun:sqlite") as typeof import("bun:sqlite");
+  const db = openCurrentDatabase(file, () => new Database(file, { readwrite: true, create: false }));
+  const version = () => {
+    const identity = databaseFileIdentity(file);
+    const tasks = db.query<{ revision: number }, []>("SELECT revision FROM state_collections WHERE collection='tasks'").get();
+    if (!identity || !tasks) throw new Error("task store unavailable");
+    const revisions = lanes.map(id => db.query<{ collection: string; row_revision: number }, [string]>(
+      "SELECT collection, row_revision FROM state_rows WHERE collection IN ('pipelines','pipelines_archive') AND row_key=? ORDER BY collection",
+    ).all(id));
+    return JSON.stringify([identity, tasks.revision, revisions]);
+  };
+  try {
+    db.exec("PRAGMA busy_timeout=0");
+    const before = version();
+    return {
+      acquire() {
+        db.exec("BEGIN IMMEDIATE");
+        return before === version();
+      },
+      release() {
+        try { if (db.inTransaction) db.run("ROLLBACK"); }
+        finally { db.close(); }
+      },
+    };
+  } catch (error) { db.close(); throw error; }
+}
 
 /** A private synchronous change queue covers the entire validation interval.
  * Access/read events are excluded. Missing watches, overflow and watch loss
@@ -435,7 +467,9 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           throw new Error("quarantine-unavailable");
         }
         let protection: ReturnType<typeof temporaryDataProtection>;
-        const dispatch = (current: string) => {
+        let admission: ReturnType<typeof evidenceAdmission> | undefined;
+        const releaseAdmission = () => { const held = admission; admission = undefined; held?.release(); };
+        const dispatch = (current: string, final = true) => {
           assertRetentionTestPath(current);
           const checkouts = [...repositories].flatMap(repository => {
             const read = retained.get(repository);
@@ -449,25 +483,26 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
             files.push(statePath("tasks.json"));
           }
           let admitted = false;
-          try { admitted = mutationCurrent(files, directories, () => remaining() > 0
-            && store.get(row.directory)?.identity === row.identity
-            && mounts(current).length === 0
-            && inventory.unchangedAll()
-            && protection?.current() === true
-            && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current))
-            && plan.allows(row.directory)
-            // Re-read open tasks and revalidate the lane revisions and
-            // registry facts after the last filesystem and process checks.
-            // An unreadable source refuses dispatch inside mutationCurrent.
-            && remaining() > 0 && !taskHeld(currentAuthority, current) && due(), performance.now() + remaining());
+          try {
+            if (final && row.kind !== "journal" && ports.taskReferences) admission = evidenceAdmission(currentAuthority.pipelineIds);
+            admitted = mutationCurrent(files, directories, () => remaining() > 0
+              && store.get(row.directory)?.identity === row.identity
+              && mounts(current).length === 0
+              && inventory.unchangedAll()
+              && protection?.current() === true
+              && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current))
+              && plan.allows(row.directory)
+              // Re-read open tasks and revalidate the lane revisions and
+              // registry facts after the last filesystem and process checks.
+              // An unreadable source refuses dispatch inside mutationCurrent.
+              && remaining() > 0 && !taskHeld(currentAuthority, current) && due()
+              && (!admission || admission.acquire()), performance.now() + remaining());
           } catch { reason = "mutation-fence-unavailable"; return false; }
+          finally { if (!admitted) releaseAdmission(); }
           if (!admitted) reason = "fence-changed";
           return admitted;
         };
-        const validate = (current: string) => {
-          assertRetentionTestPath(current);
-          return dispatch(current);
-        };
+        const validate = (current: string) => dispatch(current, false);
         const held = async (current: string) => {
           assertRetentionTestPath(current);
           protection = temporaryDataProtection(row, current, clock, deadline);
@@ -498,8 +533,10 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
         let removed = false;
         if (stat.isDirectory()) {
           const remove = (current: string, started: () => void) => {
-            mutationStarted = true; started();
-            return fs.promises.rm(current, { recursive: true, force: true });
+            try {
+              mutationStarted = true; started();
+              return fs.promises.rm(current, { recursive: true, force: true });
+            } finally { releaseAdmission(); }
           };
           removed = fs.existsSync(journal) ? await finishTreeTrash(journal, held, remove, validate, true, dispatch)
             : await removeTreeViaTrash(row.directory, { journal, held, remove, validate, dispatch, disposable: true, cleaner: audit });
@@ -515,9 +552,11 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           }
           const moved = fs.lstatSync(file.trash);
           if (!moved.isFile() || moved.uid !== file.uid || identity(moved) !== row.identity) throw new Error("file-identity-changed");
-          if (!await held(file.trash) && validate(file.trash)) {
-            mutationStarted = true;
-            fs.unlinkSync(file.trash); removed = true;
+          if (!await held(file.trash) && dispatch(file.trash)) {
+            try {
+              mutationStarted = true;
+              fs.unlinkSync(file.trash); removed = true;
+            } finally { releaseAdmission(); }
             if (!audit) fs.unlinkSync(journal);
           } else await restore();
         }

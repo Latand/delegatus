@@ -382,7 +382,7 @@ function completedSeatTickCard(tasks: readonly BoardTask[], project: string, car
     if (task.status !== "done" || canonicalOrchestratorProject(task.project) !== project || taskMonitorRef(task) !== card.ref) return false;
     // A monitor-resolved condition can recur. A later board move replaces its
     // timestamp or names its actor, so a seat/operator dismissal still holds.
-    if (!task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
+    if (card.kind !== "auto-rotation" && !task.statusBy && task.details?.split("\n").includes(`monitor-resolved-at: ${task.updatedAt}`)) return false;
     const fact = task.details?.match(/^monitor-fact: ([a-f0-9]{64})$/m)?.[1];
     if (fact) return fact === expected;
     // Legacy creates stored their occurrence identity in the receipt. Use it

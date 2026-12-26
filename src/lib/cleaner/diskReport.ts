@@ -220,9 +220,12 @@ export async function retryDiskCleanerReport(now: number, active: () => boolean)
 export function diskCleanerCard(pass: DiskCleanerPass, activeEpisode: string | null | undefined): SeatTickCard {
   const result = pass.finished;
   const clean = result && !result.incomplete && !result.errors && !result.uncertain && !result.ownersUnreadable && !result.journalReadFailed;
-  return { ref: "seat-disk-pressure", kind: "disk-pressure", instance: pass.episode ?? pass.id,
+  // An incomplete pass owns its diagnostic even if another pass clears
+  // the warning. Only a clean result can share the episode's standing card.
+  const episode = clean ? pass.episode : null;
+  return { ref: "seat-disk-pressure", kind: "disk-pressure", instance: episode ?? (pass.episode ? pass.episode + ":" + pass.id : pass.id),
     cleanupReport: clean ? "success" : "incomplete", detail: diskCleanerReport(pass),
-    state: pass.episode && pass.episode === activeEpisode ? "open" : "resolved" };
+    state: episode && episode === activeEpisode ? "open" : "resolved" };
 }
 
 export function diskCleanerReport(pass: DiskCleanerPass): string {

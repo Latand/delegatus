@@ -131,6 +131,61 @@ test.each(["task", "lane", "conversation", "unreadable"])("a late %s hold restor
   } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
 });
 
+test.each(["post-read task", "warm swap", "locked writer"])("a %s at final admission keeps an ownerless copy", async hold => {
+  const f = fixture(), prior = process.env.LLV_STATE_DIR, state = path.join(f.root, "state");
+  const original = path.join(f.root, "scratch"), identity = "17:23";
+  const name = createHash("sha256").update(original).update("\0").update(identity).digest("hex");
+  const directory = path.join(f.evidence, name), database = path.join(state, "state.sqlite");
+  process.env.LLV_STATE_DIR = state;
+  try {
+    fs.mkdirSync(directory);
+    writeEnvelope(path.join(directory, "manifest.json"), { original, identity, launchId: "legacy-fixed" });
+    f.candidate(directory, "ownerless-copy", name);
+    f.registry.spawnReceipt = () => null;
+    f.registry.temporaryDataFacts = () => ({ receipt: null, entry: null, pipelines: [] });
+    saveTasks([], path.join(state, "tasks.json"));
+    const writer = new Database(database);
+    try {
+      let reads = 0, committed = false;
+      const report = await sweepTemporaryData(f.store, { now: () => NOW, mounts: () => [], claim: async () => () => {},
+        references: async () => true,
+        authority: async row => {
+          const authority = temporaryDataAuthority(row, f.registry, f.source, () => NOW);
+          return { ...authority, current: () => {
+            if (reads === 4 && hold === "post-read task" && !committed) {
+              const child = Bun.spawnSync([process.execPath, "-e", `
+                import { createTask } from "./src/lib/tasks/commands";
+                import { saveTasks } from "./src/lib/tasks/store";
+                const made = createTask([], { project: "fixture", text: "Review capture", placement: "unplaced",
+                  details: process.argv[1] }, [], { id: () => "review", now: () => "2035-01-15T00:00:00Z" });
+                if (!made.ok) throw new Error(made.error);
+                saveTasks(made.tasks);
+              `, directory]);
+              committed = child.exitCode === 0;
+            }
+            return authority.current();
+          } };
+        },
+        taskReferences: (row, authority, current) => {
+          if (current !== directory && ++reads === 4) {
+            if (hold === "warm swap") fs.writeFileSync(database + ".swapping", "");
+            if (hold === "locked writer") writer.exec("BEGIN EXCLUSIVE");
+          }
+          return openTaskReferencesEvidence(row, authority, current);
+        },
+      });
+      expect(reads).toBe(4);
+      if (hold === "post-read task") expect(committed).toBeTrue();
+      expect(report.removed).toBe(0);
+      if (hold === "post-read task") {
+        const row = f.store.get(directory)!;
+        expect(openTaskReferencesEvidence(row, temporaryDataAuthority(row, f.registry, f.source, () => NOW))).toBeTrue();
+      }
+      expect(fs.existsSync(path.join(directory, "manifest.json"))).toBeTrue();
+    } finally { writer.close(); }
+  } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
+});
+
 test("registry or transcript drift invalidates a previously observed journal authority", () => {
   const f = fixture(), file = path.join(f.journals, "session-fixed.jsonl"); fs.writeFileSync(file, "journal");
   const row = f.candidate(file, "journal", "session-fixed"), authority = temporaryDataAuthority(row, f.registry, f.source, () => NOW);

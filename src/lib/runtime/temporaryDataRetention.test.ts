@@ -46,13 +46,26 @@ test("unrelated state writes during every evidence check allow expired captures 
     saveTasks([], statePath("tasks.json"));
     const writer = new Database(statePath("state.sqlite"));
     try {
-      writer.exec("PRAGMA journal_mode=WAL; CREATE TABLE heartbeat (beat INTEGER)");
+      writer.exec("PRAGMA busy_timeout=0; PRAGMA journal_mode=WAL; CREATE TABLE heartbeat (beat INTEGER)");
       // Drive a second connection on every read, including inside the final
       // mutation check. A timer alone can miss that synchronous interval.
+      const remove = fs.promises.rm;
+      let refused = false;
+      const spy = spyOn(fs.promises, "rm").mockImplementation(async (target, options) => {
+        if (String(target).includes(".delegatus-trash-")) {
+          try { writer.exec("BEGIN IMMEDIATE; ROLLBACK"); }
+          catch (error) { refused = /locked|busy/i.test(String(error)); }
+          // The slot must already be free when native removal yields.
+          await Promise.resolve();
+          writer.exec("INSERT INTO heartbeat VALUES (1)");
+        }
+        return remove(target, options);
+      });
       const result = await sweepTemporaryData(store, { ...ports, taskReferences: (...args) => {
         writer.exec("INSERT INTO heartbeat VALUES (1)");
         return openTaskReferencesEvidence(...args);
-      } });
+      } }).finally(() => spy.mockRestore());
+      expect(refused).toBeTrue();
       expect(result, JSON.stringify(result.kept)).toMatchObject({ removed: 1, errors: 0 });
       expect(writer.query<{ writes: number }, []>("SELECT COUNT(*) AS writes FROM heartbeat").get()!.writes).toBeGreaterThan(4);
       expect(fs.existsSync(row.directory)).toBeFalse();

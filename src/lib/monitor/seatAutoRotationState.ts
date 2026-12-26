@@ -18,7 +18,10 @@ function normalizeAttempt(a: AutoRotationAttempt | undefined): AutoRotationAttem
       state: a.state,
       ...(typeof a.successorConversationId === "string" ? { successorConversationId: a.successorConversationId } : {}),
       ...(typeof a.error === "string" ? { error: redactMonitorText(a.error).slice(0, 500) } : {}),
-      told: { report: a.told?.report === true, card: a.told?.card === true, ...(a.told?.opened === true ? { opened: true } : {}) } } : undefined;
+      told: { report: a.told?.report === true, card: a.told?.card === true,
+        ...(a.told?.boardRefused === true ? { boardRefused: true } : {}),
+        ...(a.told?.reportRefused === true ? { reportRefused: true } : {}),
+        ...(a.told?.opened === true ? { opened: true } : {}) } } : undefined;
 }
 
 /** Old rows have no field. Refuse malformed attempts rather than invent a clock. */
