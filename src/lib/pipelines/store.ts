@@ -33,7 +33,7 @@ import { canonicalProjectKeys, replaceProjectKeySource } from "@/lib/projects/pr
 import { FileTransactionBusyError, refuseBusyBeforeAdmission, StoreBusyBeforeAdmissionError } from "@/lib/state/fileTransaction";
 import { jsonArrayRecordBytes, preservedRecordJson, rememberRecordBytes, registryRecordKey, reportRegistryRecord, stringifyRegistryDocument, type RegistryRecordIssue } from "@/lib/state/registryRecords";
 import { databaseFileIdentity } from "@/lib/state/currentDatabase";
-import { sharedStateReadonlyDatabase, initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
+import { advancePipelineControllerUpgrade, sharedStateReadonlyDatabase, initializeStateCollections, stateCollectionsInitialized, pipelineHasIntegrationMetadata, readStateCollectionRevisions, stateEvidenceVersion, pipelineEvidenceRevision, readPipelineRowsForTask, readPipelineRowsForTasks, readPipelineRetentionFacts, readRecipientPipelineEvidence, type PipelineRecipientSelection, readCompactPipelineEvidence, type CompactEvidenceCache, visitStateCollectionsRows, readStateCollectionsRows, StatePatchRowBudgetExceededError, StateSnapshotChangedError, SqliteStateCollection, projectedOwners, type OwnerProjection, type StateBoundedTransaction, type StateCollectionSeed, type StateCommitFence } from "@/lib/state/sqliteStateStore";
 import type { BoardTask } from "@/lib/tasks/types";
 import { pipelineActivitySettled } from "./types";
 import type { Pipeline, PipelineCreationIntent, PipelineDeliveryTarget, PipelinePublication, PipelineStage } from "./types";
@@ -238,6 +238,19 @@ export async function controllerFlowAttached(id: string): Promise<boolean> {
 }
 export async function pipelineRecoveryWindow(after: { row_order: number; row_key: string }, limit: number) {
   return waitForStateLock("pipelines.provider-recovery-schedule", () => stateLockAttempt("pipelines.provider-recovery-schedule", () => pipelineStore().pipelineRecoveryWindow(after, limit)));
+}
+
+export async function resumePipelineControllerUpgrade() {
+  const store = await waitForStateLock("pipelines.controller-backfill", () =>
+    stateLockAttempt("pipelines.controller-backfill", pipelineStore));
+  while (await withViewerOperation("pipelines.controller-schedule", () => advancePipelineControllerUpgrade(store.filename))) {
+    await yieldToRuntime();
+  }
+}
+
+export async function pipelineReportDue(now: number) {
+  return waitForStateLock("pipelines.controller-schedule", () => stateLockAttempt("pipelines.controller-schedule",
+    () => pipelineStore().pipelineReportDue(now)), { waitMs: 0 });
 }
 
 export async function selectPipelineControllerWork(now: number, excluded: readonly string[], limit = 4, preferred: readonly string[] = []) {

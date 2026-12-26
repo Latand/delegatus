@@ -2,7 +2,8 @@ import { Database } from "bun:sqlite";
 import { reopenStageGitGuard, retireStageGitGuard, stageGitReceiptDirectory } from "@/lib/git/stageAttemptGuard";
 import { installPipelineControllerIndex } from "@/lib/state/pipelineControllerIndex";
 import { realExec } from "@/lib/workflows/provision";
-import { closeAndDrain, engineModule, expect, finishReported, fs, loadPipelines, patchPipeline, path, realWorktreeLane, test, tickPipelines } from "./engine.fixture";
+import { closeAndDrain, engineModule, savePipelines, expect, finishReported, fs, loadPipelines, patchPipeline, path, realWorktreeLane, test, tickPipelines } from "./engine.fixture";
+import { withControllerPipelineScope } from "./controllerScope";
 
 const stages = [{ id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: null }];
 const commit = ["commit", "--no-verify", "--allow-empty", "-m", "Fixture stage commit"];
@@ -18,7 +19,7 @@ test("a fresh controller database indexes terminal stage Git bindings on first s
     installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
     const candidates = () => db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='stage-git-retirement'").all();
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
-    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 3 });
+    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 4 });
     expect(installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!)).toBe(false);
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
 
@@ -52,6 +53,64 @@ async function lane(launchError?: string) {
   const head = () => fixture.git(fixture.worktree, "rev-parse", "HEAD");
   return { ...fixture, current, attempt, receipt, markers, head, cleanup: () => fs.rmSync(fixture.root, { recursive: true, force: true }) };
 }
+
+test("a scoped pass retires a legacy completed launch before dropping its last obligation", async () => {
+  const f = await lane();
+  try {
+    const { selectPipelineControllerWork } = await import("./store");
+    const queued = async () => (await selectPipelineControllerWork(0, [], 4, [f.id])).some(row => row.row_key === f.id);
+    const pipeline = f.current();
+    pipeline.state = "completed";
+    pipeline.cursor = null;
+    pipeline.runs[0]!.attempts[0]!.state = "passed";
+    pipeline.runs[0]!.attempts[0]!.completedAt = f.h.ports.now();
+    pipeline.terminalReap = { rounds: 1, stopped: 1, lastAt: pipeline.createdAt, settledAt: pipeline.createdAt, settledAttempts: ["build:1"] };
+    savePipelines([pipeline]);
+    const owner = path.join(f.receipt, "owner");
+    const pass = () => withControllerPipelineScope([f.id], () => tickPipelines([], f.h.ports));
+    expect(await queued()).toBe(true);
+    expect(fs.readFileSync(owner, "utf8")).not.toBe("/dev/null");
+    fs.renameSync(owner, owner + ".saved");
+    fs.mkdirSync(owner);
+    await expect(pass()).rejects.toThrow();
+    expect(f.attempt().gitRetiredLaunchId).toBeUndefined();
+    expect(await queued()).toBe(true);
+    fs.rmdirSync(owner);
+    fs.renameSync(owner + ".saved", owner);
+    await pass();
+    expect(fs.readFileSync(owner, "utf8")).toBe("/dev/null");
+    expect(f.attempt().gitRetiredLaunchId).toBe(f.attempt().launchId!);
+    expect(await queued()).toBe(false);
+  } finally { f.cleanup(); }
+});
+
+test("closed launches retain the repair until the matching spawn receipt settles", async () => {
+  const f = await lane();
+  try {
+    const { selectControllerPipelines } = await import("./store");
+    const candidate = async () => (await selectControllerPipelines("closed-launch")).some(row => row.id === f.id);
+    const pipeline = f.current();
+    pipeline.state = "closed";
+    pipeline.closedAt = f.h.ports.now();
+    pipeline.cursor = null;
+    const attempt = pipeline.runs[0]!.attempts[0]!;
+    attempt.paneId = null;
+    const receipt = { launchId: attempt.launchId!, conversationId: attempt.conversationId!, paneId: null,
+      sessionId: attempt.sessionId, transcript: attempt.agentPath };
+    savePipelines([pipeline]);
+    const pass = () => withControllerPipelineScope([f.id], () => tickPipelines([], f.h.ports));
+    f.h.ports.spawnReceipt = () => ({ ...receipt, state: "path-pending" });
+    await pass();
+    expect(await candidate()).toBe(true);
+    f.h.ports.spawnReceipt = () => ({ ...receipt, conversationId: "other", state: "completed" });
+    await pass();
+    expect(await candidate()).toBe(true);
+    f.h.ports.spawnReceipt = () => ({ ...receipt, state: "completed" });
+    await pass();
+    expect(f.attempt().closedLaunchSettledId).toBe(receipt.launchId);
+    expect(await candidate()).toBe(false);
+  } finally { f.cleanup(); }
+});
 
 test("a live stage can commit with a creation receipt", async () => {
   const f = await lane();

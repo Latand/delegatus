@@ -323,6 +323,8 @@ function isAttempt(value: unknown, index: number): boolean {
     ["pending", "spawning", "running", "reviewing", "committing", "passed", "failed", "needs_decision", "skipped"].includes(String(attempt.state)) &&
     isEffectiveRole(attempt.effectiveRole) &&
     isNullableString(attempt.launchId) &&
+    (attempt.gitRetiredLaunchId === undefined || typeof attempt.gitRetiredLaunchId === "string") &&
+    (attempt.closedLaunchSettledId === undefined || typeof attempt.closedLaunchSettledId === "string") &&
     isNullableString(attempt.conversationId) &&
     isNullableString(attempt.sessionId) &&
     isNullableString(attempt.agentPath) &&
