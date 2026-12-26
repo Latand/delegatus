@@ -4777,8 +4777,21 @@ async function settleOnRecordedReport(
     }
   }
   const generation = attempt.conversationId && ports.conversationGeneration?.(attempt.conversationId);
-  if (generation && (generation.sessionId !== attempt.sessionId || generation.agentPath !== pathname
-    || generation.engine !== attempt.effectiveRole.engine)) return true;
+  if (generation) {
+    // A role-memory refusal can leave the original session unpublished. Its
+    // own report can settle against the registry's exact staged identity.
+    // Keep that proof local to settlement and never publish it as a launch.
+    const delivery = attempt.roleMemoryDelivery;
+    const staged = attempt.sessionId === null && delivery && receipt?.currentGeneration
+      && attempt.report.actor.kind === "agent" && attempt.report.actor.conversationId === delivery.conversationId
+      && receipt.launchId === attempt.launchId && receipt.launchId === delivery.launchId
+      && receipt.conversationId === delivery.conversationId
+      && delivery.conversationId === attempt.conversationId && delivery.transcript === pathname
+      && receipt.retryIdentity?.artifactPath === pathname && receipt.retryIdentity.engine === generation.engine
+      ? receipt.retryIdentity.sessionId : null;
+    if (generation.sessionId !== (attempt.sessionId ?? staged) || generation.agentPath !== pathname
+      || generation.engine !== attempt.effectiveRole.engine) return true;
+  }
   // A new turn raced a lookup. Keep the fenced fallback off the old snapshot.
   if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse, durable);
@@ -18161,6 +18174,17 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
       .catch(error => { console.error("[pipelines] CPU-admitted activation failed", error); })
       .finally(() => { activationWork = null; });
   };
+  // The timer and the main pass share the CPU queue. Once one consumes
+  // a ticket, a second poll of that same pending lane could requeue it
+  // during worker admission and invalidate the first poll's checkpoint.
+  const starting = new Set<string>();
+  const advance = async (pipeline: Pipeline, lanePorts: PipelinePorts, persist: () => Promise<void>, deadline: number) => {
+    if (starting.has(pipeline.id)) return false;
+    const pending = pipeline.cursor?.state === "pending";
+    if (pending) starting.add(pipeline.id);
+    try { return await tickPipeline(pipeline, entries, lanePorts, persist, deadline); }
+    finally { if (pending) starting.delete(pipeline.id); }
+  };
   const serviceStarts = async () => {
     await ports.cpuAdmissionReconcile?.(ports);
     const waiting = (await selectControllerPipelines("running")).filter(pipeline => pipeline.state === "running"
@@ -18199,7 +18223,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
           || ingressHeads.get(pipeline.id)?.fence !== reviewIngressFence(pipeline))) continue;
         taskNoteAuthority.set(pipeline, () => assertCurrent(pipeline));
         const lanePorts = controllerSnapshotPorts(admissionPorts, () => assertCurrent(pipeline));
-        if (await tickPipeline(pipeline, entries, lanePorts, async () => await persist([pipeline]),
+        if (await advance(pipeline, lanePorts, async () => await persist([pipeline]),
           ports.monotonicNow() + VERDICT_RECOVERY_ACCOUNTING_BUDGET_MS)) {
           await persist([pipeline]);
           admissionChanged = true;
@@ -18570,13 +18594,7 @@ export async function tickPipelines(entries: FileEntry[], ports: PipelinePorts =
         }
         if (!TERMINAL_STATES.has(pipeline.state) && pipeline.state !== "paused" && pipeline.state !== "needs_decision"
           && pipeline.state !== "needs_review" && !pipelineSurvivorRefusal(pipeline)) {
-          pipelineChanged = await tickPipeline(
-            pipeline,
-            entries,
-            lanePorts,
-            persistPipeline,
-            recoveryAccountingDeadline,
-          ) || pipelineChanged;
+          pipelineChanged = await advance(pipeline, lanePorts, persistPipeline, recoveryAccountingDeadline) || pipelineChanged;
         }
         if (pipelineChanged) {
           changed = true;

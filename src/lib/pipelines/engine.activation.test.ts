@@ -763,7 +763,14 @@ test("an adopted stage child is stopped and counted, never silently left running
 test("a completed two-stage pipeline reaps its final stage host too (#1728)", async () => {
   const h = harness();
   await create(h.ports);
-  h.setHostsResident(true);
+  const resident = new Set(["conversation_stage_1", "conversation_stage_2"]);
+  h.ports.stageHostResident = async target => resident.has(target.conversationId!);
+  const stop = h.ports.stopStageAgent;
+  h.ports.stopStageAgent = async (...args) => {
+    const result = await stop(...args);
+    if (result.outcome === "stopped") resident.delete(args[0].conversationId!);
+    return result;
+  };
   h.setStageHost("conversation_stage_1", { outcome: "stopped" });
   h.setStageHost("conversation_stage_2", { outcome: "stopped" });
   await tickPipelines([], h.ports);
