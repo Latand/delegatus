@@ -306,6 +306,56 @@ test("agent registry schema repair rechecks with its activation pragma", () => {
   expect(checks).toEqual(["quick_check", "quick_check"]);
 });
 
+test("startup gives VACUUM INTO a missing file in a private directory", () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  probeDatabase(database.filename, ["before"]);
+  const query = Database.prototype.query;
+  const backups = backupDirectory(directory);
+  fs.mkdirSync(backups, { recursive: true, mode: 0o755 });
+  let directoryMode: number | undefined;
+  const guard = spyOn(Database.prototype, "query").mockImplementation(function (this: Database, sql: string) {
+    const statement = query.call(this, sql);
+    if (sql === "VACUUM INTO ?") {
+      const run = statement.run.bind(statement);
+      statement.run = (...args) => {
+        const file = String(args[0]);
+        directoryMode = fs.statSync(path.dirname(file)).mode & 0o777;
+        if (fs.existsSync(file)) throw new Error("output file already exists");
+        return run(...args);
+      };
+    }
+    return statement;
+  } as typeof query);
+  try {
+    const result = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:00:00Z") });
+    if (result.state !== "taken") throw new Error(JSON.stringify(result));
+    expect(probeLabels(result.file)).toEqual(["before"]);
+    expect(directoryMode).toBeDefined();
+    if (process.platform !== "win32") {
+      expect(directoryMode).toBe(0o700);
+      expect(fs.statSync(result.file).mode & 0o777).toBe(0o600);
+    }
+  } finally { guard.mockRestore(); }
+});
+
+test("startup refuses a partial name collision without removing the other copy", () => {
+  const directory = sandbox();
+  const database = stateDatabase(directory);
+  probeDatabase(database.filename, ["before"]);
+  const backups = backupDirectory(directory);
+  fs.mkdirSync(backups, { recursive: true, mode: 0o700 });
+  const partial = `state-2026-09-19T10-00-00-000Z.sqlite.${NONCE}.partial`;
+  fs.writeFileSync(path.join(backups, partial), "other copy");
+  const uuid = spyOn(crypto, "randomUUID").mockReturnValue(NONCE as ReturnType<typeof crypto.randomUUID>);
+  try {
+    const result = backupDatabase(database, { backupDirectory: backups, now: new Date("2026-09-19T10:00:00Z") });
+    expect(result).toMatchObject({ state: "failed", detail: expect.stringContaining("EEXIST") });
+    expect(fs.readdirSync(backups)).toEqual([partial]);
+    expect(fs.readFileSync(path.join(backups, partial), "utf8")).toBe("other copy");
+  } finally { uuid.mockRestore(); }
+});
+
 test("a backup is skipped when nothing changed or it is not due, and taken after a change", () => {
   const directory = sandbox();
   const database = stateDatabase(directory);
@@ -802,7 +852,7 @@ test.skipIf(process.platform === "win32")("directory sync failure preserves both
   } finally { writer.close(); }
 });
 
-test.skipIf(process.platform === "win32")("a killed worker leaves only its own unfinished files for the next pass to reclaim", async () => {
+test.skipIf(process.platform === "win32").each(["startup", "paced"])("a killed %s copy leaves only its own unfinished files for the next pass to reclaim", async kind => {
   const directory = sandbox();
   const { filename, name } = stateDatabase(directory);
   const backups = backupDirectory(directory);
@@ -817,13 +867,17 @@ test.skipIf(process.platform === "win32")("a killed worker leaves only its own u
     writer.exec("CREATE TABLE filler(body); INSERT INTO filler VALUES(zeroblob(19000000)); UPDATE state_collections SET revision=2");
     const child = path.join(directory, "interrupt.ts");
     fs.writeFileSync(child, `import fs from "node:fs";
-      import { runBackupPass } from ${JSON.stringify(path.join(import.meta.dir, "durability.ts"))};
+      import { backupDatabase, runBackupPass, stateDatabases } from ${JSON.stringify(path.join(import.meta.dir, "durability.ts"))};
       const sync = fs.fsyncSync;
       fs.fsyncSync = fd => {
         sync(fd);
         if (fs.fstatSync(fd).size > 1024 ** 2) process.kill(process.pid, "SIGKILL");
       };
-      await runBackupPass(process.env.LLV_STATE_DIR, new Map(), { now: new Date("2026-09-19T11:00:00Z") });
+      const directory = process.env.LLV_STATE_DIR;
+      const now = new Date("2026-09-19T11:00:00Z");
+      if (${JSON.stringify(kind)} === "startup") {
+        backupDatabase(stateDatabases(directory).find(db => db.name === "state.sqlite"), { backupDirectory: ${JSON.stringify(backups)}, now });
+      } else await runBackupPass(directory, new Map(), { now });
     `);
     const killed = Bun.spawnSync([process.execPath, child], { timeout: 15000 });
     expect(killed.signalCode).toBe("SIGKILL");

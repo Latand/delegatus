@@ -1344,7 +1344,8 @@ function prepareTaskRowsLeased(filePath: string, options: { afterPersist?: () =>
     backupDirectory: path.join(directory, BACKUP_DIRECTORY),
   });
   if (backup.state !== "taken" && backup.state !== "not-due" && backup.state !== "unchanged") {
-    throw new Error(`task row preparation backup refused: ${backup.state}`);
+    const reason = backup.state === "failed" ? `failed: ${backup.detail}` : backup.state;
+    throw new Error(`task row preparation backup refused: ${reason}`);
   }
   const effects = ["doneAt", "doneAdmissions", "findingKey", "finding", "accounting", "proactive", "project", "machine", "sync"];
   const counts = Object.fromEntries([...effects, "projection"].map(field => [field, 0]));
