@@ -36,6 +36,8 @@ export type RelayToolCallRecord = {
   /** The service said it posted this action's result in the chat itself. */
   delivered?: true;
   round: number; tool: string; page: boolean; status: string; code: string | null;
+  /** Local description of a normalized action error. */
+  message?: string;
   audience: string | null; truncated: boolean; replayed: boolean; withheld: boolean; local: boolean;
 };
 export type RelayAnswerRecord = {

@@ -3,7 +3,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { ownerIndex, ownerRequest, x1Claim, x1Request, x1Results } from "./toolLoop.fixture";
 import { expect, test } from "bun:test";
-import { checkedAnswer, checkedRound, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
+import { checkedAnswer, checkedRound, lookupResultSchema, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
 import type { ExternalRelayRequest, ExternalRelayTarget } from "./protocol";
 import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
 
@@ -342,6 +342,17 @@ test("X1 tool indexes keep their compact wire bytes and every result parses", ()
   expect(checkedAnswer(call, request)).toBeNull();
   expect(checkedRound({ action: "reply", text: "Done", reply_to: null, calls: [] }, request))
     .toEqual(checkedAnswer({ action: "reply", text: "Done", reply_to: null }, request));
+});
+
+test("only settled action errors normalize new service codes", () => {
+  const error = x1Results.action_error!;
+  expect(toolCallResultSchema.parse(error)).toEqual(error);
+  expect(toolCallResultSchema.parse({ ...error, code: "invalid_arguments" }).code).toBe("invalid_arguments");
+  for (const code of ["insufficient_balance", "future_error"]) {
+    expect(toolCallResultSchema.safeParse({ ...error, code, effect: "read" }).success).toBe(false);
+    expect(toolCallResultSchema.safeParse({ ...error, code, status: "ok" }).success).toBe(false);
+    expect(lookupResultSchema.safeParse({ ...error, code }).success).toBe(false);
+  }
 });
 
 test("all earlier fixtures and wire evidence retain their slice 2b hashes; X3 copies match the manifest", () => {

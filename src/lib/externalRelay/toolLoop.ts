@@ -410,9 +410,11 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       const raw = value.result;
       const page = "page" in value ? value.page as PageReadResult | undefined : undefined;
       const withheld = !!raw && !mayQuote(raw.audience);
+      const actionErrorMessage = raw?.code === "insufficient_balance" ? "Insufficient balance."
+        : raw?.code === "unrecognized_service_code" ? "The action failed." : undefined;
       // Service text can quote chat history, so pending enrolment codes never
       // reach an agent, its transcript or its report through a tool result.
-      let output = redactRequesterCodeText(withheld ? "" : value.outcome === "verification_failed" ? value.output ?? "" : raw?.output ?? page?.output ?? value.output ?? "");
+      let output = redactRequesterCodeText(withheld ? "" : value.outcome === "verification_failed" ? value.output ?? "" : actionErrorMessage ?? raw?.output ?? page?.output ?? value.output ?? "");
       let code = withheld && !action ? "not_permitted" : raw?.code ?? page?.code ?? value.code;
       let status = withheld && !action ? "denied" : raw?.status ?? page?.status ?? ("unknown" in value && value.unknown ? "outcome_unknown" : local ? "denied" : "error");
       if (withheld && action) terminal = true;
@@ -444,7 +446,8 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
           ...(raw.expires_at ? { expires_in_s: Math.max(0, Math.ceil((Date.parse(raw.expires_at) - now()) / 1000)) } : {}),
         } : {}),
         ...(!action && !withheld && raw?.cursor ? { next_cursor: raw.cursor } : {}),
-        ...(!withheld && raw?.audience ? { audience: raw.audience } : {}), ...(code ? { code } : {}),
+        ...(!withheld && raw?.audience ? { audience: raw.audience } : {}),
+        ...(code && !(withheld && actionErrorMessage) ? { code } : {}),
         ...(!withheld && raw?.reason_code ? { reason_code: raw.reason_code } : {}),
         ...(!withheld && raw?.reason_text ? { reason_text: redactRequesterCodeText(raw.reason_text) } : {}),
       };
@@ -456,6 +459,7 @@ export function createToolLoop(relay: PairedRelay, request: ExternalRelayRequest
       rows.set(index, { round, tool: call.tool, page: call.cursor !== null, status: raw?.status ?? status,
         code: page?.refusal?.class ?? raw?.code ?? code ?? null, audience: raw?.audience ?? null,
         truncated: raw?.truncated ?? page?.truncated ?? false, replayed: raw?.replayed ?? false, withheld, local: local || !raw,
+        ...(actionErrorMessage ? { message: actionErrorMessage } : {}),
         ...(value.outcome ? { outcome: value.outcome } : {}),
         ...(action ? { effect: "action" as const } : {}),
         ...(action && raw?.delivered ? { delivered: true as const } : {}) });
