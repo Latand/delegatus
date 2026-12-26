@@ -10,7 +10,8 @@ import { filesAuthorityStamp, memberAuthoritySignature, SOLO_AUTHORITY } from "@
 
 import { existingTeamStore } from "./store";
 import { managedWorkspaceIds, projectReach, type workspaceScope } from "./workspaceAccess";
-import { workspaceFiles } from "./workspaceProjection";
+import { memberAccountsRevision } from "./memberAccounts";
+import { workspaceFilesInSlices } from "./workspaceProjection";
 import { workspaceDenied } from "./workspaceRoute";
 
 type Scope = ReturnType<typeof workspaceScope>;
@@ -53,7 +54,12 @@ export function createWorkspaceFilesResponder(
   /* Readers of one authority that miss on the same source share its projection. */
   const building = new Map<string, Promise<Entry | null>>();
   let retainedBytes = 0;
-  const signature = (scope: Scope | null) => JSON.stringify(scope && [scope.memberId, scope.owner, scope.projectFilter]);
+  // A manager can still read an unplaced project after it leaves the
+  // workspace. Placement affects the fallback catalog even then.
+  const signature = (scope: Scope | null) => JSON.stringify(scope && [
+    scope.memberId, scope.owner, scope.projectFilter, scope.workspaces.map(workspace => [workspace.id, workspace.projects]),
+    memberAccountsRevision(scope.workspaces.map(workspace => workspace.id)),
+  ]);
   return async (request: Request, scope: Scope, after: AfterResponse, timing?: FilesTiming): Promise<Response> => {
     const authority = signature(scope);
     const key = JSON.stringify([request.url, authority]);
@@ -82,7 +88,8 @@ export function createWorkspaceFilesResponder(
           const latest = refresh(request);
           if (!latest || signature(latest) !== authority) return null;
           const projecting = performance.now();
-          const scoped = workspaceFiles(latest, data);
+          const scoped = await workspaceFilesInSlices(latest, data);
+          await nextTurn();
           const encoding = performance.now();
           const text = JSON.stringify(scoped);
           if (timing) {

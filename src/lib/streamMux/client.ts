@@ -1,5 +1,6 @@
 "use client";
 
+import { ownerReadsWithheld } from "@/components/team/teamClient";
 import { backoffDelayMs } from "../deadline";
 
 import { decodeMuxEvent, MUX_ENDPOINT, MUX_PING_MS, type MuxOp } from "./protocol";
@@ -468,7 +469,7 @@ function multiplexed(): boolean {
 
 /** A server-sent event stream of this app: `new EventSource(url)` to its reader, whatever carries it. */
 export function openEventStream(url: string): EventStream {
-  if (!multiplexed()) return new EventSource(url) as unknown as EventStream;
+  if (!multiplexed() || ownerReadsWithheld()) return new EventSource(url) as unknown as EventStream;
   if (!shared) {
     shared = createStreamMux({
       createEventSource: (target) => new EventSource(target) as unknown as EventStream,

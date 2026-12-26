@@ -40,6 +40,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { TelegramBotError, telegramBotService } from "@/lib/telegram/bot/service";
 import { parseTelegramChatReference } from "@/lib/telegram/chatReference";
 import { refuseAnonymous, recordTeamEvent, teamActor } from "@/lib/team";
+import { requestAccounts } from "@/lib/team/workspaceRecords";
 import { assertProjectReportDestination } from "@/lib/team/workspaceDefaults";
 import { TeamError } from "@/lib/team/members";
 import { scrubTelegramDiagnostic } from "@/lib/telegram/bot/diagnostics";
@@ -101,8 +102,10 @@ export interface ProjectSettingsResponse {
   github: string | null;
 }
 
-function answer(project: string): ProjectSettingsResponse {
+function answer(request: NextRequest, project: string): ProjectSettingsResponse {
   const key = canonicalProject(project);
+  const seen = requestAccounts(request, key);
+  const shown = <T extends { accountId: string }>(engine: "claude" | "codex", rows: T[]): T[] => rows.filter(row => !seen || seen.shows(engine, row.accountId));
   const presentation = projectPresentation(key);
   const postable = viewerPostableReportChats();
   const choice = reportTelegramChoice(key);
@@ -113,9 +116,9 @@ function answer(project: string): ProjectSettingsResponse {
     name: presentation.name?.value ?? null,
     archived: presentation.archived?.value ?? false,
     codexCloudEnvironmentId: codexCloudEnvironmentId(key),
-    claudeCloudTasks: claudeCloudTasks(key),
-    claudeCloudReadiness: readClaudeCloudReadiness(key),
-    codexCloudEnvironments: readCloudEnvironmentBindings(key).bindings,
+    claudeCloudTasks: shown("claude", claudeCloudTasks(key)),
+    claudeCloudReadiness: shown("claude", readClaudeCloudReadiness(key)),
+    codexCloudEnvironments: shown("codex", readCloudEnvironmentBindings(key).bindings),
     pipelineStageRuntime: stageRuntime.runtime,
     pipelineStageRuntimeSetting: stageRuntime,
     agentMemoryMaxBytes: projectAgentMemoryMax(key),
@@ -155,7 +158,7 @@ async function workspaceGET(request: NextRequest): Promise<NextResponse> {
   if (!project || project.length > 256) {
     return NextResponse.json({ error: "INVALID_REQUEST", message: "project is required" }, { status: 400, headers });
   }
-  return NextResponse.json(answer(project), { headers });
+  return NextResponse.json(answer(request, project), { headers });
 }
 
 /** The operator's switches, either or both in one write, and the Telegram
@@ -313,7 +316,7 @@ async function workspacePUT(request: NextRequest): Promise<NextResponse> {
   /* The runner reads the merge setting on the controller's cycle, so a cycle
      now cancels at once any merge that only waits when the switch went off. */
   if (typeof merge === "boolean") requestPipelineTick();
-  return NextResponse.json({ ...answer(project), ...(reportMessage ? { message: reportMessage, notice: "topic_removed" } : {}) }, { headers });
+  return NextResponse.json({ ...answer(request, project), ...(reportMessage ? { message: reportMessage, notice: "topic_removed" } : {}) }, { headers });
 }
 
 export const GET = workspaceRoute("/api/projects/settings", workspaceGET);

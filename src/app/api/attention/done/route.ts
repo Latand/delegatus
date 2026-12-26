@@ -1,4 +1,6 @@
-import { workspaceRoute, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
+import { readableDoneAnswer } from "@/lib/team/workspaceDone";
+import { restricted, workspaceRecords } from "@/lib/team/workspaceRecords";
+import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import type { NextRequest } from "next/server";
 
 import { productionDoneWorld } from "@/lib/done/world";
@@ -11,16 +13,18 @@ export const dynamic = "force-dynamic";
 const read = doneReadHandler({ world: productionDoneWorld, now: Date.now, deferProjection: true });
 const acknowledge = doneAcknowledgeHandler({ now: Date.now });
 
-async function workspaceGET(request: NextRequest): Promise<Response> {
-  const response = await read();
-  const scope = requestWorkspaceScope(request);
-  if (!scope || scope.owner || !response.ok) return response;
-  const body = await response.json();
-  return Response.json({ ...body, items: body.items.filter((item: { project: string | null }) => scope.access(item.project) !== "none") }, { headers: { "cache-control": "private, no-store" } });
+/** A row is projected once for the installation; each caller reads their own copy of it. */
+async function answered(request: NextRequest, response: Response): Promise<Response> {
+  const records = workspaceRecords(request);
+  return restricted(records) ? readableDoneAnswer(records, response) : response;
 }
 
-function workspacePOST(request: NextRequest): Promise<Response> {
-  return acknowledge(request);
+async function workspaceGET(request: NextRequest): Promise<Response> {
+  return answered(request, await read());
+}
+
+async function workspacePOST(request: NextRequest): Promise<Response> {
+  return answered(request, await acknowledge(request));
 }
 
 export const GET = workspaceRoute("/api/attention/done", workspaceGET, true);

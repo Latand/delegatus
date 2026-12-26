@@ -8,6 +8,7 @@ import { prototypeRoot, storedMediaPath } from "./store";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { runsElsewhere } from "@/lib/links/linked";
 import { firstLineTitle } from "@/lib/tasks/helpers";
+import { workspaceRecords } from "@/lib/team/workspaceRecords";
 import { loadTasksForList } from "@/lib/tasks/store";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
 import type { OperatorDecisionView, OperatorDecisionsRead, PrototypeDecision, PrototypeDecisionAuthor, PrototypeReviewNotice, PrototypeReviewRead, PrototypeMediaView, PrototypeReviewRound, PrototypeReviewSummary, PrototypeRoundRead, PrototypeRoundView } from "./types";
@@ -50,9 +51,13 @@ export function withoutPrototypeReviews<T extends BoardTask>(tasks: readonly T[]
     the review's summary for the operator's interface, and nothing of the
     review for a caller that presents a capability. A route that hands back a
     task after a write passes it through here, so no acknowledgement carries
-    the rounds, the comment or the message sent to the orchestrator. */
-export function taskForResponse<T extends BoardTask>(request: { headers: Headers }, task: T): BoardTask {
-  return request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) ? withoutPrototypeReviews([task])[0]! : withPrototypeReviewSummaries([task])[0]!;
+    the rounds, the comment or the message sent to the orchestrator, and a
+    workspace member reads the task as every other member read shows it. The
+    summary is joined first: who hid a form can be of a project the member
+    does not read. */
+export function taskForResponse<T extends BoardTask>(request: Request, held: T): BoardTask {
+  const task: BoardTask = request.headers.has(VIEWER_SPAWN_CAPABILITY_HEADER) ? withoutPrototypeReviews([held])[0]! : withPrototypeReviewSummaries([held])[0]!;
+  return workspaceRecords(request).task(task);
 }
 /** A round a later decision retired names that decision's round; it stays in
     the history and can still be decided, but nothing waits on it. */

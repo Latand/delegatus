@@ -1,5 +1,7 @@
 "use client";
 
+import { useOwnerReadsWithheld } from "@/components/team/teamClient";
+
 import { useCallback, useEffect, useState } from "react";
 
 import { documentHidden } from "@/lib/client/hiddenTraffic";
@@ -307,12 +309,13 @@ export function useValidatedOrchestratorSeat(project: string | null, cwd: string
  * the result is null, and a null answer hides nothing anywhere.
  */
 export function useSeatConversations(enabled: boolean): SeatRefs | null {
+  const member = useOwnerReadsWithheld();
   const [refs, setRefs] = useState<SeatRefs | null>(() => seatConversations);
   useEffect(() => {
-    if (!enabled) return;
+    if (member || !enabled) return;
     return joinSeatConversationsPoll(setRefs);
-  }, [enabled]);
-  return refs;
+  }, [enabled, member]);
+  return member ? null : refs;
 }
 
 /* The cross-project read is shared the way the per-project one is: the

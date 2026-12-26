@@ -144,7 +144,8 @@ function WorkerLimitPopover({ project, workers, anchorRef, onClose, onPredict, o
       <LimitField project={project} value={workers.source === "project" ? workers.limit : null} placeholder={workers.machine} disabled={resetting} onBusy={setSaving} onPredict={onPredict} onSaved={onSaved} onEnter={onClose} />
       <span className="text-label text-secondary">{t(workers.source === "project" ? "workers.own" : "workers.inherited")}</span>
     </div>
-    <p className="mt-2 text-label text-muted">{t("workers.running", { here: workers.running, machine: workers.runningMachine })}</p>
+    {workers.runningMachine === undefined ? null
+      : <p data-worker-limit-running className="mt-2 text-label text-muted">{t("workers.running", { here: workers.running, machine: workers.runningMachine })}</p>}
     {workers.source === "project" ? <button type="button" onPointerDown={event => event.preventDefault()} onClick={() => { void reset(); }} className="mt-2 text-left text-label text-accent hover:underline focus-visible:ring-2 focus-visible:ring-accent/40">{t("workers.reset", { value: workers.machine })}</button> : null}
     {failed ? <p role="status" className="mt-2 text-label text-warning">{t("workers.saveFailed")}</p> : null}
     <p className="mt-2 text-label text-muted">{t("workers.pointer")}</p>

@@ -1,8 +1,9 @@
 import { workerSnapshot } from "@/lib/state/workerSlots";
 import { WORKER_LIMIT_DEFAULT, WORKER_LIMIT_MIN, WORKER_LIMIT_MAX, type WorkerLimitSource } from "./workerLimit";
 
-export interface WorkerReading { running: number; runningMachine: number; limit: number; source: WorkerLimitSource; machine: number }
-export function workerReading(project: string): WorkerReading {
+/** `runningMachine` counts every project of the installation; a workspace member's answer leaves it out. */
+export interface WorkerReading { running: number; runningMachine?: number; limit: number; source: WorkerLimitSource; machine: number }
+export function workerReading(project: string): Required<WorkerReading> {
   const counts = workerSnapshot();
   const limit = counts.effective(project);
   return { running: counts.running(project), runningMachine: counts.machine, limit: limit.value, source: limit.source, machine: limit.machine };

@@ -708,6 +708,68 @@ describe("a replace refused by a stuck pending intent says what holds the seat",
   }, 600_000);
 });
 
+describe("workspace member bootstrap", () => {
+  browserTest("opens the scoped rail, live runtime and conversation cards without installation polling", async () => {
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "workspace-board");
+    fs.mkdirSync(out, { recursive: true });
+    const refused: string[] = [];
+    const deny = (request: Request) => {
+      refused.push(new URL(request.url).pathname);
+      return Response.json({ code: "workspace_forbidden" }, { status: 403 });
+    };
+    const server = await serveEvidenceFixture(out, undefined, { "/api/files": deny });
+    const sockets = ownedBrowserSocketEnvironment();
+    try {
+      const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+      try {
+        for (const phone of [false, true]) {
+          const width = phone ? 390 : 1440;
+          const { context, page, pageErrors } = await openFixture(browser,
+            server.base + "?scenario=workspaces-board&member=1&streaming=1&railview=overview&ws=unassigned",
+            { width, height: phone ? 844 : 900 }, phone ? "dark" : "light", phone ? "uk" : "en", "reduce", phone);
+          try {
+            await page.waitForFunction(() => (window as unknown as ProjectPerformanceWindow).projectConnection() === "live");
+            expect(await page.locator("[data-system]").count()).toBe(0);
+            if (phone) await page.locator('[data-mobile2-open="projects"]').first().click();
+            const choice = page.locator(phone ? "[data-mobile2-workspace]" : "[data-rail-filter]");
+            await choice.waitFor();
+            expect(await choice.innerText()).toContain(phone ? "Клієнтська робота" : "Client work");
+            const row = page.locator(phone ? '[data-mobile2-project="atlas"]' : '[data-rail-project="atlas"]');
+            await row.waitFor();
+            await row.click();
+            await page.locator(phone ? "[data-phone-card]" : '.card[data-id="task:t-export"] .tile').first().waitFor();
+            const dismiss = page.locator("[data-attention-toast-dismiss]").first();
+            if (await dismiss.isVisible()) await dismiss.click();
+            const expanded = page.locator('[data-orchestrator-toggle][aria-pressed="true"]');
+            if (!phone && await expanded.isVisible()) await expanded.click();
+            await page.evaluate(() => document.fonts.ready.then(() => undefined));
+            await page.screenshot({ path: path.join(out, `board-${width}.png`), animations: "disabled" });
+            if (!phone) {
+              await page.evaluate(() => { location.hash = "#f=unavailable.jsonl"; });
+              await page.locator("[data-stale-focus-notice]").waitFor();
+              await row.click();
+              await page.locator('.card[data-id="task:t-export"] .tile').first().click();
+              await page.locator("[data-agent-window-frame]").first().waitFor();
+              await page.screenshot({ path: path.join(out, "conversation.png"), animations: "disabled" });
+            }
+            const calls = await page.evaluate(() => {
+              const view = window as unknown as ProjectPerformanceWindow & { boardRequests: string[]; ownerRequests(): string[] };
+              return { owner: view.ownerRequests(), reads: view.boardRequests, connection: view.projectConnection() };
+            });
+            expect(calls.owner).toEqual([]);
+            expect(calls.reads).toEqual(expect.arrayContaining(["/api/team/workspaces", "/api/files", "/api/runtime/snapshot"]));
+            expect(calls.reads.filter(route => route === "/api/runtime/stream")).toHaveLength(1);
+            expect(calls.connection).toBe("live");
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+        expect(refused).toEqual(["/api/files"]);
+      } finally { await browser.close(); }
+    } finally { sockets.close(); server.stop(); }
+  }, 90_000);
+});
+
 describe("independent creation lock", () => {
   type CreationResult = { id?: string; accepted?: boolean; error?: string; warning?: string };
   type CreationWindow = typeof window & { createAcceptedEvidence(): Promise<CreationResult>; firstResult: CreationResult | null };

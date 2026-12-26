@@ -1,10 +1,15 @@
 import { expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 import { randomBytes } from "node:crypto";
 import { ServerResponse } from "node:http";
 import { gunzipSync } from "node:zlib";
 import { timedFiles } from "@/lib/filesTiming";
 import { cacheSizes } from "@/lib/cacheTelemetry";
 
+import { bindAccountToProject, unbindAccountFromProject } from "@/lib/accounts/projectBindings";
 import type { FilesResponse } from "@/lib/types";
 import type { workspaceScope } from "./workspaceAccess";
 import { createWorkspaceFilesResponder } from "./workspaceFilesResponse";
@@ -92,6 +97,21 @@ test("a validator never crosses members, changed placement, or revocation while 
   expect((await respond(request(), before, after)).status).toBe(403);
 });
 
+test("a placement change invalidates a cold catalog even with unchanged read access", async () => {
+  const scope = scopeFor(["alpha"]);
+  scope.workspaces.push({ id: "group", name: "Group", color: "teal", createdAt: "2030-01-01T00:00:00Z", projects: ["alpha"] });
+  const respond = createWorkspaceFilesResponder(async request => request.headers.has("if-none-match")
+    ? new Response(null, { status: 304 }) : Response.json(board, { headers: { etag: '"unchanged"' } }), () => scope);
+  const request = new Request("http://localhost/api/files?view=summary");
+  const first = await respond(request, scope, after);
+  expect((await first.json()).projectCatalog).toEqual([{ project: "alpha", conversations: 0, smt: 0 }]);
+  scope.workspaces[0]!.projects = [];
+  request.headers.set("if-none-match", first.headers.get("etag")!);
+  const next = await respond(request, scope, after);
+  expect(next.status).toBe(200);
+  expect((await next.json()).projectCatalog).toEqual([]);
+});
+
 test("the route cache evicts its oldest scope after sixteen entries and fails closed on source errors", async () => {
   const scope = scopeFor(["alpha"]);
   const validators: (string | null)[] = [];
@@ -162,7 +182,7 @@ test("a member's board window counts only their projects' omitted tasks", async 
 
 test("a member's lanes name only their projects' left-out linked tasks", async () => {
   const scope = scopeFor(["alpha"]);
-  const lane = (id: string, project: string, linked?: Record<string, string[]>) => ({ id, project, taskIds: [], ...(linked ? { boardLinkedTaskIds: linked } : {}) });
+  const lane = (id: string, project: string, linked?: Record<string, string[]>) => ({ id, project, stages: [], taskIds: [], ...(linked ? { boardLinkedTaskIds: linked } : {}) });
   const summary = {
     ...board, readProjection: "board-summary",
     pipelines: [
@@ -217,6 +237,31 @@ test("a scanner cap warning and its stale status reach 200 and 304 answers, then
   const recovered = await respond(request(etag), scope, after);
   expect(recovered.headers.get("x-llv-files-warning")).toBeNull();
   expect(recovered.headers.get("x-llv-files-cache")).toBeNull();
+});
+
+test("a member's board follows a changed account list while its source stands", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "files-accounts-"));
+  const previous = process.env.LLV_STATE_DIR;
+  process.env.LLV_STATE_DIR = root;
+  try {
+    const scope = scopeFor(["alpha"]);
+    const flow = { id: "f1", project: "alpha", roles: { reviewer: { engine: "claude", accountId: "acct-one" } } };
+    const respond = createWorkspaceFilesResponder(async request => request.headers.get("if-none-match") === '"same"'
+      ? new Response(null, { status: 304, headers: { etag: '"same"' } })
+      : Response.json({ ...board, flows: [flow] }, { headers: { etag: '"same"' } }), () => scope);
+    const ask = (etag?: string) => respond(new Request("http://localhost/api/files", { headers: etag ? { "if-none-match": etag } : {} }), scope, after);
+    const first = await ask();
+    expect(await first.text()).not.toContain("acct-one");
+    expect(bindAccountToProject("claude", "acct-one", "alpha").ok).toBe(true);
+    const listed = await ask(first.headers.get("etag")!);
+    expect(listed.status).toBe(200);
+    expect(await listed.text()).toContain("acct-one");
+    expect(unbindAccountFromProject("claude", "acct-one", "alpha").ok).toBe(true);
+    expect(await (await ask(listed.headers.get("etag")!)).text()).not.toContain("acct-one");
+  } finally {
+    if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 /** What Next does with a route's answer: its headers go onto a Node response, then its body is read. */

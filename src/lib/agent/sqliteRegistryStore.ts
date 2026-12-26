@@ -3759,6 +3759,13 @@ export class SqliteAgentRegistryStore {
     return statement.get(...collections)?.seq ?? 0;
   }
 
+  /** Changes with every row that can place a conversation in a project; null
+      when the journal cannot say so. */
+  placementStamp(): string | null {
+    const newest = this.latestChangeIn(["conversations", "conversationAliases", "receipts", "entries"]);
+    return newest ? `${this.databaseReopens}:${newest}` : null;
+  }
+
   /** The journal position of the newest change that is neither in `ignored`
       nor the revision row every transaction rewrites, or null without a journal.
       A reader names what it never reads, so a collection added later counts.
