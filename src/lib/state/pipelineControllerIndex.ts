@@ -25,6 +25,8 @@ const predicates = (value: string) => {
       AND json_extract(attempt.value, '$.conversationId') IS NOT NULL
       AND json_extract(attempt.value, '$.paneId') IS NULL AND json_extract(attempt.value, '$.report') IS NULL
       AND json_extract(attempt.value, '$.state') != 'failed' AND json_extract(attempt.value, '$.verdict') IS NULL`)}`,
+    "historical-result": attempt(`json_extract(attempt.value, '$.historical') = 1
+      AND json_extract(attempt.value, '$.state') IN ('spawning','running')`),
     "stage-git-retirement": attempt(`json_extract(attempt.value, '$.launchId') IS NOT NULL
       AND json_extract(attempt.value, '$.gitRetiredLaunchId') IS NOT json_extract(attempt.value, '$.launchId')
       AND (json_extract(attempt.value, '$.state') IN ('passed','failed','skipped')
@@ -129,16 +131,26 @@ export function installProvisioningWaitIndex(db: Database, directory: string): b
   return true;
 }
 
-const controllerVersion = 3;
+const controllerVersion = 4;
 
 export function pipelineControllerIndexCurrent(db: Database): boolean {
   return db.query<{ version: number }, []>("SELECT version FROM pipeline_controller_work_meta LIMIT 1").get()?.version === controllerVersion;
 }
 
+const kinds = (value: string) => `CASE WHEN json_valid(${value}) THEN json_array(${Object.entries(predicates(value))
+    .map(([kind, predicate]) => `CASE WHEN (${predicate}) THEN '${kind}' END`).join(", ")}) ELSE '[]' END`;
+
+export function refreshControllerKinds(db: Database, key: string): void {
+  db.query("DELETE FROM pipeline_controller_work WHERE row_key=?").run(key);
+  db.query(`INSERT INTO pipeline_controller_work(kind,row_key,row_order)
+    SELECT work.value,r.row_key,r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
+    WHERE r.collection='pipelines' AND r.row_key=? AND work.value IS NOT NULL`).run(key);
+}
+
 /** Install and backfill under the caller's initialization transaction. Row
     triggers also cover older peers, keyed patches, moves and replacements;
     their candidate flags commit atomically with the authoritative payload. */
-export function installPipelineControllerIndex(db: Database, directory: string): void {
+export function installPipelineControllerIndex(db: Database, directory: string, deferred = false): void {
   const objects = new Set(db.query<{ name: string }, []>(`
     SELECT name FROM sqlite_master WHERE name IN ('pipeline_controller_work', 'pipeline_controller_work_order',
       'pipeline_controller_work_insert', 'pipeline_controller_work_update', 'pipeline_controller_work_delete')
@@ -154,11 +166,9 @@ export function installPipelineControllerIndex(db: Database, directory: string):
   )`);
   db.exec(`DROP TRIGGER IF EXISTS pipeline_controller_work_insert;
       DROP TRIGGER IF EXISTS pipeline_controller_work_update;
-      DROP TRIGGER IF EXISTS pipeline_controller_work_delete;
-      DELETE FROM pipeline_controller_work`);
+      DROP TRIGGER IF EXISTS pipeline_controller_work_delete`);
+  if (!deferred) db.exec("DELETE FROM pipeline_controller_work");
   db.exec("CREATE INDEX IF NOT EXISTS pipeline_controller_work_order ON pipeline_controller_work(kind, row_order, row_key)");
-  const kinds = (value: string) => `CASE WHEN json_valid(${value}) THEN json_array(${Object.entries(predicates(value))
-    .map(([kind, predicate]) => `CASE WHEN (${predicate}) THEN '${kind}' END`).join(", ")}) ELSE '[]' END`;
   const inserts = (value: string, key: string, order: string, collection: string) => `
     INSERT INTO pipeline_controller_work(kind, row_key, row_order)
     SELECT work.value, ${key}, ${order} FROM json_each(${kinds(value)}) work
@@ -176,7 +186,7 @@ export function installPipelineControllerIndex(db: Database, directory: string):
     WHEN OLD.collection = 'pipelines' BEGIN
       DELETE FROM pipeline_controller_work WHERE row_key = OLD.row_key;
     END`);
-  db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
+  if (!deferred) db.exec(`INSERT INTO pipeline_controller_work(kind, row_key, row_order)
       SELECT work.value, r.row_key, r.row_order FROM state_rows r, json_each(${kinds("r.value_json")}) work
       WHERE r.collection = 'pipelines' AND work.value IS NOT NULL`);
   db.exec(`DELETE FROM pipeline_controller_work_meta; INSERT INTO pipeline_controller_work_meta(version) VALUES (${controllerVersion})`);

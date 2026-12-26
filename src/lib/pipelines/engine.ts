@@ -35,7 +35,7 @@ import { pipelinePauseInputSchema } from "./pauseMetadata";
 import { stageAttemptCreatedRepairHead, stageAttemptPushRefusal, settleStageAttemptPush } from "./stageAttemptPush";
 import { prepareStageGitGuard, reopenStageGitGuard, retireStageGitGuard, stageGitGuardIsRetired } from "@/lib/git/stageAttemptGuard";
 import { buildReleaseTagPolicy } from "./releaseTagPolicy";
-import { controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelected, controllerReferences, controllerCloseBudget, controllerRuns, controllerTickFingerprint, controllerOffWindowGuard, controllerAssignmentAttached, controllerSettledAttempt, controllerOffWindowWorkingHost, withControllerPipelineScope } from "./controllerScope";
+import { stageHasPendingHelper, controllerClosedHosts, controllerPipelineKeys, controllerAttemptSelected, controllerReferences, controllerCloseBudget, controllerRuns, controllerTickFingerprint, controllerOffWindowGuard, controllerAssignmentAttached, controllerSettledAttempt, controllerOffWindowWorkingHost, withControllerPipelineScope } from "./controllerScope";
 import { advanceProvisioningJob, type ProvisionClock } from "./provisioningJob";
 import { controllerJobRunning, handoffWaitDetail, forgetControllerCapacityWait, waitForControllerCapacity, controllerCapacityAvailable, startPipelineControllerJob, pipelineControllerJobLanes, reportProvisioningPhase, waitForPipelineControllerJob } from "./controllerJobs";
 import { performanceSpans } from "@/lib/performanceSpans";
@@ -2351,7 +2351,10 @@ export function defaultPipelinePorts(
     const ended = entry?.structuredHost?.ended;
     const pending = launchId ? entry?.pendingHostExits?.find(item => item.launchId === launchId) : null;
     const evidence = receipt?.hostExit ?? readHostExit(pending?.process ?? entry?.hostExitProcess ?? entry?.structuredHost?.exitProcess ?? entry?.structuredHost?.process);
-    return { evidence, ended };
+    const ownsExit = !launchId || !!conversation && !!generation && !conversation.supersededBy
+      && stageLaunchGenerationMatches(receipt, { ...generation, engine: conversation.engine }, entry)
+      && entry?.claimOwner === null;
+    return { evidence, ended, ownsExit };
   };
   const exitStatusPending = (conversationId: string, current = snapshot()): boolean => {
     const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -3237,7 +3240,10 @@ export function defaultPipelinePorts(
       return host.present && host.observedIdentity !== null && host.observedIdentity === host.expected?.startIdentity
         ? host.launchedAt : null;
     },
-    conversationHostExited: (conversationId, launchId) => Boolean(hostEndEvidence(conversationId, launchId)?.evidence?.exit),
+    conversationHostExited: (conversationId, launchId) => {
+      const end = hostEndEvidence(conversationId, launchId);
+      return Boolean(end?.ownsExit && end.evidence?.exit);
+    },
     pausedStageHostExit: (attempt) => {
       const { launchId, conversationId } = attempt;
       if (!launchId || !conversationId?.startsWith("conversation_") || attempt.paneId) return null;
@@ -4570,6 +4576,11 @@ function providerAccountRecovered(pipeline: Pipeline, attempt: PipelineStageAtte
         && ports.claudeAccountRecovered?.(accountId, limitedAt, attempt.effectiveRole.model) === true);
 }
 
+function sameNativeTranscript(pathname: string, evidence: StageTurnEvidence): boolean {
+  try { return evidence.snapshot?.path === fs.realpathSync(pathname); }
+  catch { return false; }
+}
+
 function reportBelongsToTurn(attempt: PipelineStageAttempt, durable: StageTurnEvidence | null | undefined): boolean {
   const report = attempt.report;
   if (!report) return false;
@@ -4711,6 +4722,8 @@ async function settleOnRecordedReport(
   ports: PipelinePorts, persist: () => void | Promise<void>, evidence?: StageTurnEvidence | null,
 ): Promise<boolean> {
   if (!attempt.report || attempt.verdict || attempt.legacyReview) return false;
+  // A held report must also fence the later transcript-verdict fallback.
+  if (stageHasPendingHelper(pipeline, stage.id)) return true;
   const receipt = attempt.launchId ? ports.spawnReceipt(attempt.launchId) : null;
   const pathname = attempt.agentPath ?? (attempt.conversationId ? ports.pathForConversation(attempt.conversationId) : null)
     ?? receipt?.transcript ?? receipt?.stagedTranscript ?? null;
@@ -4728,17 +4741,38 @@ async function settleOnRecordedReport(
     // A session projection can outlive its process. Recheck a launch exit
     // after probing for a successor, including one adopted during restart.
     if (attempt.paneId || !attempt.conversationId) return false;
-    const exited = attempt.launchId && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId);
+    const ownsExit = () => {
+      if (!attempt.launchId || !attempt.conversationId) return false;
+      const owner = ports.spawnReceipt(attempt.launchId);
+      return (!owner || owner.launchId === attempt.launchId && owner.conversationId === attempt.conversationId
+        && owner.generationMatches !== false && owner.currentGeneration !== false && owner.writerClaimReleased !== false
+        && (!owner.transcript || owner.transcript === pathname)
+        && (!owner.sessionId || !attempt.sessionId || owner.sessionId === attempt.sessionId))
+        && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId);
+    };
+    const exited = ownsExit();
     const host = await ports.conversationHostProcess?.(attempt.conversationId, { requireProcessEvidence: true });
     if (host?.state === "alive") return false;
-    if (host?.state !== "gone" && (!exited || stageRestartSurvivor(attempt, ports)
-      || !ports.conversationHostExited?.(attempt.conversationId, attempt.launchId))) return false;
+    if (host?.state !== "gone" && (!exited || stageRestartSurvivor(attempt, ports) || !ownsExit())) return false;
   }
   if (durable?.backgroundTasks?.length) {
     // A command can outlive the host that owned its notification.
     const work = await stageBackgroundWork(attempt, durable.backgroundTasks, ports);
     if (work.running.length || active !== false && work.live.length) return false;
   }
+  if (!durable?.backgroundTasks && attempt.backgroundWait?.tasks.length) {
+    // An unavailable ledger cannot retire a recorded command. Even after
+    // host death it can still be writing to the stage checkout.
+    if (!attempt.conversationId || !await stageHostProvenGone(attempt, ports)) return true;
+    const ids = attempt.backgroundWait.tasks.filter(task => task.kind === "command").map(task => task.id);
+    if (ids.length) {
+      const running = ports.conversationBackgroundCommands?.(attempt.conversationId, ids);
+      if (!running || ids.some(id => running.has(id))) return true;
+    }
+  }
+  const generation = attempt.conversationId && ports.conversationGeneration?.(attempt.conversationId);
+  if (generation && (generation.sessionId !== attempt.sessionId || generation.agentPath !== pathname
+    || generation.engine !== attempt.effectiveRole.engine)) return true;
   // A new turn raced a lookup. Keep the fenced fallback off the old snapshot.
   if (durable?.snapshot && stageTurnEvidenceCurrent(durable) !== true) return true;
   const parsed = reportedStageVerdict(attempt, null, durable?.terminalProviderMessage ? "" : durable?.message?.text ?? "", durable?.backgroundReportedAt, durable?.reportProse, durable);
@@ -22445,7 +22479,11 @@ async function applyPipelinePatch(
         if (remoteActionFence(pipeline) !== completedRetryFence || ownerError
           || residentWriter && (ports.pathForConversation(attempt!.conversationId!) !== attempt!.agentPath
             || ports.conversationIdForPath(attempt!.agentPath!) !== attempt!.conversationId)
-          || !ports.sourcePathAllowed(attempt!.agentPath!) || pipelineSurvivorRefusal(pipeline)
+          // The native Antigravity reader verifies the real events file
+          // under a session root. Recheck that binding at every stop fence.
+          || (attempt!.effectiveRole.engine === "antigravity"
+            ? completedEvidence && !sameNativeTranscript(attempt!.agentPath!, completedEvidence)
+            : !ports.sourcePathAllowed(attempt!.agentPath!)) || pipelineSurvivorRefusal(pipeline)
           || ports.conversationDeliveryOutstanding?.(attempt!.conversationId!) !== false) {
           return { error: ownerError || "the completed attempt's retry ownership or delivery evidence changed; retry was cancelled", status: 409 };
         }

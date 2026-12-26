@@ -1,6 +1,9 @@
+import { statePath } from "@/lib/configDir";
+import { settlePipelineControllerJobs } from "./controllerJobs";
+import { tickPipelinesController } from "./controllerPass";
 import { antigravityDefaultSessionsDir } from "@/lib/accounts/antigravity";
 import {
-  defaultPipelinePorts, entry, expect, fs, harness, loadPipelines, path,
+  adoptAttempt, Database, PASS_TEXT, patchPipeline, defaultPipelinePorts, entry, expect, fs, harness, loadPipelines, path,
   recoveryReport, runningStructuredStage, savePipelines, stageTranscript, test, tickPipelines,
 } from "./engine.fixture";
 
@@ -118,4 +121,163 @@ test("Antigravity stage evidence rejects links outside its root and leaves sourc
   fs.unlinkSync(file);
   fs.symlinkSync(stageTranscript("outside", []), file);
   expect(await durableTurnEvidence("antigravity", file)).toBeNull();
+});
+
+test.each(["before", "during"])("an old launch exit cannot settle a successor rebound %s the process probe", async when => {
+  const { h, attempt } = await reported("codex");
+  const p = h.ports;
+  const file = stageTranscript("successor", [{ type: "event_msg", timestamp: p.now(),
+    payload: { type: "task_started", turn_id: "working" } }]);
+  let moved = when === "before";
+  p.spawnReceipt = launchId => ({ launchId, state: "completed", conversationId: attempt.conversationId!,
+    sessionId: attempt.sessionId, "transcript": attempt.agentPath, paneId: null, generationMatches: !moved,
+    currentGeneration: !moved, writerClaimReleased: false });
+  p.conversationGeneration = () => moved ? { sessionId: "successor", agentPath: file, engine: "codex",
+    accountId: attempt.accountId ?? null, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, serviceTier: null } : null;
+  p.pathForConversation = () => moved ? file : attempt.agentPath;
+  p.sourcePathAllowed = () => true;
+  p.durableTurnEvidence = defaultPipelinePorts().durableTurnEvidence;
+  p.conversationHostExited = () => true;
+  p.conversationHostProcess = async () => { moved = true; return { state: "unknown", pid: null }; };
+  p.stageHostResident = async () => true;
+  await tickPipelines([], p);
+  const lane = loadPipelines()[0]!;
+  expect(moved).toBe(true);
+  expect(lane.runs[0]!.attempts[0]).toMatchObject({ state: "running", completedAt: null });
+  expect(lane.cursor?.stageId).toBe("plan");
+});
+
+test("a missing transcript keeps the recorded command until a process check clears it", async () => {
+  const { h, at } = await reported("claude");
+  const p = h.ports;
+  const step = async () => {
+    await tickPipelines([], p);
+    return loadPipelines()[0]!.runs[0]!.attempts[0]!;
+  };
+  p.durableTurnEvidence = async () => ({ turn: "terminal", lastRecordAt: at + 2, message: null,
+    backgroundTasks: [{ id: "worker", kind: "command", startedAt: at + 1, expiresAt: null }] });
+  p.conversationHostProcess = async () => ({ state: "alive", pid: 42 });
+  expect((await step()).backgroundWait?.tasks[0]?.id).toBe("worker");
+  p.durableTurnEvidence = async () => null;
+  p.conversationHostProcess = async () => ({ state: "gone", pid: 42 });
+  let checked: readonly string[] = [];
+  p.conversationBackgroundCommands = (_, ids) => { checked = ids; return new Map([["worker", 77]]); };
+  expect((await step()).completedAt).toBeNull();
+  expect(checked).toEqual(["worker"]);
+  delete p.conversationBackgroundCommands;
+  expect((await step()).backgroundWait?.tasks[0]?.id).toBe("worker");
+  p.conversationBackgroundCommands = () => new Map();
+  expect(await step()).toMatchObject({ state: "passed" });
+});
+
+async function withHelper(completed: boolean, outsideWindow = false) {
+  const { h, at } = await reported("antigravity");
+  const lane = loadPipelines()[0]!, parent = lane.runs[0]!.attempts[0]!, p = h.ports;
+  if (completed) {
+    Object.assign(lane, { state: "completed", cursor: null, taskIds: ["task"] });
+    Object.assign(parent, { state: "passed", verdict: { status: "pass" }, completedAt: p.now() });
+  }
+  const addFinished = (index: number) => {
+    const helper = adoptAttempt(lane, "plan", { sourceConversationId: parent.conversationId!, launchId: null,
+      conversationId: "conversation_finished_" + index, agentPath: "/codex/finished-" + index + ".jsonl",
+      sessionId: "finished-" + index, paneId: null, startedAt: p.now() })!;
+    Object.assign(helper, { state: "passed", verdict: { status: "pass" }, completedAt: p.now() });
+  };
+  if (outsideWindow) for (let i = 0; i < 15; i++) addFinished(i);
+  const child = adoptAttempt(lane, "plan", { sourceConversationId: parent.conversationId!, launchId: "late-helper",
+    conversationId: "conversation_helper", agentPath: "/codex/helper.jsonl", sessionId: "helper",
+    paneId: null, startedAt: p.now() })!;
+  if (outsideWindow) addFinished(15);
+  savePipelines([lane]);
+  let now = at + 10_000, done = false;
+  p.now = () => new Date(now).toISOString();
+  p.stageHostResident = async () => !completed && !done;
+  p.conversationAgentActive = async id => !completed && !done && id === child.conversationId;
+  p.conversationHostProcess = async () => ({ state: completed || done ? "gone" : "alive", pid: 42 });
+  p.durableTurnEvidence = async (_, file) => file === child.agentPath && !done
+    ? completed ? null : { turn: "busy", message: null }
+    : { turn: "terminal", message: { ts: now, text: PASS_TEXT } };
+  const pass = async () => {
+    now += 31_000;
+    await tickPipelinesController([], p);
+    await settlePipelineControllerJobs();
+    return loadPipelines()[0]!;
+  };
+  return { pass, finish: () => { done = true; } };
+}
+
+test("a reported stage waits for an adopted helper and advances once after its terminal result", async () => {
+  const { pass, finish } = await withHelper(false);
+  const waiting = await pass();
+  expect(waiting.runs[0]!.attempts.map(item => item.state)).toEqual(["running", "running"]);
+  expect(waiting.runs[0]!.attempts[0]!.completedAt).toBeNull();
+  expect(waiting.cursor?.stageId).toBe("plan");
+  finish();
+  const settled = await pass();
+  expect(settled.runs[0]!.attempts.map(item => item.state)).toEqual(["passed", "passed"]);
+  expect(settled.cursor?.stageId).toBe("build");
+});
+
+test("a helper beyond the 16 selected attempts fences its parent until the next window", async () => {
+  const { pass, finish } = await withHelper(false, true);
+  const first = await pass();
+  expect(first.runs[0]!.attempts[0]!.completedAt).toBeNull();
+  expect(first.runs[0]!.attempts[16]!.state).toBe("running");
+  finish();
+  expect((await pass()).cursor?.stageId).toBe("build");
+});
+
+test("retiring Git and reaping hosts leave a late historical result queued until consumed", async () => {
+  const { pass, finish } = await withHelper(true);
+  const db = new Database(statePath("state.sqlite"));
+  const queued = () => db.query("SELECT row_key FROM pipeline_tick_work").all();
+  try {
+    for (let i = 0; i < 4; i++) await pass();
+    expect(loadPipelines()[0]!.terminalReap?.settledAt).toBeTruthy();
+    expect(queued()).toHaveLength(1);
+    finish();
+    expect((await pass()).runs[0]!.attempts.at(-1)?.state).toBe("passed");
+    expect(queued()).toHaveLength(0);
+  } finally { db.close(); }
+});
+
+test.each(["idle", "open", "outside"])("retry validates an %s Antigravity writer before stopping it", async scenario => {
+  const { h, at } = await reported("antigravity");
+  const p = h.ports, native = defaultPipelinePorts();
+  const lane = loadPipelines()[0]!, a = lane.runs[0]!.attempts[0]!;
+  const file = path.join(antigravityDefaultSessionsDir(), "retry-" + scenario, "events.jsonl");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const line = (type: string, offset: number) => JSON.stringify({ type, timestamp: new Date(at + offset).toISOString(),
+    data: { stopReason: "end_turn" } }) + "\n";
+  fs.writeFileSync(file, line("assistant.turn_end", 1));
+  a.agentPath = file;
+  a.report!.verdict = { status: "fail", findings: ["P1 — failed build"] };
+  p.sourcePathAllowed = native.sourcePathAllowed;
+  p.durableTurnEvidence = native.durableTurnEvidence;
+  p.pathForConversation = id => id === a.conversationId ? file : null;
+  p.conversationIdForPath = name => name === file ? a.conversationId : null;
+  p.conversationHostProcess = async () => ({ state: "alive", pid: 42 });
+  p.conversationDeliveryOutstanding = () => false;
+  savePipelines([lane]);
+  await tickPipelines([], p);
+  expect(loadPipelines()[0]!.runs[0]!.attempts[0]!.state).toBe("failed");
+  h.setConversationActive(null);
+  if (scenario === "open") fs.appendFileSync(file, line("assistant.turn_start", 2));
+  if (scenario === "outside") {
+    const outside = path.join(process.env.TMPDIR!, "events.jsonl");
+    fs.renameSync(file, outside);
+    fs.symlinkSync(outside, file);
+  }
+  let stops = 0;
+  p.stopSettledStageWriter = async () => {
+    stops++;
+    p.conversationHostProcess = async () => ({ state: "gone", pid: 42 });
+    return { outcome: "stopped" };
+  };
+  p.spawnReceipt = launchId => ({ state: "completed", launchId, conversationId: a.conversationId!,
+    "transcript": file, sessionId: a.sessionId, paneId: null });
+  const result = await patchPipeline(lane.id, { action: "retry-stage" }, p);
+  expect(stops).toBe(scenario === "idle" ? 1 : 0);
+  if (scenario === "idle") expect(result.pipeline?.state).toBe("running");
+  else expect(result.status).toBe(409);
 });

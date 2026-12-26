@@ -19,7 +19,7 @@ test("a fresh controller database indexes terminal stage Git bindings on first s
     installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
     const candidates = () => db.query("SELECT row_key FROM pipeline_controller_work WHERE kind='stage-git-retirement'").all();
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
-    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 3 });
+    expect(db.query("SELECT version FROM pipeline_controller_work_meta").get()).toEqual({ version: 4 });
     installPipelineControllerIndex(db, process.env.LLV_STATE_DIR!);
     expect(candidates()).toEqual([{ row_key: "pipeline-fixture" }]);
 

@@ -32,7 +32,7 @@ import { rememberRecordBytes } from "./registryRecords";
 import { DEFERRED_TEXT_ACCESSOR_BYTES, deferLongText } from "./deferredText";
 import { cacheCounter } from "../cacheTelemetry";
 import { readAttribution } from "../readAttribution";
-import { forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
+import { backfillControllerBatch, forgeSelectionPage, forgeSuccessors, type ForgeSelection, pipelineObservationIndexes, installPipelineControllerSchedule, pipelineControllerScheduleIndexes, pipelineHandoffWaitIndex, selectPipelineHandoffWaits, selectPipelineTickWork, type PipelineTickWork } from "./pipelineControllerSchedule";
 import { pipelineControllerIndexCurrent, installPipelineControllerIndex, installProvisioningSlotIndex, installProvisioningWaitIndex, type PipelineControllerSelection } from "./pipelineControllerIndex";
 import { installPipelineControllerReferences, pipelineControllerReferenceIndexesCurrent, pipelineControllerReferencesCurrent, pipelineControllerReferencesReady, type PipelineAttemptReference } from "./pipelineControllerReferences";
 import { installPipelineEvidenceIndex, installPipelineTaskMembership, pipelineEvidenceIndexReady, pipelineEvidenceSchemaReady, pipelineTaskMembershipReady } from "./pipelineEvidenceIndex";
@@ -1071,14 +1071,19 @@ function openRawDatabase(filename: string): Database {
         if (!importColumns.some((column) => column.name === "reconciled_sha256")) {
           db.exec("ALTER TABLE state_imports ADD COLUMN reconciled_sha256 TEXT");
         }
-        installPipelineControllerIndex(db, path.dirname(filename));
+        // The v2 and v3 candidate sets cover ordinary controller selection.
+        // Retain them and their clocks until each key has been reclassified.
+        const deferred = controllerUpgrade && names.has("pipeline_controller_work_meta")
+          && names.has("pipeline_tick_delete") && names.has("pipeline_controller_work_order")
+          && !!db.query("SELECT 1 FROM pipeline_controller_work_meta WHERE version IN (2,3)").get();
+        installPipelineControllerIndex(db, path.dirname(filename), deferred);
         const provisioningUpgrade = installProvisioningWaitIndex(db, path.dirname(filename));
         installProvisioningSlotIndex(db, path.dirname(filename));
         // Only a policy upgrade resets the scheduler. Missing indexes repair
         // in place without changing existing queue clocks or cursors, and new
         // obligations change which lanes are queued without touching clocks.
         const resetSchedule = provisioningUpgrade || !pipelineControllerReferencesCurrent(db);
-        installPipelineControllerSchedule(db, path.dirname(filename), controllerUpgrade || resetSchedule, !resetSchedule);
+        installPipelineControllerSchedule(db, path.dirname(filename), controllerUpgrade || resetSchedule, !resetSchedule, deferred);
         installPipelineControllerReferences(db, path.dirname(filename));
         installPipelineEvidenceIndex(db, path.dirname(filename));
         installPipelineTaskMembership(db, names);
@@ -2387,6 +2392,26 @@ export function sharedStateReadonlyDatabase(filename: string): Database {
   return db;
 }
 
+/** One resumable upgrade slice. A rollback may have replaced the triggers
+ * and version between slices. Never publish against another release's schema. */
+export async function advancePipelineControllerUpgrade(filename: string): Promise<boolean> {
+  const operation = "pipelines.controller-backfill";
+  const pending = await waitForStateLock(operation, () => stateLockAttempt(operation, () => {
+    const db = sharedStateReadonlyDatabase(filename);
+    return db.query("SELECT 1 FROM sqlite_master WHERE name='pipeline_controller_backfill'").get()
+      && db.query("SELECT 1 FROM pipeline_controller_backfill WHERE id=1").get();
+  }));
+  if (!pending) return false;
+  return stateTransactionAsync(filename, operation, db => {
+    assertStateStartupMutation(path.dirname(filename), operation);
+    assertSqliteInitializationAuthority(filename);
+    if (!pipelineControllerIndexCurrent(db)) return false;
+    const more = backfillControllerBatch(db);
+    assertSqliteInitializationAuthority(filename);
+    return more;
+  });
+}
+
 /** The runtime host can wake a report without loading or initializing the
  * pipeline registry. A session outside a reported lane takes no writer lock. */
 export async function wakePipelineReport(filename: string, conversation: string): Promise<void> {
@@ -2821,11 +2846,12 @@ export class SqliteStateCollection<T> {
     // A priority pick was taken outside the walks; their positions stand.
     if (work.priority === "report") {
       // Rotate before lane I/O, even on timeout. A newer signal wins over
-      // an older selection, and a missed signal costs one short poll.
+      // an older selection. Known background waits use a slower backstop.
+      // A turn end or cleared ledger immediately restores priority.
       await stateTransactionAsync(this.filename, "pipelines.controller-schedule", db => {
-        db.query(`UPDATE pipeline_report_wait SET due_at=? WHERE row_key=? AND due_at=?
+        db.query(`UPDATE pipeline_report_wait SET due_at=? + CASE WHEN blocked=1 THEN 25000 ELSE 2000 END WHERE row_key=? AND due_at=?
           AND EXISTS (SELECT 1 FROM pipeline_tick_work WHERE row_key=? AND generation=?)`)
-          .run(now + 2_000, work.row_key, work.reportDue!, work.row_key, work.generation);
+          .run(now, work.row_key, work.reportDue!, work.row_key, work.generation);
       });
     }
     if (work.priority) return;

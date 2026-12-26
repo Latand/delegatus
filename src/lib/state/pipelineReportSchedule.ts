@@ -13,21 +13,9 @@ export function reportScheduleReady(objects: ReadonlySet<string>) {
   return reportObjects.every(name => objects.has(name)) && reportIndexes.ready(objects);
 }
 
-export function installReportSchedule(db: Database, directory: string, objects: ReadonlySet<string>) {
-  // A missing index is repaired in place and keeps the recorded deadlines.
-  if (reportObjects.every(name => objects.has(name))) return reportIndexes.install(db, directory);
-  // A partial installation is rebuildable from the lane records.
-  db.exec(`DROP TRIGGER IF EXISTS pipeline_report_insert;
-    DROP TRIGGER IF EXISTS pipeline_report_update;
-    DROP TRIGGER IF EXISTS pipeline_report_delete;
-    DROP TABLE IF EXISTS pipeline_report_wait;
-    CREATE TABLE pipeline_report_wait (
-      row_key TEXT PRIMARY KEY, conversation TEXT NOT NULL, report_seq INTEGER NOT NULL,
-      due_at INTEGER NOT NULL DEFAULT 0
-    )`);
-  reportIndexes.install(db, directory);
-  const source = (key?: string) => `INSERT INTO pipeline_report_wait(row_key,conversation,report_seq)
-    SELECT p.row_key, json_extract(a.value,'$.conversationId'), json_extract(a.value,'$.report.seq')
+export const reportSource = (key?: string) => `INSERT INTO pipeline_report_wait(row_key,conversation,report_seq,blocked)
+    SELECT p.row_key, json_extract(a.value,'$.conversationId'), json_extract(a.value,'$.report.seq'),
+      COALESCE(json_array_length(a.value,'$.backgroundWait.tasks')>0,0)
     FROM state_rows p, json_each(p.value_json,'$.runs') r,
       json_each(CASE WHEN r.type='object' THEN r.value ELSE '{}' END,'$.attempts') a
     WHERE p.collection='pipelines' ${key ? "AND p.row_key=" + key : ""}
@@ -40,19 +28,35 @@ export function installReportSchedule(db: Database, directory: string, objects: 
       AND a.key=(SELECT MAX(t.key) FROM json_each(r.value,'$.attempts') t
         WHERE t.type='object' AND json_extract(t.value,'$.historical') IS NOT 1)
     ON CONFLICT(row_key) DO UPDATE SET
-      due_at=CASE WHEN conversation=excluded.conversation AND report_seq=excluded.report_seq THEN due_at ELSE 0 END,
+      due_at=CASE WHEN conversation=excluded.conversation AND report_seq=excluded.report_seq
+        AND (blocked=excluded.blocked OR due_at=-1) THEN due_at ELSE 0 END,
+      blocked=excluded.blocked,
       conversation=excluded.conversation, report_seq=excluded.report_seq`;
+
+export function installReportSchedule(db: Database, directory: string, objects: ReadonlySet<string>, deferred = false) {
+  // A missing index is repaired in place and keeps the recorded deadlines.
+  if (!deferred && reportObjects.every(name => objects.has(name))) return reportIndexes.install(db, directory);
+  // A partial installation is rebuildable from the lane records.
+  db.exec(`DROP TRIGGER IF EXISTS pipeline_report_insert;
+    DROP TRIGGER IF EXISTS pipeline_report_update;
+    DROP TRIGGER IF EXISTS pipeline_report_delete;
+    DROP TABLE IF EXISTS pipeline_report_wait;
+    CREATE TABLE pipeline_report_wait (
+      row_key TEXT PRIMARY KEY, conversation TEXT NOT NULL, report_seq INTEGER NOT NULL,
+      due_at INTEGER NOT NULL DEFAULT 0, blocked INTEGER NOT NULL DEFAULT 0
+    )`);
+  reportIndexes.install(db, directory);
   // changes() here belongs to the preceding insert inside this trigger.
   // An unrelated lane write preserves the outstanding wake and its deadline.
   db.exec(`CREATE TRIGGER pipeline_report_insert AFTER INSERT ON state_rows WHEN NEW.collection='pipelines'
-      BEGIN ${source("NEW.row_key")}; END;
+      BEGIN ${reportSource("NEW.row_key")}; END;
     CREATE TRIGGER pipeline_report_update AFTER UPDATE ON state_rows WHEN OLD.collection='pipelines' OR NEW.collection='pipelines'
       BEGIN
-        ${source("NEW.row_key")};
+        ${reportSource("NEW.row_key")};
         DELETE FROM pipeline_report_wait WHERE row_key=OLD.row_key AND OLD.collection='pipelines'
           AND (OLD.row_key!=NEW.row_key OR NEW.collection!='pipelines' OR changes()=0);
       END;
     CREATE TRIGGER pipeline_report_delete AFTER DELETE ON state_rows WHEN OLD.collection='pipelines'
       BEGIN DELETE FROM pipeline_report_wait WHERE row_key=OLD.row_key; END;
-    ${source()}`);
+    ${deferred ? "" : reportSource()}`);
 }
