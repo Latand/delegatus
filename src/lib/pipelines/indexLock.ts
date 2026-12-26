@@ -99,7 +99,7 @@ async function indexLockHolder(gitDir: string, worktree: string, pin: number, de
   const timeout = Math.ceil(deadline - performance.now());
   if (!pids.includes(String(process.pid)) || timeout <= 0 || signal?.aborted) throw new Error("holder scan interrupted");
   const child = spawn(process.execPath, ["-e", HOLDER_PROBE], {
-    cwd: "/", env: {}, stdio: ["pipe", "pipe", "ignore", pin], signal, timeout, killSignal: "SIGKILL",
+    cwd: "/", env: { NODE_ENV: "production" }, stdio: ["pipe", "pipe", "ignore", pin], signal, timeout, killSignal: "SIGKILL",
   });
   return new Promise((resolve, reject) => {
     let output = "";
