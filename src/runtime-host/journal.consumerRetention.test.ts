@@ -229,3 +229,140 @@ test("a refused event retirement rolls checkpoint deletion back with the anchor"
     fs.rmSync(directory, { recursive: true, force: true });
   }
 });
+
+function publish(journal: RuntimeJournal, count: number) {
+  for (let id = 0; id < count; id++) {
+    journal.append({ scope: "system:fixture", kind: "fixture.history", payload: { id } });
+  }
+}
+
+test("a full journal retires one batch per 512 events without scanning on ordinary appends", () => {
+  const journal = new RuntimeJournal(":memory:", { now: () => 100 });
+  try {
+    publish(journal, 20_000);
+    const batches = [];
+    for (let round = 1; round <= 3; round++) {
+      const query = spyOn(Database.prototype, "query");
+      try {
+        publish(journal, 511);
+        const ordinary = query.mock.calls.length;
+        const scans = query.mock.calls.filter(([sql]) => /COUNT\(\*\).*FROM events|FROM consumer_cursors|DELETE FROM events|OFFSET/i.test(sql)).length;
+        publish(journal, 1);
+        const retirements = query.mock.calls.filter(([sql]) => /DELETE FROM events/i.test(sql)).length;
+        console.log({ round, ordinary, scans, retirements, queries: query.mock.calls.length });
+        batches.push({ scans, retirements });
+      } finally { query.mockRestore(); }
+      expect(journal.replay(0).floorSeq).toBe(round * 512);
+    }
+    expect(batches).toEqual(Array(3).fill({ scans: 0, retirements: 1 }));
+    journal.compact(7);
+    expect(journal.replay(20_000 + 1536 - 7).events).toHaveLength(7);
+    expect(journal.replay(0).floorSeq).toBe(20_000 + 1536 - 7);
+  } finally { journal.close(); }
+}, 60_000);
+
+test("automatic retirement respects a lagging reader and a reader inside the batch", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "journal-readers-"));
+  const file = path.join(directory, "events.sqlite");
+  const journal = new RuntimeJournal(file, { maxEvents: 64, now: () => 100 });
+  const reader = new RuntimeJournal(file, { maxEvents: 64, now: () => 100 });
+  const db = (journal as unknown as { db: Database }).db;
+  const exec = db.exec.bind(db);
+  try {
+    journal.registerConsumer("fast");
+    journal.registerConsumer("slow");
+    publish(journal, 87);
+    const pending = reader.unconsumedEvents("fast");
+    expect(pending).toHaveLength(87);
+    for (const event of pending.slice(0, 12)) reader.markConsumerCompleted(event.eventId, "fast");
+    for (const event of pending.slice(0, 3)) reader.markConsumerCompleted(event.eventId, "slow");
+    let during: number[] = [];
+    const intercept = spyOn(db, "exec").mockImplementation((sql) => {
+      if (/UPDATE outbox/.test(sql)) during = reader.unconsumedEvents("fast").map(event => event.seq);
+      return exec(sql);
+    });
+    try { publish(journal, 1); } finally { intercept.mockRestore(); }
+    expect(during).toEqual(Array.from({ length: 76 }, (_, i) => i + 13));
+    expect(reader.replay(0).floorSeq).toBe(3);
+    expect(reader.unconsumedEvents("slow").map(event => event.seq)).toEqual(Array.from({ length: 85 }, (_, i) => i + 4));
+    for (const event of pending.slice(3)) reader.markConsumerCompleted(event.eventId, "slow");
+    publish(journal, 8);
+    expect(reader.replay(0).floorSeq).toBe(12);
+    expect(reader.unconsumedEvents("fast")[0]?.seq).toBe(13);
+    for (const event of pending.slice(12)) reader.markConsumerCompleted(event.eventId, "fast");
+    publish(journal, 8);
+    expect(reader.replay(0).floorSeq).toBe(40);
+  } finally { reader.close(); journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("automatic compaction rolls back, logs and retries after a bounded number of publications", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "journal-retry-"));
+  const file = path.join(directory, "events.sqlite");
+  const journal = new RuntimeJournal(file, { maxEvents: 64, now: () => 100 });
+  const peer = new Database(file);
+  const errors = spyOn(console, "error").mockImplementation(() => {});
+  try {
+    peer.exec("CREATE TRIGGER refuse_anchor BEFORE UPDATE ON journal_meta WHEN NEW.key = 'anchor_seq' BEGIN SELECT RAISE(ABORT, 'anchor refused'); END");
+    publish(journal, 80);
+    expect(errors.mock.calls.filter(([message]) => String(message).includes("anchor refused"))).toHaveLength(2);
+    expect(journal.replay(0).events).toHaveLength(80);
+    peer.exec("DROP TRIGGER refuse_anchor");
+    const compact = journal.compact.bind(journal);
+    const busy = spyOn(journal, "compact").mockImplementationOnce(() => {
+      peer.exec("BEGIN IMMEDIATE");
+      try { compact(); } finally { peer.exec("ROLLBACK"); }
+    });
+    try { publish(journal, 8); } finally { busy.mockRestore(); }
+    expect(errors.mock.calls.some(([message]) => /busy|locked/i.test(String(message)))).toBe(true);
+    expect(journal.replay(0).events).toHaveLength(88);
+    publish(journal, 8);
+    expect(journal.replay(0).floorSeq).toBe(32);
+    expect(journal.replay(32).events).toHaveLength(64);
+  } finally { errors.mockRestore(); peer.close(); journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a process killed after deleting the prefix recovers the committed tail on open", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "journal-crash-"));
+  const file = path.join(directory, "events.sqlite");
+  try {
+    const child = Bun.spawn([process.execPath, "-e", `
+      import { RuntimeJournal } from "./src/runtime-host/journal.ts";
+      const journal = new RuntimeJournal(process.env.TEST_JOURNAL, { maxEvents: 64, now: () => 100 });
+      const exec = journal.db.exec.bind(journal.db);
+      journal.db.exec = (sql) => {
+        if (/UPDATE outbox/.test(sql)) process.kill(process.pid, "SIGKILL");
+        return exec(sql);
+      };
+      for (let id = 0; id < 72; id++) journal.append({ scope: "system:fixture", kind: "fixture.history", payload: { id } });
+    `], { env: { ...process.env, TEST_JOURNAL: file }, stdout: "ignore", stderr: "inherit" });
+    await child.exited;
+    expect(child.signalCode).toBe("SIGKILL");
+    const db = new Database(file, { readonly: true });
+    try { expect(db.query("SELECT seq FROM events ORDER BY seq").all()).toHaveLength(72); } finally { db.close(); }
+    const reopened = await RuntimeJournal.open(file, { maxEvents: 64 });
+    try {
+      expect(reopened.isWritable()).toBe(true);
+      expect(reopened.replay(0).floorSeq).toBe(8);
+      expect(reopened.replay(8).events.map(event => event.seq)).toEqual(Array.from({ length: 64 }, (_, i) => i + 9));
+    } finally { reopened.close(); }
+  } finally { fs.rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("opening inside the slack keeps the original deadline and protects a pre-cursor upgrade", () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "journal-deadline-"));
+  const file = path.join(directory, "events.sqlite");
+  let journal = new RuntimeJournal(file, { maxEvents: 64, now: () => 100 });
+  try {
+    publish(journal, 71);
+    journal.close();
+    journal = new RuntimeJournal(file, { maxEvents: 64, now: () => 100 });
+    publish(journal, 1);
+    expect(journal.replay(0).floorSeq).toBe(8);
+    journal.close();
+    const legacy = new Database(file);
+    try { legacy.exec("DROP TABLE consumer_cursors"); } finally { legacy.close(); }
+    journal = new RuntimeJournal(file, { maxEvents: 8, now: () => 100 });
+    journal.claimHostEpoch();
+    expect(journal.unconsumedEvents("orchestration")).toHaveLength(64);
+  } finally { journal.close(); fs.rmSync(directory, { recursive: true, force: true }); }
+});

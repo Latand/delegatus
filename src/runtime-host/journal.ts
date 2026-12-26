@@ -561,6 +561,10 @@ export interface RuntimeJournalOptions {
   structuredHosts?: boolean;
 }
 
+// At the default cap ordinary appends may retain 511 extra events. Small
+// custom windows get proportionately less slack, down to exact retirement.
+const MAX_COMPACTION_BATCH = 512;
+
 /** How long an open or a write waits for another connection's lock. */
 export const RUNTIME_JOURNAL_BUSY_TIMEOUT_MS = 5000;
 
@@ -613,6 +617,7 @@ export class RuntimeJournal {
   private readonly sessionHostMetadata: SessionHostMetadata;
   private readonly liveTurnCompaction: IdleLiveTurnCompaction;
   private readonly maxEvents: number;
+  private nextCompactionSeq = 0;
   private readonly now: () => number;
   private readonly structuredHosts: boolean;
   private readonly secretKey: Buffer;
@@ -757,9 +762,6 @@ export class RuntimeJournal {
           winner TEXT NOT NULL CHECK(winner IN ('discard', 'retry')),
           claimed_at INTEGER NOT NULL
         )`,
-        `CREATE TABLE IF NOT EXISTS consumer_cursors (
-          consumer TEXT PRIMARY KEY, completed_seq INTEGER NOT NULL
-        )`,
         `CREATE TABLE IF NOT EXISTS consumer_checkpoints (
           event_id TEXT NOT NULL, consumer TEXT NOT NULL, completed_at INTEGER NOT NULL,
           PRIMARY KEY(event_id, consumer)
@@ -777,6 +779,17 @@ export class RuntimeJournal {
           requested_revision TEXT NOT NULL, request_hash TEXT NOT NULL
         )`,
       ]) this.db.exec(statement);
+      // A pre-cursor journal still owes orchestration its retained events.
+      // Establish that hold atomically with the table, before startup can
+      // retire anything (even if the first upgrade dies before epoch claim).
+      if (!this.db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='consumer_cursors'").get()) {
+        this.db.transaction(() => {
+          this.db.exec(`CREATE TABLE IF NOT EXISTS consumer_cursors (
+            consumer TEXT PRIMARY KEY, completed_seq INTEGER NOT NULL
+          )`);
+          if (this.db.query("SELECT 1 FROM events LIMIT 1").get()) this.registerConsumer("orchestration");
+        }).immediate();
+      }
       installDeploymentListIndex(this.db);
       this.db.exec(`INSERT OR IGNORE INTO viewer_deployment_requests(idempotency_key, deployment_id, requested_revision, request_hash)
         SELECT idempotency_key, deployment_id, json_extract(status_json, '$.requestedRevision'), request_hash FROM viewer_deployments`);
@@ -823,6 +836,7 @@ export class RuntimeJournal {
     if (!this.fault) {
       sessionArtifactIndexes.install(this.db, dirname(this.db.filename));
       if (this.structuredHosts) this.installStartupEffectRevision();
+      this.compactIfNeeded();
       this.sessionHostMetadata.start();
       this.liveTurnCompaction.start();
     }
@@ -980,7 +994,6 @@ export class RuntimeJournal {
       }
       const event = this.appendInTransaction(input);
       this.db.exec("COMMIT");
-      this.compactIfNeeded();
       if (event.seq > previousPublished) this.notifyWaiters();
       return event;
     } catch (error) {
@@ -1116,7 +1129,6 @@ export class RuntimeJournal {
       this.db.query("INSERT INTO operations(operation_id, conversation_id, idempotency_key, request_hash, request_json, receipt_json, event_seq) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(operationId, command.conversationId, command.idempotencyKey, requestHash, durableRequest, stableJson(committedReceipt), event.seq);
       this.db.exec("COMMIT");
-      this.compactIfNeeded();
       this.notifyWaiters();
       return { operationId, receipt: committedReceipt, replayed: false };
     } catch (error) {
@@ -1179,7 +1191,6 @@ export class RuntimeJournal {
       }
       this.db.exec("COMMIT");
       if (!replayed) {
-        this.compactIfNeeded();
         this.notifyWaiters();
       }
       return { operation: "compacted", entry, replayed };
@@ -1608,7 +1619,6 @@ export class RuntimeJournal {
         this.retainStopBoundary(command, committed, killBoundary.event_seq);
       }
       this.db.exec("COMMIT");
-      this.compactIfNeeded();
       this.notifyWaiters();
       return { operationId, receipt: committed, replayed: false };
     } catch (error) {
@@ -1827,7 +1837,6 @@ export class RuntimeJournal {
         event.seq,
       );
       this.db.exec("COMMIT");
-      this.compactIfNeeded();
       this.notifyWaiters();
       return { operationId, receipt: committed, replayed: false };
     } catch (error) {
@@ -2782,25 +2791,19 @@ export class RuntimeJournal {
 
   compact(maxEvents = this.maxEvents, unprojectedReceiptLimit = RUNTIME_UNPROJECTED_RECEIPT_RETENTION_LIMIT): void {
     this.assertHealthy();
-    // A deferred consumer can hold a long tail across many appends. Until it
-    // moves past the anchor, no retained event is eligible for compaction.
-    // Avoid counting and walking that history on every publication. The cursor
-    // is checked again inside the transaction before any rows are removed.
-    const held = this.db.query<{ seq: number | null }, []>("SELECT MIN(completed_seq) AS seq FROM consumer_cursors").get()?.seq;
-    if (held !== null && held !== undefined && held <= Number(this.meta("anchor_seq"))) return;
-    const count = Number(this.db.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM events").get()?.count ?? 0);
-    if (count <= maxEvents) return;
-    const remove = count - maxEvents;
     this.db.exec("BEGIN IMMEDIATE");
     try {
-      const target = this.db.query<{ seq: number }, [number]>("SELECT seq FROM events ORDER BY seq LIMIT 1 OFFSET ?").get(remove - 1);
-      if (!target) throw new RuntimeJournalFault("journal compaction anchor is missing");
+      // verify() checks contiguous sequence numbers on open. The only
+      // mutations append a suffix or retire a prefix in the same transaction
+      // as their metadata, so this also handles concurrent writers.
+      const target = Number(this.meta("seq")) - maxEvents;
+      if (target <= Number(this.meta("anchor_seq"))) { this.db.exec("COMMIT"); return; }
       // Keep a contiguous hash-verified tail through the slowest registered
       // consumer. No retention cap may discard an outstanding replay obligation.
       const consumed = this.db.query<{ seq: number | null }, []>("SELECT MIN(completed_seq) AS seq FROM consumer_cursors").get()?.seq;
       const anchor = this.db.query<{ seq: number; hash: string }, [number]>(
         "SELECT seq, hash FROM events WHERE seq <= ? ORDER BY seq DESC LIMIT 1",
-      ).get(Math.min(target.seq, consumed ?? target.seq));
+      ).get(Math.min(target, consumed ?? target));
       if (!anchor) { this.db.exec("COMMIT"); return; }
       this.retainLegacyStopAdmissions();
       // Select the retiring prefix while its event ids still exist. The
@@ -4291,9 +4294,30 @@ export class RuntimeJournal {
     }
   }
 
-  private compactIfNeeded(): void { this.compact(this.maxEvents); }
+  private compactIfNeeded(): void {
+    // All publication paths arrive here after COMMIT, including transactions
+    // that append several events. Reconstruct the schedule on verified open.
+    try {
+      const seq = Number(this.meta("seq"));
+      if (seq < this.nextCompactionSeq) return;
+      const batch = Math.max(1, Math.min(MAX_COMPACTION_BATCH, Math.floor(this.maxEvents / 8)));
+      const due = Number(this.meta("anchor_seq")) + this.maxEvents + batch;
+      this.nextCompactionSeq = seq < due ? due : seq + batch;
+      if (seq < due) return;
+
+      // A held prefix, failed delete or busy peer gets another attempt
+      // within one batch. Never block a committed publication on a writer.
+      const timeout = this.db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get()!.timeout;
+      this.db.exec("PRAGMA busy_timeout = 0");
+      try { this.compact(); }
+      finally { this.db.exec(`PRAGMA busy_timeout = ${timeout}`); }
+    } catch (error) {
+      console.error(`[runtime journal] automatic compaction failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   private notifyWaiters(): void {
+    this.compactIfNeeded();
     for (const waiter of [...this.waiters]) waiter();
   }
 
