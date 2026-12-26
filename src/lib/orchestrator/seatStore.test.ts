@@ -175,6 +175,28 @@ test("a write in one process is read by another through its own connection, and 
   expect(orchestratorRevocations()).toEqual([expect.objectContaining({ conversationId: "conversation_parent", successorConversationId: "conversation_child" })]);
 });
 
+test("rotation invalidates the previous seat even when a reused WAL has the same size and timestamp", () => {
+  const project = "legatus:local";
+  designate(project, "before", "conversation_before");
+  const file = path.join(sandbox, "state.sqlite");
+  const metadata = new Map([file, file + "-wal"].map(name => [name, fs.statSync(name, { bigint: true, throwIfNoEntry: false })]));
+  expect(orchestratorSeatFor(project).active?.conversationId).toBe("conversation_before");
+  const child = Bun.spawnSync([process.execPath, CHILD, "designate", project, "conversation_after"], {
+    env: { ...process.env, LLV_STATE_DIR: sandbox }, stdout: "pipe", stderr: "pipe",
+  });
+  expect(child.exitCode, child.stderr.toString()).toBe(0);
+  expect(JSON.parse(child.stdout.toString())).toBe("activated");
+  const original = fs.statSync;
+  const stats = spyOn(fs, "statSync").mockImplementation(new Proxy(original, {
+    apply(target, receiver, args) {
+      if (args[1]?.bigint && metadata.has(args[0])) return metadata.get(args[0]);
+      return Reflect.apply(target, receiver, args);
+    },
+  }));
+  try { expect(orchestratorSeatFor(project).active?.conversationId).toBe("conversation_after"); }
+  finally { stats.mockRestore(); }
+});
+
 test("a damaged stored record reads as unknown until the next designation rewrites it", () => {
   designate("proj-a", "first", "conversation_a");
   designate("proj-a", "second", "conversation_a2");

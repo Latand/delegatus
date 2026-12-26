@@ -234,11 +234,10 @@ test("reopening repairs every core index before indexed queries can run", () => 
       const complete = schema();
       const indexes = complete.filter(row => row.type === "index" && ["state_rows", "state_changes"].includes(row.tbl_name) && !row.name.startsWith("sqlite_autoindex_"));
       const taskIndexes = indexes.map(row => row.name).filter(name => name.startsWith("state_rows_task_"));
-      expect(taskIndexes).toHaveLength(15);
-      expect(taskIndexes).toContain("state_rows_task_waiting");
+      expect(taskIndexes).toHaveLength(13);
+      expect(complete.map(row => row.name)).toContain("task_reminder_seek");
       expect(taskIndexes).toContain("state_rows_task_finding");
       expect(taskIndexes).toContain("state_rows_task_due");
-      expect(taskIndexes).toContain("state_rows_task_timed_hold");
       expect(taskIndexes).toContain("state_rows_task_list_v1");
       expect(taskIndexes).toContain("state_rows_task_list_project_v1");
       for (const { name } of indexes) {

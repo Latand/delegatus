@@ -24,6 +24,14 @@ Paths below are relative to `src/`. A list or index used internally for recovery
 | Attention, report, completion and recovery summaries | `lib/attention/reconcileController.ts`, `needsYouRead.ts`, `routeOverlay.ts`, `lib/bridge/reportLog.ts`, `lib/done/world.ts`, `lib/monitor/seatTickReports.ts` and `lib/orchestrator/boardReportRun.ts` take the ordinary snapshot. `lib/tasks/attachments.ts` excludes service membership from limited image reach. Upload ownership stays independent. |
 | Internal state and execution | Registry recovery, account migration, attachment cleanup and `lib/links/adoptionGuard.ts` retain the original assignments. `lib/projects/start.ts` checks the reserved task against its project and append receipt. `lib/tasks/accounting.ts` requires each referenced task to belong to the same project. `lib/tasks/proactiveExecution.ts` and `proactiveLane.ts` enforce existing pipeline custody. `lib/pipelines/engine.ts` checks links through `pipelineTaskLinkError` on both sides of reservation. |
 
+## Reminder selection
+
+`src/lib/state/taskReminderIndex.ts` keeps ordinary due dates in priority and date order. When a hold extends beyond the due date, the row enters the overdue queue at release and keeps its original due date for sorting. An elapsed hold can appear in the waiting queue only between release and the due date. A chosen task without a hold can appear in the unstarted queue before its due date, subject to the waiting threshold. Active assignments exclude both waiting queues.
+
+SQLite stores each of these time ranges as disjoint intervals with power-of-two widths. An instant lies on one path of 55 nodes across the JavaScript date range. Each matching range intersects that path once. Each seek reads a bounded page in display order, skipping delivered keys from the seat ledger. The merge retains the repeat, discovery and sweep limits. Only delivery advances the cursors.
+
+This trades additional index entries on writes for a fixed number of time probes per scope. The startup writer builds the projection from existing rows. SQLite triggers maintain it with task changes and the exact millisecond updates from `src/lib/state/taskTimes.ts`. The time readiness check and page read share a snapshot. Rotation checks the seat collection revision even when SQLite reuses the same space in the write-ahead log.
+
 ## Merge resolutions
 
 | File | From the task branch | From the main batch |

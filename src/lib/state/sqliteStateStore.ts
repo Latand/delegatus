@@ -2,6 +2,7 @@ import { seatAgendaSchema } from "@/lib/monitor/seatAgendaSchema";
 import { legatusDecisionSchema } from "@/lib/prototypeReview/legatusDecisionSchema";
 import { operatorDecisionColumnsCurrent, operatorDecisionSchema, operatorDecisionSchemaNames, upgradeOperatorDecisionTables } from "@/lib/decisions/schema";
 import { installTaskTimes, prepareTaskTimes, taskTimePendingCursor, taskTimesReady } from "./taskTimes";
+import { reminderSchema, backfillReminders, OVERDUE_TASK_KEYS_SQL, waitingPages } from "./taskReminderIndex";
 import { capacityQueueIndex } from "./capacityQueue";
 import { taskListIndex, taskListIndexCurrent, taskListIndexes } from "./taskListIndexes";
 import { observeRegistryWriter } from "@/lib/agent/registryWriter";
@@ -683,18 +684,6 @@ const interruptionRecipientIndex = `CREATE INDEX IF NOT EXISTS state_rows_interr
   ON state_rows(collection, ${interruptionRecipientExpression}, row_key)
   WHERE collection GLOB 'interruption_obligations:*'`;
 
-const taskWaitingSince = "julianday(coalesce(json_extract(value_json,'$.statusBy.at'), json_extract(value_json,'$.createdAt')))";
-const waitingServiceTask = `collection='tasks' AND json_valid(value_json)
-  AND json_extract(value_json,'$.project') GLOB 'legatus:*'
-  AND json_extract(value_json,'$.status') IN ('inbox','assigned')
-  AND json_type(value_json,'$.chosen')='true' AND json_extract(value_json,'$.hold') IS NULL`;
-const taskHoldSinceMs = "CAST(round((julianday(json_extract(value_json,'$.hold.since')) - 2440587.5) * 86400000) AS INTEGER)";
-const timedTaskHold = `collection='tasks' AND json_valid(value_json) AND task_hold_ms IS NOT NULL
-  AND json_extract(value_json,'$.status') <> 'done'
-  AND json_extract(value_json,'$.hold.kind') IN ('limit','postponed')
-  AND json_extract(value_json,'$.hold.by') IN ('operator','agent','migration')
-  AND ${taskHoldSinceMs} IS NOT NULL`;
-
 const stateSchema = [
   // The source and its recipient index share the same SQLite transaction.
   `CREATE TABLE IF NOT EXISTS state_collections (
@@ -826,21 +815,7 @@ const stateSchema = [
     WHERE collection='tasks' AND json_valid(value_json)
       AND json_type(value_json,'$.findingKey')='text' AND json_type(value_json,'$.status')='text'
       AND json_extract(value_json,'$.status') <> 'done'`,
-  `CREATE INDEX IF NOT EXISTS state_rows_task_due ON state_rows(
-    json_extract(value_json,'$.project'),
-    coalesce(json_extract(value_json,'$.machine'),''),
-    CASE json_extract(value_json,'$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END,
-    coalesce(task_hold_ms, 0),
-    task_due_ms, row_key)
-    WHERE collection='tasks' AND json_valid(value_json)
-      AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
-      AND json_extract(value_json,'$.status') <> 'done'`,
-  `CREATE INDEX IF NOT EXISTS state_rows_task_waiting ON state_rows(
-    json_extract(value_json,'$.project'), ${taskWaitingSince}, row_key, task_due_ms)
-    WHERE ${waitingServiceTask}`,
-  `CREATE INDEX IF NOT EXISTS state_rows_task_timed_hold ON state_rows(
-    json_extract(value_json,'$.project'), ${taskHoldSinceMs}, row_key)
-    WHERE ${timedTaskHold}`,
+  ...reminderSchema,
   ...["text", "status", "look", "place", "links", "machine", "handover"].map(field => `CREATE INDEX IF NOT EXISTS state_rows_task_stamp_${field}
       ON state_rows(json_extract(value_json,'$.project'), json_extract(value_json,'$.sync.s.${field}') DESC)
       WHERE collection='tasks' AND json_valid(value_json) AND json_type(value_json,'$.sync.s.${field}')='text'`),
@@ -1072,6 +1047,8 @@ function openRawDatabase(filename: string): Database {
         db.exec("DROP INDEX IF EXISTS state_rows_interruption_recipient_v2");
         db.exec("DROP INDEX IF EXISTS legatus_capacity_queue");
         if (names.has("state_rows")) installTaskTimes(db);
+        db.exec("DROP INDEX IF EXISTS state_rows_task_timed_hold");
+        db.exec("DROP INDEX IF EXISTS state_rows_task_waiting");
         if (!taskDueIndexCurrent(db)) db.exec("DROP INDEX IF EXISTS state_rows_task_due");
         if (!names.has("task_time_pending")) db.exec("DROP INDEX IF EXISTS state_rows_task_legacy_stamp");
         for (const index of outdatedTaskList) db.exec(`DROP INDEX IF EXISTS ${index}`);
@@ -1080,6 +1057,7 @@ function openRawDatabase(filename: string): Database {
         db.exec("DROP TRIGGER IF EXISTS seat_agenda_form_update");
         upgradeOperatorDecisionTables(db);
         for (const sql of stateSchema) db.exec(sql);
+        backfillReminders(db, names);
         backfillRolePanel(db, names);
         installTaskTimes(db);
         if (!names.has("role_memory_snapshot_wording")) backfillRuleSnapshotHashes(db);
@@ -2406,111 +2384,9 @@ export function sharedStateReadonlyDatabase(filename: string): Database {
   return db;
 }
 
+export { OVERDUE_TASK_KEYS_SQL };
 export type OverdueTaskCursor = readonly [priority: number, dueAt: number, rowKey: string];
 type OverdueTaskRow = { row_key: string; priority: number; eligible_at: number; advance: number | null };
-
-/** Seek each eligible hold partition, then merge bounded pages in due-date
- * order. Future holds and foreign machines are excluded by index prefixes;
- * the fixed head retains daily repeats, discovery excludes known dates, and
- * the sweep excludes recent deliveries before its page limit. */
-export const OVERDUE_TASK_KEYS_SQL = `
-  WITH RECURSIVE owners AS (
-    SELECT DISTINCT p.value AS project, m.value AS machine, q.value AS priority
-    FROM json_each(?1) p, json_each(?2) m, json_each('[0,1,2]') q
-  ), scopes(project, machine, priority, held_until) AS (
-    SELECT project, machine, priority, -9007199254740991 FROM owners
-    UNION ALL
-    SELECT project, machine, priority, (
-      SELECT coalesce(task_hold_ms, 0) FROM state_rows INDEXED BY state_rows_task_due
-      WHERE collection='tasks' AND json_valid(value_json)
-          AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
-          AND json_extract(value_json,'$.status') <> 'done'
-          AND json_extract(value_json,'$.project')=scopes.project
-          AND coalesce(json_extract(value_json,'$.machine'),'')=scopes.machine
-          AND CASE json_extract(value_json,'$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END=scopes.priority
-        AND coalesce(task_hold_ms, 0)>scopes.held_until AND coalesce(task_hold_ms, 0)<=?3
-      ORDER BY coalesce(task_hold_ms, 0) LIMIT 1
-    ) FROM scopes WHERE held_until IS NOT NULL
-  ), pages AS MATERIALIZED (
-    SELECT priority, (
-      SELECT json_group_array(json_object('key', row_key, 'due', due)) FROM (
-        SELECT row_key, task_due_ms AS due
-        FROM state_rows INDEXED BY state_rows_task_due
-        WHERE collection='tasks' AND json_valid(value_json)
-          AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
-          AND json_extract(value_json,'$.status') <> 'done'
-          AND json_extract(value_json,'$.project')=scopes.project
-          AND coalesce(json_extract(value_json,'$.machine'),'')=scopes.machine
-          AND CASE json_extract(value_json,'$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END=scopes.priority
-          AND coalesce(task_hold_ms, 0)=scopes.held_until
-          AND task_due_ms <= ?3
-        ORDER BY task_due_ms, row_key LIMIT 25
-      )
-    ) AS repeat_rows, (
-      SELECT json_group_array(json_object('key', row_key, 'due', due)) FROM (
-        SELECT row_key, task_due_ms AS due
-        FROM state_rows INDEXED BY state_rows_task_due
-        WHERE collection='tasks' AND json_valid(value_json)
-          AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
-          AND json_extract(value_json,'$.status') <> 'done'
-          AND json_extract(value_json,'$.project')=scopes.project
-          AND coalesce(json_extract(value_json,'$.machine'),'')=scopes.machine
-          AND CASE json_extract(value_json,'$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END=scopes.priority
-          AND coalesce(task_hold_ms, 0)=scopes.held_until
-          AND task_due_ms <= ?3
-          AND row_key || ':' || CAST(task_due_ms AS INTEGER) NOT IN (SELECT value FROM json_each(?7))
-        ORDER BY task_due_ms, row_key LIMIT 51
-      )
-    ) AS head_rows, (
-      SELECT json_group_array(json_object('key', row_key, 'due', due)) FROM (
-        SELECT row_key, task_due_ms AS due
-        FROM state_rows INDEXED BY state_rows_task_due
-        WHERE collection='tasks' AND json_valid(value_json)
-          AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
-          AND json_extract(value_json,'$.status') <> 'done'
-          AND json_extract(value_json,'$.project')=scopes.project
-          AND coalesce(json_extract(value_json,'$.machine'),'')=scopes.machine
-          AND CASE json_extract(value_json,'$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END=scopes.priority
-          AND coalesce(task_hold_ms, 0)=scopes.held_until
-          AND task_due_ms <= ?3
-          AND scopes.priority=json_extract(?6,'$[0]') AND task_due_ms=json_extract(?6,'$[1]') AND row_key>json_extract(?6,'$[2]')
-          AND row_key || ':' || CAST(task_due_ms AS INTEGER) NOT IN (SELECT value FROM json_each(?4))
-        ORDER BY task_due_ms, row_key LIMIT 51
-      )
-    ) AS same_rows, (
-      SELECT json_group_array(json_object('key', row_key, 'due', due)) FROM (
-        SELECT row_key, task_due_ms AS due
-        FROM state_rows INDEXED BY state_rows_task_due
-        WHERE collection='tasks' AND json_valid(value_json)
-          AND json_type(value_json,'$.dueAt')='text' AND json_type(value_json,'$.status')='text'
-          AND json_extract(value_json,'$.status') <> 'done'
-          AND json_extract(value_json,'$.project')=scopes.project
-          AND coalesce(json_extract(value_json,'$.machine'),'')=scopes.machine
-          AND CASE json_extract(value_json,'$.priority') WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END=scopes.priority
-          AND coalesce(task_hold_ms, 0)=scopes.held_until
-          AND task_due_ms <= ?3
-          AND scopes.priority >= coalesce(json_extract(?6,'$[0]'), -1) AND task_due_ms>CASE WHEN scopes.priority=json_extract(?6,'$[0]') THEN json_extract(?6,'$[1]') ELSE -9007199254740991 END
-          AND row_key || ':' || CAST(task_due_ms AS INTEGER) NOT IN (SELECT value FROM json_each(?4))
-        ORDER BY task_due_ms, row_key LIMIT 51
-      )
-    ) AS later_rows FROM scopes WHERE held_until IS NOT NULL
-  ), expanded AS MATERIALIZED (
-    SELECT priority, CASE WHEN batch.key < 2 THEN batch.key ELSE 2 END AS pass,
-      json_extract(item.value,'$.key') AS row_key, json_extract(item.value,'$.due') AS due
-    FROM pages, json_each(json_array(repeat_rows, head_rows, same_rows, later_rows)) batch, json_each(batch.value) item
-  ), head AS MATERIALIZED (
-    SELECT row_key, priority, due FROM expanded WHERE pass=0 ORDER BY priority, due, row_key LIMIT 25
-  ), discovery AS MATERIALIZED (
-    SELECT row_key, priority, due FROM expanded WHERE pass=1 ORDER BY priority, due, row_key LIMIT 25
-  ), sweep AS MATERIALIZED (
-    SELECT row_key, priority, due FROM expanded WHERE pass=2 ORDER BY priority, due, row_key LIMIT 51
-  ), combined AS (
-    SELECT * FROM head UNION SELECT * FROM discovery UNION SELECT * FROM sweep
-  )
-  SELECT row_key, priority, due AS eligible_at,
-    row_key=(SELECT row_key FROM sweep ORDER BY priority, due, row_key LIMIT 1) AS advance
-  FROM combined ORDER BY priority, due, row_key LIMIT ?5
-`;
 
 export class SqliteStateCollection<T> {
   private readonly readDb: Database;
@@ -3183,17 +3059,10 @@ export class SqliteStateCollection<T> {
    * `shown` names `t:<id>:<until ms>` pairs, so a renewed hold that elapses again is selected. */
   elapsedProjectHoldKeys(project: string, now: number, machine: string, shown: readonly string[], cursor: readonly [number, string] | null): string[] {
     return this.withTaskTimes(() => {
-      const read = (after: boolean, limit: number) => this.readDb.query<{ row_key: string }, [string, number, string, string, number, string, number]>(`
-        SELECT row_key FROM state_rows INDEXED BY state_rows_task_timed_hold
-        WHERE ${timedTaskHold} AND json_extract(value_json,'$.project')=?1
-          AND task_hold_ms <= ?2 AND (task_due_ms IS NULL OR task_due_ms > ?2)
-          AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?3)
-          AND row_key || ':' || task_hold_ms NOT IN (SELECT value FROM json_each(?4))
-          AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
-            WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
-          AND (${taskHoldSinceMs}, row_key) ${after ? ">" : "<="} (?5, ?6)
-        ORDER BY ${taskHoldSinceMs}, row_key LIMIT ?7
-      `).all(project, now, machine, JSON.stringify(shown), cursor?.[0] ?? Number.MIN_SAFE_INTEGER, cursor?.[1] ?? "", limit);
+      const read = (after: boolean, limit: number) => this.readDb.query<{ row_key: string }, [string, string, number, string, number, string, number]>(
+        after ? waitingPages.hold : waitingPages.wrap,
+      ).all(project, JSON.stringify(machine ? ["", machine] : [""]), now, JSON.stringify(shown),
+        cursor?.[0] ?? Number.MIN_SAFE_INTEGER, cursor?.[1] ?? "", limit);
       const rows = read(true, 51);
       if (cursor && rows.length < 51) rows.push(...read(false, 51 - rows.length));
       return rows.map(row => row.row_key);
@@ -3202,18 +3071,9 @@ export class SqliteStateCollection<T> {
 
   /** Read one page of unstarted service work ready for its ordinary reminder. */
   unstartedProjectTaskKeys(project: string, now: number, waitingBefore: string, shown: readonly string[], machine: string): string[] {
-    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, number, string, string, string]>(`
-      SELECT row_key FROM state_rows INDEXED BY state_rows_task_waiting
-      WHERE ${waitingServiceTask} AND json_extract(value_json,'$.project')=?1
-        AND coalesce(json_extract(value_json,'$.machine'),'') IN ('', ?5)
-        AND (task_due_ms IS NULL OR task_due_ms > ?2)
-        AND ${taskWaitingSince} <= julianday(?3)
-        AND NOT EXISTS (SELECT 1 FROM json_each(value_json,'$.assignments') AS assignment
-          WHERE json_extract(assignment.value,'$.state') IN ('delivered','spawning','handoff','linked'))
-        AND row_key NOT IN (SELECT value FROM json_each(?4))
-      ORDER BY ${taskWaitingSince}, row_key
-      LIMIT 51
-    `).all(project, now, waitingBefore, JSON.stringify(shown), machine).map(row => row.row_key));
+    return this.withTaskTimes(() => this.readDb.query<{ row_key: string }, [string, string, number, string, string]>(
+      waitingPages.waiting,
+    ).all(project, JSON.stringify(machine ? ["", machine] : [""]), now, JSON.stringify(shown), waitingBefore).map(row => row.row_key));
   }
 
   private prepareTaskTimeRead(): void {
