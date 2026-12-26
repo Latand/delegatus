@@ -86,6 +86,19 @@ test("Telegram reply refuses at route before network and admits the same convers
   expect(response.status).toBe(403); expect(await response.json()).toMatchObject({ code: "owner_history_refused" }); expect(double.state.requests).toBe(before);
   end(); expect((await POST(request({ op: "groups" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) }))).status).toBe(200);
 });
+test("a relay reply whose lease the service ended stays refused until its run lets the conversation go", async () => {
+  const end = historyOwnerRun("conversation_reply"); pair();
+  setCallerConversationResolverForTests(() => "conversation_reply");
+  const call = () => POST(request({ op: "groups" }, { [VIEWER_SPAWN_CAPABILITY_HEADER]: "c".repeat(43) }));
+  const ledger = JSON.parse(fs.readFileSync(externalRelayFile("runs"), "utf8"));
+  ledger.runs[0].ownerTurn = { leaseLoss: { at: "2026-10-01T00:00:00.000Z", delivery: null } };
+  fs.writeFileSync(externalRelayFile("runs"), JSON.stringify(ledger));
+  const before = double.state.requests;
+  const response = await call();
+  expect(response.status).toBe(403); expect(await response.json()).toMatchObject({ code: "owner_history_refused" });
+  expect(double.state.requests).toBe(before);
+  end(); expect((await call()).status).toBe(200);
+});
 test("cross-origin, staging on both caller paths and malformed bodies refuse", async () => {
   const before = double.state.requests;
   expect((await POST(request({ op: "groups" }, { origin: "https://foreign.example" }))).status).toBe(403);

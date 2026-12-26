@@ -38,6 +38,7 @@ import { markGuestOwnerHandoffAttempt } from "@/lib/externalRelay/ownerAuthority
 import { ExternalRelayError as RelayAnswerError } from "@/lib/externalRelay/client";
 import { ownerHistoryFilterKeys, ownerHistoryFiltersSchema } from "@/lib/externalRelay/protocol";
 import { DocumentRefusal as RelayDocumentRefusal } from "@/lib/telegram/bot/documents";
+import { isOwnerChatWrite, ownerChatKey, ownerChatWriteUnknown, type OwnerChatAction, type OwnerChatRefusal } from "@/lib/externalRelay/ownerChats";
 import { relayServiceToolsOp } from "@/lib/externalRelay/ownerServiceTools";
 import { RELAY_CLONE_MCP_CALLER_HEADER, relayCloneCapabilityIdentity, relayCloneConversationAllowed } from "@/lib/externalRelay/routeGuard";
 import { readHistoryProjection, historyFleetLimitWaits } from "@/lib/state/historyProjection";
@@ -68,7 +69,7 @@ import { releaseStatus } from "@/lib/release/answer";
 import { releaseControlChange } from "@/lib/release/store";
 import { RELEASE_DEFAULTS } from "@/lib/release/settings";
 import { forgetProjectQuestionFor, rememberProjectQuestion } from "@/lib/externalRelay/ownerProjectQuestion";
-import { hasRequesterRelayCustody, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches } from "@/lib/externalRelay/ownerAuthority";
+import { hasRequesterRelayCustody, linkedOwnerRelayAllowed, liveOwnerRelayProject, liveOwnerRelayRequest, ownerRelayHandoffOnlyGrant, recordOwnerRelayHandoffOutcome, liveOwnerRelayConversation, ownerRelayHandoff, ownerRelayProjectMatches, ownerRelayTargetMatches, relayRunPrincipal } from "@/lib/externalRelay/ownerAuthority";
 import { peerSeatMessages } from "@/lib/links/boardLinks";
 import { isLinkedLegatusTarget, LEGATUS_REMOTE_SEAT_REFUSAL, LINKED_LEGATUS_REFUSAL, LINKED_RECIPIENT_REFUSAL, namesLegatus } from "@/lib/links/seatMessageContract";
 import { recoverSeatMessage, seatMessageRetryFence, resolveSeatMessageMachine, seatMessageMachineAddress, seatMessageReceipt, SeatMessageRefusal } from "@/lib/links/seatMessages";
@@ -126,7 +127,7 @@ import { procBackend } from "@/lib/proc";
 import { ensureOperatorSpawnCapability } from "@/lib/agent/operatorCapability";
 import { VIEWER_AUTONOMOUS_SPAWN_HEADER } from "@/lib/agent/capabilityHeader";
 import { existingInternalServiceHeaders, INTERNAL_SERVICE_HEADER } from "@/lib/agent/callerClaims";
-import { internalServiceHeaders } from "@/lib/agent/operatorAuthority";
+import { callerConversationId as capabilityConversationId, internalServiceHeaders } from "@/lib/agent/operatorAuthority";
 import { readVisualCall } from "@/lib/visual/tool";
 import { VIEWER_SPAWN_CAPABILITY_ENV, VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { currentMcpHttpCaller, resolveMcpCallerValue, runWithMcpCallerResolution } from "./callerContext";
@@ -437,6 +438,11 @@ const CONTROL_EVIDENCE_LOOKUP_BUDGET_MS = 15_000;
 // operation the MCP call's remaining budget, including the settlement reserve.
 const PROTOTYPE_CONTROL_BUDGET_MS = 30_000;
 const CONTROL_DEADLINE_RESERVE_MS = 250;
+const OWNER_HISTORY_ROUTE = "/api/external-relay/owner-history";
+/* An owner-chat write outlasts the ordinary attempt: the route gives Celestia
+   up to 25 seconds for an upload. The attempt takes the whole call budget and
+   leaves this much to ask the Viewer what became of an unanswered request. */
+const OWNER_CHAT_EVIDENCE_RESERVE_MS = 1_000;
 const DEPLOYMENT_RECEIPT_LOOKUP_BUDGET_MS = 1_500;
 const CONTROL_RETRY_BASE_MS = 100;
 const CONTROL_RETRY_MAX_MS = 1_000;
@@ -786,6 +792,9 @@ async function dispatchViewerControl(
   /* A message send carries no action; a conversation control names one. */
   const reconnectSend = pathname === "/api/conversation-host" && body.action === undefined;
   const expiresAt = now + Math.min(fileBudget ?? CONTROL_RECOVERY_BUDGET_MS, budgetMs);
+  const ownerChatWrite = pathname === OWNER_HISTORY_ROUTE && isOwnerChatWrite(body.op);
+  const attemptMs = ownerChatWrite
+    ? Math.max((expiresAt - now) / 2, expiresAt - now - OWNER_CHAT_EVIDENCE_RESERVE_MS) : fileBudget ?? CONTROL_ATTEMPT_TIMEOUT_MS;
   const requestHeaders = controlRequestHeaders({ "content-type": "application/json", ...headers }, token);
   requestHeaders.set("origin", baseUrl);
   requestHeaders.set("sec-fetch-site", "same-origin");
@@ -810,7 +819,7 @@ async function dispatchViewerControl(
   while (true) {
     assertWorkspaceMcpCall();
     context.assertCaller?.();
-    attempt = deadlineSignal(Math.min(fileBudget ?? CONTROL_ATTEMPT_TIMEOUT_MS, Math.max(1, expiresAt - Date.now())), {
+    attempt = deadlineSignal(Math.min(attemptMs, Math.max(1, expiresAt - Date.now())), {
       scheduler,
       signal: context.signal,
       reason: "Viewer control dispatch timed out",
@@ -854,7 +863,9 @@ async function dispatchViewerControl(
       // A lookup atomically closes an id absent at ingress, so even a delayed
       // original packet can no longer execute. A completed response is read
       // back instead of dispatching another mutation.
-      const evidence = await readControlEvidence(transportId, context, pinConfiguredEndpoint);
+      // An owner-chat write settles before the caller's own deadline, which
+      // would otherwise replace "unknown" with a plain failure.
+      const evidence = await readControlEvidence(transportId, ownerChatWrite ? { ...context, deadlineAt: expiresAt } : context, pinConfiguredEndpoint);
       context.assertCaller?.();
       if (evidence?.state === "fenced") throw new McpDispatchNotExecutedError(
         "the Viewer fenced this request before route invocation; resend is safe",
@@ -3397,7 +3408,21 @@ async function leaveLesson(args: McpToolArgs, dependencies: ViewerMcpDomainDepen
     const operator = () => {
       if (!caller.conversationId || caller.role || !operatorMemoryEnabled()) return null;
       const found = (dependencies.operatorConversation ?? productionOperatorConversation)(caller.conversationId);
-      return found ? { project: found.project, conversationId: caller.conversationId } : null;
+      if (!found) return null;
+      /* Every relay run launches through the operator capability, so its root
+         carries the operator stamp. The owner's run is the operator's root
+         (clone-telegram-hands.md D6a); a trusted requester's or a guest's
+         run is not, live or settled. When the relay records cannot say
+         which, the root is refused rather than taken for the operator's. */
+      const principal = relayRunPrincipal(caller.conversationId);
+      if (principal === "unreadable")
+        throw new RoleMemoryRefusal("LESSON_RELAY_UNVERIFIED", "the relay run records are unreadable, so this conversation cannot be proven the operator's");
+      let requester = principal === "requester" || principal === "guest";
+      try { requester ||= hasRequesterRelayCustody(caller.conversationId); }
+      catch { throw new RoleMemoryRefusal("LESSON_RELAY_UNVERIFIED", "the live relay custody record is unreadable"); }
+      if (requester)
+        throw new RoleMemoryRefusal("LESSON_RELAY_REQUESTER", "a trusted requester's or guest's relay run cannot leave lessons");
+      return { project: found.project, conversationId: caller.conversationId };
     };
     if (caller.kind === "manager" && !seat) throw new RoleMemoryRefusal("LESSON_NOT_A_SEAT", "this caller has no active project designation");
     if (caller.kind === "gateway" && !seat) {
@@ -6659,21 +6684,83 @@ async function relayClones(args: McpToolArgs, control: ViewerControlDependencies
 }
 
 async function relayOwnerHistory(args: McpToolArgs, control: ViewerControlDependencies, dependencies: ViewerMcpDomainDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  if (args.action === "owner_tools") return proposeOwnerToolsSwitch(args, control, context);
+  if (args.state !== undefined) throw new McpToolRefusal("state is only for action owner_tools.", { code: "invalid_arguments", retryable: false });
   if (ownerRelayCaller(dependencies)) throw new McpToolRefusal("Group history cannot be read while answering in Telegram.", { code: "owner_history_refused" });
-  if (ownerHistoryFilterKeys.some(key => args[key] !== undefined)
-    && (args.action !== "messages" || !ownerHistoryFiltersSchema.safeParse(args).success)) {
-    throw new McpToolRefusal("Use valid filters on action messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
+  const action = String(args.action);
+  // Memory actions take topicId alone; message reads take every filter.
+  const filterKeys = action.startsWith("memory_") ? ownerHistoryFilterKeys.filter(key => key !== "topicId") : ownerHistoryFilterKeys;
+  if (filterKeys.some(key => args[key] !== undefined)
+    && (!["messages", "private_messages"].includes(action) || !ownerHistoryFiltersSchema.safeParse(args).success)) {
+    throw new McpToolRefusal("Use valid filters on action messages or private_messages and supply at most one lower bound.", { code: "invalid_arguments", retryable: false });
   }
-  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", ...ownerHistoryFilterKeys]
+  const kinds = action === "chats" ? ["group", "business", "clone_private"] : action === "memory_save" ? ["pinned", "searchable"] : [];
+  if ((args.query !== undefined && action !== "chats") || (args.kind !== undefined && !kinds.includes(String(args.kind))))
+    throw new McpToolRefusal("query is only for action chats; kind is group, business or clone_private on chats, and pinned or searchable on memory_save.", { code: "invalid_arguments", retryable: false });
+  // C5–C7 actions; the group history route keeps its own strict arguments.
+  const ownerChat = /^(private|business|memory)_/.test(action);
+  const ownerChatKeys = ["q", "content", "file", "filename", "mimeType", "sendAs", "replyId", "title", "page", "documentId"];
+  if (!ownerChat && ownerChatKeys.some(key => args[key] !== undefined))
+    throw new McpToolRefusal(`${ownerChatKeys.join(", ")} are only for the private_*, business_* and memory_* actions.`, { code: "invalid_arguments", retryable: false });
+  const body = { op: args.action, ...Object.fromEntries(["chat", "from", "to", "limit", "cursor", "messageId", "directory", "query", "kind", ...ownerHistoryFilterKeys,
+    ...ownerChat ? [...ownerChatKeys, "clientRequestId"] : []]
     .filter(key => args[key] !== undefined).map(key => [key, args[key]])) };
+  if (isOwnerChatWrite(args.action)) {
+    context?.signal?.throwIfAborted(); context?.assertCaller?.();
+    return redactPayload(await writeOwnerChat(args.action, body, control, context));
+  }
   const deadline = Math.min(Date.now() + 30_000, context?.deadlineAt ?? Infinity);
   for (;;) {
     context?.signal?.throwIfAborted(); context?.assertCaller?.();
     if (ownerRelayCaller(dependencies)) throw new McpToolRefusal("Group history cannot be read while answering in Telegram.", { code: "owner_history_refused" });
-    const answer = await control.post("/api/external-relay/owner-history", body, callerCapabilityHeaders());
+    const answer = await control.post(OWNER_HISTORY_ROUTE, body, callerCapabilityHeaders());
     if (args.action !== "media" || answer.status !== "in_progress" || Date.now() + 3500 >= deadline) return redactPayload(answer);
     await ownerMediaPause(Math.min(1000, Math.max(1, Number(answer.retryAfterSeconds) || 1) * 1000), undefined, { signal: context?.signal });
   }
+}
+
+/**
+ * One dispatch of a Business reply, memory save or memory deletion. The Viewer
+ * may have acted on a request whose answer was lost, so only an answer that
+ * proves otherwise is passed on: a refused connection and a request the Viewer
+ * never admitted stay errors, and every other lost or 5xx answer is
+ * outcome_unknown. The agent repeats the call; nothing here does.
+ */
+async function writeOwnerChat(action: OwnerChatAction, body: Record<string, unknown>, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  const headers = callerCapabilityHeaders();
+  const unknown = (): OwnerChatRefusal => {
+    if (action !== "business_reply") return ownerChatWriteUnknown(action);
+    // The key the route derives; without a proven caller no id is named.
+    let caller: string | null = null;
+    try { caller = capabilityConversationId({ headers: new Headers(headers) }); } catch { /* unreadable registry */ }
+    return ownerChatWriteUnknown(action, caller && typeof body.chat === "string" && typeof body.clientRequestId === "string"
+      ? ownerChatKey("business_reply", caller, body.chat, body.clientRequestId) : undefined);
+  };
+  try {
+    const answer = await dispatchControl(control)(OWNER_HISTORY_ROUTE, body, headers, context);
+    return typeof answer.available === "boolean" ? answer : unknown();
+  } catch (error) {
+    const status = error instanceof McpDispatchVerdictError && error.details.admission !== "refused" ? Number(error.details.status) : 0;
+    if (error instanceof McpDispatchUncertainError || status >= 500 || status === 408) return unknown();
+    throw error;
+  }
+}
+
+/*
+ * D0 (docs/design/clone-telegram-hands.md §5): an agent proposes the
+ * owner-tools switch and the installation owner approves it in the browser,
+ * through the same single-use approval the trusted requesters use. The route
+ * decides who may propose; this binding forwards only the value and the
+ * caller's capability. A live owner relay run reaches it too, because the
+ * owner may ask the relay; the route refuses requester and guest runs.
+ */
+async function proposeOwnerToolsSwitch(args: McpToolArgs, control: ViewerControlDependencies, context?: McpToolCallContext): Promise<McpToolPayload> {
+  context?.signal?.throwIfAborted();
+  context?.assertCaller?.();
+  const extra = Object.keys(args).filter(key => !["action", "state", "clientRequestId"].includes(key) && args[key] !== undefined);
+  if ((args.state !== "on" && args.state !== "off") || extra.length)
+    throw new McpToolRefusal("owner_tools takes only state on or off.", { code: "invalid_arguments", retryable: false });
+  return dispatchControl(control)("/api/external-relay/owner-tools/proposal", { state: args.state }, callerCapabilityHeaders(), context);
 }
 
 /*
@@ -6879,9 +6966,15 @@ async function sendMessageToOrchestrator(
       try {
         const message = bound?.sendPayload ? splitRelayMessageText(bound.sendPayload.text)?.body ?? bound.sendPayload.text
           : requiredMessageText(args);
+        // The Viewer rebuilds an owner relay's quote from the live run; it
+        // receives the context words and queues the bound text exactly.
+        const ownerRelay = bound?.sendPayload?.origin?.role === "owner-relay";
+        if (!bound?.sendPayload && !(dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
+          .some(seat => seat.conversationId === attributionOf(dependencies).conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project))
+          throw new McpDispatchNotExecutedError("an owner relay over a link needs its bound quote", { code: "orchestrator_relay_refused" });
         const clientMessageId = bound?.downstreamKey ?? orchestratorSendDownstreamKey(key);
         const body = {
-          project, machine: link.install, text: message,
+          project, machine: link.install, text: ownerRelay ? requiredMessageText(args) : message,
           ...(bound?.target.identity?.startsWith("machine:") ? { boundMachineInstall: link.install } : {}),
           clientMessageId,
           ...(bound?.seatMessageFence ? { seatMessageFence: bound.seatMessageFence } : {}),
@@ -9474,17 +9567,26 @@ async function bindOrchestratorSendCore(args: McpToolArgs, dependencies: ViewerM
   if (named !== null) project = seat ? resolveSeatRelayProject(named, dependencies) : resolveOrchestratorToolProject(named, dependencies);
   if (forward && project && (canonicalOrchestratorProject(forward.project) !== project || !forward.messages.length))
     throw new McpToolRefusal("The forward needs message text and the project named by the owner.", { code: "owner_forward_unresolved" });
-  if (!seat && owner && project && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
+  // Admission over a link precedes the local report-seat check: only a seat
+  // or a live owner-tier run reaches a linked seat, whatever else it holds.
+  const link = project && text(args.machine) ? resolveRemoteSeatMachine(text(args.machine), project, dependencies) : null;
+  if (!seat && owner && project && !link && !ownerRelayTargetMatches(attribution.conversationId!, project, orchestratorSeatFor(project).active?.conversationId, owner.requesterRequestId)) {
     if (owner.requesterRequestId) throw new McpToolRefusal("the trusted requester's handoff must stay within its granted project", { code: "trusted_requester_project_refused", retryable: false });
     throw new McpToolRefusal("the quoted report's source seat is unavailable for this handoff; explain the failure and ask the owner to open that project's seat", { code: "owner_report_seat_unavailable", retryable: false });
   }
-  const link = project && text(args.machine) ? resolveRemoteSeatMachine(text(args.machine), project, dependencies) : null;
   if (link) assertLinkedSeatRecipient(args);
+  // An owner quote crosses a link without operator authority; the run that
+  // built this handoff must still hold the owner tier.
+  if (!seat && owner && link && !handoff?.linkedText) {
+    throw new McpToolRefusal("only a live owner-tier relay run may relay the owner's request over a link", { code: "orchestrator_relay_refused", retryable: false });
+  }
   return {
     // Relay receipts belong to the exact sender, never its successor seat.
     caller: { kind: caller.kind, conversationId: caller.conversationId, project: caller.project },
     target: { project, identity: link ? `machine:${link.install}` : project ? orchestratorSeatFor(project).active?.conversationId ?? null : null },
-    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner ?? {
+    // A linked installation is the same operator's: a seat's message leaves as written.
+    // An owner relay over a link freezes the exact words the Viewer queues.
+    sendPayload: seat ? orchestratorRelayPayload(message, seat) : owner && link ? { ...owner, text: handoff!.linkedText! } : owner ?? {
       text: message, origin: { kind: "agent", role: "gateway", conversationId: attribution.conversationId! },
     },
     // Separate from direct send: equal client keys on different tools are
@@ -9507,13 +9609,19 @@ function assertLinkedSeatRecipient(args: McpToolArgs): void {
     throw new McpToolRefusal(LINKED_RECIPIENT_REFUSAL.message, { code: LINKED_RECIPIENT_REFUSAL.code, outcome: "not-executed" });
 }
 
+/** A linked seat is reached by this project's designated seat, or by a live
+ * owner-tier relay run for its target's project (D5). A designated seat of
+ * another project keeps seat authorship and stays refused. Requester tier,
+ * guests, stages and workers are refused before any link is read. */
 function resolveRemoteSeatMachine(machine: string, project: string, dependencies: ViewerMcpDomainDependencies, exactInstallOnly = false) {
   if (isLinkedLegatusTarget(project)) refuseLinkedLegatus();
   const caller = attributionOf(dependencies);
-  const seat = (dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources()))
-    .find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
-  if (!seat || caller.via || hasRequesterRelayCustody(seat.conversationId))
-    throw new McpToolRefusal("only this project's designated seat may relay over a link", { code: "orchestrator_relay_refused", retryable: false });
+  const seats = dependencies.authorizedSeats?.() ?? authorizedManagerSeats(productionManagerAuthoritySources());
+  const seat = seats.find(seat => seat.conversationId === caller.conversationId && seat.project && canonicalOrchestratorProject(seat.project) === project);
+  const owner = !seat && caller.kind === "agent" && !caller.via && !!caller.conversationId
+    && !seats.some(seat => seat.conversationId === caller.conversationId) && linkedOwnerRelayAllowed(caller.conversationId, project);
+  if ((!seat && !owner) || caller.via || !caller.conversationId || hasRequesterRelayCustody(caller.conversationId))
+    throw new McpToolRefusal("only this project's designated seat or a live owner relay for this project may relay over a link", { code: "orchestrator_relay_refused", retryable: false });
   try { return resolveSeatMessageMachine(machine, project, { exactInstallOnly }); }
   catch (error) {
     if (error instanceof SeatMessageRefusal) throw new McpToolRefusal(error.message, { code: error.code, outcome: "not-executed", nextAction: "new-request-permitted" });

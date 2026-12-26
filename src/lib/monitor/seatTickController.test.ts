@@ -1768,7 +1768,7 @@ describe("seat authentication recovery through production seams", () => {
     }, "codex");
   });
 
-  test.each(["login", "migration"] as const)("a board capacity refusal retains the authentication notice through %s", async (recovery) => {
+  test.each(["login", "migration"] as const)("a refused authentication notice reaches a full board after %s", async (recovery) => {
     await authFixture(false, async (f) => {
       const { BOARD_TASKS_PER_PROJECT_LIMIT, createTask } = await import("@/lib/tasks/commands");
       const { mutateTasksFile } = await import("@/lib/tasks/store");
@@ -1782,6 +1782,7 @@ describe("seat authentication recovery through production seams", () => {
         }
         return { state: { tasks, recentCreates: receipts }, result: true };
       }, tasksFile);
+      f.rig.deps.ensureCard = () => false;
       await f.check();
       expect(f.cards()).toHaveLength(0);
       expect(f.row().authIncident?.notice?.card).toBe(false);
@@ -1794,7 +1795,7 @@ describe("seat authentication recovery through production seams", () => {
       expect(f.rig.sent.length).toBeGreaterThan(0);
       expect(f.row().authCardsOwed?.map(notice => notice.id)).toEqual([id]);
       expect((await f.restartAuthentication()).authCardsOwed?.map(notice => notice.id)).toEqual([id]);
-      mutateTasksFile((loaded) => ({ state: { ...loaded, tasks: loaded.tasks.map(task => ({ ...task, board: "hidden" as const })) }, result: true }), tasksFile);
+      delete f.rig.deps.ensureCard;
       await f.check(); await f.check();
       expect(f.cards()).toHaveLength(1);
       expect(f.cards()[0]?.status).toBe("done");

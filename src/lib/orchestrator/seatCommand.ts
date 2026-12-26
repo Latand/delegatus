@@ -371,6 +371,8 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     defer: autonomous ? startDeferredSpawnWork : productionSpawnCommandDependencies.defer,
     autonomousAdmissionHeld: () => autonomous && !!activeDrain(),
     seatRecovery: admission?.seatRecovery,
+    rotationIncumbent: admission?.seatRecovery && String(body.clientAttemptId).startsWith("seat-autorotate-")
+      ? admission.automaticReplacement?.conversationId : undefined,
     seatRulesInFile: admission?.seatRulesInFile,
     projectStartAdmission: admission?.assertProjectStart,
     assertAccountAdmission: admission?.assertAccount,
