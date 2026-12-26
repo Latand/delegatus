@@ -5687,7 +5687,10 @@ export class SqliteAgentRegistryStore {
       if (host) residentHosts.add(key, host);
       yield;
     }
-    const nextCache: NonNullable<typeof this.coldViewCache> = { signature,legacy,residentHosts,headers,coldKeys,coldIds,grouped,coldSignatures,forgets: this.coldGrantForgets,syntheticOwners,synthetic,hotSources: new Map(),collections: new Map() };
+    const nextCache: NonNullable<typeof prior> = {
+      signature, legacy, residentHosts, headers, coldKeys, coldIds, grouped, coldSignatures,
+      forgets: this.coldGrantForgets, syntheticOwners, synthetic, hotSources: new Map(), collections: new Map(),
+    };
     const reused = new Set<RowCollection>();
     /* Collections whose archived versions and pinned decisions are the ones
        the previous build held: only their hot rows differ, so the accessors
