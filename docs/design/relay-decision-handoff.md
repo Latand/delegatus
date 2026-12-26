@@ -23,6 +23,15 @@ the November diagnosis and design; where they differ, this section holds.
   requests only a single open one is named; any other choice would be a guess.
   A revision comes only from a stage that judges: a review loop, a reviewer or a
   visual critic. A report carries one only when it asks something.
+  The revision appears beside a pull request only when that is the lane's own:
+  the one it delivers to, else the only one its links leave. A pull request
+  address counts only in the project's repository, under its current or a former
+  name; `#N` and `PR N` mean this project's numbers.
+- **A retried form keeps its first message.** The journal refuses a retried key
+  whose message changed, so the form's receipt stores the pull request and
+  revision its first attempt named until the send settles. A resend after a rate
+  limit uses them even when the task has gained a pull request or a review since.
+  Readers of the receipt do not get this field.
 - **Visible references.** A decision form goes only to the paired owner's private
   chat. It shows "PR #N" with its link and the checked revision; without a pull
   request its own page link is the reference. A report in the owner's own

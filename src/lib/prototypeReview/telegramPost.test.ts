@@ -19,6 +19,7 @@ import { criticLane } from "./criticGate.fixture";
 import { telegramRound, telegramTask } from "./telegram.fixture";
 import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary } from "./telegramPost";
 import { prototypeTelegramLink } from "./telegramLink";
+import { safeTelegramPost } from "./telegramPostFailure";
 import { markTelegramPostSeatNotified, telegramPostSignals, type TelegramPostSignalDelivery } from "./telegramPostSignals";
 import { dismissAttention } from "@/lib/attention/dismissals";
 import type { PrototypeDecision, PrototypeReviewRound, PrototypeTelegramPost } from "./types";
@@ -921,6 +922,62 @@ test("a published form finds the pull request of its task by itself", async () =
   expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "sent" });
   expect(JSON.stringify(transport.callsOf("sendRichMessage")[0]!.params)).toContain("https://github.com/example/orchard/pull/27");
   expect(store.sendRow("prototype-review", round.id)?.state).toBe("sent");
+});
+
+describe("a rate-limited form whose subject changes before the resend", () => {
+  const github = "https://github.com/example/orchard/pull";
+  const link = (number: number) => ({ repository: "example/orchard", number, kind: "pr" as const, addedAt: "2026-10-11T12:00:00Z", addedBy: "operator" as const });
+  async function refusedForm(key: string, before: number[]) {
+    const { store, transport } = await connected();
+    transport.handlers.getChat = () => ok({ id: 41, type: "private", first_name: "Owner" });
+    const round = { ...telegramRound(key), variants: [] };
+    saveTasks([{ ...telegramTask([round]), workLinks: before.map(link) }]);
+    updateRelayStore(s => ({ ...s, relays: [destinationRelay()] }));
+    transport.script("sendRichMessage", refused(429, "Too Many Requests"), ok({ message_id: 10, date: 1 }));
+    expect(await postPrototypeReviewToTelegram(round)).toMatchObject({ state: "failed", reason: "rate_limited" });
+    const change = (numbers: number[]) => saveTasks(loadTasks().map(task => ({ ...task, workLinks: numbers.map(link) })));
+    const held = () => findPrototypeRound(round.taskId, round.id)!;
+    const sent = () => transport.callsOf("sendRichMessage").map(call => JSON.stringify(call.params.rich_message));
+    return { store, round, change, held, sent };
+  }
+
+  test.each([["gains one", [], [27]], ["moves to another", [27], [31]]] as const)("sends the first message when its task %s", async (_name, before, after) => {
+    const { store, round, change, held, sent } = await refusedForm("subject-retry", [...before]);
+    change([...after]);
+    expect(await postPrototypeReviewToTelegram(held(), `${round.id}:resend:again`)).toMatchObject({ state: "sent", key: round.id });
+    expect(sent()).toHaveLength(2);
+    expect(sent()[1]).toBe(sent()[0]!);
+    expect(sent()[1]!.includes(`${github}/27`)).toBe(before.length > 0);
+    expect(sent()[1]).not.toContain(`${github}/31`);
+    expect(store.sendRow("prototype-review", round.id)?.state).toBe("sent");
+    expect(held().telegramPost).not.toHaveProperty("subject");
+  });
+
+  test("a stopped process resumes the first message", async () => {
+    const { round, change, held, sent } = await refusedForm("subject-stopped", []);
+    // The process stopped after the refusal reached the journal and before it reached the form.
+    mutatePrototypeRound(round.taskId, round.id, item => {
+      const { key, at, subject } = item.telegramPost!;
+      item.telegramPost = { key, state: "pending", at, subject };
+    });
+    change([27]);
+    expect(await postPrototypeReviewToTelegram(held(), round.id)).toMatchObject({ state: "sent", key: round.id });
+    expect(sent()[1]).toBe(sent()[0]!);
+  });
+
+  test("a form refused before subjects were stored resends without one", async () => {
+    const { round, change, held, sent } = await refusedForm("subject-legacy", []);
+    mutatePrototypeRound(round.taskId, round.id, item => { delete item.telegramPost!.subject; });
+    change([27]);
+    expect(await postPrototypeReviewToTelegram(held(), `${round.id}:resend:again`)).toMatchObject({ state: "sent", key: round.id });
+    expect(sent()[1]).toBe(sent()[0]!);
+  });
+
+  test("the stored subject stays out of what readers get", async () => {
+    const { held } = await refusedForm("subject-private", [27]);
+    expect(held().telegramPost!.subject).toMatchObject({ pr: { number: 27 }, revision: null });
+    expect(safeTelegramPost(held().telegramPost)).not.toHaveProperty("subject");
+  });
 });
 
 test("stored media honors 50 slides, variant coverage, WebP, invalid dimensions and unavailable copies", async () => {

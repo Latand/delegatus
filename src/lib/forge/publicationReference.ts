@@ -9,7 +9,7 @@ import { loadTasksByIds } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import { forgeCacheView } from "./cache";
 import { pipelineWorkLinks, taskWorkLinks } from "./resolve";
-import { githubRepositoryOfRemote, type WorkLink } from "./workLinks";
+import { githubRepositoryOfRemote, workLinkKey, type WorkLink } from "./workLinks";
 
 /*
  * What a Telegram publication is about: its pull request, or its Delegatus
@@ -31,15 +31,29 @@ export interface PublicationReference {
   revision: string | null;
 }
 
-type PullRequest = PublicationReference["pr"];
+type PullRequest = Pick<WorkLink, "key" | "number" | "url" | "state">;
+
+const shownPullRequest = (pr: PullRequest | null): PublicationReference["pr"] =>
+  pr && { number: pr.number, url: pr.url, state: pr.state };
 
 /** The only pull request, else the only one still open. Any other choice among
  * several would be a guess, so none is made. */
-function uniquePullRequest(links: readonly WorkLink[]): PullRequest {
+function uniquePullRequest(links: readonly WorkLink[]): PullRequest | null {
   const prs = [...new Map(links.filter(link => link.kind === "pr").map(link => [link.key, link])).values()];
   const open = prs.filter(link => link.state === "open" || link.state === "draft");
-  const only = prs.length === 1 ? prs[0]! : open.length === 1 ? open[0]! : null;
-  return only && { number: only.number, url: only.url, state: only.state };
+  return prs.length === 1 ? prs[0]! : open.length === 1 ? open[0]! : null;
+}
+
+/** The pull request a lane delivers to, else the only one its links leave. */
+function ownPullRequest(lane: Pipeline): PullRequest | null {
+  const { links } = pipelineWorkLinks(lane);
+  return links.find(link => link.via.includes("delivery-pr")) ?? uniquePullRequest(links);
+}
+
+/** A lane's checked revision belongs to that lane's pull request. Next to any
+ * other pull request it would name a commit that one never contained. */
+function revisionBeside(pr: PullRequest | null, lane: Pipeline, source?: { stageId?: string; attempt?: number }): string | null {
+  return !pr || ownPullRequest(lane)?.key === pr.key ? checkedRevision(lane, source) : null;
 }
 
 /** The checked revision as a page of its pull request. */
@@ -89,8 +103,8 @@ export function formPublicationReference(round: Pick<PrototypeReviewRound, "id" 
   const pr = (lane ? uniquePullRequest(pipelineWorkLinks(lane).links) : null)
     ?? pullRequestNamed(project, text)
     ?? (task ? uniquePullRequest(taskWorkLinks(task, lanes).links) : null);
-  return { taskId: round.taskId, pipelineId: single?.id ?? null, pr, link: pr ? null : prototypeTelegramLink(round),
-    revision: single ? checkedRevision(single, lane ? round.source : undefined) : null };
+  return { taskId: round.taskId, pipelineId: single?.id ?? null, pr: shownPullRequest(pr), link: pr ? null : prototypeTelegramLink(round),
+    revision: single ? revisionBeside(pr, single, lane ? round.source : undefined) : null };
 }
 
 export type ReportSubject = {
@@ -125,16 +139,30 @@ export function reportPublicationReference(report: ReportSubject): PublicationRe
     ? uniquePullRequest([...named.values()].flatMap(lane => pipelineWorkLinks(lane).links))
     : null) ?? uniquePullRequest(tasks.flatMap(task => taskWorkLinks(task, [...lanes.values()]).links));
   const taskId = tasks.length === 1 ? tasks[0]!.id : !tasks.length && single?.taskIds.length === 1 ? single.taskIds[0]! : null;
-  return { taskId, pipelineId: single?.id ?? null, pr, link: pr || !taskId ? null : taskTelegramLink(taskId),
-    revision: single && asksAboutRevision.has(report.class) ? checkedRevision(single) : null };
+  return { taskId, pipelineId: single?.id ?? null, pr: shownPullRequest(pr), link: pr || !taskId ? null : taskTelegramLink(taskId),
+    revision: single && asksAboutRevision.has(report.class) ? revisionBeside(pr, single) : null };
 }
 
-/** The one pull request of this project the text names by number. */
-function pullRequestNamed(project: string, text: string): PullRequest {
+/** One web address. Two addresses can stand side by side in Markdown. */
+const ADDRESS = /(?:https?:\/\/|(?<![\w.@/-])(?:www\.)?github\.com\/)(?:(?!https?:\/\/)[^\s<>"])+/giu;
+const PULL_ADDRESS = /^(?:https?:\/\/)?((?:www\.)?github\.com\/[^/]+\/[^/]+)\/pulls?\/(\d{1,7})\b/iu;
+
+/** The one pull request of this project the text names, by number or by its
+ * address. An address in another repository names none, whatever its number. */
+function pullRequestNamed(project: string, text: string): PullRequest | null {
   const repository = githubRepositoryOfRemote(recordedProjectRemote(project));
-  const view = repository ? forgeCacheView().repository(repository) : null;
+  const cache = forgeCacheView();
+  const view = repository ? cache.repository(repository) : null;
   if (!view) return null;
-  const numbers = new Set([...text.matchAll(/(?:(?<![\w&])#|\bPR\s+#?|\/pull\/)(\d{1,7})\b/gu)].map(match => Number(match[1])));
+  const numbers = new Set<number>();
+  const prose = text.replace(ADDRESS, address => {
+    const pull = PULL_ADDRESS.exec(address);
+    const named = pull && githubRepositoryOfRemote(pull[1]);
+    if (named && cache.repository(named)?.canonical === view.canonical) numbers.add(Number(pull[2]));
+    return " · ";
+  });
+  for (const match of prose.matchAll(/(?:(?<![\w&])#|\bPR\s+#?)(\d{1,7})\b/gu)) numbers.add(Number(match[1]));
   const known = [...numbers].flatMap(number => view.pr(number) ?? []);
-  return known.length === 1 ? { number: known[0]!.number, url: known[0]!.url, state: known[0]!.state } : null;
+  return known.length === 1 ? { key: workLinkKey(view.canonical, known[0]!.number), number: known[0]!.number,
+    url: known[0]!.url, state: known[0]!.state } : null;
 }

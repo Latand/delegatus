@@ -97,3 +97,59 @@ test("of several pull requests only a single open one is named; otherwise the ta
   expect(reportPublicationReference(subject)).toMatchObject({ pr: null, link: taskTelegramLink(task.id) });
   expect(reportPublicationReference({ ...subject, body: "PR 28 or PR 29?" })).toMatchObject({ pr: null });
 });
+
+test("a form or report that names another pull request shows it without its lane's revision", () => {
+  const { lane, round, task, store, report } = orchard({ 27: "open", 31: "open" });
+  round.source = { conversationId: null };
+  store();
+  const about = (title: string) => formPublicationReference({ ...round, title }, task);
+  const other = { pipelineId: lane.id, pr: { number: 31 }, revision: null };
+  expect(about("Merge PR #31 first?")).toMatchObject(other);
+  expect(reportPublicationReference(report({ body: `${lane.id} waits for PR 31. Keep the labels?` }))).toMatchObject(other);
+  const own = { pipelineId: lane.id, pr: { number: 27 }, revision: publicationHead };
+  expect(about("Merge PR #27 first?")).toMatchObject(own);
+  expect(reportPublicationReference(report({ body: `${lane.id} waits for PR 27. Keep the labels?` }))).toMatchObject(own);
+  // A pull request linked by hand is not the one the lane delivers.
+  lane.workLinks = [link(31)];
+  store();
+  expect(about("Merge PR #31 first?")).toMatchObject(other);
+});
+
+test("a lane without a pull request lends its revision to none", () => {
+  const { lane, round, task, store, report } = orchard({ 31: "open" });
+  delete lane.delivery;
+  task.workLinks = [];
+  store();
+  expect(formPublicationReference({ ...round, title: "Merge PR #31 first?" }, task)).toMatchObject({ pr: { number: 31 }, revision: null });
+  expect(reportPublicationReference(report({ body: `${lane.id} waits for PR 31. Keep the labels?` }))).toMatchObject({ pr: { number: 31 }, revision: null });
+  // On its own page the form still names what its lane checked.
+  expect(formPublicationReference(round, task)).toMatchObject({ pr: null, link: prototypeTelegramLink(round), revision: publicationHead });
+});
+
+test("a pull request address counts only in this project's repository", () => {
+  const { round, task, store, report } = orchard({ 27: "open", 31: "open" });
+  round.source = { conversationId: null };
+  store();
+  const linked = (href: string) => formPublicationReference({ ...round, questions: [{ id: "fix", text: "Take the fix?",
+    options: [{ id: "yes", label: "Yes", recommended: true }, { id: "no", label: "No" }], links: [{ label: "Fix", href }] }] }, task).pr?.number;
+  for (const foreign of ["https://github.com/elsewhere/library/pull/31", "https://github.com/example/orchard-fork/pull/31",
+    "https://code.example/example/orchard/pull/31", "https://code.example/github.com/example/orchard/pull/31",
+    "https://github.com/elsewhere/library/issues/5/#31"]) {
+    expect([foreign, linked(foreign)]).toEqual([foreign, 27]);
+    expect(reportPublicationReference(report({ body: `Take ${foreign}?` })).pr).toBeNull();
+  }
+  for (const own of ["https://github.com/example/orchard/pull/31", "https://www.github.com/Example/Orchard/pull/31/files#diff-1"])
+    expect([own, linked(own)]).toEqual([own, 31]);
+  const named = (body: string) => reportPublicationReference(report({ body })).pr?.number;
+  expect(named("Merge github.com/example/orchard/pull/31, please?")).toBe(31);
+  expect(named("Take https://github.com/elsewhere/library/pull/27 into #31?")).toBe(31);
+  // Two of this project's pull requests stay a choice, so neither is named.
+  expect(named("[a](https://github.com/example/orchard/pull/27)[b](https://github.com/example/orchard/pull/31)?")).toBeUndefined();
+});
+
+test("an address under the repository's former name still names its pull request", () => {
+  const { store, report } = orchard({ 31: "open" });
+  store();
+  updateForgeCache(data => { data.repositories["example/grove"] = { ...emptyRepositoryEntry(), canonical: "example/orchard" }; });
+  expect(reportPublicationReference(report({ body: "Merge https://github.com/example/grove/pull/31?" }))).toMatchObject({ pr: { number: 31 } });
+});
