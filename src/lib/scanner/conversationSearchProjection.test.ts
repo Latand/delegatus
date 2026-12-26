@@ -192,6 +192,68 @@ test("new, changed and removed conversations reach a full cache at the cost of t
   } finally { cache.close(); }
 });
 
+test("a new arrival can displace an older row in its own batch exactly once", async () => {
+  for (const changeVictim of [false, true]) {
+    const { store, filename } = fixture({ entries: 30, bytes: 100_000 });
+    const catalog = Array.from({ length: 36 }, (_, n) => ({ ...row(n), mtime: 100 - n }));
+    await store.prepare(catalog, { readText: text });
+    const arrival = { ...row(99), mtime: 75.5 };
+    const next = catalog.toSpliced(25, 0, arrival);
+    // A changed victim is also a hydration candidate. Its old bytes and
+    // slot have already been spent on the arrival.
+    if (changeVictim) next[30] = { ...next[30], size: 101 };
+    const cache = watch(filename);
+    try {
+      await store.prepare(next, { readText: text });
+      expect(cache.names()).toEqual(next.slice(0, 30).map(entry => entry.name));
+      const before = cache.commits();
+      expect(await store.search([arrival], "orchard", { readText: async () => { throw new Error("arrival was missed"); } })).toHaveLength(1);
+      await store.prepare(next, { readText: text });
+      expect(cache.commits()).toBe(before);
+      expect(cache.totals().rows).toBe(30);
+    } finally { cache.close(); }
+  }
+});
+
+test("registry overlays share the byte budget and still match the cached prompt when refused", async () => {
+  const { store, filename } = fixture({ entries: 100, bytes: 850 });
+  const catalog = [row(1), row(2)];
+  await store.prepare(catalog, { readText: text });
+  const cache = watch(filename);
+  const title = "Renamed " + "a".repeat(110);
+  const moved = catalog.map(entry => ({ ...entry, project: "Moved" + "й".repeat(70) }));
+  const readText = async () => { throw new Error("registry change reopened a transcript"); };
+  const renamed = { readText, projectTitle: (entry: { title: string }) => { entry.title = title; } };
+  try {
+    const before = cache.commits();
+    const initial = cache.totals();
+    expect(initial.rows).toBe(2);
+    expect(initial.bytes).toBeLessThanOrEqual(850);
+    for (let round = 0; round < 2; round++) {
+      const result = await store.searchWithin(catalog, "renamed orchard", 6000, renamed);
+      expect(result).toEqual({ examined: 2, matches: catalog.map(entry => ({ ...entry, title })) });
+      expect(cache.totals()).toEqual(initial);
+      expect(await store.search(catalog, "title", renamed)).toEqual([]);
+      expect(cache.totals()).toEqual(initial);
+      expect(await store.search(moved, "moved orchard", { readText })).toHaveLength(2);
+      expect(cache.totals()).toEqual(initial);
+      expect(await store.search(moved, "selected", renamed)).toEqual([]);
+      expect(cache.totals()).toEqual(initial);
+      await store.prepare(catalog, { readText });
+      expect(cache.totals()).toEqual(initial);
+      expect(cache.commits()).toBe(before);
+    }
+    // A smaller change fits once. Reject the second change in the same batch.
+    const options = { readText, projectTitle: (entry: { title: string }) => { entry.title = "short" + "x".repeat(40); } };
+    expect(await store.search(catalog, "short", options)).toHaveLength(2);
+    expect(cache.totals().bytes).toBe(initial.bytes + 2 * (45 - "Title 1".length));
+    expect(cache.totals().bytes).toBeLessThanOrEqual(850);
+    const settled = cache.commits();
+    expect(await store.search(catalog, "short", options)).toHaveLength(2);
+    expect(cache.commits()).toBe(settled);
+  } finally { cache.close(); }
+});
+
 test("a pass does not put back the title and project that a search applied", async () => {
   const { store, filename } = fixture();
   const catalog = [row(1), row(2)];
@@ -361,9 +423,35 @@ test("SQLite admission yields while a peer holds the write lock, then resumes", 
   }
 });
 
-test("persisted text survives a real process restart", async () => {
-  const { filename, root } = fixture();
-  const run = async (mode: string) => {
+test("a peer spending the remaining space during writer admission forces a new budget", async () => {
+  const { store, filename } = fixture({ entries: 2, bytes: 850 });
+  const catalog = [row(1), row(2)];
+  await store.prepare(catalog, { readText: text });
+  const peer = new Database(filename);
+  peer.exec("BEGIN IMMEDIATE");
+  const title = "Renamed " + "x".repeat(37);
+  const pending = store.search([catalog[0]], "renamed orchard", { projectTitle: entry => { entry.title = title; } });
+  try {
+    let settled = false;
+    void pending.finally(() => { settled = true; }).catch(() => {});
+    const waiting = () => stateLockWaitsInFlight().some(wait => wait.callSite === "catalog.search.update");
+    while (!settled && !waiting()) await new Promise<void>(resolve => setImmediate(resolve));
+    expect(waiting()).toBe(true);
+    peer.query("UPDATE texts SET displayed=?, displayFold=?, bytes=bytes+76 WHERE path=?")
+      .run(title, title.toLowerCase(), catalog[1].path);
+    peer.exec("COMMIT");
+    expect(await pending).toEqual([{ ...catalog[0], title }]);
+    expect(peer.query<{ bytes: number }, []>("SELECT bytes FROM meta").get()!.bytes).toBeLessThanOrEqual(850);
+    expect(peer.query("SELECT displayed FROM texts WHERE path=?").get(catalog[0].path)).toEqual({ displayed: "Title 1" });
+  } finally {
+    if (peer.inTransaction) peer.exec("ROLLBACK");
+    peer.close();
+    await pending.catch(() => {});
+  }
+});
+
+function restart(root: string, filename: string) {
+  return async (mode: string) => {
     const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "conversationSearchProjection.fixture.ts"), filename, mode], {
       env: { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, "config"), TMPDIR: root, LLV_STATE_DIR: path.join(root, "state") },
       stdout: "pipe", stderr: "pipe",
@@ -372,6 +460,11 @@ test("persisted text survives a real process restart", async () => {
     assertStateChildSuccess(code, stderr);
     return JSON.parse(stdout);
   };
+}
+
+test("persisted text survives a real process restart", async () => {
+  const { filename, root } = fixture();
+  const run = restart(root, filename);
   expect(await run("seed")).toEqual({ reads: 1, matches: 1, retained: 1 });
   expect(await run("reopen")).toEqual({ reads: 0, matches: 1, retained: 1 });
   fs.unlinkSync(filename);
@@ -386,18 +479,47 @@ test("persisted text survives a real process restart", async () => {
   } finally { cache.close(); }
 });
 
-test("a file at its page ceiling refuses new rows, and removing its three files rebuilds the cache", async () => {
+test("page pressure survives process restarts without attempting the same writes", async () => {
+  const { filename, root } = fixture();
+  const run = restart(root, filename);
+  expect(await run("pages-seed")).toEqual({ retained: 24, matches: 24, examined: 24 });
+  const db = new Database(filename);
+  try {
+    expect(db.query<{ page_count: number }, []>("PRAGMA page_count").get()!.page_count).toBeLessThanOrEqual(1024);
+    // A failed INSERT would be invisible to data_version after rollback.
+    db.exec("CREATE TRIGGER forbid_retry BEFORE INSERT ON texts BEGIN SELECT RAISE(ABORT,'retried full batch'); END");
+    const cache = watch(filename);
+    try {
+      const before = cache.commits();
+      for (const mode of ["pages-reopen", "pages-changed"]) {
+        expect(await run(mode)).toEqual({ retained: 24, matches: 24, examined: 24 });
+        expect(cache.commits()).toBe(before);
+      }
+    } finally { cache.close(); }
+  } finally { db.close(); }
+});
+
+test("SQLITE_FULL rolls back a mixed batch, matches it uncached and stops repeat writes", async () => {
   const { store, filename } = fixture();
   const catalog = [row(1), row(2)];
-  const added = [...catalog, row(3)];
+  const added = [catalog[0], { ...catalog[1], size: 101 }, row(3)];
   const readText = async (entry: ConversationCatalogEntry) => ({ title: null, firstPrompt: "orchard ".repeat(4_000) + entry.name });
   await store.prepare(catalog, { readText });
-  // SQLite raises a lower ceiling to the current size: this is how a release
-  // with a smaller limit opens a file that has outgrown it.
-  (store as unknown as { db: Database }).db.exec("PRAGMA max_page_count=1");
-  expect(await store.search(catalog, "orchard", { readText })).toHaveLength(2);
-  await expect(store.search(added, "orchard", { readText })).rejects.toThrow("database or disk is full");
-  await expect(store.prepare(added, { readText })).rejects.toThrow();
+  // Lower the actual SQLite ceiling behind admission's back. Replacing
+  // the second row succeeds before the insert exhausts the file.
+  const db = (store as unknown as { db: Database }).db;
+  db.exec("PRAGMA max_page_count=1");
+  const totals = () => db.query("SELECT * FROM meta").get();
+  const before = totals();
+  const projectTitle = (entry: { title: string }) => { entry.title = "Updated title"; };
+  const result = await store.searchWithin(added, "updated orchard", 6000, { readText, projectTitle });
+  expect(result).toEqual({ examined: 3, matches: added.map(entry => ({ ...entry, title: "Updated title" })) });
+  expect(db.inTransaction).toBe(false);
+  expect(totals()).toEqual(before);
+  db.exec("CREATE TEMP TRIGGER forbid_retry BEFORE INSERT ON texts BEGIN SELECT RAISE(ABORT,'retried full batch'); END");
+  await store.prepare([...catalog, row(3)], { readText });
+  expect(await store.search(added, "updated orchard", { readText, projectTitle })).toHaveLength(3);
+  expect(totals()).toEqual(before);
   store.close();
   for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(filename + suffix, { force: true });
   expect(await store.search(added, "orchard", { readText })).toHaveLength(3);

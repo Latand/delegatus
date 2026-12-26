@@ -19,6 +19,8 @@ const MAX_ENTRIES = 100_000;
 const MAX_BYTES = 1536 * 1024 * 1024;
 /** 2 GiB of 4 KiB pages: the text above plus page overhead and indexes. */
 const MAX_PAGES = 524_288;
+// Stop net growth with one batch of transcript heads left for replacements.
+const PAGE_RESERVE = BATCH * Math.ceil(HEAD_READ_CHUNK_BYTES / 4096);
 const WAIT_MS = 4_000;
 const SEARCH_MS = 11_000;
 const PREPARE_MS = 120_000;
@@ -27,11 +29,10 @@ const searchIndexes = declaredIndexes([
 ]);
 type Entry = ConversationCatalogEntry;
 type Metadata = { path: string; size: number; mtime: number; engine: string; sourceTitle: string; kind: string; title: string; displayed: string; project: string };
-type Hydrated = { entry: Entry; text: ConversationSearchText };
-type TextRow = { entry: Entry; title: string; displayed: string; displayFold: string; promptFold: string; projectFold: string; bytes: number };
-/** One preparation pass over the whole catalog, newest first. `at` is the
- * position after the current batch: rows before it are in use. */
-interface PreparationPass { victims: AsyncGenerator<{ path: string; at: number }>; at: number; full: boolean }
+type Hydrated = { at: number; entry: Entry; text: ConversationSearchText };
+type TextRow = { at: number; entry: Entry; title: string; displayed: string; displayFold: string; promptFold: string; projectFold: string; bytes: number };
+/** Newest first. The offset includes warm rows skipped by hydration. */
+interface PreparationPass { newest: readonly Entry[]; victims: AsyncGenerator<{ path: string; at: number }>; offset: number; full: boolean }
 class ProjectionChanged extends Error {}
 interface SearchOptions {
   signal?: AbortSignal;
@@ -43,9 +44,9 @@ interface SearchOptions {
  * still have to be searched. */
 export interface ConversationSearchProgress { matches: Entry[]; examined: number }
 
-export function conversationSearchMatchSql(count: number): string {
+export function conversationSearchMatchSql(count: number, overlay = false): string {
   return `SELECT path,size,mtime,engine,sourceTitle,kind,title,displayed,project,
-    NOT EXISTS(SELECT 1 FROM json_each(?) AS term WHERE instr(displayFold || char(10) || promptFold || char(10) || projectFold,term.value)=0) AS matched
+    NOT EXISTS(SELECT 1 FROM json_each(?) AS term WHERE instr(${overlay ? "?" : "displayFold"} || char(10) || promptFold || char(10) || ${overlay ? "?" : "projectFold"},term.value)=0) AS matched
     FROM texts WHERE path IN (${Array.from({ length: count }, () => "?").join(",")})`;
 }
 
@@ -81,7 +82,8 @@ export class ConversationSearchProjection {
   private preparation?: Promise<void>;
   /** The last pass left conversations out; a search must not take their room. */
   private full = false;
-  constructor(private filename: string, private limits = { entries: MAX_ENTRIES, bytes: MAX_BYTES }) {}
+  private pageBudget?: number;
+  constructor(private filename: string, private limits: { entries: number; bytes: number; pages?: number } = { entries: MAX_ENTRIES, bytes: MAX_BYTES }) {}
 
   /** Searches the whole catalog or rejects. */
   search(catalog: readonly Entry[], query: string, options: SearchOptions = {}): Promise<Entry[]> {
@@ -121,11 +123,12 @@ export class ConversationSearchProjection {
           try {
             const batch = catalog.slice(start, start + BATCH);
             const placeholders = batch.map(() => "?").join(",");
+            const version = this.dataVersion();
             const previous = new Map(this.db!.query<Metadata, string[]>(`SELECT path,size,mtime,engine,sourceTitle,kind,title,displayed,project FROM texts WHERE path IN (${placeholders})`).all(...batch.map(entry => entry.path)).map(row => [row.path, row]));
-            const hydration = await Promise.allSettled(batch.map(async entry => {
+            const hydration = await Promise.allSettled(batch.map(async (entry, index) => {
               const old = previous.get(entry.path);
               const valid = old && old.size === entry.size && old.mtime === entry.mtime && old.engine === entry.engine && old.sourceTitle === entry.title && old.kind === entry.kind;
-              return valid ? null : { entry, text: await (options.readText ?? readText)(entry) };
+              return valid ? null : { at: (options.pass?.offset ?? 0) + index, entry, text: await (options.readText ?? readText)(entry) };
             }));
             // Await every owned file read/close before rejecting a failed batch.
             const failure = hydration.find(result => result.status === "rejected");
@@ -145,43 +148,76 @@ export class ConversationSearchProjection {
               options.projectTitle?.(display);
               displayed.set(entry.path, display.title);
             }
-            const changedPaths = new Set(changed.map(row => row.entry.path));
             // Search applies registry titles and projects that a pass does not
             // know. A pass must not put the catalog's own values back.
             const updated = options.pass ? [] : batch.filter(entry => {
               const old = previous.get(entry.path);
-              return !changedPaths.has(entry.path) && (old!.displayed !== displayed.get(entry.path) || old!.project !== entry.project);
+              return !textByPath.has(entry.path) && (old!.displayed !== displayed.get(entry.path) || old!.project !== entry.project);
+            }).map(entry => {
+              const old = previous.get(entry.path)!;
+              const display = displayed.get(entry.path)!;
+              const delta = 2 * (Buffer.byteLength(display) - Buffer.byteLength(old.displayed)
+                + Buffer.byteLength(entry.project) - Buffer.byteLength(old.project));
+              return { entry, display, delta };
             });
-            const texts = changed.map(({ entry, text }): TextRow => {
+            const texts = changed.map(({ at, entry, text }): TextRow => {
               const title = baseTitles.get(entry.path)!;
               const display = displayed.get(entry.path)!;
               const promptFold = (text.firstPrompt ?? "").toLocaleLowerCase();
-              return { entry, title, displayed: display, displayFold: display.toLocaleLowerCase(), promptFold, projectFold: entry.project.toLocaleLowerCase(),
+              return { at, entry, title, displayed: display, displayFold: display.toLocaleLowerCase(), promptFold, projectFold: entry.project.toLocaleLowerCase(),
                 bytes: Buffer.byteLength(promptFold) + 2 * Buffer.byteLength(entry.path + entry.title + title + display + entry.project) + 256 };
             });
-            const { stored, evicted } = await this.admit(texts, signal, options.pass);
-            const unstored = new Map(texts.slice(stored.length).map(row => [row.entry.path, row]));
-            const cached = batch.filter(entry => !unstored.has(entry.path));
-            const select = () => {
+            const { stored, evicted, remaining } = await this.admit(texts, updated.length > 0, signal, options.pass);
+            let room = remaining;
+            const accepted = updated.filter(({ delta }) => {
+              if (delta > room) return false;
+              room -= delta;
+              return true;
+            });
+            const select = (written: boolean) => {
               if (options.pass) return [];
+              const unstored = new Map(texts.slice(written ? stored.length : 0).map(row => [row.entry.path, row]));
+              const overlay = updated.filter(update => !written || !accepted.includes(update));
+              const overridden = new Set(overlay.map(update => update.entry.path));
+              const cached = batch.filter(entry => !unstored.has(entry.path) && !overridden.has(entry.path));
               const rows = cached.length ? this.db!.query<Metadata & { matched: number }, string[]>(conversationSearchMatchSql(cached.length)).all(JSON.stringify(terms), ...cached.map(entry => entry.path)) : [];
+              // Match a refused overlay against the cached prompt without
+              // reading it into JS or matching the superseded title/project.
+              for (const { entry, display } of overlay) {
+                const row = this.db!.query<Metadata & { matched: number }, string[]>(conversationSearchMatchSql(1, true))
+                  .get(JSON.stringify(terms), display.toLocaleLowerCase(), entry.project.toLocaleLowerCase(), entry.path);
+                if (!row) throw new ProjectionChanged();
+                rows.push(row);
+              }
               // Another Viewer generation may have replaced a row while hydration
               // or async writer admission yielded. Validate in the same statement
               // that matches the text; never return that other version's result.
               const current = new Map(rows.map(row => [row.path, row]));
-              for (const entry of cached) {
+              for (const entry of batch) {
+                if (unstored.has(entry.path)) continue;
                 const row = current.get(entry.path);
-                if (!row || row.size !== entry.size || row.mtime !== entry.mtime || row.engine !== entry.engine || row.sourceTitle !== entry.title || row.kind !== entry.kind || row.displayed !== displayed.get(entry.path) || row.project !== entry.project) throw new ProjectionChanged();
+                if (!row || row.size !== entry.size || row.mtime !== entry.mtime || row.engine !== entry.engine || row.sourceTitle !== entry.title || row.kind !== entry.kind || row.title !== baseTitles.get(entry.path)) throw new ProjectionChanged();
+                if (!overridden.has(entry.path) && (row.displayed !== displayed.get(entry.path) || row.project !== entry.project)) throw new ProjectionChanged();
               }
               const paths = new Set(rows.filter(row => row.matched).map(row => row.path));
-              for (const [pathname, row] of unstored) {
+              for (const row of unstored.values()) {
                 const text = `${row.displayFold}\n${row.promptFold}\n${row.projectFold}`;
-                if (terms.every(term => text.includes(term))) paths.add(pathname);
+                if (terms.every(term => text.includes(term))) paths.add(row.entry.path);
               }
               return batch.filter(entry => paths.has(entry.path)).map(entry => ({ ...entry, title: displayed.get(entry.path)!, firstPrompt: "" }));
             };
-            if (stored.length || updated.length) {
-              matches.push(...await this.write(signal, () => {
+            let written = false;
+            if (stored.length || accepted.length) {
+              written = await this.write(signal, () => {
+                // Capacity and victim choices must still describe the file
+                // after waiting for another generation to release the writer.
+                if (version !== this.dataVersion()) {
+                  if (options.pass) {
+                    options.pass.victims = this.victims(options.pass.newest);
+                    options.pass.full = false;
+                  }
+                  throw new ProjectionChanged();
+                }
                 for (const pathname of evicted) this.db!.query("DELETE FROM texts WHERE path=?").run(pathname);
                 for (const { entry, title, displayed: display, displayFold, promptFold, projectFold, bytes } of stored) {
                   this.db!.query(`INSERT INTO texts(path,size,mtime,engine,sourceTitle,kind,title,displayed,project,displayFold,promptFold,projectFold,bytes,seq)
@@ -191,14 +227,14 @@ export class ConversationSearchProjection {
                     .run(entry.path, entry.size, entry.mtime, entry.engine, entry.title, entry.kind, title, display, entry.project, displayFold, promptFold, projectFold, bytes);
                   this.db!.exec("UPDATE meta SET sequence=sequence+1");
                 }
-                for (const entry of updated) {
-                  const display = displayed.get(entry.path)!;
-                  this.db!.query("UPDATE texts SET bytes=bytes+2*(length(CAST(? AS BLOB))-length(CAST(displayed AS BLOB))+length(CAST(? AS BLOB))-length(CAST(project AS BLOB))),displayed=?,displayFold=?,project=?,projectFold=? WHERE path=?")
-                    .run(display, entry.project, display, display.toLocaleLowerCase(), entry.project, entry.project.toLocaleLowerCase(), entry.path);
+                for (const { entry, display, delta } of accepted) {
+                  this.db!.query("UPDATE texts SET bytes=bytes+?,displayed=?,displayFold=?,project=?,projectFold=? WHERE path=?")
+                    .run(delta, display, display.toLocaleLowerCase(), entry.project, entry.project.toLocaleLowerCase(), entry.path);
                 }
-                return select();
-              }));
-            } else matches.push(...withViewerOperation("catalog.search", select));
+              });
+              if (!written && options.pass) options.pass.full = true;
+            }
+            matches.push(...withViewerOperation("catalog.search", () => select(written)));
             examined = start + batch.length;
             // Hydration and SQLite both have bounded slices, even on a warm cache.
             await new Promise<void>(resolve => setImmediate(resolve));
@@ -251,11 +287,11 @@ export class ConversationSearchProjection {
     const job = (async () => {
       const failures: unknown[] = [];
       const newest = catalog.toSorted((left, right) => right.mtime - left.mtime);
-      const pass: PreparationPass = { victims: this.victims(newest), at: 0, full: false };
+      const pass: PreparationPass = { newest, victims: this.victims(newest), offset: 0, full: false };
       for (let offset = 0; offset < newest.length; offset += BATCH) {
-        pass.at = offset + BATCH;
+        pass.offset = offset;
         try {
-          await this.search(newest.slice(offset, pass.at), "", { ...options, pass });
+          await this.search(newest.slice(offset, offset + BATCH), "", { ...options, pass });
         } catch (error) {
           failures.push(error);
         }
@@ -271,7 +307,7 @@ export class ConversationSearchProjection {
     return job;
   }
 
-  close(): void { this.db?.close(); this.db = undefined; }
+  close(): void { this.db?.close(); this.db = undefined; this.pageBudget = undefined; this.full = false; }
 
   retire(): void {
     this.retiring = true;
@@ -296,7 +332,7 @@ export class ConversationSearchProjection {
         // after power loss needs no synchronous flush on every small batch.
         db.exec("PRAGMA synchronous=NORMAL");
         // Bound allocated disk pages as well as the live text payload.
-        db.exec(`PRAGMA max_page_count=${MAX_PAGES}`);
+        db.exec(`PRAGMA max_page_count=${this.limits.pages ?? MAX_PAGES}`);
         const version = db.query<{ user_version: number }, []>("PRAGMA user_version").get()!.user_version;
         if (version !== 0 && version !== 1) throw new Error("unsupported conversation search projection version");
         if (version === 1) {
@@ -327,7 +363,11 @@ export class ConversationSearchProjection {
     }, { signal, waitMs: WAIT_MS });
   }
 
-  private write<T>(signal: AbortSignal, work: () => T): Promise<T> {
+  private dataVersion(): number {
+    return this.db!.query<{ data_version: number }, []>("PRAGMA data_version").get()!.data_version;
+  }
+
+  private write(signal: AbortSignal, work: () => void): Promise<boolean> {
     return waitForStateLock("catalog.search.update", () => withViewerOperation("catalog.search", () => {
       signal.throwIfAborted();
       try { this.db!.exec("BEGIN IMMEDIATE"); }
@@ -336,10 +376,16 @@ export class ConversationSearchProjection {
         throw error;
       }
       try {
-        const result = work();
+        work();
         this.db!.exec("COMMIT");
-        return result;
-      } catch (error) { this.db!.exec("ROLLBACK"); throw error; }
+        return true;
+      } catch (error) {
+        // SQLITE_FULL can roll the transaction back itself.
+        if (this.db!.inTransaction) this.db!.exec("ROLLBACK");
+        if ((error as NodeJS.ErrnoException).code !== "SQLITE_FULL") throw error;
+        this.pageBudget = this.db!.query<{ bytes: number }, []>("SELECT bytes FROM meta").get()!.bytes;
+        return false;
+      }
     }), { signal, waitMs: WAIT_MS });
   }
 
@@ -362,34 +408,43 @@ export class ConversationSearchProjection {
   }
 
   /** The leading rows that fit, and what has to be evicted for them. */
-  private async admit(rows: readonly TextRow[], signal: AbortSignal, pass?: PreparationPass): Promise<{ stored: readonly TextRow[]; evicted: string[] }> {
-    if (!rows.length || (pass ? pass.full : this.full)) return { stored: [], evicted: [] };
+  private async admit(rows: readonly TextRow[], overlays: boolean, signal: AbortSignal, pass?: PreparationPass): Promise<{ stored: readonly TextRow[]; evicted: string[]; remaining: number }> {
+    if (!overlays && (!rows.length || (pass ? pass.full : this.full))) return { stored: [], evicted: [], remaining: 0 };
     const cachedBytes = (pathname: string) => this.db!.query<{ bytes: number }, [string]>("SELECT bytes FROM texts WHERE path=?").get(pathname)?.bytes;
     const total = this.db!.query<{ rows: number; bytes: number }, []>("SELECT rows,bytes FROM meta").get()!;
-    const candidates: string[] = [];
+    // Leave space for a batch of transcript heads and index splits. A
+    // reopened file near the page limit can still replace older rows, but
+    // cannot keep growing just because its accounted text is small.
+    const { used } = this.db!.query<{ used: number }, []>("SELECT page_count - freelist_count AS used FROM pragma_page_count, pragma_freelist_count").get()!;
+    const pages = this.limits.pages ?? MAX_PAGES;
+    const limit = Math.min(this.limits.bytes, this.pageBudget ?? Infinity, used + PAGE_RESERVE >= pages ? total.bytes : Infinity);
+    let remaining = limit - total.bytes;
+    if (pass ? pass.full : this.full) return { stored: [], evicted: [], remaining };
+    const candidates = new Set<string>();
     let evictions = 0;
     let stored = 0;
     for (const row of rows) {
-      const replaced = cachedBytes(row.entry.path);
+      const replaced = candidates.has(row.entry.path) ? undefined : cachedBytes(row.entry.path);
       total.rows += replaced === undefined ? 1 : 0;
       total.bytes += row.bytes - (replaced ?? 0);
-      while (total.rows > this.limits.entries || total.bytes > this.limits.bytes) {
+      while (total.rows > this.limits.entries || total.bytes > limit) {
         signal.throwIfAborted();
         const victim = (await pass?.victims.next())?.value;
-        if (!victim || victim.at < pass!.at) {
+        if (!victim || victim.at <= row.at) {
           if (pass) pass.full = true;
-          return { stored: rows.slice(0, stored), evicted: candidates.slice(0, evictions) };
+          return { stored: rows.slice(0, stored), evicted: [...candidates].slice(0, evictions), remaining };
         }
         const bytes = cachedBytes(victim.path);
         if (bytes === undefined) continue;
-        candidates.push(victim.path);
+        candidates.add(victim.path);
         total.rows--;
         total.bytes -= bytes;
       }
-      evictions = candidates.length;
+      remaining = limit - total.bytes;
+      evictions = candidates.size;
       stored++;
     }
-    return { stored: rows, evicted: candidates };
+    return { stored: rows, evicted: [...candidates], remaining };
   }
 }
 
