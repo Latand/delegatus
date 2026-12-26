@@ -99,6 +99,10 @@ test("an idle Antigravity host settles only the latest turn if activity changes 
 test("a launch exit must still match after checking for a live successor", async () => {
   const { h, tick, attempt } = await reported("antigravity");
   h.setConversationActive(null);
+  const receipt = { state: "completed" as const, launchId: attempt.launchId!, conversationId: attempt.conversationId!,
+    sessionId: attempt.sessionId, "transcript": attempt.agentPath, paneId: null,
+    currentGeneration: true, generationMatches: true, writerClaimReleased: true };
+  h.ports.spawnReceipt = () => receipt;
   let exited = true;
   h.ports.conversationHostExited = (id, launch) => exited && id === attempt.conversationId && launch === attempt.launchId;
   h.ports.conversationHostProcess = async () => ({ state: "alive", pid: 42 });
@@ -106,6 +110,9 @@ test("a launch exit must still match after checking for a live successor", async
   h.ports.conversationHostProcess = async () => { exited = false; return { state: "unknown", pid: null }; };
   expect((await tick()).state).toBe("running");
   exited = true;
+  h.ports.conversationHostProcess = async () => { receipt.currentGeneration = false; return { state: "unknown", pid: null }; };
+  expect((await tick()).state).toBe("running");
+  receipt.currentGeneration = true;
   h.ports.conversationHostProcess = async () => ({ state: "unknown", pid: null });
   expect((await tick()).state).toBe("passed");
 });
@@ -131,7 +138,7 @@ test.each(["before", "during"])("an old launch exit cannot settle a successor re
   let moved = when === "before";
   p.spawnReceipt = launchId => ({ launchId, state: "completed", conversationId: attempt.conversationId!,
     sessionId: attempt.sessionId, "transcript": attempt.agentPath, paneId: null, generationMatches: !moved,
-    currentGeneration: !moved, writerClaimReleased: false });
+    currentGeneration: !moved, writerClaimReleased: !moved });
   p.conversationGeneration = () => moved ? { sessionId: "successor", agentPath: file, engine: "codex",
     accountId: attempt.accountId ?? null, model: attempt.effectiveRole.model, effort: attempt.effectiveRole.effort, serviceTier: null } : null;
   p.pathForConversation = () => moved ? file : attempt.agentPath;

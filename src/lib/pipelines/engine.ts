@@ -2351,10 +2351,7 @@ export function defaultPipelinePorts(
     const ended = entry?.structuredHost?.ended;
     const pending = launchId ? entry?.pendingHostExits?.find(item => item.launchId === launchId) : null;
     const evidence = receipt?.hostExit ?? readHostExit(pending?.process ?? entry?.hostExitProcess ?? entry?.structuredHost?.exitProcess ?? entry?.structuredHost?.process);
-    const ownsExit = !launchId || !!conversation && !!generation && !conversation.supersededBy
-      && stageLaunchGenerationMatches(receipt, { ...generation, engine: conversation.engine }, entry)
-      && entry?.claimOwner === null;
-    return { evidence, ended, ownsExit };
+    return { evidence, ended };
   };
   const exitStatusPending = (conversationId: string, current = snapshot()): boolean => {
     const conversation = current.conversations[conversationId as ViewerConversationId];
@@ -3240,10 +3237,7 @@ export function defaultPipelinePorts(
       return host.present && host.observedIdentity !== null && host.observedIdentity === host.expected?.startIdentity
         ? host.launchedAt : null;
     },
-    conversationHostExited: (conversationId, launchId) => {
-      const end = hostEndEvidence(conversationId, launchId);
-      return Boolean(end?.ownsExit && end.evidence?.exit);
-    },
+    conversationHostExited: (conversationId, launchId) => Boolean(hostEndEvidence(conversationId, launchId)?.evidence?.exit),
     pausedStageHostExit: (attempt) => {
       const { launchId, conversationId } = attempt;
       if (!launchId || !conversationId?.startsWith("conversation_") || attempt.paneId) return null;
@@ -4744,10 +4738,12 @@ async function settleOnRecordedReport(
     const ownsExit = () => {
       if (!attempt.launchId || !attempt.conversationId) return false;
       const owner = ports.spawnReceipt(attempt.launchId);
-      return (!owner || owner.launchId === attempt.launchId && owner.conversationId === attempt.conversationId
-        && owner.generationMatches !== false && owner.currentGeneration !== false && owner.writerClaimReleased !== false
-        && (!owner.transcript || owner.transcript === pathname)
-        && (!owner.sessionId || !attempt.sessionId || owner.sessionId === attempt.sessionId))
+      // Recovery also needs the old launch's exit to avoid stopping a
+      // successor. Only settlement requires that launch to still own the turn.
+      return owner?.launchId === attempt.launchId && owner.conversationId === attempt.conversationId
+        && owner.currentGeneration === true && owner.generationMatches !== false && owner.writerClaimReleased === true
+        && (owner.transcript ?? owner.stagedTranscript) === pathname
+        && (!owner.sessionId || !attempt.sessionId || owner.sessionId === attempt.sessionId)
         && ports.conversationHostExited?.(attempt.conversationId, attempt.launchId);
     };
     const exited = ownsExit();
