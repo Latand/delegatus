@@ -27,6 +27,10 @@
   .fld-form:not([data-phone]) [data-receipt-line] > [data-operation]:has(> button)::after { content: ""; order: 1; flex: 0 0 100%; }
   .fld-form:not([data-phone]) [data-receipt-line] > [data-operation] > button { order: 2; }
 }
+/* On the phone too the controls stand in one row, under the state. */
+.fld-form[data-phone] [data-receipt-line] { row-gap: 3px; }
+.fld-form[data-phone] [data-receipt-line] > [data-operation]:has(> button)::after { content: ""; order: 1; flex: 0 0 100%; }
+.fld-form[data-phone] [data-receipt-line]:has(> [data-operation] > button) button { order: 2; }
 /* What was not delivered: lines as far from each other as from the field. On the phone a line is as high as a finger. */
 .fld-undelivered { display: flex; flex-direction: column; flex: none; gap: 6px; min-width: 0; width: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; scroll-snap-type: y mandatory; }
 .fld-form[data-phone] .fld-undelivered { gap: 0; }

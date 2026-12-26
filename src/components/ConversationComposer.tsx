@@ -1114,8 +1114,12 @@ export function RuntimeComposerReceipts({
     /* Never more than the list holds (its content plus its 1 px frame on each
        side) or than its own cap lets it show. */
     const space = Math.ceil(Math.min(rowBottom + RECEIPTS_FIRST_ROW_CLOSING, stack.scrollHeight + 2, Number.isFinite(cap) ? cap : Infinity));
-    reportFirstRowSpace(space > 0 ? space : null);
-  }, [reportFirstRowSpace]);
+    /* On the phone the notices above the list share its box and scroll out of
+       the region to let the first row in, so their height counts too. */
+    const held = isMobile ? stack.closest<HTMLElement>('[data-testid="composer-receipts"]') : null;
+    const above = held ? Math.max(0, Math.round(frame.top - held.getBoundingClientRect().top + held.scrollTop)) : 0;
+    reportFirstRowSpace(space > 0 ? space + above : null);
+  }, [reportFirstRowSpace, isMobile]);
   useLayoutEffect(() => {
     const stack = stackRef.current;
     if (!stack) { setMoreBelow(false); reportFirstRowSpace(null); return; }
@@ -1124,6 +1128,7 @@ export function RuntimeComposerReceipts({
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => { measureMoreBelow(); measureFirstRow(); });
     observer.observe(stack);
+    if (stack.parentElement) observer.observe(stack.parentElement);
     for (const child of Array.from(stack.children)) observer.observe(child);
     const firstRow = stack.querySelector("[data-runtime-receipt-details] > *");
     if (firstRow) observer.observe(firstRow);

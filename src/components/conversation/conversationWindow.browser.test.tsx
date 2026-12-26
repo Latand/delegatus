@@ -9047,6 +9047,7 @@ describe("the timeline feed", () => {
       const middle = (at.top + at.bottom) / 2;
       for (const part of [line.querySelector(":scope > svg"), line.querySelector("[data-payload-reason]"), ...line.querySelectorAll("button > svg")]) if (part && shown(part) && Math.abs((box(part).top + box(part).bottom) / 2 - middle) > 1) faults.push(`${name(line)}: a part of it stands ${((box(part).top + box(part).bottom) / 2 - middle).toFixed(1)} px off its middle`);
     }
+    for (const button of region.querySelectorAll("[data-receipt-line]:first-of-type button")) if (shown(button) && drawn(button).bottom - drawn(button).top < box(button).height - 0.5) faults.push(`${name(button)} of the opened list's first message is out of sight`);
     const round = (value: number) => Math.round(value * 10) / 10;
     return { faults, lines: lines.filter((line) => line.matches("[data-payload-key]")).length, under: things.length ? round(top - drawn(things.at(-1)!).bottom) : null,
       between: things.slice(1).map((thing, index) => round(drawn(thing).top - drawn(things[index]!).bottom)),
