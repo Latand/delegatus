@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { redactBounded } from "@/lib/monitor/redact";
-import type { SeatTickSignalInput } from "@/lib/monitor/types";
+import type { SeatTickCard, SeatTickSignalInput } from "@/lib/monitor/types";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { formatDiskBytes } from "@/lib/state/diskPressure";
 import { writeJsonDurably } from "@/lib/state/durableJson";
@@ -215,6 +215,14 @@ export async function retryDiskCleanerReport(now: number, active: () => boolean)
     }
     writeJsonDurably(journalRetriesFile(), retries);
   }, { waitMs: STATE_LOCK_WAIT_MS });
+}
+
+export function diskCleanerCard(pass: DiskCleanerPass, activeEpisode: string | null | undefined): SeatTickCard {
+  const result = pass.finished;
+  const clean = result && !result.incomplete && !result.errors && !result.uncertain && !result.ownersUnreadable && !result.journalReadFailed;
+  return { ref: "seat-disk-pressure", kind: "disk-pressure", instance: pass.episode ?? pass.id,
+    cleanupReport: clean ? "success" : "incomplete", detail: diskCleanerReport(pass),
+    state: pass.episode && pass.episode === activeEpisode ? "open" : "resolved" };
 }
 
 export function diskCleanerReport(pass: DiskCleanerPass): string {

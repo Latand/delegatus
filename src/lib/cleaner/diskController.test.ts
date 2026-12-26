@@ -275,7 +275,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
         card: async pass => {
           cards++;
           return ensureSeatTickCard(project, { ref: "seat-disk-pressure", kind: "disk-pressure",
-            instance: pass.id, state: "resolved", detail: diskCleanerReport(pass), cleanupReport: true }, pressure.at);
+            instance: pass.id, state: "resolved", detail: diskCleanerReport(pass), cleanupReport: "success" }, pressure.at);
         },
         releases: async id => {
           releases++;
@@ -303,7 +303,7 @@ test("pressure admission, cooldown, journal and seat report survive Viewer resta
     const first = await run(NOW + 1, 150e9 - 1, "ok");
     expect(first).toMatchObject({ releases: 1, cards: 1, other: [],
       pass: { finished: { removed: { release: 4096 }, uncertain: 0 } },
-      tasks: [{ project: PROJECT, status: "done" }] });
+      tasks: [{ project: PROJECT, status: "done", board: "hidden" }] });
     expect(first.signals).toEqual([expect.objectContaining({
       id: `disk-cleaner:${first.pass.id}`, actionable: true, label: expect.stringContaining("running (0.00 GiB, serving)"),
     })]);

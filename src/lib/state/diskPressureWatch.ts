@@ -55,7 +55,7 @@ export function startDiskPressureWatch(ports: {
       .finally(() => { measuringConsumers = false; });
   };
   const automatic = ports.automatic ?? (ports.actions || process.env.NODE_ENV === "test" ? undefined : async (pressure: Awaited<ReturnType<typeof readDiskPressure>>) => {
-    const [{ reconcileAutomaticDiskCleaner }, { diskCleanerReport }, { runDiskCleanerOffThread }, { sweepCleanerReleases }] = await Promise.all([
+    const [{ reconcileAutomaticDiskCleaner }, { diskCleanerCard }, { runDiskCleanerOffThread }, { sweepCleanerReleases }] = await Promise.all([
       import("@/lib/cleaner/diskController"), import("@/lib/cleaner/diskReport"), import("@/lib/pipelines/worktreeSweepWorker"), import("./diskPressureSweeps"),
     ]);
     await reconcileAutomaticDiskCleaner(pressure, {
@@ -63,11 +63,7 @@ export function startDiskPressureWatch(ports: {
       sweep: runDiskCleanerOffThread, releases: sweepCleanerReleases,
       card: async pass => {
         const latest = await readDiskPressure();
-        return actions.card(pass.project, {
-          ref: "seat-disk-pressure", kind: "disk-pressure", instance: pass.episode ?? pass.id,
-          cleanupReport: true,
-          state: pass.episode && pass.episode === latest.episode ? "open" : "resolved", detail: diskCleanerReport(pass),
-        }, new Date(pass.finished!.at).toISOString());
+        return actions.card(pass.project, diskCleanerCard(pass, latest.episode), new Date(pass.finished!.at).toISOString());
       },
     });
   });
