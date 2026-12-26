@@ -2783,6 +2783,7 @@ async function childWork(
   if (migration) gaps.add(migration);
   const children: SeatTickChildInput[] = [];
   const ledgerWarnings = new Map<string, SeatTickSignalInput>();
+  const pendingWarnings = new Map<string, SeatTickSignalInput>();
   /* Enumerated once per check and handed to every projection (#1783): the
      roots decide whether a child's transcript is one this Viewer can read. */
   const roots = transcriptRoots();
@@ -2814,9 +2815,15 @@ async function childWork(
   const commitPass = async (when: "now" | "due" = "now") => {
     // Asked before every visit, so outside the port that times each call.
     if (when === "due" && !queues.passDue()) return;
-    try { await seatTickMutation("children", () => accounting.commitPass()); }
+    try {
+      await seatTickMutation("children", () => accounting.commitPass());
+      // Landing can only acknowledge a warning against a committed source.
+      for (const [id, warning] of pendingWarnings) ledgerWarnings.set(id, warning);
+      pendingWarnings.clear();
+    }
     catch (error) {
       if (!(error instanceof SeatTickPassConflictError)) throw error;
+      pendingWarnings.clear();
       overtaken = true;
       gaps.add("ledger-pending");
     }
@@ -2933,16 +2940,6 @@ async function childWork(
     // Keep the cursor and every earlier outcome for a later recovery.
     const ledgerGap = source.cursor.gap !== null && !lost;
     if (ledgerGap && !read.cursor.atEnd && read.outcomes.length >= OUTCOME_LIMIT) readablePageLimited = true;
-    if (ledgerGap) {
-      if (child.input.status === "unknown") children.push(child.input);
-      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
-      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
-        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
-        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
-        label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
-      };
-      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) ledgerWarnings.set(warning.id, warning);
-    } else unplaced();
     child.generationIndex = (child.generationIndex + 1) % generations.length;
     /* Resume budget-limited healthy reads first. A damaged ledger keeps its
        cursor and rotates so it cannot repeatedly hold up healthy children. */
@@ -2954,6 +2951,16 @@ async function childWork(
       && child.generationIndex === previousGeneration && JSON.stringify(previousCursor) === JSON.stringify(read.cursor)
       && JSON.stringify(previousInput) === JSON.stringify(child.input)) coldVisits.push(child);
     else await seatTickMutation("ingest", () => accounting.ingest(child, source, read.outcomes, lost || abandonedActiveTurn ? "host-gone-no-transcript" : false, cut ? "head" : "tail"));
+    if (ledgerGap) {
+      if (child.input.status === "unknown") children.push(child.input);
+      const missing = source.cursor.gap === "ledger-missing" && child.owner !== seat.conversationId;
+      const warning = missing ? missingLedgerWarning(source, child.input.title) : {
+        id: `child-ledger:${child.input.conversationId}:${generation.id}`,
+        episode: JSON.stringify([source.cursor.identity, source.cursor.gap]), actionable: true,
+        label: `${child.input.title} — spawned child's event ledger has incomplete evidence (${source.cursor.gap})`,
+      };
+      if (!missing || source.missingShown !== seatTickSignalVersion(warning, seat)) pendingWarnings.set(warning.id, warning);
+    } else unplaced();
     if (cut && projected.turn !== "busy") gaps.add("ledger-pending");
   };
 

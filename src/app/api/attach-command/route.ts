@@ -1,9 +1,10 @@
-import { workspaceConversationProject, workspaceRoute } from "@/lib/team/workspaceRoute";
-import { requestAccounts } from "@/lib/team/workspaceRecords";
+import { requestWorkspaceScope, workspaceDenied, WorkspaceRefusal, workspaceRoute } from "@/lib/team/workspaceRoute";
+import { conversationProjectOf } from "@/lib/team/conversationProjects";
+import { memberAccounts } from "@/lib/team/memberAccounts";
 import { NextRequest, NextResponse } from "next/server";
 
-import { resumeSpecFor, resumeSpecForSession, type AgentEngine } from "@/lib/agent/cli";
-import { attachTargetPath, resolveAttachCommand, resolveLaunchAttachCommand, type AttachCommand, type AttachResolution } from "@/lib/agent/attachCommand";
+import { resumeSpecFor, resumeSpecForSession, type AgentEngine, type ResumeSpecOptions } from "@/lib/agent/cli";
+import { attachTargetPath, resolveAttachCommand, resolveLaunchAttachCommand, type AttachCommand, type AttachResolution, type LaunchAttachDeps } from "@/lib/agent/attachCommand";
 import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { agentRegistry, identityMaterializationFence } from "@/lib/agent/registry";
 import { deliveryFence } from "@/lib/accounts/migration/coordinator";
@@ -54,13 +55,60 @@ function jsonFor(resolution: AttachResolution): NextResponse<AttachCommand | Api
     : NextResponse.json({ error: resolution.error }, { status: resolution.status, headers: { "Cache-Control": "no-store" } });
 }
 
+/** Both the receipt fallback and the scanned transcript compose shell text.
+ * Filter the inputs before the CLI embeds a launcher in a trusted denial hook
+ * or an account home in the environment. A refusal must stop receipt fallback. */
+function attachResolvers(req: NextRequest, path: string, files: FileEntry[]): Pick<LaunchAttachDeps, "resolveByPath" | "resumeSpecForSession" | "homeForAccount"> {
+  const registry = agentRegistry();
+  const scope = requestWorkspaceScope(req);
+  const member = scope && !scope.owner ? scope : null;
+  const project = member && conversationProjectOf(path);
+  const accounts = member && memberAccounts(project);
+  if (member && member.access(project) === "none") throw new WorkspaceRefusal();
+
+  const visibleOptions = (options?: ResumeSpecOptions) => {
+    const worker = options?.launchedWorker;
+    if (!member || !worker?.launcherConversationId || member.access(conversationProjectOf(worker.launcherConversationId)) !== "none") return options;
+    return { ...options, launchedWorker: { ...worker, launcherConversationId: null } };
+  };
+  const listedHome = (engine: AgentEngine, id: string) => {
+    if (accounts && !accounts.shows(engine, id)) throw new WorkspaceRefusal();
+    return homeForAccount(engine, id);
+  };
+  return {
+    homeForAccount: listedHome,
+    resumeSpecForSession: (engine, id, cwd, home, options) => resumeSpecForSession(engine, id, cwd, home, visibleOptions(options)),
+    resolveByPath: target => resolveAttachCommand(target, {
+      files,
+      resumeSpecFor: (root, transcript, options) => {
+        if (!member) return resumeSpecFor(root, transcript, options);
+        // A materialized launch or a subagent may resolve to another path.
+        const actual = transcript === path ? project : conversationProjectOf(transcript);
+        const engine = root === "codex-sessions" ? "codex" : "claude";
+        const id = options?.accountId ?? "";
+        if (member.access(actual) === "none" || (actual !== project && !memberAccounts(actual).shows(engine, id))) throw new WorkspaceRefusal();
+        const home = listedHome(engine, id);
+        const spec = resumeSpecFor(root, transcript, visibleOptions(options));
+        // A transcript can resolve by real path to a different account home.
+        if (spec && (!home || home !== (spec.codexPublication?.home ?? spec.claudeTerminalPolicy?.home))) throw new WorkspaceRefusal();
+        return spec;
+      },
+      accountIdForPath: registryFirstAccountIdForPath,
+      accountLabelFor,
+      launchProfileForPath: p => registry.launchProfileForPath(p),
+      launchedWorkerForPath: p => launchedWorkerFromRecords(registry.conversationForPath(p), null, p),
+    }),
+  };
+}
+
 /**
  * Resolve a `spawn:<launchId>` launch window. The placeholder path is
  * synthetic, so the durable receipt supplies the finalized identity while the
  * scanner catches up.
  */
-function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<AttachCommand | ApiError> {
+function resolveLaunchPath(req: NextRequest, path: string, files: FileEntry[]): NextResponse<AttachCommand | ApiError> {
   const registry = agentRegistry();
+  const launchId = path.slice("spawn:".length);
   const snapshot = registry.readOnlySnapshot();
   const receipt = snapshot.receipts[launchId] ?? null;
   const conversation = receipt ? snapshot.conversations[receipt.conversationId] ?? null : null;
@@ -93,16 +141,7 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
       : null,
     materializationFence,
     materializedPath,
-    resolveByPath: (target) => resolveAttachCommand(target, {
-      files,
-      resumeSpecFor,
-      accountIdForPath: registryFirstAccountIdForPath,
-      accountLabelFor,
-      launchProfileForPath: (p) => registry.launchProfileForPath(p),
-      launchedWorkerForPath: (p) => launchedWorkerFromRecords(registry.conversationForPath(p), null, p),
-    }),
-    resumeSpecForSession,
-    homeForAccount,
+    ...attachResolvers(req, path, files),
     accountLabelFor,
   }));
 }
@@ -114,18 +153,6 @@ function resolveLaunchPath(launchId: string, files: FileEntry[]): NextResponse<A
  * dead-host conversations alike (the dead-host escape hatch, §5/§6).
  */
 async function workspaceGET(req: NextRequest): Promise<NextResponse<AttachCommand | ApiError>> {
-  const response = await attachAnswer(req);
-  const command = response.ok ? await response.clone().json() as AttachCommand : null;
-  const path = req.nextUrl.searchParams.get("path") ?? "";
-  const seen = command ? requestAccounts(req, await workspaceConversationProject(path)) : null;
-  /* A member reads the command, and the account's name only where the
-     project's list holds it. */
-  return command && seen && !seen.shows(command.engine, command.accountId)
-    ? NextResponse.json({ ...command, accountId: "", accountLabel: command.engine }, { headers: { "Cache-Control": "no-store" } })
-    : response;
-}
-
-async function attachAnswer(req: NextRequest): Promise<NextResponse<AttachCommand | ApiError>> {
   const rejection = rejectCrossOrigin(req);
   if (rejection) return rejection;
 
@@ -141,7 +168,7 @@ async function attachAnswer(req: NextRequest): Promise<NextResponse<AttachComman
        through the durable receipt so provisional identity remains fenced. */
     if (path.startsWith("spawn:")) {
       const files = (await cachedFileScan()).snapshot.files;
-      return resolveLaunchPath(path.slice("spawn:".length), files);
+      return resolveLaunchPath(req, path, files);
     }
     if (!materialization.allowsPath(path)) {
       return NextResponse.json(
@@ -178,20 +205,12 @@ async function attachAnswer(req: NextRequest): Promise<NextResponse<AttachComman
         );
       }
     }
-    const resolution = resolveAttachCommand(path, {
-      files,
-      resumeSpecFor,
-      accountIdForPath: registryFirstAccountIdForPath,
-      accountLabelFor,
-      launchProfileForPath: (p) => registry.launchProfileForPath(p),
-      launchedWorkerForPath: (p) => launchedWorkerFromRecords(registry.conversationForPath(p), null, p),
-    });
-    if (!resolution.ok) {
-      return NextResponse.json({ error: resolution.error }, { status: resolution.status, headers: { "Cache-Control": "no-store" } });
-    }
-    return NextResponse.json(resolution.value, { headers: { "Cache-Control": "no-store" } });
+    return jsonFor(attachResolvers(req, path, files).resolveByPath(path));
   } catch (error) {
-    return NextResponse.json({ error: error instanceof Error ? error.message : String(error) }, { status: 500 });
+    if (error instanceof WorkspaceRefusal) return workspaceDenied();
+    const scope = requestWorkspaceScope(req);
+    const message = scope && !scope.owner ? "attach command unavailable" : error instanceof Error ? error.message : String(error);
+    return NextResponse.json({ error: message }, { status: 500 });
   }
 }
 

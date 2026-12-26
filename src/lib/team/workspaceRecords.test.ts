@@ -33,7 +33,8 @@ import { GET as tasksGET } from "@/app/api/tasks/route";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
 import * as migrationCommand from "@/lib/accounts/migration/conversationCommand";
 import { bindAccountToProject } from "@/lib/accounts/projectBindings";
-import * as attachCommand from "@/lib/agent/attachCommand";
+import { createManagedCodexAccount } from "@/lib/accounts/codex";
+import type { AttachCommand } from "@/lib/agent/attachCommand";
 import { AgentRegistry, agentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { dismissAttention } from "@/lib/attention/dismissals";
 import { resetDoneCollectionsForTests, writeDoneProjection } from "@/lib/done/store";
@@ -95,7 +96,7 @@ const SHARED = `w_${"a".repeat(32)}`, OTHER = `w_${"b".repeat(32)}`;
 const INSIDE = "acct-inside", OUTSIDE = "acct-outside", RESET = 1_798_000_000;
 const previous = process.env.LLV_STATE_DIR;
 const cookies = new Map<string, string>();
-let root: string, store: TeamStore, owner: Member, member: Member, conversation: string, launch: string;
+let sandbox: string, root: string, store: TeamStore, owner: Member, member: Member, conversation: string;
 let catalog: ReturnType<typeof conversationCatalogSnapshot>;
 
 const at = () => new Date().toISOString();
@@ -147,7 +148,10 @@ function finishedOn(accountId: string): Pipeline {
 }
 
 beforeEach(() => {
-  root = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-records-"));
+  // Managed homes are siblings of the state directory.
+  sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "workspace-records-"));
+  root = path.join(sandbox, "state");
+  fs.mkdirSync(root);
   process.env.LLV_STATE_DIR = root;
   process.env.LLV_RUNTIME_HOST_SOCKET = path.join(root, "none.sock");
   resetTeamStoreForTests();
@@ -161,7 +165,7 @@ beforeEach(() => {
   createWorkspace(store, owner, { id: SHARED, name: "Alpha", projects: ["repo-alpha"] });
   createWorkspace(store, owner, { id: OTHER, name: "Beta", projects: ["repo-beta"] });
   store.putWorkspaceMember(SHARED, member.id, "member", owner.id, at());
-  ({ conversationId: conversation, launchId: launch } = spawn("repo-alpha"));
+  conversation = spawn("repo-alpha").conversationId;
   const rows = [task("task-alpha", "repo-alpha"), task("task-beta", "repo-beta")];
   saveTasks(rows);
   saveTasks(rows, path.join(root, "tasks.json"));
@@ -173,7 +177,7 @@ afterEach(() => {
   resetTeamStoreForTests();
   delete process.env.LLV_RUNTIME_HOST_SOCKET;
   if (previous === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = previous;
-  fs.rmSync(root, { recursive: true, force: true });
+  fs.rmSync(sandbox, { recursive: true, force: true });
 });
 
 const LINK = "https://github.com/example/alpha/issues/33";
@@ -380,21 +384,76 @@ test("the cloud accounts of a project follow the list, where no list lets every 
   } finally { for (const spy of spies) spy.mockRestore(); }
 });
 
-test("the seat's status and the attach command name an account only where it is listed", async () => {
+test("the seat's status names an account only where it is listed", async () => {
   bindAccountToProject("claude", INSIDE, "repo-alpha");
   for (const accountId of [INSIDE, OUTSIDE]) {
     const seat = spyOn(incumbent, "readOrchestratorIncumbent").mockResolvedValue({ engine: "claude", accountId } as never);
-    const attach = spyOn(attachCommand, "resolveLaunchAttachCommand").mockReturnValue({ ok: true, value: { engine: "claude", accountId, accountLabel: `label of ${accountId}`, cwd: "/w", command: "claude", cdCommand: "cd /w", fullCommand: "claude" } } as never);
     try {
-      const seen = async (who: Member) => [await read(await call(seatStatusGET, who, "/api/orchestrator/seat/status?project=repo-alpha")), await read(await call(attachGET, who, `/api/attach-command?path=spawn:${launch}`))];
-      for (const text of await seen(owner)) expect(text).toContain(accountId);
-      for (const text of await seen(member)) {
-        if (accountId === INSIDE) expect(text).toContain(INSIDE);
-        else expect(text).not.toContain(OUTSIDE);
-        expect(text).toContain("claude");
-      }
-    } finally { seat.mockRestore(); attach.mockRestore(); }
+      const seen = async (who: Member) => read(await call(seatStatusGET, who, "/api/orchestrator/seat/status?project=repo-alpha"));
+      expect(await seen(owner)).toContain(accountId);
+      const text = await seen(member);
+      if (accountId === INSIDE) expect(text).toContain(INSIDE);
+      else expect(text).not.toContain(OUTSIDE);
+      expect(text).toContain("claude");
+    } finally { seat.mockRestore(); }
   }
+});
+
+for (const worker of [false, true]) test(`attach checks the account and launcher before composing a ${worker ? "worker" : "direct"} command`, async () => {
+  const account = createManagedCodexAccount("Terminal fixture", { id: INSIDE });
+  const launcher = spawn("repo-beta");
+  const sessionId = ["a".repeat(8), "bbbb", "cccc", "dddd", "e".repeat(12)].join("-");
+  const file = path.join(account.sessionsDir, `rollout-${sessionId}.jsonl`);
+  fs.mkdirSync(account.sessionsDir, { recursive: true });
+  fs.writeFileSync(file, "");
+  const begun = agentRegistry().beginSpawnRequest({
+    engine: "codex", cwd: root, transport: "structured", accountId: account.id, origin: { kind: "operator" },
+    explicitProject: "repo-alpha", launchProfile: emptyLaunchProfile({ cwd: root, project: "repo-alpha" }),
+    launcher: worker ? { conversationId: launcher.conversationId, notify: true } : null,
+  });
+  if (begun.kind !== "created") throw new Error("expected a launch");
+  const { launchId } = begun.receipt;
+  agentRegistry().completeSpawn(launchId, { key: { engine: "codex", sessionId }, artifactPath: file, cwd: root, accountId: account.id,
+    status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
+  const row = { path: file, root: "codex-sessions", engine: "codex", kind: "session", project: "repo-alpha" };
+  const scan = spyOn(scanCache, "cachedFileScan");
+  const attach = (who: Member, target: string) => call(attachGET, who, `/api/attach-command?path=${encodeURIComponent(target)}`);
+  const launch = `spawn:${launchId}`;
+  // Scan lag uses the receipt. Once scanned the same URL resolves by path.
+  const paths = [[launch, []], [file, [row]], [launch, [row]]] as const;
+  const check = async (who: Member, listed: boolean, visible: boolean) => {
+    for (const [target, files] of paths) {
+      scan.mockResolvedValue({ snapshot: { files } } as never);
+      const response = await attach(who, target);
+      const body = await response.text();
+      if (!visible) expect(body).not.toContain(launcher.conversationId);
+      if (!listed) {
+        expect(response.status).toBe(403);
+        expect(body).not.toContain(account.id);
+        expect(body).not.toContain(account.label);
+        expect(body).not.toContain(sessionId);
+        continue;
+      }
+      expect(response.status, body).toBe(200);
+      const result = JSON.parse(body) as AttachCommand;
+      expect(result.accountId).toBe(account.id);
+      for (const command of [result.command, result.fullCommand]) {
+        expect(command).toContain(account.home);
+        expect(command).toContain(`resume ${sessionId}`);
+        expect(command.includes("send_message_to_user_async")).toBe(worker);
+        expect(command.includes(launcher.conversationId)).toBe(worker && visible);
+      }
+    }
+  };
+  try {
+    expect((await attach(member, `spawn:${launcher.launchId}`)).status).toBe(403);
+    await check(member, false, false);
+    await check(owner, true, true);
+    bindAccountToProject("codex", account.id, "repo-alpha");
+    await check(member, true, false);
+    store.putWorkspaceMember(OTHER, member.id, "member", owner.id, STAMP);
+    await check(member, true, true);
+  } finally { scan.mockRestore(); }
 });
 
 test("what a lane needs from the member repeats no account out of the list", async () => {
@@ -1119,7 +1178,7 @@ function wideBoard(alpha: Named, beta: Named, count: number): FilesResponse {
 
 for (const sqliteMode of ["off", "sqlite"] as const) test(`a board places its conversations over one view of the registry (${sqliteMode})`, () => {
   setAgentRegistryForTests(new AgentRegistry(path.join(root, `wide-${sqliteMode}.json`), undefined, undefined, { sqliteMode }));
-  ({ conversationId: conversation, launchId: launch } = spawn("repo-alpha"));
+  conversation = spawn("repo-alpha").conversationId;
   const alpha = spawn("repo-alpha"), beta = spawn("repo-beta"), registry = agentRegistry();
   const single = spyOn(registry, "conversationPlacement"), views = spyOn(registry, "withPlacementView");
   try {

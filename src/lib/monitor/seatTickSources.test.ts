@@ -2779,7 +2779,30 @@ test("a settled child with an unknown registry turn clears the gap and stays ack
   expect(new SeatTickAccounting(first.state.accounting!.filename, fixture.project).ready(10)).toEqual([]);
 });
 
-test("a previous seat's missing child ledger is shown once across receipt eviction and rotation and a new loss still appears", async () => {
+test("a queue conflict discards only the missing ledger warnings of the rejected pass", async () => {
+  const f = replayChildren("warning-passes", ["one", "two"].map(title => ({ title, host: "dead", ledger: true })));
+  const first = await childGather(f);
+  const other = new SeatTickAccounting(first.state.accounting!.filename, f.project);
+  for (const worker of f.workers) fs.unlinkSync(statePath("structured-host-events", `${worker.generation}.jsonl`));
+  const observed: string[] = [];
+  const due = spyOn(SeatTickAccounting.prototype, "passDue").mockReturnValue(true);
+  const ingest = SeatTickAccounting.prototype.ingest;
+  const held = spyOn(SeatTickAccounting.prototype, "ingest").mockImplementation(function (this: InstanceType<typeof SeatTickAccounting>, ...args) {
+    ingest.apply(this, args);
+    if (args[1]?.cursor.gap !== "ledger-missing") return;
+    observed.push(args[1].generation);
+    if (observed.length === 2) other.discovery(other.owner(f.seatId, 7), []);
+  });
+  try {
+    const input = await childGather(f, { seatConversationId: f.successorId, seatEpoch: 8 }, first.state);
+    expect(observed).toHaveLength(2);
+    expect(input.childrenUnavailable).toBe("ledger-pending");
+    expect(input.signals.filter(row => row.label.includes("ledger-missing")).map(row => row.label))
+      .toEqual([expect.stringContaining(observed[0]!)]);
+  } finally { held.mockRestore(); due.mockRestore(); }
+});
+
+test("a previous seat's missing child ledger is shown once across a conflict, receipt eviction and rotation and a new loss still appears", async () => {
   const { seatTickStateForEpoch } = await import("./seatTickState");
   const { seatTickWakePayload } = await import("./report");
   const f = replayChildren("old-ledgers", ["first", "second"].map(title => ({ title, host: "dead", ledger: true })));
@@ -2788,7 +2811,25 @@ test("a previous seat's missing child ledger is shown once across receipt evicti
   const removeLedger = (index: number) => fs.unlinkSync(statePath("structured-host-events", `${f.workers[index]!.generation}.jsonl`));
   const successor = { seatConversationId: f.successorId, seatEpoch: 8 };
   removeLedger(0);
-  const missing = await childGather(f, successor, seatTickStateForEpoch(first.state, 8));
+  // Move the discovery queue in a second process after ingest, before commit.
+  const ingest = SeatTickAccounting.prototype.ingest;
+  let writer: number | null = null;
+  const held = spyOn(SeatTickAccounting.prototype, "ingest").mockImplementation(function (this: InstanceType<typeof SeatTickAccounting>, ...args) {
+    ingest.apply(this, args);
+    if (args[1]?.cursor.gap !== "ledger-missing" || writer !== null) return;
+    writer = Bun.spawnSync([process.execPath, "-e", `
+      const { SeatTickAccounting } = await import(${JSON.stringify(path.join(import.meta.dir, "seatTickAccounting.ts"))});
+      const store = new SeatTickAccounting(process.argv[1], process.argv[2]);
+      store.discovery(store.owner(process.argv[3], 7), []);
+    `, first.state.accounting!.filename, f.project, f.seatId]).exitCode;
+  });
+  try {
+    const rejected = await childGather(f, successor, seatTickStateForEpoch(first.state, 8));
+    expect(writer).toBe(0);
+    expect(rejected.childrenUnavailable).toBe("ledger-pending");
+    expect(rejected.signals.some(row => row.label.includes("ledger-missing"))).toBe(false);
+  } finally { held.mockRestore(); }
+  const missing = await childGather(f, successor, seatTickStateForEpoch(accounting.readState(), 8));
   const warning = missing.signals.find(row => row.label.includes("ledger-missing"))!;
   expect(warning.label).toContain("first");
   const decision = seatTickDecision(missing);
