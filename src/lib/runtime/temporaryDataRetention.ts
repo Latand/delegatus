@@ -444,7 +444,9 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
           const files = [...protection.files, ...checkouts, ...discoveries];
           const directories = [...protection.directories, ...[...repositories].flatMap(repository => retained.get(repository)?.directories.map(directory => directory.path) ?? [])];
           if (row.kind !== "journal" && ports.taskReferences) {
-            files.push(statePath("state.sqlite"), statePath("state.sqlite-wal"), statePath("tasks.json"));
+            // Only the legacy store has a dedicated file. Unrelated commits
+            // also modify the shared SQLite database and its WAL.
+            files.push(statePath("tasks.json"));
           }
           let admitted = false;
           try { admitted = mutationCurrent(files, directories, () => remaining() > 0
@@ -452,11 +454,12 @@ export function sweepTemporaryData(store: TemporaryDataStore, ports: TemporaryDa
             && mounts(current).length === 0
             && inventory.unchangedAll()
             && protection?.current() === true
-            && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current)) && !taskHeld(currentAuthority, current)
+            && (!cleaner || cleaner.allowed() && cleaner.processClear(row.directory, current))
             && plan.allows(row.directory)
-            // Authority may change during the final filesystem snapshot reads.
-            // Keep its current check adjacent to the native removal edge.
-            && remaining() > 0 && due(), performance.now() + remaining());
+            // Re-read open tasks and revalidate the lane revisions and
+            // registry facts after the last filesystem and process checks.
+            // An unreadable source refuses dispatch inside mutationCurrent.
+            && remaining() > 0 && !taskHeld(currentAuthority, current) && due(), performance.now() + remaining());
           } catch { reason = "mutation-fence-unavailable"; return false; }
           if (!admitted) reason = "fence-changed";
           return admitted;

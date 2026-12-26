@@ -12,6 +12,9 @@ import { sweepTemporaryData, TEMPORARY_DATA_RETENTION_MS as WEEK } from "./tempo
 import { AttemptTempStore, type EvidenceCopy } from "./attemptTempRetention";
 import { preserveAttemptEvidence } from "./attemptTempEvidence";
 import { sweepEvidenceCopies } from "./attemptEvidenceCopies";
+import { openTaskReferencesEvidence } from "@/lib/cleaner/evidenceReferences";
+import { createTask } from "@/lib/tasks/commands";
+import { saveTasks } from "@/lib/tasks/store";
 import { savePipelines } from "@/lib/pipelines/store";
 import { finishedLane, nameInReport } from "./attemptTempRetention.testSupport";
 
@@ -87,6 +90,45 @@ test.each(["expired", "live", "young"])("%s agent evidence uses host termination
   if (state === "live") f.setFacts({ ...f.facts(), entry: { ...f.facts().entry!, status: "idle" } });
   if (state === "young") f.setFacts({ ...f.facts(), entry: { ...f.facts().entry!, updatedAt: new Date(NOW - WEEK + 1).toISOString() } });
   f.candidate(directory, "agent-evidence"); expect((await f.sweep()).removed).toBe(state === "expired" ? 1 : 0);
+});
+
+test.each(["task", "lane", "conversation", "unreadable"])("a late %s hold restores quarantined evidence under database traffic", async hold => {
+  const f = fixture(), directory = path.join(f.evidence, "captures"), prior = process.env.LLV_STATE_DIR;
+  const state = path.join(f.root, "state"), file = path.join(state, "tasks.json");
+  process.env.LLV_STATE_DIR = state;
+  try {
+    fs.mkdirSync(directory);
+    const lane = finishedLane(f.root, new Date(NOW - WEEK - 1).toISOString());
+    savePipelines([lane]);
+    saveTasks([], file);
+    f.setFacts({ ...f.facts(), pipelines: [lane.id] });
+    f.candidate(directory, "agent-evidence");
+    const writer = new Database(path.join(state, "state.sqlite"));
+    try {
+      writer.exec("CREATE TABLE heartbeat (beat INTEGER)");
+      let reads = 0;
+      const report = await sweepTemporaryData(f.store, { now: () => NOW, mounts: () => [], claim: async () => () => {},
+        references: async () => true, authority: async row => temporaryDataAuthority(row, f.registry, f.source, () => NOW),
+        taskReferences: (row, authority, current) => {
+          writer.exec("INSERT INTO heartbeat VALUES (1)");
+          if (current !== directory && ++reads === 4) {
+            if (hold === "unreadable") throw new Error("state read failed");
+            if (hold === "task") {
+              const task = createTask([], { project: "fixture", text: "Review capture", details: directory, placement: "unplaced" }, [],
+                { now: () => new Date(NOW).toISOString(), id: () => "review" });
+              if (!task.ok) throw new Error(task.error);
+              saveTasks(task.tasks, file);
+            } else if (hold === "lane") savePipelines([{ ...lane, state: "running", closedAt: null }]);
+            else f.setFacts({ ...f.facts(), entry: { ...f.facts().entry!, status: "live" } });
+          }
+          return openTaskReferencesEvidence(row, authority, current);
+        },
+      });
+      expect(reads, JSON.stringify(report.kept)).toBe(4);
+      expect(report.removed).toBe(0);
+      expect(fs.existsSync(directory)).toBeTrue();
+    } finally { writer.close(); }
+  } finally { if (prior === undefined) delete process.env.LLV_STATE_DIR; else process.env.LLV_STATE_DIR = prior; }
 });
 
 test("registry or transcript drift invalidates a previously observed journal authority", () => {
