@@ -6,7 +6,8 @@ import { attemptParentBinding, attemptTempJournalPath, readAttemptTempTrash, ret
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { processIdentityProvenDead, sameRecordedProcessIdentity, type ProcessIdentity } from "@/lib/processIdentity";
 
-type Binding = { admission: string; parent: string | null; identity?: string };
+// A null admission keeps the recovery fence after the remover has returned.
+type Binding = { admission: string | null; parent: string | null; identity?: string };
 type Claim = { directories: string[]; bindings?: Record<string, Binding>; revision: string; owner: ProcessIdentity };
 
 /** Called only by the serialized sweep after its removal has settled without
@@ -82,14 +83,20 @@ export function admitAttemptRetirement(pipelineId: string, directory: string, re
   if (fs.existsSync(file)) {
     const prior = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
     const dead = ownerProvenDead(prior.owner);
-    if (!dead && !(prior.owner && owner.startIdentity && sameRecordedProcessIdentity(owner, prior.owner)))
+    const sameOwner = prior.owner && owner.startIdentity && sameRecordedProcessIdentity(owner, prior.owner);
+    if (!dead && !sameOwner
+      && !prior.directories.every(root => prior.bindings?.[root]?.admission === null))
       throw new Error("pipeline attempt retirement pending; retry after recovery");
     for (const root of prior.directories) {
-      // Only a dead owner's settled sibling can be dropped. A missing
-      // journal alone also describes a crash before quarantine.
-      if (root !== directory && dead && cleared(prior, root)) continue;
-      directories.push(root);
       const binding = prior.bindings?.[root];
+      // A later sweep may have finished a released quarantine. Only dead
+      // owner recovery may cancel a journal that still exists here.
+      if (dead && binding) binding.admission = null;
+      if (root !== directory && (dead || binding?.admission === null)) {
+        const pending = !dead && fs.lstatSync(attemptTempJournalPath(root), { throwIfNoEntry: false });
+        if (!pending && cleared(prior, root)) continue;
+      }
+      directories.push(root);
       if (binding) bindings[root] = binding;
     }
   }
@@ -107,11 +114,15 @@ export function admitAttemptRetirement(pipelineId: string, directory: string, re
   return () => {
     // Only this visit can cancel its own settled refusal (original restored
     // or never moved). A sibling's original still fences the next write.
-    if (attemptParentBinding(directory) !== parent || fs.lstatSync(attemptTempJournalPath(directory), { throwIfNoEntry: false })) return;
-    if (!fs.existsSync(file)) return;
+    if (attemptParentBinding(directory) !== parent || !fs.existsSync(file)) return;
     const latest = JSON.parse(fs.readFileSync(file, "utf8")) as Claim;
     const binding = latest.bindings?.[directory];
     if (!binding || binding.admission !== admission) return;
+    if (fs.lstatSync(attemptTempJournalPath(directory), { throwIfNoEntry: false })) {
+      binding.admission = null;
+      writeJsonDurably(file, latest);
+      return;
+    }
     const current = fs.lstatSync(directory, { throwIfNoEntry: false });
     if (current) {
       if (binding.identity && binding.identity !== `${current.dev}:${current.ino}`) return;

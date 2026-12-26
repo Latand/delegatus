@@ -12,7 +12,7 @@ import { savePipelines } from "../pipelines/store";
 import { admitAttemptRetirement, assertPipelineNotRetiring, hasAttemptRetirementClaim } from "../pipelines/retirementClaim";
 import { captureProcessIdentity } from "../processIdentity";
 import { AttemptTempBudgetDeferred } from "./attemptTempDiagnostics";
-import { attemptTempJournalPath, removeTreeViaTrash } from "@/lib/tempSweep";
+import { attemptTempJournalPath, finishTreeTrash, removeTreeViaTrash } from "@/lib/tempSweep";
 
 const NOW = Date.parse("2035-01-15T00:00:00Z"), GiB = 1024 ** 3, roots: string[] = [];
 afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
@@ -63,6 +63,48 @@ test("settled refusals release only their own original across overlapping admiss
     assertPipelineNotRetiring(id, () => "changed");
     expect(hasAttemptRetirementClaim(id)).toBeFalse();
     for (const root of [first, second]) expect(fs.readFileSync(path.join(root, "data"), "utf8")).toBe("payload");
+  } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
+});
+
+test.each(["pending", "settled", "orphan", "replaced", "unreadable"])("a live remover hands off after release with a %s quarantine", async kind => {
+  const f = fixture(), id = "handoff-" + kind, first = f.make(0, 4096, id);
+  const journal = attemptTempJournalPath(first), owner = captureProcessIdentity(process.pid);
+  try {
+    const release = admitAttemptRetirement(id, first, "before", owner);
+    await expect(removeTreeViaTrash(first, { journal, disposable: true, held: () => false,
+      remove: async (_trash, started) => { started(); throw new Error("interrupted"); } })).rejects.toThrow("interrupted");
+    release();
+    expect(() => assertPipelineNotRetiring(id, () => "changed")).toThrow("retirement pending");
+    const trash = JSON.parse(fs.readFileSync(journal, "utf8")).trash;
+    f.store.forget(first);
+    const replacement = path.join(f.root, "replacement");
+    if (kind === "replaced") fs.mkdirSync(replacement);
+    if (kind === "settled" || kind === "replaced" || kind === "unreadable")
+      expect(await finishTreeTrash(journal, () => false, undefined, undefined, true)).toBeTrue();
+    if (kind === "replaced") fs.renameSync(replacement, first);
+    if (kind === "orphan") fs.unlinkSync(journal);
+    if (kind === "unreadable") fs.writeFileSync(journal, "{");
+
+    const sibling = f.make(1, 4096, id);
+    const releaseSibling = admitAttemptRetirement(id, sibling, "before", owner);
+    expect(() => admitAttemptRetirement(id, first, "before", captureProcessIdentity(process.ppid))).toThrow("retirement pending");
+    releaseSibling();
+    expect(hasAttemptRetirementClaim(id)).toBe(kind !== "settled");
+
+    const child = Bun.spawn([process.execPath, path.join(import.meta.dir, "attemptTempRetention.fixture.ts"),
+      f.store.filename, String(NOW), "expired"], { env: { ...process.env }, stdout: "pipe", stderr: "pipe" });
+    const [exit, out, err] = await Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()]);
+    expect(exit).toBe(0);
+    expect(err).not.toContain("retirement pending");
+    expect(JSON.parse(out)).toMatchObject({ removed: 1, errors: 0 });
+    expect(fs.existsSync(sibling)).toBeFalse();
+    expect(hasAttemptRetirementClaim(id)).toBe(kind !== "settled");
+    if (kind !== "settled") {
+      expect(() => assertPipelineNotRetiring(id, () => "changed")).toThrow("retirement pending");
+      expect(fs.existsSync(journal)).toBe(kind === "pending" || kind === "unreadable");
+      if (kind === "replaced") expect(fs.existsSync(first)).toBeTrue();
+      if (kind === "pending" || kind === "orphan") expect(fs.readFileSync(path.join(trash, "data"), "utf8")).toBe("payload");
+    }
   } finally { f.store.close(); fs.rmSync(claimFile(id), { force: true }); }
 });
 
