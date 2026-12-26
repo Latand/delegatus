@@ -8,7 +8,7 @@ export function createStageInputExec(
   revalidate: () => void,
   activationError: Error,
 ): ExecPort {
-  return async (command, args, cwd, env, options) => {
+  const run: ExecPort = async (command, args, cwd, env, options) => {
     revalidate();
     if (activationSignal.aborted) throw activationError;
     const signal = options?.signal
@@ -16,4 +16,6 @@ export function createStageInputExec(
       : activationSignal;
     return exec(command, args, cwd, env, { ...options, signal });
   };
+  run.authoritySignal = () => activationSignal;
+  return run;
 }
