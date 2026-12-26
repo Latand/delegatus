@@ -2402,14 +2402,17 @@ export async function advancePipelineControllerUpgrade(filename: string): Promis
       && db.query("SELECT 1 FROM pipeline_controller_backfill WHERE id=1").get();
   }));
   if (!pending) return false;
-  return stateTransactionAsync(filename, operation, db => {
-    assertStateStartupMutation(path.dirname(filename), operation);
-    assertSqliteInitializationAuthority(filename);
-    if (!pipelineControllerIndexCurrent(db)) return false;
-    const more = backfillControllerBatch(db);
-    assertSqliteInitializationAuthority(filename);
-    return more;
-  });
+  // Only derived rows and their cursor change together here. A power loss
+  // can replay a batch, so avoid a blocking disk sync on every slice.
+  return waitForStateLock(`state.transaction.${operation}`, () => withStateWriter(filename, db =>
+    withProcessDurability(db, () => withImmediateTransaction(db, "controller upgrade is busy", () => {
+      assertStateStartupMutation(path.dirname(filename), operation);
+      assertSqliteInitializationAuthority(filename);
+      if (!pipelineControllerIndexCurrent(db)) return false;
+      const more = backfillControllerBatch(db);
+      assertSqliteInitializationAuthority(filename);
+      return more;
+    }, operation))), { subject: operation });
 }
 
 /** The runtime host can wake a report without loading or initializing the

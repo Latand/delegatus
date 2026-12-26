@@ -379,7 +379,24 @@ test("opening a version two controller resumes both projections in bounded batch
       // Startup must leave the baseline usable without scanning history.
       expect(db.query("SELECT row_key FROM pipeline_tick_work WHERE row_key='done'").get()).toBeTruthy();
       const batch = async () => (await import("./sqliteStateStore")).advancePipelineControllerUpgrade(filename);
-      expect(await batch()).toBe(true);
+      // Only derived data and its cursor may defer the disk sync. A failed
+      // commit must leave both untouched so another writer can resume.
+      const { stateWriterSynchronousForTests, injectStateWriteFaultForTests } = await import("./sqliteStateStore");
+      injectStateWriteFaultForTests({ site: "commit", collection: "pipelines.controller-backfill", error: new Error("interrupted") });
+      try { await expect(batch()).rejects.toThrow("interrupted"); }
+      finally { injectStateWriteFaultForTests(null); }
+      expect(db.query("SELECT after_key FROM pipeline_controller_backfill").get()).toEqual({ after_key: "" });
+      expect(db.query("SELECT row_key FROM pipeline_report_wait").get()).toBeNull();
+      const exec = Database.prototype.exec;
+      const sync: (number | null)[] = [];
+      Database.prototype.exec = function (this: Database, sql: string, ...args: unknown[]) {
+        if (sql === "COMMIT") sync.push(stateWriterSynchronousForTests(filename));
+        return Reflect.apply(exec, this, [sql, ...args]);
+      } as typeof exec;
+      try { expect(await batch()).toBe(true); }
+      finally { Database.prototype.exec = exec; }
+      expect(sync).toEqual([1]);
+      expect(stateWriterSynchronousForTests(filename)).toBe(2);
       expect(selectPipelineTickWork(db, 100, [], 4)[0]).toMatchObject({ row_key: "live", priority: "report" });
       db.exec("BEGIN IMMEDIATE; UPDATE state_rows SET row_revision=row_revision+1 WHERE row_key='history-9'; COMMIT");
       open();
