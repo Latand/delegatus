@@ -416,6 +416,17 @@ for (const worker of [false, true]) test(`attach checks the account and launcher
   agentRegistry().completeSpawn(launchId, { key: { engine: "codex", sessionId }, artifactPath: file, cwd: root, accountId: account.id,
     status: "idle", host: null, claimEpoch: 0, claimOwner: null, pendingAction: "spawn" });
   const row = { path: file, root: "codex-sessions", engine: "codex", kind: "session", project: "repo-alpha" };
+  // Only the two external CLI inventory reads need a fixture. The command,
+  // account home and worker policy all come from the production resolvers.
+  const previousBinary = process.env.LLV_CODEX_BINARY;
+  const binary = path.join(root, "codex-inventory");
+  fs.writeFileSync(binary, `#!/bin/sh
+case "$*" in
+  "features list") echo 'multi_agent stable true' ;;
+  *"mcp list --json") echo '[{"name":"viewer"}]' ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o755 });
   const scan = spyOn(scanCache, "cachedFileScan");
   const attach = (who: Member, target: string) => call(attachGET, who, `/api/attach-command?path=${encodeURIComponent(target)}`);
   const launch = `spawn:${launchId}`;
@@ -446,6 +457,7 @@ for (const worker of [false, true]) test(`attach checks the account and launcher
     }
   };
   try {
+    process.env.LLV_CODEX_BINARY = binary;
     expect((await attach(member, `spawn:${launcher.launchId}`)).status).toBe(403);
     await check(member, false, false);
     await check(owner, true, true);
@@ -467,7 +479,11 @@ for (const worker of [false, true]) test(`attach checks the account and launcher
       expect(response.status).toBe(403);
       expect(await response.text()).not.toContain(hidden.id);
     }
-  } finally { scan.mockRestore(); }
+  } finally {
+    scan.mockRestore();
+    if (previousBinary === undefined) delete process.env.LLV_CODEX_BINARY;
+    else process.env.LLV_CODEX_BINARY = previousBinary;
+  }
 });
 
 test("what a lane needs from the member repeats no account out of the list", async () => {
