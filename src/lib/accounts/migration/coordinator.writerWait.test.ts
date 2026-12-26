@@ -18,16 +18,20 @@ import { emptyLaunchProfile, type SuccessorProviderPort } from "./contracts";
  * separate process holds the lock; the heartbeat measures this process's loop.
  */
 
+const originalState = process.env.LLV_STATE_DIR;
 const cleanups: (() => void | Promise<void>)[] = [];
 
 beforeEach(() => resetBlockingWaitsForTests(() => {}));
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  if (originalState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = originalState;
   setBoardFileForTests(null);
 });
 
 function fixture(name: string, deadlineMs?: number): { store: AgentRegistry; holder: RegistryLockHolder } {
   const made = sqliteRegistryFixture(`llv-coordinator-writer-${name}`, deadlineMs !== undefined ? { sqliteWriterDeadlineMs: deadlineMs } : {});
+  process.env.LLV_STATE_DIR = path.join(made.root, "worker-state");
   setBoardFileForTests(path.join(made.root, "board.json"));
   const holder = registryLockHolder(made.sqliteFilename);
   cleanups.push(made.cleanup, () => made.registry.close?.(), () => holder.close());
