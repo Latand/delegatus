@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, setSystemTime, spyOn, test } from "bun:test";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash } from "node:crypto";
@@ -16,7 +16,6 @@ import { findPrototypeRound, mutatePrototypeRound, roundDirectory, storedMediaPa
 import { clearSeatRoundsForTests, insertSeatRound, loadSeatRounds } from "./seatRounds";
 import { prototypeWorld, type PrototypeWorld } from "./world";
 import { criticLane } from "./criticGate.fixture";
-import { loadPipelines } from "@/lib/pipelines/store";
 import { telegramRound, telegramTask } from "./telegram.fixture";
 import { prototypeSlides, renderPrototypeTelegram, postPrototypeReviewToTelegram, renderPrototypeTelegramSummary } from "./telegramPost";
 import { prototypeTelegramLink } from "./telegramLink";
@@ -896,7 +895,7 @@ test("a form shows its pull request and the checked revision in every rendering"
   const reference = { taskId: round.taskId, pipelineId: null, pr, link: null, revision: "fd".repeat(20) };
   const commit = `${pr.url}/commits/${reference.revision}`;
   for (const rendered of [renderPrototypeTelegram(round, [], "Task", false, reference), renderPrototypeTelegramSummary(round, [], "Task", reference)]) {
-    for (const text of [rendered.markdown, rendered.plainText]) {
+    for (const text of [rendered.markdown, rendered.plainText ?? ""]) {
       expect(text).toContain(pr.url);
       expect(text).toContain(commit);
       // The reference the reply is routed by keeps the second line.
@@ -1474,12 +1473,12 @@ test("media and size refusals in either order reach a text summary without dangl
 describe("a thrown post failure keeps its cause", () => {
   beforeEach(() => { saveTasks([]); clearSeatRoundsForTests(); updateRelayStore(s => ({ ...s, relays: [destinationRelay()] })); });
   function throwingService(error: unknown) {
-    // A post reads its lanes. Open their store first, so a slow first open logs before the spy counts.
-    loadPipelines();
     const factory = spyOn(bot, "telegramBotService").mockReturnValue({ sendOwnerReview: async () => { throw error; } } as never);
     restores.push(() => factory.mockRestore());
-    const warn = spyOn(console, "warn").mockImplementation(() => {});
-    restores.push(() => warn.mockRestore());
+    // A slow disk logs its own timing line while the post reads its state.
+    const warn = mock((..._args: unknown[]) => {});
+    const spy = spyOn(console, "warn").mockImplementation((...args) => { if (!String(args[0]).startsWith("[blocking-wait]")) warn(...args); });
+    restores.push(() => spy.mockRestore());
     return warn;
   }
   test("an uninspectable thrown value settles the receipt, and replay leaves it settled", async () => {

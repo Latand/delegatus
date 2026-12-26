@@ -4,7 +4,9 @@ import { statePath } from "@/lib/configDir";
 import { assignPipelineDelivery, buildPipeline, savePipelines } from "@/lib/pipelines/store";
 import type { PipelineStageAttempt } from "@/lib/pipelines/types";
 import { telegramRound, telegramTask } from "@/lib/prototypeReview/telegram.fixture";
+import type { PrototypeReviewRound } from "@/lib/prototypeReview/types";
 import { saveTasks } from "@/lib/tasks/store";
+import type { BoardTask } from "@/lib/tasks/types";
 import { recordOutbound, type OutboundMessage } from "@/lib/telegram/bot/outbound";
 import { TelegramBotStore } from "@/lib/telegram/bot/store";
 import { saveBotToken } from "@/lib/telegram/bot/transport";
@@ -36,10 +38,10 @@ export function publicationTask() {
     expectedReviewHeadSha: null, reviewHeadSha: publicationHead, startedAt: publicationAt, completedAt: publicationAt,
     input: null, activatedBy: null, output: null, verdict: null, error: null };
   lane.runs = [{ stageId: "review", attempts: [attempt] }];
-  const round = { ...telegramRound("relay-publication"), project: fixtureProject,
+  const round: PrototypeReviewRound = { ...telegramRound("relay-publication"), project: fixtureProject,
     source: { conversationId: null, pipelineId: lane.id, stageId: "review", attempt: 1 } };
-  const task = { ...telegramTask([round]), project: fixtureProject,
-    workLinks: [{ repository: "example/orchard", number: publicationPr.number, kind: "pr" as const, addedAt: publicationAt, addedBy: "operator" as const }] };
+  const task: BoardTask = { ...telegramTask([round]), project: fixtureProject,
+    workLinks: [{ repository: "example/orchard", number: publicationPr.number, kind: "pr", addedAt: publicationAt, addedBy: "operator" }] };
   return { lane, round, task };
 }
 
