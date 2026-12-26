@@ -141,27 +141,31 @@ const LIVENESS_PROJECTION_OBJECTS = [
   "registry_liveness_insert", "registry_liveness_update", "registry_liveness_delete",
 ] as const;
 
-/** One change position and three bits on a current delivery. Old rows
+const deliveryBitSql = (row: string) => `CASE COALESCE(json_extract(${row}.value_json,'$.state'),'held')
+  WHEN 'held' THEN 1 WHEN 'failed' THEN 2 WHEN 'delivered' THEN 4 ELSE 0 END`;
+
+/** One change position and two small masks on a current delivery. Old rows
  * need no backfill. On first edit OLD supplies the pre-upgrade state. The
  * ordinal is independent of wall time, archive moves and log retention. */
 function installLifecycleDeliveryIndex(db: BunDatabase): void {
   db.exec(`CREATE TABLE IF NOT EXISTS registry_lifecycle_deliveries (
-    seq INTEGER PRIMARY KEY AUTOINCREMENT, row_key TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, row_key TEXT NOT NULL UNIQUE, seen INTEGER NOT NULL, pending INTEGER NOT NULL
   )`);
-  const bit = (row: string) => `CASE COALESCE(json_extract(${row}.value_json,'$.state'),'held')
-    WHEN 'held' THEN 1 WHEN 'failed' THEN 2 WHEN 'delivered' THEN 4 ELSE 0 END`;
+  const next = deliveryBitSql("NEW");
   for (const action of ["INSERT", "UPDATE"]) {
-    const before = action === "UPDATE" ? bit("OLD") : "0";
+    const before = action === "UPDATE" ? deliveryBitSql("OLD") : "0";
     // A requeue never puts a hold after an outcome. A failed delivery
-    // can still succeed, which advances its position exactly once.
+    // can still succeed, which advances its position exactly once. On
+    // the first edit of a legacy row retain OLD even when NEW is assigned.
+    // Such an insertion has no pending event of its own.
     db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_${action.toLowerCase()}
       AFTER ${action} ON registry_rows WHEN NEW.collection='heldDeliveries'
-        AND ${bit("NEW")} != 0 AND ${before} != ${bit("NEW")}
-        AND (${bit("NEW")} != 1 OR ${before}=0)
+        AND ${before} != ${next}
       BEGIN
-        INSERT INTO registry_lifecycle_deliveries(row_key,seen) VALUES(NEW.row_key,${before} | ${bit("NEW")})
-          ON CONFLICT(row_key) DO UPDATE SET seq=excluded.seq, seen=seen | excluded.seen
-            WHERE (seen & ${bit("NEW")})=0 AND ${bit("NEW")} != 1;
+        INSERT INTO registry_lifecycle_deliveries(row_key,seen,pending)
+          VALUES(NEW.row_key,${before} | ${next},CASE WHEN ${before}!=0 AND ${next}=1 THEN 0 ELSE ${next} END)
+          ON CONFLICT(row_key) DO UPDATE SET seq=excluded.seq, seen=seen | excluded.seen, pending=excluded.pending
+            WHERE (seen & excluded.pending)=0 AND excluded.pending IN (2,4);
       END`);
   }
   db.exec(`CREATE TRIGGER IF NOT EXISTS registry_lifecycle_delete AFTER DELETE ON registry_rows
@@ -6720,7 +6724,7 @@ export class SqliteAgentRegistryStore {
       : this.db.query<{ value_json: string }, [number]>(`
         SELECT d.value_json FROM registry_lifecycle_deliveries c
         CROSS JOIN registry_rows d ON d.collection='heldDeliveries' AND d.row_key=c.row_key
-        WHERE c.seq>? ORDER BY c.seq`).iterate(previous.seq);
+        WHERE c.seq>? AND c.pending!=0 AND c.pending=${deliveryBitSql("d")} ORDER BY c.seq`).iterate(previous.seq);
     return { cursor: { identity, seq }, rows };
   }
 

@@ -8653,9 +8653,10 @@ async function lifecycleEvents(
   if (mode !== "query" && mode !== "digest") throw new Error('mode must be "query" or "digest"');
   const deploymentProjection = await deploymentsForProjection(control);
   const { deployments } = deploymentProjection;
+  // Only an injected snapshot adapter lacks the production worker port.
   const refresh = () => dependencies.refreshLifecycleJournal({
-    pipelines: [],
-    deliveries: [],
+    pipelines: dependencies.getPipelines().pipelines,
+    deliveries: Object.values(dependencies.registrySnapshot().heldDeliveries),
     deployments,
   }).appended;
   const deploymentEvidence = deploymentProjection.error

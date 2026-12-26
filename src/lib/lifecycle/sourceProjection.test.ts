@@ -13,7 +13,7 @@ const { savePipelines } = await import("@/lib/pipelines/store");
 const { viewerMcpBindings } = await import("@/lib/mcp/bindings");
 const { shutdownFilesResponseWorker } = await import("@/lib/scanner/filesResponseWorker");
 const { injectStateWriteFaultForTests } = await import("@/lib/state/sqliteStateStore");
-const { appendLifecycleEvents, lifecycleJournalPath, readLifecycleJournal, resetLifecycleJournalForTests } = await import("./journal");
+const { appendLifecycleEvents, lifecycleEventId, lifecycleJournalPath, readLifecycleJournal, resetLifecycleJournalForTests } = await import("./journal");
 const { seedLifecycleDigestCursor, pollLifecycleDigest } = await import("./digest");
 const { refreshLifecycleSources } = await import("./sourceProjection");
 const at = "2026-12-24T00:00:00.000Z";
@@ -115,6 +115,20 @@ test("an inflated legacy head preserves live cursors and accepts late writes aft
   ]);
 });
 
+test("the first migration keeps a new merge above the old journal and settles an older open hold", () => {
+  const head = 6_610_000;
+  fs.writeFileSync(lifecycleJournalPath(), JSON.stringify({ version: 1, lastSeq: head, retired: [], events: [
+    { id: lifecycleEventId("delivery:d1:held"), seq: head, type: "delivery_held", at, summary: "delivery d1 held" },
+  ] }));
+  delivery(1, "delivered", at);
+  savePipelines([lane("before"), lane("after", 2, "example", later)]);
+  expect(refreshLifecycleSources([])).toBe(2);
+  expect(readLifecycleJournal().events.map(row => [row.seq, row.type])).toEqual([
+    [head, "delivery_held"], [head + 1, "delivery_delivered"], [head + 2, "pipeline_merged"],
+  ]);
+  expect(refreshLifecycleSources([])).toBe(0);
+});
+
 test("a failed commit publishes neither cursor nor events, and registry log pruning reconciles existing rows", () => {
   savePipelines([lane("first")]);
   delivery(0);
@@ -154,17 +168,25 @@ test("an independent process commits between selection and append, losing reader
 
 test("a failed delivery can succeed after eviction, requeue and unrelated edits cannot replay it", () => {
   delivery(1, "held");
-  expect(refreshLifecycleSources([])).toBe(1);
+  delivery(2, "failed");
+  // A pre-upgrade registry has current rows but no delivery index entries.
+  db.run("DELETE FROM registry_lifecycle_deliveries WHERE row_key='d2'");
+  expect(refreshLifecycleSources([])).toBe(2);
   delivery(1, "failed");
   expect(refreshLifecycleSources([])).toBe(1);
   appendLifecycleEvents(Array.from({ length: 10_000 }, (_, i) => ({ key: "history-" + i, at, type: "stage_started" as const })));
+  delivery(2, "assigned");
+  delivery(2, "held");
+  expect(refreshLifecycleSources([])).toBe(0);
+  delivery(2, "failed");
+  expect(refreshLifecycleSources([])).toBe(0);
   for (const state of ["assigned", "held", "failed"]) {
     delivery(1, state);
     expect(refreshLifecycleSources([])).toBe(0);
   }
   delivery(1);
   expect(refreshLifecycleSources([])).toBe(1);
-  expect(readLifecycleJournal().events.at(-1)).toMatchObject({ type: "delivery_delivered", seq: 10_003 });
+  expect(readLifecycleJournal().events.at(-1)).toMatchObject({ type: "delivery_delivered", seq: 10_004 });
   db.run("DELETE FROM registry_rows WHERE collection='heldDeliveries'");
   expect(db.query("SELECT COUNT(*) AS n FROM registry_lifecycle_deliveries").get()).toEqual({ n: 0 });
 });

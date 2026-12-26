@@ -34,7 +34,9 @@ export function refreshLifecycleSources(deployments: ViewerDeploymentStatus[]): 
     // A pre-upgrade journal with missing history has already forgotten ids.
     // Establish its baseline once. Keep the sequence and all subscriber rows.
     const legacy = !previousLanes && file.lastSeq > file.events.length + file.retired.length;
-    const through = legacy ? file.events.reduce((latest, event) => Math.max(latest, Date.parse(event.at) || 0), 0) : 0;
+    const through = legacy
+      ? file.events.reduce((latest, event) => Math.max(latest, Date.parse(event.at) || 0), 0) || Infinity
+      : 0;
     const accept = (event: LifecycleEventInput, outcome = false) => {
       if (!legacy || outcome || Date.parse(event.at) > through) inputs.push(event);
     };
