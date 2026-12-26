@@ -8714,9 +8714,15 @@ describe("the timeline feed", () => {
     for (const control of controls) {
       const at = box(control);
       if (at.left < -0.5 || at.right > innerWidth + 0.5 || at.bottom > drawn + 1) faults.push(`${name(control)} leaves the window`);
-      if (phone && !control.closest("[data-payload-key]") && (at.width < 43.5 || at.height < 43.5)) faults.push(`${name(control)} is ${Math.round(at.width)}×${Math.round(at.height)}`);
+      const least = innerWidth < 360 && control.closest("[data-payload-key]") ? 39.5 : 43.5;
+      if (phone && (at.width < least || at.height < 43.5)) faults.push(`${name(control)} is ${Math.round(at.width)}×${Math.round(at.height)}`);
       const hit = document.elementFromPoint(at.left + at.width / 2, at.top + at.height / 2);
       if (!(control as HTMLButtonElement).disabled && hit && !control.contains(hit) && !hit.closest("[role=dialog], [role=menu], .viewer")) faults.push(`${name(control)} is covered by ${name(hit)}`);
+      /* One of these takes the message away for good: a touch anywhere in an action, to its very edge, is that action's. */
+      if (control.closest("[data-payload-key], [data-delivery-notice-actions]")) for (const x of [at.left + 1, at.left + 4, at.right - 4, at.right - 1]) {
+        const under = document.elementFromPoint(x, at.top + at.height / 2);
+        if (!control.contains(under)) faults.push(`${name(control)}: a touch ${Math.round(x - at.left)} px from its left edge goes to ${under ? name(under.closest("button") ?? under) : "nothing"}`);
+      }
       for (const other of controls) if (other !== control && !other.contains(control) && !control.contains(other)) {
         const b = box(other);
         if (Math.min(at.right, b.right) - Math.max(at.left, b.left) > 0.5 && Math.min(at.bottom, b.bottom) - Math.max(at.top, b.top) > 6.5) faults.push(`${name(control)} lies on ${name(other)}`);
@@ -9155,6 +9161,34 @@ describe("the timeline feed", () => {
     } finally { fs.writeFileSync(path.join(out, `readings-${place}.json`), JSON.stringify(readings, null, 1)); await browser.close(); served.stop(); }
     expect(faults).toEqual([]);
   }, 300_000);
+
+  for (const engineName of ENGINES) browserTest(`a tap at either edge of Retry sends the message again under its own key in ${engineName}`, async () => {
+    const out = path.join(OUT, "..", engineName === "webkit" ? "undelivered-webkit" : "undelivered");
+    fs.mkdirSync(out, { recursive: true });
+    const served = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-undelivered-")), FIXTURE);
+    const browser = await launchEngine(engineName);
+    const faults: string[] = [];
+    try {
+      await sideBySide(engineName, NOTICE_SURFACES.filter(({ name }) => ["phone", "small phone"].includes(name)).flatMap((surface) => (["left", "right"] as const).flatMap((edge) => LOOKS.map(([lang, theme]) => ({ surface, edge, lang, theme })))), async ({ surface, edge, lang, theme }) => {
+        const at = `${surface.name.replaceAll(" ", "-")}-retried-${edge}-${lang}-${theme}`;
+        const { context, page, pageErrors } = await openFixture(browser, `${served.base}?case=timeline&engine=claude&scene=done&lang=${lang}${surface.extra}&notices=one${engineName === "webkit" ? "&memory=1" : ""}`,
+          { width: surface.width, height: surface.height }, theme, lang, "reduce", true, 1, NOW);
+        try {
+          await page.locator("[data-payload-retry]").waitFor({ timeout: 15_000 });
+          await rest(page);
+          const button = (await page.locator("[data-payload-retry]").boundingBox())!;
+          await page.touchscreen.tap(edge === "left" ? button.x + 2 : button.x + button.width - 2, button.y + button.height / 2);
+          await page.locator("[data-outbox-entry]").waitFor({ timeout: 5_000 }).catch(() => undefined);
+          await rest(page);
+          const rows = await page.locator("[data-outbox-entry]").evaluateAll((all) => all.map((row) => row.getAttribute("data-outbox-entry")));
+          await page.screenshot({ path: path.join(out, `${at}.png`) });
+          if (rows.join() !== "notice-refused") faults.push(`${at}: the feed has ${JSON.stringify(rows)} after the tap`);
+          faults.push(...pageErrors.map((fault) => `${at}: ${fault}`));
+        } catch (error) { faults.push(`${at} stopped: ${String(error).slice(0, 300)}`); } finally { await context.close(); }
+      });
+    } finally { await browser.close(); served.stop(); }
+    expect(faults).toEqual([]);
+  }, 240_000);
 
   for (const engineName of ENGINES) browserTest(`a message on its way stands in the feed and nowhere else in ${engineName}`, async () => {
     const out = path.join(OUT, "..", engineName === "webkit" ? "undelivered-webkit" : "undelivered");

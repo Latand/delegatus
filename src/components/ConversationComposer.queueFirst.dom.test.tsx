@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { act } from "react";
+import { act, useSyncExternalStore } from "react";
 import { installActEnv } from "@/test-helpers/actEnv";
 import { Window } from "happy-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -11,7 +11,9 @@ import { setRuntimeUiEnabledForTests } from "@/hooks/runtimeBus";
 
 import { composerSubmissionPayloads } from "@/lib/composerSubmissionPayloads";
 import { appendComposerDraft, ConversationComposer, writePendingDeliveries } from "./ConversationComposer";
-import { readOutbox, resetOutboxForTests } from "./conversation/outbox";
+import { readOutbox, resetOutboxForTests, retryOutbox } from "./conversation/outbox";
+import { setConversationComposerRuntimeDependenciesForTests } from "./conversationComposerRuntime";
+import type { RuntimeReceipt } from "./runtime/runtimeModel";
 
 /*
  * P1#1 (round-1 review): every submission method — the Send button click, the
@@ -331,4 +333,202 @@ for (const away of [false, true]) test(`a message that cannot be prepared gives 
       expect(await composerSubmissionPayloads.list(LONG_WAY)).toEqual([]);
     });
   } finally { composerSubmissionPayloads.seal = seal; }
+});
+
+/* 2026-12-26: storage that refuses at the wrong moment, a draft replaced while
+   its predecessor is still being prepared, and another tab's receipt. */
+const DRAFT = (id: string) => "llvDraft:" + id;
+const field = (host: HTMLElement) => host.querySelector("textarea") as HTMLTextAreaElement;
+/** Session storage that refuses the writes `refuses` names and takes the rest. */
+async function whileRefusing(refuses: (key: string, value: string) => boolean, run: () => Promise<void>) {
+  const storage = dom.sessionStorage as unknown as Storage;
+  Object.assign(globalThis, { sessionStorage: { ...refusingSessionStorage(storage), setItem: (key: string, value: string) => {
+    if (refuses(key, value)) throw new DOMException("the quota has been exceeded", "QuotaExceededError");
+    storage.setItem(key, value);
+  } } });
+  try { await run(); } finally { Object.assign(globalThis, { sessionStorage: storage }); }
+}
+/** An edit in the field that began at `from`, or one that does not say where. */
+const edit = (textarea: HTMLTextAreaElement, value: string, from?: number) => settle(() => {
+  if (from !== undefined) { textarea.setSelectionRange(from, from); textarea.dispatchEvent(new dom.Event("beforeinput", { bubbles: true }) as unknown as Event); }
+  const propsKey = Object.keys(textarea).find((key) => key.startsWith("__reactProps$"))!;
+  textarea.value = value;
+  (textarea as unknown as Record<string, { onChange(event: unknown): void }>)[propsKey]!.onChange({ target: textarea });
+});
+const words = async (id: string) => [sessionStorage.getItem(DRAFT(id)), ...readOutbox(id).map((entry) => entry.text), ...(await composerSubmissionPayloads.list(id)).map(() => "copy")];
+
+for (const away of [false, true]) test(`words neither the message nor the draft can hold stay in the message's row${away ? " when its composer is gone" : ""}, and a reload sends them once`, async () => {
+  const seal = composerSubmissionPayloads.seal.bind(composerSubmissionPayloads);
+  composerSubmissionPayloads.seal = async () => { throw new Error("the browser refused the write"); };
+  try {
+    await sendTheLongWay("first words", async ({ host, root, textarea, requests, answerReads }) => {
+      await settle(() => longWayDraft("next words"));
+      if (away) await act(async () => root.render(<ConversationComposer file={{ ...file, path: "/other.jsonl", conversationId: "conv-other" }} />));
+      await whileRefusing((key, value) => key === DRAFT(LONG_WAY) && value.length > 12, async () => { answerReads(); await turns(24); });
+      expect(requests).toEqual([]);
+      if (!away) {
+        expect(textarea.value).toBe("next words");
+        expect(host.textContent).toContain(translate("en", "composer.payloadStorageUnavailable"));
+      }
+      expect(await words(LONG_WAY)).toEqual(["next words", "first words"]);
+      expect(readOutbox(LONG_WAY)[0]).toMatchObject({ state: "failed", error: translate("en", "composer.payloadStorageUnavailable") });
+      composerSubmissionPayloads.seal = seal;
+      await act(async () => root.unmount());
+      resetOutboxForTests();
+      const again = await renderInto(<ConversationComposer file={{ ...file, conversationId: LONG_WAY, project: `long-way-${longWays += 1}` }} />);
+      await turns(24);
+      expect(field(again.host).value).toBe("next words");
+      expect(await words(LONG_WAY)).toEqual(["next words", "first words"]);
+      expect(requests).toEqual([]);
+      await settle(() => retryOutbox(LONG_WAY, readOutbox(LONG_WAY)[0]!.id));
+      await turns(24);
+      expect(requests).toEqual(["/api/conversation-host"]);
+      expect(field(again.host).value).toBe("next words");
+      await act(async () => again.root.unmount());
+    });
+  } finally { composerSubmissionPayloads.seal = seal; }
+});
+
+test("a reload while a message of plain words is still being prepared sends it once", async () => {
+  await sendTheLongWay("plain and unfinished", async ({ root, requests, answerReads }) => {
+    await act(async () => root.unmount());
+    /* The page is gone, and with it the preparation: only what it stored is left. */
+    const stored = sessionStorage.getItem("llvOutbox:" + LONG_WAY)!;
+    answerReads();
+    await turns(24);
+    for (const ref of await composerSubmissionPayloads.list(LONG_WAY)) await composerSubmissionPayloads.settle(ref);
+    const key = "cut-short", row = JSON.parse(stored)[0];
+    sessionStorage.setItem("llvOutbox:" + LONG_WAY, JSON.stringify([{ ...row, id: key }]));
+    resetOutboxForTests();
+    await composerSubmissionPayloads.retain({ conversationId: LONG_WAY, key }, { text: "plain and unfinished", images: [], files: [] });
+    requests.length = 0;
+    const again = await renderInto(<ConversationComposer file={{ ...file, conversationId: LONG_WAY, project: `long-way-${longWays += 1}` }} />);
+    await turns(32);
+    expect(requests).toEqual(["/api/conversation-host"]);
+    expect(await composerSubmissionPayloads.list(LONG_WAY)).toEqual([]);
+    await act(async () => again.root.unmount());
+  });
+});
+
+for (const [name, after, from, left] of [
+  ["replaced by one that begins the same", "Good morning", 0, "Good morning"],
+  ["replaced in a way the browser does not explain", "Go home first", undefined, "Go home first"],
+  ["continued", "Go\n\nand then rest", 2, "and then rest"],
+] as const) test(`a draft ${name} while its message is prepared keeps every word that was not sent`, async () => {
+  const durable = installComposerStorageForTests(), id = `conversation_edited_${from}`, sent: string[] = [];
+  let answer!: () => void;
+  const reads = new Promise<void>((resolve) => { answer = resolve; });
+  globalThis.fetch = (async (input: string, init?: { body?: string }) => {
+    if (String(input) === "/api/conversation-host") { sent.push(JSON.parse(init!.body!).text); return Response.json({ ok: true }); }
+    await reads;
+    return Response.json({ targets: {}, seat: null, operations: [], receipts: [] });
+  }) as unknown as typeof fetch;
+  const { host, root } = await renderInto(<ConversationComposer file={{ ...file, conversationId: id, project: id }} />);
+  try {
+    await settle(() => appendComposerDraft(id, "Go"));
+    await whileRefusing((key) => key === "llvOutbox:" + id, async () => {
+      await settle(() => pressEnter(field(host)));
+      await turns();
+      expect(field(host).value).toBe("Go");
+      await edit(field(host), after, from);
+      answer();
+      await turns(32);
+      expect(sent).toEqual(["Go"]);
+      expect([field(host).value, sessionStorage.getItem(DRAFT(id))]).toEqual([left, left]);
+    });
+  } finally { await act(async () => root.unmount()); durable.uninstall(); }
+});
+
+test("a refused message whose saved copy cannot be ended is offered in one place, also after a reload", async () => {
+  const durable = installComposerStorageForTests(), id = "conversation_one_owner";
+  const wire: { text: string; idempotencyKey: string }[] = [];
+  const discard = composerSubmissionPayloads.discardUnprepared.bind(composerSubmissionPayloads);
+  composerSubmissionPayloads.discardUnprepared = async () => { throw new DOMException("the transaction was aborted", "AbortError"); };
+  globalThis.fetch = (async (input: string, init?: { body?: string }) => {
+    if (String(input) !== "/api/conversation-host") return Response.json({ targets: {}, seat: null, operations: [], receipts: [] });
+    wire.push(JSON.parse(init!.body!));
+    return wire.length === 1 ? Response.json({ ok: false, delivery: "refused", error: "refused" }, { status: 503 }) : Response.json({ ok: true });
+  }) as unknown as typeof fetch;
+  const open = () => renderInto(<ConversationComposer file={{ ...file, conversationId: id, project: id }} />);
+  try {
+    writePendingDeliveries(id, [{ key: "previous", text: "other words", images: [], payloadComplete: false }]);
+    let view = await open();
+    await settle(() => appendComposerDraft(id, "pay once"));
+    await settle(() => pressEnter(field(view.host)));
+    await turns(32);
+    expect(wire).toHaveLength(1);
+    expect([field(view.host).value, sessionStorage.getItem(DRAFT(id))]).toEqual(["", null]);
+    expect(view.host.querySelectorAll("[data-payload-retry]")).toHaveLength(1);
+    composerSubmissionPayloads.discardUnprepared = discard;
+    await act(async () => view.root.unmount());
+    resetOutboxForTests();
+    view = await open();
+    await turns(16);
+    expect(field(view.host).value).toBe("");
+    await settle(() => pressEnter(field(view.host)));
+    await turns(16);
+    expect(wire).toHaveLength(1);
+    await settle(() => view.host.querySelector<HTMLButtonElement>("[data-payload-retry]")!.click());
+    await turns(32);
+    expect(wire.map((body) => body.text)).toEqual(["pay once", "pay once"]);
+    expect(new Set(wire.map((body) => body.idempotencyKey)).size).toBe(1);
+    expect(view.host.querySelector("[data-payload-retry]")).toBeNull();
+    await act(async () => view.root.unmount());
+  } finally { composerSubmissionPayloads.discardUnprepared = discard; durable.uninstall(); }
+});
+
+test("a refused message comes back to the field once its saved copy has ended, even if the clean-up failed", async () => {
+  const durable = installComposerStorageForTests(), id = "conversation_returned";
+  const discard = composerSubmissionPayloads.discardUnprepared.bind(composerSubmissionPayloads);
+  const rows: string[] = [];
+  composerSubmissionPayloads.discardUnprepared = async (ref) => {
+    /* While the copy still exists its row is the only owner, also for a reload at this moment. */
+    rows.push(JSON.parse(sessionStorage.getItem("llvOutbox:" + id)!)[0].state, String(sessionStorage.getItem(DRAFT(id))));
+    await discard(ref);
+    throw new DOMException("the transaction was aborted", "AbortError");
+  };
+  globalThis.fetch = (async (input: string) => String(input) === "/api/conversation-host"
+    ? Response.json({ ok: false, delivery: "refused", error: "refused" }, { status: 503 })
+    : Response.json({ targets: {}, seat: null, operations: [], receipts: [] })) as unknown as typeof fetch;
+  writePendingDeliveries(id, [{ key: "previous", text: "other words", images: [], payloadComplete: false }]);
+  const { host, root } = await renderInto(<ConversationComposer file={{ ...file, conversationId: id, project: id }} />);
+  try {
+    await settle(() => appendComposerDraft(id, "come back"));
+    await settle(() => pressEnter(field(host)));
+    await turns(32);
+    expect(rows).toEqual(["failed", "null"]);
+    expect(field(host).value).toBe("come back");
+    expect(await words(id)).toEqual(["come back"]);
+    expect(host.querySelector("[data-payload-retry]")).toBeNull();
+  } finally { composerSubmissionPayloads.discardUnprepared = discard; await act(async () => root.unmount()); durable.uninstall(); }
+});
+
+for (const status of ["queued", "delivered"] as const) test(`a ${status} receipt for another tab's message leaves this tab's draft whole`, async () => {
+  const durable = installComposerStorageForTests(), id = `conversation_two_tabs_${status}`, key = "sent-in-tab-a", mine = "Review the second document";
+  const ref = await composerSubmissionPayloads.retain({ conversationId: id, key }, { text: "Review", images: [], files: [] });
+  await composerSubmissionPayloads.seal(ref, { route: "runtime", body: { text: "Review", conversationId: id, idempotencyKey: key } });
+  await composerSubmissionPayloads.beginAttempt(ref);
+  composerSubmissionPayloads.consumeAttempt(ref);
+  const listeners = new Set<() => void>();
+  let receipts: RuntimeReceipt[] = [];
+  setConversationComposerRuntimeDependenciesForTests({ refreshRuntime: async () => false, useRuntimeReceiptsForArtifact: () =>
+    useSyncExternalStore((listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; }, () => receipts, () => receipts) });
+  stubFetch();
+  const { host, root } = await renderInto(<ConversationComposer file={{ ...file, conversationId: id }} />);
+  try {
+    await turns();
+    await settle(() => appendComposerDraft(id, mine));
+    expect(host.querySelector("[data-payload-key]")).not.toBeNull();
+    await settle(() => {
+      receipts = [{ conversationId: id, idempotencyKey: key, operationId: "op-one", status, kind: "send", text: "Review", revision: 1, at: "2026-12-25T01:00:00.000Z" } as RuntimeReceipt];
+      for (const listener of listeners) listener();
+    });
+    await turns(16);
+    expect([field(host).value, sessionStorage.getItem(DRAFT(id))]).toEqual([mine, mine]);
+    /* An arrived message has nothing left to say here. */
+    if (status === "delivered") {
+      expect(await composerSubmissionPayloads.restore(ref)).toBeNull();
+      expect(host.querySelector("[data-payload-key]")).toBeNull();
+    }
+  } finally { await act(async () => root.unmount()); setConversationComposerRuntimeDependenciesForTests(null); durable.uninstall(); }
 });
