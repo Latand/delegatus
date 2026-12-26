@@ -1,6 +1,6 @@
 import { expect, setSystemTime, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { actionTargetRule, addressingStep, answerPrompt, serviceEventRule, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
+import { actionTargetRule, addressingStep, answerPrompt, replyTargetRule, serviceEventRule, toolRoundPrompt, conversationTurnPrompt } from "./prompt";
 import { richRequest } from "./rich.fixture";
 import type { RelayConversation } from "./conversations";
 import { ownerRequest, x1Request } from "./toolLoop.fixture";
@@ -649,4 +649,71 @@ test("a progress line is requested only where the runner shows it as a note", ()
     expect(answerPrompt(notes, "claude", { progressNote: true })).not.toBe(answerPrompt(notes, "claude"));
     expect(toolRoundPrompt(notes, 1, { ...round, progressNote: true }, "codex")).not.toBe(toolRoundPrompt(notes, 1, round, "codex"));
   } finally { setSystemTime(); }
+});
+
+function replyTargetCase(triggerTarget: string) {
+  const base = requestSchema.parse(sampleRequest);
+  const template = base.input.conversation[0]!;
+  const inWindow = { ...template, id: "in-window-target", text: "The target is here", reply_to: null };
+  const earlier = { ...template, id: "earlier-reply", text: "Earlier reply", reply_to: inWindow.id };
+  const trigger = { ...template, id: "outside-reply", text: "Is this implemented already?", reply_to: triggerTarget,
+    quote: { text: "the quoted part", position: 4 }, external_reply_context: "Context from another chat" };
+  const request: ExternalRelayRequest = { ...base, input: { ...base.input, conversation: [inWindow, earlier, trigger], respond_to: trigger.id } };
+  return { request, earlier, trigger, owner: { messageId: trigger.id, text: trigger.text, requestText: null } };
+}
+const emptyRecord = () => ({ seen: [], staticDigest: null }) as unknown as RelayConversation;
+const occurrences = (text: string, part: string) => text.split(part).length - 1;
+
+test("a reply whose target is outside the window is marked with the fetch rule in every prompt; an in-window reply is not", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const { request, earlier, trigger, owner } = replyTargetCase("outside-target");
+  const prompts = [answerPrompt(request), toolRoundPrompt(request, 1, { results: [], callsLeft: 16, final: false }),
+    conversationTurnPrompt(request, emptyRecord(), "[round]").prompt,
+    ownerRunPrompt(request, owner, 1), ownerContinuationPrompt(request, owner, 1, { seen: [], staticDigest: null }).prompt];
+  for (const prompt of prompts) {
+    const rows = section(prompt, "conversation") as Record<string, unknown>[];
+    expect(rows.find(row => row.id === trigger.id)).toMatchObject({ reply_to: "outside-target", reply_target: "not_in_conversation",
+      quoted_part_of_replied_to_message: trigger.quote, untrusted_external_reply_context_from_another_chat: trigger.external_reply_context });
+    expect(rows.find(row => row.id === earlier.id)).toEqual(earlier);
+    expect(occurrences(prompt, replyTargetRule)).toBe(1);
+  }
+});
+
+test("an in-window or already-seen reply target adds neither the marker nor the rule", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const inWindow = replyTargetCase("in-window-target");
+  const seen = replyTargetCase("outside-target");
+  const seenRecord = { seen: ["outside-target"], staticDigest: null };
+  const prompts = [answerPrompt(inWindow.request), toolRoundPrompt(inWindow.request, 1, { results: [], callsLeft: 16, final: false }),
+    conversationTurnPrompt(inWindow.request, emptyRecord(), "[round]").prompt,
+    ownerRunPrompt(inWindow.request, inWindow.owner, 1), ownerContinuationPrompt(inWindow.request, inWindow.owner, 1, { seen: [], staticDigest: null }).prompt,
+    // A row shown in an earlier turn of the same conversation still resolves the link.
+    conversationTurnPrompt(seen.request, { ...emptyRecord(), seen: seenRecord.seen }, "[round]").prompt,
+    ownerContinuationPrompt(seen.request, seen.owner, 1, seenRecord).prompt];
+  for (const prompt of prompts) {
+    expect(prompt).not.toContain("reply_target");
+    expect(occurrences(prompt, replyTargetRule)).toBe(0);
+  }
+});
+
+test("an owner reply to an answer whose request replied outside the window names that hop and marks its row", async () => {
+  const { ownerRunPrompt, ownerContinuationPrompt } = await import("./ownerRun");
+  const base = requestSchema.parse(contextRequest);
+  const template = base.input.conversation[0]!;
+  const asked = { ...template, id: "group-request", text: "Is this feature implemented?", reply_to: "replied-feature",
+    author: { key: "another-member", name: "Member", self: false } };
+  const answer = { ...template, id: "assistant-answer", text: "I could not tell which feature.", reply_to: asked.id,
+    author: { key: "assistant", name: "Assistant", self: true } };
+  const current = { ...template, id: "owner-followup", text: "There was a reply there", reply_to: answer.id };
+  base.input.conversation = [asked, answer, current];
+  base.input.respond_to = current.id;
+  base.input.tools = [];
+  const owner = { messageId: current.id, text: current.text, requestText: null };
+  for (const prompt of [ownerRunPrompt(base, owner, 1), ownerContinuationPrompt(base, owner, 1, { seen: [], staticDigest: null }).prompt]) {
+    expect(section(prompt, "owner_reply_context")).toEqual({ message_id: answer.id, reply_to: asked.id,
+      earlier_request: { message_id: asked.id, reply_to: "replied-feature" } });
+    expect((section(prompt, "conversation") as Record<string, unknown>[]).find(row => row.id === asked.id))
+      .toMatchObject({ reply_to: "replied-feature", reply_target: "not_in_conversation" });
+    expect(occurrences(prompt, replyTargetRule)).toBe(1);
+  }
 });

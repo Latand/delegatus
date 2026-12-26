@@ -279,6 +279,10 @@ export const RELAY_SERVICE_STATUS = "relay_service_status_v1";
 export const RELAY_INVOCATION = "relay_invocation";
 /** The service sends chat service events (gifts, awards) as conversation messages with a service object. */
 export const RELAY_SERVICE_MESSAGES = "relay_service_messages";
+/** The service keeps a known reply target's id even outside the window and
+ * serves get_message for ids this request names (relay.md, 2026-12-08). */
+export const RELAY_REPLY_TARGETS = "relay_reply_targets";
+export const GET_MESSAGE_TOOL = "get_message";
 const chatType = z.enum(["private", "group", "supergroup", "channel"]);
 const choiceValue = z.string().regex(/^[A-Za-z0-9_-]{22,64}$/);
 // The service gets chat.type from Telegram's chat on the trigger or callback.

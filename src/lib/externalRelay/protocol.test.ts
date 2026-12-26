@@ -404,3 +404,13 @@ test("target ownership survives list and pairing schemas; malformed ownership is
   const { answered_elsewhere: _, ...legacy } = target;
   expect(targetSchema.parse(legacy).answered_elsewhere).toBeUndefined();
 });
+
+test("a reply link to a message outside the conversation, a quote and an external reply without a quote all parse intact", () => {
+  const base = requestSchema.parse(contextRequest);
+  const row = { ...base.input.conversation[0]!, id: "outside-reply", reply_to: "m_before_window" };
+  const external = { ...row, id: "external-only", reply_to: null, external_reply_context: "A message from another chat" };
+  const quoted = { ...row, id: "quoted-outside", quote: { text: "the quoted part", position: 3 }, external_reply_context: "Another chat" };
+  const parsed = requestSchema.parse({ ...contextRequest, input: { ...contextRequest.input,
+    conversation: [row, external, quoted, ...contextRequest.input.conversation] } });
+  expect(parsed.input.conversation.slice(0, 3)).toStrictEqual([row, external, quoted]);
+});

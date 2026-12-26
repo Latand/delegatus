@@ -74,7 +74,7 @@ import {
   type ExternalRelayProgress,
 } from "./protocol";
 import { callableTools, RELAY_TOOL_ROUNDS, createToolLoop, toolSleep, type ToolLoopRuntime } from "./toolLoop";
-import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
+import { json, answerPrompt, toolRoundPrompt, conversationTurnPrompt, conversationRoundPrompt, knownMessageIds, promptConversationMessage, promptReplyContext, type AnswerPromptOptions } from "./prompt";
 import { relayClock } from "./relayClock";
 import { progressForEvent, withoutProgressNote } from "./progress";
 import { createRelaySteps } from "./progressSteps";
@@ -164,12 +164,13 @@ function explicitDelegatusHandoff(owner: OwnerInstruction): boolean {
 function ownerHandoffIntentPrompt(request: ExternalRelayRequest, owner: OwnerInstruction): string {
   const chain = ownerReplyChain(request, owner.messageId);
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
+  const known = knownMessageIds(request.input.conversation);
   const quoted = request.input.conversation.filter(message => message.id !== owner.messageId && chain.has(message.id))
     .map(message => {
-      const rendered = promptConversationMessage(message);
-      const { id, reply_to, author, bot_reply, text, kind, sticker_format, media_description } = rendered;
+      const rendered = promptConversationMessage(message, undefined, known);
+      const { id, reply_to, reply_target, author, bot_reply, text, kind, sticker_format, media_description } = rendered;
       const service_event = "service_event" in rendered ? rendered.service_event : undefined;
-      return { id, reply_to, assistant: author.self, bot_reply, text, kind, service_event, sticker_format, media_description, ...promptReplyContext(message) };
+      return { id, reply_to, reply_target, assistant: author.self, bot_reply, text, kind, service_event, sticker_format, media_description, ...promptReplyContext(message) };
     });
   return [
     "Decide whether the verified owner's current instruction asks to send work to a Delegatus project orchestrator.",
