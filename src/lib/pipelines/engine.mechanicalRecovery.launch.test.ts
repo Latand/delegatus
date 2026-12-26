@@ -23,6 +23,9 @@ async function interruptedBeforeReservation() {
 
 test("a launch interrupted before reservation retries after restart without another attempt", async () => {
   const lane = await interruptedBeforeReservation();
+  const { activeWorkers } = await import("@/lib/state/workerSlots");
+  const reservation = lane.runs[0]!.attempts[0]!.workerGrant!;
+  expect(activeWorkers()).toMatchObject([{ grant_id: reservation.id, dispatched: 0 }]);
   const waited = await restartedTick("2026-10-29T08:48:00.000Z");
   expect(waited.lane.state).toBe("running");
   expect(waited.spawns).toHaveLength(0);
@@ -33,6 +36,9 @@ test("a launch interrupted before reservation retries after restart without anot
   expect(recovered.spawns).toHaveLength(1);
   expect(recovered.lane.runs[0]!.attempts).toHaveLength(1);
   expect(recovered.lane.runs[0]!.attempts[0]!.state).toBe("running");
+  const launched = recovered.lane.runs[0]!.attempts[0]!;
+  expect(launched.workerGrant).toMatchObject({ before: 0, after: 1 });
+  expect(activeWorkers()).toMatchObject([{ grant_id: launched.workerGrant!.id, dispatched: 1, binding: launched.launchId }]);
   expect(recovered.lane.lastPassedCommit).toBe(lane.lastPassedCommit);
 }, 240_000);
 
