@@ -218,6 +218,8 @@ export interface ConversationMigration {
   /** Who requested this move. The engine intent can outlive a manual switch
       and be reused for a different conversation on the same route. */
   enrollmentOrigin?: MigrationOrigin;
+  /** The delivery drain released this unstarted move onto its source generation. */
+  releasedToSource?: true;
   /** Automatic paid-credit recovery keeps its project/capacity fence on replay. */
   creditGuard?: true;
   /** This conversation's migration start, preserved through phase transitions.

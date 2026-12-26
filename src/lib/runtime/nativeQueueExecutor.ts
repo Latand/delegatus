@@ -51,7 +51,7 @@ export interface NativeQueueExecutorPort {
       Codex never holds it, so a missing host is recovered and not a refusal. */
   holdsAdd?(origin?: NativeQueueCommand["origin"]): boolean;
   /** Registry evidence of a succession from this predecessor's generation chain. */
-  succession?(conversationId: string, binding: NativeQueueBinding, admittedAt?: string):
+  succession?(conversationId: string, binding: NativeQueueBinding, admittedAt: string | undefined, unsubmittedAdd: boolean):
     | { status: "pending" }
     | { status: "committed"; binding: NativeQueueBinding }
     | { status: "refused"; reason: string }
@@ -104,7 +104,9 @@ export class NativeQueueExecutor {
     if (entryTargeted && (!entry || entry.mutationOperationId !== command.operationId)) throw new Error("native queue mutation identity is unavailable");
     const version = entry?.versions.find(v => v.revision === entry.revision);
     let binding = command.action === "add" && entry ? entry.binding : command.binding;
-    const succession = this.port.succession?.(command.conversationId, binding, prior.receipt.admittedAt);
+    const unsubmittedAdd = command.action === "add" && entry?.state === "admitted"
+      && !entry.nativeSubmissionId && !entry.proof;
+    const succession = this.port.succession?.(command.conversationId, binding, prior.receipt.admittedAt, unsubmittedAdd);
     if (succession?.status === "refused") {
       await transition({ phase: "refused", reason: succession.reason });
       return;
@@ -120,7 +122,7 @@ export class NativeQueueExecutor {
       return;
     }
     if (rebinding) {
-      if (command.action !== "add" || entry?.state !== "admitted" || version?.input || entry.nativeSubmissionId || entry.proof) {
+      if (!unsubmittedAdd || version?.input) {
         await transition({ phase: "refused", reason: "native queue submitted input belongs to the previous runtime" });
         return;
       }

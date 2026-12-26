@@ -16163,6 +16163,8 @@ export class AgentRegistry {
       if (current.reconfigure?.status === "applying") return false;
       if (automatic && !pending.creditGuard) {
         this.rollbackConversationMigrationInFile(file, current.id, pending.revision);
+        // Explicit cancellation can have the same automatic enrollment and intent.
+        current.migration!.releasedToSource = true;
         return true;
       }
       // An owned switch stays intact. A verified idle host cannot emit a

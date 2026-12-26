@@ -1233,7 +1233,7 @@ export async function bindStructuredDeliveryQueue(
       if (!conversation || conversation.engine !== "codex" || !generation) return null;
       return { threadId: generation.id, accountId: generation.accountId };
     },
-    succession: (conversationId, binding, admittedAt) => {
+    succession: (conversationId, binding, admittedAt, unsubmittedAdd) => {
       const conversation = registry.conversation(conversationId as ViewerConversationId);
       if (!conversation || conversation.engine !== "codex") return { status: "refused", reason: "native queue conversation is unavailable" };
       const migration = conversation.migration;
@@ -1260,6 +1260,10 @@ export async function bindStructuredDeliveryQueue(
         }
       }
       if (conversation.switchHold) return { status: "refused", reason: `account switch failed: ${conversation.switchHold.reason}` };
+      // The delivery-only drain rearmed ordinary sends on this same source.
+      // A local add still goes through the idle, writer and authority checks.
+      if (migration.phase === "rolled-back" && migration.releasedToSource && current === source && unsubmittedAdd
+        && conversation.reconfigure?.status !== "cancelled" && conversation.reconfigure?.status !== "failed") return null;
       if (conversation.reconfigure?.status === "cancelled" || migration.phase === "rolled-back") return { status: "refused", reason: "runtime switch cancelled" };
       if (conversation.reconfigure?.status === "failed" || migration.phase === "failed-recoverable") {
         return { status: "refused", reason: `runtime switch failed: ${conversation.reconfigure?.error ?? migration.error ?? "successor is unavailable"}` };

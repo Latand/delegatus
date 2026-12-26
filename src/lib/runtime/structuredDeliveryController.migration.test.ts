@@ -5,7 +5,10 @@ import net from "node:net";
 import { afterEach, expect, setSystemTime, spyOn, test } from "bun:test";
 import { migrationDeliveryFixture } from "@/test-helpers/migrationDelivery";
 import { beginLegacySpawnFixture } from "@/lib/agent/registryTestFixtures";
-import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+import { emptyLaunchProfile, type ViewerConversationId } from "@/lib/accounts/migration/contracts";
+import { recordFullAccount } from "@/lib/accounts/fullAccount.fixture";
+import { HeldDeliveryDrain } from "@/lib/accounts/migration/heldDeliveryDrain";
+import { createMigrationDeliveryPort } from "@/lib/accounts/migration/deliveryPort";
 import { advanceConversationMigration } from "@/lib/accounts/migration/coordinator";
 import { UnixRuntimeHostClient, type RuntimeHostClient } from "./client";
 import { bindStructuredDeliveryQueue, publishStructuredDeliveryHost } from "./structuredDeliveryController";
@@ -14,7 +17,7 @@ import { NativeCodexQueue } from "./nativeCodexQueue";
 import { DeliveryProgressStore } from "./deliveryProgress";
 import { FakeEngineHost } from "./fixtures/fakeEngineHost";
 import type { EngineHost } from "./engineHost";
-import type { NativeQueueProof } from "./nativeQueueContracts";
+import { handOffRequestText, type NativeQueueProof } from "./nativeQueueContracts";
 import { reconcileAccountMigrationCycle } from "@/lib/accounts/migration/controller";
 import { drainHeldDeliveries } from "@/lib/accounts/migration/coordinator";
 import { selectProjectAccount } from "@/lib/accounts/projectSelection";
@@ -31,11 +34,11 @@ import { conversationHostPOST } from "@/app/api/conversation-host/handlers";
 import { setConversationHostDependenciesForTests } from "@/app/api/conversation-host/dependencies";
 import { applyConversationAction } from "@/lib/conversation/actions";
 import { setCallerConversationResolverForTests } from "@/lib/agent/operatorAuthority";
-import { setAgentRegistryForTests } from "@/lib/agent/registry";
+import { AgentRegistry, setAgentRegistryForTests } from "@/lib/agent/registry";
 import { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } from "@/lib/orchestrator/seats";
 import { dispatchStructuredControl } from "./structuredControls";
 import { projectHostedRestart, runtimeJournalClient } from "./startupRecipient.fixture";
-import { enqueueStructuredMessage } from "./structuredMessageDelivery";
+import { deliverHeldStructuredMessage, enqueueStructuredMessage } from "./structuredMessageDelivery";
 import { handleRuntimeCommand } from "./http";
 
 const roots: string[] = [];
@@ -1220,6 +1223,89 @@ function nativeAgent(f: ReturnType<typeof fixture>, id: string) {
 }
 
 const quiet = { hostlessSettleIntervalMs: 0, watchdogIntervalMs: 0, settlementSweepMs: 0 };
+
+test.each(["fresh", "reused", "cancelled", "connector changed"] as const)(
+"a teammate add ahead of a held send survives only an automatic release to a safe source (%s)", async mode => withTeamAgents(async (f, agents) => {
+  const prior = process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+  const start = Date.parse("2026-12-24T12:00:00Z");
+  const id = agents.member as ViewerConversationId;
+  const agent = nativeAgent(f, id), registry = f.registry;
+  const client = Object.assign(f.client, runtimeJournalClient(f.journal));
+  const artifact = registry.conversation(id)!.generations.at(-1)!.path;
+  const hosts = [{ key: agent.key, host: agent.host }];
+  const dependencies = { enabled: () => true, registry: () => registry, client: () => client, kick: () => {}, progress: null };
+  let reopened: AgentRegistry | undefined;
+  try {
+    delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    setSystemTime(start);
+    await bindStructuredDeliveryQueue(hosts, { registry, client, ...quiet });
+    agent.person("owner", "owner-turn"); await settleQueue();
+    const origin = personMessageOrigin({ kind: "member", memberId: "m_member" });
+    registry.recordDirectAdmission({ handOff: { conversationId: id, clientMessageId: "first",
+      command: { operationId: "first", kind: "send", policy: "queue", origin }, text: handOffRequestText({ text: "first" }),
+      contentDigest: null, evidenceText: "first", evidenceImageCount: 0 } });
+    agent.native("member", "add", "first"); await settleQueue();
+    expect([agent.turns, agent.retained, agent.entry("first").state]).toEqual([["owner-turn"], [], "admitted"]);
+
+    setSystemTime(start + 1000);
+    recordFullAccount(registry, "codex", "account-a");
+    registry.setEngineRouting("codex", "account-b");
+    const shared = mode === "reused" ? registry.requestConversationMigrationToActiveAccount(agents.owner as ViewerConversationId) : null;
+    projectHostedRestart(f.journal, "codex", id, agent.key.sessionId, f.root, artifact, "running");
+    const second = await enqueueStructuredMessage({ path: artifact, conversationId: id, clientMessageId: "second",
+      operationId: "second", text: "second", policy: "queue", origin }, { ...dependencies, requestMigrationTick: () => {} });
+    expect(second?.outcome).toBe("held");
+    const move = registry.conversation(id)!.migration!;
+    expect(move.enrollmentOrigin).toBe("auto");
+    if (shared) expect(move.intentId).toBe(shared.migration!.intentId);
+    setSystemTime(start + 2000);
+    process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = "1";
+    if (mode === "cancelled") registry.cancelConversationSwitch(id, move.revision);
+    const drain = new HeldDeliveryDrain(registry, createMigrationDeliveryPort({
+      progress: null, structuredDelivery: request => deliverHeldStructuredMessage(request, dependencies),
+    }));
+    await drain.tick();
+    await bindStructuredDeliveryQueue([], { client: null });
+    resetTeamStoreForTests();
+    reopened = new AgentRegistry(path.join(f.root, "registry.json"), undefined, undefined, { sqliteMode: "sqlite" });
+    expect(reopened.conversation(id)?.migration?.phase).toBe("rolled-back");
+    await bindStructuredDeliveryQueue(hosts, { registry: reopened, client, ...quiet });
+    await settleQueue();
+    expect([agent.turns, agent.retained]).toEqual([["owner-turn"], []]);
+    if (mode === "cancelled") {
+      expect(agent.receipt("first")).toMatchObject({ status: "failed", reason: "runtime switch cancelled" });
+      return;
+    }
+    expect([agent.receipt("first").status, agent.entry("first").state]).toEqual(["queued", "admitted"]);
+    if (mode === "connector changed") {
+      client.nativeQueueTransition = async (key, change) => {
+        if (key === "first" && change.phase === "prepared") {
+          teamStore().admitConversationMember(id, "m_owner");
+          agent.host.telegramConnector = true;
+        }
+        return f.journal.nativeQueueTransition(key, change);
+      };
+    }
+    agent.endTurn(); await settleQueue();
+    if (mode === "connector changed") {
+      expect(agent.receipt("first")).toMatchObject({ status: "failed", reason: TELEGRAM_HELD_FOR_OWNER });
+      expect([agent.turns, agent.retained]).toEqual([["owner-turn"], []]);
+      return;
+    }
+    expect(agent.receipt("first").status).toBe("applied");
+    expect(agent.turns).toEqual(["owner-turn", "first"]);
+    expect(teamStore().turnTeammate(id)).toBe("m_member");
+    expect(telegramWithheld(key => reopened!.conversation(key as ViewerConversationId), id)).toBe(true);
+    agent.endTurn(); await settleQueue();
+    agent.endTurn(); await settleQueue();
+    expect([agent.turns, agent.retained]).toEqual([["owner-turn", "first", "second"], []]);
+  } finally {
+    if (prior === undefined) delete process.env.LLV_ACCOUNT_CONTROLLER_DISABLED;
+    else process.env.LLV_ACCOUNT_CONTROLLER_DISABLED = prior;
+    await bindStructuredDeliveryQueue([], { client: null });
+    reopened?.close();
+  }
+}), 60_000);
 
 test.each(["allowed", "connected", "rotated"] as const)("urgent seat messages keep teammate attribution at dispatch (%s)", async mode =>
   withTeamAgents(async (f, agents) => {
