@@ -79,11 +79,14 @@ export type OwnerTurnObservation = SpawnedTurnObservation & RelayStepObservation
   /** finalText is this turn's own final assistant message, read within the turn's transcript bounds. */
   finalTextTurnBound?: true; deliveryFailure?: true; primaryFailure?: SendReceipt["primaryFailure"]; quotaCut?: OwnerQuotaCut };
 
-function ownerAttachmentInstructions(request: ExternalRelayRequest, owner: OwnerInstruction): string[] {
+function ownerAttachmentInstructions(request: ExternalRelayRequest, owner: OwnerInstruction, readableDocumentMessageIds?: readonly string[]): string[] {
   if (request.input.respond_to !== owner.messageId || !callableReads(request).some(tool => tool.name === "get_media")) return [];
   const trigger = request.input.conversation.find(message => message.id === owner.messageId);
+  const readable = new Set(readableDocumentMessageIds);
   const missing = request.input.conversation.filter(message => {
     if (message.id !== trigger?.id && message.id !== trigger?.reply_to) return false;
+    // This turn already downloaded the document original; the agent reads its local_path.
+    if (readable.has(message.id)) return false;
     // The service appends this marker to text, including captioned documents.
     const marker = message.text.match(/^\[Document attached; filename=([^\r\n]+); mime_type=[^\r\n]+; byte_size=\d+\]$/m);
     if (!marker) return false;
@@ -102,6 +105,8 @@ export type OwnerPromptAdditions = {
   mandatory?: string;
   optional?: string;
   mediaMessageIds?: readonly string[];
+  /** Messages whose document original this local owner turn downloaded. */
+  readableDocumentMessageIds?: readonly string[];
   requireToolTable?: boolean;
   structuredAnswer?: boolean;
   handoffOnly?: boolean;
@@ -175,8 +180,8 @@ function boundedOwnerPrompt(request: ExternalRelayRequest, owner: OwnerInstructi
     const closing = seatProjectsSection + ownerClosingRules(value, hardCapMinutes, instruction, { hideTools, handoffOnly, structuredAnswer: extra.structuredAnswer });
     const digest = createHash("sha256").update(sections + "\n" + closing).digest("hex");
     const shown = mode === "none" ? null : { clock, localRows: mode === "full" };
-    const prompt = record ? ownerContinuationPromptText(value, instruction, sections, closing, fullContext || record.staticDigest !== digest, shown)
-      : ownerRunPromptText(value, instruction, closing, hideTools, handoffOnly, shown);
+    const prompt = record ? ownerContinuationPromptText(value, instruction, sections, closing, fullContext || record.staticDigest !== digest, shown, extra.readableDocumentMessageIds)
+      : ownerRunPromptText(value, instruction, closing, hideTools, handoffOnly, shown, extra.readableDocumentMessageIds);
     const budgetNote = Object.keys(cuts).length ? `\n<relay_context_budget>\n${json(cuts)}\n</relay_context_budget>` : "";
     return { digest, cuts, prompt: prompt + budgetNote + (extra.mandatory ? "\n" + extra.mandatory : ""),
       seen: [...new Set([...seen, ...answered, ...value.input.conversation.map(message => message.id), owner.messageId])].slice(-200) };
@@ -297,7 +302,7 @@ function ownerForwardSections(owner: OwnerInstruction): string[] {
 export function ownerRunPrompt(request: ExternalRelayRequest, owner: OwnerInstruction, hardCapMinutes: number, suffix: Additions = ""): string {
   return prepareOwnerPrompt(request, owner, hardCapMinutes, suffix).prompt;
 }
-function ownerRunPromptText(request: ExternalRelayRequest, owner: OwnerInstruction, closing: string, hideTools: boolean, handoffOnly: boolean, shown: ShownClock): string {
+function ownerRunPromptText(request: ExternalRelayRequest, owner: OwnerInstruction, closing: string, hideTools: boolean, handoffOnly: boolean, shown: ShownClock, readableDocumentMessageIds?: readonly string[]): string {
   const input = request.input;
   const replyContext = owner.bridgeReport ? null : ownerReplyReference(request, owner);
   const section = (name: string, value: unknown) => `<${name}>\n${json(value)}\n</${name}>`;
@@ -320,7 +325,7 @@ function ownerRunPromptText(request: ExternalRelayRequest, owner: OwnerInstructi
     ...(formatSection(request) ? [formatSection(request).trimEnd()] : []),
     section("owner_instructions", input.owner_instructions),
     section("documents", input.documents),
-    ...ownerAttachmentInstructions(request, owner),
+    ...ownerAttachmentInstructions(request, owner, readableDocumentMessageIds),
     ...(!owner.localContext ? [conversation] : []),
     ...(input.short_term_memory ? [section("short_term_memory", input.short_term_memory)] : []),
     ...(!hideTools && input.tools?.length ? [ownerToolIndexSection(request)] : []),
@@ -454,7 +459,7 @@ function ownerStaticSections(request: ExternalRelayRequest, hideTools: boolean) 
 export function ownerContinuationPrompt(request: ExternalRelayRequest, owner: OwnerInstruction, hardCapMinutes: number, record: OwnerPromptRecord, suffix: Additions = "") {
   return boundedOwnerPrompt(request, owner, hardCapMinutes, suffix, record);
 }
-function ownerContinuationPromptText(request: ExternalRelayRequest, owner: OwnerInstruction, sections: string, closing: string, refreshStatic: boolean, shown: ShownClock) {
+function ownerContinuationPromptText(request: ExternalRelayRequest, owner: OwnerInstruction, sections: string, closing: string, refreshStatic: boolean, shown: ShownClock, readableDocumentMessageIds?: readonly string[]) {
   const section = (name: string, value: unknown) => `<${name}>\n${json(value)}\n</${name}>`;
   const reply = owner.bridgeReport ? null : ownerReplyReference(request, owner);
   return [
@@ -467,7 +472,7 @@ function ownerContinuationPromptText(request: ExternalRelayRequest, owner: Owner
     section("conversation", ownerConversation(request, owner, shown?.localRows ? shown.clock : undefined)),
     section("owner_request", { message_id: owner.messageId, text: owner.text, request_text: owner.requestText }),
     ...ownerForwardSections(owner),
-    ...ownerAttachmentInstructions(request, owner),
+    ...ownerAttachmentInstructions(request, owner, readableDocumentMessageIds),
     ...(owner.bridgeReport ? [section("bridge_report", owner.bridgeReport),
       "[The bridge_report supplies context for the current owner request. When the current request concerns this report, forward the owner's text and request_text verbatim to that report's project and source seat with the report quoted. If that source seat is unavailable, explain the failed handoff and the owner's next action.]" ] : []),
     ...(reply ? [section("owner_reply_context", reply),

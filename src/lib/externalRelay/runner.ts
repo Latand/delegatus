@@ -1350,9 +1350,12 @@ export async function runClaimedRequest(
       if (rounds === 1 && hasInboundMedia(request)) {
         if (!await lease.ack()) return null;
         await inbound?.dispose();
+        // Only a local owner run opens a local path; a restricted or Cloud run
+        // receives images and extracted text, and is told which documents it cannot read.
         inbound = await prepareInboundMedia(relay, request, runDir, { signal: callAbort.signal, deadlineAt: Math.min(deadline.at, serviceDeadline.at), skipRejected: true,
           // An owner Codex session reads a video by its path (Video Understanding or its own digest).
           ...(owner && target.engine === "codex" ? {} : { videoDigest: {} }),
+          fileAccess: !!owner && !usingCloud,
           ...(conversation && request.delivery !== "guest" ? { seenMessageIds: new Set(conversation.seen) } : {}),
           authorize: () => { if (leaseUnavailable || releaseRequested || owner && !ownerRelayAuthorized(relay.id, target.id, requestId)) throw new ExternalRelayError("lease_lost", 409); } });
         callAbort.signal.throwIfAborted();
@@ -1362,7 +1365,7 @@ export async function runClaimedRequest(
         const refused = new Map(inbound.skipped.map(item => [item.ref, item.reason]));
         for (const message of request.input.conversation) for (const media of message.media ?? []) {
           const reason = refused.get(media.ref);
-          if (reason) media.availability = reason === "too_large" ? "too_large" : "unsupported_type";
+          if (reason) media.availability = reason === "too_large" || reason === "image_limit" ? "too_large" : "unsupported_type";
         }
         request.input.documents = request.input.documents.filter(document => !document.media_ref || !refused.has(document.media_ref));
         const trigger = request.input.conversation.find(message => message.id === request.input.respond_to);
@@ -1371,10 +1374,10 @@ export async function runClaimedRequest(
         if (inbound.skipped.length && !inbound.files.length && !request.input.request_text?.trim()
           && !triggerText && !triggerContext?.media_description?.trim() && !trigger?.quote?.text.trim() && !trigger?.external_reply_context?.trim()) {
           const labels: Record<string, string> = { unsupported_media_type: "unsupported media type", too_large: "media too large",
-            protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable" };
+            protected: "protected media", missing: "media unavailable", media_unavailable: "media unavailable", no_file_access: "document type not readable here" };
           const reasons = [...new Set(inbound.skipped.map(item => labels[item.reason] ?? "media unavailable"))];
           const text = `Media could not be read: ${reasons.join(", ")}. Send a JPEG/PNG image or a text request.`;
-          const brief = reasons[0]!.replace("unsupported media type", "unsupported media");
+          const brief = reasons[0]!.replace("unsupported media type", "unsupported media").replace("document type not readable here", "unreadable document");
           const notice = text.length <= request.answer.max_chars ? text : `${brief[0]!.toUpperCase()}${brief.slice(1)}.`;
           return await finish({ lease_id: leaseId, outcome: "answered", duration_ms: Date.now() - started,
             answer: { action: "reply", text: notice.slice(0, request.answer.max_chars), reply_to: request.input.respond_to, format: "plain" } });
@@ -1434,8 +1437,12 @@ export async function runClaimedRequest(
         if (owner && !cloud && !requesterTier) executionDeadline = Date.now() + target.hardCapMinutes * 60_000;
         const inboundRefs = new Set(inbound?.files.map(file => file.ref));
         const mediaMessageIds = request.input.conversation.filter(message => message.media?.some(media => inboundRefs.has(media.ref))).map(message => message.id);
+        // A downloaded document original is read from its local path in a local
+        // owner run, so its marker needs no get_media instruction there.
+        const documentRefs = new Set(inbound?.files.filter(file => file.kind === "document").map(file => file.ref));
+        const readableDocumentMessageIds = request.input.conversation.filter(message => message.media?.some(media => documentRefs.has(media.ref))).map(message => message.id);
         // The Cloud JSON tool loop cannot look up a catalogue through local MCP.
-        const ownerAdditions = { clock, mediaMessageIds, handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
+        const ownerAdditions = { clock, mediaMessageIds, ...(usingCloud ? {} : { readableDocumentMessageIds }), handoffOnly, requireToolTable: usingCloud, structuredAnswer: usingCloud, inlineOnly: usingCloud, mandatory: [inbound?.prompt, usingCloud ? undefined : ownerFileInstructions,
           ...(usingCloud ? [rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : "", frame] : []),
         ].filter(Boolean).join("\n") };
         // Prepare only the mode that will be sent. Cloud has no native cursor.
@@ -1491,7 +1498,7 @@ export async function runClaimedRequest(
           // A confirmed Cloud refusal may fall back to a native conversation;
           // recompute from unchanged inputs for that actual delivery mode.
           if (owner && cloudFailed) {
-            const fallbackAdditions = { clock, mediaMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
+            const fallbackAdditions = { clock, mediaMessageIds, readableDocumentMessageIds, handoffOnly, mandatory: [inbound?.prompt, ownerFileInstructions,
               rounds > 1 ? `<tool_results>\n${json(loop?.results ?? [])}\n</tool_results>` : ""].filter(Boolean).join("\n") };
             preparedOwner = conversation?.conversationId
               ? ownerContinuationPrompt(request, owner, ownerTarget.hardCapMinutes, conversation, fallbackAdditions)

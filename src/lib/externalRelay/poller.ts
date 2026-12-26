@@ -29,7 +29,7 @@ import { sweepCloneAvatarPreviews } from "./cloneAvatar";
 import { offersCloneCreate } from "./cloneNames";
 import { requestSchema, RELAY_DM_TASK_CHOICES, RELAY_INVOCATION, RELAY_OWNER_TOOLS, RELAY_SERVICE_MESSAGES, RELAY_SERVICE_STATUS, RELAY_TOOLS_ON_DEMAND, type ExternalRelayCompletion } from "./protocol";
 import { offersRelayServiceStatus } from "./serviceStatus";
-import { RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
+import { RELAY_HISTORY_DOCUMENTS, RELAY_HISTORY_MEDIA, RELAY_MEDIA_ANY_DOCUMENT, RELAY_MEDIA_LARGE, RELAY_MEDIA_VIDEO } from "./mediaInputValidation";
 import {
   advertisedSlots,
   externalRelayTempRoot,
@@ -497,6 +497,9 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
     ...(relay?.features?.includes(RELAY_TOOLS_ON_DEMAND) ? [RELAY_TOOLS_ON_DEMAND] : []),
     ...(relay?.features?.includes("relay_media_in") ? ["relay_media_in"] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_MEDIA) ? [RELAY_HISTORY_MEDIA] : []),
+    // History documents apply wherever history media does, which includes guest
+    // delivery without relay_history_media; hasHistoryDocuments decides per request.
+    ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_HISTORY_DOCUMENTS) ? [RELAY_HISTORY_DOCUMENTS] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_ANY_DOCUMENT) ? [RELAY_MEDIA_ANY_DOCUMENT] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) ? [RELAY_MEDIA_VIDEO] : []),
     ...(relay?.features?.includes("relay_media_in") && relay.features.includes(RELAY_MEDIA_VIDEO) && relay.features.includes(RELAY_MEDIA_LARGE) ? [RELAY_MEDIA_LARGE] : []),

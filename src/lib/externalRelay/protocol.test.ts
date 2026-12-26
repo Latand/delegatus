@@ -2,10 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { ownerIndex, ownerRequest, x1Claim, x1Request, x1Results } from "./toolLoop.fixture";
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { checkedAnswer, checkedRound, toolCallResultSchema, descriptorSchema, requestSchema, targetSchema, targetsSchema, pairingStatusSchema, pairingConfirmedSchema } from "./protocol";
 import type { ExternalRelayRequest, ExternalRelayTarget } from "./protocol";
 import { contextRequest, sampleRequest, serviceClaims } from "./request.fixture";
+import { MAX_INPUT_MEDIA_FILE_BYTES, MAX_REQUEST_MEDIA_REFS, validateMediaInput, type InputMedia, type MediaRequest } from "./mediaInputValidation";
 
 test("paired service windows and late claims parse in requests and descriptors", () => {
   const liveness = { ...sampleRequest.liveness, claim_window_s: 120, stall_window_s: 4, ack_window_s: 600, poll_freshness_s: 1 };
@@ -392,4 +393,180 @@ test("target ownership survives list and pairing schemas; malformed ownership is
   expect(targetSchema.parse({ ...target, answered_elsewhere: false }).answered_elsewhere).toBe(false);
   const { answered_elsewhere: _, ...legacy } = target;
   expect(targetSchema.parse(legacy).answered_elsewhere).toBeUndefined();
+});
+
+const HISTORY_DOCUMENT_FEATURES = ["requester_context", "relay_media_in", "relay_history_media", "relay_history_documents"];
+const historyDocument = (ref: string, changes: Record<string, unknown> = {}) => ({ ref, kind: "document", availability: "ready",
+  filename: `${ref}.pdf`, mime_type: "application/pdf", byte_size: 64, expires_at: "2099-01-01T00:00:00Z", ...changes });
+/** A member trigger replying to a parent document, after one older history document. */
+function historyDocumentClaim(features: string[] = HISTORY_DOCUMENT_FEATURES) {
+  const raw = JSON.parse(fs.readFileSync(path.join(import.meta.dir, "fixtures/relay_v1/claimed_guest_owner.json"), "utf8")).request;
+  delete raw.delivery;
+  raw.request_id = "history_documents";
+  raw.features = features;
+  raw.input.tools = [];
+  const template = raw.input.conversation[0];
+  raw.input.conversation = ["history", "parent", "trigger"].map((name, index) => ({ ...template, id: `message_${name}`,
+    sent_at: `2026-10-06T12:00:0${index}Z`, text: `Message ${name}`, reply_to: name === "trigger" ? "message_parent" : null,
+    ...(name === "trigger" ? {} : { author: { key: "other", name: "Participant", self: false } }) }));
+  raw.input.conversation[0].media = [historyDocument("history_pdf")];
+  raw.input.conversation[1].media = [historyDocument("parent_pdf")];
+  raw.input.respond_to = "message_trigger";
+  raw.input.documents = [
+    { title: "parent.pdf", text: "Parent text", message_id: "message_parent", media_ref: "parent_pdf", extraction: "complete" },
+    { title: "history.pdf", text: "History text", message_id: "message_history", media_ref: "history_pdf", extraction: "complete" },
+  ];
+  return raw;
+}
+const historyDrop = (index: Record<string, number>) => ["External relay history media dropped", JSON.stringify({ request: "history_documents", ...index, count: 1 })];
+
+test("negotiated history documents keep refused items and their extraction", () => {
+  const log = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    const raw = historyDocumentClaim();
+    raw.input.conversation[0].media.push(
+      historyDocument("history_large", { byte_size: 20 * 1024 * 1024 + 1 }),
+      historyDocument("history_gif", { mime_type: "image/gif", filename: "animation.gif" }),
+      historyDocument("history_svg", { mime_type: "image/svg+xml", filename: "drawing.svg" }));
+    const before = structuredClone(raw);
+    const parsed = requestSchema.parse(raw);
+    expect(raw).toEqual(before);
+    const media = parsed.input.conversation[0]!.media!;
+    expect(media.map(item => [item.ref, item.availability])).toEqual([
+      ["history_pdf", "ready"], ["history_large", "too_large"], ["history_gif", "unsupported_type"], ["history_svg", "unsupported_type"]]);
+    expect(media[1]).not.toHaveProperty("byte_size");
+    expect(parsed.input.documents).toEqual(raw.input.documents);
+    // Anchors first, then history newest first, as for history photos.
+    expect(validateMediaInput(parsed).map(item => item.ref)).toEqual(["parent_pdf", "history_pdf", "history_large", "history_gif", "history_svg"]);
+    expect(requestSchema.parse(parsed)).toEqual(parsed);
+    expect(log).not.toHaveBeenCalled();
+  } finally { log.mockRestore(); }
+});
+
+test("a malformed history document and orphaned history extractions are dropped with index-only diagnostics", () => {
+  const log = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    const raw = historyDocumentClaim();
+    raw.input.conversation[0].media.push(historyDocument("history_bad", { filename: "../escape.pdf" }));
+    raw.input.documents.push(
+      { title: "bad.pdf", text: "Bad", message_id: "message_history", media_ref: "history_bad", extraction: "complete" },
+      { title: "gone.pdf", text: "Gone", message_id: "message_removed", media_ref: "history_pdf", extraction: "complete" });
+    const parsed = requestSchema.parse(raw);
+    expect(parsed.input.conversation[0]!.media!.map(item => item.ref)).toEqual(["history_pdf"]);
+    expect(parsed.input.documents.map(document => document.title)).toEqual(["parent.pdf", "history.pdf"]);
+    expect(log.mock.calls).toEqual([historyDrop({ entryIndex: 0 }), historyDrop({ documentIndex: 2 }), historyDrop({ documentIndex: 3 })]);
+    log.mockClear();
+    expect(requestSchema.parse(parsed)).toEqual(parsed);
+    expect(log).not.toHaveBeenCalled();
+    // Anchor items stay fail-closed with the feature negotiated.
+    const foreignAnchor = historyDocumentClaim(); foreignAnchor.input.documents[0].media_ref = "history_pdf";
+    expect(requestSchema.safeParse(foreignAnchor).success).toBe(false);
+    const malformedAnchor = historyDocumentClaim(); malformedAnchor.input.conversation[1].media[0].filename = "../escape.pdf";
+    expect(requestSchema.safeParse(malformedAnchor).success).toBe(false);
+  } finally { log.mockRestore(); }
+});
+
+test("history documents are admitted only when the request negotiates them", () => {
+  const log = spyOn(console, "info").mockImplementation(() => {});
+  try {
+    for (const features of [["requester_context", "relay_media_in", "relay_history_media"], ["requester_context", "relay_media_in", "relay_history_documents"]]) {
+      // A history extraction without the feature refuses the claim, as before.
+      const raw = historyDocumentClaim(features);
+      expect(requestSchema.safeParse(raw).success).toBe(false);
+      raw.input.documents = raw.input.documents.slice(0, 1);
+      log.mockClear();
+      const parsed = requestSchema.parse(raw);
+      expect(parsed.input.conversation[0]).not.toHaveProperty("media");
+      expect(parsed.input.conversation[1]!.media!.map(item => item.ref)).toEqual(["parent_pdf"]);
+      expect(log.mock.calls).toEqual([historyDrop({ entryIndex: 0 })]);
+    }
+    // Guest delivery has history eligibility without relay_history_media.
+    const guest = { ...historyDocumentClaim(["requester_context", "relay_media_in", "relay_history_documents"]), delivery: "guest" };
+    const parsed = requestSchema.parse(guest);
+    expect(parsed.input.conversation[0]!.media!.map(item => item.ref)).toEqual(["history_pdf"]);
+    expect(parsed.input.documents).toHaveLength(2);
+  } finally { log.mockRestore(); }
+});
+
+const GUEST_DOCUMENT_FEATURES = ["requester_context", "relay_media_in", "relay_history_documents"];
+/** The claim above with its history message replaced by `messages` history
+ * messages of `perMessage` documents each; only the parent extraction stays. */
+function historyDocumentBatch(messages: number, perMessage: number, features = GUEST_DOCUMENT_FEATURES, changes: Record<string, unknown> = {}) {
+  const raw = historyDocumentClaim(features);
+  const template = raw.input.conversation[0];
+  raw.input.conversation = [...Array.from({ length: messages }, (_, message) => ({ ...template, id: `message_batch_${message}`,
+    sent_at: `2026-10-06T11:00:0${message}Z`, media: Array.from({ length: perMessage }, (_, item) => historyDocument(`batch_${message}_${item}`, changes)) })),
+  ...raw.input.conversation.slice(1)];
+  raw.input.documents = raw.input.documents.slice(0, 1);
+  return raw;
+}
+/** A bare media request for the final validator: history messages, then the trigger. */
+const limitRequest = (features: string[], messages: Record<string, unknown>[][], delivery?: "guest"): MediaRequest => ({
+  request_id: "limits", lease_id: "lease", features, ...(delivery ? { delivery } : {}), input: { respond_to: "message_trigger", documents: [],
+    conversation: [...messages.map((media, index) => ({ id: `message_${index}`, reply_to: null, sent_at: `2026-10-06T11:00:0${index}Z`,
+      media: media as InputMedia[] })), { id: "message_trigger", reply_to: null }] } });
+const refusal = (request: MediaRequest) => { try { validateMediaInput(request); return null; } catch (error) { return { ...(error as object) }; } };
+const documents = (prefix: string, count: number, changes: Record<string, unknown> = {}) =>
+  Array.from({ length: count }, (_, item) => historyDocument(`${prefix}_${item}`, changes));
+
+test("history documents count ten per message, not ten per request", () => {
+  const batch = (message: number) => Array.from({ length: 4 }, (_, item) => `batch_${message}_${item}`);
+  const expected = ["parent_pdf", ...batch(2), ...batch(1), ...batch(0)];
+  // Three history messages with four documents each: twelve history refs, all admitted.
+  const guest = requestSchema.parse({ ...historyDocumentBatch(3, 4), delivery: "guest" });
+  expect(validateMediaInput(guest).map(item => item.ref)).toEqual(expected);
+  expect(validateMediaInput(guest).every(item => item.availability === "ready")).toBe(true);
+  // Owner and group requests admit them the same way with relay_history_media.
+  const member = requestSchema.parse(historyDocumentBatch(3, 4, HISTORY_DOCUMENT_FEATURES));
+  expect(validateMediaInput(member).map(item => item.ref)).toEqual(expected);
+  // The request-wide bound: 40 unique refs pass, 41 refuse with 413.
+  const full = historyDocumentBatch(4, 10, HISTORY_DOCUMENT_FEATURES);
+  full.input.conversation[0].media.pop();
+  expect(validateMediaInput(requestSchema.parse(full))).toHaveLength(MAX_REQUEST_MEDIA_REFS);
+  expect(requestSchema.safeParse(historyDocumentBatch(4, 10, HISTORY_DOCUMENT_FEATURES)).success).toBe(false);
+  expect(refusal(limitRequest(GUEST_DOCUMENT_FEATURES, [documents("a", 10), documents("b", 10), documents("c", 10), documents("d", 10), documents("e", 1)], "guest")))
+    .toMatchObject({ code: "too_large", status: 413 });
+  // A ref repeated on several messages counts once against the request bound.
+  expect(refusal(limitRequest(GUEST_DOCUMENT_FEATURES, [documents("a", 10), documents("b", 10), documents("c", 10), documents("d", 10), documents("a", 1)], "guest"))).toBeNull();
+});
+
+test("one message over ten refs, or a request over its byte total, still refuses with 413", () => {
+  for (const delivery of ["guest", undefined] as const) {
+    const features = delivery ? GUEST_DOCUMENT_FEATURES : HISTORY_DOCUMENT_FEATURES;
+    expect(refusal(limitRequest(features, [documents("a", 11)], delivery))).toMatchObject({ code: "too_large", status: 413 });
+    expect(refusal(limitRequest(features, [documents("a", 10)], delivery))).toBeNull();
+    // Twelve files at the per-file maximum exceed the 200 MiB request total.
+    const heavy = { byte_size: MAX_INPUT_MEDIA_FILE_BYTES };
+    expect(refusal(limitRequest(features, [documents("a", 4, heavy), documents("b", 4, heavy), documents("c", 4, heavy)], delivery)))
+      .toMatchObject({ code: "too_large", status: 413 });
+    expect(refusal(limitRequest(features, [documents("a", 4, heavy), documents("b", 4, heavy), documents("c", 2, heavy)], delivery))).toBeNull();
+  }
+  // The claim schema refuses eleven descriptors on one history message.
+  expect(requestSchema.safeParse({ ...historyDocumentBatch(1, 11), delivery: "guest" }).success).toBe(false);
+});
+
+test("without relay_history_documents the request keeps one count of ten", () => {
+  const photos = (prefix: string, count: number) => Array.from({ length: count }, (_, item) => ({ ...historyDocument(`${prefix}_${item}`),
+    kind: "photo", mime_type: "image/png", filename: undefined }));
+  const cases: [string[], "guest" | undefined][] = [[["requester_context", "relay_media_in", "relay_history_media"], undefined],
+    [["requester_context", "relay_media_in"], "guest"],
+    // Non-guest without relay_history_media: the feature alone enables nothing.
+    [["requester_context", "relay_media_in", "relay_history_documents"], undefined]];
+  for (const [features, delivery] of cases) {
+    const request = (messages: Record<string, unknown>[][]) => limitRequest(features, messages, delivery);
+    if (delivery || features.includes("relay_history_media")) {
+      expect(refusal(request([photos("a", 6), photos("b", 6)]))).toMatchObject({ code: "too_large", status: 413 });
+      expect(refusal(request([photos("a", 5), photos("b", 5)]))).toBeNull();
+    } else {
+      // History media is not admitted at all, so a history photo is malformed as before.
+      expect(refusal(request([photos("a", 1)]))).toMatchObject({ code: "malformed", status: 400 });
+    }
+  }
+  // Anchors alone keep the same count: eleven on the trigger and its parent refuse.
+  const anchors: MediaRequest = { ...limitRequest(["requester_context", "relay_media_in"], []), input: { respond_to: "message_trigger", documents: [],
+    conversation: [{ id: "message_parent", reply_to: null, media: documents("p", 6) as InputMedia[] },
+      { id: "message_trigger", reply_to: "message_parent", media: documents("t", 5) as InputMedia[] }] } };
+  expect(refusal(anchors)).toMatchObject({ code: "too_large", status: 413 });
+  anchors.input.conversation[1]!.media!.pop();
+  expect(refusal(anchors)).toBeNull();
 });

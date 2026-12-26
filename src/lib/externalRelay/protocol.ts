@@ -1,5 +1,5 @@
 import { hasTelegramPrototypeReference, unescapeTelegramPrototypeReply } from "@/lib/prototypeReview/reference";
-import { hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, MAX_LARGE_MEDIA_FILE_BYTES, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
+import { hasHistoryDocuments, hasHistoryMedia, hasInboundMedia, historyMediaKind, MAX_INPUT_MEDIA_REFS, MAX_LARGE_MEDIA_FILE_BYTES, normalizeInputMediaDescriptor, validateInputMediaDescriptor, validateMediaInput, type InputMedia } from "./mediaInputValidation";
 import { z } from "zod";
 
 // JSON Schema maxLength counts Unicode code points, including astral characters.
@@ -368,6 +368,7 @@ export const requestSchema = z.preprocess((raw, context) => {
     value = { ...value, input };
   }
   const history = hasHistoryMedia(mediaPolicy);
+  const historyDocuments = hasHistoryDocuments(mediaPolicy);
   // Anchor descriptors take precedence over conflicting historical copies.
   const refs = new Map<string, InputMedia>();
   if (Array.isArray(input.conversation)) for (const message of input.conversation) {
@@ -378,34 +379,51 @@ export const requestSchema = z.preprocess((raw, context) => {
     }
   }
   const requestId = id.safeParse(value.request_id).success ? value.request_id : "invalid";
-  return { ...value, input: { ...input,
-    ...(Array.isArray(input.conversation) ? { conversation: input.conversation.map((message, entryIndex) => {
-      if (!message || typeof message !== "object") return message;
-      if (inbound && allowed.has(message.id) || !inbound && value.delivery === "guest") return message;
-      const kept: InputMedia[] = [];
-      if (Object.hasOwn(message, "media")) {
-        for (const rawMedia of Array.isArray(message.media) ? message.media : [message.media]) {
-          const parsed = history ? (rawMedia && typeof rawMedia === "object" && (rawMedia as { kind?: unknown }).kind === "video"
-            ? claimMediaSchema : inputMediaSchema).safeParse(rawMedia) : null;
-          let media: InputMedia | null = parsed?.success && historyMediaKind(parsed.data.kind, mediaPolicy.features) ? parsed.data : null;
-          if (media) {
-            // A refused or oversized history video stays on its message with
-            // the refusal as its availability, so the agent sees why it has no file.
-            try { media = media.kind === "video" ? normalizeInputMediaDescriptor(media, mediaPolicy.features) : media; validateInputMediaDescriptor(media, mediaPolicy.features); }
-            catch { media = null; }
-          }
-          const previous = media && refs.get(media.ref);
-          if (media && (!previous || JSON.stringify(previous) === JSON.stringify(media))) {
-            refs.set(media.ref, media); kept.push(media);
-          } else if (inbound) {
-            // Never log descriptor contents or conversation data.
-            console.info("External relay history media dropped", JSON.stringify({ request: requestId, entryIndex, count: 1 }));
-          }
+  // History messages and the document refs kept on them, for the extraction filter below.
+  const historyMessages = new Map<unknown, Set<string>>();
+  const conversation = Array.isArray(input.conversation) ? input.conversation.map((message, entryIndex) => {
+    if (!message || typeof message !== "object") return message;
+    if (inbound && allowed.has(message.id) || !inbound && value.delivery === "guest") return message;
+    const kept: InputMedia[] = [];
+    if (Object.hasOwn(message, "media")) {
+      for (const rawMedia of Array.isArray(message.media) ? message.media : [message.media]) {
+        const rawKind = rawMedia && typeof rawMedia === "object" ? (rawMedia as { kind?: unknown }).kind : undefined;
+        const normalized = rawKind === "video" || rawKind === "document" && historyDocuments;
+        const parsed = history ? (normalized ? claimMediaSchema : inputMediaSchema).safeParse(rawMedia) : null;
+        let media: InputMedia | null = parsed?.success && historyMediaKind(parsed.data.kind, mediaPolicy.features) ? parsed.data : null;
+        if (media) {
+          // A refused or oversized history video or document stays on its
+          // message with the refusal as its availability, so the agent sees why it has no file.
+          try { media = normalized ? normalizeInputMediaDescriptor(media, mediaPolicy.features) : media; validateInputMediaDescriptor(media, mediaPolicy.features); }
+          catch { media = null; }
+        }
+        const previous = media && refs.get(media.ref);
+        if (media && (!previous || JSON.stringify(previous) === JSON.stringify(media))) {
+          refs.set(media.ref, media); kept.push(media);
+        } else if (inbound) {
+          // Never log descriptor contents or conversation data.
+          console.info("External relay history media dropped", JSON.stringify({ request: requestId, entryIndex, count: 1 }));
         }
       }
-      if (kept.length) return { ...message, media: kept };
-      const copy = { ...message }; delete copy.media; return copy;
-    }) } : {}),
+    }
+    if (message.id !== undefined) historyMessages.set(message.id, new Set(kept.filter(media => media.kind === "document").map(media => media.ref)));
+    if (kept.length) return { ...message, media: kept };
+    const copy = { ...message }; delete copy.media; return copy;
+  }) : undefined;
+  // With history documents, an extraction for a history document that was
+  // dropped above, or for a history message missing from the claim, is dropped
+  // with it: one bad history item never refuses the claim. Anchor extractions
+  // stay fail-closed, and without the feature nothing changes here.
+  const anchorIds = new Set(Array.isArray(input.conversation) ? input.conversation.filter(message => message && allowed.has(message.id)).map(message => message.id) : []);
+  const documents = inbound && historyDocuments && Array.isArray(input.documents) ? input.documents.filter((document, documentIndex) => {
+    if (!document || typeof document !== "object" || typeof document.message_id !== "string" || anchorIds.has(document.message_id)) return true;
+    if (historyMessages.get(document.message_id)?.has(document.media_ref)) return true;
+    console.info("External relay history media dropped", JSON.stringify({ request: requestId, documentIndex, count: 1 }));
+    return false;
+  }) : undefined;
+  return { ...value, input: { ...input,
+    ...(conversation ? { conversation } : {}),
+    ...(documents ? { documents } : {}),
     ...(!inbound && value.delivery !== "guest" && Array.isArray(input.documents) ? { documents: input.documents.map(document => {
       if (!document || typeof document !== "object") return document;
       const copy = { ...document }; delete copy.message_id; delete copy.media_ref; delete copy.extraction; return copy;

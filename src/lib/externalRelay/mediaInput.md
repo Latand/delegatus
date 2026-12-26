@@ -130,9 +130,10 @@ search text exclude pixels and media refs; they leave native context intact.
 
 Owner and group claims advertise `relay_history_media` only when the service
 also offers `relay_media_in`. Both features must be negotiated on the request.
-Guest history photos retain their existing admission rule. Historical documents
-remain outside scope; trigger and direct-parent documents keep their existing
-validation and extraction rules. The wire fields and pinned fixtures are unchanged.
+Guest history photos retain their existing admission rule. Documents on history
+messages need their own feature (next section); trigger and direct-parent
+documents keep their existing validation and extraction rules. The wire fields
+and pinned fixtures are unchanged.
 
 Admission validates the complete request before downloading. Each invalid
 historical descriptor is dropped separately with a diagnostic containing only
@@ -163,6 +164,48 @@ including owner/group/guest, native Claude/Codex, explicit Cloud handoff,
 individual descriptor drops, negotiation absence, overflow and failed downloads.
 Its consecutive-thread tests count real HTTP downloads and inspect delivered
 prompts before and after a real conversation reset.
+
+## Negotiated history documents
+
+`relay_history_documents` is claimed whenever the service offers it together
+with `relay_media_in`; `relay_history_media` is not required
+(`docs/design/relay-inbound-documents.md` §3). A request carries history
+documents only when its features name it and history media applies: guest
+delivery, or `relay_history_media` in the request's features. A non-guest
+request without `relay_history_media` gets no history documents. Such a
+document keeps the anchor descriptor shape on its own history message. An
+oversized or refused one stays there as `too_large` or `unsupported_type`; a
+structurally malformed one is dropped with the index-only diagnostic above. A
+`documents[]` extraction may then name a history message that carries that ref
+as a document. An extraction for a dropped history item, or for a history
+message missing from the claim, is dropped with the same diagnostic, so one bad
+history item never refuses the claim. Anchor items stay fail-closed. Without
+the feature, history documents are dropped as before, and a history
+extraction still refuses the claim.
+
+Limits are shared with photos: ten descriptors per message, 200 MiB of
+originals per request, 20 MiB per file, and 16000/32000 extracted characters.
+With history documents the request-wide count is 40 unique refs
+(`MAX_REQUEST_MEDIA_REFS`); without them it stays ten over every listed item.
+A restricted run receives at most ten native images in admitted order; any
+further ready image is listed with `readable: false` and reason `image_limit`
+and is not downloaded. No `media_overflow` field is used. A history document
+past the service's text budget has a descriptor and no `documents[]` entry; it
+is admitted like any document without extraction.
+
+Under `relay_media_any_document`, an opaque document (a type outside the
+validated JPEG, PNG, PDF, text, Markdown, CSV and JSON allowlist, and no
+negotiated video) may download as its own base type or as
+`application/octet-stream`, which is how the service serves it. Its bytes are
+never parsed and its listed `mime_type` stays the descriptor's. Every other
+item keeps the exact type match.
+
+Only a local owner run opens a local path. In a restricted or Cloud run, a
+ready document that is neither a JPEG/PNG image nor covered by non-empty
+`complete` or `truncated` extracted text is not downloaded and is listed with
+`readable: false` and reason `no_file_access`. A local owner turn that
+downloaded a trigger or parent document original gets no `get_media`
+instruction for that message.
 
 ## Negotiated video originals
 
