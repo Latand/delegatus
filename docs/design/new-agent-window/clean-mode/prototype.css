@@ -1,0 +1,10 @@
+/* The product's stylesheet, plus the utilities this prototype's own markup
+   uses: globals.css generates utilities from src/ only, so it names this
+   directory as a second source. */
+@import "../../../../src/app/globals.css";
+@source "./";
+
+/* The conversation fills the window it started in, as it fills the agent window. */
+.kb.na-conversation { display: flex; min-height: 0; min-width: 0; flex: 1; background: transparent; }
+.kb.na-conversation .reader-host { max-width: none; height: 100%; }
+.kb.na-conversation .reader.conv { height: 100%; max-height: none; border: 0; border-radius: 0; background: var(--surface-canvas); }
