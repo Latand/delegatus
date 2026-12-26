@@ -134,10 +134,31 @@ test.each(["operator", "creator"] as const)("a failed Cloud stage's committed he
       ...(requester === "creator" ? { by: "agent", conversationId: "conversation_creator" } : { by: "operator" }) });
     expect(lane().delivery?.journal?.some(entry => entry.reason.includes("not accepted or reviewed"))).toBe(true);
 
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
-    f.reply(passVerdict); f.diff(diffOf("complete", "partial"));
-    await f.settle(h);
-    expect(submits).toHaveLength(2);
+    const { acquireWorker, activeWorkers, releaseWorker } = await import("@/lib/state/workerSlots");
+    const { setProjectWorkerLimit } = await import("@/lib/operator/workerLimit");
+    const actor = { kind: "operator", via: "test" } as const;
+    const project = lane().project;
+    setProjectWorkerLimit(project, 1, actor, null);
+    const blocker = await acquireWorker({ project, owner: "helper", generation: "one", kind: "helper",
+      now: h.ports.now(), dispatch: true });
+    expect(blocker.grant?.after).toBe(1);
+    try {
+      expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+      await step(h);
+      expect(lane().workerRetry?.hold).toMatchObject({ running: 1, limit: 1 });
+      expect(submits).toHaveLength(1);
+      expect(await releaseWorker(blocker.grant!.id, "verified-exit")).toBeTrue();
+      h.advanceWallClock(10_000);
+      f.reply(passVerdict); f.diff(diffOf("complete", "partial"));
+      await f.settle(h);
+      expect(submits).toHaveLength(2);
+      expect(attempt().workerGrant).toMatchObject({ kind: "cloud", before: 0, after: 1, limit: 1 });
+      expect(attempt().workerGrant!.id).not.toBe(failed.workerGrant!.id);
+      expect(activeWorkers()).toHaveLength(0);
+    } finally {
+      if (blocker.grant) await releaseWorker(blocker.grant.id, "verified-exit");
+      setProjectWorkerLimit(project, null, actor, null);
+    }
     expect(submits[1]!.headSha).toBe(head);
     expect(submits[1]!.prompt).toContain(`Start from exactly commit ${head}`);
     expect(attempt().cloud?.continuedFrom).toEqual({ sha: head, parentSha: f.base, attempt: firstAttempt });

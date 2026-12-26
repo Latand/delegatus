@@ -1,5 +1,6 @@
 "use client";
 
+import { waitingForWorker } from "@/lib/state/workerPolicy";
 import { AgentMemoryCapNote } from "@/components/AgentMemoryCapNote";
 import { Flag, Link2, Settings } from "lucide-react";
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from "react";
@@ -690,7 +691,7 @@ export function PipelineBlock(props: PipelineBlockProps) {
   const title = pipelineTitle(t, pipeline);
   const providerReason = currentProviderWait(pipeline)?.condition.kind === "transient" ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
   const progress = providerReason && !pipeline.mergeHeldBy ? providerReason : pipelineProgress(t, summary, nameOf);
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWaiting = waitingForWorker(pipeline) || !!parseCpuQueueDetail(pipeline.stateDetail);
   const answers = props.managedOn ? null : pipelineAnswers(pipeline, nameOf);
   const root = {
     "data-pipeline": pipeline.id,
@@ -1145,7 +1146,7 @@ function ScreenBlock(props: PipelineBlockProps & {
   const hasFlag = finishFlagShown(pipeline, props.taskId);
   const provisioning = pipeline.state === "provisioning" || pipeline.provisioningStep?.status === "parked"
     ? pipelineReason(t, pipeline, nameOf, nowMs) : null;
-  const cpuWaiting = !!parseCpuQueueDetail(pipeline.stateDetail);
+  const cpuWaiting = waitingForWorker(pipeline) || !!parseCpuQueueDetail(pipeline.stateDetail);
   return (
     <section className="pblock" aria-label={t("kanban.pipelineAria", { title: pipelineTitle(t, pipeline), progress: pipelineProgress(t, summary, nameOf) })} {...props.root}>
       {props.embedded ? null : <h2 className="pb-heading" ref={props.headingRef} data-pipeline-heading={pipeline.id}>{pipelineTitle(t, pipeline)}</h2>}

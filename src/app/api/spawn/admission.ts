@@ -41,6 +41,13 @@ export function spawnLineageSelectorForCaller(
 }
 
 export function isAgentInitiatedSpawn(req: Pick<NextRequest, "headers">): boolean {
+  const capability = req.headers.get(VIEWER_SPAWN_CAPABILITY_HEADER)?.trim();
+  if (capability) {
+    // The operator and the internal MCP transport can present the operator
+    // capability. A conversation capability still requires caller validation.
+    try { if (!matchesOperatorSpawnCapability(capability)) return true; }
+    catch { return true; }
+  }
   if (req.headers.get("sec-fetch-site") !== "same-origin") return true;
   const origin = req.headers.get("origin");
   const host = req.headers.get("host");
@@ -116,7 +123,7 @@ export function authenticatedAgentSpawnCaller(
     return {
       kind: "agent",
       conversationId,
-      liveChildrenCap: seat ? effectiveWorkerLimit(seat.project).value : AGENT_SPAWN_LIVE_CHILD_CAP,
+      liveChildrenCap: seat ? Math.max(AGENT_SPAWN_LIVE_CHILD_CAP, effectiveWorkerLimit(seat.project).value) : AGENT_SPAWN_LIVE_CHILD_CAP,
       ...(parentConversationId !== conversationId ? { parentConversationId } : {}),
     };
   }

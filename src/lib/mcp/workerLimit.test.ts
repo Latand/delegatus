@@ -67,3 +67,51 @@ test("a seat sets its own and another project's limits, clears them, and reads t
   expect(read.workerLimit.here).toMatchObject({ project: "one", value: 5, effective: 5, source: "project" });
   expect(read.workerLimit.history.at(-1)).toMatchObject({ project: "two", from: 6, to: null, by: { project: "one" } });
 });
+
+test("seat wakes, presets, compact and full orchestrator reads share the same active grants", async () => {
+  const { acquireWorker, releaseWorker } = await import("@/lib/state/workerSlots");
+  const { currentWorkers } = await import("@/lib/monitor/seatTickSources");
+  const { projectWorkerCounts } = await import("@/lib/orchestrator/workerCount");
+  const { workerLimitAnswer, workerReading } = await import("@/lib/operator/workerLimitView");
+  const { seatTickWakeMessage } = await import("@/lib/monitor/report");
+  const read = () => currentWorkers("one", { workerCounts: projectWorkerCounts });
+  const first = await acquireWorker({ project: "one", owner: "plan", kind: "local", generation: "one", readOnly: true });
+  const second = await acquireWorker({ project: "one", owner: "audit", kind: "helper", generation: "one" });
+  try {
+    expect(second.grant).toMatchObject({ after: 2, readOnlyStages: 1, helpers: 1 });
+    expect(workerReading("one").running).toBe(second.grant!.after);
+    expect(workerLimitAnswer("one").running).toEqual({ here: 2, machine: 2 });
+    expect(read()).toMatchObject({ running: 2, limit: 3, source: "default" });
+    for (const full of [false, true]) {
+      expect(await tools().get_orchestrator({ clientRequestId: "read-" + full, project: "one", full }))
+        .toMatchObject({ workerLimit: { value: 3, running: 2 } });
+    }
+    const answer = await tools().role_presets({ clientRequestId: "counts" }) as unknown as WorkerPresetRead;
+    expect(answer.workerLimit.here).toMatchObject({ running: 2 });
+    await releaseWorker(first.grant!.id, "unstarted");
+    expect(seatTickWakeMessage({ project: "one", reasons: [], items: [], deferred: 0, signals: [],
+      monitorPrompt: "brief", operatorInstructions: "", workers: read() })).toContain("Running here now: 1.");
+  } finally {
+    if (first.grant) await releaseWorker(first.grant.id, "unstarted");
+    if (second.grant) await releaseWorker(second.grant.id, "unstarted");
+  }
+});
+
+test("the MCP adapter retains the worker wait for a delegated spawn without a source", async () => {
+  const wait = { kind: "worker", since: "2026-07-01T10:00:00Z", retryAfter: "2026-07-01T10:00:05Z",
+    reason: "capacity", running: 1, limit: 1 };
+  const received: Record<string, unknown>[] = [];
+  const call = viewerMcpBindings(undefined, { post: async (_route, body) => {
+    received.push(body);
+    return { launchId: "waiting", conversationId: "conversation_waiting", state: "starting",
+      initialMessage: "pending", launched: false, workerHold: wait };
+  } }, {
+    callerAttribution: () => ({ kind: "manager", conversationId: "conversation_one", role: "orchestrator" }),
+    callerProject: () => "one",
+  } as never);
+  const answer = await call.spawn_agent({ clientRequestId: "helper-wait", title: "Inspect the queue",
+    cwd: root, ["prompt"]: "Inspect the queue", notifyLauncher: false });
+  expect(received).toHaveLength(1);
+  expect(received[0]?.launcherConversationId).toBe("conversation_one");
+  expect(answer).toMatchObject({ state: "starting", initialMessage: "pending", launched: false, workerHold: wait });
+});

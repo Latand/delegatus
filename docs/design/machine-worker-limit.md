@@ -1,5 +1,85 @@
 # Worker limit: one machine default, an optional limit per project
 
+## Admission policy from 14–15 December 2026
+
+The project limit governs starts and resumes. The original design below
+describes the earlier guidance and settings rollout. This section supersedes
+its counting and enforcement rules.
+
+Each reserved or executing local or Cloud stage occupies one slot, including
+read-only work. Its own launch receipt and host belong to that slot. Each
+independent delegated agent uses one slot in its destination project, including
+nested launches. A live idle host keeps its slot. Designated seats and deputies
+doing coordination and direct interactive operator sessions are exempt.
+Manually starting a pipeline still requires a stage slot.
+
+Drafts, provisioning, CPU or account queues and worker waits occupy zero slots
+when they have no execution custody. The same applies to a hostless decision,
+review or pause. Closing a card, hiding it, timing out or losing a reply cannot
+prove termination. An unresolved local host, its surviving descendants or an
+uncertain Cloud submission keeps the reservation until there is positive
+evidence of exit or no dispatch. An operator's explicit local retry abandons
+such a submission, and nothing settles it afterwards, so its successor takes
+over the lane's slot in the same write; the grant names the one it replaced. Reconnecting to an identified live generation
+uses its existing slot. Importing previously running work at startup can put
+the count above a lowered limit. Existing work can finish while fresh grants
+wait.
+
+`src/lib/state/workerSlots.ts` serializes acquisition with the SQLite state
+writer. The active table has unique owner, binding and conversation keys.
+A distinct generation waits for its predecessor. The grant row preserves
+time, policy version, project, effective limit and source, category totals,
+read-only subset, retained workers, and counts before and after the grant.
+An exact replay reads the original facts. Earlier attempts without a grant
+have unknown admission evidence. The machine count is informational.
+
+Pipeline cursors, retry intents and structured spawn payloads retain waiting
+work. The controller rechecks capacity on a scheduled wake. Held delegated
+requests return a starting receipt with a pending initial message. Existing
+account, authorization, proactive work, child abuse and checkout safeguards
+still apply. A worker hold does not extend an independent authorization.
+
+## Launch paths after the December merge
+
+The entry points below share `acquireWorker` in `src/lib/state/workerSlots.ts`.
+A reservation counts immediately. Dispatch rechecks its owner and generation.
+`releaseWorker` deletes by exact grant ID. A repeated cleanup cannot remove a
+replacement. An unused reservation also requires the dispatch bit to be clear.
+
+### Pipeline stages
+
+These paths converge in `src/lib/pipelines/engine.ts`. For local work,
+`reconcileStageWorkers` and `releaseExitedStage` retire an unused launch,
+a receipt proven never to have started or a terminated host. The last case
+checks the tree and the registry revision again at release. A held retry
+schedules a new tick. An existing launch is reconciled by its original key.
+
+| Entry | Where capacity is checked | When the slot can return |
+| --- | --- | --- |
+| Manual, scheduled or automatic start, resume, graph transition, repeat, decision, skip and read-only review by an agent | `tickRunStage`, `drainStageActivations` and the reservation callback in `spawnCorrelatedRunStage` call `admitStageWorker` | Local cleanup above, including a cancelled activation |
+| Explicit retry, queued remote action, account recovery, interrupted attempt, fresh producer, role refresh and restart after a failed launch | `reserveRetry` in `applyPipelinePatch` and `settlePendingRemoteActions` preserve retry intent. The resulting cursor passes the same stage checks | Unused predecessor or verified exit. A live predecessor keeps the place until the stop succeeds |
+| Snapshot refusal, handshake or role-memory retry, staged delivery recovery | Activation replay and `recoverWaitingStageLaunches` check the bound attempt before re-entry | Positive pre-dispatch failure or exit of the exact retired launch |
+| Prior writer, including a provider refusal | `holdForPriorStageWriters` and `refusalLaunchProof` precede fresh dispatch | Prior host and recorded descendants have exited. A returning writer blocks dispatch |
+| Provider reset, restart continuation, verdict request, summary, commit and publication repair | `admitStageWorker` on continuation and `admitRepairWorker` before repair | The same stage keeps custody through delivery and returns it through local cleanup |
+| Runtime or account change, reconfigure, fork, replacement, continuation and rollback | `drainRuntimeSwitches` wraps dispatch and replacement launch in stage admission | Reuse the same host's place or verify the old writer's exit before replacement |
+| Codex and Claude Cloud, submission recovery, polling, saving and continuing the remote head | `tickCloudStage` reserves and `startCloudStageJob` checks before submission. Observations reuse the task | `cloudWorkerSettled` requires completion, confirmed failure or proven non-submission. Local fallback goes through local admission. Explicit abandonment transfers the slot atomically under the policy above |
+
+### Independent agents and recovery
+
+| Entry | Where capacity is checked | When the slot can return |
+| --- | --- | --- |
+| Launcher, nested delegation and authenticated autonomous MCP launch | `executeSpawnRequest` in `src/lib/agent/spawnCommand.ts` resolves the destination. `admitQueuedWorker` checks direct and queued launches | `reconcileWorkerHosts` in `src/lib/runtime/workerCustody.ts` verifies failed setup without dispatch or checks host exit |
+| Cleaner, board maintenance, memory curation, external relay and scheduled reports | `src/lib/agent/autonomousConversation.ts` and `src/lib/telegram/reportSpawn.ts` set `projectWorker` for the same admission path | Same helper cleanup, even after a restart |
+| Deferred pinned spawn and replay of held first messages | `src/lib/runtime/structuredSpawn.ts` rechecks queued admission and calls `assertWorkerDispatch` before starting the host. A message on a live host uses its existing place | `terminalizeStaleStructuredSpawns` runs helper cleanup. A delayed message alone cannot prove exit |
+| Startup import, Codex or Claude adoption, deferred adoption after scope exit and structured rehost | `src/lib/runtime/startup.ts` imports live hosts and Cloud tasks. `src/lib/runtime/registry.ts` and `src/lib/runtime/structuredRecovery.ts` call `recoverWorker` before claiming and before a new start | `releaseUnclaimedWorker` cancels unused helper reservations. Existing hosts and tasks keep their local, helper or Cloud cleanup path |
+| Conversation account migration, creation and publication of a successor | `advanceConversationMigration` in `src/lib/accounts/migration/coordinator.ts` checks the source, operation, grant and revision through creation and verification | Failed admission returns an unused grant. One continuing conversation retains its place through handoff and checks all generations at exit |
+
+Direct interactive operator launches (including manual reports), health checks,
+the update panel and seat or deputy coordination need no independent helper
+slot. The exemption ends at delegation. A pipeline launch always uses the
+stage path. The board and seat read active occupancy through `workerSnapshot`.
+Launch answers carry the matching grant counts at admission or the hold at refusal.
+
 ## Originating requirement
 
 The operator, 2026-10-12 about 05:55 Kyiv time, to the Delegatus orchestrator

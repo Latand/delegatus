@@ -780,12 +780,14 @@ function receiptHostEvidence(registry: LivenessRegistrySnapshot, conversationId:
   let alive: { state: "alive"; kind: "structured"; pid: number; turnPending: boolean } | null = null;
   let gone = false;
   let unresolved = false;
+  let waiting = false;
   const candidates = new Map<string, RegistryFile["receipts"][string]>();
   for (const receipt of registryRowsMatching(registry as RegistryFile, "receipts", "conversationId", ownerId ? [ownerId, conversationId!] : [])) candidates.set(receipt.launchId, receipt);
   if (artifactPath) for (const receipt of registryRowsMatching(registry as RegistryFile, "receipts", "artifactPath", artifactPath)) candidates.set(receipt.launchId, receipt);
   for (const receipt of candidates.values()) {
     if ((!ownerId || canonicalConversationId(registry, receipt.conversationId) !== ownerId)
       && (!artifactPath || receipt.artifactPath !== artifactPath)) continue;
+    if (receipt.workerHold && receipt.state === "starting" && receipt.queuedPinnedSpawn && !receipt.key) waiting = true;
     const evidence = receiptProcessEvidence(receipt, probe);
     if (evidence?.state === "alive") {
       const candidate = { state: "alive" as const,
@@ -797,6 +799,7 @@ function receiptHostEvidence(registry: LivenessRegistrySnapshot, conversationId:
     if (evidence?.state === "gone") gone = true;
     else unresolved = true;
   }
+  if (waiting && !alive) return { state: "unknown" as const, kind: "none" as const, pid: null, workerWait: true };
   return alive ?? (gone && !unresolved ? { state: "gone" as const, kind: "none" as const, pid: null } : null);
 }
 
@@ -1696,7 +1699,7 @@ async function livenessSnapshotWithin(
       launchAgeMs: now - entry.mtimeMs,
       // A recorded PID with an unreadable identity is held until proof of
       // death or replacement; it is not an unbound launch aging through grace.
-      startingGraceMs: reviewerHost?.state === "unknown" ? Infinity : undefined,
+      startingGraceMs: receiptHost && "workerWait" in receiptHost || reviewerHost?.state === "unknown" ? Infinity : undefined,
       providerRetryAt: providerThrottle.retryAt,
       providerThrottleAt: providerThrottle.throttledAt,
       providerProgressAt: evidence?.providerProgressAt ?? null,
