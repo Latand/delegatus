@@ -1,18 +1,19 @@
 "use client";
 
-import { useEffect, useRef } from "react";
-
-import { X } from "@/components/icons";
-import { Z } from "@/components/layers";
+import type { AccountsPanelProps } from "@/components/AccountsPanel";
+import { AccountsPanelShell } from "@/components/AccountsPanelShell";
 import { MobileSheet } from "@/components/mobile/MobileSheet";
 import type { MobileSheetName } from "@/components/mobile/mobileNav";
+import { AccountRowsSkeleton } from "@/components/skeletons";
+import type { TelegramPanelProps } from "@/components/TelegramPanel";
 import { TelegramPanelShell } from "@/components/TelegramPanelShell";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { useLocale, type TFunction } from "@/lib/i18n";
-import { handleOverlayEscape } from "@/lib/overlay";
+import { part, type PartFailure } from "@/lib/client/part";
 
 import { LateBody, LateDialog } from "./LateDialog";
-import { onDemand, type Frame } from "./onDemand";
+import { LoadFailure } from "./LoadFailure";
+import { onDemand, usePart, type Frame } from "./onDemand";
 
 /*
  * The dialogs the page downloads when one is first opened. Each keeps the name
@@ -100,37 +101,35 @@ export const TaskAlbum = onDemand(
   },
 );
 
-/** The Telegram panel hangs on its footer row, or stands at the foot of the phone. */
-export const TelegramPanel = onDemand(
-  () => import("@/components/TelegramPanel").then((file) => file.TelegramPanel),
-  ({ props, failure }) => <TelegramPanelShell busy={!failure} onClose={props.onClose}><div className="px-3 py-2.5"><LateBody failure={failure} /></div></TelegramPanelShell>,
-);
+/** Both flyouts keep their header, close target and scroll limits while the
+    body downloads, including through a refusal and a keyboard retry. */
+function LatePanel({ failure, rows }: { failure: PartFailure | null; rows: number }) {
+  return (
+    <div className="min-h-0 overflow-y-auto p-3">
+      {failure ? <LoadFailure failure={failure} /> : <AccountRowsSkeleton rows={rows} />}
+    </div>
+  );
+}
 
-/** The Accounts panel hangs on its trigger, so its frame does too: the panel's own place, header and ×. */
-export const AccountsPanel = onDemand(
-  () => import("@/components/AccountsPanel").then((file) => file.AccountsPanel),
-  function LateAccountsPanel({ props: { state, onClose: close, placement = "footer" }, failure }) {
-    const { t } = useLocale();
-    const closeRef = useRef<HTMLButtonElement>(null);
-    useEffect(() => { closeRef.current?.focus(); }, []);
-    const title = t("accounts.titleFor", { engine: state.engine === "claude" ? "Claude" : "Codex" });
-    return (
-      <>
-        <button type="button" aria-hidden tabIndex={-1} aria-label={t("accounts.close")} onClick={(event) => { event.stopPropagation(); close(); }} className={`fixed inset-0 ${Z.modal} cursor-default sm:hidden`} />
-        <div role="dialog" aria-label={title} aria-busy={!failure} onKeyDown={(event) => handleOverlayEscape(event, close)}
-          className={`fixed bottom-3 left-1/2 ${Z.modal} flex w-[min(400px,calc(100vw-16px))] -translate-x-1/2 flex-col rounded-[14px] border border-border bg-card shadow-2 sm:absolute sm:translate-x-0 ${placement === "header" ? "sm:bottom-auto sm:left-0 sm:top-full sm:mt-2" : "sm:bottom-1 sm:left-full sm:ml-2"}`}>
-          <header className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2">
-            <span className="min-w-0 flex-1 truncate text-[12.5px] font-bold">{title}</span>
-            <button ref={closeRef} type="button" aria-label={t("accounts.close")} onClick={close} className="inline-flex min-h-[44px] min-w-[44px] items-center justify-center rounded-[6px] p-1 text-muted hover:bg-canvas hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 sm:min-h-0 sm:min-w-0">
-              <X className="h-3.5 w-3.5" aria-hidden />
-            </button>
-          </header>
-          <div className="p-3"><LateBody failure={failure} /></div>
-        </div>
-      </>
-    );
-  },
-);
+export const telegramBody = part(() => import("@/components/TelegramPanel").then((file) => file.TelegramPanelBody));
+export function TelegramPanel(props: TelegramPanelProps) {
+  const body = usePart(telegramBody);
+  return (
+    <TelegramPanelShell {...props} pending={!body.ready && !body.failure}>
+      {body.ready ? <body.value {...props} /> : <LatePanel failure={body.failure} rows={3} />}
+    </TelegramPanelShell>
+  );
+}
+
+export const accountsBody = part(() => import("@/components/AccountsPanel").then((file) => file.AccountsPanelBody));
+export function AccountsPanel(props: AccountsPanelProps) {
+  const body = usePart(accountsBody);
+  return (
+    <AccountsPanelShell {...props} pending={!body.ready && !body.failure}>
+      {body.ready ? <body.value {...props} /> : <LatePanel failure={body.failure} rows={Math.min(8, props.state.accounts.length + 1)} />}
+    </AccountsPanelShell>
+  );
+}
 
 /** The phone's Accounts screen, under the shell's own bar. */
 export const MobileAccountsPanel = onDemand(

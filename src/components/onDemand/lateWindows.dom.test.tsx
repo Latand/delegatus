@@ -103,15 +103,18 @@ for (const { name, label, page, open, close } of WINDOWS) {
     expect(asks).toHaveLength(1);
     expect(frame()?.getAttribute("aria-label")).toBe(label);
     expect(document.querySelector("[data-load-failure]")).toBeNull();
+    const initial = frame();
     await settle(() => asks[0]!.fail(new Error("refused")));
     expect(frame()?.getAttribute("aria-label")).toBe(label);
     expect(document.querySelector("[data-load-failure]")!.textContent).toContain(en("load.failed"));
+    document.querySelector<HTMLElement>("[data-load-failure] button")!.focus();
     await press("[data-load-failure] button");
     expect(asks).toHaveLength(2);
     expect(document.querySelector("[data-load-failure]")).toBeNull();
     await settle(() => asks[1]!.arrive());
     expect(document.querySelector("[data-real-window]")).not.toBeNull();
-    expect(frame()).toBeNull();
+    if (name === "the task album") expect(frame()).toBeNull();
+    else expect(frame()).toBe(initial);
   });
 
   test(`${name} closes from its frame while it downloads`, async () => {
@@ -124,6 +127,28 @@ for (const { name, label, page, open, close } of WINDOWS) {
     if (account) expect(document.activeElement).toBe(account);
     await settle(() => asks[0]!.arrive());
     expect(document.querySelector("[data-real-window]")).toBeNull();
+  });
+}
+
+for (const panel of WINDOWS.filter(({ name }) => name.startsWith("the sidebar"))) {
+  test(`${panel.name} keeps Escape during retry and a late success leaves focus on the opener`, async () => {
+    await mount(panel.page);
+    const opener = document.querySelector("[data-account-open], [data-telegram-line]");
+    await panel.open();
+    const close = document.activeElement;
+    expect(close).toBe(frame()!.querySelector("header button"));
+    await settle(() => asks[0]!.fail(new Error("offline")));
+    const retry = frame()!.querySelector<HTMLButtonElement>("[data-load-failure] button")!;
+    retry.focus();
+    await settle(() => retry.click());
+    expect(document.activeElement).toBe(close);
+    await settle(() => { close!.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+    await settle(() => nextFrame.splice(0).forEach((run) => run(0)));
+    expect(frame()).toBeNull();
+    expect(document.activeElement).toBe(opener);
+    await settle(() => asks[1]!.arrive());
+    expect(frame()).toBeNull();
+    expect(document.activeElement).toBe(opener);
   });
 }
 

@@ -8,13 +8,21 @@ import { TelegramBotRow } from "./settings/TelegramSection";
 import { TelegramAccount } from "./TelegramAccount";
 import { TelegramPanelShell } from "./TelegramPanelShell";
 
-export function TelegramPanel({ state, reports, bot, onClose }: { state: TelegramConnectionState; reports?: TelegramReportsState; bot?: TelegramBotState; onClose: () => void }) {
+export type TelegramPanelProps = { state: TelegramConnectionState; reports?: TelegramReportsState; bot?: TelegramBotState; onClose: () => void };
+
+export function TelegramPanel(props: TelegramPanelProps) {
   return (
-    <TelegramPanelShell busy={state.busy} onClose={onClose}>
-      <div className="flex flex-col gap-2 px-3 py-2.5">
-        <TelegramAccount state={state} reports={reports} onClose={onClose} />
-        {bot ? <TelegramBotRow state={bot} onOpen={onClose} /> : null}
-      </div>
+    <TelegramPanelShell {...props}>
+      <TelegramPanelBody {...props} />
     </TelegramPanelShell>
+  );
+}
+
+export function TelegramPanelBody({ state, reports, bot, onClose }: TelegramPanelProps) {
+  return (
+    <div className="flex flex-col gap-2 px-3 py-2.5">
+      <TelegramAccount state={state} reports={reports} onClose={onClose} />
+      {bot ? <TelegramBotRow state={bot} onOpen={onClose} /> : null}
+    </div>
   );
 }

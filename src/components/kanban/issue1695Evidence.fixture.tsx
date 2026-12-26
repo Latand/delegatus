@@ -1,3 +1,7 @@
+import { accountsBody as accountPanel, telegramBody } from "@/components/onDemand/dialogs";
+import { previewBody } from "@/components/preview/PreviewSheet";
+import { openArtifactPreview } from "@/components/preview/previewBus";
+import { createPart } from "@/lib/client/part";
 import { installIsolationStream, isolationCorpus } from "./composerIsolation.fixture";
 import { AccountsPanel, MobileAccountsPanel } from "@/components/AccountsPanel";
 import { useEngineAccounts } from "@/hooks/useEngineAccounts";
@@ -1047,6 +1051,29 @@ const meshQuiet = OVERVIEW_SCOPE ? add(conversation("mesh-quiet", "Wrote the mig
 const RAIL = new URLSearchParams(location.search).get("rail");
 /* The states a frame of the default list cannot show: `copilot` signs a Copilot account in, `stale` ages the memory
    and Claude readings and fails the Codex read, `empty`, `loading` and `unreachable` are the list's own three notices. */
+// Hold only the requested imports. Release runs the real loader, including
+// after a refusal. Each browser context owns a fresh set of parts.
+const holdPanels = new URLSearchParams(location.search).has("holdPanels");
+if (holdPanels) {
+  for (const part of [accountPanel, telegramBody, previewBody]) {
+    const load = part.load;
+    Object.assign(part, createPart(async () => {
+      document.body.dataset.waitingPart = "";
+      await new Promise<void>((resolve, reject) => {
+        window.addEventListener("answer-part", (event) => {
+          delete document.body.dataset.waitingPart;
+          if ((event as CustomEvent).detail) resolve();
+          else reject(new Error("offline"));
+        }, { once: true });
+      });
+      return load();
+    }));
+  }
+  window.addEventListener("open-files", () => {
+    const siblings = ["one", "two", "three"].map((name) => ({ path: `/work/${name}.txt` }));
+    openArtifactPreview(siblings[0]!.path, undefined, { siblings });
+  });
+}
 const RAIL_STATE = RAIL ? new URLSearchParams(location.search).get("railstate") : null;
 const railCatalog: { project: string; displayName: string; conversations: number; smt: number }[] = [];
 const RAIL_LONG = "northwind-customer-data-platform-migration";
@@ -4989,6 +5016,12 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   /* `&background=1`: the driver answers the System snapshot and the disk cleaner's switch. */
   if (new URLSearchParams(location.search).has("background") && ["/api/resources", "/api/operator/settings"].includes(url.pathname)) {
     return serverFetch(url.pathname + url.search, init);
+  }
+  if (holdPanels && url.pathname === "/api/artifact") {
+    const name = url.searchParams.get("path")!.split("/").pop()!;
+    return url.searchParams.has("mode")
+      ? json({ name, kind: "text", mime: "text/plain", size: name.length, etag: '"fixture"' })
+      : new Response(name, { headers: { etag: '"fixture"' } });
   }
   if (MADE_FILES && (url.pathname.startsWith("/api/artifact") || /^\/api\/pipelines\/p-stop-once(?:\/changes)?$/.test(url.pathname)
     || /^\/api\/tasks\/t-stop-once\/(?:files(?:\/content)?|album)$/.test(url.pathname))) return serverFetch(url.pathname + url.search, init);

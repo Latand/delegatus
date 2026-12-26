@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 
 import { above, LAYER } from "@/components/layers";
@@ -118,7 +118,7 @@ function useViewportWidth(active: boolean): number {
 }
 
 /** Where the docked sheet stands: its width, and the drag on its left edge. */
-function useDockedWidth(docked: boolean): { inset: number; width: string; resize: () => void } {
+function useDockedWidth(docked: boolean): { inset: number; width: string; resize: (clientX: number, save: boolean) => void } {
   const [width, setWidth] = useState(storedWidth);
   const shellInset = useLeftShellInset();
   const hostedLeft = useHostedColumnLeft();
@@ -135,30 +135,15 @@ function useDockedWidth(docked: boolean): { inset: number; width: string; resize
   }, [hosted, viewportWidth, hostedWidth]);
   useLayoutEffect(() => () => setHostedSheetLeft(0), []);
 
-  /* A drag on the left edge, clamped so the conversation stays visible;
-     persisted so the next preview opens at the same width. */
-  const resize = useCallback(() => {
-    const move = (event: PointerEvent) => {
-      const wanted = Math.max(MIN_WIDTH, window.innerWidth - event.clientX);
-      if (hostedColumnInset() > 0) {
-        /* Where the sheet takes the window whole there is nothing to drag. */
-        const room = hostedRoom(window.innerWidth, hostedColumnInset());
-        if (room !== null) setWidth(Math.min(wanted, room));
-        return;
-      }
-      setWidth(Math.min(wanted, roomForSheet(window.innerWidth, leftShellInset())));
-    };
-    const up = () => {
-      window.removeEventListener("pointermove", move);
-      window.removeEventListener("pointerup", up);
-      setWidth((value) => {
-        store(WIDTH_KEY, String(value));
-        return value;
-      });
-    };
-    window.addEventListener("pointermove", move);
-    window.addEventListener("pointerup", up);
-  }, []);
+  // The separator captures the pointer until release, cancel or unmount.
+  const resize = (clientX: number, save: boolean) => {
+    const column = hostedColumnInset();
+    const room = column > 0 ? hostedRoom(window.innerWidth, column) : roomForSheet(window.innerWidth, leftShellInset());
+    if (room === null) return;
+    const next = Math.min(Math.max(MIN_WIDTH, window.innerWidth - clientX), room);
+    setWidth(next);
+    if (save) store(WIDTH_KEY, String(next));
+  };
 
   return {
     inset,
@@ -218,10 +203,16 @@ export function PreviewFrame({ frame, open, mobile, name, state, kind, children 
           aria-orientation="vertical"
           aria-label={t("preview.resize")}
           title={t("preview.resize")}
-          className="absolute inset-y-0 left-0 z-[4] w-1.5 cursor-col-resize hover:bg-accent/30"
+          className="absolute inset-y-0 left-0 z-[4] w-1.5 touch-none cursor-col-resize hover:bg-accent/30"
           onPointerDown={(event) => {
             event.preventDefault();
-            resize();
+            event.currentTarget.setPointerCapture(event.pointerId);
+          }}
+          onPointerMove={(event) => {
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) resize(event.clientX, false);
+          }}
+          onPointerUp={(event) => {
+            if (event.currentTarget.hasPointerCapture(event.pointerId)) resize(event.clientX, true);
           }}
         />
       ) : null}

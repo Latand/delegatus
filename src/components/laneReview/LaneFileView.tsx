@@ -3,7 +3,8 @@
 import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import type { DiffLine, FileDiff } from "@/components/feed/diff";
-import { ArtifactBody, documentKind, useArtifact } from "@/components/preview/ArtifactBody";
+import { ArtifactBody } from "@/components/preview/ArtifactBody";
+import { documentKind, useArtifact } from "@/components/preview/useArtifact";
 import type { ArtifactFailure } from "@/components/preview/artifactResource";
 import { useAwake, ViewPill, type PaneZoom } from "@/components/preview/previewControls";
 import type { PreviewFile } from "@/components/preview/previewQueue";

@@ -3,16 +3,23 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 
 import { FileGrantContext } from "@/components/feed/fileGrant";
+import { LoadFailure } from "@/components/onDemand/LoadFailure";
+import { usePart } from "@/components/onDemand/onDemand";
+import { part } from "@/lib/client/part";
 import { classifyArtifact, type ArtifactKind } from "@/lib/artifact/classify";
 import { useLocale, type TFunction } from "@/lib/i18n";
 
-import { ArtifactBody, contentUrlOf, documentKind, useArtifact, type DocumentKind, type PaneFacts } from "./ArtifactBody";
-import { artifactBasename, artifactContentUrl, formatBytes, withDownload, type FileGrant } from "./artifactResource";
-import { frameSource, type DocumentMode } from "./DocumentPanes";
+import type { PaneFacts } from "./ArtifactBody";
+import { artifactBasename, artifactContentUrl, formatBytes, frameSource, withDownload, type FileGrant } from "./artifactResource";
+import type { DocumentMode } from "./DocumentPanes";
 import { PreviewBar, type PreviewActions } from "./PreviewBar";
 import { PreviewFrame, usePreviewFrame, type OpenRequest } from "./PreviewFrame";
 import type { PaneZoom } from "./previewControls";
+import { contentUrlOf, documentKind, useArtifact, type DocumentKind } from "./useArtifact";
 import { scrollByKey, typesInto, useSheetKeys } from "./useSheetKeys";
+
+/** Only the pane arrives late. The bar, keyboard and drag belong to the open sheet. */
+export const previewBody = part(() => import("./ArtifactBody").then((file) => file.ArtifactBody));
 
 function kindLabel(t: TFunction, kind: ArtifactKind | null, doc: DocumentKind): string {
   if (doc === "markdown") return t("preview.kindMarkdown");
@@ -40,7 +47,8 @@ export function PreviewSheet({ open, mobile, onClose, onGo, onWide }: {
   /* A re-read of the same file after it changed or failed. */
   const [again, setAgain] = useState(0);
   const request = `${open.nonce}:${again}`;
-  const read = useArtifact(file, request);
+  const body = usePart(previewBody);
+  const read = useArtifact(file, request, body.ready);
   const { meta, failure } = read;
 
   const { target, source, grant } = file;
@@ -111,13 +119,13 @@ export function PreviewSheet({ open, mobile, onClose, onGo, onWide }: {
   };
 
   return (
-    <PreviewFrame frame={frame} open={open} mobile={mobile} name={name} state={failure ?? (meta ? "ready" : "loading")} kind={kind ?? ""}>
+    <PreviewFrame frame={frame} open={open} mobile={mobile} name={name} state={body.failure ? "error" : failure ?? (meta ? "ready" : "loading")} kind={kind ?? ""}>
       <PreviewBar name={name} path={target.path} facts={facts} queue={open} actions={actions} mobile={mobile} onGo={onGo} onClose={onClose} />
       {/* A local Markdown document lends its own links and pictures to the
           task it was opened for. */}
       <FileGrantContext.Provider value={documentGrant}>
         <div key={`${request}:${mode}`} className="flex min-h-0 flex-1 flex-col" data-preview-body="">
-          <ArtifactBody
+          {body.ready ? <body.value
             file={file}
             read={read}
             mobile={mobile}
@@ -128,7 +136,11 @@ export function PreviewSheet({ open, mobile, onClose, onGo, onWide }: {
             onClose={onClose}
             onZoom={onZoom}
             onFacts={onFacts}
-          />
+          /> : body.failure ? (
+            <LoadFailure failure={body.failure} className="m-4" />
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-6 text-[13px] text-muted" role="status">{t("preview.loading")}</div>
+          )}
         </div>
       </FileGrantContext.Provider>
     </PreviewFrame>

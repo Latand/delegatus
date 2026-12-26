@@ -34,7 +34,7 @@ const LATE: Record<string, readonly string[]> = {
     "src/components/settings/TelegramSection.tsx",
   ],
   "file preview": [
-    "src/components/preview/PreviewSheet.tsx",
+    "src/components/preview/ArtifactBody.tsx",
     "src/components/preview/DocumentPanes.tsx",
     "src/components/preview/TextPane.tsx",
     "src/components/preview/ImagePane.tsx",

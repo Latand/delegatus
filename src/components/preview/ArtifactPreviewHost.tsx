@@ -2,36 +2,13 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { LoadFailure } from "@/components/onDemand/LoadFailure";
-import { onDemand } from "@/components/onDemand/onDemand";
 import { classifyArtifact } from "@/lib/artifact/classify";
 import { parseArtifactFragment } from "@/lib/artifact/fragment";
-import { useLocale } from "@/lib/i18n";
 
-import { artifactBasename } from "./artifactResource";
-import { PreviewBar } from "./PreviewBar";
-import { PreviewFrame, store, stored, usePreviewFrame, WIDE_KEY, type OpenRequest } from "./PreviewFrame";
+import { store, stored, WIDE_KEY, type OpenRequest } from "./PreviewFrame";
 import { onArtifactPreview } from "./previewBus";
 import { previewTarget, queueFor, trackPressedLink, type PreviewQueue } from "./previewQueue";
-
-/** The queue, width and file name are known before the document reader arrives. */
-const PreviewSheet = onDemand(
-  () => import("./PreviewSheet").then((file) => file.PreviewSheet),
-  function LateSheet({ props: { open, mobile, onClose, onGo }, failure }) {
-    const { t } = useLocale();
-    const frame = usePreviewFrame(open, mobile, onClose);
-    const path = open.files[open.index]!.target.path;
-    const name = artifactBasename(path);
-    return (
-      <PreviewFrame frame={frame} open={open} mobile={mobile} name={name} state={failure ? "error" : "loading"}>
-        <PreviewBar name={name} path={path} facts={[]} queue={open} actions={{}} mobile={mobile} onGo={onGo} onClose={onClose} />
-        {failure
-          ? <LoadFailure failure={failure} className="m-4" />
-          : <div className="flex flex-1 items-center justify-center p-6 text-[13px] text-muted" role="status">{t("preview.loading")}</div>}
-      </PreviewFrame>
-    );
-  },
-);
+import { PreviewSheet } from "./PreviewSheet";
 
 /** Whether the file takes the whole window. Over a dialog it always does: there
     is no conversation to stand beside. Elsewhere a picture does, since it needs

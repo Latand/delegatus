@@ -38628,6 +38628,120 @@ describe("the sidebar and the Overview: where to go, what waits there, what the 
     expect(failures).toEqual([]);
   };
 
+  browserTest("deferred panels keep the close target, focus, file menu, queue and live drag", async () => {
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-panels-")));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const size of SIZES) for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { page, context, pageErrors } = await openFixture(browser,
+          `${server.base}?scenario=tier-limits&rail=few&railaccounts=3&holdPanels`, size, scheme, lang, "reduce", false, 1, new Date("2026-12-20T12:00:00Z"));
+        const answer = async (success: boolean) => {
+          await page.waitForSelector("body[data-waiting-part]");
+          await page.evaluate((detail) => window.dispatchEvent(new CustomEvent("answer-part", { detail })), success);
+        };
+        const retry = page.locator("[data-load-failure] button");
+        const shot = (name: string) => page.screenshot({ path: path.join(OUT, `${name}-${size.width}-${scheme}-${lang}.png`) });
+        try {
+          await page.waitForSelector("[data-account-line-of=default] [data-account-open]");
+          for (const [name, trigger, ready] of [
+            ["accounts", "[data-account-open]", "[data-account-row]"],
+            ["telegram", "[data-telegram-line]", "[data-telegram-bot-entry]"],
+          ] as const) {
+            const opener = page.locator(trigger).first();
+            const panel = page.locator("[data-engine-panel] [role=dialog]");
+            const geometry = () => panel.evaluate((node) => [node, node.querySelector("header")!, node.querySelector("header button")!].map((el) => el.getBoundingClientRect().toJSON()));
+            await opener.click();
+            await panel.waitFor();
+            const before = await geometry();
+            await answer(false);
+            await retry.focus();
+            expect(await geometry()).toEqual(before);
+            await page.keyboard.press("Enter");
+            await retry.waitFor({ state: "detached" });
+            expect(await geometry()).toEqual(before);
+            expect(await panel.locator("header button").evaluate((el) => el === document.activeElement)).toBe(true);
+            if (scheme === "dark") {
+              await page.keyboard.press("Escape");
+              await panel.waitFor({ state: "detached" });
+              await opener.evaluate((el) => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+              expect(await opener.evaluate((el) => el === document.activeElement)).toBe(true);
+            }
+            await answer(true);
+            if (scheme === "dark") {
+              await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
+              expect(await panel.count()).toBe(0);
+              expect(await opener.evaluate((el) => el === document.activeElement)).toBe(true);
+              await opener.click();
+            }
+            await panel.locator(ready).first().waitFor();
+            expect(await geometry()).toEqual(before);
+            await shot(name);
+            await page.keyboard.press("Escape");
+            await panel.waitFor({ state: "detached" });
+          }
+
+          const sheet = page.locator("[data-artifact-preview]");
+          const place = sheet.locator("[data-preview-place]");
+          const openFiles = async () => {
+            await page.evaluate(() => window.dispatchEvent(new Event("open-files")));
+            await sheet.waitFor();
+          };
+          await openFiles();
+          await page.keyboard.press("ArrowRight");
+          expect(await place.innerText()).toBe("2 / 3");
+          await answer(false);
+          await retry.focus();
+          await page.keyboard.press("Enter");
+          await retry.waitFor({ state: "detached" });
+          await page.keyboard.press("f");
+          expect(await sheet.getAttribute("data-preview-wide")).toBe("true");
+          if (lang === "uk") {
+            await sheet.locator("[data-preview-about]").click();
+            const item = sheet.locator("[data-preview-file='2']");
+            await item.focus();
+            await page.keyboard.press("ArrowLeft");
+            await page.keyboard.press("f");
+            await answer(true);
+            await sheet.locator("[data-line-number]").first().waitFor();
+            expect(await place.innerText()).toBe("2 / 3");
+            expect(await sheet.getAttribute("data-preview-wide")).toBe("true");
+            expect(await item.evaluate((el) => el === document.activeElement)).toBe(true);
+            await shot("menu");
+            await page.keyboard.press("Enter");
+            await sheet.locator("[data-preview-body]").getByText("three.txt", { exact: true }).waitFor();
+            expect(await place.innerText()).toBe("3 / 3");
+          } else {
+            await page.keyboard.press("f");
+            const drag = async () => {
+              const handle = (await sheet.locator("[role=separator]").boundingBox())!;
+              await page.mouse.move(handle.x + 2, 300);
+              await page.mouse.down();
+            };
+            await drag();
+            await page.mouse.move(size.width - 641, 300);
+            expect((await sheet.boundingBox())!.width).toBe(641);
+            await answer(true);
+            await sheet.locator("[data-preview-body]").getByText("two.txt", { exact: true }).waitFor();
+            expect((await sheet.boundingBox())!.width).toBe(641);
+            await page.mouse.move(size.width - 680, 300);
+            await page.mouse.up();
+            expect((await sheet.boundingBox())!.width).toBe(680);
+            await drag();
+            await page.mouse.move(size.width - 612, 300);
+            await page.keyboard.press("Escape");
+            await sheet.waitFor({ state: "detached" });
+            await page.mouse.move(size.width - 600, 300);
+            await page.mouse.up();
+            await openFiles();
+            expect((await sheet.boundingBox())!.width).toBe(680);
+          }
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 300_000);
+
   browserTest("every state of the sidebar fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(STATES, "sidebar"), 1_800_000);
   /* docs/design/needs-attention.md §6: an agent's request is a notice, and only
      the operator's press moves the screen. The press ends on what is drawn —
