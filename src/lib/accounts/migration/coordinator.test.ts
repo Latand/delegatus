@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,6 +22,14 @@ import { createMigrationDeliveryPort } from "./deliveryPort";
 import { DeliveryProgressStore } from "@/lib/runtime/deliveryProgress";
 
 const roots: string[] = [];
+const originalState = process.env.LLV_STATE_DIR;
+
+beforeEach(() => {
+  // Successor reservations outlive the registry that requested them.
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "migration-workers-"));
+  roots.push(state);
+  process.env.LLV_STATE_DIR = state;
+});
 
 function registry(): AgentRegistry {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-migration-coordinator-"));
@@ -208,6 +216,8 @@ function mappedProvider(sources: string[], successors: string[], continuity: str
 }
 
 afterEach(() => {
+  if (originalState === undefined) delete process.env.LLV_STATE_DIR;
+  else process.env.LLV_STATE_DIR = originalState;
   setBoardFileForTests(null);
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });

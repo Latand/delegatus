@@ -32,6 +32,7 @@ let fileSerial = 0;
 
 beforeEach(() => {
   fileSerial += 1;
+  process.env.LLV_STATE_DIR = path.join(ROOT, `state-${fileSerial}`);
   transcript = path.join(ROOT, `stage-${fileSerial}.jsonl`);
   fs.writeFileSync(transcript, "");
 });
@@ -190,7 +191,7 @@ function harness(forge = false) {
     roleLookup: () => ({ engine: "claude", model: "opus", effort: "high", access: "read-write", promptScaffold: "Builder guidance" }),
     spawnAgent: async (_input, onReserved) => {
       spawns += 1;
-      onReserved({ launchId: `launch-${spawns}`, conversationId: STAGE_CONVERSATION, accountId: "default" });
+      await onReserved({ launchId: `launch-${spawns}`, conversationId: STAGE_CONVERSATION, accountId: "default" });
       return {
         launchId: `launch-${spawns}`,
         conversationId: STAGE_CONVERSATION,
