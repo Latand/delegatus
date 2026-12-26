@@ -10,7 +10,7 @@ import type { ViewerConversationId } from "@/lib/accounts/migration/contracts";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { assignmentHoldsIdentity } from "@/lib/tasks/membership";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { assertWorkspaceProject, requestWorkspaceScope } from "@/lib/team/workspaceRoute";
 import { hardenedRedact } from "@/lib/view/compactText";
 import { withViewerOperation } from "@/lib/viewerLoopMonitor";
@@ -93,7 +93,7 @@ function boundSource(req: NextRequest, input: Pick<ConversationDraftRequest, "co
   const conversation = registry.conversation(input.conversationId as ViewerConversationId);
   if (!conversation) refuse("NOT_FOUND", "conversation not found", 404);
   const generation = conversation.generations.at(-1);
-  const task = loadTasksByIds(new Set([input.taskId]))[0];
+  const task = loadOrdinaryTasksByIds(new Set([input.taskId]))[0];
   if (!task) refuse("NOT_FOUND", "task not found", 404);
   const sourceProject = conversation.projectOwnership?.project ?? (generation?.launchProfile.cwd ? projectForCwd(generation.launchProfile.cwd) : null);
   authorize(req, [sourceProject, task.project]);

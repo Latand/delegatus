@@ -119,7 +119,7 @@ test("unrelated bounded writes leave old projection work for separately committe
 });
 
 test("an older schema rebuilds time columns and indexes without changing payloads or revisions", () => {
-  const f = fixture([task("legacy")]);
+  const f = fixture([task("legacy"), task("private", { project: "legatus:local", hold: { until: AT } })]);
   const peer = new Database(f.filename);
   try {
     const before = peer.query("SELECT value_json,row_revision FROM state_rows WHERE collection='tasks'").all();
@@ -128,6 +128,8 @@ test("an older schema rebuilds time columns and indexes without changing payload
     peer.exec("DROP TABLE IF EXISTS task_time_pending");
     peer.exec("DROP INDEX state_rows_task_due");
     peer.exec("DROP INDEX state_rows_task_legacy_stamp");
+    for (const name of ["insert", "update", "move", "delete"]) peer.exec(`DROP TRIGGER task_reminder_${name}`);
+    peer.exec("DROP TABLE task_reminder_spans");
     const columns = peer.query<{ name: string }, []>("PRAGMA table_info(state_rows)").all();
     for (const name of ["task_due_ms", "task_hold_ms", "task_updated_ms"]) {
       if (columns.some(column => column.name === name)) peer.exec(`ALTER TABLE state_rows DROP COLUMN ${name}`);
@@ -136,6 +138,10 @@ test("an older schema rebuilds time columns and indexes without changing payload
     try {
       expect(store.overdueTaskRows(["fixture"], MS)[0]?.eligible_at).toBe(MS);
       expect(store.maxTaskProjectStamp(["fixture"], "local")).toBe(`${MS}.000.local`);
+      expect(peer.query("SELECT name FROM sqlite_master WHERE type='index' AND name='task_reminder_seek'").get())
+        .toEqual({ name: "task_reminder_seek" });
+      expect(store.elapsedProjectHoldKeys("legatus:local", MS, "", [], null)).toEqual([]);
+      expect(store.unstartedProjectTaskKeys("legatus:local", MS, AT, [], "")).toEqual([]);
       expect(peer.query("SELECT value_json,row_revision FROM state_rows WHERE collection='tasks'").all()).toEqual(before);
     } finally { store.close(); }
   } finally { peer.close(); }
@@ -187,4 +193,61 @@ test("every state write path publishes exact times and rolled-back writes publis
     expect(() => store.replaceSync([task("rollback", { updatedAt: new Date(MS + 10).toISOString() })], { beforePersist: () => { throw new Error("refused"); } })).toThrow("refused");
     check(); expect(store.get("rollback")).toBeNull();
   } finally { store.close(); }
+});
+
+test("the private task page and the unstarted queue seek past unrelated and finished history", () => {
+  const project = "legatus:local";
+  const waiting = Array.from({ length: 60 }, (_, i) => ({
+    ...task("t:" + String(i).padStart(3, "0"), { project, dueAt: undefined }), chosen: true, createdAt: AT,
+  }));
+  const f = fixture([
+    task("t:000-other", { project: "legatus:other" }),
+    { ...task("t:000-run", { project, status: "done" }), origin: { kind: "launch", key: "internal-autonomous-runs" } } as Task,
+    ...waiting.slice().reverse(),
+  ]);
+  const store = f.open();
+  try {
+    expect(store.serviceTaskPage(project, "", 51)).toEqual(waiting.slice(0, 51).map(row => row.id.slice(2)));
+    expect(store.serviceTaskPage(project, "049", 51)).toEqual(waiting.slice(50).map(row => row.id.slice(2)));
+    const first = store.unstartedProjectTaskKeys(project, MS, AT, [], "");
+    expect(first).toEqual(waiting.slice(0, 51).map(row => row.id));
+    expect(store.unstartedProjectTaskKeys(project, MS, AT, first, "")).toEqual(waiting.slice(51).map(row => row.id));
+  } finally { store.close(); }
+});
+
+test("reopening backfills reminders and compatibility edits move them between queues without changing task history", () => {
+  const project = "legatus:local";
+  const iso = (delta: number) => new Date(MS + delta).toISOString();
+  const hold = { by: "operator", kind: "limit", since: iso(-500), until: AT };
+  const row = { ...task("t:held", { project, dueAt: iso(1), hold }), chosen: true, createdAt: iso(-1000) };
+  const late = task("t:late", { project, dueAt: iso(-1), hold });
+  const f = fixture([row, late]);
+  const peer = new Database(f.filename);
+  const history = () => peer.query("SELECT row_key,value_json,row_revision FROM state_rows WHERE collection='tasks' ORDER BY row_key").all();
+  const before = history();
+  peer.exec("DROP TABLE task_reminder_spans");
+  const store = f.open();
+  try {
+    expect(history()).toEqual(before);
+    const holds = (now: number) => store.elapsedProjectHoldKeys(project, now, "", [], null);
+    expect(holds(MS - 1)).toEqual([]);
+    expect(holds(MS)).toEqual([row.id]);
+    expect(holds(MS + 1)).toEqual([]);
+    expect(store.overdueTaskKeys([project], MS)).toEqual([late.id]);
+    expect(store.overdueTaskKeys([project], MS + 1)).toEqual([late.id, row.id]);
+    const edit = peer.query("UPDATE state_rows SET value_json=? WHERE collection='tasks' AND row_key='t:held'");
+    const waiting = () => store.unstartedProjectTaskKeys(project, MS, AT, [], "");
+    edit.run(JSON.stringify({ ...row, hold: undefined }));
+    expect(holds(MS)).toEqual([]);
+    expect(waiting()).toEqual([row.id]);
+    edit.run(JSON.stringify({ ...row, hold: undefined, assignments: [{ state: "linked" }] }));
+    expect(waiting()).toEqual([]);
+    edit.run(JSON.stringify({ ...row, assignments: [{ state: "spawning" }] }));
+    expect(holds(MS)).toEqual([]);
+    edit.run(JSON.stringify({ ...row, machine: "peer" }));
+    expect(holds(MS)).toEqual([]);
+    expect(store.elapsedProjectHoldKeys(project, MS, "peer", [], null)).toEqual([row.id]);
+    peer.exec("DELETE FROM state_rows WHERE collection='tasks'");
+    expect(peer.query("SELECT 1 FROM task_reminder_spans LIMIT 1").get()).toBeNull();
+  } finally { store.close(); peer.close(); }
 });

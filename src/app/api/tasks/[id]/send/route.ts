@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { NextRequest, NextResponse } from "next/server";
 
@@ -17,7 +18,7 @@ import { runsElsewhere } from "@/lib/links/linked";
 import { applyAssignmentPatches } from "@/lib/tasks/commands";
 import { isoNow, taskDeliveryText } from "@/lib/tasks/helpers";
 import { assembleSendResults, type TaskSendTargetOutcome } from "@/lib/tasks/send";
-import { loadTasksForList, mutateTasks } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds, loadTasksForList, mutateTasks } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 import type { ApiError } from "@/lib/types";
 
@@ -85,8 +86,9 @@ async function postTaskSend(
   if (!paths) return NextResponse.json({ error: "paths with conversations are required" }, { status: 400 });
 
   const { id } = await ctx.params;
-  const task = dependencies.loadTasks().find((item) => item.id === id);
-  if (!task) return NextResponse.json({ error: "task not found" }, { status: 404 });
+  const task = dependencies.loadTasks === loadTasksForList ? loadOrdinaryTasksByIds(new Set([id]))[0]
+    : dependencies.loadTasks().find((item) => item.id === id);
+  if (!task || isLegatusProject(task.project)) return NextResponse.json({ error: "task not found" }, { status: 404 });
   /* Handing a task to agents is work on it: only the machine it names does
      that (docs/design/linked-installs.md M.4 seam 3). */
   const elsewhere = runsElsewhere(task);

@@ -12,7 +12,7 @@ import { loadPipelinesForList } from "@/lib/pipelines/store";
 import type { PipelineRepoPreflight } from "@/lib/pipelines/types";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { projectForCwd } from "@/lib/scanner/describe";
-import { loadTasks } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import { workspaceRoute } from "@/lib/team/workspaceRoute";
 import { realExec } from "@/lib/workflows/provision";
 
@@ -34,7 +34,7 @@ const defaults: Dependencies = {
     return {
       gh: githubRunner(os.tmpdir(), GH_TIMEOUT_MS),
       exec: realExec,
-      tasks: () => loadTasks(),
+      tasks: () => loadOrdinaryTasksForList(),
       pipelines: () => loadPipelinesForList(),
       projectForCwd,
       taskLinks: (task, pipelines) => taskWorkLinks(task, pipelines, cache).links,

@@ -15,7 +15,7 @@ import { operatorLocale } from "@/lib/operator/settings";
 import { canonicalOrchestratorProject } from "@/lib/orchestrator/seats";
 import { orchestratorSeatForCurrentProject } from "@/lib/orchestrator/seatProjectIdentity";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import { ruleReports } from "./ruleReports";
 
 /** Report storage reads and writes shared by the seat and its response worker. */
@@ -68,7 +68,7 @@ export async function recordSeatRuleReports(project: string, at: string, deadlin
     readBridgeChannel();
     const known = new Set([...log.reports.map(row => row.id), ...log.retired]);
     // Load stores before the read scope: first reads may import legacy state.
-    const tasks = loadTasksForList(), pipelines = loadPipelinesForList();
+    const tasks = loadOrdinaryTasksForList(), pipelines = loadPipelinesForList();
     const maintenance = maintenanceRuns(project), dismissals = readAttentionDismissals().records;
     const inputs = withProjectAliasSnapshot(projectAliasSnapshot(), (): ReturnType<typeof ruleReports> => ruleReports({ project, at, seatConversationId: conversationId, locale: operatorLocale() === "en" ? "en" : "uk",
       tasks: tasks.filter(task => canonicalOrchestratorProject(task.project) === project),

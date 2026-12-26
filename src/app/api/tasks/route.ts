@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { keepReportPicturesSoon } from "@/lib/reportMedia/paths";
 import { operatorTimeZone } from "@/lib/operator/settings";
 import { requestWorkspaceScope, filterWorkspaceRows, workspaceRoute, assertWorkspaceProject, limitedImageReach } from "@/lib/team/workspaceRoute";
@@ -86,7 +87,7 @@ async function workspaceGET(req: NextRequest): Promise<NextResponse<ListAnswer |
     const rows = ids.size ? loadTasksByIds(ids) : loadTasksForList();
     const before = doneBefore === null ? null : Date.parse(doneBefore);
     const scope = requestWorkspaceScope(req);
-    let tasks = filterWorkspaceRows(scope, rows).filter((task) => (projects.size === 0 || projects.has(task.project))
+    let tasks = filterWorkspaceRows(scope, rows).filter((task) => !isLegatusProject(task.project) && (projects.size === 0 || projects.has(task.project))
       && (statuses.size === 0 || statuses.has(task.status))
       && (before === null || (task.status === "done" && Date.parse(task.doneAt ?? task.updatedAt) < before)));
     let nextCursor: string | null | undefined;

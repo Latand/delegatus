@@ -58,6 +58,28 @@ test("state reopens with every declared index and preserves all table data", () 
 });
 
 
+test("reopening restores the reminder seek index over existing service task intervals", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "reminder-repair-"));
+  const filename = path.join(root, "state.sqlite");
+  const task = { id: "waiting", project: "legatus:local", status: "inbox", chosen: true,
+    createdAt: "2026-10-01T10:00:00Z", dueAt: "2026-10-02T10:00:00Z" };
+  const open = () => initializeStateCollections(filename, [{ collection: "tasks", schemaVersion: 1,
+    migrationId: "reminders", key: (row: typeof task) => "t:" + row.id, loadRecords: () => [task] }]);
+  try {
+    open();
+    const before = data(filename);
+    const db = new Database(filename);
+    try {
+      expect(db.query("SELECT row_key FROM task_reminder_spans WHERE queue='waiting' LIMIT 1").get())
+        .toEqual({ row_key: "t:waiting" });
+      db.exec("DROP INDEX task_reminder_seek");
+    } finally { db.close(); }
+    open();
+    expect(indexes(filename).map(index => index.name)).toContain("task_reminder_seek");
+    expect(data(filename)).toBe(before);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
 test("a unique-index repair refuses conflicting rows without changing data", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "declared-index-conflict-"));
   const filename = path.join(root, "state.sqlite");
@@ -377,7 +399,7 @@ test("every persistent index declaration has a reopen fixture", () => {
   const covered = [
     "lib/state/sqliteStateStore.ts", "lib/state/pipelineControllerIndex.ts",
     "lib/state/pipelineControllerSchedule.ts", "lib/state/pipelineControllerReferences.ts", "lib/state/historyProjection.ts",
-    "lib/state/pipelineEvidenceIndex.ts",
+    "lib/state/pipelineEvidenceIndex.ts", "lib/state/taskReminderIndex.ts",
     "lib/agent/sqliteRegistryStore.ts", "lib/agent/registryArchive.ts", "lib/agent/registryArchiveRetirement.ts",
     "lib/activity/store.ts", "lib/activity/tokenStore.ts", "lib/team/store.ts",
     "lib/telegram/bot/store.ts", "lib/telegram/bot/outbound.ts", "lib/runtime/handoffQueueStore.ts",

@@ -13,6 +13,10 @@ import { peekSeatTickState } from "@/lib/monitor/seatTickState";
 import type { SeatQuotaWaitReason } from "@/lib/monitor/types";
 import { agentRegistry } from "@/lib/agent/registry";
 
+import { taskRevision, type TaskWithRevision } from "@/lib/tasks/revision";
+import { legatusTaskPage } from "@/lib/tasks/store";
+import type { BoardTask } from "@/lib/tasks/types";
+
 import { localLegatusProject } from "./legatusSeat";
 import { activeOrchestratorSeats, orchestratorSeatFor } from "./seats";
 import type { OrchestratorSeat } from "./seatRecords";
@@ -63,6 +67,13 @@ export interface LegatusSeatView {
   designatedAt: string | null;
 }
 
+export type LegatusTaskView = Pick<TaskWithRevision, "id" | "project" | "revision" | "text" | "status" | "progress" | "hold" | "dueAt" | "dueTz" | "priority" | "updatedAt">;
+
+function legatusTaskView(task: BoardTask): LegatusTaskView {
+  const { id, project, text, status, progress, hold, dueAt, dueTz, priority, updatedAt } = task;
+  return { id, project, revision: taskRevision(task), text, status, progress, hold, dueAt, dueTz, priority, updatedAt };
+}
+
 /** One open incident: what happened, what Legatus does about it, and the form
     whose answer it waits on. The texts are the detector's own sentences. */
 export interface LegatusIncident {
@@ -89,6 +100,9 @@ export interface LegatusScreenRead {
   capacity?: CapacityGauge | null;
   /** The machine's workers against its default limit. */
   workers: { running: number; limit: number } | null;
+  /** Older screen responses omit this field. */
+  tasks?: LegatusTaskView[];
+  nextTaskAfter?: string;
   /** The open incident. No detector writes one before slice 12a of the build
       plan, so this read leaves it out until then. */
   incident?: LegatusIncident | null;
@@ -101,6 +115,7 @@ export interface LegatusScreenRead {
 }
 
 export interface LegatusScreenSources {
+  tasks: (project: string, after: string, limit: number) => BoardTask[];
   legatusProject: () => string | null;
   seatFor: (project: string) => { active: OrchestratorSeat | null; pending: OrchestratorSeat | null };
   seats: () => readonly OrchestratorSeat[];
@@ -141,6 +156,7 @@ export function seatTickSummaries(
 }
 
 export const productionLegatusScreenSources: LegatusScreenSources = {
+  tasks: legatusTaskPage,
   legatusProject: localLegatusProject,
   seatFor: orchestratorSeatFor,
   seats: activeOrchestratorSeats,
@@ -181,6 +197,8 @@ export function legatusScreenRead(
   allows: (project: string) => boolean,
   owner: boolean,
   sources: LegatusScreenSources = productionLegatusScreenSources,
+  ownerTaskRead = false,
+  taskAfter = "",
 ): LegatusScreenRead {
   const project = sources.legatusProject();
   const held = project && (owner || allows(project)) ? sources.seatFor(project) : null;
@@ -201,6 +219,8 @@ export function legatusScreenRead(
       ...(tick ? { tick } : {}),
     };
   });
+  const pageSize = 50;
+  const tasks = project && owner && ownerTaskRead ? sources.tasks(project, taskAfter, pageSize + 1) : [];
   const context = sources.linked();
   const urls = owner ? sources.peerUrls() : new Map<string, string>();
   const remote: LegatusOrchestratorCard[] = [...context.all].filter(allows).sort().flatMap((key) => sources.remoteSeats(key).map((row) => ({
@@ -225,6 +245,8 @@ export function legatusScreenRead(
     /* The machine's count is the owner's; a member reads only their projects' cards. */
     capacity: owner ? safely(sources.capacityGauge) : null,
     workers: owner ? safely(sources.machineWorkers) : null,
+    tasks: tasks.slice(0, pageSize).map(legatusTaskView),
+    ...(tasks.length > pageSize ? { nextTaskAfter: tasks[pageSize - 1]!.id } : {}),
     orchestrators: [...local, ...remote],
     ...(owner && project && held?.active?.conversationId && sources.recoveryAlarm
       ? { recoveryAlarm: safely(() => sources.recoveryAlarm!(project, held.active!)) } : {}),

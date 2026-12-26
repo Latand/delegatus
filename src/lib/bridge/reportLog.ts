@@ -2,7 +2,7 @@ import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { loadPipelinesForList } from "@/lib/pipelines/store";
 import { canonicalProject, recordedProjectRemote } from "@/lib/projects/aliases";
 import { bridgeReportsEnabled } from "@/lib/projects/settings";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 
 import { agentRegistry } from "@/lib/agent/registry";
 
@@ -87,7 +87,7 @@ export function reportLogQuestions(questions: readonly BridgeQuestion[]): Report
 
 function boardCards(project: string): ReadonlyMap<string, ReportLogCard["kind"]> {
   const cards = new Map<string, ReportLogCard["kind"]>();
-  for (const task of loadTasksForList()) {
+  for (const task of loadOrdinaryTasksForList()) {
     if (canonicalProject(task.project) === project) cards.set(task.id, "task");
   }
   for (const pipeline of loadPipelinesForList()) {

@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { admitReservedLaunch } from "./launchMembership";
+import { admitRecoveredLaunch, admitReservedLaunch, type LaunchMembershipPorts } from "./launchMembership";
 import { groupHideState } from "./groupHide";
 import { createTask } from "./commands";
 import { loadTasks, saveTasks } from "./store";
@@ -92,4 +92,76 @@ test("a task-store refusal prevents the autonomous launch body from being return
   fs.writeFileSync(unusable, "file");
   process.env.LLV_STATE_DIR = unusable;
   await expect(withSystemRunTask({ project: "fixture", clientAttemptId: "refused" }, NOW)).rejects.toThrow();
+});
+
+test("only the current host's frozen curator pass can claim a private launch group", async () => {
+  const { ensureLegatusProject } = await import("@/lib/orchestrator/legatusSeat");
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const { claimPass, patchPass } = await import("@/lib/memory/curation/store");
+  const { legatusTaskPage } = await import("./store");
+  const project = ensureLegatusProject();
+  const file = path.join(directory, "tasks.json");
+  const body = { role: "curator", project, clientAttemptId: "unissued" };
+  await expect(withSystemRunTask(body, NOW)).rejects.toThrow("service curation admission ended");
+  const conversationId = "conversation_service_host";
+  const request = { conversationId, project, clientRequestId: "host", now: NOW };
+  beginOrchestratorSeatIntent({ ...request, mode: "existing", mandate: "Coordinate" });
+  const result = completeOrchestratorSeatIntent({ ...request, path: null });
+  if (result.kind !== "activated") throw new Error("host fixture");
+  const pass = claimPass({ project, repoDir: directory, now: Date.parse(NOW) })!;
+  body.clientAttemptId = pass.id;
+  const { seatEpoch, designatedAt } = result.seat;
+  patchPass(pass.id, { state: "launching", admittedHost: { conversationId, seatEpoch, designatedAt }, launchBody: body });
+  await expect(withSystemRunTask({ ...body, taskId: "unrelated" }, NOW)).rejects.toThrow("task not found");
+  expect(loadTasks(file)).toEqual([]);
+  const [first, replay] = await Promise.all([withSystemRunTask(body, NOW), withSystemRunTask(body, NOW)]);
+  expect(replay).toEqual(first);
+  expect(await withSystemRunTask(first, NOW)).toEqual(first);
+  expect(loadTasks(file)).toMatchObject([{ id: first.taskId, project, status: "done", board: "hidden",
+    placement: "unplaced", groupHidden: { by: "agent" }, origin: { kind: "launch", key: "internal-autonomous-runs" } }]);
+  expect(legatusTaskPage(project, "", 51, file)).toEqual([]);
+  const launch = { engine: "codex", cwd: directory, role: "curator", explicitProject: project, clientAttemptId: pass.id, taskIds: [String(first.taskId)] };
+  const receipt = { conversationId: "conversation_curator", launchId: "run" };
+  const ports: LaunchMembershipPorts = {
+    commit: input => commitTaskMembership(input, file), pipelineContext: () => null, projectForCwd: () => "fixture",
+  };
+  const recover = () => admitRecoveredLaunch({ ...receipt, ...launch, agentRole: "curator", launchProfile: {}, launchDisplay: null }, ports);
+  const commit = () => admitReservedLaunch(launch, receipt, () => {}, ports);
+  expect(commit()).toMatchObject({ ok: true, taskIds: [first.taskId] });
+  expect(recover()).toMatchObject({ ok: true, taskIds: [first.taskId], created: [] });
+  for (const change of [{ role: "legatus" }, { project: "legatus:other" }, { clientAttemptId: "another" }]) {
+    await expect(withSystemRunTask({ ...first, ...change }, NOW)).rejects.toThrow("service curation admission ended");
+  }
+  const before = loadTasks(file);
+  patchPass(pass.id, { state: "succeeded", endedAt: NOW });
+  await expect(withSystemRunTask(first, NOW)).rejects.toThrow("service curation admission ended");
+  expect(commit).toThrow("not available");
+  expect(recover).toThrow("service task");
+  expect(loadTasks(file)).toEqual(before);
+  const ordinary = await withSystemRunTask({ project: "fixture", clientAttemptId: pass.id }, NOW);
+  expect(ordinary.taskId).not.toBe(first.taskId);
+});
+
+test("the pending seat intent must still belong to the reservation when membership commits", async () => {
+  const { ensureLegatusProject } = await import("@/lib/orchestrator/legatusSeat");
+  const { beginOrchestratorSeatIntent, completeOrchestratorSeatIntent } = await import("@/lib/orchestrator/seats");
+  const project = ensureLegatusProject();
+  const file = path.join(directory, "tasks.json");
+  const request = { project, clientRequestId: "seat-attempt", now: NOW };
+  const receipt = { conversationId: "conversation_seat", launchId: "seat-launch" };
+  const launch = { engine: "codex", cwd: directory, explicitProject: project, role: "legatus", clientAttemptId: request.clientRequestId };
+  const ports: LaunchMembershipPorts = {
+    commit: input => commitTaskMembership(input, file), pipelineContext: () => null, projectForCwd: () => "fixture",
+  };
+  beginOrchestratorSeatIntent({ ...request, mode: "spawn", mandate: "Coordinate" });
+  expect(() => admitReservedLaunch(launch, receipt, () => {}, { ...ports, commit: input => {
+    completeOrchestratorSeatIntent({ ...request, conversationId: "conversation_other", path: null });
+    return ports.commit(input);
+  } })).toThrow("service task");
+  expect(loadTasks(file)).toEqual([]);
+  const next = { ...launch, clientAttemptId: "next-attempt" };
+  beginOrchestratorSeatIntent({ ...request, clientRequestId: next.clientAttemptId, mode: "spawn", mandate: "Coordinate" });
+  expect(admitReservedLaunch(next, receipt, () => {}, ports).ok).toBe(true);
+  expect(admitReservedLaunch(next, receipt, () => {}, ports)).toMatchObject({ created: [] });
+  expect(loadTasks(file)).toHaveLength(1);
 });

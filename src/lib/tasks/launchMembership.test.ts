@@ -53,6 +53,23 @@ function ports(commit: (input: MembershipInput) => MembershipResult): LaunchMemb
   return { commit, pipelineContext: () => ({ taskIds: ["gone-task"] }), projectForCwd: projectFor };
 }
 
+test("an ordinary launch cannot select a service task by id or inherit it from a parent", () => {
+  const task = { id: "service-task", project: "legatus:local-install", status: "assigned" as const,
+    text: "Seat work", placement: "unplaced" as const, createdAt: "2026-12-01T12:00:00Z", updatedAt: "2026-12-01T12:00:00Z",
+    assignments: [] };
+  const stored = ensureTaskMembership([task], { project: "", explicitTaskIds: [task.id],
+    origin: { kind: "launch", key: "seat-launch" }, identity: { conversationId: "conversation_seat" } });
+  if (!stored.ok) throw new Error(stored.error);
+  for (const target of [{ taskIds: [task.id] }, { explicitProject: task.project }]) {
+    const launch = { engine: "codex", cwd: "/repo", ...target };
+    expect(() => admitReservedLaunch(launch, receipt, () => {}, ports(input => ensureTaskMembership(stored.tasks, input))))
+      .toThrow("taskIds" in target ? "task service-task is not available" : "the service task belongs to the local Legatus seat");
+  }
+  const child = admitReservedLaunch({ engine: "codex", cwd: "/repo", parentConversationId: "conversation_seat" }, receipt,
+    () => {}, ports(input => ensureTaskMembership(stored.tasks, input, { id: () => "child-task" })));
+  expect(child).toMatchObject({ ok: true, taskIds: ["child-task"], created: ["child-task"] });
+});
+
 test("unreadable seat ownership refuses a rotation before it can create a placeholder", () => {
   let committed = false;
   const failures: string[] = [];
@@ -182,7 +199,7 @@ test("a recovered receipt re-establishes membership from its durable fields befo
     ports((input) => { commits.push(input); return { ok: true, tasks: [], taskIds: ["held"], created: [], changed: false }; }),
   );
   expect(result.ok && result.taskIds).toEqual(["held"]);
-  expect(commits).toEqual([{ project: "chosen", origin: { kind: "launch", key: "attempt-q" }, title: "Queued until later", description: "Continue the queued work", titled: true, identity: { launchId: "launch-q", conversationId: "conversation_q", clientAttemptId: "attempt-q", engine: "claude" }, admit: expect.any(Function),
+  expect(commits).toEqual([{ project: "chosen", origin: { kind: "launch", key: "attempt-q" }, title: "Queued until later", description: "Continue the queued work", titled: true, identity: { launchId: "launch-q", conversationId: "conversation_q", clientAttemptId: "attempt-q", engine: "claude" }, visibleTarget: expect.any(Function), admit: expect.any(Function),
     admitRelated: { identities: [{ conversationId: "conversation_q" }], admit: expect.any(Function) } }]);
   expect(() => admitRecoveredLaunch(
     { launchId: "launch-q", conversationId: "conversation_q", engine: "claude", cwd: "/repo", clientAttemptId: null, explicitProject: null, launchProfile: {}, launchDisplay: null },

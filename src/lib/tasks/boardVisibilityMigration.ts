@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { mutateTasksFile, TASKS_FILE, type TaskMigrations } from "./store";
 
 import { EMPTY_BOARD_VISIBILITY_MIGRATION } from "./boardVisibility";
@@ -62,7 +63,7 @@ export function migrateEmptyTaskBoardVisibility(
     }
     let hidden = 0;
     const tasks = state.tasks.map((task) => {
-      if (task.board !== undefined) return task;
+      if (isLegatusProject(task.project) || task.board !== undefined) return task;
       hidden += 1;
       return { ...task, board: "hidden" as const };
     });

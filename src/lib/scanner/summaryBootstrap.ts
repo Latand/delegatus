@@ -6,8 +6,8 @@ import { boardCursorScope } from "@/lib/boardEncoding";
 import { gzipBody } from "@/lib/http/gzipBody";
 
 /** Version 3 carries assignment positions and revisions from the scan's
-    own lane snapshot. Rebuild artifacts that lack either guarantee. */
-const VERSION = 3;
+    own lane snapshot. Version 4 also excludes the service catalog entry. */
+const VERSION = 4;
 export const SUMMARY_BOOTSTRAP_FILE = "board-summary-bootstrap.bin";
 const MAX_BYTES = 256 * 1024 * 1024;
 const MAX_MANIFEST_BYTES = 4096;
@@ -22,8 +22,7 @@ interface Manifest {
   version: number;
   scope: "operator-global-summary";
   etag: string;
-  /** Absent in older artifacts, whose ETag is the body SHA-1. */
-  bodyHash?: string;
+  bodyHash: string;
   bodyBytes: number;
   gzipBytes: number;
   gzipHash: string;
@@ -71,7 +70,7 @@ function manifest(value: unknown): Manifest | null {
   const m = value as Manifest;
   return m.version === VERSION && m.scope === "operator-global-summary"
     && typeof m.etag === "string" && /^"[0-9a-f]{40}"$/.test(m.etag)
-    && (m.bodyHash === undefined || (typeof m.bodyHash === "string" && /^[0-9a-f]{40}$/.test(m.bodyHash)))
+    && typeof m.bodyHash === "string" && /^[0-9a-f]{40}$/.test(m.bodyHash)
     && typeof m.gzipHash === "string" && /^[0-9a-f]{64}$/.test(m.gzipHash)
     && Number.isSafeInteger(m.bodyBytes) && m.bodyBytes > 0 && m.bodyBytes <= MAX_BYTES
     && Number.isSafeInteger(m.gzipBytes) && m.gzipBytes > 0 && m.gzipBytes <= MAX_BYTES ? m : null;
@@ -104,7 +103,7 @@ export async function readSummaryBootstrap(directory: string): Promise<SummaryBo
     const metadata = manifest(JSON.parse((await readBytes(handle, length, 4)).bytes.toString("utf8")));
     if (!metadata || size !== 4 + length + metadata.bodyBytes + metadata.gzipBytes) return null;
     const body = await readBytes(handle, metadata.bodyBytes, 4 + length, "sha1");
-    if (body.hash !== (metadata.bodyHash ?? metadata.etag.slice(1, -1))) return null;
+    if (body.hash !== metadata.bodyHash) return null;
     const gzip = await readBytes(handle, metadata.gzipBytes, 4 + length + metadata.bodyBytes, "sha256");
     if (gzip.hash !== metadata.gzipHash) return null;
     return { body: body.bytes, gzip: gzip.bytes, etag: metadata.etag };

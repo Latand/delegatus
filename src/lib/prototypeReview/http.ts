@@ -16,7 +16,7 @@ import { prototypeCriticGate, criticRefusal } from "./criticGate";
 import { findPrototypeRound, publishPrototype, withPrototypeState, resolvePrototypeReviewId } from "./store";
 import { operatorDecisions, operatorDecisionsAcross, readPrototypeReviews, readSeatRounds, readFormRound } from "./read";
 import { findSeatRound, loadSeatRounds } from "./seatRounds";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import { browserDecisionActor, decidePrototype, refreshPrototypeDelivery, prototypeDelivery, type PrototypeDelivery, type PrototypeDeliveryPorts } from "./decision";
 import { prototypeWorld, taskForPrototype, prototypeProjectReceiptScope, PROTOTYPE_RECEIPT_SCOPE_HEADER, type PrototypeCaller, type PrototypeWorld } from "./world";
 import { deliverPrototypeDecision } from "./deliveryWorker";
@@ -65,10 +65,10 @@ export function prototypeFailure(error: unknown, route = "prototype review"): Ne
 function resendTarget(request: NextRequest, reviewId: unknown, world: PrototypeWorld) {
   if (typeof reviewId !== "string" || !/^pr_[a-f0-9]{7,32}$/i.test(reviewId)) throw new PrototypeError("invalid reviewId");
   const caller = world.caller(request);
-  const rounds = [...loadTasksForList().flatMap(task => task.prototypeReviews ?? []), ...loadSeatRounds()]
+  const rounds = [...loadOrdinaryTasksForList().flatMap(task => task.prototypeReviews ?? []), ...loadSeatRounds()]
     .filter(round => !caller.conversationId || (caller.project && canonicalProject(round.project) === canonicalProject(caller.project)));
   reviewId = resolvePrototypeReviewId(rounds, reviewId);
-  const task = loadTasksForList().find(t => t.prototypeReviews?.some(r => r.id === reviewId));
+  const task = loadOrdinaryTasksForList().find(t => t.prototypeReviews?.some(r => r.id === reviewId));
   const round = task?.prototypeReviews?.find(r => r.id === reviewId) ?? findSeatRound(String(reviewId));
   if (!round) throw new PrototypeError("review not found", 404);
   if (caller.conversationId && (!caller.project || canonicalProject(round.project) !== canonicalProject(caller.project))) throw new PrototypeError("prototype access is limited to the caller's project", 403);
@@ -265,7 +265,7 @@ export async function decisionsGET(request: NextRequest,project: string,world: P
       const seat = findSeatRound(review);
       if (seat) { if (canonicalProject(seat.project) === key) await refreshPrototypeDelivery(null,review,delivery); }
       else {
-        const task = loadTasksForList().find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(r => r.id === review));
+        const task = loadOrdinaryTasksForList().find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(r => r.id === review));
         if (task && !runsElsewhere(task)) await refreshPrototypeDelivery(task.id,review,delivery);
       }
     }
@@ -317,7 +317,7 @@ export async function decisionsPOST(request: NextRequest,world: PrototypeWorld =
     if (seat) {
       if (canonicalProject(seat.project) !== key) throw new PrototypeError("review not found",404);
     } else {
-      const task = loadTasksForList().find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(r => r.id === body.reviewId));
+      const task = loadOrdinaryTasksForList().find(t => canonicalProject(t.project) === key && t.prototypeReviews?.some(r => r.id === body.reviewId));
       if (!task) throw new PrototypeError("review not found",404);
       taskId = taskForPrototype(task.id,caller,true).id;
     }

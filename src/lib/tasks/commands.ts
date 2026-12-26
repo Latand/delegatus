@@ -1,4 +1,4 @@
-import { isLegatusProject } from "@/lib/projects/serviceProject";
+import { isLegatusProject, isSystemRunTask } from "@/lib/projects/serviceProject";
 import { taskDeclaration, acceptTaskSchema, retainAccountingHold } from "./accounting";
 import { textLengthError } from "@/lib/textLimits";
 import { matchesShortId } from "@/lib/shortIds";
@@ -11,7 +11,7 @@ import { prototypeWaitsOnOperator } from "@/lib/prototypeReview/model";
 import { resolvedPrototypeSummary } from "@/lib/prototypeReview/read";
 import { isTaskAttachment } from "./attachments";
 import { taskRevision } from "./revision";
-import { taskMutationView } from "./mutationView";
+import { readMutationTask, taskMutationView } from "./mutationView";
 import { defaultTaskDue, isoNow, storedDueHistory } from "./helpers";
 import { readDueStep, TASK_DUE_LIMIT_MOVE, TASK_DUE_STEP_FORMS, TASK_DUE_STEP_MOVE, type TaskDueStep } from "./dueStep";
 import { hasUndeliveredDecision, TaskDecisionUndeliveredError } from "./decisionCompletion";
@@ -64,6 +64,7 @@ export type TaskCommandResult =
     survives a server restart. Oldest entries evict past {@link RECENT_CREATES_CAP}. */
 export interface RecentCreate {
   clientRequestId: string;
+  scope?: string;
   taskId: string;
   matched?: boolean;
 }
@@ -187,6 +188,8 @@ export interface TaskWorkLinkContext {
 export type SeatHolding = "holds" | "free" | "unknown";
 
 export interface PatchTaskOptions {
+  /** Service project proved by the transport from the active seat. */
+  legatusProject?: string;
   /** Trusted transport attribution, never read from the request body. */
   noteAuthor?: TaskNoteAuthor;
   requirePlacementGuards?: boolean;
@@ -215,6 +218,10 @@ export interface PatchTaskOptions {
 /** Injected so the pure command can ask the store whether an attachment ref's
     bytes actually exist; defaults to "trust the ref" for unit tests. */
 export interface TaskCommandDeps {
+  /** Service project proved by the transport from the active seat. */
+  legatusProject?: string;
+  /** Server-derived receipt identity for a service task create. */
+  createReceiptScope?: string;
   noteAuthor?: TaskNoteAuthor;
   actor?: "operator" | "agent";
   conversationId?: string;
@@ -462,19 +469,27 @@ export function createTask(
   recentCreates: RecentCreate[] = [],
   deps: TaskCommandDeps = {},
 ): CreateTaskResult {
+  let project = normalizeProject(input.project);
+  if (!project) return { ok: false, error: "project is required", status: 400 };
+  const service = isLegatusProject(project);
+  const clientRequestId = typeof input.clientRequestId === "string" && input.clientRequestId.trim() ? input.clientRequestId.trim() : null;
+  const scope = service ? deps.createReceiptScope : undefined;
+  if (service && (project !== deps.legatusProject || clientRequestId && !scope)) {
+    return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
+  }
+  const sameReceipt = (entry: RecentCreate) => entry.clientRequestId === clientRequestId && entry.scope === scope;
+  const priorReceipt = clientRequestId ? recentCreates.find(sameReceipt) : undefined;
   const view = taskMutationView(existing);
   if (view) {
     const rows = new Map<string, BoardTask>();
-    const request = typeof input.clientRequestId === "string" ? input.clientRequestId.trim() : null;
-    const receipt = request ? recentCreates.find(row => row.clientRequestId === request) : undefined;
-    const replay = receipt ? view.get(receipt.taskId) : null;
+    const replay = priorReceipt ? view.get(priorReceipt.taskId) : null;
     if (replay) rows.set(replay.id, replay);
-    if (!replay && typeof input.project === "string") {
+    if (!replay) {
       const key = readFindingKey(input.findingKey);
-      const matched = key.ok && key.key !== undefined ? view.finding(input.project.trim(), key.key) : [];
+      const matched = key.ok && key.key !== undefined ? view.finding(project, key.key) : [];
       for (const row of matched) rows.set(row.id, row);
       if (!matched.length) {
-        if (key.ok && key.key !== undefined) for (const row of view.completedFinding(input.project.trim(), key.key)) rows.set(row.id, row);
+        if (key.ok && key.key !== undefined) for (const row of view.completedFinding(project, key.key)) rows.set(row.id, row);
         if (input.accounting && typeof input.accounting === "object") {
           for (const id of [Reflect.get(input.accounting, "originalTaskId"), Reflect.get(input.accounting, "correctsTaskId")]) {
             const row = typeof id === "string" ? view.get(id) : null;
@@ -489,9 +504,6 @@ export function createTask(
     if (result.ok && !result.replay && !result.matched && view.get(result.task.id)) throw new Error("duplicate persisted task id");
     return result.ok ? { ...result, tasks: result.replay ? existing : view.replace(result.task) } : result;
   }
-  let project = normalizeProject(input.project);
-  if (!project) return { ok: false, error: "project is required", status: 400 };
-  if (isLegatusProject(project)) return { ok: false, error: "the service project has no board", status: 400 };
   const text = normalizeText(input.text);
   if (!text) return { ok: false, error: "task text is required", status: 400 };
   if (text.length > TASK_TEXT_LIMIT) return textLimitError(text.length);
@@ -509,15 +521,11 @@ export function createTask(
 
   /* Idempotency: a replayed create (double-tap, retry after a lost response)
      returns the task the first attempt made instead of minting a twin. */
-  const clientRequestId = typeof input.clientRequestId === "string" && input.clientRequestId.trim() ? input.clientRequestId.trim() : null;
-  if (clientRequestId) {
-    const prior = recentCreates.find((entry) => entry.clientRequestId === clientRequestId);
-    if (prior) {
-      const task = existing.find((item) => item.id === prior.taskId);
-      /* The task may have been deleted since; a replay then behaves as a fresh
-         create rather than resurrecting a phantom. */
-      if (task) return { ok: true, tasks: existing, task, recentCreates, replay: true, ...(prior.matched !== undefined ? { matched: prior.matched } : {}) };
-    }
+  if (priorReceipt) {
+    const task = existing.find((item) => item.id === priorReceipt.taskId);
+    /* A deleted task leaves no live result to replay. */
+    if (task && (isLegatusProject(task.project) || service) && task.project !== project) return { ok: false, error: "only the current Legatus seat manages these tasks", status: 403, code: "TASK_PROJECT_REFUSED" };
+    if (task) return { ok: true, tasks: existing, task, recentCreates, replay: true, ...(priorReceipt.matched !== undefined ? { matched: priorReceipt.matched } : {}) };
   }
 
   const findingKey = readFindingKey(input.findingKey);
@@ -526,7 +534,7 @@ export function createTask(
   // Keyed admission uses the same project identity the store persists.
   if (key !== undefined) project = canonicalProject(project);
   const receipt = (taskId: string, matched = false): RecentCreate[] => clientRequestId
-    ? [...recentCreates.filter(entry => entry.clientRequestId !== clientRequestId), { clientRequestId, taskId, ...(key !== undefined ? { matched } : {}) }].slice(-RECENT_CREATES_CAP)
+    ? [...recentCreates.filter(entry => !sameReceipt(entry)), { clientRequestId, taskId, ...(scope ? { scope } : {}), ...(key !== undefined ? { matched } : {}) }].slice(-RECENT_CREATES_CAP)
     : recentCreates;
   if (key !== undefined) {
     const prior = existing.find(task => task.project === project && task.findingKey === key && task.status !== "done");
@@ -570,7 +578,7 @@ export function createTask(
   const color = readTaskColorInput(input.color);
   const priority = readTaskPriorityInput(input.priority);
 
-  const board = Object.hasOwn(input, "board") ? normalizeBoardVisibility(input.board) : undefined;
+  const board = Object.hasOwn(input, "board") ? normalizeBoardVisibility(input.board) : isLegatusProject(project) ? "hidden" : undefined;
   if (board === null) return { ok: false, error: "invalid board visibility", status: 400, code: "TASK_INVALID_FIELD", field: "board" };
   const notes: string[] = [];
   const steps = readTaskSteps(input.steps, now, deps.actor ?? "operator", deps.conversationId, [], notes);
@@ -694,6 +702,7 @@ export function patchTask(existing: BoardTask[], id: string, input: PatchTaskInp
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
   const task = existing[index]!;
+  if (isLegatusProject(task.project) && (task.project !== options.legatusProject || isSystemRunTask(task))) return { ok: false, error: "task not found", status: 404 };
   if (input.status === "done" && task.status !== "done" && hasUndeliveredDecision(task)) {
     const error = new TaskDecisionUndeliveredError();
     return { ok: false, status: error.status, code: error.code, field: "status", error: error.message };
@@ -1025,8 +1034,9 @@ function replaceLostMemberships(
 /** Deletes a task. Conversations whose only membership it held are bound to
     replacement placeholders in the same snapshot; nothing is left unbound. */
 export function deleteTask(existing: BoardTask[], id: string, deps: MembershipDeps = {}): { ok: true; tasks: BoardTask[]; replacements: string[] } | TaskRefusal {
-  const task = existing.find((candidate) => candidate.id === id);
+  const task = readMutationTask(existing, id);
   if (!task) return { ok: false, error: "task not found", status: 404 };
+  if (isLegatusProject(task.project)) return { ok: false, error: "task not found", status: 404 };
   if (task.proactive) return { ok: false, error: "invented work retains its provenance; hide or reject it instead", status: 403 };
   const tasks = existing.filter((candidate) => candidate.id !== id);
   return replaceLostMemberships(tasks, task.project, task.assignments, null, deps);
@@ -1071,6 +1081,7 @@ function assignmentMatchesRef(assignment: TaskAssignment, ref: AssignmentRef): b
 export function removeAssignment(existing: BoardTask[], id: string, handle: string | AssignmentRef, now = isoNow(), deps: MembershipDeps = {}): TaskCommandResult {
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
+  if (isLegatusProject(existing[index]!.project)) return { ok: false, error: "task not found", status: 404 };
   const ref: AssignmentRef = typeof handle === "string" ? { path: handle } : handle;
   const task = existing[index]!;
   const assignments = task.assignments.filter((assignment) => !assignmentMatchesRef(assignment, ref));
@@ -1096,6 +1107,7 @@ export function removeAssignment(existing: BoardTask[], id: string, handle: stri
 export function dismissUnstartedLaunch(existing: BoardTask[], id: string, ref: AssignmentRef, now = isoNow(), options: { linkedPipeline?: boolean } = {}): TaskCommandResult {
   const index = existing.findIndex((task) => task.id === id);
   if (index < 0) return { ok: false, error: "task not found", status: 404 };
+  if (isLegatusProject(existing[index]!.project)) return { ok: false, error: "task not found", status: 404 };
   if (ref.launchId == null && ref.conversationId == null) return { ok: false, error: "launchId or conversationId is required", status: 400 };
   const task = existing[index]!;
   let matched = false;
@@ -1171,10 +1183,13 @@ export function applyAssignmentPatches(
   id: string,
   patches: AssignmentPatch[],
   now = isoNow(),
+  legatusProject?: string,
 ): TaskCommandResult {
-  const index = existing.findIndex((task) => task.id === id);
-  if (index < 0) return { ok: false, error: "task not found", status: 404 };
-  const task = existing[index]!;
+  const task = readMutationTask(existing, id);
+  if (!task || (isLegatusProject(task.project) && (legatusProject !== task.project
+    || isSystemRunTask(task)))) {
+    return { ok: false, error: "task not found", status: 404 };
+  }
   const assignments = mergeAssignments(task.assignments, patches);
   let status = task.status;
   if (status === "inbox" || status === "assigned") {
@@ -1188,7 +1203,9 @@ export function applyAssignmentPatches(
     assignments,
     updatedAt: now,
   };
+  const view = taskMutationView(existing);
+  if (view) return { ok: true, tasks: view.replace(updated), task: updated };
   const tasks = existing.slice();
-  tasks[index] = updated;
+  tasks[existing.indexOf(task)] = updated;
   return { ok: true, tasks, task: updated };
 }

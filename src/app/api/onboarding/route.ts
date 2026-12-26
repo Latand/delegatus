@@ -8,7 +8,7 @@ import { readOrchestratorSeatFile } from "@/lib/orchestrator/seats";
 import { loadPipelines } from "@/lib/pipelines/store";
 import { wslContext } from "@/lib/projects/wslEnvironment";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,7 +18,7 @@ function existingInstall(): boolean {
   const seats = readOrchestratorSeatFile();
   if (Object.keys(seats.seats).length || Object.keys(seats.pending).length || seats.revocations.length) return true;
   if (loadPipelines().length) return true;
-  if (loadTasksForList().length) return true;
+  if (loadOrdinaryTasksForList().length) return true;
   return hasRoleOverrides();
 }
 

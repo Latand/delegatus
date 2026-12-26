@@ -1,3 +1,4 @@
+import { serviceCuratorPass } from "@/lib/tasks/systemRun";
 import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { localLegatusProject } from "@/lib/orchestrator/legatusSeat";
 import { notifyLegatus } from "@/lib/monitor/seatAgenda";
@@ -645,8 +646,11 @@ async function executeParsedSpawnRequest(req: NextRequest, body: SpawnCommandBod
     if (!explicitProject) return NextResponse.json({ error: "project must be a valid project key" }, { status: 400 });
     if (isLegatusProject(explicitProject)) {
       const claim = internalServiceClaim(req, { readOnly: true });
-      if (claim.claim !== "valid" || claim.service !== "orchestrator"
-        || explicitProject !== localLegatusProject() || body.role !== "legatus" || body.taskId != null) {
+      const designation = claim.claim === "valid" && claim.service === "orchestrator"
+        && explicitProject === localLegatusProject() && body.role === "legatus" && body.taskId == null;
+      const curation = dependencies.authorizeAutonomousLaunch && body.role === "curator" && typeof body.taskId === "string"
+        && serviceCuratorPass(explicitProject, body.clientAttemptId);
+      if (!designation && !curation) {
         return NextResponse.json({ error: "the service project belongs to the Legatus seat" }, { status: 403 });
       }
       legatusServiceLaunch = true;

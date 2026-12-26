@@ -17,7 +17,7 @@ import { ledgerDeployments } from "@/lib/runtime/deploymentLedger";
 import { ALBUM_PAGE_MAX, readTaskAlbum } from "@/lib/taskAlbum/album";
 import type { AlbumItem } from "@/lib/taskAlbum/album";
 import { productionAlbumDeps } from "@/lib/taskAlbum/world";
-import { loadTasksForList } from "@/lib/tasks/store";
+import { loadOrdinaryTasksForList } from "@/lib/tasks/store";
 import type { BoardTask } from "@/lib/tasks/types";
 
 import type { DoneWorld } from "./project";
@@ -65,7 +65,7 @@ export function matchingDoneAlbumFrame(items: readonly AlbumItem[], pipelineId: 
 export function productionDoneWorld(options: { recover?: boolean } = {}): DoneWorld {
   let tasks: Map<string, BoardTask> | null = null;
   const taskList = () => {
-    tasks ??= new Map(quietly(() => loadTasksForList(), [] as readonly BoardTask[]).map((task) => [task.id, task] as const));
+    tasks ??= new Map(quietly(() => loadOrdinaryTasksForList(), [] as readonly BoardTask[]).map((task) => [task.id, task] as const));
     return tasks;
   };
   let pipelines: Promise<readonly Pipeline[]> | null = null;

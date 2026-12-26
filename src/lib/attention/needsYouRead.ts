@@ -26,7 +26,7 @@ export interface NeedsYouReadSources {
 const productionSources: NeedsYouReadSources = {
   seat: async project => orchestratorSeatFor(project).active?.conversationId ?? null,
   board: async signal => (await import("@/app/api/files/operatorProjection")).operatorBoardRepresentation(signal),
-  tasks: async signal => { const store = await import("@/lib/tasks/store"); signal.throwIfAborted(); return store.loadTasksForList(); },
+  tasks: async signal => { const store = await import("@/lib/tasks/store"); signal.throwIfAborted(); return store.loadOrdinaryTasksForList(); },
   pipelines: async signal => { const store = await import("@/lib/pipelines/store"); signal.throwIfAborted(); return store.loadPipelinesForList(); },
   dismissals: async signal => { const store = await import("./dismissals"); signal.throwIfAborted(); return store.readAttentionDismissals().records; },
   reports: async signal => { const store = await import("@/lib/bridge/store"); signal.throwIfAborted(); return store.readBridgeReportLog(); },

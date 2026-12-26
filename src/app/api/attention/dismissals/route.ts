@@ -8,7 +8,7 @@ import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { directOperatorActivityAuthority } from "@/lib/agent/operatorAuthority";
 import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { findSeatRound } from "@/lib/prototypeReview/seatRounds";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 
 import { attentionFailure } from "../failure";
 
@@ -40,7 +40,7 @@ async function workspacePOST(request: NextRequest): Promise<NextResponse> {
     const surface = fields.surface === "phone" ? "phone" : "desktop";
     const assertCurrent = target.kind === "prototype" ? () => {
       if (!directOperatorActivityAuthority(request).ok) throw new DismissalError("DISMISS_NOT_PERMITTED", "operator session is no longer current", 403);
-      const project = target.taskId === null ? findSeatRound(target.reviewId)?.project : loadTasksByIds(new Set([target.taskId]))[0]?.project;
+      const project = target.taskId === null ? findSeatRound(target.reviewId)?.project : loadOrdinaryTasksByIds(new Set([target.taskId]))[0]?.project;
       if (!project) throw new DismissalError("REVIEW_NOT_FOUND", "prototype review not found", 404);
       try { assertWorkspaceProject(request, project); }
       catch { throw new DismissalError("DISMISS_NOT_PERMITTED", "workspace access denied", 403); }

@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 /**
  * Lane rows: the owner's pipelines of a linked task, as one small bounded row
  * each, riding in the agents part of `boards/sync` (docs/design/synced-task-card.md §3).
@@ -81,7 +82,7 @@ function encodeLane(pipeline: Pipeline, project: string, taskIds: string[]): Lan
 export function laneRowsFor(
   pipelines: () => readonly Pipeline[], tasks: readonly BoardTask[], projects: ReadonlySet<string>, owns: (task: BoardTask) => boolean,
 ): LaneRow[] {
-  const eligible = tasks.filter((task) => projects.has(task.project) && PROJECT.test(task.project) && TASK_ID.test(task.id) && owns(task));
+  const eligible = tasks.filter((task) => !isLegatusProject(task.project) && projects.has(task.project) && PROJECT.test(task.project) && TASK_ID.test(task.id) && owns(task));
   if (!eligible.length) return [];
   const byId = new Map(eligible.map((task) => [task.id, task] as const));
   const candidates: LaneRow[] = [];

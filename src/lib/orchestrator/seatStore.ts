@@ -80,9 +80,8 @@ import {
  *
  * Reads go through the shared read-only connection and select only the key
  * prefixes a question needs, in one snapshot (`readStateCollectionSelection`).
- * A read keeps what it selected per revision, and reads the revision again only
- * when the database or its WAL changed, so an unchanged record costs two stats
- * and no query. Texts are content-addressed and cached by digest.
+ * A read verifies the collection revision before reusing selected rows.
+ * Texts are content-addressed and cached by digest.
  * Nothing on the read path imports the legacy file: the Viewer's activation
  * does (`LEGACY_COLLECTIONS`), and so does the first write of an install with
  * no release target. Until then a read parses the legacy file as before.
@@ -413,40 +412,18 @@ function absorb(snapshot: StoreSnapshot, parts: readonly SeatPart[], selection: 
   if (parts.length > 0) snapshot.view = null;
 }
 
-/* The collection revision, read again only when the database or its WAL
-   changed since the last read: an unchanged database costs two stats and no
-   query, as the state collections' own revision reads do. A writer asks
-   fresh. */
-const revisionProbes = new Map<string, { signature: string; revision: number | null }>();
-
-function databaseSignature(database: string): { identity: string; signature: string } | null {
-  const db = fs.statSync(database, { bigint: true, throwIfNoEntry: false });
-  if (!db) return null;
-  const wal = fs.statSync(`${database}-wal`, { bigint: true, throwIfNoEntry: false });
-  const identity = `${db.dev}:${db.ino}`;
-  return { identity, signature: `${identity}:${db.mtimeNs}:${db.size}:${wal ? `${wal.mtimeNs}:${wal.size}` : "-"}` };
-}
-
-/** The database's identity and the collection's revision (null before the
-    import), or null when there is no database at all. */
-function probeDatabase(database: string, fresh: boolean): { identity: string; revision: number | null } | null {
-  const before = databaseSignature(database);
-  if (!before) return null;
-  const held = revisionProbes.get(database);
-  if (!fresh && held?.signature === before.signature) return { identity: before.identity, revision: held.revision };
-  const revision = readStateCollectionRevision(database, ORCHESTRATOR_SEAT_COLLECTION);
-  if (databaseSignature(database)?.signature === before.signature) {
-    revisionProbes.delete(database);
-    revisionProbes.set(database, { signature: before.signature, revision });
-    while (revisionProbes.size > SNAPSHOT_CACHE_ENTRIES) revisionProbes.delete(revisionProbes.keys().next().value!);
-  }
-  return { identity: before.identity, revision };
+/** WAL reuse can hide a rotation behind an unchanged size and mtime.
+ * Check the committed revision even on a hit in the seat snapshot cache. */
+function probeDatabase(database: string): { identity: string; revision: number | null } | null {
+  const identity = databaseIdentity(database);
+  if (!identity) return null;
+  return { identity, revision: readStateCollectionRevision(database, ORCHESTRATOR_SEAT_COLLECTION) };
 }
 
 /** The selected parts at the current revision, or null while the collection
     does not exist (the legacy file is still the record). */
-function storeSnapshot(database: string, parts: readonly SeatPart[], textKeys: boolean, fresh = false): StoreSnapshot | null {
-  const probed = probeDatabase(database, fresh);
+function storeSnapshot(database: string, parts: readonly SeatPart[], textKeys: boolean): StoreSnapshot | null {
+  const probed = probeDatabase(database);
   if (probed === null) return null;
   const { identity, revision } = probed;
   const cache = caches();
@@ -708,7 +685,7 @@ export function orchestratorSeatStoreSignature(): string | null {
   const filePath = orchestratorSeatsLegacyPath();
   const database = storeDatabase(filePath);
   try {
-    const probed = probeDatabase(database, false);
+    const probed = probeDatabase(database);
     if (probed?.revision != null) return `sqlite:${database}:${probed.identity}:${probed.revision}`;
   } catch {
     return null;
@@ -803,7 +780,7 @@ interface WritableState {
 
 function writableState(database: string, resolve: ProjectResolver): WritableState {
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const snapshot = storeSnapshot(database, ALL_SEAT_PARTS, true, true);
+    const snapshot = storeSnapshot(database, ALL_SEAT_PARTS, true);
     if (!snapshot) throw new FileTransactionBusyError("orchestrator seat state is not imported");
     if (loadTexts(snapshot) === "stale") {
       caches().snapshots.delete(database);
@@ -1219,7 +1196,6 @@ export function resetOrchestratorSeatStoreForTests(): void {
   cache.texts.clear();
   cache.textBytes = 0;
   cache.digests.clear();
-  revisionProbes.clear();
 }
 
 /** Test seam: the open write collection, for fixtures that seed or damage

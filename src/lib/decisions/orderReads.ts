@@ -3,16 +3,16 @@ import fs from "node:fs";
 import { statePath } from "@/lib/configDir";
 import { projectAliasKeys } from "@/lib/projects/aliases";
 import { sharedStateReadonlyDatabase } from "@/lib/state/sqliteStateStore";
-import { loadTasksByIds } from "@/lib/tasks/store";
+import { loadOrdinaryTasksByIds } from "@/lib/tasks/store";
 import { clipped, ordersInForce, ordersReadable, strikeOrders, type OperatorOrder } from "./orders";
 import type { OrderView } from "./orderTypes";
 
 /* The orders of the running installation (orders.ts holds the rules). */
 
-const openTasks = (ids: ReadonlySet<string>) => new Set(loadTasksByIds(ids, statePath("tasks.json")).filter(task => task.status !== "done").map(task => task.id));
+const openTasks = (ids: ReadonlySet<string>) => new Set(loadOrdinaryTasksByIds(ids, statePath("tasks.json")).filter(task => task.status !== "done").map(task => task.id));
 
 export function orderTask(id: string): { project: string; done: boolean } | null {
-  const task = loadTasksByIds(new Set([id]), statePath("tasks.json"))[0];
+  const task = loadOrdinaryTasksByIds(new Set([id]), statePath("tasks.json"))[0];
   return task ? { project: task.project, done: task.status === "done" } : null;
 }
 
@@ -44,7 +44,7 @@ export function seatOrders(project: string): OrderView[] | null {
 export function panelOrders(project: string): { items: OrderView[] | null } {
   try {
     const orders = readOrdersInForce(project);
-    const tasks = new Map(loadTasksByIds(new Set(orders.flatMap(order => order.taskId ? [order.taskId] : [])), statePath("tasks.json"))
+    const tasks = new Map(loadOrdinaryTasksByIds(new Set(orders.flatMap(order => order.taskId ? [order.taskId] : [])), statePath("tasks.json"))
       .map(task => [task.id, clipped(task.text.split("\n", 1)[0]!, 80)]));
     return { items: orders.map(order => orderView(order, order.taskId ? tasks.get(order.taskId) : undefined)) };
   } catch {

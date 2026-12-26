@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import type { Database, SQLQueryBindings } from "bun:sqlite";
 import { setImmediate as yieldLoop } from "node:timers/promises";
 import { agentRegistry } from "@/lib/agent/registry";
@@ -506,7 +507,7 @@ export function readTaskLimitSpend(db: Database | null, ids: readonly string[], 
   if (!db || !ids.length || db.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('task_limit_spend','limit_spend_meta')").get()!.n !== 2) return body;
   const metaColumns=new Set(db.query<{name:string},[]>("PRAGMA table_info(limit_spend_meta)").all().map(row=>row.name));
   if(!metaColumns.has("aggregate_schema")||!db.query("SELECT 1 FROM limit_spend_meta WHERE singleton=1 AND schema=1 AND aggregate_schema>=2").get()) return body;
-  const unique = [...new Set(ids)].slice(0,400), known = deps.tasks(new Set(unique));
+  const unique = [...new Set(ids)].slice(0,400), known = deps.tasks(new Set(unique)).filter(task => !isLegatusProject(task.project));
   const observations = deps.observations(), labels = viewer.canChoose ? deps.labels() : new Map<string,string>();
   for (const task of known) body.tasks[task.id] = { providers: [] };
   const rows = db.query<SpendRow,SQLQueryBindings[]>(`SELECT * FROM task_limit_spend WHERE task IN (${unique.map(()=>"?").join(",")})`).all(...unique);

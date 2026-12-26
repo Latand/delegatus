@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { notifyLegatus } from "@/lib/monitor/seatAgenda";
 import { matchesShortId } from "@/lib/shortIds";
 import crypto from "node:crypto";
@@ -118,6 +119,7 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
   const id = prototypePublicationId(publicationKey);
   const replay = () => {
     const existing = [...loadTasksForList().flatMap(t => t.prototypeReviews ?? []), ...loadSeatRounds()].find(r => r.publicationKey === publicationKey);
+    if (existing?.taskId && isLegatusProject(existing.project)) throw new PrototypeError("task not found",404);
     if (existing && seatProject && canonicalProject(existing.project) !== canonicalProject(seatProject)) throw new PrototypeError("publication key already belongs to another project",409);
     if (existing && (existing.inputDigest !== inputDigest || existing.taskId !== taskId)) throw new PrototypeError("publication key already belongs to another payload",409);
     return existing ? structuredClone(existing) : undefined;
@@ -176,7 +178,7 @@ async function publishRound(input: PublishPrototypeInput, taskId: string | null,
       if (taskId === null) removed.push(...await withPrototypeState(() => { beforeWrite?.(); return insertSeatRound(round); }));
       else await withPrototypeState(() => mutateTasks(tasks => {
         beforeWrite?.();
-        const task = tasks.find(t => t.id === taskId);
+        const task = tasks.find(t => t.id === taskId && !isLegatusProject(t.project));
         if (!task) throw new PrototypeError("task not found",404);
         round.project = task.project;
         /* The task's history budget. The new round supersedes every undecided

@@ -34,6 +34,8 @@ export interface MessageOrigin {
   linkedSeat?: LinkedSeatOrigin;
   /** Server-stamped surface of the operator's confirmed instruction. */
   channel?: MessageChannel;
+  /** The service-task grant carried by a seat-tick reminder through the delivery queue. */
+  legatusTaskAuthority?: string;
   /** A signed-in person other than the installation owner wrote it, or an
       agent working for one. */
   teammate?: true;
@@ -44,6 +46,7 @@ export function sameMessageOrigin(left: MessageOrigin | undefined, right: Messag
   const a = left?.linkedSeat, b = right?.linkedSeat;
   return left?.kind === right?.kind && left?.role === right?.role
     && left?.project === right?.project && left?.conversationId === right?.conversationId && left?.channel === right?.channel
+    && left?.legatusTaskAuthority === right?.legatusTaskAuthority
     && left?.urgent === right?.urgent
     && a?.project === b?.project && a?.installationLabel === b?.installationLabel && a?.decisionScope === b?.decisionScope
     && a?.source?.installationId === b?.source?.installationId && a?.source?.seatEpoch === b?.source?.seatEpoch
@@ -206,7 +209,11 @@ export function parseMessageOrigin(value: unknown): MessageOrigin | null {
   const conversationId = body.kind === "agent" ? messageOriginConversationId(body.conversationId) : undefined;
   const channel = body.kind === "operator" ? messageChannel(body.channel) : undefined;
   const linkedSeat = role === "orchestrator" ? parseLinkedSeatOrigin(body.linkedSeat) : undefined;
+  // Keep the marker on malformed journal input so dispatch can refuse it.
+  const taskAuthority = role === "seat-tick" && Object.hasOwn(body, "legatusTaskAuthority")
+    ? typeof body.legatusTaskAuthority === "string" && /^[A-Za-z0-9_-]{43}$/.test(body.legatusTaskAuthority) ? body.legatusTaskAuthority : ""
+    : undefined;
   const localConversationId = conversationId && !linkedSeat ? conversationId : undefined;
   return { kind: body.kind, ...(localConversationId && body.urgent === true ? { urgent: true } : {}), ...(role ? { role } : {}), ...(project ? { project } : {}),
-    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? { teammate: true as const } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
+    ...(localConversationId ? { conversationId: localConversationId } : {}), ...(channel ? { channel } : {}), ...(body.teammate === true ? { teammate: true as const } : {}), ...(taskAuthority !== undefined ? { legatusTaskAuthority: taskAuthority } : {}), ...(linkedSeat ? { linkedSeat } : {}) };
 }

@@ -2199,6 +2199,14 @@ test("another project's events are not this project's", async () => {
   expect(input.events).toEqual([]);
 });
 
+test("private tasks cannot schedule an unseated installation", () => {
+  const project = "legatus:standalone";
+  const input = sources({ tasks: [{ id: "private", project, status: "inbox", placement: "unplaced",
+    assignments: [], text: "Private", createdAt: "", updatedAt: "" }] });
+  expect(seatTickProjects({ ...input, activeSeats: () => [], pipelines: () => [] })).toEqual([]);
+  expect(seatTickProjects({ ...input, activeSeats: () => [project], pipelines: () => [] })).toEqual([project]);
+});
+
 test("the projects worth checking are the seated ones plus anything with work and nobody on it", async () => {
   const projects = seatTickProjects(sources({
     pipelines: [lane({ project: "abandoned" })],

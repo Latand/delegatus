@@ -1,3 +1,4 @@
+import { isLegatusProject, isSystemRunTask } from "@/lib/projects/serviceProject";
 import { createHash } from "node:crypto";
 import type { SQLQueryBindings } from "bun:sqlite";
 import { databaseFileIdentity, databaseSwapInProgress } from "@/lib/state/currentDatabase";
@@ -87,7 +88,8 @@ export async function indexedTaskPage<Row>(
   const statuses = (scope.statuses?.length ? scope.statuses : STATUSES).filter(status => !scope.openOnly || status !== "done");
   const matchesText = (task: ReferenceTask) => matchesReference ? matchesReference(task)
     : !scope.query || task.text.toLowerCase().includes(scope.query);
-  const matchesTask = (task: BoardTask) => (!scope.project || canonicalProject(task.project) === scope.project)
+  const matchesTask = (task: BoardTask) => !(isLegatusProject(task.project) && isSystemRunTask(task))
+    && (scope.project ? canonicalProject(task.project) === scope.project : !isLegatusProject(task.project))
     && statuses.includes(task.status) && (!scope.placement || task.placement === scope.placement)
     && (!scope.priorities?.length || scope.priorities.includes(taskPriority(task)))
     && task.updatedAt >= scope.updatedSince && matchesText(task);
@@ -111,7 +113,7 @@ export async function indexedTaskPage<Row>(
       const { key, state } = partition;
       const db = sharedStateReadonlyDatabase(source.filename);
       const seek = (phase: "head" | "tied" | "older", bindings: SQLQueryBindings[], cap: number) =>
-        db.query<Candidate, SQLQueryBindings[]>(taskListSeekSql(!!key, phase)).all(...(key ? [key, state] : [state]), ...bindings, cap);
+        db.query<Candidate, SQLQueryBindings[]>(taskListSeekSql(!!key, phase, isLegatusProject(key))).all(...(key ? [key, state] : [state]), ...bindings, cap);
       // Separate seeks keep the id constraint indexed when thousands of rows
       // share the same timestamp as the cursor.
       const cap = batchSize + 1;

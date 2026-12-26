@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -134,7 +135,7 @@ const replies = {
   },
 } as const;
 
-const seats = () => authorizedManagerSeats(productionManagerAuthoritySources()).filter(seat => seat.project !== null);
+const seats = () => authorizedManagerSeats(productionManagerAuthoritySources()).filter(seat => seat.project !== null && !isLegatusProject(seat.project));
 const pendingDirectory = () => statePath("external-relay/dm-task-pending");
 const receiptPath = (identity: string) => statePath(`external-relay/dm-tasks/${identity}.json`);
 const pendingSchema = z.strictObject({ identity: hashSchema, relayId: z.string().min(1).max(128), receipt: receiptSchema });
@@ -370,7 +371,7 @@ export async function answerDmTask(
     let project = prior?.phase !== "choice" ? prior?.project : choiceProject;
     if (!project) {
       const directory = namedProjectDirectory({ includeActiveSeats: false, authorizedSeats: seats });
-      const allowed = [...directory.active].filter(project => scope.project === null || scope.project === project);
+      const allowed = [...directory.active].filter(project => !isLegatusProject(project) && (scope.project === null || scope.project === project));
       if (!allowed.length) return answer(copy.noSeat);
       const lower = text.toLowerCase();
       const matched = new Set([...directory.names].flatMap(([name, projects]) => projectWord(lower, name) ? [...projects] : []));
@@ -433,7 +434,7 @@ export async function answerDmTask(
       if (choice && !alreadyCreated && !canUseChoice()) return { state: undefined, result: "expired" };
       const existing = readMutationTask(state.tasks, taskId);
       if (existing) return { state: undefined, result: existing.project !== selected ? "missing" : choice ? "replayed" : "created" };
-      if (alreadyCreated || state.recentCreates.some(receipt => receipt.clientRequestId === key))
+      if (alreadyCreated || state.recentCreates.some(receipt => receipt.scope === undefined && receipt.clientRequestId === key))
         return { state: undefined, result: "missing" };
       if (!seats().some(seat => seat.project === selected)) return { state: undefined, result: "noSeat" };
       const dueTimeZone = operatorTimeZone() ?? undefined;

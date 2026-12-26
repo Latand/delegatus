@@ -1,3 +1,4 @@
+import { isLegatusProject } from "@/lib/projects/serviceProject";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -67,7 +68,7 @@ export function attachmentUploadedBy(att: Pick<TaskAttachment, "sha256" | "ext">
     uploaded it. The ref must be a validated one. */
 export function attachmentWithinReach(att: Pick<TaskAttachment, "sha256" | "ext">, reach: ImageReach, tasks: readonly BoardTask[]): boolean {
   return attachmentUploadedBy(att, reach.uploader) || tasks.some((task) =>
-    task.attachments?.some((held) => held.sha256 === att.sha256 && held.ext === att.ext) && reach.allows(task.project));
+    !isLegatusProject(task.project) && task.attachments?.some((held) => held.sha256 === att.sha256 && held.ext === att.ext) && reach.allows(task.project));
 }
 
 export type StoreAttachmentResult =
