@@ -45,6 +45,7 @@ const nextConfig: NextConfig = {
       ".next/server/account-migration-controller-worker.js",
       ".next/server/account-removal-worker.js",
       ".next/server/provision-toolchain-worker.js",
+      ".next/server/worker-reservation.js",
       ".next/server/state-backup-worker.js",
       ".next/server/role-memory-delivery-index-worker.js",
       ".next/server/worktree-sweep-worker.js",
