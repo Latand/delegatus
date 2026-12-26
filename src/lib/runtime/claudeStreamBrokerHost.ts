@@ -74,7 +74,7 @@ import { assertViewerMcpTools } from "./viewerMcpLaunch";
 import { pendingPermissionFrom, pendingQuestionFrom, pendingToolUseFrom, type PendingPermissionRequest, type PendingQuestionRequest } from "./permissionRequests";
 import { NATIVE_MULTI_AGENT_DENY_FLAG } from "./hostActivityFlags";
 import { MAX_STRUCTURED_IMAGE_ENCODED_BYTES, runtimeImageStore } from "./runtimeImageStore";
-import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
+import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramGrantCheck, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   STRUCTURED_IMAGE_CAPABILITY,
   structuredContent,
@@ -535,7 +535,7 @@ export interface ClaudeStreamBrokerHostOptions {
   cleanMemory?: boolean;
   appendSystemPrompt?: string;
   mcpServers?: string[];
-  validateTelegramGrant?: () => void;
+  validateTelegramGrant?: TelegramGrantCheck;
   mcpStatePath?: string;
   readOnly?: boolean;
   /** Confine tools and network to Claude's engine-owned restricted boundary. */
@@ -966,12 +966,15 @@ export function readClaudeTranscriptUsers(filename: string): ClaudeTranscriptUse
 
 /** A reconciliation page shares one stable scan. A replacement or append
  * during the scan cannot establish a unique canonical turn. */
-export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[]> {
+export async function scanClaudeTranscriptUsers(filename: string): Promise<ClaudeTranscriptUser[] | null> {
   const before = await fs.promises.stat(filename).catch(error => {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
     throw error;
   });
-  if (!before?.size) return [];
+  // Only an initially absent path is a candidate for an independent open
+  // check. An empty file is readable, disappearance mid-scan is retryable.
+  if (!before) return null;
+  if (!before.size) return [];
   const scan = transcriptUserScan();
   let remainder = "";
   for await (const chunk of fs.createReadStream(filename, { encoding: "utf8", end: before.size - 1 })) {
@@ -1386,6 +1389,8 @@ export class ClaudeStreamBrokerHost implements EngineHost {
   private resolveReaped!: () => void;
   private readonly launchFlags: readonly string[];
 
+  telegramConnector = false;
+
   private constructor(
     child: ChildProcessWithoutNullStreams,
     identity: ClaudeSessionIdentity,
@@ -1681,6 +1686,7 @@ export class ClaudeStreamBrokerHost implements EngineHost {
     const host = new ClaudeStreamBrokerHost(child, { sessionId }, auth, {
       ...options, releaseCleanup: () => { relay?.close(); options.releaseCleanup?.(); },
     });
+    host.telegramConnector = telegram.mcpServers?.includes("telegram") === true;
     try {
       // The CLI can report background work while discovery is pending. Read the
       // earlier generations' ledger and the stored deliveries first, so the

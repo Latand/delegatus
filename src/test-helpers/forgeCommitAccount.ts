@@ -11,3 +11,8 @@ export function seedForgeCommitAccount(directory = stateDir(), at = Date.parse("
     schemaVersion: 1, host: "github.com", ...fixtureForgeAccount, resolvedAt: at, checkedAt: at,
   });
 }
+
+/** GitHub's own answer that nobody is signed in, as the resolver stores it. */
+export function seedForgeSignedOut(directory = stateDir()): void {
+  writeJsonDurably(path.join(directory, "forge-commit-account.json"), null);
+}

@@ -9,7 +9,8 @@ import { hostExitProcess, observeHostExit, recordHostStop, withHostStopOrigin, t
 import { nativeProcessId, signalDomain, signalAgentDomain, signalBoundaryOff, spawnManagedEngine } from "./agentSignalSandbox";
 import { engineMemoryOff } from "@/lib/memory/source";
 import { CodexSocketTransport, type CodexTransport, type CodexSocketOwner } from "./codexSocketTransport";
-import { codexOperatorQuestionPolicy } from "@/lib/agent/operatorQuestionPolicy";
+import type { LaunchedWorker } from "@/lib/agent/launchedWorker";
+import { codexNativeToolPolicy } from "@/lib/agent/operatorQuestionPolicy";
 import { memoryField, memoryKillText } from "./agentMemoryState";
 import type { AgentMemoryCell } from "./agentMemory";
 import { normalizeNativeQueueObservation } from "./nativeQueueContent";
@@ -68,7 +69,7 @@ import { LIVE_CONTEXT_PLACEMENT_UNAVAILABLE } from "./injectionReasons";
 import { NATIVE_INJECT_CAPABILITY, NATIVE_QUEUE_CAPABILITY, NATIVE_TURN_PROFILE_CAPABILITY } from "./codexCapabilityFlags";
 import { withAgentConfigSandbox } from "./agentConfigSandbox";
 import { assertViewerMcpTools } from "./viewerMcpLaunch";
-import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramLaunchGrant } from "./telegramConnectorEnv";
+import { resolveTelegramLaunchGrant, TELEGRAM_UNAVAILABLE_THIS_RUN_NOTICE, type TelegramGrantCheck, type TelegramLaunchGrant } from "./telegramConnectorEnv";
 import {
   normalizeVoiceDeliveries,
   streamingVoiceDelivery,
@@ -251,8 +252,11 @@ export interface CodexAppServerHostOptions {
   model?: string;
   effort?: string;
   allowSubagents?: boolean;
-  /** Seats ask operator decisions through Delegatus forms. Workers keep native tools. */
+  /** Seats ask operator decisions through Delegatus forms. Workers keep the question tools. */
   operatorDecisionForms?: boolean;
+  /** Set when an agent or a pipeline launched this conversation: its native
+      message to the user would reach nobody, so the call is refused. */
+  launchedWorker?: LaunchedWorker | null;
   /** No automatic memory: no shared-memory hook and Codex's memories feature off. */
   cleanMemory?: boolean;
   omitSkillsInstructions?: boolean;
@@ -266,7 +270,7 @@ export interface CodexAppServerHostOptions {
   /** Enforce returned cwd identity for the cleaner's disposable workspace. */
   cleanerDiskWorkspace?: boolean;
   mcpServers?: string[];
-  validateTelegramGrant?: () => void;
+  validateTelegramGrant?: TelegramGrantCheck;
   /** Codex plugins granted to this session (issue #687). Empty or absent
       denies the plugin subsystem, which is the default for every session. */
   plugins?: readonly string[];
@@ -1472,6 +1476,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
   private activeFlags: string[] = [];
   /** The launch kept the Video Understanding app (codexVideoAppArgs). */
   private videoAppLaunched = false;
+  telegramConnector = false;
   /** Whether `codex_apps` lists `video_understanding.video_view`; read once, on the first video. */
   private videoToolPresence: Promise<boolean> | null = null;
   /** Image capability learned from `model/list`. An RPC fault leaves the
@@ -1631,14 +1636,14 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     catch (error) { options.releaseCleanup?.(); throw error; }
     let features: ReturnType<typeof readCodexFeatures>;
     let cleanupArgs: string[];
-    let questionPolicy: ReturnType<typeof codexOperatorQuestionPolicy> | undefined;
+    let toolPolicy: ReturnType<typeof codexNativeToolPolicy>;
     try {
       options.assertCurrent?.();
       features = options.socketOwner || options.allowSubagents === true ? [] : readCodexFeatures(binary, options.env ?? process.env);
       cleanupArgs = options.socketOwner ? [] : codexProcessCleanupArgs(options.codexHome);
-      if (!options.socketOwner && options.operatorDecisionForms) {
-        questionPolicy = codexOperatorQuestionPolicy(options.codexHome);
-        cleanupArgs.push(...questionPolicy.args);
+      if (!options.socketOwner) {
+        toolPolicy = codexNativeToolPolicy(options, options.codexHome);
+        cleanupArgs.push(...toolPolicy?.args ?? []);
       }
     }
     catch (error) { options.releaseCleanup?.(); throw error; }
@@ -1662,7 +1667,7 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       ...featureArgs.config,
       ...(videoApp ? codexVideoAppArgs() : []),
       ...cleanupArgs,
-      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
+      ...(memoryHook ? codexMemoryHookArgs(memoryHook, (toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome)).hooks.state) : []),
       ...(options.fileAuthCredentials ? ["-c", "cli_auth_credentials_store=file"] : []),
       ...(options.permissionProfile && options.permissionProfileConfig
         ? [
@@ -1723,6 +1728,9 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
     }
     const provisional = new CodexAppServerHost(child, { threadId: threadId ?? "pending", path: null }, options);
     provisional.videoAppLaunched = videoApp;
+    // A reconnected process keeps the environment it was started with, which
+    // the durable grant bounds and this run's check cannot change.
+    provisional.telegramConnector = (options.socketOwner ? options.mcpServers : telegram.mcpServers)?.includes("telegram") === true;
     provisional.gateCheckRoot = child instanceof CodexSocketTransport
       ? socketGateCheckRoot({ endpoint: child.endpoint, process: { pid: child.pid,
         startIdentity: child.startIdentity, bootEpoch: child.bootEpoch } }, options.socketOwner ? undefined : gateCheckLaunchBinding)
@@ -1794,8 +1802,8 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
       // A reconnected listener keeps its verified launch root across Viewer restarts.
       config.shell_environment_policy = agentCodexPublicationPolicy(configRead.config?.shell_environment_policy,
         options.env ?? process.env, provisional.gateCheckRoot, childEnv);
-      const cleanup = questionPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
-      if (questionPolicy) config.tools = questionPolicy.tools;
+      const cleanup = toolPolicy?.config ?? codexProcessCleanupConfig(options.codexHome);
+      if (toolPolicy?.tools) config.tools = toolPolicy.tools;
       Object.assign(config.features as Record<string, unknown>, cleanup.features);
       if (options.ownerRelayHandoffOnly) Object.assign(config.features as Record<string, unknown>, OWNER_HANDOFF_DISABLED_FEATURES);
       if (provisional.videoAppLaunched) {
@@ -2094,6 +2102,13 @@ export class CodexAppServerHost implements EngineHost, TierCapableHost {
         }, this.requestTimeoutMs, true);
         const turnId = turnIdFromResult(result, expectedTurnId === null ? "turn/start" : "turn/steer");
         if (expectedTurnId !== null && turnId !== expectedTurnId) throw new Error("native steer returned a different turn identity");
+        /* As in `send`: the next input must see this turn before Codex
+           announces it, or it would count as opening a turn of its own. */
+        if (expectedTurnId === null && !this.turnBoundaries.some(event => event.kind === "turn-ended" && event.turnId === turnId)) {
+          this.activeTurnId = turnId;
+          this.selectModel(this.currentImageModel());
+          this.notifyStateListeners();
+        }
         return { turnId };
       },
     };

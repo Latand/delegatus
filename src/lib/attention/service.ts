@@ -181,6 +181,7 @@ export function attentionNotices(file: AttentionFileV1, now: Date): AttentionNot
     .sort((left, right) => byAge(right, left))
     .map((request) => ({
       id: request.id,
+      project: request.frameAtCreation.project,
       reason: request.reason,
       target: request.target,
       contextLabel: request.contextLabel ?? null,

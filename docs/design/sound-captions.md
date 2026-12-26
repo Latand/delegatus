@@ -70,9 +70,11 @@ lane's landing (`:135`, `:171`).
 once `startEvent` has returned a non-null handle. Firing at request time would
 caption sounds that never play.
 
-One caption is the message itself: an agent's request for the operator's
-attention (`evenSilent`, `visibleMs` in `captions.ts`). It shows with sounds
-off, at volume 0, during a call and under an autoplay lock, and it stays 8 s.
+An agent's request for attention is a message in its own right (`evenSilent`,
+`visibleMs` in `captions.ts`). Each visible desktop tab shows it once on receipt
+for 8 s, including during speech and when another tab owns sound. Its sound
+can join a batch. The batch caption excludes messages already shown, so each
+request keeps its own reason and click target.
 
 ## 2. Carrying the subject to the play
 
@@ -130,7 +132,7 @@ data has to travel with each request through the lane.
 5. **`app.ts`**: wire `onPlayed` into the store's `pushSoundCaption` when the
    player is created (`:132–138`). In `watchPrefs` (`:72`), next to
    `player?.clearQueue()`, call `clearSoundCaptions()` when `cuesEnabled`
-   turns false, so a mute clears what is on screen too.
+   turns false. Muting clears ordinary captions and leaves agent requests visible.
 6. **Call sites fill `caption`**, from the data in the table in §1:
    - `planPipelineCues`: S3 `{ what: "step", subject: cleanTitle(pipeline.task, 90), stage, target: lane }`. S4 `merged` (with `pr`) or `lane-done`. S7 `merge-blocked`. The lane target is `{ kind: "lane", pipelineId: pipeline.id, project: pipeline.project }`.
    - `needsYouRequest`: `what` comes from the reason kind, or from `lane-decision`, `prototype` or `update`. The subject is `file.title`, `row.task`, `notice.title`, or null for an update. The target is `{ kind: "needs-you", entryId: entry.id, then }`, where `then` is the conversation `{ path: file.path, conversationId }` or the lane.
@@ -229,7 +231,8 @@ root next to `<AttentionHost>` (`Viewer.tsx:1974`), following the precedent of
 - `hidden` (the floating needs-you panel hangs in the same spot and lists the
   same things): render nothing. The store keeps counting down.
 - `suppressPath`: skip a caption whose target conversation is the one the
-  question toast already shows, so the same fact is not shown twice.
+  question toast already shows. An attention request has a separate reason
+  and remains actionable even for that same conversation.
 - Column: `pointer-events: none`, flex column, `align-items: flex-end`, gap 8 px.
   **The newest goes at the bottom**, so an arriving toast never moves the one
   under the pointer, and the oldest at the top leaves first.
@@ -243,9 +246,10 @@ root next to `<AttentionHost>` (`Viewer.tsx:1974`), following the precedent of
     `setFocusRequest({ path: laneFocusPath(pipelineId), … })`. Extract this from
     the tail of `openAttentionEntry` (`Viewer.tsx:1471–1475`) into one
     `focusLane(pipelineId, project)` and call it from both places.
-  - `conversation`: find the file in `allFiles` by `path` or `conversationId`,
-    then call `openFile(file)` (`Viewer.tsx:839`), the same thing the question
-    toast's click does. If no file is found yet, do nothing.
+  - `conversation` passes the path or conversation id to the Viewer's link
+    resolver. A click before loading waits for the catalog. A missing row
+    triggers a pinned lookup. Navigation cancels the pending click, and a
+    failed lookup offers Retry.
   - After opening, remove that caption.
 
 ## 5. The toast: the voice popup's look

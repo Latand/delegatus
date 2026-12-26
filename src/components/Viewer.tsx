@@ -279,6 +279,8 @@ export function Viewer() {
   return useMounted() ? <ViewerApp /> : <BootShell />;
 }
 
+type ConversationIntent = ConversationHash & { fromNotice?: boolean };
+
 function ViewerApp() {
   const { t, locale } = useLocale();
   /* There is no operator credential to claim: same-origin IS the operator (see
@@ -303,7 +305,7 @@ function ViewerApp() {
      key, so a phone conversation opened from it stacks over it as one opened
      from the Overview does, and ‹ comes back to it. */
   const [legatusOpen, setLegatusOpen] = useState(false);
-  const [pendingHash, setPendingHash] = useState<ConversationHash | null>(() => {
+  const [pendingHash, setPendingHash] = useState<ConversationIntent | null>(() => {
     const initial = readHash();
     return initial.filePath || initial.conversationId ? initial : null;
   });
@@ -596,7 +598,7 @@ function ViewerApp() {
   /* A Back/Forward replay whose target never resolved (issue #866): the entry
      is stale — deleted, purged, or beyond this machine. Fails visibly, then the
      rest of the history stays usable. */
-  const [staleFocusNotice, setStaleFocusNotice] = useState(false);
+  const [staleFocusNotice, setStaleFocusNotice] = useState<false | ConversationIntent>(false);
   /* A pasted URL whose fragment the app cannot interpret (issue #884): name
      the failure instead of quietly showing the default view. */
   const [unknownFragmentNotice, setUnknownFragmentNotice] = useState(() => !recognizedFragment(location.hash, { phone: isMobile }));
@@ -746,11 +748,10 @@ function ViewerApp() {
       staleTimerRef.current = window.setTimeout(() => {
         staleTimerRef.current = null;
         const pending = pendingHashRef.current;
-        if (!pending) return;
-        if ((pending.conversationId ?? pending.filePath) !== (intent.conversationId ?? intent.filePath)) return;
+        if (pending !== intent) return;
         setPendingHash(null);
         dispatchCatalogPin({ kind: "release" });
-        setStaleFocusNotice(true);
+        setStaleFocusNotice(intent);
       }, STALE_FOCUS_REPLAY_MS);
     };
     window.addEventListener("popstate", onPop);
@@ -967,13 +968,16 @@ function ViewerApp() {
      expanded. The draft itself takes the prefill and the pending confirm; the
      dashboard takes the Board; the phone's seat card opens its own sheet. */
   useEffect(() => onOrchestratorDraftRequest((request) => {
+    /* A mounted phone card handles the tour's Create request itself.
+       Selecting the same project again would close its new sheet via home(). */
+    if (isMobile && request.create && request.project === phoneRef.current.project && topScreen(mobileNav.getState()).kind === "board") return;
     selectProject(request.project);
     if (isMobile) return;
     expandKanbanSeat(request.project);
     rememberDockOpen(request.project, true);
     setOrchestratorOpenProject(request.project);
     setOrchestratorOpen(true);
-  }), [isMobile, selectProject]);
+  }), [isMobile, mobileNav, selectProject]);
   /* A card's «Ask» button attached a task to this project's orchestrator
      composer: show that composer. The kanban seat expands itself; here the
      dock opens for a board that has no seat on it. The shell stays on the
@@ -1076,7 +1080,9 @@ function ViewerApp() {
      the node after the transient hash intent resolves. A conversation the
      plain catalog already carries is not pinned: the pin is a request scope of
      its own and brings the whole catalog down again. */
-  const openPinnedFile = useCallback((file: FileEntry, hydrated = false, pin: string | null = null) => {
+  const openPinnedFile = useCallback((file: FileEntry, resolution?: { pin: string | null; restore: boolean }) => {
+    const hydrated = !!resolution;
+    const pin = resolution?.pin ?? null;
     /* On the phone's Overview every landing (a replay, a search result, a
        pasted link, a catalog row) opens the conversation as a screen over it
        and keeps the Overview, so ‹ comes back to it (#2098). */
@@ -1097,15 +1103,13 @@ function ViewerApp() {
     setOpenNonce((value) => value + 1);
     focusNonceRef.current += 1;
     setFocusRequest({ path: file.path, nonce: focusNonceRef.current, catalog: true });
-    /* A hydrated open is the RESOLVER arriving (deep link, hashchange,
-       popstate replay): it re-types the entry the tab is standing on and never
-       pushes, so initial restoration adds no duplicate and a replay cannot
-       loop. A direct catalog click records the deliberate navigation. On the
+    /* A replay re-types the entry the tab is standing on. A catalog
+       or notice click records the deliberate navigation. On the
        phone the conversation's own screen is its entry, pushed over the place
        the operator is (#2105); one in another project goes over that
        project's board, and the entry the operator left stays under it. */
     if (phoneRef.current.mobile && key !== phoneRef.current.project) getMobileNav().home();
-    recordFocusNavigation(file, key, { restore: hydrated });
+    recordFocusNavigation(file, key, { restore: resolution?.restore });
   }, [openOverOverview]);
 
   const openCatalogFile = useCallback((file: FileEntry) => {
@@ -1155,8 +1159,12 @@ function ViewerApp() {
     if (hit) {
       /* The scope that answered keeps serving the row: moving the pin to the
          transcript path would be a second cold scope, with nothing cached
-         behind it, that drops the row until it answers. */
-      openPinnedFile(hit, true, wantsHashPin ? filesRequestPin(pendingHash, null, true) : null);
+         behind it, that drops the row until it answers. A notice click has
+         no history entry yet, even if the file arrived in a later poll. */
+      openPinnedFile(hit, {
+        pin: wantsHashPin ? filesRequestPin(pendingHash, null, true) : null,
+        restore: !pendingHash.fromNotice,
+      });
       setPendingHash(null);
     }
   }, [pendingHash, wantsHashPin, allFiles, conversationAliases, launchRoutes, openPinnedFile]);
@@ -1188,7 +1196,7 @@ function ViewerApp() {
     const timer = window.setTimeout(() => {
       setPendingHash(null);
       dispatchCatalogPin({ kind: "release" });
-      setStaleFocusNotice(true);
+      setStaleFocusNotice(pendingHash);
     }, STALE_FOCUS_REPLAY_MS);
     return () => window.clearTimeout(timer);
   }, [pendingHash, wantsHashPin, loaded, scopeCertified]);
@@ -1454,18 +1462,28 @@ function ViewerApp() {
      the way a search result does — never through a hash of its own, which
      would be a history entry the store did not write (a sheet closed by the
      same tap would stay under it). */
-  const openConversationIntent = useCallback((intent: ConversationHash) => {
+  const openConversationIntent = useCallback((intent: ConversationIntent) => {
     const known = linkResolveRef.current;
     const hit = resolveConversationTarget(known.allFiles, intent, known.conversationAliases, known.launchRoutes);
     if (hit) {
-      openLinkedFile(hit);
+      if (intent.fromNotice && !overviewPhoneRef.current) {
+        openFile(hit);
+        /* Replace the closing sheet in the same tap, before Back can
+           replay the conversation under it. */
+        if (phoneRef.current.mobile) mobileNav.push({ kind: "chat", id: hit.path });
+      } else openLinkedFile(hit);
       return;
     }
+    setPendingTaskLink(null);
+    setConversationTaskLink(null);
     setStaleFocusNotice(false);
     dispatchCatalogPin({ kind: "release" });
     setFocusRequest(null);
     setPendingHash(intent);
-  }, [openLinkedFile]);
+  }, [openFile, openLinkedFile, mobileNav]);
+  const openNoticeConversation = useCallback((target: Extract<CaptionTarget, { kind: "conversation" }>) => {
+    openConversationIntent({ filePath: target.path ?? null, conversationId: target.conversationId ?? null, project: null, fromNotice: true });
+  }, [openConversationIntent]);
   useEffect(() => {
     const onClick = (event: MouseEvent) => {
       if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
@@ -1808,8 +1826,8 @@ function ViewerApp() {
   /* A sound caption's click (docs/design/sound-captions.md §4): the entry it
      announced when it is still waiting, else the conversation or lane behind it. */
   const openCaptionTarget = useCallback(
-    (first: CaptionTarget): void => openCaptionTargetIn(first, { needsYou, files: allFiles, jumpToEntry, focusLane, selectProject, openFile }),
-    [needsYou, jumpToEntry, focusLane, selectProject, allFiles, openFile],
+    (first: CaptionTarget): void => openCaptionTargetIn(first, { needsYou, jumpToEntry, focusLane, selectProject, openConversation: openNoticeConversation }),
+    [needsYou, jumpToEntry, focusLane, selectProject, openNoticeConversation],
   );
   /* A caption that names only a conversation takes that conversation's title. */
   const captionConversationTitle = useCallback(
@@ -1853,17 +1871,17 @@ function ViewerApp() {
        moved them there, so ‹ comes straight back. */
     const openNotice = (notice: AttentionNotice) => {
       close();
+      cancelPendingIntent();
       const target = notice.target;
       if (target.kind === "conversation") {
-        const file = firstFileAtPath(allFiles, target.path);
-        if (file) {
-          if (project === OVERVIEW) openOverOverview(file);
-          else openFile(file);
-        }
+        openNoticeConversation(target);
       } else if (target.kind === "pipeline" || target.kind === "stage") {
         mobileNav.push({ kind: "pipeline", id: target.pipelineId });
       } else if (target.kind === "task") {
         mobileNav.push({ kind: "task", id: target.taskId });
+      } else {
+        const board = notice.project ?? ("project" in target ? target.project : null);
+        if (board) selectProject(board);
       }
     };
     if (name === "projects") {
@@ -1920,7 +1938,7 @@ function ViewerApp() {
       );
     }
     return null;
-  }, [isMobile, openFile, openOverOverview, mobileNav, files, allFiles, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount]);
+  }, [isMobile, cancelPendingIntent, openNoticeConversation, mobileNav, files, railCatalog, projectDisplayNames, pipelines, workflows, archivedProjects, crownedProjects, project, clock, needsYouByProject, loaded, catalogFailures, selectProject, createProject, projectRowActions, toggleCrown, projectCwds, noticeRows, needsOnly, needsOnlyAvailable, workspaceState, clearNotice, markNoticesSeen, railSystem, legatus.read?.project, waitingCount]);
 
   const mobileArrival = useMemo(() => isMobile && toastFile ? (
     <AttentionToast file={toastFile} mobile onOpen={() => {
@@ -2225,8 +2243,8 @@ function ViewerApp() {
       {/* #1876: the setup guide. Opens by itself on a first run and from the
           menus' "Setup guide" and "Agent mapping" rows. */}
       <OnboardingHost projects={guideProjects} currentProject={project === OVERVIEW ? null : project} onCreateProject={createProject} />
-      {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk". */}
-      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} />
+      {/* #2166 §3.8: the interface walk, once when the first seat turns live and from the menu's "Interface walk", which names what it lacks instead of opening the guide. */}
+      <OnboardingWalk project={project === OVERVIEW ? null : project} projectCwd={project === OVERVIEW ? undefined : projectCwds[project]} mobile={isMobile} projects={guideProjects} onSelectProject={selectProject} />
       {/* #2007: the Update surface, opened from the menus' "Update" row. */}
       <SelfUpdateHost />
       <LinkedSettingsHost />
@@ -2286,6 +2304,11 @@ function ViewerApp() {
         <div className="pointer-events-none fixed left-1/2 top-10 z-40 -translate-x-1/2" role="status" data-stale-focus-notice>
           <div className="pointer-events-auto flex items-center gap-2 rounded-full border border-warning/45 bg-warning-soft py-1.5 pl-3.5 pr-2 text-[12px] font-semibold text-warning shadow-1 backdrop-blur">
             {t("viewer.staleFocusEntry")}
+            {staleFocusNotice.fromNotice ? (
+              <button type="button" className="underline" data-stale-focus-retry onClick={() => openConversationIntent({ ...staleFocusNotice })}>
+                {t("list.retry")}
+              </button>
+            ) : null}
             <button
               type="button"
               onClick={() => setStaleFocusNotice(false)}

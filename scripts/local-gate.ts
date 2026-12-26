@@ -345,7 +345,7 @@ function descendants(root: number, cleanup: Cleanup): number[] | null {
   return found;
 }
 /** Each started step carries its own token and those of its enclosing checks. */
-const STEP_TOKEN = "LLV_GATE_STEP";
+export const STEP_TOKEN = "LLV_GATE_STEP";
 /** Stops the step this hook started: its process tree, every process that
     inherited its token, and every owned service or transient scope those run
     in. Workers can occupy leaves below a service outside the step's first
@@ -356,7 +356,7 @@ const STEP_TOKEN = "LLV_GATE_STEP";
     table can be read in time, the step's helpers cannot be found, and that
     is what it resolves with. */
 const CLEANUP_MS = 3_000;
-async function stopStep(pid: number, token: string): Promise<string | null> {
+export async function stopStep(pid: number | undefined, token: string): Promise<string | null> {
   const own = cgroupOf("self");
   const scopes = new Set<string>(), signalled = new Map<number, ProcessIdentity>();
   const remember = (member: number) => {
@@ -365,13 +365,13 @@ async function stopStep(pid: number, token: string): Promise<string | null> {
   // Linux can prove that every thread has exited even before the parent reaps
   // the PID. Keep the identity check elsewhere to avoid a per-PID ps probe.
   const stillRunning = process.platform === "linux" ? processIdentityMayRun : processIdentityMayOwn;
-  remember(pid);
+  if (pid !== undefined) remember(pid);
   const cleanup: Cleanup = { ends: Date.now() + CLEANUP_MS, late: false };
   let blind = false;
   const sweep = () => {
-    const tree = descendants(pid, cleanup), inherited = holders(token, cleanup);
+    const tree = pid === undefined ? [] : descendants(pid, cleanup), inherited = holders(token, cleanup);
     if (!tree || !inherited) blind = true;
-    const members = [...new Set([pid, ...tree ?? [], ...inherited ?? []])].filter(live);
+    const members = [...new Set([...(pid === undefined ? [] : [pid]), ...tree ?? [], ...inherited ?? []])].filter(live);
     for (const member of members) {
       remember(member);
       const group = cgroupOf(member);
@@ -616,9 +616,20 @@ export function routes(step: string, route: { runner: string | undefined; settin
 
 /** The receipt dg-run-step.ts left for a routed step. A no-verdict exit is
  * marked with its cause; it is never a pass and never a refusal of the change. */
-function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void, mode: Mode = "pre-push"): Outcome {
-  let receipt: { job?: string; exit?: number; status?: string; queueSeconds?: number; kind?: string; cause?: string; privacy?: string; leftOut?: string[] } | undefined;
-  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* no receipt: the wrapper was stopped */ }
+function remoteOutcome(outcome: Outcome, report: string, step: string, say: (line: string) => void, mode: Mode, request: string, project: string | undefined): Outcome {
+  let receipt: import("./dg-run-step").Receipt | undefined;
+  try { receipt = JSON.parse(readFileSync(report, "utf8")); } catch { /* Missing or incomplete report. */ }
+  if (outcome.code === 0 && !outcome.stopped && !outcome.leaked) {
+    const present = (value: unknown) => typeof value === "string" && value.trim().length > 0;
+    if (!receipt || receipt.request !== request || !project || receipt.project !== project
+      || !present(receipt.job) || !present(receipt.tree) || !present(receipt.runnerProject) || !present(receipt.status)
+      || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(receipt.headTree ?? "")
+      || !Number.isSafeInteger(receipt.attempts) || receipt.attempts <= 0
+      || !Number.isFinite(receipt.queueSeconds) || receipt.queueSeconds! < 0
+      || receipt.exit !== 0 || receipt.kind !== undefined || receipt.privacy !== undefined || receipt.cause !== undefined) {
+      return { ...outcome, code: 75, runnerNoVerdict: `remote-runner-unavailable: "${step}": missing or inconsistent success receipt` };
+    }
+  }
   if (receipt?.privacy) say(`${mode}: ${step}: the privacy gate refused the shipment; nothing was sent: ${receipt.privacy}`);
   const left = receipt?.leftOut;
   const leftOut = Array.isArray(left) && left.length ? `; left out ${left.length} tracked ${left.length === 1 ? "path" : "paths"} no check reads, first ${left[0]}` : "";
@@ -801,8 +812,14 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
       let cleanupSafe = false;
       const run = async (destination: string | undefined) => {
         cleanupSafe = false;
-        const executed = await execute(ready.command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
-        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say, mode) : executed;
+        // Each attempt (including a comparator retry) needs its own acknowledgement.
+        const request = randomUUID();
+        const command = [...ready.command];
+        const flags = ready.remote && command.includes("--") ? command.slice(0, command.indexOf("--")) : [];
+        if (flags.length) command.splice(flags.length, 0, "--receipt-id", request);
+        const executed = await execute(command, ready.root ?? root, withBudget(ready.env), until, destination, cancel);
+        const outcome = ready.remote ? remoteOutcome(executed, ready.remote.report, step.name, say, mode, request,
+          flags.includes("--project") ? flags[flags.indexOf("--project") + 1] : undefined) : executed;
         const receipt = ready.completionReceipt;
         let completionConfirmed = !ready.requireCompletionReceipt && !receipt;
         if (receipt) {
@@ -875,7 +892,8 @@ export async function runSteps(mode: Mode, steps: readonly Step[], options: RunO
         if (log && existsSync(log)) {
           const output = readFileSync(log, "utf8").trimEnd();
           if (output) say(output);
-          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked && output === "privacy publication slot unavailable") {
+          if (step.name === "privacy" && outcome.code === 75 && !outcome.leaked
+            && /^(?:gate-runner: waiting for the privacy publication slot\r?\n)?privacy publication slot unavailable$/.test(output)) {
             throw new AdmittedGateFailed(75, "pre-push: no verdict from privacy admission");
           }
         }

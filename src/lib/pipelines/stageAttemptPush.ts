@@ -8,6 +8,7 @@ import { githubRepositoryOfRemote } from "@/lib/forge/workLinks";
 import { BRANCH_RULES_PER_PAGE, readBranchRequiredChecks } from "@/lib/forge/requiredChecks";
 import { rollupChecksWithIdentity } from "@/lib/forge/checkRollup";
 import type { ExecPort } from "@/lib/workflows/provision";
+import { pipelineCommitDestination } from "./publication";
 import { DEFAULT_PIPELINE_BASE_BRANCH, pipelineLiteralGitEnv, verifyPassedHeadIntegration, type PipelineGitResult } from "./git";
 import type { Pipeline, PipelineStageAttempt } from "./types";
 
@@ -394,7 +395,7 @@ export async function settleStageAttemptPush(pipeline: Pipeline, attempt: Pipeli
       // independent commit receipts. Shared identity and reflog text add none.
       if (raw !== null) return false;
       if (!nativeCreated) {
-        const publicationIdentity = agentPublicationIdentityEnv(await repositoryPublicationSource(pipeline.worktreeDir, process.env, exec, "lane"));
+        const publicationIdentity = agentPublicationIdentityEnv(await repositoryPublicationSource(pipeline.worktreeDir, process.env, exec, "lane", pipelineCommitDestination(pipeline)));
         const expectedName = publicationIdentity.GIT_AUTHOR_NAME;
         const expectedEmail = publicationIdentity.GIT_AUTHOR_EMAIL;
         nativeCreated = new Set();

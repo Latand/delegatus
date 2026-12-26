@@ -86,7 +86,7 @@ import { curatorCallerOf } from "@/lib/memory/curation/guard";
 import { applyCuration, readCurationOperation, curationOperationResult, completeCurationMaintenance, type CurationOperationContext, type CurationApply } from "@/lib/memory/curation/apply";
 import { readCuration } from "@/lib/memory/curation/read";
 import { isMutatingMcpTool } from "./server";
-import { permitIssueReporterTool, permitMaintainerTool, permitCuratorTool } from "./toolAllowlist";
+import { ROLE_WRITE_BOUNDARIES } from "./toolAllowlist";
 import { boardSelection } from "./boardSelection";
 import { budgetPage } from "./budgetPage";
 import { fleetAgents, fleetDetailRows, fleetLimitWaits, fleetPublicRow, fleetRuntimeFor, fleetSummary, type FleetScope, type FleetFilters } from "./agentFleet";
@@ -9287,17 +9287,14 @@ export function viewerMcpToolPolicy(
       // An admitted agent's read surface is independent of role/seat identity.
       // Resolve authority only where the policy uses it. Bindings still verify
       // their own operation authority and recoverable receipts before dispatch.
-      if (!hostHealthProbe && isMutatingMcpTool(tool) && pipelineCallerRoles(domainDependencies, args.src).includes("curator")) {
-        const verdict = permitCuratorTool(tool, args);
-        if (!verdict.allowed) return verdict;
-      }
-      if (!hostHealthProbe && isMutatingMcpTool(tool) && pipelineCallerRoles(domainDependencies, args.src).includes("issue-reporter")) {
-        const verdict = permitIssueReporterTool(tool, args);
-        if (!verdict.allowed) return verdict;
-      }
-      if (!hostHealthProbe && isMutatingMcpTool(tool) && maintenanceCaller(domainDependencies)) {
-        const verdict = permitMaintainerTool(tool, args);
-        if (!verdict.allowed) return verdict;
+      if (!hostHealthProbe && isMutatingMcpTool(tool)) {
+        const roles = pipelineCallerRoles(domainDependencies, args.src);
+        for (const [role, boundary] of ROLE_WRITE_BOUNDARIES) {
+          // A scheduled maintenance run is recognized by its run record too.
+          if (role === "maintainer" ? !maintenanceCaller(domainDependencies) : !roles.includes(role)) continue;
+          const verdict = boundary.permit(tool, args);
+          if (!verdict.allowed) return verdict;
+        }
       }
       if (!hostHealthProbe && !mcpToolNeedsCallerIdentity(tool, args)) return { allowed: true };
       return policy.permit(tool, args);
@@ -10634,10 +10631,48 @@ export function viewerMcpBindings(
     }, false, false), { authorizeReceipt: (args: McpToolArgs) => claudeCloudTaskWriteAuthority(args, domainDependencies) }),
     role_presets: async (args) => waitForStateLock("mcp.role-presets", () => rolePresetsTool(args, domainDependencies)),
     auto_updates: (args, context) => autoUpdatesTool(args, viewerControlForCall(controlDependencies, context), domainDependencies),
-    voice_tools: (args, context) => voiceTools(args, viewerControlForCall(controlDependencies, context), attributionOf(domainDependencies).conversationId ?? null),
+    voice_tools: Object.assign((args: McpToolArgs, context?: McpToolCallContext) => {
+      const caller = attributionOf(domainDependencies);
+      return voiceTools(args, viewerControlForCall(controlDependencies, context), caller.via?.deputy ?? caller.conversationId, callerCapabilityHeaders());
+    }, { receiptScope: async () => {
+      const caller = attributionOf(domainDependencies);
+      return JSON.stringify(["voice-proposal", caller.via?.deputy ?? caller.conversationId ?? receiptTransportIdentity()]);
+    } }),
     account_limits: async (args) => accountLimitsTool(args, domainDependencies),
     show_visual: async (args) => showVisual(args),
     create_orchestrator: orchestratorProjectBinding(domainDependencies, (args, context) => createOrchestrator(args, viewerControlForCall(controlDependencies, context)), false, false),
+    start_project: async (args, context) => {
+      const { projectStartAuthority, ProjectStartRefusal } = await import("@/lib/projects/startAuthority");
+      const { startProject } = await import("@/lib/projects/start");
+      const { startProjectInput } = await import("@/lib/projects/startContract");
+      const deny = () => new McpToolRefusal("only a verified current orchestrator may start a project", { code: "caller_forbidden", status: 403, retryable: false });
+      const original = domainDependencies.attentionAuthority();
+      if (original.kind === "unidentified" || !original.conversationId
+        || (original.evidence !== "native-session" && callerCapability() === undefined)) throw deny();
+      const id = original.conversationId;
+      const assertCaller = () => {
+        context?.assertCaller?.();
+        const current = domainDependencies.attentionAuthority();
+        if (current.kind === "unidentified" || current.conversationId !== id || current.kind !== original.kind
+          || current.evidence !== original.evidence || current.nativeProof !== original.nativeProof) throw deny();
+      };
+      if (!context?.projectStartReceipts) throw new McpToolRefusal("project start receipts are unavailable", { code: "receipts_not_ready", retryable: true });
+      assertCaller();
+      const refuse = (error: unknown): never => {
+        if (error instanceof ProjectStartRefusal) throw new McpToolRefusal(error.code, { code: error.code, status: error.status, retryable: error.retryable });
+        throw error;
+      };
+      try {
+        const source = projectStartAuthority(id);
+        return await startProject(startProjectInput.parse(args), source, assertCaller, context.projectStartReceipts,
+          check => retainResponseAuthority(context, () => {
+            try { check(); }
+            catch (error) { refuse(error); }
+          }));
+      } catch (error) {
+        return refuse(error);
+      }
+    },
     send_message_to_orchestrator: async (args, context) => {
       const attribution = attributionOf(domainDependencies);
       const ownerConversationId = ownerRelayCaller(domainDependencies) ? attribution.conversationId : null;

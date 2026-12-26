@@ -31,6 +31,8 @@ import { structuredHostsEnabled } from "@/lib/runtime/flags";
 import { canonicalProject } from "@/lib/projects/aliases";
 import { projectCurationSnapshot } from "@/lib/projects/curation";
 import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/succession";
+import { projectStartSeatOperation } from "@/lib/projects/startContract";
+import { readProjectStartLink } from "@/lib/projects/startReceipt";
 import { projectForCwd } from "@/lib/scanner/describe";
 import { projectDirectoryFallbacks } from "@/lib/scanner/projectDirectories";
 import { pathAllowed } from "@/lib/scanner/roots";
@@ -166,6 +168,8 @@ class SeatOwnerRequired extends Error {}
 
 export interface SeatLaunchAdmission {
   assertOwner?: () => void;
+  /** Trusted serving-Viewer project start authority, never read from the body. */
+  assertProjectStart?(): void;
   workspaceMemberId?: string;
   workspace?: import("@/lib/team/workspacePrincipal").WorkspacePrincipal;
   autonomous?: boolean;
@@ -342,6 +346,7 @@ function resolveOrchestratorCwd(project: string, requested: unknown, dependencie
 
 async function postSpawnInProcess(body: Record<string, unknown>, autonomous = false, admission?: SeatLaunchAdmission): Promise<{ status: number; body: Record<string, unknown> }> {
   const { executeSpawnRequest, productionSpawnCommandDependencies } = await import("@/lib/agent/spawnCommand");
+  admission?.assertProjectStart?.();
   /* An in-process call the VIEWER makes, on its own authority: the designation
      surfaces have already made their authority decision — the seat route by
      refusing an agent, the rotation route by naming one (#1402) — so this
@@ -367,6 +372,7 @@ async function postSpawnInProcess(body: Record<string, unknown>, autonomous = fa
     autonomousAdmissionHeld: () => autonomous && !!activeDrain(),
     seatRecovery: admission?.seatRecovery,
     seatRulesInFile: admission?.seatRulesInFile,
+    projectStartAdmission: admission?.assertProjectStart,
     assertAccountAdmission: admission?.assertAccount,
     assertLaunchReservation: admission?.assertReservation,
     prepareAccountAdmission: admission?.prepareAccount });
@@ -581,12 +587,27 @@ function replayedSeatResponse(seat: OrchestratorSeat): SeatCommandResult {
   };
 }
 
+/** Panel reads and competing requests must leave the original dispatcher its
+ * bounded recovery window, even if it died before recording the launch id. */
+function projectDispatchDeadline(seat: OrchestratorSeat, settlement: LaunchSettlement): number | null {
+  const id = projectStartSeatOperation(seat.intent.clientRequestId);
+  if (!id || !(settlement.kind === "unreserved" || settlement.kind === "settled" && settlement.stranded)) return null;
+  const start = readProjectStartLink(id)?.checkpoint;
+  if (!start || start.project !== seat.project || start.nextAt === null || start.effects.seat !== "dispatching"
+    || start.source.conversationId !== seat.triggeredBy?.conversationId || start.source.seatEpoch !== seat.triggeredBy.seatEpoch)
+    return null;
+  const launch = settlement.kind === "settled" ? settlement.launchId : null;
+  if (start.launchId && start.launchId !== launch || seat.intent.launchId && seat.intent.launchId !== launch) return null;
+  return start.deadline;
+}
+
 export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatTransitionBlocker {
   const settlement: LaunchSettlement = seat.intent.mode === "spawn"
     ? dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId: seat.intent.clientRequestId })
     : { kind: "unknown" };
+  const deadline = projectDispatchDeadline(seat, settlement);
   const after = (ms: number) => {
-    const at = Date.parse(seat.designatedAt) + ms;
+    const at = Math.max(Date.parse(seat.designatedAt) + ms, deadline ?? 0);
     return Number.isFinite(at) ? new Date(at).toISOString() : null;
   };
   const [state, clearsAt]: [SeatTransitionBlocker["state"], string | null] = settlement.kind === "settled"
@@ -597,7 +618,7 @@ export function seatTransitionBlocker(seat: OrchestratorSeat, dependencies: Seat
         : settlement.admitting ? ["launching", null] : ["unknown", null];
   return { clientRequestId: seat.intent.clientRequestId, seatEpoch: seat.seatEpoch, launchId: seat.intent.launchId,
     designatedAt: seat.designatedAt, automatic: !!seat.intent.automaticReplacement, state, clearsAt,
-    closable: state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
+    closable: !(deadline && deadline > Date.now()) && state !== "launching" && !(state === "unknown" && seat.intent.mode === "spawn") };
 }
 
 function inProgressSeatResponse(seat: OrchestratorSeat, dependencies: SeatCommandDependencies): SeatCommandResult {
@@ -646,6 +667,8 @@ async function activate(
   admission?: SeatLaunchAdmission,
 ): Promise<{ seat: OrchestratorSeat; hold?: never } | { hold: SeatCommandResult; seat?: never } | null> {
   let refused: SeatCommandResult | null = null;
+  const projectStart = projectStartSeatOperation(input.clientRequestId)
+    ? await import("@/lib/projects/startAuthority") : null;
   /* Activation follows an await (the spawn, the delivery), so nothing here
      depends on staying synchronous, and by now a launch may already be running
      for this intent. It therefore queues for the lock instead of asking once:
@@ -729,6 +752,8 @@ async function activate(
       model: input.model,
       now: dependencies.now(),
       preparedAuthCredentialBaseline,
+      assertProjectStart: projectStart ? project => projectStart.assertProjectStartActivation(project, input.clientRequestId,
+        input.conversationId, input.launchId) : undefined,
     });
     return result;
   }, { holder: "orchestrator seat activation", waitMs: dependencies.seatStoreWaitMs ?? SEAT_STORE_WAIT_MS });
@@ -1033,6 +1058,7 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     if (pending.intent.clientRequestId === replayingRequestId) return null;
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (!Number.isFinite(age) || age < STRANDED_LAUNCH_GRACE_MS) return null;
+    if ((projectDispatchDeadline(pending, settlement) ?? 0) > Date.now()) return null;
     const retire = dependencies.retireStrandedLaunch;
     if (!retire) return null;
     return retire(pending.intent.clientRequestId, SEAT_LAUNCH_STRANDED_REASON).then(retired => {
@@ -1066,8 +1092,10 @@ function reconcilePendingSeatIntent(project: string, dependencies: SeatCommandDe
     return null;
   }
   if (settlement.kind === "unreserved") {
+    if (pending.intent.clientRequestId === replayingRequestId && projectStartSeatOperation(replayingRequestId)) return null;
     const age = Date.parse(dependencies.now()) - Date.parse(pending.designatedAt);
     if (!Number.isFinite(age) || age < READ_FAILURE_GRACE_MS) return null;
+    if ((projectDispatchDeadline(pending, settlement) ?? 0) > Date.now()) return null;
     if (!dependencies.retireUnconsumedLaunch) return null;
     return dependencies.retireUnconsumedLaunch(pending.intent.clientRequestId, SEAT_LAUNCH_UNADMITTED_REASON).then(retired => {
       /* Retired here, or still no admitted reservation at all: nothing reached
@@ -1322,6 +1350,9 @@ async function runOrchestratorSeatRequest(
 ): Promise<SeatCommandResult> {
   const namedProject = typeof rawBody.project === "string" ? validExplicitProject(rawBody.project) : null;
   if (!namedProject) return { status: 400, body: { error: "project must be a valid project key", admission: "refused" } };
+  if (projectStartSeatOperation(text(rawBody.clientRequestId)) && !admission?.assertProjectStart)
+    return { status: 403, body: { error: "project start admission unavailable", code: "project_start_admission", admission: "refused" } };
+  admission?.assertProjectStart?.();
   /* #1874: a key the named checkout has since moved on from (the folder gained
      a repository or an origin) is recorded as succeeded first, so the seat is
      designated under the key its lanes will be written to. */
@@ -1372,8 +1403,15 @@ async function runOrchestratorSeatRequest(
   const reconciliation = reconcilePendingSeatIntent(project, dependencies, 0, retryingSqliteRequestId, clientRequestId);
   if (reconciliation) await reconciliation;
 
+  // A provisional project seat can precede dispatch. Its original owner
+  // may recover the same reservation without designating another seat.
+  const resumeDispatch = (seat: OrchestratorSeat) => {
+    if (!admission?.assertProjectStart || !projectStartSeatOperation(clientRequestId) || seat.path) return false;
+    const launch = dependencies.launchSettlement({ launchId: seat.intent.launchId, clientRequestId });
+    return launch.kind === "settled" && launch.stranded && launch.conversationId === seat.conversationId;
+  };
   const completedReplay = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
-  if (completedReplay) {
+  if (completedReplay && !resumeDispatch(completedReplay)) {
     admission?.assertOwner?.();
     return replayedSeatResponse(completedReplay);
   }
@@ -1432,9 +1470,16 @@ async function runOrchestratorSeatRequest(
        binding. Otherwise a member's message stays message authority, and the
        adopted conversation is fenced by it before the mandate reaches it, so
        the fence also holds once it leaves the seat. */
-    const adoptedBinding = agentRegistry().conversation(target.conversationId as `conversation_${string}`)?.generations.at(-1)?.launchProfile?.workspace;
+    const adoptedProfile = agentRegistry().conversation(target.conversationId as `conversation_${string}`)?.generations.at(-1)?.launchProfile;
+    const adoptedBinding = adoptedProfile?.workspace;
     const inherited = seatWorkspace(project, admission, triggeredBy, null);
     const adopted = adoptedBinding && !adoptedBinding.fromMessage ? { ...inherited, fromMessage: false } : inherited;
+    /* The conversation was started with the owner's Telegram. A seat for
+       someone else starts its own agent, before anything is recorded here. */
+    if (adopted.principal && adoptedProfile?.mcpServers.includes("telegram")) {
+      return { status: 409, body: { error: "this conversation holds the installation owner's Telegram; start a new agent for this seat",
+        code: "telegram_owner_required", admission: "refused" } };
+    }
     if (adopted.principal && adopted.fromMessage) existingTeamStore()?.admitConversationMember(target.conversationId, adopted.principal.memberId);
     const begun = beginOrchestratorSeatIntent({
       assertOwner: admission?.assertOwner,
@@ -1556,10 +1601,10 @@ async function runOrchestratorSeatRequest(
   const hold = agentSeatLaunchHold(project, clientRequestId, triggeredBy, admission?.autonomous);
   if (hold) return hold;
   if (admission?.assertAccount) admission.assertAccount(text(rawBody.accountId));
-  /* A seat holds the grant wherever Telegram is set up, whatever its
-     connection reads this minute: the launch repairs a connection that is down
-     or starts without the tool, and the grant brings the tool back later. */
-  const telegramGrant = telegramSetUp();
+  // A fixed member designation cannot select the installation connector.
+  // Message-bound seats retain their separate Telegram bot grant.
+  const workspace = seatWorkspace(project, admission, triggeredBy, incumbent);
+  const telegramGrant = !legatus && (!workspace.principal || workspace.fromMessage) && telegramSetUp();
   /* The first orchestrator of an installation is asked to read the project and
      offer one form. Requested only for a new spawn, with no incumbent, not by an
      agent, and not on an install that predates the guide; the seat store decides
@@ -1567,18 +1612,18 @@ async function runOrchestratorSeatRequest(
      fit the delivery bound with the instruction on it. */
   const firstRun = !legatus && !existingConversationId && incumbent === null && triggeredBy?.kind !== "agent" && firstRunMarkerAllows()
     && preflight.ok && preflight.bytes + preflight.overhead + Buffer.byteLength(`\n\n${ORCHESTRATOR_FIRST_RUN_DIRECTIVE}`) <= MAX_STRUCTURED_TEXT_BYTES;
-  const begun = beginOrchestratorSeatIntent({
+  const intent = beginOrchestratorSeatIntent({
     assertOwner: admission?.assertOwner,
     project,
     mandate,
-    ...seatWorkspaceInput(seatWorkspace(project, admission, triggeredBy, incumbent)),
+    ...seatWorkspaceInput(workspace),
     roleTable: rotation ? rotation.roleTable : legatus ? null : orchestratorRoleTable(loadRoleDefinitionsOrDefaults(project)),
     linkedRotation: rotation?.linkedRotation,
     clientRequestId,
     mode: "spawn",
     engine: resolvedRuntime.value.config.engine,
     model: resolvedRuntime.value.config.model,
-    telegramGrant: legatus ? false : telegramGrant,
+    telegramGrant,
     ...(firstRun ? { firstRun: true } : {}),
     automaticReplacement: admission?.automaticReplacement,
     promptVersion,
@@ -1586,6 +1631,7 @@ async function runOrchestratorSeatRequest(
     replayOnly: tooLarge !== null,
     now: dependencies.now(),
   });
+  const begun = intent.kind === "completed" && resumeDispatch(intent.seat) ? { kind: "replay" as const, seat: intent.seat } : intent;
   if (begun.kind === "not_replayed") return tooLarge!;
   if (begun.kind === "completed") {
     const repaired = await reconcileCompletedSeatReplay(project, clientRequestId, dependencies);
@@ -1665,7 +1711,7 @@ async function runOrchestratorSeatRequest(
     ...Object.fromEntries(spawnFields.flatMap((field) => (rawBody[field] === undefined ? [] : [[field, rawBody[field]]]))),
     ...spawnRuntime,
     role,
-    ...(!legatus && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
+    ...(!legatus && !begun.seat.workspace && begun.seat.telegramGrant ? { mcpServers: ["telegram"] } : {}),
     roleParams: rawBody.roleParams ?? (legatus ? {} : { mode: "standard" }),
     project,
     cwd,
@@ -1705,6 +1751,7 @@ async function runOrchestratorSeatRequest(
     const own = dependencies.launchSettlement({ launchId: text(spawned.body.launchId) || null, clientRequestId });
     if (own.kind === "settled" && own.stranded) spawned = await dependencies.spawn(spawnBody, autonomousSpawn, spawnAdmission);
   }
+  admission?.assertProjectStart?.();
   if (spawned.body.code === "AUTO_UPDATE_DRAIN") {
     // No receipt was admitted: keep the pending intent and its downstream key.
     return { status: 409, body: { ...spawned.body, code: "launch_held_for_update", seat: begun.seat } };
@@ -1951,7 +1998,7 @@ export function setSeatCommandDependenciesForTests(dependencies: SeatCommandDepe
   seatCommandDependenciesForTests = dependencies;
 }
 
-function activeSeatCommandDependencies(): SeatCommandDependencies {
+export function activeSeatCommandDependencies(): SeatCommandDependencies {
   return seatCommandDependenciesForTests ?? productionSeatCommandDependencies;
 }
 

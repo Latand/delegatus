@@ -295,8 +295,10 @@ export function recordTranscriptComposerRelease(
   storeTurnEvidence(pathname, { ...cached, composerReleased: true });
 }
 
+export type TailBackfill = { before: number; size: number };
+
 export type StableTailRead =
-  | { integrity: "complete"; prefixTruncated: boolean; records: Record<string, unknown>[] }
+  | { integrity: "complete"; prefixTruncated: boolean; records: Record<string, unknown>[]; backfill?: TailBackfill }
   | { integrity: "uncertain"; records: [] };
 
 function sameFileState(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
@@ -311,8 +313,10 @@ function sameFileState(left: fs.BigIntStats, right: fs.BigIntStats): boolean {
  * The scanner's permissive, size-keyed cache serves display derivations; this
  * uncached path verifies every row and the open file's identity around I/O.
  * `strict` keeps a missing file and a torn tail `uncertain` and throws every
- * other I/O failure, for a caller to which a failed read is no reading. */
-export async function readStableTailRecords(pathname: string, nbytes = 131_072, options: { strict?: boolean } = {}): Promise<StableTailRead> {
+ * other I/O failure, for a caller to which a failed read is no reading.
+ * Pass null to begin a backward scan, then pass the returned cursor. This
+ * mode returns overlapping pages for existence checks, not event replay. */
+export async function readStableTailRecords(pathname: string, nbytes = 131_072, options: { strict?: boolean; backfill?: TailBackfill | null } = {}): Promise<StableTailRead> {
   let handle: fs.promises.FileHandle | null = null;
   try {
     handle = await fs.promises.open(pathname, "r");
@@ -320,16 +324,48 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
     if (!before.isFile()) return { integrity: "uncertain", records: [] };
     const size = Number(before.size);
     if (!Number.isSafeInteger(size)) return { integrity: "uncertain", records: [] };
-    const length = Math.min(size, nbytes);
-    const seek = size - length;
-    const boundaryBytes = seek > 0 ? 1 : 0;
-    const readSeek = seek - boundaryBytes;
-    const buffer = Buffer.alloc(length + boundaryBytes);
-    let offset = 0;
-    while (offset < buffer.length) {
-      const read = await handle.read(buffer, offset, buffer.length - offset, readSeek + offset);
-      if (read.bytesRead === 0) return { integrity: "uncertain", records: [] };
-      offset += read.bytesRead;
+    const file = handle;
+    // Keep checking the live tail while walking one older page per sample.
+    // An older page includes one page of lookahead. Every row starting
+    // in the older page and fitting in nbytes then has its end in view.
+    const page = async (boundary: number) => {
+      const end = Math.min(size, boundary + nbytes);
+      const seek = Math.max(0, boundary - nbytes);
+      const readSeek = Math.max(0, seek - 1);
+      const buffer = Buffer.alloc(end - readSeek);
+      let offset = 0;
+      while (offset < buffer.length) {
+        const read = await file.read(buffer, offset, buffer.length - offset, readSeek + offset);
+        if (!read.bytesRead) return null;
+        offset += read.bytesRead;
+      }
+      const start = seek ? buffer.indexOf(0x0a) + 1 : 0;
+      const limit = end === size ? buffer.length : buffer.lastIndexOf(0x0a) + 1;
+      if (seek && !start) {
+        // A tail entirely inside one record cannot confirm a clean EOF.
+        if (end === size && options.backfill !== undefined) return null;
+        return Buffer.alloc(0);
+      }
+      return buffer.subarray(start, limit);
+    };
+    const tail = await page(size);
+    if (!tail) return { integrity: "uncertain", records: [] };
+    const cursor = options.backfill;
+    let backfill: TailBackfill | undefined;
+    let jsonBuffer = tail;
+    if (cursor !== undefined && size > nbytes) {
+      const resume = cursor && Number.isSafeInteger(cursor.size) && cursor.size <= size
+        && Number.isSafeInteger(cursor.before) && cursor.before >= 0 && cursor.before < cursor.size
+        && (cursor.before > 0 || cursor.size === size);
+      const before = resume ? cursor.before : size;
+      if (before && before < size) {
+        const earlier = await page(before);
+        if (!earlier) return { integrity: "uncertain", records: [] };
+        jsonBuffer = Buffer.concat([earlier, Buffer.from("\n"), tail]);
+      }
+      // If the file grew during the walk, start another pass from its new
+      // end after reaching the beginning of this snapshot.
+      backfill = { size: resume ? cursor.size : size, before: before > nbytes ? before - nbytes : 0 };
     }
     const after = await handle.stat({ bigint: true });
     const pathAfter = await fs.promises.stat(pathname, { bigint: true });
@@ -337,15 +373,6 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
       return { integrity: "uncertain", records: [] };
     }
 
-    let jsonBuffer = buffer;
-    if (seek > 0) {
-      if (buffer[0] === 0x0a) jsonBuffer = buffer.subarray(1);
-      else {
-        const firstNewline = buffer.indexOf(0x0a);
-        if (firstNewline < 0) return { integrity: "complete", prefixTruncated: true, records: [] };
-        jsonBuffer = buffer.subarray(firstNewline + 1);
-      }
-    }
     let data: string;
     try {
       data = new TextDecoder("utf-8", { fatal: true }).decode(jsonBuffer);
@@ -368,7 +395,7 @@ export async function readStableTailRecords(pathname: string, nbytes = 131_072, 
       }
       records.push(parsed as Record<string, unknown>);
     }
-    return { integrity: "complete", prefixTruncated: seek > 0, records };
+    return { integrity: "complete", prefixTruncated: size > nbytes, records, ...(backfill && { backfill }) };
   } catch (error) {
     const code = (error as NodeJS.ErrnoException | null)?.code;
     if (options.strict && code !== "ENOENT" && code !== "ENOTDIR") throw error;

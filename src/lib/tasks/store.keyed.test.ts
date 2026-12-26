@@ -400,9 +400,11 @@ test("preparation equals the old full writer, preserves extensions and is idempo
     expect(prepareTaskRows(next.file)).toBe(0);
     expect(raw(next.file)).toEqual(prepared);
     fs.unlinkSync(path.join(next.root, "tasks-row-preparation.json"));
+    // A restart forces a second backup. Give it its own generation under the frozen clock.
+    setSystemTime(new Date("2026-11-05T00:00:00.001Z"));
     expect(prepareTaskRows(next.file)).toBe(0);
     expect(raw(next.file)).toEqual(prepared);
-    expect(fs.readdirSync(path.join(next.root, "backups/sqlite")).length).toBeGreaterThan(0);
+    expect(fs.readdirSync(path.join(next.root, "backups/sqlite")).filter(file => file.endsWith(".sqlite"))).toHaveLength(2);
   } finally { uuid.mockRestore(); }
 });
 

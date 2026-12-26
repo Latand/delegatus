@@ -1,5 +1,4 @@
 import fs from "node:fs";
-import path from "node:path";
 
 import { Database } from "bun:sqlite";
 
@@ -64,7 +63,7 @@ export function runtimeJournalVacuumDue(status: RuntimeJournalFreelist, now = Da
 }
 
 /** Run outside the runtime-host process. VACUUM uses a synchronous SQLite
-    interface, so the host launches this module under bun-container and keeps
+    interface, so the host launches a child under bun-container and keeps
     serving socket requests while the rebuild copies live pages. A passive WAL
     checkpoint precedes it; a successful rebuild enables incremental vacuum on
     legacy files and truncates the remaining WAL. */
@@ -90,24 +89,58 @@ export function vacuumRuntimeJournal(filename: string, completedAt?: number): Ru
   }
 }
 
-export async function spawnRuntimeJournalVacuum(filename: string): Promise<void> {
+// Keep the child's event loop free to observe a dead host even while SQLite
+// waits for a writer. Require a live round trip before opening the journal.
+export async function supervisedJournalVacuum(filename: string, hostEntry: string): Promise<void> {
+  const { Worker } = await import("node:worker_threads");
+  process.once("disconnect", () => process.kill(process.pid, "SIGKILL"));
+  if (!process.connected || !process.send) throw new Error("journal vacuum host disconnected");
+  const ready = new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("journal vacuum host did not reply")), 10_000);
+    process.once("message", message => {
+      clearTimeout(timer);
+      if (message === "start") resolve();
+      else reject(new Error("invalid journal vacuum host reply"));
+    });
+  });
+  process.send("ready");
+  await ready;
+  await new Promise<void>((resolve, reject) => {
+    const worker = new Worker(hostEntry, { workerData: { journalVacuum: filename } });
+    worker.once("error", reject);
+    worker.once("exit", code => {
+      if (code === 0) resolve();
+      else reject(new Error(`journal vacuum thread exited with status ${code}`));
+    });
+  });
+}
+
+export async function spawnRuntimeJournalVacuum(filename: string, hostEntry: string): Promise<void> {
   const runtime = fs.existsSync("/usr/local/bin/bun-container")
     ? "/usr/local/bin/bun-container"
     : process.execPath;
   const vacuumCommand = [
     runtime,
     "run",
-    path.join(import.meta.dir, "journalVacuum.ts"),
+    hostEntry,
+    "--journal-vacuum",
     filename,
   ];
-  const command = fs.existsSync("/usr/bin/setpriv")
-    ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...vacuumCommand]
-    : vacuumCommand;
+  const setpriv = fs.existsSync("/usr/bin/setpriv");
+  const command = setpriv
+    ? ["/usr/bin/setpriv", "--pdeathsig", "KILL", "--", ...vacuumCommand, String(process.pid)]
+    : [...vacuumCommand, "ipc"];
   const child = Bun.spawn(command, {
     cwd: process.cwd(),
     stdin: "ignore",
     stdout: "ignore",
     stderr: "pipe",
+    ipc: setpriv ? undefined : (message, worker) => {
+      if (message !== "ready") return;
+      // The child can exit between sending ready and receiving the reply.
+      // Its exit status (or handshake timeout) reports failure to maintenance.
+      try { worker.send("start"); } catch { /* channel closed */ }
+    },
   });
   const [exitCode, stderr] = await Promise.all([
     child.exited,
@@ -117,10 +150,4 @@ export async function spawnRuntimeJournalVacuum(filename: string): Promise<void>
     const detail = stderr.replace(/\s+/g, " ").trim().slice(0, 400);
     throw new Error(`runtime journal vacuum exited with status ${exitCode}${detail ? `: ${detail}` : ""}`);
   }
-}
-
-if (import.meta.main) {
-  const filename = process.argv[2];
-  if (!filename) throw new Error("runtime journal filename is required");
-  vacuumRuntimeJournal(filename);
 }

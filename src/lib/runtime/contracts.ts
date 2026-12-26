@@ -618,6 +618,9 @@ export interface RuntimeAnswerCommand extends RuntimeCommandBase {
   kind: "answer";
   attentionId: string;
   resolution: unknown;
+  /** Who answered, stamped by the admission surface. Absent on answers
+      journaled before it was recorded. */
+  origin?: MessageOrigin;
 }
 
 export interface RuntimeSpawnCommand extends RuntimeCommandBase {
@@ -1082,7 +1085,7 @@ export interface DeploymentWorkVerdict {
   owed: number;
   givenUp: number;
   inventoryError?: string;
-  /** A bounded sample, with unresolved identities first. */
+  /** Status replies expand the stored preview to every counted identity, unresolved first. */
   items: DeploymentWorkItem[];
   /** Relative to the installation state directory. */
   inventory: string;

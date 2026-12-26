@@ -81,9 +81,9 @@ cover removal and updates.
    accounts you signed in, asks for a project folder and creates the
    project's orchestrator. On Linux a row of a program that
    is missing holds **Install**, which installs Claude Code, Codex or
-   Antigravity into your home folder. Agent commits need a signed-in
-   GitHub account, even in a local project with no remote: until the account
-   resolves, creating a commit stops with sign-in instructions.
+   Antigravity into your home folder. With a connected GitHub account,
+   agent commits use its noreply address. Without one, local commits use
+   Git’s `user.name` and `user.email`. Publishing to GitHub requires sign-in.
    Using a service that speaks the Anthropic Messages API? See
    [Compatible providers](docs/guide/accounts-and-roles.md#compatible-providers).
 6. Tell the orchestrator what you want done.

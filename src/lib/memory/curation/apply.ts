@@ -12,13 +12,13 @@ import { ROLE_IDS } from "@/lib/roles/types";
 import { roleIsClean } from "../eligibility";
 import { roleMemoryEnabled, swarmRulesEnabled } from "../settings";
 import { swarmRulesForRole } from "../swarmPack";
-import { archivedRule, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
+import { archivedRule, isPrinciple, isRuleParent, legacyDecisionPairs, mergeSurvivor, lettersAndDigits, mergedDecisionProvenance, operatorAccepted, scopeChars } from "../roleConsolidate";
 import { taskIdentifier } from "../roleStage";
 import { assertGenericRule, problemInput } from "../roleProblems";
 import { canonicalScope, joinMovedScopes, newRuleId, refreshLessonKnownValues, lessonKnownValuesFile, roleMemoryCollection, recoverCuratorWording, RoleMemoryRefusal, versionedRule, rulePrivacyHints } from "../roleStore";
 import { decisionRuleSource, LEGATUS_SCOPE } from "./decisionEvidence";
-import { scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
-import { lessonText, lessonTextLength, ROLE_MEMORY_BOUND, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type ProblemInput } from "../roleTypes";
+import { scopeBound, scopeKind, scopeProject, scopeRole, isCrossProjectRoleScope } from "../roleScopes";
+import { lessonText, lessonTextLength, PRINCIPLE_MAX_CHARS, RULE_LAYERS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, type CuratorReason, type RoleMemoryRule, type RoleMemoryRow, type RoleMemoryScopeRow, type RuleLayer, type ProblemInput } from "../roleTypes";
 import { claimedDecisionCopy, patchPass, readPass, readPassAuthority, passIsLive, curationCollection, curationOperationId, validCurationOperation, type CurationOperation, type CuratorPass } from "./store";
 
 export interface CurationApply {
@@ -34,6 +34,8 @@ export interface CurationApply {
   defer?: { candidate: string; occurrences: string[] }[];
   adoptDecision?: { evidence: string; quote?: string; to: string; rule: string; why: string; note: string }[];
   restore?: string[];
+  /** The whole word on a rule's place among the layers: a parent left out is no parent. */
+  layer?: { id: string; layer: RuleLayer; parent?: string }[];
   problem?: (ProblemInput & { id: string; note: string })[];
 }
 /** Supplied by the production binding, never decoded from tool arguments. */
@@ -248,6 +250,8 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
           }
           // A new part has left nothing yet: the source's departures stay the source's.
           delete row.keptByOperatorAt; delete row.versionOf; delete row.departures;
+          // Its first part may still be the principle; this one is layered on its own text.
+          if (row.layer === "principle") delete row.layer;
           created.set(id, row); work.set(id, row); placeholders[`split:${item.id}:${index}`] = id;
         }
       });
@@ -328,6 +332,41 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         refuse("CURATE_DECISION", "merge the replacement copy with the corresponding operator decision");
       }
     }
+    const layered = new Set<string>();
+    for (const item of input.layer ?? []) {
+      const id = placeholders[item.id] ?? item.id, rule = work.get(id);
+      if (!rule || rule.state !== "active" || layered.has(id) || !RULE_LAYERS.includes(item.layer)) refuse("CURATE_LAYER", "layer names a rule active after this call once, as principle, practice or specific");
+      const next: RoleMemoryRule = { ...rule, layer: item.layer };
+      if (item.parent) next.parent = placeholders[item.parent] ?? item.parent; else delete next.parent;
+      work.set(id, next);
+      layered.add(id);
+    }
+    for (const [id, rule] of work) {
+      if (rule.state !== "active" || !rule.layer && !rule.parent) continue;
+      let { layer, parent } = rule;
+      // What this call wrote must hold. What it only carried along is dropped
+      // when an earlier edit elsewhere left it untrue.
+      const written = layered.has(id) || touched.has(id) || created.has(id);
+      if (layer === "principle" && !isPrinciple(rule)) {
+        if (written) refuse("CURATE_LAYER", `a principle fits ${PRINCIPLE_MAX_CHARS} code points and lives in role:*:<role> or machine; name another layer for ${id} in this call`);
+        layer = undefined;
+      }
+      if (parent && layer === "principle") {
+        if (layered.has(id)) refuse("CURATE_LAYER", "a principle has no parent");
+        parent = undefined;
+      }
+      if (parent && !isRuleParent(lookup(parent), rule)) {
+        if (layered.has(id)) refuse("CURATE_LAYER", "parent must be an active principle that every reader of the rule also reads: in machine, or in role:*:<role> for a rule of that role");
+        const survivor = mergeSurvivor(parent, lookup);
+        parent = isRuleParent(survivor, rule) ? survivor!.id : undefined;
+      }
+      if (layer !== rule.layer || parent !== rule.parent) {
+        const next: RoleMemoryRule = { ...rule };
+        if (layer) next.layer = layer; else delete next.layer;
+        if (parent) next.parent = parent; else delete next.parent;
+        work.set(id, next);
+      }
+    }
     const orders = new Map<string, string[]>();
     const ordered = new Set<string>();
     for (const item of input.scopes) {
@@ -339,7 +378,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
         ordered.add(id);
       }
       const active = ids.map(id => work.get(id)!);
-      if (scopeChars(active) > ROLE_MEMORY_BOUND) {
+      if (scopeChars(active) > scopeBound(item.scope)) {
         const protectedOverflow = active.every(rule => operatorAccepted(rule) || rule.keptByOperatorAt);
         if (!protectedOverflow) refuse("CURATE_BOUND", "the resulting scope exceeds its character bound");
       }
@@ -348,7 +387,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
     for (const item of decisions) if (item.reason === "budget") {
       const archived = work.get(item.id)!;
       const survivors = (orders.get(archived.scope) ?? []).map(id => work.get(id)!);
-      if (scopeChars([...survivors, archived]) <= ROLE_MEMORY_BOUND) {
+      if (scopeChars([...survivors, archived]) <= scopeBound(archived.scope)) {
         refuse("CURATE_BUDGET", "restore guidance that fits after integration; budget archives require remaining scope pressure");
       }
     }
@@ -368,12 +407,14 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       }
     }
     // Rank is a change too; keep its prior metadata without manufacturing a text version.
+    const changed = new Set([...touched, ...created.keys()]);
     const prior = new Map<string, { id: string; version: string | null; fields: Omit<RoleMemoryRule, "rule" | "why" | "hints"> }>();
     for (const [id, row] of before) {
       if (reviewIds.has(id) && !touched.has(id)) continue;
       const { rule, why, hints, ...fields } = row;
       void hints;
       const next = work.get(id)!;
+      if (row.layer !== next.layer || row.parent !== next.parent) changed.add(id);
       const edited = next.rule !== rule || next.why !== why;
       const saved = edited ? versionedRule(tx, row, next, { by: "curator", at: now }) : null;
       tx.put({ ...next, versions: saved?.updated.versions ?? row.versions,
@@ -390,7 +431,7 @@ export function applyCuration(pass: CuratorPass, input: CurationApply, now = new
       tx.put({ ...next, ...(saved ? { versions: saved.updated.versions, revisedBy: revision, wordingRevision: revision } : {}),
         curatedAt: now, changedAt: now });
     }
-    const counts = { calls: 1, changed: touched.size + created.size, rewritten: input.rewrite?.length ?? 0, merged: input.merge?.reduce((n, m) => n + m.from.length, 0) ?? 0, moved: input.move?.length ?? 0, split: input.split?.length ?? 0, archived: archives.length + problems.length, restored: restoredIds.length };
+    const counts = { calls: 1, changed: changed.size, rewritten: input.rewrite?.length ?? 0, merged: input.merge?.reduce((n, m) => n + m.from.length, 0) ?? 0, moved: input.move?.length ?? 0, split: input.split?.length ?? 0, archived: archives.length + problems.length, restored: restoredIds.length };
     for (const [scope, row] of scopes) {
       const revision = row.revision + 1;
       const priorMark = row.curationCheckpoint;

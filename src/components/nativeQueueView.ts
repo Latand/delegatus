@@ -46,6 +46,7 @@ export type NativeQueueBlockedCode =
   | "refused"
   | "uncertain"
   | "withdrawn-running"
+  | "held"
   | "unacknowledged";
 
 export interface NativeQueueBlocked {
@@ -136,6 +137,12 @@ function nativeOrder(items: readonly NativeQueuedSubmission[] | null | undefined
   return order;
 }
 
+/** A teammate's message never enters Codex's queue: Delegatus holds it until the
+    running turn ends and starts a turn with it, so no acknowledgement is due. */
+function heldByDelegatus(entry: NativeQueueRecord): boolean {
+  return entry.state === "admitted" && !entry.nativeSubmissionId && latestVersion(entry)?.origin?.teammate === true;
+}
+
 /**
  * What this row may offer, and the one sentence that says why when it offers
  * nothing.
@@ -157,6 +164,7 @@ function rowActions(
   busy: boolean,
   turn: NativeQueueViewInput["turn"],
 ): { actions: NativeQueueRowAction[]; blocked: NativeQueueBlocked | null } {
+  if (heldByDelegatus(entry)) return { actions: [], blocked: { code: "held" } };
   if (busy) return { actions: [], blocked: { code: "busy" } };
   if (entry.dispatchedRevision !== null || entry.state === "dispatching") {
     return { actions: [], blocked: { code: "dispatched" } };
@@ -236,7 +244,7 @@ export function projectNativeQueue(input: NativeQueueViewInput): NativeQueueView
      longer holds and an uncertain one has its own sentence on its own row; both
      counted here made the notice describe the opposite of their situation. */
   const pending = rows.filter((row) => !row.observedInNative && !TERMINAL.has(row.state)
-    && row.state !== "withdrawn" && row.state !== "uncertain");
+    && row.state !== "withdrawn" && row.state !== "uncertain" && row.blocked?.code !== "held");
   return {
     rows,
     nativeStale,

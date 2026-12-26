@@ -1,6 +1,6 @@
 import { legatusReservationSchema } from "@/lib/monitor/seatAgendaSchema";
 import { measureRegistryRead } from "./registryReadPerformance";
-import { compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
+import { MISSING_DELIVERY_TRANSCRIPT, compareDeliveryAdmission, seatViewerMcpOwner, seatViewerMcpObservation, type RegistryConversation, type SeatTickConversation } from "./registry";
 import { cacheCounter, MeasuredCache } from "@/lib/cacheTelemetry";
 import { beginRegistryTransaction } from "./registryTransaction";
 import { observeRegistryWriter } from "./registryWriter";
@@ -228,6 +228,128 @@ const registryGenerationIndexes = declaredIndexes([
   "CREATE INDEX IF NOT EXISTS registry_generation_identities_owner ON registry_generation_identities(conversation_id)",
 ]);
 
+// Compare JSON values as JSON. A missing array and an explicit null feed
+// different rows to json_each. A key or collection move always needs refresh.
+const changedConversationOrGenerations = `OLD.collection IS NOT NEW.collection OR OLD.row_key IS NOT NEW.row_key
+    OR OLD.value_json -> '$.generations' IS NOT NEW.value_json -> '$.generations'`;
+const changedContinuity = "OLD.value_json -> '$.continuityPaths' IS NOT NEW.value_json -> '$.continuityPaths'";
+const changedEngine = "OLD.value_json -> '$.engine' IS NOT NEW.value_json -> '$.engine'";
+
+const callerRole = (value: string) => `(SELECT CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
+      ELSE json_extract(g.value,'$.launchProfile.role') END
+      FROM json_each(${value},'$.generations') g
+      WHERE COALESCE(CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
+        ELSE json_extract(g.value,'$.launchProfile.role') END,'')!=''
+      ORDER BY CAST(g.key AS INTEGER) DESC LIMIT 1)`;
+
+// Paths form a set across both arrays. Test membership for each source
+// path, since duplicates and overlaps make array lengths misleading.
+const pathsUpdate = `CREATE TRIGGER registry_paths_update AFTER UPDATE ON registry_rows
+  WHEN NEW.collection='conversations' AND (
+    ${changedConversationOrGenerations} OR ${changedContinuity}
+    OR EXISTS (SELECT 1 FROM json_each(NEW.value_json,'$.generations') g
+      WHERE json_extract(g.value,'$.path') IS NOT NULL AND NOT EXISTS (
+        SELECT 1 FROM registry_conversation_paths WHERE conversation_id=NEW.row_key AND path=json_extract(g.value,'$.path')))
+    OR EXISTS (SELECT 1 FROM json_each(NEW.value_json,'$.continuityPaths') p WHERE NOT EXISTS (
+        SELECT 1 FROM registry_conversation_paths WHERE conversation_id=NEW.row_key AND path=p.value))) BEGIN
+    DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
+    INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
+    INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
+  END`;
+
+// Identity rows retain duplicates and have no ordinal. Rebuild this
+// conversation's identities if any occurrence is missing.
+const identitiesUpdate = `CREATE TRIGGER registry_generation_identities_update AFTER UPDATE ON registry_rows
+  WHEN (NEW.collection='conversations' OR OLD.collection='conversations') AND (
+    ${changedConversationOrGenerations} OR ${changedEngine}
+    OR (SELECT count(*) FROM registry_generation_identities WHERE conversation_id=NEW.row_key)
+      != (SELECT count(*) FROM json_each(NEW.value_json,'$.generations'))) BEGIN
+    DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key AND OLD.collection = 'conversations';
+    INSERT INTO registry_generation_identities(conversation_id, entry_key, path)
+      SELECT NEW.row_key, json_extract(NEW.value_json, '$.engine') || ':' || json_extract(g.value, '$.id'), json_extract(g.value, '$.path')
+      FROM json_each(NEW.value_json, '$.generations') g WHERE NEW.collection = 'conversations';
+  END`;
+
+const callerRootsUpdate = `CREATE TRIGGER registry_caller_roots_update AFTER UPDATE ON registry_rows
+  WHEN (NEW.collection='conversations' OR OLD.collection='conversations') AND (
+    ${changedConversationOrGenerations} OR OLD.row_order IS NOT NEW.row_order
+    OR OLD.value_json -> '$.updatedAt' IS NOT NEW.value_json -> '$.updatedAt'
+    OR (NOT EXISTS (SELECT 1 FROM registry_caller_roots WHERE conversation_id=NEW.row_key)
+        AND ${callerRole("NEW.value_json")}='root')) BEGIN
+    DELETE FROM registry_caller_roots WHERE conversation_id=OLD.row_key AND OLD.collection='conversations';
+    INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order
+      WHERE NEW.collection='conversations' AND ${callerRole("NEW.value_json")}='root';
+  END`;
+
+function insertTerminationOwners(match: string): string {
+  return `INSERT INTO registry_termination_owners(conversation_id,entry_key)
+      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
+      JOIN registry_termination_entries e ON e.path=p.path
+      WHERE ${match} AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key)`;
+}
+
+function refreshTermination(source: string, key: string): string {
+  return `
+    DELETE FROM registry_termination_owners WHERE conversation_id=${key};
+    DELETE FROM registry_termination_generations WHERE conversation_id=${key};
+    DELETE FROM registry_termination_paths WHERE conversation_id=${key};
+    DELETE FROM registry_termination_versions WHERE id=${key};
+    INSERT INTO registry_termination_versions
+      SELECT row_key,json_extract(value_json,'$.engine'),json_array_length(value_json,'$.generations'),hex(randomblob(16))
+      FROM ${source} WHERE collection='conversations' AND row_key=${key};
+    INSERT INTO registry_termination_generations
+      SELECT r.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
+        json_extract(r.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
+      FROM ${source} r,json_each(r.value_json,'$.generations') g WHERE r.collection='conversations' AND r.row_key=${key};
+    INSERT INTO registry_termination_paths
+      SELECT r.row_key,p.value FROM ${source} r,json_each(r.value_json,'$.continuityPaths') p
+      WHERE r.collection='conversations' AND r.row_key=${key} ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_paths
+      SELECT conversation_id,path FROM registry_termination_generations WHERE conversation_id=${key}
+      ON CONFLICT(path,conversation_id) DO NOTHING;
+    ${insertTerminationOwners(`p.conversation_id=${key}`)};
+  `;
+}
+
+const changedTermination = `${changedConversationOrGenerations} OR ${changedEngine} OR ${changedContinuity}`;
+
+function terminationUpdate(source: string): string {
+  return `CREATE TRIGGER registry_rows_termination_update AFTER UPDATE ON registry_rows
+    WHEN NEW.collection='conversations' AND (
+      ${changedTermination}
+      OR NOT EXISTS (SELECT 1 FROM registry_termination_versions WHERE id=NEW.row_key))
+    BEGIN ${refreshTermination(source, "NEW.row_key")} END`;
+}
+
+// Every edit invalidates in-flight pages. Fill gaps in dependency order
+// before matching owners. An entry written during a generation gap can
+// have become an extra owner. Remove that link once the generation is
+// back, preserving the paging cursors of the remaining owners.
+const terminationVersionUpdate = `CREATE TRIGGER registry_rows_termination_version_update AFTER UPDATE ON registry_rows
+  WHEN NEW.collection='conversations' AND NOT (${changedTermination}) BEGIN
+    UPDATE registry_termination_versions SET version=hex(randomblob(16)) WHERE id=NEW.row_key;
+    INSERT INTO registry_termination_generations
+      SELECT NEW.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
+        json_extract(NEW.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
+      FROM json_each(NEW.value_json,'$.generations') g WHERE NOT EXISTS (
+        SELECT 1 FROM registry_termination_generations WHERE conversation_id=NEW.row_key AND ordinal=CAST(g.key AS INTEGER));
+    DELETE FROM registry_termination_owners WHERE conversation_id=NEW.row_key AND EXISTS (
+      SELECT 1 FROM registry_termination_generations g
+      WHERE g.conversation_id=NEW.row_key AND g.entry_key=registry_termination_owners.entry_key);
+    INSERT INTO registry_termination_paths
+      SELECT NEW.row_key,p.value FROM json_each(NEW.value_json,'$.continuityPaths') p WHERE NOT EXISTS (
+        SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key AND path=p.value)
+      ON CONFLICT(path,conversation_id) DO NOTHING;
+    INSERT INTO registry_termination_paths
+      SELECT NEW.row_key,g.path FROM registry_termination_generations g
+      WHERE g.conversation_id=NEW.row_key AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_paths WHERE conversation_id=NEW.row_key AND path=g.path)
+      ON CONFLICT(path,conversation_id) DO NOTHING;
+    ${insertTerminationOwners(`p.conversation_id=NEW.row_key AND NOT EXISTS (
+        SELECT 1 FROM registry_termination_owners o WHERE o.conversation_id=p.conversation_id AND o.entry_key=e.entry_key)`)};
+  END`;
+
 /** Write-maintained host evidence. Readers never expand a conversation's JSON
  * generations to discover either its version or its next bounded window.
  * Triggers also cover predecessor writers and hot/archive moves. */
@@ -262,30 +384,6 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
       PRIMARY KEY(entry_key,source,ordinal)
     );
   `);
-  const refresh = (key: string) => `
-    DELETE FROM registry_termination_owners WHERE conversation_id=${key};
-    DELETE FROM registry_termination_generations WHERE conversation_id=${key};
-    DELETE FROM registry_termination_paths WHERE conversation_id=${key};
-    DELETE FROM registry_termination_versions WHERE id=${key};
-    INSERT INTO registry_termination_versions
-      SELECT row_key,json_extract(value_json,'$.engine'),json_array_length(value_json,'$.generations'),hex(randomblob(16))
-      FROM ${source} WHERE collection='conversations' AND row_key=${key};
-    INSERT INTO registry_termination_generations
-      SELECT r.row_key,CAST(g.key AS INTEGER),json_extract(g.value,'$.id'),json_extract(g.value,'$.path'),
-        json_extract(r.value_json,'$.engine')||':'||json_extract(g.value,'$.id')
-      FROM ${source} r,json_each(r.value_json,'$.generations') g WHERE r.collection='conversations' AND r.row_key=${key};
-    INSERT INTO registry_termination_paths
-      SELECT r.row_key,p.value FROM ${source} r,json_each(r.value_json,'$.continuityPaths') p
-      WHERE r.collection='conversations' AND r.row_key=${key} ON CONFLICT(path,conversation_id) DO NOTHING;
-    INSERT INTO registry_termination_paths
-      SELECT conversation_id,path FROM registry_termination_generations WHERE conversation_id=${key}
-      ON CONFLICT(path,conversation_id) DO NOTHING;
-    INSERT INTO registry_termination_owners(conversation_id,entry_key)
-      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
-      JOIN registry_termination_entries e ON e.path=p.path
-      WHERE p.conversation_id=${key} AND NOT EXISTS (
-        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
-  `;
   const refreshEntry = (key: string) => `
     DELETE FROM registry_termination_owners WHERE entry_key=${key};
     DELETE FROM registry_termination_entries WHERE entry_key=${key};
@@ -312,11 +410,7 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
       SELECT r.row_key,'exits',CAST(p.key AS INTEGER),json_extract(p.value,'$.process')
       FROM ${source} r,json_each(r.value_json,'$.pendingHostExits') p
       WHERE r.collection='entries' AND r.row_key=${key};
-    INSERT INTO registry_termination_owners(conversation_id,entry_key)
-      SELECT p.conversation_id,e.entry_key FROM registry_termination_paths p
-      JOIN registry_termination_entries e ON e.path=p.path
-      WHERE e.entry_key=${key} AND NOT EXISTS (
-        SELECT 1 FROM registry_termination_generations g WHERE g.conversation_id=p.conversation_id AND g.entry_key=e.entry_key);
+    ${insertTerminationOwners(`e.entry_key=${key}`)};
   `;
   for (const table of ["registry_rows", "registry_cold"]) for (const event of ["INSERT", "UPDATE", "DELETE"]) {
     const row = event === "DELETE" ? "OLD" : "NEW";
@@ -324,8 +418,14 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
     db.exec(`DROP TRIGGER IF EXISTS ${trigger}`);
     // Separate collection admission keeps a conversation write from executing
     // entry/capture maintenance with a null key, and vice versa.
-    db.exec(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${table}
-      WHEN ${row}.collection='conversations' BEGIN ${refresh(`${row}.row_key`)} END`);
+    if (table === "registry_rows" && event === "UPDATE") {
+      db.run(terminationUpdate(source));
+      db.run("DROP TRIGGER IF EXISTS registry_rows_termination_version_update");
+      db.run(terminationVersionUpdate);
+    } else {
+      db.run(`CREATE TRIGGER ${trigger} AFTER ${event} ON ${table}
+        WHEN ${row}.collection='conversations' BEGIN ${refreshTermination(source, `${row}.row_key`)} END`);
+    }
     const entryTrigger = `${trigger}_entry`;
     db.exec(`DROP TRIGGER IF EXISTS ${entryTrigger}`);
     db.exec(`CREATE TRIGGER ${entryTrigger} AFTER ${event} ON ${table}
@@ -343,7 +443,7 @@ function installTerminationProjection(db: BunDatabase, source: string): void {
   // indexed metadata and generation ordinals.
   for (const { row_key } of db.query<{ row_key: string }, []>(`SELECT row_key FROM ${source} WHERE collection='conversations'`).all()) {
     const quoted = `'${row_key.replaceAll("'", "''")}'`;
-    db.exec(refresh(quoted));
+    db.exec(refreshTermination(source, quoted));
   }
   for (const { row_key } of db.query<{ row_key: string }, []>(`SELECT row_key FROM ${source} WHERE collection='entries'`).all()) {
     db.exec(refreshEntry(`'${row_key.replaceAll("'", "''")}'`));
@@ -1292,23 +1392,8 @@ const conversationPathSql = (records: string) => `SELECT conversation_id FROM (
 const COLD_STABLE_ROW_BYTES = 48 * 1024 * 1024;
 const PROCESSLESS_ARCHIVE_ENTRY_LIMIT = 2048;
 
-/** Distinct journalled rows a preparation replays on the published reader in
-    one synchronous step. A row change is a keyed read and one normalization;
-    the replay folds repeated changes to one row into one. */
-const PREPARED_REPLAY_CHANGES = 256;
-/** Journal entries a replay may walk to find those rows. Agent state, its
-    metrics and the revision rewrite the same few rows about ten times a
-    second, so 30 s between preparations journal some 300 entries on a few
-    dozen rows; refusing on the entry count sent each such preparation
-    through a whole load of every hot row. */
-const PREPARED_REPLAY_JOURNAL_ENTRIES = 4_096;
-/** Journal entries a published reader replays in bounded slices when the
-    synchronous replay above refuses (more distinct rows, or an archived
-    version moved). Its work scales with the rows named, as the synchronous
-    replay's does; a whole preparation instead re-reads, re-parses and
-    re-normalizes every hot row, which is what kept the idle Viewer busy when
-    a controller rewrote a few hundred rows at once. A longer gap, a trimmed
-    journal or a replaced file takes the whole preparation. */
+/** One published reader applies the retained journal in slices. A longer
+    gap, a trimmed journal or a replaced file takes the whole preparation. */
 const SLICED_REPLAY_JOURNAL_ENTRIES = 65_536;
 
 type StoredRow = { collection: string; row_key: string; value_json: string; row_order: number };
@@ -2446,11 +2531,7 @@ export class SqliteAgentRegistryStore {
           INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
           INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
         END`,
-        `CREATE TRIGGER registry_paths_update AFTER UPDATE ON registry_rows WHEN NEW.collection = 'conversations' BEGIN
-          DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
-          INSERT INTO registry_conversation_paths SELECT json_extract(value, '$.path'), NEW.row_key FROM json_each(NEW.value_json, '$.generations') WHERE json_extract(value, '$.path') IS NOT NULL ON CONFLICT(path, conversation_id) DO NOTHING;
-          INSERT INTO registry_conversation_paths SELECT value, NEW.row_key FROM json_each(NEW.value_json, '$.continuityPaths') WHERE true ON CONFLICT(path, conversation_id) DO NOTHING;
-        END`,
+        pathsUpdate,
         `CREATE TRIGGER registry_paths_delete AFTER DELETE ON registry_rows WHEN OLD.collection = 'conversations' BEGIN
           DELETE FROM registry_conversation_paths WHERE conversation_id = OLD.row_key;
         END`,
@@ -2485,12 +2566,7 @@ export class SqliteAgentRegistryStore {
         `CREATE TRIGGER registry_generation_identities_insert AFTER INSERT ON registry_rows WHEN NEW.collection = 'conversations' BEGIN
           ${identities("NEW")};
         END`,
-        `CREATE TRIGGER registry_generation_identities_update AFTER UPDATE ON registry_rows WHEN NEW.collection = 'conversations' OR OLD.collection = 'conversations' BEGIN
-          DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key AND OLD.collection = 'conversations';
-          INSERT INTO registry_generation_identities(conversation_id, entry_key, path)
-            SELECT NEW.row_key, json_extract(NEW.value_json, '$.engine') || ':' || json_extract(g.value, '$.id'), json_extract(g.value, '$.path')
-            FROM json_each(NEW.value_json, '$.generations') g WHERE NEW.collection = 'conversations';
-        END`,
+        identitiesUpdate,
         `CREATE TRIGGER registry_generation_identities_delete AFTER DELETE ON registry_rows WHEN OLD.collection = 'conversations' BEGIN
           DELETE FROM registry_generation_identities WHERE conversation_id = OLD.row_key;
         END`,
@@ -2517,6 +2593,20 @@ export class SqliteAgentRegistryStore {
     if (options.allowArchiveMigration !== false) this.migrateLegacyAntigravityAccountIds();
     if (options.allowArchiveMigration !== false) {
       this.prepareCallerIndexes();
+      // Keep the existing backfill markers readable across rollback. Only the
+      // update triggers changed, so upgrade their definitions without scanning rows.
+      const definition = this.db.query<{ sql: string }, [string]>("SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?");
+      const replacements = Object.entries({
+        registry_paths_update: pathsUpdate,
+        registry_generation_identities_update: identitiesUpdate,
+        registry_rows_termination_update: terminationUpdate(this.recordsSource),
+        registry_rows_termination_version_update: terminationVersionUpdate,
+        registry_caller_roots_update: callerRootsUpdate,
+      }).flatMap(([name, sql]) => definition.get(name)?.sql === sql ? [] : [`DROP TRIGGER IF EXISTS ${name}`, sql]);
+      if (replacements.length) {
+        assertStateStartupMutation(path.dirname(filename), "agent registry conversation update triggers");
+        this.runAtomically(replacements);
+      }
       if (this.meta("native_caller_artifacts_version") !== NATIVE_CALLER_ARTIFACTS_V1_VERSION
         || this.meta("native_caller_artifacts_revision") !== NATIVE_CALLER_ARTIFACTS_REVISION) {
         assertStateStartupMutation(path.dirname(filename), "native MCP caller artifacts");
@@ -2596,12 +2686,6 @@ export class SqliteAgentRegistryStore {
       return;
     }
     assertStateStartupMutation(path.dirname(this.filename), "MCP caller indexes");
-    const role = (value: string) => `(SELECT CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
-      ELSE json_extract(g.value,'$.launchProfile.role') END
-      FROM json_each(${value},'$.generations') g
-      WHERE COALESCE(CASE WHEN json_type(g.value,'$.launchProfile.role') IS NULL THEN 'worker'
-        ELSE json_extract(g.value,'$.launchProfile.role') END,'')!=''
-      ORDER BY CAST(g.key AS INTEGER) DESC LIMIT 1)`;
     this.runAtomically([
       `CREATE TABLE IF NOT EXISTS registry_caller_roots (conversation_id TEXT PRIMARY KEY, updated_at TEXT NOT NULL, row_order INTEGER NOT NULL)`,
       ...registryCallerIndexes.statements,
@@ -2609,14 +2693,12 @@ export class SqliteAgentRegistryStore {
       "DROP TRIGGER IF EXISTS registry_caller_roots_update",
       "DROP TRIGGER IF EXISTS registry_caller_roots_delete",
       `CREATE TRIGGER registry_caller_roots_insert AFTER INSERT ON registry_rows WHEN NEW.collection='conversations' BEGIN
-        INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order WHERE ${role("NEW.value_json")}='root'; END`,
-      `CREATE TRIGGER registry_caller_roots_update AFTER UPDATE ON registry_rows WHEN NEW.collection='conversations' OR OLD.collection='conversations' BEGIN
-        DELETE FROM registry_caller_roots WHERE conversation_id=OLD.row_key AND OLD.collection='conversations';
-        INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order WHERE NEW.collection='conversations' AND ${role("NEW.value_json")}='root'; END`,
+        INSERT INTO registry_caller_roots SELECT NEW.row_key,json_extract(NEW.value_json,'$.updatedAt'),NEW.row_order WHERE ${callerRole("NEW.value_json")}='root'; END`,
+      callerRootsUpdate,
       `CREATE TRIGGER registry_caller_roots_delete AFTER DELETE ON registry_rows WHEN OLD.collection='conversations' BEGIN
         DELETE FROM registry_caller_roots WHERE conversation_id=OLD.row_key; END`,
       "DELETE FROM registry_caller_roots",
-      `INSERT INTO registry_caller_roots SELECT row_key,json_extract(value_json,'$.updatedAt'),row_order FROM registry_rows WHERE collection='conversations' AND ${role("value_json")}='root'`,
+      `INSERT INTO registry_caller_roots SELECT row_key,json_extract(value_json,'$.updatedAt'),row_order FROM registry_rows WHERE collection='conversations' AND ${callerRole("value_json")}='root'`,
       `INSERT INTO registry_meta(key,value) VALUES ('caller_indexes_version','2') ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
     ]);
     registryCallerIndexes.install(this.db, path.dirname(this.filename));
@@ -3189,24 +3271,11 @@ export class SqliteAgentRegistryStore {
       if (cached?.stamp === stamp) {
         return Promise.resolve(cached);
       }
-      /* A few journalled commits are replayed on the published reader, the
-         step every synchronous read between preparations already takes.
-         Opening a reader and assembling the whole view for each of them left
-         one connection and one complete set of row accessors behind for every
-         view a caller still held. */
-      if (cached) {
-        let replayed: StampedSnapshot | null = null;
-        try { replayed = reader.replayBoundedJournal(); }
-        catch (error) {
-          // The cooperative preparation below takes over; the class of the
-          // refusal is logged so a replay that always fails is visible.
-          console.error("[registry prepare] journal replay failed", error instanceof Error ? error.name : typeof error);
-        }
-        if (replayed) return Promise.resolve(replayed);
-        if (!this.preparingReader) {
-          const sliced = this.startSlicedReplayPreparation(reader);
-          if (sliced) return this.joinPreparation(sliced, signal, onSlice);
-        }
+      // Even one change can copy a collection and re-evaluate many grants.
+      // Bound the work between yields, including for short journals.
+      if (cached && !this.preparingReader) {
+        const sliced = this.startSlicedReplayPreparation(reader);
+        if (sliced) return this.joinPreparation(sliced, signal, onSlice);
       }
     }
     return this.joinPreparation(this.preparingReader ?? this.startReaderPreparation(), signal, onSlice);
@@ -3220,50 +3289,6 @@ export class SqliteAgentRegistryStore {
     const listener = () => { if (!signal?.aborted) onSlice(); };
     shared.progressListeners.add(listener);
     return this.awaitReaderPreparation(shared, signal).finally(() => shared.progressListeners.delete(listener));
-  }
-
-  /** The view brought up to date from the journal when it names a few rows
-      changed since this view, none of them a moved archived version; null
-      otherwise. More rows, a longer or trimmed journal and an archive pass
-      belong to the cooperative preparation. A conversation change is replayed: the replay
-      re-derives the receipts that take their artifact state from it. */
-  private replayBoundedJournal(): StampedSnapshot | null {
-    if (!this.readOnlyCache || !this.coldViewCache || !this.changesReady || this.writerHeld) return null;
-    /* One read transaction decides and replays: a commit landing between the
-       two would otherwise be replayed without having been judged. */
-    const ownsTransaction = !this.db.inTransaction;
-    if (ownsTransaction) beginRegistryTransaction(this.db);
-    try {
-      const cold = this.coldViewCache;
-      const replayed = cold && this.journalIsBounded(cold.coldIds)
-        ? measureRegistryRead("registry.snapshot", () => finishSteps(this.refreshSnapshotSteps(true)), true)
-        : null;
-      if (ownsTransaction) this.db.exec("COMMIT");
-      return replayed;
-    } catch (error) {
-      try { if (ownsTransaction) this.db.exec("ROLLBACK"); } catch { /* Transaction already closed. */ }
-      throw error;
-    }
-  }
-
-  private journalIsBounded(coldIds: ReadonlyMap<RowCollection, ReadonlyMap<string, number>>): boolean {
-    // Separate aggregates let SQLite seek each end of the sequence in the pinned transaction.
-    const journal = this.db.query<{ first: number; last: number }, []>(`
-      SELECT (SELECT COALESCE(MIN(seq),0) FROM registry_changes) AS first,
-             (SELECT COALESCE(MAX(seq),0) FROM registry_changes) AS last`).get()!;
-    if (journal.first === 0 || journal.first > this.snapshotChangeId + 1 || journal.last < this.snapshotChangeId) return false;
-    if (journal.last === this.snapshotChangeId) return true;
-    if (journal.last - this.snapshotChangeId > PREPARED_REPLAY_JOURNAL_ENTRIES) return false;
-    const version = this.db.query<{ archive_id: number }, [string, string]>("SELECT archive_id FROM registry_cold WHERE collection=? AND row_key=?");
-    const changes = this.db.query<{ collection: string; row_key: string }, [number, number]>(
-      "SELECT DISTINCT collection,row_key FROM registry_changes WHERE seq>? LIMIT ?").all(this.snapshotChangeId, PREPARED_REPLAY_CHANGES + 1);
-    if (changes.length > PREPARED_REPLAY_CHANGES) return false;
-    for (const change of changes) {
-      if (!ROW_COLLECTION_KEYS.has(change.collection)) continue;
-      const held = coldIds.get(change.collection as RowCollection)?.get(change.row_key);
-      if (held !== version.get(change.collection, change.row_key)?.archive_id) return false;
-    }
-    return true;
   }
 
   /** A whole preparation re-reads every hot row; when the published reader's
@@ -3329,8 +3354,13 @@ export class SqliteAgentRegistryStore {
     if (replay.done || replay.running) return;
     replay.running = true;
     try {
+      // A synchronous reader must still finish the pinned revision before
+      // borrowing it. Preparations also cap cheap steps on fast machines.
+      const limit = deadline === Infinity ? Infinity : 512;
       let next = replay.steps.next();
-      while (!next.done && performance.now() < deadline) next = replay.steps.next();
+      for (let steps = 1; !next.done && steps < limit && performance.now() < deadline; steps++) {
+        next = replay.steps.next();
+      }
       if (next.done) { replay.done = true; replay.result = next.value; }
     } catch (error) {
       replay.done = true;
@@ -4260,10 +4290,9 @@ export class SqliteAgentRegistryStore {
     }
   }
 
-  /** `admitted` says the caller already holds the read transaction the replay runs in. */
-  private *refreshSnapshotSteps(admitted = false): Generator<void, StampedSnapshot | null> {
+  private *refreshSnapshotSteps(): Generator<void, StampedSnapshot | null> {
     if (!this.readOnlyCache || !this.changesReady) return null;
-    const ownsTransaction = !this.db.inTransaction && !admitted;
+    const ownsTransaction = !this.db.inTransaction;
     if (ownsTransaction) beginRegistryTransaction(this.db);
     try {
       // BEGIN can reopen the connection and invalidate the previous view.
@@ -4441,6 +4470,7 @@ export class SqliteAgentRegistryStore {
       }
       yield* this.rederiveReceiptArtifactsSteps(file, reachedConversationChanges, journalledReceipts, changedCollections, redecide);
       const decide = function* (store: SqliteAgentRegistryStore, kind: RowCollection, key: string, changed: boolean): Generator<void> {
+        yield;
         const identity = grantDecisionKey(kind,key);
         const held = (file[kind] as Record<string, unknown>)[key];
         if (held === undefined) { store.forgetHotGrant(identity); return; }
@@ -6630,8 +6660,9 @@ export class SqliteAgentRegistryStore {
     const operation = `CASE WHEN coalesce(json_extract(d.value_json,'$.command.operationId'),'') IN ('',0)
       THEN d.row_key ELSE json_extract(d.value_json,'$.command.operationId') END`;
     return this.db.query<{ id: string; operationId: string; conversationId: ViewerConversationId;
-      state: HeldDelivery["state"]; settledAt: string | null }, string[]>(`
+      state: HeldDelivery["state"]; settledAt: string | null; transcriptMissing: number }, string[]>(`
       SELECT d.row_key AS id, ${operation} AS operationId,
+        CASE WHEN json_extract(d.value_json,'$.error')=? THEN 1 ELSE 0 END AS transcriptMissing,
         json_extract(d.value_json,'$.conversationId') AS conversationId, json_extract(d.value_json,'$.state') AS state,
         CASE WHEN json_extract(o.value_json,'$.deliveryId')=d.row_key
           AND json_extract(d.value_json,'$.state')='failed'
@@ -6642,7 +6673,7 @@ export class SqliteAgentRegistryStore {
           THEN json_extract(o.value_json,'$.settledAt') END AS settledAt
       FROM registry_rows d LEFT JOIN registry_rows o ON o.collection='deliveryOperationOwners' AND o.row_key=${operation}
       WHERE d.collection='heldDeliveries' AND d.row_key IN (${keys.map(() => "?").join(",")})
-      ORDER BY d.row_key`).all(...keys);
+      ORDER BY d.row_key`).all(MISSING_DELIVERY_TRANSCRIPT, ...keys);
   }
 
   /** Seek the insertion tail independently of the held-state page. A long
@@ -6756,11 +6787,20 @@ export class SqliteAgentRegistryStore {
   }
 
   pendingOperatorLaunchWakes(limit: number): { launchId: string; conversationId: string; project: string }[] {
-    return this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
+    const select = (hint: string) => this.db.query<{ launchId: string; conversationId: string; project: string }, [number]>(`
       SELECT row_key AS launchId, json_extract(value_json,'$.conversationId') AS conversationId,
         json_extract(value_json,'$.operatorLaunchWake.project') AS project
-      FROM registry_rows WHERE ${pendingOperatorLaunch} ORDER BY ${operatorLaunchWakeOrder} LIMIT ?
+      FROM registry_rows${hint} WHERE ${pendingOperatorLaunch} ORDER BY ${operatorLaunchWakeOrder} LIMIT ?
     `).all(limit);
+    // SQLite can otherwise sort every receipt even for an empty outbox.
+    // Let preparation check the hint, including on older read-only files.
+    try {
+      return select(" INDEXED BY registry_operator_launch_wakes");
+    } catch (error) {
+      if (!(error instanceof Error) || (error.message !== "no such index: registry_operator_launch_wakes"
+        && error.message !== "no query solution")) throw error;
+      return select("");
+    }
   }
 
   /** Diagnostic attribution needs one client id, including a conserving

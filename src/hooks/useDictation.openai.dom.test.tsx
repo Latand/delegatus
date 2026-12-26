@@ -133,6 +133,7 @@ function audio(samples = 1600, value = 0.25) {
 function phrase(value = 0.25) { for (let i = 0; i < 4; i++) audio(1600, value); for (let i = 0; i < 7; i++) audio(1600, 0); }
 /* The exact words of a lost transcription; the hook speaks the active UI locale, so either shipped language. */
 const lostText = (seconds: number, shown: boolean, saved: boolean) => (["en", "uk"] as const).map(locale => [
+  translate(locale, "dictation.batchFailed", { status: 503 }),
   translate(locale, "dictation.notRecognized", { seconds }), translate(locale, shown ? "dictation.shownKept" : "dictation.nothingShown"),
   translate(locale, saved ? "dictation.audioSaved" : "dictation.audioNotSaved")].join(" "));
 const resampled = (samples: number) => Math.floor((samples - 1) * 1.5) + 1;

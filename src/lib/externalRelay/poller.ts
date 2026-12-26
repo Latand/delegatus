@@ -491,6 +491,8 @@ export function relayClaimCapabilities(relay?: Pick<PairedRelay, "features">) {
   const switches = readRelaySwitches();
   const rich = switches.rich_media && relay?.features?.includes("relay_rich_messages");
   const features = [...CLAIM_FEATURES,
+    ...(relay?.features?.includes("chat_rights") && CLAIM_FEATURES.includes("relay_tool_calls")
+      && CLAIM_FEATURES.includes("requester_context") ? ["chat_rights"] : []),
     ...(relay?.features?.includes(RELAY_DM_TASK_CHOICES) ? [RELAY_DM_TASK_CHOICES] : []),
     ...[RELAY_INVOCATION, RELAY_SERVICE_MESSAGES].filter(feature => relay?.features?.includes(feature)),
     ...(offersRelayServiceStatus(relay) ? [RELAY_SERVICE_STATUS] : []),

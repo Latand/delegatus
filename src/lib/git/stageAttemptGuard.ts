@@ -12,6 +12,22 @@ export function stageGitReceiptDirectory(launchId: string): string {
   return statePath("pipeline-git-attempts", crypto.createHash("sha256").update(launchId).digest("hex"));
 }
 
+/** Where the work sends its commits: a remote name or URL, null when it
+ * publishes nothing, undefined when the caller cannot tell. */
+export type CommitDestination = string | null | undefined;
+
+const DESTINATION_FILE = "commit-destination";
+
+/** The lane's destination, recorded at launch beside the attempt's receipts so
+ * a runtime host in another process, or after a restart, reads the same one.
+ * An unreadable record is unknown, which counts every remote. */
+export async function stageCommitDestination(receipt: string): Promise<CommitDestination> {
+  try {
+    const { destination } = JSON.parse(await fs.readFile(path.join(receipt, DESTINATION_FILE), "utf8"));
+    return destination === null || typeof destination === "string" ? destination : undefined;
+  } catch { return undefined; }
+}
+
 /** One merge batch whose gate passed inside this attempt: the branch it may be
  * pushed to, the main it was built on and its members in commit order. */
 export type StageBatchGate = { branch: string; main: string; tip: string; members: { number: number; head: string }[] };
@@ -107,7 +123,7 @@ export async function restoreStageGitGuard(launchId: string | null | undefined, 
   return { LLV_STAGE_GIT_RECEIPT: directory, LLV_STAGE_GIT_WORKTREE: worktree };
 }
 
-export async function prepareStageGitGuard(launchId: string, worktree: string, exec: ExecPort, now: string, assertActivation: () => void | Promise<void>, releasePolicy: ReleaseTagPolicy | null = null): Promise<Record<string, string>> {
+export async function prepareStageGitGuard(launchId: string, worktree: string, exec: ExecPort, now: string, assertActivation: () => void | Promise<void>, releasePolicy: ReleaseTagPolicy | null = null, destination?: CommitDestination): Promise<Record<string, string>> {
   const directory = stageGitReceiptDirectory(launchId);
   const gitDirectory = await exec("git", ["rev-parse", "--absolute-git-dir"], worktree);
   if (gitDirectory.code !== 0 || !path.isAbsolute(gitDirectory.stdout.trim())) throw new Error("stage Git guard cannot read the worktree Git directory");
@@ -152,6 +168,7 @@ export async function prepareStageGitGuard(launchId: string, worktree: string, e
   }
   // Plain files let the native hooks run without starting another interpreter.
   await fs.writeFile(path.join(directory, "base"), start.head, { mode: 0o600 });
+  await fs.writeFile(path.join(directory, DESTINATION_FILE), JSON.stringify({ destination }), { mode: 0o600 });
   if (start.releaseTag) {
     const binding = start.releaseTag;
     await fs.writeFile(path.join(directory, "release-mode"), "refused" in binding ? binding.refused : "", { mode: 0o600 });
@@ -290,6 +307,21 @@ stage_batch_check() {
 $batch_members
 EOF
   [ "$#" = 0 ] && [ "$batch_parent" = "$new" ] || stage_batch_refuse 'it carries commits outside its members'
+}
+# The same mailboxes the controller's own publication admits, read in one pass
+# over every commit of $1 that the remaining arguments do not already reach.
+stage_public_mailboxes() {
+  tip=$1
+  shift
+  newly=$(git --no-replace-objects log --no-use-mailmap --no-show-signature --format='%P%x09%ae%x09%ce%x09%an%x09%cn' "$tip" --not --ignore-missing "$@" --) || return 1
+  [ -n "$newly" ] || return 0
+  printf '%s\\n' "$newly" | LC_ALL=C awk -F '\\t' '
+    function admitted(mailbox, merged) {
+      if (mailbox == ("noreply" "@" "github.com")) return merged
+      return mailbox ~ /^[^@ "<>]+@users[.]noreply[.]github[.]com$/ || mailbox ~ /^(noreply|no-reply)@([a-z0-9-]+[.])+[a-z0-9-]+$/
+    }
+    !admitted(tolower($2), 0) || !admitted(tolower($3), $1 ~ / /) || tolower($4 " " $5) ~ /[^ ]@[a-z0-9-]+[.][a-z0-9]/ { unsafe = 1 }
+    END { exit unsafe }'
 }
 stage_tag_refuse() {
   printf '%s\\n' "stage tag push refused: $1" > "$receipt/refused"
@@ -515,17 +547,26 @@ if [ "$hook" = pre-push ]; then
       active_owner_email="\${active_owner_account}@\${active_owner_domain}"
       [ "$active_owner_email" = "$expected_author_email" ] || stage_refuse 'installation owner account changed after stage launch'
       [ "$expected_committer_email" = "$active_owner_email" ] || stage_refuse 'installation owner committer identity changed after stage launch'
-      case "$old" in *[!0]*) introduced=$(git rev-list "$new" --not "$old" "$base") || stage_refuse ;;
-        *) introduced=$(git rev-list "$new" --not "$base") || stage_refuse ;; esac
+      # Git supplies the actual push URL in $2. A tracking ref can belong
+      # to a different fetch URL. Refuse a second rewrite on the read path.
+      resolved=$(git ls-remote --get-url -- "$2" 2>/dev/null) || stage_refuse
+      [ "$resolved" = "$2" ] || stage_refuse 'push destination could not be verified'
+      heads=$(git ls-remote --heads -- "$2" 2>/dev/null </dev/null) || stage_refuse 'push destination history unavailable'
+      tips=$(printf '%s\\n' "$heads" | awk 'NF {
+        if (length($1) != 40 || $1 ~ /[^0-9a-f]/ || $2 !~ /^refs\\/heads\\//) exit 1
+        print $1
+      }') || stage_refuse
+      case "$old" in *[!0]*) tips="$old $tips" ;; esac
+      # Ignore unfetched remote tips only. They prove no local ancestry.
+      introduced=$(git --no-replace-objects rev-list "$new" --not "$base" --ignore-missing $tips --) || stage_refuse
       for made in $introduced; do
-        # A stage may merge current origin history after launch. Its commits
-        # remain subject to the imported-history receipt check below, but their
-        # authorship is not owned by this stage.
-        published=$(git for-each-ref --contains="$made" --count=1 --format='%(refname)' refs/remotes/origin/) || stage_refuse "$made"
-        [ -z "$published" ] || continue
-        [ "$(git show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
+        [ "$(git --no-replace-objects show -s --no-use-mailmap --format=%ae%n%ce "$made")" = "$expected_author_email
 $expected_committer_email" ] || stage_refuse 'unpublished commit identity must match the installation owner noreply address'
       done
+      # The attempt's base covers commits of earlier stages, which may carry the
+      # Git settings' mailbox from before the account was connected. Whatever
+      # this push newly publishes must hold a noreply address.
+      stage_public_mailboxes "$new" $tips || stage_refuse 'unpublished commit identity must be a noreply address'
     fi
     batch_ref=false
     case "$remote_ref" in refs/heads/merge-batch/*) batch_ref=true ;; esac

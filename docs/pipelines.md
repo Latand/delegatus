@@ -273,8 +273,19 @@ attempt of the stage in that lane stays there. The move is a recorded
 `override-stage` graph edit by the pipeline controller with the cause
 `codex-cybersecurity-refusal`; the lane's graph-edit line names the controller
 and that cause in the interface language, and the refused attempt's provider
-recoveries show the switch. The lane parks for a
-decision only when that move cannot be made or the Opus attempt cannot run.
+recoveries show the switch. The lane parks for a decision if the move fails
+or the Opus attempt cannot run.
+
+During recovery the controller checks the refused attempt's launch, session
+and transcript while the refusal remains unanswered. It tracks the same stop
+across passes. After a restart, an empty operation journal allows the controller
+to submit the same stop key again only for the original refusal, idle writer,
+revision and processes. Exit checks resume from a saved cursor while the
+registry evidence stays current. The controller checks again before reserving
+the successor and retires the old writer in that reservation so the old host
+cannot resume in the checkout. If exit remains unconfirmed after ten minutes, the lane parks
+with the stage, attempt and reason. Cleanup keeps checking that host. Once
+exit is confirmed, `retry-stage` can start a fresh attempt.
 
 After a Delegatus restart, startup adoption consults the pipeline record before re-hosting a structured conversation: a conversation whose stage attempt has already settled (passed, failed, parked or skipped) is not resumed on the strength of its unfinished-turn claim alone, because no controller would accept its verdict or advance it. Work owed to it — a held delivery, a pending operation, an orchestrator recovery — can still make it eligible, subject to the evidence fences below.
 

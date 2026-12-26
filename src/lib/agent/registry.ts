@@ -51,6 +51,7 @@ import {
 import { procBackend } from "@/lib/proc";
 import { durableSemanticTitle, firstMeaningfulPromptLine, SPAWN_TITLE_REQUIRED_ERROR } from "@/lib/title";
 import { ACCOUNT_MUTATION_ADMISSION_WAIT_MS, AccountMutationBusyError, withAccountMutationLock, withAccountMutationLockAsync } from "@/lib/accounts/accountMutation";
+import { claudeAccountsRoot, legacyClaudeHome, sharedClaudeProjectsRoot } from "@/lib/accounts/claude";
 import { accountMutationHeld } from "@/lib/accounts/accountMutationContext";
 import { readRetiredAccountIds, retiredAccountIds } from "@/lib/accounts/accountsStore";
 import { noteWriterAdmitted } from "@/lib/state/admissionWitness";
@@ -303,7 +304,7 @@ export interface AgentRegistryEntry {
   claimOwner: string | null;
   pendingAction: "spawn" | "resume" | "handoff" | null;
   structuredHostOperationId?: string | null;
-  /** Migration revoked this generation's writer. Its original custody stays
+  /** Migration or stage replacement revoked this generation's writer. Its original custody stays
       recorded until native teardown has accounted for the process tree. */
   structuredWriterRetired?: true;
   updatedAt: string;
@@ -693,6 +694,9 @@ export interface SpawnRequest {
       Staged on the receipt; the durable edge commits at settlement. */
   supersedes?: ViewerConversationId | null;
   supersedesReason?: SupersedenceReason;
+  /** A refused stage must lose rehost rights in the same write that
+      reserves its replacement. The proof belongs to this admission only. */
+  retireStageWriter?: { launchId: string; sessionId: string; path: string; assertCurrent: () => void };
   expectedArtifactPath?: string | null;
   /** Atomic direct-child admission guard for agent-initiated Viewer spawns. */
   liveChildrenCap?: number;
@@ -1088,6 +1092,7 @@ function normalizeDeliveryUncertaintyAcknowledgement(value: unknown): DeliveryUn
 export function canReconcileUnconfirmedDelivery(owner: DeliveryOperationOwner): boolean {
   return owner.incomingUncertaintyObserved === true
     && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || owner.terminalDisposition === null)
+    && owner.terminalReason !== MISSING_DELIVERY_TRANSCRIPT
     && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
     && !owner.terminalReason?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX)
     && (owner.command.kind === "send" || owner.command.kind === "steer");
@@ -1730,6 +1735,25 @@ function engineSwitchAwaitsMessage(file: RegistryFile, conversation: RegistryCon
   return awaited !== undefined && (conversation.stopsSettledThrough ?? -1) < awaited.order;
 }
 
+/** Before per-conversation ownership, routing wrote a manual engine intent.
+    An explicit engine switch enrolled every participant at the same instant.
+    A foreign key alone therefore never proves a later routing enrollment. */
+function legacyAutomaticEnrollment(file: RegistryFile, conversation: RegistryConversation,
+  migration: ConversationMigration, intent: MigrationIntent): boolean {
+  if (intent.origin === "auto") return true;
+  if (engineSwitchAwaitsMessage(file, conversation) || intent.requestIds.length !== 1
+    || migration.revision !== intent.revision || migration.targetId !== intent.targetId) return false;
+  // Reopening a completed intent for a new conversation incremented the
+  // revision without adding a request. Explicit switches appended a key.
+  if (intent.revision > 1 && conversation.createdAt > intent.createdAt) return true;
+  const first = /^lazy:\d+:(conversation_[\w-]+)$/.exec(intent.requestIds[0]!)?.[1];
+  if (!first) return false;
+  if (first === conversation.id) return true;
+  const owner = file.conversations[first]?.migration;
+  return owner?.intentId === intent.id && owner.startedAt === intent.createdAt
+    && !!migration.startedAt && migration.startedAt > intent.createdAt;
+}
+
 export interface MigrationOptOut {
   targetId: string | null;
   updatedAt: string;
@@ -2246,6 +2270,7 @@ function conversationMigrationForIntent(
   intent: MigrationIntent,
   phase: ConversationMigration["phase"],
   changedAt: string,
+  enrollmentOrigin: MigrationOrigin = intent.origin,
 ): ConversationMigration {
   const boardProject = conversation.migration?.boardProject ?? null;
   const pendingContinuityPaths = conversation.migration && conversation.migration.phase !== "committed"
@@ -2253,6 +2278,7 @@ function conversationMigrationForIntent(
     : [];
   return {
     intentId: intent.id,
+    enrollmentOrigin,
     startedAt: changedAt,
     phase,
     targetId: intent.targetId,
@@ -3019,14 +3045,16 @@ function refenceHeldDeliveries(
   operationId: string,
   from: { migration?: Pick<ConversationMigration, "operationId" | "intentId"> | null; keptFrom?: string | null },
 ): void {
-  for (const delivery of Object.values(file.heldDeliveries)) {
-    if (delivery.fencedBy === operationId) continue;
-    const held = (from.migration && migrationHeldDelivery(file, conversation, delivery, from.migration))
-      || (Boolean(from.keptFrom) && delivery.state === "held" && delivery.fencedBy === from.keptFrom
-        && resolveConversationAlias(file, delivery.conversationId) === conversation.id);
-    if (!held) continue;
-    delivery.fencedBy = operationId;
-    if (delivery.state === "held") delivery.waitReason = "switching-accounts";
+  for (const identity of conversationIdentities(file, conversation.id)) {
+    for (const key of registryOpenDeliveryKeys(file, identity, ["held"], "", 100)) {
+      const delivery = file.heldDeliveries[key]!;
+      if (delivery.fencedBy === operationId) continue;
+      const held = (from.migration && migrationHeldDelivery(file, conversation, delivery, from.migration))
+        || (from.keptFrom && delivery.fencedBy === from.keptFrom);
+      if (!held) continue;
+      delivery.fencedBy = operationId;
+      delivery.waitReason = "switching-accounts";
+    }
   }
 }
 
@@ -4069,6 +4097,34 @@ function terminalDeliveryState(
   return delivery?.state === "delivered" || delivery?.state === "failed" ? delivery.state : null;
 }
 
+export const MISSING_DELIVERY_TRANSCRIPT = "recipient transcript is missing, delivery remains unverified";
+
+/** A worktree move can register continuity before discovery updates the
+ * generation. Never substitute another session or a successor generation. */
+export function claudeDeliveryPaths(file: RegistryFile, owner: DeliveryOperationOwner): string[] {
+  const conversation = file.conversations[resolveConversationAlias(file, owner.conversationId)];
+  const id = owner.targetGenerationId ?? file.heldDeliveries[owner.deliveryId]?.generationId;
+  const generation = conversation?.generations.find(candidate => candidate.id === id);
+  if (!generation || conversation?.engine !== "claude") return [];
+  const entry = file.entries[sessionKeyId({ engine: "claude", sessionId: generation.id })];
+  const alternatives = [...conversation.continuityPaths, entry?.artifactPath];
+  const paths = new Set([generation.path]);
+  for (const name of alternatives) {
+    if (name && sessionKeyFromTranscript("claude", name)?.sessionId === generation.id) paths.add(name);
+  }
+  // An old native address may now live in the shared store. Derive only
+  // the standard projects/slug/session layout and let the async open
+  // distinguish an absent mirror from a temporarily unreadable one.
+  const slug = path.dirname(generation.path);
+  const projects = path.dirname(slug);
+  const home = path.dirname(projects);
+  if (path.basename(projects) === "projects" && path.basename(generation.path) === generation.id + ".jsonl"
+    && (home === legacyClaudeHome() || path.dirname(home) === claudeAccountsRoot())) {
+    paths.add(path.join(sharedClaudeProjectsRoot(), path.basename(slug), generation.id + ".jsonl"));
+  }
+  return [...paths];
+}
+
 const OPERATOR_DISCARDED_DELIVERY_REASON = "delivery-discarded";
 
 function discardableDeliveryFailure(error: string | null, disposition: DeliveryTerminalDisposition | null,
@@ -4086,13 +4142,15 @@ export function terminalDeliveryPage(file: RegistryFile, after: string, limit: n
     const operationId = delivery.command.operationId;
     const owner = file.deliveryOperationOwners[operationId];
     return { id, operationId, conversationId: delivery.conversationId, state: delivery.state,
+      transcriptMissing: Number(delivery.error === MISSING_DELIVERY_TRANSCRIPT),
       settledAt: owner?.deliveryId === id && owner.terminalState === "failed" ? owner.settledAt : null };
   });
 }
 
 function terminalDeliveryFailureIsAbsorbing(delivery: HeldDelivery): boolean {
   return delivery.state === "failed"
-    && (delivery.error === OPERATOR_DISCARDED_DELIVERY_REASON
+    && (delivery.error === MISSING_DELIVERY_TRANSCRIPT
+      || delivery.error === OPERATOR_DISCARDED_DELIVERY_REASON
       || delivery.error?.startsWith(MIGRATION_DELIVERY_CANCELLATION_PREFIX) === true);
 }
 
@@ -4204,7 +4262,7 @@ function placeDeliveryForRetryInFile(
   /* A stop that has not reached the conversation yet cancelled what its
      migration held, this delivery included, before anything is placed. */
   settleStoppedMigrationOf(file, delivery.conversationId);
-  if (delivery.state === "delivered") return delivery;
+  if (delivery.state === "delivered" || delivery.error === MISSING_DELIVERY_TRANSCRIPT) return delivery;
   if (delivery.state === "delivery-uncertain" && !allowUncertain) {
     throw new Error("uncertain delivery requires an explicit client retry");
   }
@@ -10175,9 +10233,11 @@ export class AgentRegistry {
         ? storedTelegramSeatGrantFor(file, existingConversation.id, this.mcpGrantPolicy)
         : false;
       const telegramSeatGrant = (input.telegramSeatGrant === true || inheritedTelegramSeatGrant)
+        && !profile.workspace
         && seatParent?.agentRole === "orchestrator"
         && seatParent.delegationDepth === 0
         && seatParentProfile?.parentConversationId == null
+        && !seatParentProfile?.workspace
         && seatParentProfile?.mcpServers.includes("telegram") === true;
       profile.mcpServers = mcpServersForStoredSession({
         origin: launchOrigin,
@@ -10186,6 +10246,7 @@ export class AgentRegistry {
         delegationDepth: childDepth,
         requested: profile.mcpServers,
         telegramSeatGrant,
+        workspaceBound: Boolean(profile.workspace),
       }, this.mcpGrantPolicy);
       let rejection: SpawnRejection | null = null;
       if (resolvedOrigin) {
@@ -10307,6 +10368,25 @@ export class AgentRegistry {
       /* A rejected launch persists exactly one terminal receipt: no lineage
          edge, no membership, no conversation record, no process (#393). */
       if (rejection) return { kind: "rejected", receipt: clone(receipt) };
+      if (input.retireStageWriter) {
+        const prior = input.retireStageWriter;
+        prior.assertCurrent();
+        const conversation = supersedes && file.conversations[supersedes];
+        const generation = conversation?.generations.at(-1);
+        const entry = file.entries[sessionKeyId({ engine: "codex", sessionId: prior.sessionId })];
+        if (!conversation || conversation.engine !== "codex" || conversation.supersededBy
+          || input.supersedesReason !== "stage-retry" || generation?.id !== prior.sessionId || generation.path !== prior.path
+          || !entry || entry.artifactPath !== prior.path || entry.structuredHostOperationId !== prior.launchId
+          || entry.pendingAction || entry.claimOwner || entry.host || (conversation.migration && !["committed", "rolled-back"].includes(conversation.migration.phase))
+          || conversationIdsResolvingTo(file, conversation.id).some(id =>
+            registryOpenDeliveryKeys(file, id, ["held", "assigned", "delivery-uncertain"], "", 1).length
+            || registryRowsMatching(file, "receipts", "conversationId", id).some(other =>
+              !["failed", "completed", "conflicted"].includes(other.state)))) {
+          throw new Error("refused stage host ownership changed before successor reservation");
+        }
+        entry.structuredWriterRetired = true;
+        entry.updatedAt = createdAt;
+      }
       if (receipt.parentConversationId && receipt.parentConversationId !== receipt.conversationId) {
         const existingLineage = input.purpose === "resume-successor"
           ? file.lineageEdges[receipt.conversationId]
@@ -13787,6 +13867,7 @@ export class AgentRegistry {
           continue;
         }
         scoped += 1;
+        const replaced = inFlightMigration(conversation);
         queueAbandonedMigrationCleanup(file, conversation, changedAt);
         conversation.migration = conversationMigrationForIntent(
           conversation,
@@ -13795,6 +13876,7 @@ export class AgentRegistry {
           readiness === "busy" ? "waiting-turn" : "requested",
           changedAt,
         );
+        if (replaced) adoptFencedDeliveries(file, conversation, replaced);
         conversation.updatedAt = changedAt;
       }
       for (const stopped of withdrawn) stopped.stopSweep = { ...stopped.stopSweep!, optOut: false };
@@ -13880,7 +13962,8 @@ export class AgentRegistry {
        a bound project and in an unbound one, and while that account is still
        allowed and still has room a send keeps it there. Only the operator's
        own engine-wide switch, by its record, moves it from there. */
-    if (!engineSwitchAwaitsMessage(file, conversation) && placedAccountHolds({
+    const operatorSwitch = engineSwitchAwaitsMessage(file, conversation);
+    if (!operatorSwitch && placedAccountHolds({
       project: conversationProjectKey(conversation.projectOwnership, source.launchProfile),
       engine: conversation.engine,
       accountId: source.accountId,
@@ -13941,7 +14024,8 @@ export class AgentRegistry {
     const phase = migrationReadiness(file, conversation) === "busy" ? "waiting-turn" : "requested";
     const replaced = inFlightMigration(conversation);
     queueAbandonedMigrationCleanup(file, conversation, changedAt);
-    conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt);
+    conversation.migration = conversationMigrationForIntent(conversation, source, intent, phase, changedAt,
+      operatorSwitch ? "manual" : "auto");
     adoptFencedDeliveries(file, conversation, replaced);
     conversation.updatedAt = changedAt;
     file.conversationRevision[conversation.engine] += 1;
@@ -15044,6 +15128,33 @@ export class AgentRegistry {
     }, { skipColdKeyInitialization: true });
   }
 
+  /** Missing history ends evidence collection only for this failed attempt.
+      Keep the original reservation, primary failure and replay fence, even
+      when compaction removed the reservation while the read was outstanding. */
+  closeMissingDeliveryTranscript(prior: DeliveryOperationOwner, paths: readonly string[]): boolean {
+    return this.mutate(file => {
+      const operationId = prior.command.operationId;
+      const owner = file.deliveryOperationOwners[operationId];
+      if (!owner || owner.deliveryId !== prior.deliveryId || owner.createdAt !== prior.createdAt
+        || owner.requestDigest !== prior.requestDigest || owner.conversationId !== prior.conversationId
+        || owner.targetGenerationId !== prior.targetGenerationId || owner.settledAt !== prior.settledAt
+        || owner.terminalState !== "failed" || owner.terminalReason !== prior.terminalReason
+        || owner.terminalDisposition !== prior.terminalDisposition || ownsItsSettlement(owner)
+        || (owner.terminalDisposition !== "unverified" && owner.terminalDisposition !== null)
+        || owner.contentDigest !== prior.contentDigest || owner.batchId !== prior.batchId
+        || !paths.length || JSON.stringify(claudeDeliveryPaths(file, owner)) !== JSON.stringify(paths)) return false;
+      const held = file.heldDeliveries[owner.deliveryId];
+      if (held) {
+        if (held.command.operationId !== operationId || held.state !== "failed"
+          || terminalDeliveryFailureIsAbsorbing(held)) return false;
+        held.error = MISSING_DELIVERY_TRANSCRIPT;
+      }
+      owner.terminalReason = MISSING_DELIVERY_TRANSCRIPT;
+      owner.terminalDisposition = "unverified";
+      return true;
+    }, { deliveryOnly: true });
+  }
+
   /** Startup selects only unsettled outcomes; each operation is re-read
       before its existing settlement guard runs. */
   async selectTerminalDeliveries(visit: (page: ReturnType<typeof terminalDeliveryPage>) => Promise<void>, limit: number) {
@@ -15216,7 +15327,8 @@ export class AgentRegistry {
   }
 
   beginDeliveryAttempt(id: string, generationId: string,
-    orphanGuard?: { expected: HeldDelivery; reason: string }): HeldDelivery | null {
+    orphanGuard?: { expected: HeldDelivery; reason: string },
+    admitted?: ReadonlySet<string>): HeldDelivery | null {
     return this.mutate((file) => {
       const claimed = file.heldDeliveries[id];
       if (claimed) settleStoppedMigrationOf(file, claimed.conversationId);
@@ -15250,7 +15362,20 @@ export class AgentRegistry {
          switch commits cannot overtake what the switch carried. Every actuator claims here, and its claim and
          journal admission run inside `withConversationActuation`, so an earlier claim is admitted first. */
       const canonicalId = resolveConversationAlias(file, delivery.conversationId);
-      if (registryHasDeliveryPredecessor(file, conversationIdentities(file, canonicalId), delivery)) return null;
+      const identities = conversationIdentities(file, canonicalId);
+      if (registryHasDeliveryPredecessor(file, identities, delivery)) return null;
+      // A restart can lose the actuation section between a released claim
+      // and its journal admission. Recovery may spend a pass resuming the
+      // host. Keep the claim in order until the journal or settlement speaks.
+      if (conversation.migration?.phase === "rolled-back") {
+        for (const identity of identities) {
+          for (const key of registryOpenDeliveryKeys(file, identity, ["delivery-uncertain"], "", 100)) {
+            const earlier = file.heldDeliveries[key]!;
+            if (earlier.generationId === generationId && compareDeliveryAdmission(earlier, delivery) < 0
+              && !admitted?.has(earlier.command.operationId)) return null;
+          }
+        }
+      }
       delivery.state = "delivery-uncertain";
       delivery.attempts += 1;
       /* Keep the last proved pre-dispatch cause across another read attempt;
@@ -15753,6 +15878,7 @@ export class AgentRegistry {
             owner.evidenceText = "";
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
+            && owner.terminalReason !== MISSING_DELIVERY_TRANSCRIPT
             && outcome.state === "delivered" && outcome.disposition === "delivered"
             && owner.terminalState === "failed" && (owner.terminalDisposition === "unverified" || accepts && owner.terminalDisposition === null)
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON
@@ -15766,6 +15892,7 @@ export class AgentRegistry {
             recordDeliveryRoute(owner, outcome.route);
           }
           if (owner && resolveConversationAlias(file, owner.conversationId) === canonicalId
+            && owner.terminalReason !== MISSING_DELIVERY_TRANSCRIPT
             && outcome.state === "failed" && outcome.disposition === "lost" && outcome.error === DELIVERY_NEVER_HANDED_OVER
             && owner.terminalState === "failed" && owner.terminalDisposition === "unverified"
             && owner.terminalReason !== OPERATOR_DISCARDED_DELIVERY_REASON) {
@@ -15870,7 +15997,7 @@ export class AgentRegistry {
          unknown-fate message after its receipt deadline; it may re-arm only
          under this unchanged identity. Delivered, discarded, and proven-lost
          outcomes remain terminal. */
-      const unverifiedFailure = delivery.state === "failed"
+      const unverifiedFailure = delivery.state === "failed" && delivery.error !== MISSING_DELIVERY_TRANSCRIPT
         && owner?.terminalDisposition === "unverified";
       if (delivery.state !== "delivery-uncertain" && !unverifiedFailure) return { reservation: clone(delivery), rearmed: false };
       if (unverifiedFailure) delivery.state = "delivery-uncertain";
@@ -16031,12 +16158,13 @@ export class AgentRegistry {
       const held = registryOpenDeliveryKeys(file, current.id, ["held"], "", 100)
         .map(key => file.heldDeliveries[key]!).filter(row => row.fencedBy === pending.operationId);
       if (!held.length) return false;
-      // Lazy routing records a manual engine intent with a generated request key.
-      const automatic = engineScopedIntent(intent) && (intent.origin === "auto"
-        || intent.requestIds.some(key => key.startsWith("lazy:") && key.endsWith(`:${current.id}`)));
+      const automatic = engineScopedIntent(intent) && (pending.enrollmentOrigin === "auto"
+        || (pending.enrollmentOrigin === undefined && legacyAutomaticEnrollment(file, current, pending, intent)));
       if (current.reconfigure?.status === "applying") return false;
       if (automatic && !pending.creditGuard) {
         this.rollbackConversationMigrationInFile(file, current.id, pending.revision);
+        // Explicit cancellation can have the same automatic enrollment and intent.
+        current.migration!.releasedToSource = true;
         return true;
       }
       // An owned switch stays intact. A verified idle host cannot emit a

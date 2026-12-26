@@ -1,4 +1,5 @@
-import { ROLE_MEMORY_BOUND, type RoleMemoryRow, type RoleMemoryRule, type RuleLeftReason } from "./roleTypes";
+import { holdsPrinciples, parentReadableFrom } from "./roleScopes";
+import { PRINCIPLE_MAX_CHARS, type RoleMemoryRow, type RoleMemoryRule, type RuleLeftReason } from "./roleTypes";
 
 /* Exact duplicates combine without a model. Distinct lessons wait for the
    curator to integrate their conditions. Emergency budget archives are reversible
@@ -81,6 +82,19 @@ export function ruleLine(rule: Pick<RoleMemoryRule, "id" | "rule" | "why">): str
   return `- [${rule.id}] ${rule.rule}`;
 }
 
+/** A rule that starts carry whatever the task: layered as a principle, stored
+    where no project owns it, and still one short sentence. Checked on read, so
+    a move or an operator rewrite cannot leave a long rule always delivered. */
+export function isPrinciple(rule: Pick<RoleMemoryRule, "layer" | "scope" | "rule">): boolean {
+  return rule.layer === "principle" && holdsPrinciples(rule.scope) && codePoints(rule.rule) <= PRINCIPLE_MAX_CHARS;
+}
+
+/** A link survives only while every reader of the child can read its principle. */
+export function isRuleParent(row: RoleMemoryRow | null | undefined, child: Pick<RoleMemoryRule, "id" | "scope">): boolean {
+  return row?.kind === "rule" && !row.versionOf && row.state === "active"
+    && row.id !== child.id && isPrinciple(row) && parentReadableFrom(row.scope, child.scope);
+}
+
 /** The size of a scope as injected: its rule lines, in code points. */
 export function scopeChars(rules: readonly Pick<RoleMemoryRule, "id" | "rule" | "why">[]): number {
   return codePoints(rules.map(ruleLine).join("\n"));
@@ -130,7 +144,7 @@ export interface RetentionPolicy {
 
 /** Only unavailable curation permits emergency eviction beyond 125% of target.
     Pending operator corrections stay active until the curator reviews them. */
-export function retainRules(rules: readonly RoleMemoryRule[], at: string, protectedIds: ReadonlySet<string> = new Set(), bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy): Pick<AppendOutcome, "active" | "changed" | "archived"> {
+export function retainRules(rules: readonly RoleMemoryRule[], at: string, protectedIds: ReadonlySet<string>, bound: number, policy?: RetentionPolicy): Pick<AppendOutcome, "active" | "changed" | "archived"> {
   const active = leavingOrder(rules);
   const changed: RoleMemoryRule[] = [];
   const archived: string[] = [];
@@ -155,7 +169,7 @@ export function retainRules(rules: readonly RoleMemoryRule[], at: string, protec
   return { active, changed, archived };
 }
 
-export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemoryRule, at: string, bound = ROLE_MEMORY_BOUND, policy?: RetentionPolicy): AppendOutcome {
+export function appendRule(active: readonly RoleMemoryRule[], incoming: RoleMemoryRule, at: string, bound: number, policy?: RetentionPolicy): AppendOutcome {
   const next = leavingOrder(active);
   const changed: RoleMemoryRule[] = [];
   const added: string[] = [];

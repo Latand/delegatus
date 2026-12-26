@@ -146,7 +146,7 @@ test("the stage push hook admits safe owner commits and refuses private history 
     await f.own("reset", "--hard", safe);
     await f.commit("account disappears before another direct push");
     await fs.rm(stateFile);
-    const unresolvedSource = await repositoryPublicationSource(f.lane, source, realExec);
+    const unresolvedSource = await repositoryPublicationSource(f.lane, source, realExec, "launch", "https://github.com/example/project.git");
     const unresolved = agentPublicationIdentityEnv({ ...source, ...unresolvedSource });
     const noAccount = await realExec("git", ["push", "origin", "HEAD:refs/heads/pipeline/proof"], f.lane, { ...f.env, ...unresolved });
     expect(noAccount.code).not.toBe(0);

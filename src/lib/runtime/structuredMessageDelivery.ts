@@ -53,6 +53,7 @@ import {
   runtimeIdleKillMatches,
 } from "./contracts";
 import { republishStructuredDeliveryHost } from "./structuredDeliveryController";
+import { admitAgentInput } from "./telegramAuthority";
 import { deadStageHostReason, recoverDeadStructuredConversation, StructuredOrphanGraceError, StructuredOrphanStopRefusedError, StructuredRecoveryHeldForUpdateError, StructuredResumeUnpublishedError } from "./structuredRecovery";
 import { STAGE_ATTEMPT_SETTLED_CODE, StageAttemptSettledError } from "./stageGitEnvironment";
 import { runtimeImageCapability, runtimeImageRefsForUploads, runtimeImageStore, type RuntimeImageUpload } from "./runtimeImageStore";
@@ -335,6 +336,8 @@ export interface HeldStructuredMessageRequest {
   command?: HeldDeliveryCommand;
   /** The coordinator is reconciling an attempt that may have reached the host. */
   reconcileUncertain?: boolean;
+  /** A released send can let the next claim through once the journal owns it. */
+  onJournalAdmission?: () => void;
 }
 
 export interface HeldStructuredMessageDependencies {
@@ -1260,6 +1263,35 @@ async function deliverHeldAttempt(
     progress.unreadable("runtime host client is unavailable");
     return heldOutcomeDuringRuntimeSynchronization(request, registry, "runtime host client is unavailable");
   }
+  const acknowledge = (result: RuntimeOperationResult) => {
+    if (!request.onJournalAdmission) return true;
+    const receipt = result.receipt;
+    if (!request.command || result.operationId !== operationId || receipt.operationId !== operationId
+      || receipt.conversationId !== (request.runtimeConversationId ?? request.conversationId)
+      || receipt.kind !== request.command.kind
+      || receipt.idempotencyKey !== continuationJournalKey(request.command, request.clientMessageId)) {
+      progress.unreadable("the runtime receipt does not match the released send");
+      return false;
+    }
+    request.onJournalAdmission();
+    return true;
+  };
+  const journalOutcome = ({ receipt }: RuntimeOperationResult): "delivered" | "failed" | "delivery-uncertain" => {
+    if (["delivered", "turn-started", "steered"].includes(receipt.status)) return "delivered";
+    if (receipt.status === "failed" || receipt.status === "rejected") return "failed";
+    return "delivery-uncertain";
+  };
+  if (request.reconcileUncertain && request.onJournalAdmission) {
+    // A restart can also land after admission. Avoid resuming the host or
+    // issuing another command when the journal already has this operation.
+    let prior: RuntimeOperationResult | null;
+    try { prior = await progress.step("checking the released send's journal admission", () => client.operationStatus(operationId)); }
+    catch (error) {
+      progress.unreadable(error instanceof Error ? error.message : String(error));
+      return "delivery-uncertain";
+    }
+    if (prior) return acknowledge(prior) ? journalOutcome(prior) : "delivery-uncertain";
+  }
   let session: RuntimeSession | null;
   try {
     session = await progress.step("reading the recipient's runtime session",
@@ -1432,6 +1464,7 @@ async function deliverHeldAttempt(
     });
     if ("blocked" in fenced) return fenced.blocked;
     const result = fenced.dispatched;
+    if (!acknowledge(result)) return "delivery-uncertain";
     if (result.receipt.status === "queued" || result.receipt.status === "pending") progress.admitted();
     try {
       await (dependencies.kick ?? kickStructuredDeliveryQueue)();
@@ -1439,9 +1472,8 @@ async function deliverHeldAttempt(
       // The journal receipt below remains authoritative after a drain failure.
     }
     const latest = await client.operationStatus(result.operationId) ?? result;
-    if (["delivered", "turn-started", "steered"].includes(latest.receipt.status)) return "delivered";
-    if (latest.receipt.status === "failed" || latest.receipt.status === "rejected") return "failed";
-    return "delivery-uncertain";
+    if (latest !== result && !acknowledge(latest)) return "delivery-uncertain";
+    return journalOutcome(latest);
   } catch {
     if (legatusHandoff) {
       const ownerRefusal = await refuseOwnerPrompt();
@@ -1584,6 +1616,9 @@ export async function enqueueStructuredMessage(
     }
     return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", ...refusedRecipient });
   }
+  // Before any host is raised: its start reads the authority recorded here.
+  try { request = { ...request, origin: admitAgentInput(id => registry.conversation(id as ViewerConversationId), request.origin, recipient?.id) }; }
+  catch { return refusedBeforeReservation({ ok: false, structured: true, outcome: "failed", error: "conversation authority could not be recorded", status: 503 }); }
   const callerGuard = request.admissionGuard;
   request = { ...request, admissionGuard: reconciled => {
     callerGuard?.(reconciled);

@@ -448,31 +448,37 @@ test("observation and retirement preserve the snapshot without visiting retained
   expect(reader.readOnlySnapshot().file.receipts["retention-launch-10"]!.error).toBe("raw edit");
 },30_000);
 
-test("the usual hourly pass backs up committed retirement with the same logical revision", () => {
+test("the usual hourly pass backs up committed retirement with the same logical revision", async () => {
   const { root,filename,db,store } = fixture();
   db.run("PRAGMA wal_checkpoint(TRUNCATE)");
   const name = "agent-registry.sqlite";
   const revisions = new Map<string,string>();
   const at = (elapsed: number) => new Date(RETIREMENT_NOW+elapsed);
-  const pass = (elapsed: number) => runBackupPass(root,revisions,{ now: at(elapsed),freeBytes: () => Number.MAX_SAFE_INTEGER }).get(name);
-  const first = pass(0);
+  const pass = async (elapsed: number) => (await runBackupPass(root,revisions,{ now: at(elapsed),freeBytes: () => Number.MAX_SAFE_INTEGER })).get(name);
+  const first = await pass(0);
   expect(first?.state).toBe("taken");
   if (first?.state !== "taken") throw new Error("missing first backup");
   const revision = store.revision();
   approveFixture(filename);
   expect(store.retireSupersededArchive(store.prepareArchiveRetirement(),RETIREMENT_NOW)).toBe(0);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS))).toEqual([]);
-  expect(pass(RETIREMENT_GRACE_MS)?.state).toBe("unchanged");
+  expect((await pass(RETIREMENT_GRACE_MS))?.state).toBe("unchanged");
   const retired = store.retireSupersededArchive(undefined,RETIREMENT_NOW+RETIREMENT_GRACE_MS);
   expect(retired).toBe(76);
   expect(store.revision()).toBe(revision);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS-1))).toEqual([]);
   expect(backupsDue(root,revisions,at(RETIREMENT_GRACE_MS))).toEqual([name]);
-  const second = pass(RETIREMENT_GRACE_MS);
+  const second = await pass(RETIREMENT_GRACE_MS);
   expect(second?.state).toBe("taken");
   if (second?.state !== "taken") throw new Error("missing retirement backup");
-  expect(second.bytes).toBeLessThan(first.bytes);
-  expect(pass(2*RETIREMENT_GRACE_MS)?.state).toBe("unchanged");
+  // A page copy keeps free pages. Check the actual rows in both snapshots.
+  function archiveRows(file: string) {
+    const copy = new Database(file,{ readonly: true });
+    try { return copy.query<{ n: number }, []>("SELECT COUNT(*) AS n FROM registry_archive").get()!.n; }
+    finally { copy.close(); }
+  }
+  expect(archiveRows(second.file)).toBe(archiveRows(first.file)-retired);
+  expect((await pass(2*RETIREMENT_GRACE_MS))?.state).toBe("unchanged");
 });
 
 test("reports superseded payloads protected by the high-water fence, including archive-only collections", () => {

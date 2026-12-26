@@ -67,6 +67,9 @@ const { MobileFocusView } = await import("./MobileFocusView");
 const { MobileSeatCard } = await import("./MobileSeatCard");
 const { createMobileNav, MobileNavContext } = await import("./mobileNav");
 const { fakeHistory } = await import("./mobileNavTestHistory");
+const { OnboardingWalk } = await import("../onboarding/OnboardingWalk");
+const { startInterfaceWalk } = await import("../onboarding/walkStop");
+const { takePendingSeatOpen } = await import("../orchestrator/draftPrefill");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
@@ -491,6 +494,44 @@ test("a refused designation lands on the row and inside the sheet, with the erro
   expect(posts).toHaveLength(2);
   expect(posts[1]!.body.clientRequestId).not.toBe(posts[0]!.body.clientRequestId);
 });
+
+for (const timing of ["before", "after"] as const) {
+  test(`a tour draft requested ${timing} mount opens once and leaves the board in place after creation`, async () => {
+    const files = [conversation({}), orchestrator];
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    document.body.append(host);
+    const root = createRoot(host);
+    roots.add(root);
+    const render = (show: boolean) => (
+      <MobileNavContext.Provider value={nav}>
+        <OnboardingWalk mobile project="atlas" projects={[]} onSelectProject={() => {}} />
+        {show ? view(files) : null}
+      </MobileNavContext.Provider>
+    );
+    const first = render(timing === "after");
+    flushSync(() => root.render(first));
+    flushSync(startInterfaceWalk);
+    await settle(root, first);
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-walk-entry-create]")!.click());
+    const board = render(true);
+    await settle(root, board);
+    expect(takePendingSeatOpen("atlas")).toBeNull();
+    expect(host.querySelector('[data-orchestrator-sheet-mode="create"]')).not.toBeNull();
+    postSeat = async () => {
+      seatAnswer = { seat: seat(), pending: null, exists: true };
+      return Response.json({ ok: true, state: "starting" });
+    };
+    flushSync(() => confirmButton(host).click());
+    await settle(root, board, 5);
+    host.ownerDocument.dispatchEvent(new Event("visibilitychange"));
+    await settle(root, board);
+    expect(host.querySelector('[data-walk-popover="1"]')).not.toBeNull();
+    expect(seatPosts()).toHaveLength(1);
+    expect(sheet(host)).toBeNull();
+    expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
+    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path")).toBe("/other.jsonl");
+  });
+}
 
 test("a created seat hands the phone off from the sheet into the standard focus view, with its composer", async () => {
   const files = [conversation({}), orchestrator];

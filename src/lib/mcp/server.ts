@@ -43,9 +43,12 @@ import { prototypePublishSchema } from "@/lib/prototypeReview/input";
 import { safeTelegramPost } from "@/lib/prototypeReview/telegramPostFailure";
 import type { LegatusHistoryProjection } from "@/lib/prototypeReview/legatusHistory";
 import { MCP_MAX_TOOL_INPUT_ELEMENTS } from "./inputLimits";
+import { receiptKey, requestDigest } from "./receiptIdentity";
+export { receiptKey, requestDigest } from "./receiptIdentity";
 
 import { FOCUS_TARGET_SHAPES } from "@/lib/attention/targets";
 import { statePath } from "@/lib/configDir";
+import { canRenewProjectStart, projectStartCheckpoint, startProjectInput, type ProjectStartCheckpoint } from "@/lib/projects/startContract";
 import { openCurrentDatabase } from "@/lib/state/currentDatabase";
 import { stateDatabaseBusy, stateLockAttempt, waitForStateLock } from "@/lib/state/lockWait";
 import { deferredBeforeAnyWriter, witnessStoreWriters } from "./admittedWriters";
@@ -73,7 +76,7 @@ import {
 import { PIPELINE_ACTIONS, PIPELINE_DISALLOWED_ROLE_IDS, PIPELINE_FAIL_EDGE_EXHAUSTIONS, STAGE_FINDING_SEVERITIES } from "@/lib/pipelines/types";
 import { procBackend } from "@/lib/proc";
 import { parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
-import { lessonTextLength, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_CHARS } from "@/lib/memory/roleTypes";
+import { lessonTextLength, ROLE_MEMORY_BOUNDS, RULE_LAYERS, RULE_MAX_CHARS, RULE_MIN_CHARS, WHY_MAX_CHARS, PROBLEM_MAX_CHARS, PROBLEM_EVIDENCE_MAX_CHARS } from "@/lib/memory/roleTypes";
 import { ROLE_IDS, type RoleId } from "@/lib/roles/types";
 import { SELECTED_TAIL_MAX_LINES } from "@/lib/selection/limits";
 import { renderTaskColorRule } from "@/lib/tasks/colorRule";
@@ -130,6 +133,7 @@ const RETIRED_FLOW_TOOL_REPLACEMENT = ["create_pipeline", "list_pipelines", "get
 const RETIRED_FLOW_TOOL_ANSWER = `${FLOW_RETIREMENT.error} Call ${RETIRED_FLOW_TOOL_REPLACEMENT.join(", ")}: a review runs as a reviewer run stage with a fail edge to a fix stage.`;
 
 export const MCP_TOOL_NAMES = [
+  "start_project",
   "grant_agent_browser_access",
   "voice_tools",
   "spawn_agent",
@@ -215,6 +219,7 @@ type ReceiptRetention = "bounded" | "durable";
 
 export const MUTATING_MCP_TOOL_NAMES = new Set<McpToolName>([
   "relay_clones",
+  "start_project",
   "grant_agent_browser_access",
   "recorded_check",
   "voice_tools",
@@ -358,6 +363,7 @@ export const isMutatingMcpTool = (tool: McpToolName): boolean => MUTATING_MCP_TO
  * between pipeline persistence and receipt completion.
  */
 const INTERRUPTED_RECOVERABLE_TOOLS: ReadonlySet<McpToolName> = new Set<McpToolName>([
+  "start_project",
   "recorded_check",
   // Deployment admission persists the key before starting work. A lost control
   // reply can therefore be reconciled through that same admission key.
@@ -467,6 +473,8 @@ export interface McpBoardRead {
 }
 
 export interface McpToolCallContext {
+  /** In-process access to the serving Viewer's original-key receipt. */
+  projectStartReceipts?: ProjectStartReceiptStore;
   responseAuthority?: McpResponseAuthority;
   /** Canonical target selected for this invocation before receipt admission. */
   receiptProject?: string;
@@ -924,6 +932,7 @@ export interface McpRequestBinding extends McpRequestBindingInput {
   /** Original arguments beneath a seat retry's nonce-bound storage digest. */
   seatMessageDigest?: string;
   claimedAt: string;
+  projectStart?: ProjectStartCheckpoint;
 }
 
 export interface McpReceiptRecord {
@@ -982,6 +991,37 @@ export interface McpRecoveryReceiptStore extends McpReceiptStore {
       row holds afterwards — the first terminal answer always wins. Recovery
       may save stronger terminal evidence alongside an ordinary acceptance. */
   settle(key: string, digest: string, result: McpToolResult, stage?: "settled" | "not-executed", recovery?: boolean, expectedBinding?: McpRequestBinding): McpToolResult | Promise<McpToolResult>;
+}
+
+export interface ProjectStartReceiptStore extends McpRecoveryReceiptStore {
+  updateProjectStart(key: string, digest: string, expected: McpRequestBinding, next: McpRequestBinding, assertCurrent: () => void): boolean | Promise<boolean>;
+  pendingProjectStarts(at: number, after: string, limit: number): string[] | Promise<string[]>;
+}
+
+export function supportsProjectStart(store: McpReceiptStore): store is ProjectStartReceiptStore {
+  const candidate = store as Partial<ProjectStartReceiptStore>;
+  return supportsMcpRecovery(store) && typeof candidate.updateProjectStart === "function"
+    && typeof candidate.pendingProjectStarts === "function";
+}
+
+function projectStartTransition(receipt: Receipt | undefined, digest: string, expected: McpRequestBinding,
+  next: McpRequestBinding, assertCurrent: () => void): Receipt | null {
+  if (!receipt || receipt.digest !== digest || receipt.result || !expected.projectStart || !next.projectStart
+    || (receipt.stage !== "claimed" && receipt.stage !== "dispatching"
+      && !(receipt.stage === "settled" && canRenewProjectStart(expected.projectStart, Date.now(), next.projectStart)
+        && next.projectStart.nextAt !== null && next.projectStart.deadline > Date.now()
+        && next.claimGeneration !== expected.claimGeneration))
+    || expected.projectStart.operationId !== next.projectStart.operationId
+    || JSON.stringify(receipt.binding) !== JSON.stringify(expected)) return null;
+  assertCurrent();
+  return { ...receipt, binding: next, stage: next.projectStart.nextAt === null ? "settled" : "dispatching" };
+}
+
+function pendingProjectStartKeys(entries: Iterable<[string, Receipt]>, at: number, after: string, limit: number): string[] {
+  return Array.from(entries).filter(([key, receipt]) => {
+    const due = receipt.binding?.projectStart?.nextAt;
+    return key > after && due != null && due <= at;
+  }).map(([key]) => key).sort().slice(0, limit);
 }
 
 export function supportsMcpRecovery(store: McpReceiptStore): store is McpRecoveryReceiptStore {
@@ -1081,6 +1121,17 @@ function receiptSettlement(
 
 export class MemoryMcpReceiptStore implements McpRecoveryReceiptStore {
   private readonly receipts = new Map<string, Receipt>();
+
+  updateProjectStart(...[key, digest, expected, next, assertCurrent]: Parameters<ProjectStartReceiptStore["updateProjectStart"]>): boolean {
+    const updated = projectStartTransition(this.receipts.get(key), digest, expected, next, assertCurrent);
+    if (!updated) return false;
+    this.receipts.set(key, updated);
+    return true;
+  }
+
+  pendingProjectStarts(at: number, after: string, limit: number): string[] {
+    return pendingProjectStartKeys(this.receipts, at, after, limit);
+  }
 
   claim(key: string, digest: string, _retention?: ReceiptRetention, binding?: McpRequestBinding, beforeClaim?: () => void): ReceiptClaim {
     beforeClaim?.();
@@ -1231,14 +1282,6 @@ function hasExactKeys(value: Record<string, unknown>, expected: string[]): boole
   return keys.length === expected.length && keys.every((key, index) => key === expected[index]);
 }
 
-/** A receipt's key: the tool, the owner its binding's `receiptScope` named
-    (hashed, so the key carries no identity), and the caller's request id. */
-function receiptKey(toolName: McpToolName, requestId: string, scope: string | null): string {
-  return scope === null
-    ? `${toolName}:${requestId}`
-    : `${toolName}@${crypto.createHash("sha256").update(scope).digest("hex").slice(0, 32)}:${requestId}`;
-}
-
 function receiptKeyParts(key: string): { toolName: McpToolName; requestId: string } | null {
   const separator = key.indexOf(":");
   if (separator <= 0) return null;
@@ -1300,6 +1343,9 @@ export function validRequestBinding(value: unknown, toolName?: McpToolName, requ
   if (value.seatMessageDigest !== undefined && (typeof value.seatMessageDigest !== "string" || !/^[a-f0-9]{64}$/.test(value.seatMessageDigest)
     || !value.seatMessageFence || value.toolName !== "send_message_to_orchestrator")) return false;
   if (value.claimGeneration !== undefined && (typeof value.claimGeneration !== "string" || !value.claimGeneration)) return false;
+  if (value.toolName === "start_project"
+    ? !projectStartCheckpoint.safeParse(value.projectStart).success
+    : value.projectStart !== undefined) return false;
   return true;
 }
 
@@ -1970,6 +2016,14 @@ function writeReceiptFile(filePath: string, state: ReceiptFile): void {
 export class FileMcpReceiptStore implements McpRecoveryReceiptStore {
   constructor(private readonly filePath: string) {}
 
+  updateProjectStart(...[key, digest, expected, next, assertCurrent]: Parameters<ProjectStartReceiptStore["updateProjectStart"]>): Promise<boolean> {
+    return this.transition(key, digest, receipt => projectStartTransition(receipt, digest, expected, next, assertCurrent));
+  }
+
+  pendingProjectStarts(at: number, after: string, limit: number): Promise<string[]> {
+    return withFileLock(this.filePath, () => pendingProjectStartKeys(Object.entries(readReceiptFile(this.filePath).mutationReceipts), at, after, limit));
+  }
+
   async claim(key: string, digest: string, retention: ReceiptRetention, binding?: McpRequestBinding, beforeClaim?: () => void): Promise<ReceiptClaim> {
     return withFileLock(this.filePath, () => {
       beforeClaim?.();
@@ -2105,6 +2159,12 @@ const receiptIndexes = declaredIndexes([
   `CREATE INDEX IF NOT EXISTS mcp_receipts_retention_sequence
         ON mcp_receipts(retention, sequence)`,
 ]);
+const projectStartReceiptIndexes = declaredIndexes([
+  `CREATE INDEX IF NOT EXISTS mcp_project_start_id ON mcp_receipts(json_extract(binding_json, '$.projectStart.operationId'))
+    WHERE receipt_key GLOB 'start_project@*'`,
+  `CREATE INDEX IF NOT EXISTS mcp_project_start_pending ON mcp_receipts(receipt_key, json_extract(binding_json, '$.projectStart.nextAt'))
+    WHERE receipt_key GLOB 'start_project@*' AND stage IN ('claimed', 'dispatching')`,
+]);
 
 export class McpReceiptsNotReadyError extends Error {
   constructor() {
@@ -2144,6 +2204,37 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
   private readonly now: () => number;
   /** Opened by the owner that prepares the schema; only it may run retention. */
   private readonly prepared: boolean;
+
+  updateProjectStart(...[key, digest, expected, next, assertCurrent]: Parameters<ProjectStartReceiptStore["updateProjectStart"]>): boolean {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.selectRow(key);
+      const record = row && this.recordOfRow(key, row);
+      const updated = projectStartTransition(record ? {
+        digest: record.digest, binding: record.binding ?? undefined, result: record.result ?? undefined,
+        stage: record.stage ?? undefined,
+      } : undefined, digest, expected, next, assertCurrent);
+      if (updated) {
+        const json = JSON.stringify(next);
+        this.db.query("UPDATE mcp_receipts SET binding_json = ?, stage = ?, storage_bytes = ? WHERE receipt_key = ?")
+          .run(json, updated.stage!, this.storageBytes(key, digest, null, json), key);
+      }
+      this.db.exec("COMMIT");
+      return updated !== null;
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  pendingProjectStarts(at: number, after: string, limit: number): string[] {
+    return this.db.query<{ receipt_key: string }, [string, number, number]>(`
+      SELECT receipt_key FROM mcp_receipts
+      WHERE receipt_key GLOB 'start_project@*' AND stage IN ('claimed', 'dispatching')
+        AND receipt_key > ? AND json_extract(binding_json, '$.projectStart.nextAt') <= ?
+      ORDER BY receipt_key LIMIT ?
+    `).all(after, at, limit).map(row => row.receipt_key);
+  }
 
   constructor(readonly filename: string, options: SqliteMcpReceiptStoreOptions = {}) {
     const prepare = mayRunStateStartupMutation(path.dirname(filename));
@@ -2572,6 +2663,7 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
       if (!columns.has("binding_json")) this.db.exec("ALTER TABLE mcp_receipts ADD COLUMN binding_json TEXT");
       if (!columns.has("stage")) this.db.exec("ALTER TABLE mcp_receipts ADD COLUMN stage TEXT");
       if (!columns.has("recovery_result_json")) this.db.exec("ALTER TABLE mcp_receipts ADD COLUMN recovery_result_json TEXT");
+      projectStartReceiptIndexes.install(this.db, path.dirname(this.filename));
       this.db.exec("COMMIT");
     } catch (error) {
       try { this.db.exec("ROLLBACK"); } catch { /* transaction already closed */ }
@@ -2716,7 +2808,7 @@ export class SqliteMcpReceiptStore implements McpRecoveryReceiptStore {
 export async function openAsyncMcpReceiptStore(
   filename: string,
   options: Omit<SqliteMcpReceiptStoreOptions, "busyTimeoutMs"> = {},
-): Promise<McpRecoveryReceiptStore & { close(): void }> {
+): Promise<ProjectStartReceiptStore & { close(): void }> {
   const attempt = <T>(phase: string, operation: () => T): Promise<T> =>
     withViewerOperation("mcp.receipts", () => waitForStateLock(`mcp.receipts.${phase}`,
       () => stateLockAttempt(`mcp.receipts.${phase}`, operation, "mcp-receipts"),
@@ -2731,20 +2823,10 @@ export async function openAsyncMcpReceiptStore(
     bindCreatedTarget: (...args) => attempt("bind", () => store.bindCreatedTarget(...args)),
     fenceUndispatched: (...args) => attempt("fence", () => store.fenceUndispatched(...args)),
     settle: (...args) => attempt("settle", () => store.settle(...args)),
+    updateProjectStart: (...args) => attempt("project-start-checkpoint", () => store.updateProjectStart(...args)),
+    pendingProjectStarts: (...args) => attempt("project-start-pending", () => store.pendingProjectStarts(...args)),
     close: () => store.close(),
   };
-}
-
-function stable(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stable);
-  if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
-    .sort(([left], [right]) => left.localeCompare(right))
-    .map(([key, child]) => [key, stable(child)]));
-}
-
-export function requestDigest(toolName: McpToolName, args: McpToolArgs): string {
-  return crypto.createHash("sha256").update(JSON.stringify(stable({ toolName, args }))).digest("hex");
 }
 
 /** Keep the existing key so an unbound legacy claim cannot be replayed or
@@ -3222,8 +3304,9 @@ export function createMcpToolService(
       const pageCaller = mcpPageCursorCaller();
       const normalized = normalizeBoundedMcpNumerics(typedTool, args);
       let effectiveArgs = normalized.args;
-      // Receipt pages depend on current project access and retry authority on every call.
-      const recordedRead = typedTool === "recorded_check" && effectiveArgs.action === "read";
+      // These keyed reads depend on current authority, even when the request key repeats.
+      const keyedLiveRead = (typedTool === "recorded_check" && effectiveArgs.action === "read")
+        || (typedTool === "voice_tools" && (effectiveArgs.action === "status" || effectiveArgs.action === "list"));
       const liveHistory = Boolean(context.workspaceTranscript)
         && (typedTool === "get_conversation" || typedTool === "conversation_messages" || typedTool === "search_transcripts");
       const dismissalTarget = typedTool === "dismiss_attention" && isRecord(effectiveArgs.target) ? effectiveArgs.target : null;
@@ -3232,7 +3315,7 @@ export function createMcpToolService(
         || (dismissalTarget?.kind === "unconfirmed-delivery" && dismissalTarget.operationId === undefined)
         || (typedTool === "relay_clones" && (effectiveArgs.action === "list" || effectiveArgs.action === "status"
           || effectiveArgs.action === "avatar" && typeof effectiveArgs.jobId === "string"))
-        || recordedRead
+        || keyedLiveRead
         || (typedTool === "backfill_worktree_projects" && effectiveArgs.dryRun !== false)
         || (["codex_cloud_environment", "claude_cloud_task"].includes(typedTool) && effectiveArgs.action === "read" && effectiveArgs.clientRequestId === undefined)
         || (effectiveArgs.clientRequestId === undefined && OPTIONAL_READ_KEY_TOOLS.has(typedTool));
@@ -3293,7 +3376,7 @@ export function createMcpToolService(
         // Media SHA-256 is content verification data used by the caller.
         const exactHistoryMedia = typedTool === "relay_service_tools" || typedTool === "relay_owner_history" && effectiveArgs.action === "media";
         const exactForm = typedTool === "read_prototype_review" && effectiveArgs.reviewId !== undefined;
-        if (effectiveArgs.full !== true && !exactForm && dismissalTarget?.kind !== "unconfirmed-delivery" && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && typedTool !== "relay_clones" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
+        if (effectiveArgs.full !== true && typedTool !== "start_project" && !exactForm && dismissalTarget?.kind !== "unconfirmed-delivery" && typedTool !== "recorded_check" && typedTool !== "relay_trusted_requesters" && typedTool !== "relay_clones" && !exactHistoryMedia && !(typedTool === "curate_rules" && effectiveArgs.action === "apply")) result = shortIdsInAnswer(result);
         if (rawRelayResults && result && typeof result === "object") {
           Object.defineProperty(result, MCP_PAGE_CURSOR_RAW_RELAY_RESULTS, { value: rawRelayResults });
         }
@@ -3335,8 +3418,8 @@ export function createMcpToolService(
       // Omitted keys on pure reads mean a fresh observation, without a receipt.
       // Private reads bypass receipts with explicit keys too; other keyed reads replay below.
       if (bypassReceipt) {
-        const responseRequestId = recordedRead || liveHistory ? requestId : null;
-        if (recordedRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
+        const responseRequestId = keyedLiveRead || liveHistory ? requestId : null;
+        if (keyedLiveRead && !requestId) return finish(failure(typedTool, null, "invalid_request", "clientRequestId is required", false), "failure");
         const verdict = permit();
         if (verdict && !verdict.allowed) return finish(failure(typedTool, responseRequestId, verdict.code, verdict.error, false), "failure");
         try {
@@ -3368,6 +3451,23 @@ export function createMcpToolService(
       const verdict = permit();
       if (verdict && !verdict.allowed) {
         return finish(failure(typedTool, requestId, verdict.code, verdict.error, false), "failure");
+      }
+      if (typedTool === "start_project") {
+        const parsed = startProjectInput.safeParse(effectiveArgs);
+        if (!parsed.success) return finish(failure(typedTool, requestId, "invalid_request", "start_project arguments are invalid", false), "failure");
+        if (!supportsProjectStart(receipts)) {
+          return finish(failure(typedTool, requestId, "receipts_not_ready", "project start receipts are unavailable", true), "failure");
+        }
+        try {
+          const payload = await bindings.start_project(parsed.data, { ...context, projectStartReceipts: receipts });
+          return finish({ ...payload, ok: true, toolName: typedTool, clientRequestId: requestId, replayed: payload.replayed === true }, "success");
+        } catch (error) {
+          const refusal = error instanceof McpToolRefusal ? error.details : {};
+          return finish(failure(typedTool, requestId,
+            typeof refusal.code === "string" ? refusal.code : "outcome_unknown",
+            error instanceof McpToolRefusal ? error.message : "project start could not be resolved",
+            refusal.retryable === true, false, refusal), "failure");
+        }
       }
       let receiptTarget: McpReceiptAccess | undefined;
       // Identity is pinned to this invocation and rechecked at claim admission.
@@ -4547,7 +4647,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Create a Delegatus pipeline through the pipeline engine: a stage graph of agent conversations run in one worktree.",
     "Cloud stages resolve an omitted model from the bound role. A role without a concrete model needs an explicit model so provider model fidelity can be checked. A Cloud stage with a source conversation requires a non-empty inputContext.handoffDigest before admission (not-executed on refusal). Codex Cloud failures stop the stage with their reason; a local run requires an explicit runtime override. list_pipelines and get_pipeline expose each attempt's execution with requestedRuntime, executionRuntime and reason; local-after-cloud-failure identifies historical fallbacks.",
     "`taskIds` binds the pipeline to existing board tasks in the same call (#1720): every stage launch reads that list and joins those tasks, and a pipeline created without it is given a placeholder task of its own.",
-    "`finishesTask` marks this pipeline as the one that finishes its tasks (#2187): true for every linked task, or a list of ids from taskIds (others are dropped and named in `finishesTaskDropped`). With the project's merge setting on, a marked lane's task moves to Done when its PR merges; with it off, when the lane completes. Either way it waits for every other started pipeline on the task to end. Default off; set it only when this lane's PR delivers the whole task.",
+    "`finishesTask` marks this pipeline as the one that finishes its tasks (#2187): true for every linked task, or a list of ids from taskIds (others are dropped and named in `finishesTaskDropped`). Done waits for completion, any linked PR to merge even with automatic merging off, and every other started pipeline on the task to end. The flag defaults to off. Set it only when this lane's PR delivers the whole task.",
     "Stages are a graph, not a list: each stage names its pass successor with `next` (a stage id, or null to end the chain), and a run stage may name a fail successor with `onFail` ({to, maxRounds?, onExhausted?}). `maxRounds` defaults to 3; more requires an explicit value. What happens when the last review fails is `onExhausted`. advance (default): the fix stage (`to`) takes the last findings. After that fix, a nonterminal gate follows its pass edge. A terminal gate (next:null) completes after the last fix passes. Its findings stay in the lane record. stop-after-fix: after that fix the lane waits for the operator in needs_review. park: stop before the fix. A fail loop from another gate permits a fresh handoff; the round count remains cumulative. `next` defaults to null, so a plan whose stages never set it is a set of disconnected stages, not a chain.",
     "A review is a run stage with role reviewer (read-only by its role) whose onFail names a fix stage, and the fix stage's next is the reviewer while budget remains. The fixer is builder mode=apply-fixes: it fixes every handed finding except latency or long-task findings below the stop rule (less than 2× base and not user-felt), which it records as PR notes; it also fixes every in-spec discovery immediately, adds focused checks, and leaves grading to reviewers. It never returns fail for its own discovery: it fixes it or lists an outside-spec observation under Notes. A self-fail with a new committed head, without blocked:true, proceeds to review with the fixer's findings as notes while budget remains; after the final budget fix, finish the lane and never propose another review in a form, question or successor lane. The seat brings the lane to merge under its project setting, then files retained findings as board tasks. A fail with no new head still parks with its reason. New `review-loop` definitions refuse with STAGE_KIND_RETIRED. Stored legacy definitions remain readable and support explicit conversion preview before start.",
     "Runtime overrides (engine, model, effort, access) belong on the stage; `role` carries only `roleId` and its `params`. access is the repository-mutation policy enforced at settlement. sandbox is the independent tool/network boundary, defaults to full, and never changes the repository policy.",
@@ -4576,7 +4676,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Every accepted call is recorded on the pipeline with the calling conversation, the attempt and the time.",
     "When the project keeps learned rules, the first accepted report of a stage that is not a review carries lessonRequest: answer it with leave_lesson before the turn ends.",
   ].join(" "),
-  curate_rules: "Only the machine's live scheduled curator conversation may call. read lists this pass's scopes, operator decision evidence, import batch and any one-time machine budgetSweep candidate counts. Read scope decisions and follow its cursor. adoptDecision uses an evidence id in the pass, optional literal quote, target, rule, why and note. Order with decision:<evidence-id>. The server sets the author. Scope imports reads up to 40 candidate parts / 64 KB, with every occurrence; adopt/drop/defer account for that entire batch. adopt orders use adopt:<candidate>:<index>. Ordinary scope reads page its active rules, versions, budget archives, unexplained sweep archives, recent departures, role scaffold, role attempts and other-project evidence within 24 KB (follow cursor). apply accounts for every active rule of the named scopes at their read revisions, orders survivors best first, and can rewrite, merge, move, split, archive active rules with reasons or restore. For a sweepCandidate staying archived, use reviewArchive with the same fields as archive. Leave other unchanged archives alone. Every change needs a note: 1–1000 UTF-16 code units after schema trimming, recommended target 750. Rule/why bounds count normalized Unicode code points, 20–300/1–160. Role moves up to project or machine require why every role there acts on it. Split placeholders: split:<source-id>:1 for the second part and so on; the first keeps its id. Read always returns a fresh authorized observation. A committed apply returns its operation identity, revisions, placeholders, counts and maintenance status; exact-key replay returns that historical disposition. Changed arguments conflict. Pending maintenance grants no publication permission. For new work after CURATE_STALE, read again. An authority refusal can withhold a committed result. problem [{id, statement, evidence, note}] transfers a concrete defect or mismatch to its original project seat agenda and archives it reversibly. The seat decides whether to propose a task or issue and asks the operator; create none yourself. Writes stay local. Operator-kept rules remain whole and active. Earlier texts and pass history are immutable and reversible from the learned-rules window.",
+  curate_rules: "Only the machine's live scheduled curator conversation may call. read lists this pass's scopes, operator decision evidence, import batch and any one-time machine budgetSweep candidate counts. Read scope decisions and follow its cursor. adoptDecision uses an evidence id in the pass, optional literal quote, target, rule, why and note. Order with decision:<evidence-id>. The server sets the author. Scope imports reads up to 40 candidate parts / 64 KB, with every occurrence; adopt/drop/defer account for that entire batch. adopt orders use adopt:<candidate>:<index>. Ordinary scope reads page its active rules, versions, budget archives, unexplained sweep archives, recent departures, role scaffold, role attempts and other-project evidence within 24 KB (follow cursor). apply accounts for every active rule of the named scopes at their read revisions, orders survivors best first, and can rewrite, merge, move, split, archive active rules with reasons or restore. For a sweepCandidate staying archived, use reviewArchive with the same fields as archive. Leave other unchanged archives alone. layer [{id, layer, parent?}] places a surviving rule among the layers and needs no note: principle (one sentence of at most 200 code points, only in role:*:<role> or machine, always delivered up to 3 000 code points), practice or specific. parent is the id of an active principle that every reader of the rule also reads; leaving it out clears it. Split, adopt and decision placeholders are accepted. A scope read lists the principles in wider scopes; the inventory counts unlayered rules. Every other change needs a note: 1–1000 UTF-16 code units after schema trimming, recommended target 750. Rule/why bounds count normalized Unicode code points, 20–300/1–160. Role moves up to project or machine require why every role there acts on it. Split placeholders: split:<source-id>:1 for the second part and so on; the first keeps its id. Read always returns a fresh authorized observation. A committed apply returns its operation identity, revisions, placeholders, counts and maintenance status; exact-key replay returns that historical disposition. Changed arguments conflict. Pending maintenance grants no publication permission. For new work after CURATE_STALE, read again. An authority refusal can withhold a committed result. problem [{id, statement, evidence, note}] transfers a concrete defect or mismatch to its original project seat agenda and archives it reversibly. The seat decides whether to propose a task or issue and asks the operator; create none yourself. Writes stay local. Operator-kept rules remain whole and active. Earlier texts and pass history are immutable and reversible from the learned-rules window.",
   leave_lesson: [
     "If the answer is store_busy with details.nextAction set to retry-same-key, repeat the call with the same clientRequestId and identical arguments.",
     "When an operator corrects a result or reveals a misunderstood task, call in that same turn with correction:true and lesson, naming the misread in why and the preventing practice in rule at the narrowest true level. This includes seat-relayed corrections. Any recorded stage conversation, including a clean or review role, may leave corrections before stage_report or after settlement; each call is independent of the closing request. A registered role conversation outside a pipeline may also leave corrections, using its server-attributed role and project. Correction calls carry no applied/misled measurements. New work alone needs no correction lesson.",
@@ -4584,7 +4684,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
     "Any stage answer may include applied and misled, each up to five distinct exact ids of rules this attempt received: applied changed what you did; misled was wrong or stale. An id may appear in only one field. These measurements are optional and may accompany none, lesson, rewrite or problem.",
     "A project's designated orchestrator seat may also call unasked, with lesson or rewrite, for a practice that can come back; a defect goes to a board task (create_task). While Delegatus memory is on, the operator's own root conversation may call unasked too, with lesson at scope project or machine or with rewrite of a rule it reads or a Legatus rule adopted from an operator form in this project. Write no names of people, accounts, emails, tokens, ids or absolute paths.",
     "Answer the lesson request after stage_report exactly once with rewrite {id, rule, why}, lesson {scope, role?, rule, why}, problem {statement, evidence}, or none (usual for a stage handed no findings; on a fix round, say why the class cannot recur).",
-    "A new lesson must change what this role does on a different task and use the narrowest true level: own-role work here; every role in this project; or every role in every project on this machine. The curator alone widens role rules across projects.",
+    "A new lesson must change what this role does on a different task and use the narrowest true level: own-role work here; every role in this project; or every role in every project on this machine. The curator alone widens role rules across projects and rewrites them there. Leave revisions to those rules as project-local role lessons.",
     "Rewrite an active rule this stage reads, keeping its id and level and a reversible version. A lesson is active immediately. Task narration belongs only in the stage report: a fixed identifier check refuses it and stores nothing.",
     "Report a concrete project defect, inconsistency or documentation/specification mismatch with problem and evidence. It goes to the project's designated seat as a wake item; the seat decides whether to propose a task or issue and asks the operator. Agents create none from this answer. A statement of what is broken goes to problem; a way that works may name the script or file it uses. Machine rules must hold across projects.",
     "The server resolves the conversation's attempt. Clean roles and review gates leave only correction lessons. Every accepted closing answer consumes the request; refusals leave it open. Why stays on the record and out of startup instructions. Privacy detectors give hints; they do not refuse lessons.",
@@ -4593,7 +4693,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   list_conversations: "List scanned Delegatus conversations with durable ids and transcript paths, compact titles by default, within a 12 KB answer budget. project/query filters run server-side. Follow nextCursor as cursor for the next page. partial:true means a query ran out of time and nextCursor continues it, even from an empty page. compact:false retains full titles; get_conversation reads a full conversation.",
   search_transcripts: "Search indexed user and assistant message bodies across engines and accounts. Ask it \"has this been solved before?\", using several phrasings, project-scoped then unscoped. Default relevance ranks conversations by query coverage and returns six conversations with up to three linked fragments each. Check matched, missing and interpretedAs. A unit ending in ~ matched loosely, by a compound term's parts near each other or by an identifier prefix: its fragment decides whether the hit is on topic. Copies fold into alsoIn. Open a hit with conversation_messages at transcriptPath and timestamp as since. order: newest returns matching messages newest first, requiring every query unit. byteOffset and lineNumber pin the exact line. Pass nextCursor unchanged to continue the snapshot. project accepts a key, repository name or path; an unrecognised value searches everywhere and projectScope says so. Queries read only the index, never transcript files.",
   backfill_worktree_projects: "Read-only diagnostic for the automatic worktree project recovery that runs at Viewer startup and after full catalog rescans. dryRun defaults to true and writes nothing, including no MCP receipt. dryRun:false is refused. Optional project narrows the target repository. Reports corroborated folded candidates and leftAlone entries with reasons.",
-  search_memory: "Search Claude and Codex memories, global instructions, single-fact skills and active learned role rules. Role rules use their exact r_ ids and are read live from the role-memory store. Supply query with optional project and kind; results rank by text relevance and include source paths, kinds, scopes and dates, bounded to 16 KB. Omit project for cross-project search. Supply a hit id in a second call to open its bounded body and record an opened outcome. Background information may be stale; verify the source before relying on it. The engines remain the only writers of their memory stores.",
+  search_memory: "Search Claude and Codex memories, global instructions, single-fact skills and active learned role rules. Role rules use their exact r_ ids and are read live from the role-memory store. Supply query with optional project and kind: a question or a few words. Hits rank by how many query words they hold and how rare those are; match is exact, strong or weak, with matched and missing words. Bounded to 16 KB. Omit project for cross-project search. Supply a hit id in a second call to open its bounded body and record an opened outcome. Background information may be stale; verify the source before relying on it. The engines remain the only writers of their memory stores.",
   get_conversation: "Read a conversation summary and its recent messages and tools, newest kept within an answer budget: each record keeps its first maxChars characters with truncated:true when cut, and omitted counts the older records left out. full:true returns complete records and tail lines. With tailLines, conversationId or selectedContext uses the bounded identity path, while transcriptPath uses the validated pinned reader; both return a bounded raw tail without a corpus scan. For normalized, filtered, paged messages use conversation_messages.",
   conversation_deliverability: "Read whether one conversation currently has a deliverable host from the durable registry record. An accepted resume stays synchronizing until the current generation records a claimed process; reclaimed, orphaned (the engine runs but its recorded owner process is gone), synchronizing, superseded, and unknown are distinct conditions. `queue` lists accepted sends that are not settled; a deliverable host can still have sends waiting behind an unclaimed `headOperationId`.",
   conversation_messages: "Read one conversation newest-first as engine-normalized records; Claude and Codex return the same shape, while hook attachments and usage envelopes are omitted. Identity accepts conversationId, transcriptPath, or selectedContext and resolves through the same bounded paths as get_conversation. kinds is a non-empty subset of message | reasoning | tool_call | tool_result | trace (default message). roles is a non-empty subset of user | assistant | system | tool (default all). since is an inclusive ISO timestamp lower bound. limit clamps to 1..200 (default 20); maxChars clamps to 1..16000 (default 4000), and truncated marks cut text after secret redaction. Records are newest-first. Pass the opaque cursor unchanged with an omitted or fresh clientRequestId for each next-older page while hasMore is true; cursors are bound to the transcript and filters. A normal empty page returns records: []. File work is bounded by the page, so a 100 MB rollout is never parsed in full.",
@@ -4645,6 +4745,7 @@ const TOOL_DESCRIPTIONS: Record<McpToolName, string> = {
   bridge_directive: "Relay the user's intent to the designated manager. The recipient and the delivery id are derived server-side, so a retry of the same root turn is one instruction, never two.",
   get_orchestrator: "Read a project's designated orchestrator: designation, health and activity, model and prompt version, transcript size, message/tool/compaction counts, context usage against its model's configured window (clearly labelled when estimated), predecessor lineage, and a bounded rotation recommendation — STRONGLY_RECOMMEND_ROTATION once usage reaches the configured threshold. Compact by default: the seat record without its mandate and role table, and counts for intentHistory and lineage; full:true returns them whole. Words only: it never rotates, creates, or interrupts anything itself.",
   create_orchestrator: "Create a project's orchestrator or adopt one eligible registered conversation: designate it as the project's selected orchestrator and deliver the approved versioned mandate (editable). Idempotent by clientRequestId.",
+  start_project: "From the current designated orchestrator, start an explicitly new or existing local project and convey its initial task. Returns a durable operation ID and observed progress. Use the identical clientRequestId and inputs with recoveryOnly to look up that operation.",
   send_message_to_orchestrator: [
     "Legatus sends a message to a local project seat as an agenda item for its next wake. Set urgent to send directly. A busy seat receives it at its next turn boundary. Messages over 1200 UTF-16 units or 1400 JSON-encoded units arrive as a preview with a full text file path. To reach a seat on another machine, Legatus asks the shared project's local seat to relay.",
     "A designated orchestrator seat may relay to another project's designated seat, or to Legatus on this machine with project \"legatus\" in any letter case. That name always resolves to the currently designated Legatus conversation and is refused with legatus_not_designated when there is none. The recipient sees the sending project and agent authorship, never operator authority. A live owner-tier relay verified by the paired service may also hand the owner's request to a designated seat with operator authority; the server quotes the original owner request and retains agent authorship. A resolved Telegram report reply includes the stored report and is bound to its project and source seat; forward the approval verbatim. Ask one short question for an unresolved ambiguous approval before creating work. Other workers, non-owner relays, pipeline stages, deputies and unidentified callers are refused. If a handoff fails, carry on with your available tools or explain the failure and the owner's concrete next action. Owner relay board tasks default to assigned so the seat tick can wake on unstarted-task; report the task and project, checking that a seat and its tick are enabled. Seat relays must omit Delegatus authority markers and bridge trailers; a seat cannot create a missing recipient. The operator's voice gateway keeps its existing path.",
@@ -4954,6 +5055,9 @@ const taskSummaryInputSchema = z.object({
   left: storedUtf16Text(TASK_SUMMARY_LEFT_LIMIT, 0, collapseSpaces, "whitespace collapse and trimming").optional(),
 });
 
+// A curator must be able to keep and layer a whole scope in one partition.
+// Even ignoring ids and line formatting, every new rule costs RULE_MIN_CHARS.
+const curatorScopeCapacity = Math.floor(Math.max(...Object.values(ROLE_MEMORY_BOUNDS)) / RULE_MIN_CHARS);
 const curatorArchiveSchema = z.array(z.object({ id: z.string(), reason: z.enum(["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate", "budget"]), against: z.string().optional(), where: z.string().max(512).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional();
 
 export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
@@ -4963,6 +5067,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     project: z.string().min(1).max(512).optional().describe("A repository key or name to share on both machines with this link; a seat names its own project.") }).strict(),
   link_share_project: z.object({ clientRequestId: clientRequestIdSchema, project: z.string().min(1).max(512).optional(),
     machine: z.string().min(1).max(100).optional().describe("A linked machine's name or install id.") }).strict(),
+  start_project: startProjectInput,
   github_app_connect: z.object({ clientRequestId: clientRequestIdSchema, repository: z.string().min(1).max(1024), owner: z.string().min(1).max(39).optional(),
     permissions: z.record(z.string().regex(/^[a-z][a-z_]{0,63}$/), z.enum(["read", "write"])).optional() }).strict(),
   pipeline_checks: z.object({ clientRequestId: clientRequestIdSchema, pipelineId: entityIdSchema, stageId: entityIdSchema.optional(), scope: z.enum(["stage", "lane", "project"]), execution: z.enum(["cloud", "local"]).nullable() }),
@@ -5212,7 +5317,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     taskIds: z.array(z.string()).optional()
       .describe("Board tasks this pipeline's work belongs to (#1720), recorded durably on the pipeline. EVERY stage launch — run, review-loop, retry, fail branch — reads this list at launch time and joins those tasks, so passing it in the create call is what keeps one product outcome on one card; a pipeline created without it is given a placeholder task of its own. Each id must name an existing task in the pipeline's project. pipeline_action \"link-task\" adds one afterwards, for the stages that have not started yet."),
     finishesTask: z.union([z.boolean(), z.array(z.string())]).optional()
-      .describe("#2187: true marks every task in taskIds as one this pipeline finishes; a list marks those ids, and an id outside taskIds is dropped and named in the answer's finishesTaskDropped. A marked lane's task moves to Done when the lane completes (merge setting off) or when its PR merges (on), once no other started pipeline on the task is open. pipeline_action link-task with finishes changes it later."),
+      .describe("#2187: true marks every task in taskIds as one this pipeline finishes; a list marks those ids, and an id outside taskIds is dropped and named in the answer's finishesTaskDropped. Done waits for completion, any linked PR to merge even with automatic merging off, and every other started pipeline on the task to end. pipeline_action link-task with finishes changes it later."),
     spec: z.string().optional().describe("Acceptance criteria shared by every stage. Set latency and long-task bounds relative to base. Block at ≥2× base or when users would feel the change. Record smaller misses of absolute targets as PR notes."),
     inputContext: z.object({ taskDetails: z.string().optional(), handoffDigest: z.string().optional(),
       skillPaths: z.array(z.string()).optional() }).strict().optional()
@@ -5285,7 +5390,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     part: z.boolean().optional().describe("attach-link only. True marks partial issue delivery. False authorizes closure when the lane lands. Omission preserves the stored intent."),
     kind: z.enum(["pr", "issue"]).optional().describe("attach-link only: whether link names a pull request or an issue, when the number alone leaves it open."),
     taskId: z.string().min(1).optional().describe("link-task and unlink-task: the board task. unlink-task also clears finishes for it."),
-    finishes: z.boolean().optional().describe("link-task only (#2187): whether this pipeline finishes the task. An upsert: on a task already linked it only sets or clears the flag; absent leaves it as it is. A marked lane's task moves to Done when the lane completes (merge setting off) or its PR merges (on), once no other started pipeline on the task is open."),
+    finishes: z.boolean().optional().describe("link-task only (#2187): whether this pipeline finishes the task. An upsert: on a task already linked it only sets or clears the flag; absent leaves it as it is. Done waits for completion, any linked PR to merge even with automatic merging off, and every other started pipeline on the task to end."),
   }).passthrough().superRefine((args, ctx) => {
     if (args.action === "set-merge-hold" && args.mergeHold === undefined) {
       ctx.addIssue({ code: "custom", path: ["mergeHold"], message: "set-merge-hold requires mergeHold" });
@@ -5327,7 +5432,7 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     clientRequestId: clientRequestIdSchema,
     action: z.enum(["read", "apply"]),
     scope: z.string().min(1).max(512).optional(), cursor: z.string().max(2048).optional(),
-    scopes: z.array(z.object({ scope: z.string().min(1).max(512), revision: z.number().int().nonnegative(), order: z.array(z.string().min(1).max(128)).max(512) }).strict()).min(1).max(64).optional(),
+    scopes: z.array(z.object({ scope: z.string().min(1).max(512), revision: z.number().int().nonnegative(), order: z.array(z.string().min(1).max(128)).max(curatorScopeCapacity) }).strict()).min(1).max(64).optional(),
     rewrite: z.array(z.object({ id: z.string(), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS), why: lessonTextSchema(1, WHY_MAX_CHARS).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
     merge: z.array(z.object({ into: z.string(), from: z.array(z.string()).min(1).max(512), rule: lessonTextSchema(RULE_MIN_CHARS, RULE_MAX_CHARS), why: lessonTextSchema(1, WHY_MAX_CHARS).optional(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
     move: z.array(z.object({ id: z.string(), to: z.string(), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
@@ -5343,8 +5448,9 @@ export const TOOL_INPUT_SCHEMAS: Record<McpToolName, z.ZodObject> = {
     drop: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512), reason: z.enum(["task-specific", "stale", "in-code", "in-instructions", "no-reader", "contradicted", "duplicate"]), where: z.string().max(512).optional(), note: utf16Text(1000, 1, true), forRoom: z.boolean().optional() }).strict()).max(40).optional(),
     defer: z.array(z.object({ candidate: z.string(), occurrences: z.array(z.string()).min(1).max(512) }).strict()).max(40).optional(),
     restore: z.array(z.string()).max(512).optional(),
+    layer: z.array(z.object({ id: z.string().min(1).max(128), layer: z.enum(RULE_LAYERS), parent: z.string().min(1).max(128).optional() }).strict()).max(curatorScopeCapacity).optional(),
     problem: z.array(z.object({ id: z.string(), statement: lessonTextSchema(1, PROBLEM_MAX_CHARS), evidence: lessonTextSchema(1, PROBLEM_EVIDENCE_MAX_CHARS), note: utf16Text(1000, 1, true) }).strict()).max(512).optional(),
-  }).strict().refine(args => args.action === "read" ? ![args.scopes, args.rewrite, args.merge, args.move, args.split, args.archive, args.reviewArchive, args.restore, args.problem, args.adopt, args.adoptDecision, args.drop, args.defer].some(value => value !== undefined) : !!args.scopes && args.scope === undefined && args.cursor === undefined, "read takes scope/cursor; apply takes scopes and editorial operations"),
+  }).strict().refine(args => args.action === "read" ? ![args.scopes, args.rewrite, args.merge, args.move, args.split, args.archive, args.reviewArchive, args.restore, args.layer, args.problem, args.adopt, args.adoptDecision, args.drop, args.defer].some(value => value !== undefined) : !!args.scopes && args.scope === undefined && args.cursor === undefined, "read takes scope/cursor; apply takes scopes and editorial operations"),
   leave_lesson: z.object({
     clientRequestId: clientRequestIdSchema,
     correction: z.literal(true).optional().describe("A same-turn operator correction lesson, independent of the closing stage request."),

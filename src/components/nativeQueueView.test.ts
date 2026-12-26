@@ -75,6 +75,16 @@ test("an entry Codex has not acknowledged sorts last and offers nothing but wait
   expect(projected.notice).toEqual({ code: "pending", count: 1 });
 });
 
+test("a teammate's message Delegatus holds is not described as waiting for Codex", () => {
+  const base = entry({ entryId: "held", nativeSubmissionId: null, state: "admitted", mutationOperationId: "op-held" });
+  const held = { ...base, versions: [{ ...base.versions[0]!, origin: { kind: "operator" as const, teammate: true as const } }] };
+  const projected = view({ entries: [held], native: { threadId: "thread-1", items: [], stale: false }, turn: "running" });
+  expect(projected.rows[0]).toMatchObject({ actions: [], blocked: { code: "held" } });
+  expect(projected.notice).toBeNull();
+  /* The owner's own entry goes to Codex and does wait for its answer. */
+  expect(view({ entries: [base], native: { threadId: "thread-1", items: [], stale: false } }).notice).toEqual({ code: "pending", count: 1 });
+});
+
 test("a dispatched entry can no longer be changed by anything", () => {
   const projected = view({
     entries: [entry({ entryId: "a", dispatchedRevision: 1, dispatchedTurnId: "turn-1", state: "dispatching" })],

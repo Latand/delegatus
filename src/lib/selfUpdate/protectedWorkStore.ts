@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { DeploymentWorkVerdict } from "@/lib/runtime/contracts";
 import { writeJsonDurably } from "@/lib/state/durableJson";
 import { FileTransactionAdmissionError, withFileTransactionAttempt } from "@/lib/state/fileTransaction";
-import { inventoryName, readInventory, summarizeInventory, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
+import { inventoryName, readInventory, summarizeInventory, validWorkItems, type CutIdentity, type WorkInventory } from "./protectedWorkInventory";
 
 export const pendingDirectory = (dir: string) => join(dir, "protected-work", "pending");
 export const pendingFile = (dir: string, id: string) => join(pendingDirectory(dir), encodeURIComponent(id) + ".json");
@@ -34,7 +34,7 @@ export function readPending(dir: string, id: string): PendingWork {
 export function readCompact(dir: string, id: string): DeploymentWorkVerdict | undefined {
   try {
     const receipt = JSON.parse(readFileSync(compactFile(dir, id), "utf8"));
-    if (receipt.inventory === `self-update/${inventoryName(id)}` && Array.isArray(receipt.items)
+    if (receipt.inventory === `self-update/${inventoryName(id)}` && validWorkItems(receipt)
       && ["observing", "recovered", "needs_decision"].includes(receipt.state)
       && Number.isFinite(Date.parse(receipt.deadlineAt))) return receipt;
   } catch { /* The individual inventory can repair a damaged compact copy. */ }
@@ -42,7 +42,7 @@ export function readCompact(dir: string, id: string): DeploymentWorkVerdict | un
 
 export function saveObservation(dir: string, id: string, report: WorkInventory) {
   writeJsonDurably(join(dir, inventoryName(id)), report, { space: 0 });
-  const verdict = summarizeInventory(report);
+  const verdict = summarizeInventory(report, "all");
   writeJsonDurably(compactFile(dir, id), verdict, { space: 0 });
   if (verdict.settledAt) rmSync(pendingFile(dir, id), { force: true });
   return verdict;

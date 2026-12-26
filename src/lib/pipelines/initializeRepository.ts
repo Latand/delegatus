@@ -1,5 +1,7 @@
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import { constants } from "node:fs";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 
@@ -12,6 +14,7 @@ import { projectSuccessionFor, recordProjectSuccessions } from "@/lib/projects/s
 import { globalCache } from "@/lib/scanner/caches";
 import { withFileTransaction } from "@/lib/state/fileTransaction";
 import { waitForStateLock } from "@/lib/state/lockWait";
+import { publishNoReplace } from "./dependencyScratch";
 import { canonicalSensitiveText } from "@/lib/privacy/canonicalText";
 import { knownProviderSecretOffset } from "@/lib/accounts/providerSecretRedaction";
 import { AUTHORIZATION_HEADER, BEARER_TOKEN, COOKIE_HEADER, JWT_PATTERN, TOKEN_FAMILY_PATTERN } from "@/lib/view/compactText";
@@ -91,7 +94,7 @@ async function ownMetadata(candidate: string): Promise<string | null> {
   return [stat.dev, stat.ino, stat.mtimeMs].join(":");
 }
 
-async function safeRoot(candidate: string): Promise<void> {
+export async function assertSafeRepositoryRoot(candidate: string): Promise<void> {
   const homes = [os.homedir(), os.userInfo().homedir, process.env.HOME].filter((value): value is string => !!value);
   for (const home of homes) if (inside(await canonical(home), candidate)) throw new Error("initialization refused for the home directory or its ancestors");
   const configs = [process.env.XDG_CONFIG_HOME || path.join(os.homedir(), ".config")];
@@ -183,7 +186,8 @@ function gitEnvironment(): Partial<NodeJS.ProcessEnv> {
   for (const key of Object.keys(process.env)) if (key.startsWith("GIT_")) env[key] = undefined;
   return { ...env, GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null", ...controllerCommitIdentityEnv() };
 }
-async function git(cwd: string, args: string[]) {
+async function git(cwd: string, args: string[], assertCurrent?: () => void) {
+  assertCurrent?.();
   const result = await realExec("git", args, cwd, gitEnvironment(), { timeoutMs: 15_000, maxOutputBytes: 256_000 });
   if (result.code !== 0) throw new Error("local repository preparation failed; no file contents were reported");
   return result.stdout.trim();
@@ -210,17 +214,19 @@ async function appendIgnore(root: string, original: Snapshot, text: string) {
   const file = await fs.open(path.join(root, original.relative), constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
     const stat = await file.stat();
-    if (!stat.isFile() || stat.dev !== original.dev || stat.ino !== original.ino || stat.size !== original.size || stat.mtimeMs !== original.mtimeMs) throw new Error("project gitignore changed during initialization; retry");
+    if (!stat.isFile() || stat.nlink !== 1 || stat.dev !== original.dev || stat.ino !== original.ino || stat.size !== original.size || stat.mtimeMs !== original.mtimeMs) throw new Error("project gitignore changed during initialization; retry");
     await file.writeFile(text);
   } finally { await file.close(); }
 }
 
-async function report(root: string, initialization: RepositoryInitialization) {
+async function report(root: string, initialization: RepositoryInitialization, assertCurrent?: () => void) {
   return waitForStateLock("pipelines.repository-initialization", () => {
+    assertCurrent?.();
     globalCache("project-info-cwd-v2").delete(root);
     recordProjectSuccessions([projectSuccessionFor(directoryProjectId(root), root)]);
     // Channels must be initialized before the report's SQL transaction opens.
     readBridgeChannel();
+    assertCurrent?.();
     appendBridgeReports([{
       key: "repository-initialized:" + initialization.commit, project: initialization.project,
       class: "status", at: new Date().toISOString(),
@@ -228,6 +234,115 @@ async function report(root: string, initialization: RepositoryInitialization) {
       complete: completeReport(initialization),
     }]);
   });
+}
+
+type DirectoryIdentity = { dev: number; ino: number };
+type PreparedIdentity = { directory: DirectoryIdentity; digest: string };
+type ScratchIdentity = { name: string; directory: DirectoryIdentity; metadata: DirectoryIdentity };
+export interface RepositoryInitializationOperation {
+  id: string;
+  assertCurrent(): void;
+  scratch?: ScratchIdentity;
+  recordScratch(value: ScratchIdentity): Promise<void>;
+  prepared: PreparedIdentity | null;
+  recordPrepared(value: PreparedIdentity): Promise<void>;
+}
+
+const digest = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
+// Older checkpoints moved the metadata out of the scratch tree first.
+const legacyPreparedName = (root: string, id: string, identity: PreparedIdentity) =>
+  path.join(path.dirname(root), `.delegatus-initialization-${id}-${identity.directory.ino}`);
+
+function directoryIdentity(location: string): DirectoryIdentity {
+  const stat = fsSync.lstatSync(location);
+  if (!stat.isDirectory()) throw new Error("project staging directory changed");
+  return { dev: stat.dev, ino: stat.ino };
+}
+
+function verifyDirectory(location: string, expected: DirectoryIdentity) {
+  const current = directoryIdentity(location);
+  if (current.dev !== expected.dev || current.ino !== expected.ino) throw new Error("project staging identity changed");
+}
+
+function scratchPath(root: string, scratch: ScratchIdentity) {
+  if (!/^\.delegatus-initial-repository-[A-Za-z0-9_-]+$/.test(scratch.name)) throw new Error("invalid repository staging name");
+  return path.join(path.dirname(root), scratch.name);
+}
+
+const OWNER = ".delegatus-initialization-owner";
+
+function verifyScratch(root: string, scratch: ScratchIdentity, id: string, installed: boolean) {
+  const location = scratchPath(root, scratch);
+  verifyDirectory(location, scratch.directory);
+  const marker = path.join(location, OWNER);
+  const stat = fsSync.lstatSync(marker);
+  if (!stat.isFile() || stat.nlink !== 1 || stat.size !== id.length || fsSync.readFileSync(marker, "utf8") !== id)
+    throw new Error("project staging owner changed");
+  const metadata = path.join(location, ".git");
+  if (!installed) verifyDirectory(metadata, scratch.metadata);
+  else if (fsSync.lstatSync(metadata, { throwIfNoEntry: false })) throw new Error("project staging metadata replaced");
+  return location;
+}
+
+async function retireScratch(root: string, operation: RepositoryInitializationOperation, installed: boolean) {
+  const scratch = operation.scratch;
+  if (!scratch) return;
+  operation.assertCurrent();
+  if (!fsSync.lstatSync(scratchPath(root, scratch), { throwIfNoEntry: false })) return;
+  const location = verifyScratch(root, scratch, operation.id, installed);
+  await fs.rm(location, { recursive: true });
+}
+
+// Re-run the same bounded selection on recovery. A newly ignored file, a
+// nested checkout or a changed directory invalidates the prepared baseline.
+function snapshotDigest(data: Awaited<ReturnType<typeof snapshot>>) {
+  return digest(JSON.stringify([
+    data.directories.slice().sort((a, b) => a.relative < b.relative ? -1 : a.relative > b.relative ? 1 : 0),
+    data.files.map(file => [file.relative, file.dev, file.ino, file.mode, digest(file.data)]),
+    data.ignored.filter(name => !name.startsWith(".delegatus-initialization")),
+  ]));
+}
+
+/** Installation consumes only the verified metadata in one exclusive rename.
+ * The recorded worktree copy can be retired on either side of a restart. */
+export async function recoverProjectRepository(root: string, operation: RepositoryInitializationOperation): Promise<PipelineRepoPreflight> {
+  const { prepared, assertCurrent } = operation;
+  if (!prepared) throw new Error("project preparation is missing");
+  const live = path.join(root, ".git");
+  const staged = operation.scratch ? path.join(scratchPath(root, operation.scratch), ".git")
+    : legacyPreparedName(root, operation.id, prepared);
+  const verify = (location: string) => {
+    if (location === staged && operation.scratch) verifyScratch(root, operation.scratch, operation.id, false);
+    verifyDirectory(location, prepared.directory);
+  };
+  await assertSafeRepositoryRoot(root);
+  await assertNoRepositoryAncestor(root);
+  assertCurrent();
+  const installed = await fs.lstat(live).then(() => true, error => { if (!missing(error)) throw error; return false; });
+  const location = installed ? live : staged;
+  verify(location);
+  const marker = await readFile(location, MARKER, 16_000);
+  if (digest(marker.data) !== prepared.digest) throw new Error("project initialization marker changed");
+  const saved = JSON.parse(marker.data.toString("utf8")) as RepositoryInitialization & { operationId: string; snapshot: string };
+  if (saved.operationId !== operation.id || saved.project !== localRepositoryProjectId(root)
+    || await git(root, ["--git-dir=" + location, "rev-parse", "--verify", "HEAD^{commit}"], assertCurrent) !== saved.commit)
+    throw new Error("project initialization custody changed");
+  if (!installed) {
+    if (snapshotDigest(await snapshot(root)) !== saved.snapshot) throw new Error("project changed during preparation");
+    await assertNoRepositoryAncestor(root);
+    assertCurrent();
+    verify(staged);
+    if (!publishNoReplace(staged, live)) throw new Error("project Git metadata changed");
+  }
+  assertCurrent();
+  verify(live);
+  const initialization = await readRepositoryInitialization(root);
+  if (!initialization || initialization.commit !== saved.commit) throw new Error("project initialization receipt changed");
+  await retireScratch(root, operation, true);
+  await report(root, initialization, assertCurrent);
+  const ready = await preflightPipelineRepo(root);
+  assertCurrent();
+  return ready.ok ? { ...ready, repositoryInitialization: initialization } : ready;
 }
 
 export async function readRepositoryInitialization(root: string): Promise<RepositoryInitialization | undefined> {
@@ -248,9 +363,11 @@ export async function preparePipelineRepository(
   rawPath: string,
   initialize = true,
   options: Parameters<typeof preflightPipelineRepo>[2] = {},
+  operation?: RepositoryInitializationOperation,
 ): Promise<PipelineRepoPreflight> {
   return withViewerOperation("pipelines.repository-initialization", async () => {
     const admission = await preflightPipelineRepo(rawPath, undefined, options);
+    operation?.assertCurrent();
     if (admission.ok) {
       const requested = rawPath.trim();
       const expanded = requested === "~" || requested.startsWith("~/") ? path.join(os.homedir(), requested.slice(1)) : requested;
@@ -259,7 +376,7 @@ export async function preparePipelineRepository(
         ok: false, code: "initialization_refused", path: candidate,
         detail: "initialization refused inside an existing repository's working tree; select its repository root",
       };
-      const previous = initialize ? await readRepositoryInitialization(admission.repoDir) : undefined;
+      const previous = initialize && !operation ? await readRepositoryInitialization(admission.repoDir) : undefined;
       if (previous) { await report(admission.repoDir, previous); return { ...admission, repositoryInitialization: previous }; }
       return admission;
     }
@@ -272,9 +389,11 @@ export async function preparePipelineRepository(
     }
     const candidate = await fs.realpath(admission.path);
     let temporary: string | undefined;
+    let scratch: fsSync.Stats | undefined;
+    let ownedScratch: ScratchIdentity | undefined;
     let directory: Awaited<ReturnType<typeof fs.open>> | undefined;
     try {
-      await safeRoot(candidate);
+      await assertSafeRepositoryRoot(candidate);
       await assertNoRepositoryAncestor(candidate);
       try {
         await fs.access(candidate, constants.W_OK | constants.X_OK);
@@ -287,17 +406,36 @@ export async function preparePipelineRepository(
         const current = await fs.lstat(candidate);
         const held = directory ? await directory.stat() : initialRoot;
         if (!current.isDirectory() || current.dev !== initialRoot.dev || current.ino !== initialRoot.ino || held.dev !== initialRoot.dev || held.ino !== initialRoot.ino) throw new Error("project directory identity changed during initialization; retry");
+        operation?.assertCurrent();
       };
       await assertRoot();
       const unfinished = await ownMetadata(candidate);
+      if (operation && unfinished) throw new Error("project Git metadata already exists");
       try {
         const ignore = await fs.lstat(path.join(candidate, ".gitignore"));
         if (!ignore.isFile() || ignore.nlink !== 1 || ignore.size > limit("LLV_PIPELINE_INIT_MAX_FILE_BYTES", 2 * 1024 * 1024)) throw new Error("existing gitignore cannot be merged safely; initialization refused");
       } catch (error) { if (!missing(error)) throw error; }
       const data = await snapshot(candidate);
       if (!initialize) return { ok: true, repoDir: candidate, gitCommonDir: path.join(candidate, ".git"), worktreeParent: path.dirname(candidate) };
+      operation?.assertCurrent();
+      const fingerprint = operation && snapshotDigest(data);
+      // A prior process may have stopped while copying the snapshot. Only
+      // the recorded private tree is eligible for cleanup.
+      if (operation) await retireScratch(candidate, operation, false);
       temporary = await fs.mkdtemp(path.join(path.dirname(candidate), ".delegatus-initial-repository-"));
-      await git(temporary, ["init", "--initial-branch=main", "--template="]);
+      scratch = await fs.lstat(temporary);
+      if (operation) {
+        const metadata = path.join(temporary, ".git");
+        await fs.mkdir(metadata, { mode: 0o700 });
+        await fs.writeFile(path.join(temporary, OWNER), operation.id, { flag: "wx" });
+        ownedScratch = { name: path.basename(temporary), directory: { dev: scratch.dev, ino: scratch.ino },
+          metadata: directoryIdentity(metadata) };
+        await operation.recordScratch(ownedScratch);
+        operation = { ...operation, scratch: ownedScratch };
+        operation.assertCurrent();
+        verifyScratch(candidate, ownedScratch, operation.id, false);
+      }
+      await git(temporary, ["init", "--initial-branch=main", "--template="], operation?.assertCurrent);
       const originalIgnore = data.files.find(file => file.relative === ".gitignore");
       const prefix = originalIgnore?.data.toString("utf8") ?? "";
       const appended = baselineIgnore(data.ignored);
@@ -309,6 +447,7 @@ export async function preparePipelineRepository(
         await fs.mkdir(path.dirname(destination), { recursive: true });
         await fs.writeFile(destination, file.data, { mode: file.mode & 0o777 });
       }
+      operation?.assertCurrent();
       const ignored = data.files.length ? await realExec("git", ["-c", "core.quotePath=false", "check-ignore", "--no-index", "--", ...data.files.map(file => "./" + file.relative)], temporary, gitEnvironment()) : { code: 1, stdout: "" };
       if (ignored.code !== 0 && ignored.code !== 1) throw new Error("local repository ignore check failed");
       const userIgnored = new Set(ignored.stdout.split("\n").filter(Boolean).map(line => (line.startsWith('"') ? JSON.parse(line) as string : line).replace(/^\.\//, "")));
@@ -320,24 +459,30 @@ export async function preparePipelineRepository(
         const destination = path.join(temporary, file.relative);
         await fs.mkdir(path.dirname(destination), { recursive: true });
         await fs.writeFile(destination, file.data, { mode: file.mode & 0o777 });
-        if (path.basename(file.relative) === ".gitignore") await fs.appendFile(destination, baselineIgnore(data.ignored, path.posix.dirname(file.relative)));
+        if (!operation && path.basename(file.relative) === ".gitignore") await fs.appendFile(destination, baselineIgnore(data.ignored, path.posix.dirname(file.relative)));
       }
-      await fs.writeFile(path.join(temporary, ".gitignore"), ignore, { mode: originalIgnore ? originalIgnore.mode & 0o777 : 0o644 });
-      const committedFiles = [".gitignore", ...selected.filter(file => file.relative !== ".gitignore").map(file => file.relative)].sort();
-      const sizes = [Buffer.byteLength(ignore), ...selected.filter(file => file.relative !== ".gitignore").map(file =>
+      if (operation) {
+        // Keep all user files byte-for-byte, including every .gitignore.
+        await fs.mkdir(path.join(temporary, ".git", "info"), { recursive: true });
+        await fs.writeFile(path.join(temporary, ".git", "info", "exclude"), baselineIgnore(data.ignored), { flag: "wx" });
+      } else await fs.writeFile(path.join(temporary, ".gitignore"), ignore, { mode: originalIgnore ? originalIgnore.mode & 0o777 : 0o644 });
+      const committedFiles = operation
+        ? selected.filter(file => !userIgnored.has(file.relative)).map(file => file.relative)
+        : [".gitignore", ...selected.filter(file => file.relative !== ".gitignore").map(file => file.relative)].sort();
+      const sizes = operation ? selected.map(file => file.size) : [Buffer.byteLength(ignore), ...selected.filter(file => file.relative !== ".gitignore").map(file =>
         file.size + (path.basename(file.relative) === ".gitignore" ? Buffer.byteLength(baselineIgnore(data.ignored, path.posix.dirname(file.relative))) : 0))];
       if (committedFiles.length > limit("LLV_PIPELINE_INIT_MAX_FILES", 2000)) throw new Error("project exceeds the initial commit file-count bound");
       if (sizes.some(size => size > limit("LLV_PIPELINE_INIT_MAX_FILE_BYTES", 2 * 1024 * 1024))) throw new Error("project baseline exceeds the initial commit per-file size bound");
       if (sizes.reduce((total, size) => total + size, 0) > limit("LLV_PIPELINE_INIT_MAX_BYTES", 32 * 1024 * 1024)) throw new Error("project exceeds the initial commit size bound");
       // Hash the inspected bytes directly. Repository attributes must not transform
       // them or run filters while preparing the first commit.
-      const hashes = (await git(temporary, ["hash-object", "--no-filters", "-w", "--", ...committedFiles])).split("\n");
+      const hashes = committedFiles.length ? (await git(temporary, ["hash-object", "--no-filters", "-w", "--", ...committedFiles], operation?.assertCurrent)).split("\n") : [];
       if (hashes.length !== committedFiles.length || hashes.some(hash => !/^[a-f0-9]{40}$/.test(hash))) throw new Error("local repository snapshot hashing failed");
       const modes = new Map(selected.map(file => [file.relative, file.mode]));
-      await git(temporary, ["update-index", "--add", ...committedFiles.flatMap((file, index) =>
-        ["--cacheinfo", ((modes.get(file) ?? 0o644) & 0o111 ? "100755" : "100644") + "," + hashes[index] + "," + file])]);
-      await git(temporary, ["-c", "commit.gpgsign=false", "commit", "-m", "Initialize project with a safe Delegatus baseline"]);
-      const commit = await git(temporary, ["rev-parse", "HEAD"]);
+      if (committedFiles.length) await git(temporary, ["update-index", "--add", ...committedFiles.flatMap((file, index) =>
+        ["--cacheinfo", ((modes.get(file) ?? 0o644) & 0o111 ? "100755" : "100644") + "," + hashes[index] + "," + file])], operation?.assertCurrent);
+      await git(temporary, ["-c", "commit.gpgsign=false", "commit", ...(operation ? ["--allow-empty"] : []), "-m", "Initialize project with a safe Delegatus baseline"], operation?.assertCurrent);
+      const commit = await git(temporary, ["rev-parse", "HEAD"], operation?.assertCurrent);
       const project = localRepositoryProjectId(candidate);
       if (!project) throw new Error("local repository identity could not be resolved");
       const initialization: RepositoryInitialization = {
@@ -347,12 +492,15 @@ export async function preparePipelineRepository(
       catch { throw new Error("project exceeds the initial commit path-list bound"); }
       const prepared = temporary;
       return await withFileTransaction(path.join(stableRoot, ".delegatus-initialization"), "project initialization is already in progress; retry", async () => {
-        await fs.writeFile(path.join(prepared, ".git", MARKER), JSON.stringify(initialization), { flag: "wx" });
+        operation?.assertCurrent();
+        const marker = JSON.stringify({ ...initialization, ...(operation ? { operationId: operation.id, snapshot: fingerprint } : {}) });
+        await fs.writeFile(path.join(prepared, ".git", MARKER), marker, { flag: "wx" });
         // A fresh repository probe and file identities fence changes during preparation.
         const current = await preflightPipelineRepo(candidate);
-        if (current.ok) return preparePipelineRepository(candidate);
+        if (current.ok && !operation) return preparePipelineRepository(candidate);
+        if (current.ok) throw new Error("repository identity changed during initialization");
         if (current.code !== "not_git") throw new Error("repository identity changed during initialization; retry");
-        await safeRoot(candidate);
+        await assertSafeRepositoryRoot(candidate);
         for (const directory of data.directories) {
           const current = await fs.lstat(path.join(candidate, directory.relative));
           if (!current.isDirectory() || current.dev !== directory.dev || current.ino !== directory.ino) throw new Error("project directory identity changed during initialization; retry");
@@ -370,6 +518,18 @@ export async function preparePipelineRepository(
         await assertMetadata();
         await assertRoot();
         await assertNoRepositoryAncestor(candidate);
+        if (operation) {
+          const metadata = path.join(prepared, ".git");
+          const identity = await fs.lstat(metadata);
+          const retained = { directory: { dev: identity.dev, ino: identity.ino }, digest: digest(marker) };
+          operation.assertCurrent();
+          // Transfer cleanup to recovery before the checkpoint write. A
+          // process exit on either side leaves the same recorded scratch tree.
+          verifyScratch(candidate, operation.scratch!, operation.id, false);
+          temporary = undefined;
+          await operation.recordPrepared(retained);
+          return recoverProjectRepository(candidate, { ...operation, prepared: retained });
+        }
         for (const file of selected.filter(file => file.relative !== ".gitignore" && path.basename(file.relative) === ".gitignore")) {
           await appendIgnore(stableRoot, file, baselineIgnore(data.ignored, path.posix.dirname(file.relative)));
         }
@@ -405,7 +565,17 @@ export async function preparePipelineRepository(
           ? error.message : "repository initialization refused; the folder could not be prepared safely" };
     } finally {
       await directory?.close();
-      if (temporary) await fs.rm(temporary, { recursive: true, force: true });
+      if (temporary && scratch) {
+        const current = await fs.lstat(temporary).catch(() => null);
+        if (current?.isDirectory() && current.ino === scratch.ino && current.dev === scratch.dev) {
+          let owned = true;
+          if (ownedScratch && operation) {
+            try { verifyScratch(candidate, ownedScratch, operation.id, false); }
+            catch { owned = false; }
+          }
+          if (owned) await fs.rm(temporary, { recursive: true, force: true });
+        }
+      }
     }
   });
 }
