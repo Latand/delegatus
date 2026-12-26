@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { SUPPORTED_CODEX_VERSIONS } from "../src/lib/accounts/codexVersions";
 import {
   CHROME_SOCKET_SUFFIX_BYTES, UNIX_SOCKET_PATH_BYTES, browserDriverEnvironment, browserDrivers, omitRequiredOwnerTests,
-  parseArguments, selectPullRequestTests, shardFiles, shortBrowserTemp,
+  parseArguments, selectPullRequestTests, shardFiles, shardRunnerCap, shortBrowserTemp,
 } from "./ci-pr-tests";
 import { batchTests, discover } from "./gate-plan";
 import { nativeBatches, nativeShard, parseNativeArguments } from "./verify-native-codex-runtime";
@@ -36,7 +36,7 @@ interface WorkflowStep {
   env?: Record<string, string>;
 }
 
-type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[]; driver?: string[] } }; steps: WorkflowStep[] };
+type WorkflowJob = { if?: string; needs?: string[]; name?: string; outputs?: Record<string, string>; strategy?: { matrix: { repetition?: number[]; codex?: string; shard?: number[] | string; driver?: string[] } }; steps: WorkflowStep[] };
 const workflow = Bun.YAML.parse(workflowSource) as { jobs: Record<string, WorkflowJob> };
 // The build job and the runtime checks that need no build.
 const steps = workflow.jobs["bun-runtime"].steps;
@@ -77,7 +77,7 @@ test("only a pull request's build leaves its type pass to the required typecheck
   const typecheck = (Bun.YAML.parse(fs.readFileSync(path.join(repositoryRoot, ".github/workflows/memory-selection.yml"), "utf8")) as
     { jobs: Record<string, WorkflowJob> }).jobs.typecheck!.steps;
   const generate = typecheck.findIndex(step => step.run === "bunx next typegen");
-  expect(generate).toBeGreaterThan(typecheck.findIndex(step => step.run === "bun install --frozen-lockfile"));
+  expect(generate).toBeGreaterThan(typecheck.findIndex(step => step.run === "node scripts/ci-install.mjs"));
   expect(typecheck.findIndex(step => step.run === "bunx tsc --noEmit")).toBeGreaterThan(generate);
 });
 
@@ -338,7 +338,11 @@ test("one stable runtime context receives the PR selection and every runtime job
   expect(readmeRules?.env?.LLV_STATE_DIR).toBe("${{ runner.temp }}/readme-rules-state");
   expect(scripts.join("\n")).not.toContain("capture-readme-media.test.ts");
   const shards = workflow.jobs["pull-request-tests"]!;
-  expect(shards.strategy?.matrix.shard).toEqual([1, 2, 3, 4, 5, 6]);
+  // Six shards ordinarily, twenty-six for a large batch; each list is 1..n without gaps.
+  const selection = String(shards.strategy?.matrix.shard);
+  expect(selection).toStartWith("${{ fromJSON(github.event.pull_request.changed_files > 150 && ");
+  const lists = [...selection.matchAll(/'(\[[\d,]+\])'/g)].map(match => JSON.parse(match[1]!) as number[]);
+  expect(lists).toEqual([26, 6].map(count => Array.from({ length: count }, (_, index) => index + 1)));
   expect(prSteps.at(-1)!.env?.SHARD).toBe("${{ matrix.shard }}/${{ strategy.job-total }}");
   expect(prSteps.at(-1)!.run).toContain('--shard "$SHARD"');
 });
@@ -386,6 +390,14 @@ test("a dispatched driver gets its base revision, the isolation smoke cell and a
   // A measurement that brings its own mode keeps it.
   expect(browserDriverEnvironment(browserDrivers[0]!, "b".repeat(40), "/c", { ...isolated, ISOLATION_MODE: "structure" }, "/t", "/e").ISOLATION_MODE)
     .toBe("structure");
+});
+
+test("engine shards leave capacity for restart children and respect smaller limits", () => {
+  const files = ["src/lib/pipelines/engine.terminalBudget.test.ts", "src/lib/pipelines/store.test.ts"];
+  expect(shardRunnerCap(files, "4")).toBe(2);
+  expect(shardRunnerCap(files, "1")).toBe(1);
+  expect(shardRunnerCap(files.slice(1), "4")).toBe(4);
+  expect(() => shardRunnerCap(files, "0")).toThrow();
 });
 
 test("PR test shards cover every selected file once and spread comparator fixtures first", () => {

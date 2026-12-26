@@ -468,6 +468,12 @@ export function ConversationAccountChip({ file, session, readerKey, name }: { fi
   );
 }
 
+/** The account a conversation ran on, where nothing can switch it: a cloud attempt's. */
+export function RecordedAccountChip({ engine, accountId, readerKey }: { engine: AccountEngine; accountId: string; readerKey: string }) {
+  const accounts = useEngineAccounts(engine);
+  return <Chip current={labelIn(accounts.accounts)(accountId)} to={null} when={null} pending={false} trigger={readerKey} aria="" onOpen={null} />;
+}
+
 /* ── Pickers ───────────────────────────────────────────────────────────── */
 
 interface RowView {

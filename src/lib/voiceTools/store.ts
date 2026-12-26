@@ -115,6 +115,10 @@ const validatedSchemaDigests = new Map<string, true>();
 function approvalSealInput(name: string, server: VoiceToolServer, approval: NonNullable<VoiceToolServer["approval"]>, policies: SecretPolicies) {
   return { name, at: approval.at, digest: approval.digest, policies: Object.fromEntries(secretReferences(server).map(ref => [ref, policies[ref] ?? []])) };
 }
+function validProposalScope(actor: VoiceToolServer["proposedBy"]): boolean {
+  return actor.scope === undefined || (actor.kind === "conversation" && !!actor.conversationId
+    && typeof actor.scope === "string" && /^(?:owner|member|conversation):[^\s]{1,200}$/.test(actor.scope));
+}
 async function parseRegistry(input: unknown, directory: string, policies: SecretPolicies): Promise<VoiceToolsRegistry> {
   if (input === null) return emptyRegistry();
   const registry = input as VoiceToolsRegistry;
@@ -128,6 +132,7 @@ async function parseRegistry(input: unknown, directory: string, policies: Secret
     if (!proposal || Object.hasOwn(config, "name") || !Number.isSafeInteger(generation) || generation < 1 || owner !== "installation" || JSON.stringify(audience) !== '["voice"]' || !["pending", "enabled", "disabled", "rejected", "changed"].includes(state)
       || !proposedBy || !["operator", "conversation"].includes(proposedBy.kind) || typeof proposedBy.at !== "string"
       || !(proposedBy.conversationId === null || typeof proposedBy.conversationId === "string")
+      || !validProposalScope(proposedBy)
       || !selectionSchema.safeParse(tools).success
       || approval !== null && (!approval || approval.by !== "operator" || typeof approval.at !== "string" || typeof approval.digest !== "string")
       || lastDryRun !== null && (!lastDryRun || typeof lastDryRun.at !== "string" || typeof lastDryRun.digest !== "string" || !probeCodes.has(lastDryRun.code)
@@ -153,6 +158,11 @@ async function parseRegistry(input: unknown, directory: string, policies: Secret
 }
 const NO_CHANGE = Symbol("no registry change");
 const probeCodes = new Set(["OK", "CONTAINMENT_REQUIRED", "START_FAILED", "PROTOCOL_ERROR", "TIMEOUT", "CATALOG_BOUNDS", "SECRET_ECHO", "MISSING_SECRET", "SECRET_DESTINATION", "ENTRY_CHANGED", "BUSY", "CANCELLED"]);
+
+function callerOwnsServer(server: VoiceToolServer, scope: string | null): boolean {
+  return scope !== null && (server.proposedBy.scope === scope
+    || scope.startsWith("owner:") && server.proposedBy.kind === "operator");
+}
 
 /** One Viewer owner. Every mutation re-reads under the async cross-process lock. */
 export class VoiceToolsStore {
@@ -197,6 +207,15 @@ export class VoiceToolsStore {
     }));
     const result: VoiceToolsView = { version: 1, revision: this.registry.revision, servers };
     assertNoSecrets(result, this.secrets); return result;
+  }
+  async callerStatus(scope: string | null) {
+    if (scope === null) return { version: 1 as const, servers: {} };
+    await this.load();
+    const servers = Object.fromEntries(Object.entries(this.registry.servers)
+      .filter(([, server]) => callerOwnsServer(server, scope))
+      .map(([name, { title, capability, state, private: isPrivate }]) => [name, { title, capability, state, private: isPrivate }]));
+    assertNoSecrets(servers, this.secrets);
+    return { version: 1 as const, servers };
   }
   private async mutate<T>(change: (registry: VoiceToolsRegistry) => Promise<T> | T, authorize?: () => void): Promise<T> {
     await this.load();
@@ -260,14 +279,16 @@ export class VoiceToolsStore {
       if (revoke) server.approval = null;
     });
   }
-  async propose(input: unknown, actor: VoiceToolServer["proposedBy"], authorize?: () => void): Promise<void> {
+  async propose(input: unknown, actor: VoiceToolServer["proposedBy"],
+    options: { authorize?: () => void; restrictToCaller?: boolean } = {}): Promise<void> {
     const shape = proposalSchema.safeParse(input);
     const parsed = shape.success ? validProposal(shape.data, path.join(this.directory, "voice-tools-data", shape.data.name)) : null;
-    if (!parsed) return fail("INVALID_PROPOSAL");
+    if (!parsed || !validProposalScope(actor)) return fail("INVALID_PROPOSAL");
     const { name, ...config } = parsed;
     await this.mutate(registry => {
       if (!Object.hasOwn(registry.servers, name) && Object.keys(registry.servers).length >= voiceToolBounds.servers) return fail("REGISTRY_BOUNDS");
       const previous = Object.hasOwn(registry.servers, name) ? registry.servers[name] : undefined;
+      if (previous && options.restrictToCaller && (!actor.scope || previous.proposedBy.scope !== actor.scope)) return fail("INVALID_PROPOSAL");
       const candidate: VoiceToolServer = { ...config, generation: previous?.generation ?? registry.revision + 1, owner: "installation", audience: ["voice"], state: "pending", proposedBy: actor,
         approval: null, tools: previous?.tools ?? {}, catalog: previous?.catalog ?? null, lastDryRun: previous?.lastDryRun ?? null };
       this.checkDestinations(name, candidate, false);
@@ -276,7 +297,7 @@ export class VoiceToolsStore {
       } else if (previous) candidate.generation = registry.revision + 1;
       if (previous && probeDigest(name, previous) !== probeDigest(name, candidate)) candidate.lastDryRun = null;
       registry.servers[name] = candidate;
-    }, authorize);
+    }, options.authorize);
   }
   private server(registry: VoiceToolsRegistry, name: string, expected: string): VoiceToolServer {
     const server = Object.hasOwn(registry.servers, name) ? registry.servers[name] : undefined;

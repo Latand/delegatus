@@ -9,6 +9,9 @@ import type { BoardTask } from "@/lib/tasks/types";
 
 export type Captured = { request: string; response: string };
 
+/** Absolute, so a server started from a historical source tree binds too. */
+const FIXTURE_LIFETIME = path.resolve(import.meta.dir, "../testing/fixtureLifetime.ts");
+
 export function createLinkTestInstalls() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "llv-link-http-test-"));
   const remote = "code.example.test/acme/widget";
@@ -26,7 +29,10 @@ export function createLinkTestInstalls() {
     const codexHome = path.join(home, ".codex");
     fs.mkdirSync(path.join(state, "tmp"), { recursive: true });
     const preferredPort = installPorts.get(name);
-    const child = spawn(process.execPath, ["src/lib/links/testServer.ts", state, ...(preferredPort ? [`--port=${preferredPort}`] : [])], {
+    // A runner stopped at its deadline never reaches afterEach. Each server,
+    // including one from a historical source tree, exits once its recorded
+    // test runner is gone, so no install outlives the run that started it.
+    const child = spawn(process.execPath, ["--preload", FIXTURE_LIFETIME, "src/lib/links/testServer.ts", state, ...(preferredPort ? [`--port=${preferredPort}`] : [])], {
       cwd: source,
       env: {
         ...process.env,
@@ -174,6 +180,8 @@ export function createLinkTestInstalls() {
     await stopAll();
     fs.rmSync(root, { recursive: true, force: true });
   }
-  return { root, remote, key, install, stopInstall, stopAll, cleanup, request, link, sync,
+  /** The handles of the servers that still run. */
+  const servers = () => [...children];
+  return { root, remote, key, install, stopInstall, stopAll, cleanup, servers, request, link, sync,
     tasksOf, taskOn, createOn, patchOn, captured, oldSource, seedTranscript };
 }

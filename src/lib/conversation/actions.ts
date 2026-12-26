@@ -19,6 +19,8 @@ export type ConversationAction = typeof CONVERSATION_ACTIONS[number];
 export type ConversationActionRequest = {
   actor?: import("@/lib/accounts/accountOverrides").AccountChoiceActor;
   controlOrigin?: import("@/lib/runtime/messageOrigin").MessageOrigin;
+  /** `interrupt` only: the turn the caller saw running (see `StructuredControlRequest.turnId`). */
+  turnId?: string;
   operationId?: string;
   onlyIfIdle?: import("@/lib/runtime/contracts").RuntimeIdleKillFence;
   providerRecovery?: import("@/lib/runtime/contracts").RuntimeProviderRecoveryRef;
@@ -166,6 +168,7 @@ export async function applyConversationAction(
       operationId: request.operationId,
       ...(request.actor ? { actor: request.actor } : {}),
       ...(request.controlOrigin ? { controlOrigin: request.controlOrigin } : {}),
+      ...(request.action === "interrupt" && request.turnId !== undefined ? { turnId: request.turnId } : {}),
       ...(request.action === "kill" && request.onlyIfIdle ? { onlyIfIdle: request.onlyIfIdle } : {}),
       ...(request.action === "kill" && request.providerRecovery ? { providerRecovery: request.providerRecovery } : {}),
       ...(request.action === "kill" && request.admissionGuard ? { admissionGuard: request.admissionGuard } : {}),
@@ -232,6 +235,7 @@ async function answerNativeQuestion(
         requestId,
         resolution: answer.resolution,
         ...(request.actor ? { actor: request.actor } : {}),
+        ...(request.controlOrigin ? { controlOrigin: request.controlOrigin } : {}),
       })
     : null;
   if (!structured) {

@@ -16,12 +16,17 @@ const previous = {
   codexHome: process.env.LLV_CODEX_HOME,
   claudeHome: process.env.LLV_CLAUDE_HOME,
   codexBinary: process.env.LLV_CODEX_BINARY,
+  codexAlias: process.env.DELEGATUS_CODEX_HOME,
+  claudeAlias: process.env.DELEGATUS_CLAUDE_HOME,
 };
 
 process.env.LLV_STATE_DIR = stateDir;
 process.env.LLV_CODEX_HOME = codexHome;
 process.env.LLV_CLAUDE_HOME = path.join(sandbox, "claude");
 process.env.LLV_CODEX_BINARY = binary;
+// The test runner sets the aliases too, and they win over the names above.
+process.env.DELEGATUS_CODEX_HOME = codexHome;
+process.env.DELEGATUS_CLAUDE_HOME = process.env.LLV_CLAUDE_HOME;
 fs.mkdirSync(path.join(codexHome, "sessions"), { recursive: true });
 fs.mkdirSync(cwd, { recursive: true });
 fs.writeFileSync(binary, "#!/bin/sh\nprintf '[{\"name\":\"viewer\"}]'\n");
@@ -52,6 +57,8 @@ afterAll(() => {
     ["LLV_CODEX_HOME", previous.codexHome],
     ["LLV_CLAUDE_HOME", previous.claudeHome],
     ["LLV_CODEX_BINARY", previous.codexBinary],
+    ["DELEGATUS_CODEX_HOME", previous.codexAlias],
+    ["DELEGATUS_CLAUDE_HOME", previous.claudeAlias],
   ] as const) {
     if (value === undefined) delete process.env[key];
     else process.env[key] = value;
@@ -85,6 +92,7 @@ test("structured identity becomes externally resolvable only after readable fina
     transport: "structured",
     accountId: "default",
     launchProfile,
+    launcher: { conversationId: "conversation_attach_launcher", notify: false },
   });
   if (begun.kind !== "created") throw new Error("spawn receipt was unavailable");
   const staged = registry.stageStructuredSpawn(begun.receipt.launchId, {
@@ -187,7 +195,8 @@ test("structured identity becomes externally resolvable only after readable fina
   for (const url of stagedAttachUrls) {
     const response = await getAttachCommand(request(url));
     expect(response.status).toBe(200);
-    expect(await response.json()).toMatchObject({ engine: "codex", cwd });
+    // Both routes resolve the durable launcher the scan entry does not carry.
+    expect(await response.json()).toMatchObject({ engine: "codex", cwd, command: expect.stringContaining("conversation_attach_launcher") });
   }
 });
 

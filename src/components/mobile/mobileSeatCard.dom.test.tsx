@@ -67,6 +67,9 @@ const { MobileFocusView } = await import("./MobileFocusView");
 const { MobileSeatCard } = await import("./MobileSeatCard");
 const { createMobileNav, MobileNavContext } = await import("./mobileNav");
 const { fakeHistory } = await import("./mobileNavTestHistory");
+const { OnboardingWalk } = await import("../onboarding/OnboardingWalk");
+const { startInterfaceWalk } = await import("../onboarding/walkStop");
+const { takePendingSeatOpen } = await import("../orchestrator/draftPrefill");
 const { resetOrchestratorSeatCacheForTests } = await import("../orchestrator/useOrchestratorSeat");
 
 const { resetOrchestratorIncumbentCacheForTests } = await import("../orchestrator/useOrchestratorIncumbent");
@@ -77,7 +80,6 @@ interface SeatAnswer { seat: unknown; pending: unknown; exists: boolean; deputie
 interface Recorded { url: string; method: string; body: Record<string, unknown> }
 
 let seatAnswer: SeatAnswer = { seat: null, pending: null, exists: true };
-let unconfirmedAnswer: Record<string, unknown> | null = null;
 let postSeat: (body: Record<string, unknown>) => Promise<Response> = async () =>
   new Response(JSON.stringify({ ok: true, state: "starting" }), { status: 200, headers: { "content-type": "application/json" } });
 const requests: Recorded[] = [];
@@ -95,7 +97,6 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   requests.push({ url, method, body });
   if (url.startsWith("/api/orchestrator/seat/transcript?")) return transcriptAnswer(init?.signal);
   if (url.startsWith("/api/orchestrator/seat/status")) return Response.json(incumbentAnswer);
-  if (url.startsWith("/api/orchestrator/seat/unconfirmed?")) return unconfirmedAnswer ? Response.json(unconfirmedAnswer) : Response.json({ error: "none" }, { status: 404 });
   if (url.startsWith("/api/orchestrator/seat") && method === "POST") return postSeat(body);
   if (url.startsWith("/api/orchestrator/seat")) {
     return new Response(JSON.stringify(seatAnswer), { status: 200, headers: { "content-type": "application/json" } });
@@ -493,6 +494,44 @@ test("a refused designation lands on the row and inside the sheet, with the erro
   expect(posts).toHaveLength(2);
   expect(posts[1]!.body.clientRequestId).not.toBe(posts[0]!.body.clientRequestId);
 });
+
+for (const timing of ["before", "after"] as const) {
+  test(`a tour draft requested ${timing} mount opens once and leaves the board in place after creation`, async () => {
+    const files = [conversation({}), orchestrator];
+    const host = dom.document.createElement("div") as unknown as HTMLElement;
+    document.body.append(host);
+    const root = createRoot(host);
+    roots.add(root);
+    const render = (show: boolean) => (
+      <MobileNavContext.Provider value={nav}>
+        <OnboardingWalk mobile project="atlas" projects={[]} onSelectProject={() => {}} />
+        {show ? view(files) : null}
+      </MobileNavContext.Provider>
+    );
+    const first = render(timing === "after");
+    flushSync(() => root.render(first));
+    flushSync(startInterfaceWalk);
+    await settle(root, first);
+    flushSync(() => host.querySelector<HTMLButtonElement>("[data-walk-entry-create]")!.click());
+    const board = render(true);
+    await settle(root, board);
+    expect(takePendingSeatOpen("atlas")).toBeNull();
+    expect(host.querySelector('[data-orchestrator-sheet-mode="create"]')).not.toBeNull();
+    postSeat = async () => {
+      seatAnswer = { seat: seat(), pending: null, exists: true };
+      return Response.json({ ok: true, state: "starting" });
+    };
+    flushSync(() => confirmButton(host).click());
+    await settle(root, board, 5);
+    host.ownerDocument.dispatchEvent(new Event("visibilitychange"));
+    await settle(root, board);
+    expect(host.querySelector('[data-walk-popover="1"]')).not.toBeNull();
+    expect(seatPosts()).toHaveLength(1);
+    expect(sheet(host)).toBeNull();
+    expect(card(host).getAttribute("data-mobile2-seat-state")).toBe("live");
+    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')?.getAttribute("data-link-path")).toBe("/other.jsonl");
+  });
+}
 
 test("a created seat hands the phone off from the sheet into the standard focus view, with its composer", async () => {
   const files = [conversation({}), orchestrator];
@@ -1252,36 +1291,11 @@ test("a blocked recovery shows its title and a touch-size Replace button on the 
   } finally { setLocale("en"); }
 });
 
-test("a recovered seat with unconfirmed messages shows the count, and Review lists those messages on the card", async () => {
-  const { setLocale } = await import("@/lib/i18n");
-  setLocale("uk");
-  try {
-    seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
-      kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
-    unconfirmedAnswer = { conversationId: "conv_orchestrator", seatEpoch: 4, total: 1, notListed: 0, notKept: 0, rows: [
-      { operationId: "op_only", admittedAt: new Date(Date.now() - 20 * 60_000).toISOString(), sender: { kind: "operator" }, text: "Постав shop-web на паузу.", images: 0, settled: false },
-    ] };
-    const files = [conversation({}), orchestrator];
-    const { host, root } = await mount(files);
-    const alarm = card(host).querySelector('[data-seat-recovery-alarm="unconfirmed-messages"]') as HTMLElement;
-    expect(alarm.querySelector("[data-seat-recovery-title]")!.textContent).toBe("Оркестратор проєкту «Atlas» знову відповідає.");
-    expect(alarm.querySelector("[data-seat-recovery-line]")!.textContent).toBe("1 повідомлення без підтвердження доставки. Повторно воно не надсилається.");
-    expect(alarm.querySelector('[data-seat-recovery-action="replace"]')).toBeNull();
-    const review = alarm.querySelector('[data-seat-recovery-action="review"]') as HTMLButtonElement;
-    expect(review.textContent).toBe("Переглянути повідомлення");
-    expect(review.className).toContain("min-h-11");
-    flushSync(() => review.click());
-    await settle(root, view(files), 4);
-    expect(requests.filter((request) => request.url.startsWith("/api/orchestrator/seat/unconfirmed?")).map((request) => request.url))
-      .toEqual(["/api/orchestrator/seat/unconfirmed?project=atlas"]);
-    const rows = [...alarm.querySelectorAll<HTMLElement>("[data-seat-unconfirmed-row]")];
-    expect(rows.map((row) => row.getAttribute("data-seat-unconfirmed-row"))).toEqual(["op_only"]);
-    expect(rows[0]!.textContent).toContain("Постав shop-web на паузу.");
-    /* The conversation is one press further, from the review itself. */
-    flushSync(() => (alarm.querySelector("[data-seat-unconfirmed-conversation]") as HTMLButtonElement).click());
-    await settle(root, view(files), 2);
-    expect(host.querySelector('[data-testid="mobile-focused-pane"] [data-link-path]')!.getAttribute("data-link-path")).toBe("/orchestrator.jsonl");
-    expect(seatPosts()).toEqual([]);
-    expect(requests.filter((request) => request.method === "POST" && /\/api\/(orchestrator|send|spawn)/.test(request.url))).toEqual([]);
-  } finally { setLocale("en"); unconfirmedAnswer = null; }
+test("the card of a seat that responds draws no panel for messages without a delivery confirmation", async () => {
+  seatAnswer = { seat: seat(), pending: null, exists: true, recoveryAlarm: recoveryAlarm({
+    kind: "unconfirmed-messages", recovered: true, unconfirmed: 1, waiting: null, lastUnresponsiveAt: new Date(Date.now() - 12 * 60_000).toISOString() }) };
+  const { host } = await mount([conversation({}), orchestrator]);
+  expect(badge(host)!.getAttribute("data-mobile2-seat-badge")).not.toBe("danger");
+  expect(host.querySelector("[data-seat-recovery-alarm]")).toBeNull();
+  expect(card(host).querySelector('[role="alert"]')).toBeNull();
 });

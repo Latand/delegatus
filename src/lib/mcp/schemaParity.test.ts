@@ -35,6 +35,32 @@ function inertBindings(overrides: Partial<McpToolBindings> = {}): McpToolBinding
   } as McpToolBindings;
 }
 
+test("start_project sends one strict target union through the MCP protocol", async () => {
+  const calls: unknown[] = [];
+  const input = {
+    clientRequestId: "project-fixture-new",
+    operatorRequest: "Start the project and its first task.",
+    target: { kind: "new_project", name: "Sample", folder: { mode: "by_name" } },
+    task: { text: "Prepare the first plan", dueAt: "2030-01-15T12:00:00Z" },
+  };
+  await withProtocolClient(inertBindings({ start_project: async args => {
+    calls.push(args);
+    return { operationId: "operation-fixture", accepted: true, state: "partial", phase: "seat", cause: { code: "launch_held_for_update" } };
+  } }), async client => {
+    expect((await client.listTools()).tools.some(tool => tool.name === "start_project")).toBe(true);
+    expect((await client.callTool({ name: "start_project", arguments: input })).structuredContent)
+      .toMatchObject({ accepted: true, operationId: "operation-fixture", state: "partial", cause: { code: "launch_held_for_update" } });
+    for (const arguments_ of [
+      { ...input, target: { ...input.target, project: "other" } },
+      { ...input, target: { ...input.target, folder: { mode: "by_name", root: "foreign" } } },
+      { ...input, accountId: "other" },
+    ]) {
+      expect((await client.callTool({ name: "start_project", arguments: arguments_ })).isError).toBe(true);
+    }
+    expect(calls).toEqual([input]);
+  });
+});
+
 test.each([100, 101])("pipeline_action account id with %i supplementary characters keeps its UTF-16 bound before dispatch", async count => {
   const received: unknown[] = [];
   const resumeCondition = { kind: "account-usage", engine: "codex", accountId: "🎵".repeat(count), window: "weekly", belowPercent: 80 };
@@ -1108,6 +1134,9 @@ test("telegram_bot_send_document publishes its own schema and the text tool's st
     expect(properties.document?.properties?.caption?.maxLength).toBe(1024);
     expect(properties.format?.enum).toEqual(["plain", "html"]);
     for (const option of ["topicId", "replyToMessageId", "silent"]) expect(properties).toHaveProperty(option);
+    /* The operator-ordered secret field is optional and needs a quote when present. */
+    expect(properties.operatorOrder?.required).toEqual(["quote"]);
+    expect(Object.keys(properties.operatorOrder?.properties ?? {}).sort()).toEqual(["quote", "via"]);
 
     const text = listed.tools.find((entry) => entry.name === "telegram_bot_send")!;
     expect(text.inputSchema.properties).not.toHaveProperty("document");

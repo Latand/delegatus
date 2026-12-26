@@ -156,10 +156,9 @@ export function emptyLaunchProfile(
     plan: null,
     ...overrides,
     accountSelection: normalizedAccountSelection(overrides.accountSelection),
-    /* Same bound, enforced again on the durable profile: an allowlist can only
-       ever carry servers the Viewer is allowed to grant, and always carries
-       `viewer` (issue #739). */
-    mcpServers: grantedMcpServers(overrides.mcpServers, policy),
+    // Workspace-bound launches keep only Viewer, including queued and
+    // successor profiles copied outside registry admission.
+    mcpServers: grantedMcpServers(overrides.workspace ? null : overrides.mcpServers, policy),
     /* The grant bound is enforced again here: a durable profile can only ever
        carry plugins the Viewer is allowed to grant (issue #687). */
     plugins: grantedPlugins(overrides.plugins),
@@ -216,6 +215,11 @@ export interface NativeGeneration {
 
 export interface ConversationMigration {
   intentId: string;
+  /** Who requested this move. The engine intent can outlive a manual switch
+      and be reused for a different conversation on the same route. */
+  enrollmentOrigin?: MigrationOrigin;
+  /** The delivery drain released this unstarted move onto its source generation. */
+  releasedToSource?: true;
   /** Automatic paid-credit recovery keeps its project/capacity fence on replay. */
   creditGuard?: true;
   /** This conversation's migration start, preserved through phase transitions.

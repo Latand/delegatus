@@ -1,11 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
-import type { CSSProperties, ReactNode } from "react";
+import type { ReactNode } from "react";
 
-import { ChevronDown, Loader2, Mic, Play, Square, X } from "@/components/icons";
-import type { LucideIcon } from "lucide-react";
+import { Loader2, Mic, Play, X } from "@/components/icons";
+import { ArrowUp, type LucideIcon } from "lucide-react";
 import { useAutosizePinned } from "@/hooks/useAutosizePinned";
 import { useIsMobile } from "@/hooks/useIsMobile";
 import { COMPOSER_FIELD_RESIZE_EVENT, watchComposerFocus } from "@/lib/composerFocus";
@@ -18,7 +18,9 @@ import { useMicPermissionHint } from "@/hooks/useMicPermissionHint";
 
 import { recallHistory } from "./composerHistory";
 import { Hint } from "./Hint";
-import { ImagePickerButton, ImagePreviewStrip } from "./imageAttachments";
+import { FieldGrip } from "./composer/FieldGrip";
+import { WaitingPictures } from "./composer/WaitingPictures";
+import { ImagePickerButton } from "./imageAttachments";
 import { MicButtonView } from "./MicButton";
 import { Z } from "@/components/layers";
 
@@ -97,55 +99,28 @@ export interface SendMenuAction {
   /** A setting rather than an action: rendered as a checkbox item, and choosing
       it leaves the menu open so the new state can be read. */
   checked?: boolean;
+  /** The heading over the first action of a group. */
+  group?: string;
   onSelect: () => void;
 }
 
-/**
- * The phone's ONE inline control (docs/design/mobile-v2/README.md §2 rule 8):
- * the composer box's send slot. There is no status row and no live-tail pill
- * under it any more — the slot itself says what the one thing to do now is.
- *
- *  - `send`    the ordinary submit;
- *  - `stop`    the agent is working and the operator has typed nothing, so the
- *              useful action is stopping it — the first keystroke flips the
- *              slot back to `send` and the message queues behind the turn;
- *  - `queue`   the runtime is offline: the text is taken and delivered on
- *              reconnect, and the slot says so instead of pretending it sent.
- *
- * A conversation whose host has gone gets the ordinary `send`: the message is
- * what brings the agent back, so the slot offers no separate restart
- * (operator, 2026-12-01).
- */
-export type ComposerSlotKind = "send" | "stop" | "queue";
-
-export interface ComposerSendSlot {
-  kind: ComposerSlotKind;
-  /** Accessible name of the slot in its current kind. */
+/** What Send does with the draft: `send` it, or `queue` it, while the runtime
+    is offline, until it reconnects. Send never turns into Stop: that is its own
+    button beside it, only while a turn runs. A conversation whose host has gone
+    keeps the ordinary `send`, because the message is what brings the agent back
+    (operator, 2026-12-01). */
+export interface ComposerQueue {
+  /** The word on the button, and its accessible name. */
+  text: string;
   label: string;
-  /** Visible on the wide kind (`queue`); the icon kinds stay square. */
-  text?: string;
-  /** Runs the non-send kinds. `send` and `queue` submit the form instead. */
-  onAct?: () => void;
-  busy?: boolean;
 }
 
-/**
- * Which kind the slot takes.
- *
- * A runtime bus that is down cannot admit anything, so the queue is the honest
- * word for what happens to the draft. Below that, a running turn with an empty
- * draft is the Stop case, and everything else is an ordinary send — a host
- * that has gone included, because the send itself raises it again.
- */
-export function composerSlotKind({ offline, working, hasDraft }: {
-  offline: boolean;
-  working: boolean;
-  hasDraft: boolean;
-}): ComposerSlotKind {
-  if (offline) return "queue";
-  if (working && !hasDraft) return "stop";
-  return "send";
-}
+/** Keeps the keyboard up: a press on a control of the field does not take the
+    focus from the text. */
+const holdFocus = {
+  onPointerDown: (event: React.PointerEvent) => { if (event.pointerType !== "mouse") event.preventDefault(); },
+  onMouseDown: (event: React.MouseEvent) => event.preventDefault(),
+};
 
 /** Room, in px, that the open receipts list keeps under its first card's
     controls: the card's own padding and a sliver of what follows it, so the
@@ -172,25 +147,18 @@ export interface ComposerBarProps {
   placeholder: string;
   textareaAriaLabel: string;
   imageAriaLabel: string;
-  /** The left side of the bottom row: the mode/target chip and any adjacent
-      controls (interrupt/compact on a live pane, a plain label on a draft).
-      On the phone this is the FIRST cell of the composer box's tools row —
-      the model/reasoning chip inside the box, not a row beneath it (§2 rule 8). */
+  /** The left end of the row of tools: the model and, on the desktop, the
+      context mode; a plain label on a draft. */
   leftSlot: ReactNode;
-  /** What the phone's send slot is right now (§2 rule 8). Absent, or on the
-      desktop, the slot is the ordinary send button it has always been. */
-  sendSlot?: ComposerSendSlot | null;
+  /** The runtime is offline: Send says that the message waits for it. */
+  queue?: ComposerQueue | null;
   /** Send-button accessible label, one for each dictation state. */
   sendLabelIdle: string;
   sendLabelRecording: string;
   /** Tooltip while recording (the pane composer explains stop-and-send). */
   sendTitleRecording?: string;
-  /** Idle-state send-button appearance: the pane composer paints itself with
-      the accent classes, the draft with an inline engine tint. */
-  sendIdleClassName: string;
-  sendIdleStyle?: CSSProperties;
-  sendMenuLabel?: string;
-  sendMenuActions?: SendMenuAction[];
+  /** The word on the desktop's Send button. */
+  sendWord?: string;
   /** The phone composer moves the image picker behind the leftSlot toggle;
       this hides the inline one so the picker exists only once. */
   showImage?: boolean;
@@ -213,6 +181,7 @@ export interface ComposerBarProps {
       The reason also renders as inline status text (issue #499): a phone has
       no hover, so a tooltip-only explanation leaves the blocked action mute. */
   sendDisabledReason?: string;
+  sendBlockOnMessage?: boolean;
   /** Recovery route for a blocked Send (issue #499): rendered as a Re-check
       action beside the inline reason (e.g. force a runtime snapshot refresh
       while the host is unresolved/offline). */
@@ -264,12 +233,10 @@ export interface ComposerBarProps {
       conversation (docs/design/ghost-seat.md §6.6). Absent everywhere else,
       where the chord does nothing. */
   onParallelSubmit?: () => void;
-  /** The glyph of the idle send control; `Play` when absent. */
+  /** The glyph of the send control; an arrow when absent. */
   sendIcon?: LucideIcon;
-  /** The right end of the desktop's bottom row (operator, 2026-10-11): the
-      undelivered chip, the own-message navigator and «⋯ More actions» — so
-      nothing is drawn above the input field. The phone has no bottom row and
-      ignores it. */
+  /** The conversation's own controls in the desktop's row of tools: the
+      unconfirmed count, the own-message steps and «⋯». */
   rowControls?: ReactNode;
   /** The receipts draw nothing in the region right now (the undelivered
       list waiting behind its chip, 2026-10-11): they stay mounted, and the
@@ -279,15 +246,14 @@ export interface ComposerBarProps {
       be whole; the region keeps that much for it and the other surfaces yield
       first. Null leaves the equal shares of the region as they are. */
   receiptsMinHeight?: number | null;
-  /** The desktop's Stop, its own button beside Send (operator, 2026-10-11):
-      there while the agent works, so Send stays Send and a message typed
-      meanwhile still queues behind the turn. The phone's send slot is its
-      Stop already and ignores it. */
+  /** Stop, beside Send while a turn runs. */
   stopControl?: ReactNode;
-  /** The phone's one row above its composer box: the undelivered chip and the
-      own-message navigator. Part of the pinned input unit, so it stays with
-      the field. The desktop ignores it. */
-  statusLine?: ReactNode;
+  /** The phone's row over the field: the place for the voice, and the
+      unconfirmed count with the own-message steps. It folds away while the
+      operator writes. */
+  over?: { voice: ReactNode; side: ReactNode; hidden?: boolean };
+  /** What the agent's own action answered, under the field with its other lines. */
+  footnote?: ReactNode;
   /** `context` paints the input box as an injection target (dashed info
       border). Colour and border only, so a mode flip never moves geometry. */
   mode?: "context";
@@ -295,9 +261,15 @@ export interface ComposerBarProps {
 
 const NO_HISTORY: readonly string[] = [];
 
+function restOnALine(field: HTMLTextAreaElement) {
+  const line = parseFloat(getComputedStyle(field).lineHeight);
+  const rest = line > 0 ? Math.round(field.scrollTop / line) * line : field.scrollTop;
+  if (Math.abs(rest - field.scrollTop) >= 1) field.scrollTop = rest;
+}
+
 /** The composer's menu of actions, rendered above the control that opened it:
-    Send's own menu, and the agent's «⋯ More actions» in the bottom row. */
-export function ComposerMenu({ label, actions, onClose, position, owner, testId = "composer-send-menu" }: {
+    the agent's «⋯ More actions» in the row of tools. */
+export function ComposerMenu({ label, actions, onClose, position, owner, testId }: {
   label: string;
   actions: SendMenuAction[];
   onClose: () => void;
@@ -360,39 +332,43 @@ export function ComposerMenu({ label, actions, onClose, position, owner, testId 
       <div className="px-2 pb-1 pt-1.5 text-label font-semibold text-secondary">
         {label}
       </div>
-      {actions.map((action) => (
-        <button
-          key={action.id}
-          type="button"
-          role={action.checked === undefined ? "menuitem" : "menuitemcheckbox"}
-          aria-checked={action.checked}
-          disabled={action.disabled}
-          onClick={() => {
-            action.onSelect();
-            if (action.checked === undefined) onClose();
-          }}
-          className={`flex w-full items-start gap-2 rounded-control px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 ${
-            action.tone === "ok" ? "hover:bg-success/10" : "hover:bg-sunken"
-          }`}
-        >
-          {action.checked === undefined ? (
-            (() => {
-              const Glyph = action.icon ?? Play;
-              return <Glyph className={`mt-[2px] h-3.5 w-3.5 shrink-0 ${action.tone === "ok" ? "text-success" : "text-muted"}`} aria-hidden />;
-            })()
-          ) : (
-            <span
-              aria-hidden
-              className={`mt-[2px] inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border text-[10px] leading-none ${action.checked ? "border-info bg-info text-white" : "border-border text-transparent"}`}
-            >
-              ✓
+      {actions.map((action, index) => (
+        <Fragment key={action.id}>
+          {action.group && action.group !== actions[index - 1]?.group ? (
+            <div role="presentation" className="px-2 pb-1 pt-2 text-label font-semibold text-secondary">{action.group}</div>
+          ) : null}
+          <button
+            type="button"
+            role={action.checked === undefined ? "menuitem" : "menuitemcheckbox"}
+            aria-checked={action.checked}
+            disabled={action.disabled}
+            onClick={() => {
+              action.onSelect();
+              if (action.checked === undefined) onClose();
+            }}
+            className={`flex w-full items-start gap-2 rounded-control px-2 py-1.5 text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-50 ${
+              action.tone === "ok" ? "hover:bg-success/10" : "hover:bg-sunken"
+            }`}
+          >
+            {action.checked === undefined ? (
+              (() => {
+                const Glyph = action.icon ?? Play;
+                return <Glyph className={`mt-[2px] h-3.5 w-3.5 shrink-0 ${action.tone === "ok" ? "text-success" : "text-muted"}`} aria-hidden />;
+              })()
+            ) : (
+              <span
+                aria-hidden
+                className={`mt-[2px] inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border text-[10px] leading-none ${action.checked ? "border-info bg-info text-white" : "border-border text-transparent"}`}
+              >
+                ✓
+              </span>
+            )}
+            <span className="min-w-0 flex-1">
+              <span className="block text-ui font-semibold text-primary">{action.label}</span>
+              {action.description ? <span className="block text-caption leading-snug text-muted">{action.description}</span> : null}
             </span>
-          )}
-          <span className="min-w-0 flex-1">
-            <span className="block text-ui font-semibold text-primary">{action.label}</span>
-            {action.description ? <span className="block text-caption leading-snug text-muted">{action.description}</span> : null}
-          </span>
-        </button>
+          </button>
+        </Fragment>
       ))}
     </div>,
     owner.body,
@@ -405,19 +381,17 @@ export function ComposerBar({
   textareaAriaLabel,
   imageAriaLabel,
   leftSlot,
-  sendSlot = null,
+  queue = null,
   sendLabelIdle,
   sendLabelRecording,
   sendTitleRecording,
-  sendIdleClassName,
-  sendIdleStyle,
-  sendMenuLabel,
-  sendMenuActions = [],
+  sendWord,
   showImage = true,
   onAttachFiles,
   imageDisabled = false,
   imageDisabledReason,
   sendDisabledReason,
+  sendBlockOnMessage,
   onSendBlockedRecover,
   sendBlockedRecoverLabel,
   sendPayloadAvailable = false,
@@ -430,13 +404,14 @@ export function ComposerBar({
   pinInput = false,
   onAlternateSubmit,
   onParallelSubmit,
-  sendIcon: SendIcon = Play,
+  sendIcon: SendIcon = ArrowUp,
   mode,
   rowControls,
   receiptsHidden = false,
   receiptsMinHeight = null,
   stopControl,
-  statusLine,
+  over,
+  footnote,
 }: ComposerBarProps) {
   const {
     inputRef,
@@ -455,7 +430,10 @@ export function ComposerBar({
     status,
     dictationBusy,
     attachmentsBlocked,
+    phoneField,
+    measureWaiting,
   } = composer;
+  const { measureOver, measureExtra } = phoneField;
   const { t } = useLocale();
   const isMobile = useIsMobile();
   /* A slow keystroke is recorded (numbers only) for the Viewer's journal. The
@@ -463,25 +441,10 @@ export function ComposerBar({
      the focus is registered by the field itself, per document. */
   useEffect(() => watchTypingLatency(), []);
   const micHint = useMicPermissionHint();
-  const [sendMenuOpen, setSendMenuOpen] = useState(false);
-  /* Where the menu goes when it opens: measured off the send control, because
-     it renders through a portal to escape the composer box's own scroll clip. */
-  const [sendMenuPosition, setSendMenuPosition] = useState<{ bottom: number; right: number } | null>(null);
-  const sendAnchorRef = useRef<HTMLSpanElement>(null);
   /* Empty-composer history recall (issue #561). -1 is "the operator's own
      draft"; any index at or above 0 is a recalled message, and typing drops
      straight back out of recall so navigation never fights editing. */
   const [historyIndex, setHistoryIndex] = useState(-1);
-  const optionsRowId = useId();
-  const hasSecondaryRow = Boolean(leftSlot) || showImage || Boolean(rowControls);
-  /* The phone's composer unit (mobile v2 §2 rule 8, §3.4): the field on top and
-     ONE tools row inside the same box — the model/reasoning chip, attach,
-     dictate, and the send slot. What used to sit under the box (the #499 pill
-     row) and around it (the #419 attachment fold, the live-tail pill, the turn
-     status bar) is gone: the operator photographed three stacked rows above the
-     keyboard, and folding them into this one box is the point of the lane.
-     Desktop is untouched — it keeps the input row plus one inline options row. */
-  const hasSendMenu = sendMenuActions.length > 0;
   const imageSendBlocked = imageDisabled && attachments.images.length > 0;
   /* An attachment still decoding (or one that failed to read) blocks Send with a
      visible reason, so no image is silently dropped mid-read (issue #419). */
@@ -492,149 +455,44 @@ export function ComposerBar({
       : undefined;
   const sendBlocked = Boolean(sendDisabledReason);
   const effectiveCanSend = canSend || (sendPayloadAvailable && !fieldsDisabled && !dictationBusy && !attachmentsBlocked);
-  const sendDisabled = sendBlocked || (!effectiveCanSend && !hasSendMenu) || imageSendBlocked;
-  /* Composer action buttons in the phone's composer unit are REAL 44 px boxes
-     holding a smaller glyph (§2 rule 7). The old recipe — a 32 px control with
-     a pseudo-element hit area — measures 32 px to anything that reads a
-     bounding box, which is what the capture's 44 px gate does; desktop keeps
-     the compact p-2. */
-  const iconBtn = isMobile ? "h-11 w-11" : "p-2";
-  /* MicButton's anchored idle face is that same 32 px visual, and MicButton is
-     not this lane's file — so the unit sizes the button from its own wrapper.
-     While recording the mic is already a 44 px meter and cancel pair, and
-     forcing a square on those would crush the meter. */
-  const micHit = "inline-flex shrink-0 [&>span>button]:h-11 [&>span>button]:w-11";
-
-  /* The phone's send slot (§2 rule 8). `stop` acts instead of submitting, so
-     it stays live exactly where an ordinary send is not: a running turn with
-     an empty field. */
-  const slotKind: ComposerSlotKind = isMobile && sendSlot && !dictationRecording ? sendSlot.kind : "send";
-  const slotActs = slotKind === "stop";
-  const slotWide = slotKind === "queue";
-  const slotBusy = Boolean(sendSlot?.busy);
-  const slotLabel = slotKind === "send"
-    ? (sendBlocked ? sendDisabledReason! : dictationRecording ? sendLabelRecording : sendLabelIdle)
-    : sendSlot!.label;
-
-  const sendVisual = slotBusy || busy || voiceSending
-    ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
-    : slotKind === "stop"
-      ? <Square className="h-3.5 w-3.5" fill="currentColor" aria-hidden />
-      : <SendIcon className="h-4 w-4" aria-hidden />;
-
-  /* The phone paints a 32 px visual inside the 44 px target; the desktop button
-     is the control itself, unchanged. Stop takes the primary fill so it never
-     reads as another accent send; a slot that cannot act takes the muted one. */
-  const slotSubmits = slotKind === "send" || slotKind === "queue";
-  const slotFill = slotKind === "stop"
-    ? "border-primary bg-primary text-card"
-    : slotSubmits && !effectiveCanSend && !hasSendMenu
-      ? "border-strong bg-strong text-white"
-      : `text-white ${sendIdleClassName}`;
-  const toggleSendMenu = () => {
-    const rect = sendAnchorRef.current?.getBoundingClientRect();
-    const view = sendAnchorRef.current?.ownerDocument.defaultView;
-    if (!rect || !view) return;
-    setSendMenuPosition({
-      bottom: Math.max(8, view.innerHeight - rect.top + 6),
-      right: Math.max(8, view.innerWidth - rect.right),
-    });
-    setSendMenuOpen((open) => !open);
-  };
-  const sendControl = (
-    <span
-      ref={sendAnchorRef}
-      /* On the phone this span ends the tools row's actions group, which
-         holds the row's right edge (#2148, #1484): Send sits at the thumb. */
-      className="relative inline-flex shrink-0"
-      onContextMenu={(event) => {
-        if (!hasSendMenu || dictationRecording || slotActs) return;
-        event.preventDefault();
-        toggleSendMenu();
-      }}
+  const sendDisabled = sendBlocked || !effectiveCanSend || imageSendBlocked;
+  const slotKind = queue && !dictationRecording ? "queue" : "send";
+  const sendLabel = sendBlocked ? sendDisabledReason! : dictationRecording ? sendLabelRecording : queue ? queue.label : sendLabelIdle;
+  /* The desktop's button says its word; the phone's is the arrow alone, save
+     where the message will wait for the runtime. */
+  const word = queue && !dictationRecording ? queue.text : isMobile ? null : sendWord ?? sendLabelIdle;
+  const hint = !sendBlocked && dictationRecording ? (sendTitleRecording ?? sendLabelRecording) : sendLabel;
+  const sendButton = (
+    <button
+      type={dictationRecording && !sendBlocked ? "button" : "submit"}
+      className="fld-send"
+      data-mobile2-send={isMobile ? slotKind : undefined}
+      data-composer-send={dictationRecording ? "recording" : slotKind}
+      onClick={dictationRecording && !sendBlocked
+        ? () => void stopAndSend()
+        : (event) => {
+            if (sendBlocked || !effectiveCanSend) {
+              event.preventDefault();
+              event.stopPropagation();
+              return;
+            }
+            /* A submitted recall is a new message, not a position in the
+               list: the next ArrowUp starts from the top again. */
+            setHistoryIndex(-1);
+          }}
+      disabled={sendDisabled}
+      aria-disabled={sendDisabled}
+      aria-label={sendLabel}
     >
-      <Hint label={slotKind === "send" && !sendBlocked && dictationRecording ? (sendTitleRecording ?? sendLabelRecording) : slotLabel} align="right">
-        <button
-          type={slotActs || (dictationRecording && !sendBlocked) ? "button" : "submit"}
-          data-mobile2-send={isMobile ? slotKind : undefined}
-          data-composer-send={dictationRecording ? "recording" : slotKind}
-          data-composer-send-tone={mode === "context" ? "info" : undefined}
-          onClick={
-            slotActs
-              ? () => sendSlot?.onAct?.()
-              : dictationRecording && !sendBlocked
-                ? () => void stopAndSend()
-                : (event) => {
-                    if (sendBlocked || !effectiveCanSend) {
-                      event.preventDefault();
-                      event.stopPropagation();
-                      return;
-                    }
-                    /* A submitted recall is a new message, not a position in
-                       the list: the next ArrowUp starts from the top again. */
-                    setHistoryIndex(-1);
-                  }
-          }
-          disabled={slotActs ? slotBusy : sendDisabled}
-          aria-disabled={slotActs ? slotBusy : sendBlocked || !effectiveCanSend || imageSendBlocked}
-          aria-label={slotLabel}
-          /* The caller's engine tint paints the CONTROL. On the phone the
-             control is the 32 px visual inside the 44 px target, so the tint
-             goes on that span and never on the whole block. */
-          style={isMobile || dictationRecording || slotKind !== "send" ? undefined : sendIdleStyle}
-          /* Send answers a press (#2148, make-interfaces-feel-better #12)
-             where motion is welcome; on the phone the 32 px visual inside the
-             44 px target is what scales. */
-          className={
-            isMobile
-              ? `group/send flex h-11 shrink-0 items-center justify-center rounded-control focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:opacity-40 aria-disabled:opacity-40 ${slotWide ? "min-w-11 px-0.5" : "w-11"}`
-              : `press-scale inline-flex shrink-0 items-center justify-center rounded-control border text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:opacity-40 aria-disabled:opacity-40 ${iconBtn} ${
-                  dictationRecording ? "border-danger bg-danger hover:opacity-90" : sendIdleClassName
-                }`
-          }
-        >
-          {isMobile ? (
-            <span
-              data-composer-send-visual={dictationRecording ? "recording" : slotKind === "stop" ? slotKind : slotSubmits && !effectiveCanSend && !hasSendMenu ? "idle" : "ready"}
-              style={slotSubmits && !dictationRecording && effectiveCanSend ? sendIdleStyle : undefined}
-              className={`inline-flex h-8 min-w-8 items-center justify-center gap-1.5 rounded-control border text-ui font-semibold transition-[scale] duration-[120ms] ease-out motion-safe:group-enabled/send:group-active/send:scale-[0.96] ${slotWide ? "px-2.5" : ""} ${
-                dictationRecording ? "border-danger bg-danger text-white" : slotFill
-              }`}
-            >
-              {sendVisual}
-              {slotWide ? sendSlot?.text : null}
-            </span>
-          ) : (
-            sendVisual
-          )}
-        </button>
-      </Hint>
-      {hasSendMenu && sendMenuLabel && !dictationRecording && !slotActs ? (
-        <button
-          type="button"
-          aria-label={sendMenuLabel}
-          title={sendMenuLabel}
-          aria-haspopup="menu"
-          aria-expanded={sendMenuOpen}
-          onPointerDown={(event) => event.stopPropagation()}
-          onClick={toggleSendMenu}
-          className={`composer-ghost inline-flex shrink-0 items-center justify-center rounded-control text-secondary hover:bg-sunken focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 ${isMobile ? "h-11 w-11" : "ml-1 p-2"}`}
-        >
-          <ChevronDown className="h-4 w-4" aria-hidden />
-        </button>
-      ) : null}
-      {sendMenuOpen && hasSendMenu && sendMenuLabel && sendMenuPosition && sendAnchorRef.current ? (
-        <ComposerMenu
-          label={sendMenuLabel}
-          actions={sendMenuActions}
-          onClose={() => setSendMenuOpen(false)}
-          position={sendMenuPosition}
-          owner={sendAnchorRef.current.ownerDocument}
-        />
-      ) : null}
-    </span>
+      <span className="fld-send-face">
+        {busy || voiceSending ? <Loader2 className="animate-spin" aria-hidden /> : <SendIcon aria-hidden />}
+        {word ? <span>{word}</span> : null}
+      </span>
+    </button>
   );
-
+  const sendControl = hint === word ? sendButton : <Hint label={hint} align="right">{sendButton}</Hint>;
+  /* Dictation follows Send: it goes inert only where Send is blocked, so
+     nothing records into a void. */
   const micControl = (
     <MicButtonView {...dictation} busy={voiceSending || sendBlocked} onText={insertSpoken} anchored />
   );
@@ -643,56 +501,38 @@ export function ComposerBar({
       <ImagePickerButton
         acceptFiles={attachments.acceptsFiles}
         ariaLabel={imageAriaLabel}
-        className={`composer-ghost inline-flex shrink-0 items-center justify-center rounded-control text-muted hover:bg-sunken hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 ${iconBtn}`}
+        className="fld-icon"
         onFiles={onAttachFiles ?? attachments.addFiles}
-        /* An unavailable image capability no longer closes the picker
-           outright where files are deliverable (#1224) — a document
-           needs no such capability; a picked image is refused by name. */
+        /* An unavailable image capability does not close the picker where
+           files are deliverable (#1224): a document needs no such capability,
+           and a picked image is refused by name. */
         disabled={imageDisabled && !attachments.acceptsFiles}
         disabledReason={imageDisabledReason}
       />
     </Hint>
   ) : null;
-
-  /* While recording, the mic collapses into a wide meter+timer chip and a
-     cancel button (see MicButtonView). Sharing the input's row with those and
-     the send button starved the live transcript into a narrow left column
-     (issue #188), so recording flips the input to a column: the text spans the
-     full width and the controls drop to a right-aligned row beneath it. Idle,
-     the controls sit inline at the field's right edge as before. */
-  const controls = (
-    <>
-      {/* Dictation follows Send, and Send is no longer blocked by a host that
-          is merely gone — sending is what brings it back — so a dictated
-          message is as deliverable there as a typed one. The mic still goes
-          inert where Send is genuinely blocked (a superseded round, an
-          unresolved host): no affordance that records into a void. */}
+  /* While a recording says how its connection does, its words need the room. */
+  const micSpeaks = dictationRecording && Boolean(dictation.offline || dictation.recognizing || dictation.reconnecting);
+  const tools = isMobile ? (
+    <div data-mobile2-tools="" className="fld-tools" {...holdFocus}>
+      {dictationRecording || !leftSlot ? null : <span className="fld-lead">{leftSlot}</span>}
+      <span className="fld-spacer" />
+      {dictationRecording ? null : picker}
+      {micSpeaks ? null : voiceControl}
+      {micControl}
+      {micSpeaks ? null : stopControl}
+      {sendControl}
+    </div>
+  ) : (
+    <div data-testid="composer-options-row" className="fld-tools">
+      {picker}
+      <span className="fld-lead">{leftSlot}</span>
+      <span className="fld-spacer" />
+      {rowControls ? <span className="fld-side" data-composer-row-controls="">{rowControls}</span> : null}
       {voiceControl}
       {micControl}
-      {isMobile || dictationRecording ? null : stopControl}
+      {stopControl}
       {sendControl}
-    </>
-  );
-
-  /* The phone's tools row, INSIDE the box under the field (§2 rule 8, the
-      §4.2 sketch): the settings (model/effort chip, Context toggle) hold the
-      left edge and the actions (attach, voice call, dictate, send slot) the
-      right one as one group, where attach and dictate used to sit beside the
-      chip with Send alone at the right (#1484). The settings group is the one
-      that yields width: the chip truncates its own label. Recording takes the
-      chip and the picker off the row so the meter has the width it needs;
-      the actions stay right. */
-  const unitTools = (
-    <div data-mobile2-tools className="flex min-h-11 items-center gap-0.5">
-      {dictationRecording || !leftSlot ? null : (
-        <div data-mobile2-tools-settings className="flex min-w-0 items-center gap-0.5">{leftSlot}</div>
-      )}
-      <div data-mobile2-tools-actions className="ml-auto flex shrink-0 items-center gap-0.5">
-        {dictationRecording ? null : picker}
-        {voiceControl}
-        {dictationRecording ? micControl : <span className={micHit}>{micControl}</span>}
-        {sendControl}
-      </div>
     </div>
   );
 
@@ -719,7 +559,6 @@ export function ComposerBar({
      field's ceiling reserves this region's room from the same budget
      (`accessoryReserve`), and the input unit below never yields, so what the
      operator types can never be what removes a control they have to reach. */
-  const stagedStrip = isMobile && !onAttachFiles && attachments.attachments.length > 0;
   /* Rendered only with something in it: an empty region is still a row of the
      composer's box and would cost the gap above the input on every conversation
      that has none of these. */
@@ -750,7 +589,7 @@ export function ComposerBar({
       </button>
     </div>
   ) : null;
-  const regionShown = Boolean(micHintRow || voicePanel || queuePanel || deliveries || (receipts && !receiptsHidden) || stagedStrip);
+  const regionShown = Boolean(micHintRow || voicePanel || queuePanel || deliveries || (receipts && !receiptsHidden));
   const receiptsListHoldsRoom = Boolean(receipts && !receiptsHidden && receiptsMinHeight);
   /* The phone's box is the 38dvh cap, the one place the surfaces beside the
      open list have no room to spare; the desktop pane keeps the equal shares. */
@@ -792,7 +631,7 @@ export function ComposerBar({
      and the row below it is scrolled to inside the panel rather than shown
      cut across its controls. Decided from the region's own height, which the
      floors do not change while the region is squeezed, so it does not flip. */
-  const lineBelowField = Boolean(status);
+  const lineBelowField = Boolean(status) || Boolean(dictation.stored);
   const controlsFloorWanted = receiptsListHoldsRoom && !isMobile && lineBelowField;
   const [queueControlsWhole, setQueueControlsWhole] = useState(false);
   const hasQueuePanel = Boolean(queuePanel);
@@ -814,12 +653,12 @@ export function ComposerBar({
     return () => observer.disconnect();
   }, [controlsFloorWanted, receiptsMinHeight, regionShown, hasQueuePanel]);
   /* On the phone a line drawn below the field (a refusal) takes its height
-     from a region whose floors already fill it: the queue's header line, the
-     staged row of tiles and the open list's first card with its status and
+     from a region whose floors already fill it: the queue's header line and
+     the open list's first card with its status and
      controls. When those floors no longer fit, the list gives up the one thing
      above that card, its own header line, and nothing else: the header is left
      to the list's scroll, one swipe up, and the first card, its status and
-     controls, keep the room the floor guarantees. The queue header, the tile and
+     controls, keep the room the floor guarantees. The queue header and
      the line stay whole and the region has nothing to scroll. Decided from the
      region's own height against the floors, so it does not flip as the list
      shrinks. */
@@ -833,7 +672,7 @@ export function ComposerBar({
       const kids = Array.from(region.children).filter((kid) => kid.getClientRects().length > 0) as HTMLElement[];
       const gap = parseFloat(window.getComputedStyle(region).rowGap) || 0;
       const need = kids.reduce((sum, kid) => sum + (kid.matches('[data-testid="composer-receipts"]') ? listFloor
-        : kid.matches('[data-testid="native-queue-panel"], [data-testid="attachment-tray"]') ? parseFloat(window.getComputedStyle(kid).minHeight) || kid.offsetHeight
+        : kid.matches('[data-testid="native-queue-panel"]') ? parseFloat(window.getComputedStyle(kid).minHeight) || kid.offsetHeight
         : kid.offsetHeight), 0) + gap * Math.max(0, kids.length - 1);
       setHeaderYield(header && need > region.clientHeight + 0.5 ? Math.ceil(header.getBoundingClientRect().height) : 0);
     };
@@ -858,11 +697,8 @@ export function ComposerBar({
           ref={accessoriesRef}
           data-testid="composer-accessories"
           hidden={!regionShown}
-          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 [&>[data-testid=attachment-tray]]:min-h-16 ${
-            /* The staged strip never yields below its row of tiles: a tile
-               squeezed to a sliver is an attachment the operator cannot see or
-               remove, so what the region cannot hold beside it is scrolled to.
-               While the list holds its first card's room, the queue panel also
+          className={`grid min-h-0 auto-rows-[minmax(auto,max-content)] gap-1.5 overflow-y-auto overscroll-contain [&>*]:min-h-0 ${
+            /* While the list holds its first card's room, the queue panel also
                yields to a floor of its own, its header line, and no further.
                What then exceeds the region scrolls in the region, and nothing
                is painted over a neighbour. */
@@ -875,16 +711,6 @@ export function ComposerBar({
           {micHintRow}
           {voicePanel}
           {queuePanel}
-          {/* On phones, staged images are the composer's first bounded row. The
-              desktop tray keeps its established position below the controls. */}
-          {stagedStrip ? (
-            <ImagePreviewStrip
-              attachments={attachments.attachments}
-              onRemove={attachments.remove}
-              onRetry={attachments.retry}
-              onClearAll={attachments.clearAll}
-            />
-          ) : null}
           {/* The receipts keep their own scroller inside their share of the
               region: a run of failed or uncertain deliveries wraps into rows of
               chips, and each chip carries the controls that settle it. */}
@@ -901,251 +727,249 @@ export function ComposerBar({
           not fit is scrolled to rather than laid out past the pane's edge. */}
       <div
         data-testid="composer-input-unit"
-        className={`flex shrink-0 flex-col gap-1.5 ${pinInput ? "sticky bottom-0 z-10 bg-card" : ""}`}
+        className="fld"
+        data-phone={isMobile || undefined}
+        data-pinned={pinInput || undefined}
+        data-mode={mode}
+        data-recording={dictationRecording || undefined}
+        onBlur={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget)) phoneField.leave();
+        }}
       >
-        {isMobile && statusLine ? statusLine : null}
-        {/* The input is the anchor (design doc §3.5): a single sunken field that
-            owns the mic and send controls. On the phone it is the composer UNIT —
-            the field on top, one tools row under it, both inside the same box
-            (mobile v2 §2 rule 8) — and the box is the only chrome the operator
-            sees above the keyboard. On the desktop, idle lays the controls out at
-            the right edge (row) and recording stacks them below the full-width
-            transcript (column), exactly as before. */}
-        <div
-          data-mobile2-composer={isMobile ? slotKind : undefined}
-          data-composer-mode={mode}
-          className={
-            isMobile
-              ? `flex flex-col rounded-surface border bg-sunken px-2 pb-0.5 pt-1 ${mode === "context" ? "border-dashed border-info/60 focus-within:border-info" : "border-border focus-within:border-accent/55"}`
-              : `flex rounded-control border bg-sunken ${mode === "context" ? "border-dashed border-info/60 focus-within:ring-2 focus-within:ring-info/40" : "border-border focus-within:ring-2 focus-within:ring-accent/40"} ${
-                  dictationRecording ? "flex-col gap-1.5 p-2.5" : "items-end gap-1 py-1 pl-2.5 pr-1"
-                }`
-          }
-        >
-          <ComposerTextarea
-            composer={composer}
-            /* Native spelling can block Chromium's renderer on pasted transcripts. */
-            spellCheck={false}
-            rows={1}
-            onChange={(event) => {
-              const field = event.target;
-              /* While dictation overlays its unfinished words, an edit of the
-                 draft in front of them is kept and an edit of the words
-                 themselves is undone, with the caret back at the draft's end. */
-              if (!setFieldText(field.value)) {
-                const shown = composeLiveField(composer.textRef.current, dictation.liveText);
-                const end = shown.length - dictation.liveText.length;
-                field.value = shown;
-                field.setSelectionRange(end, end);
-                return;
-              }
-              setHistoryIndex(-1);
-            }}
-            /* Focusing the composer often precedes a dictation; minting the live
-               token here hides its round-trip from the eventual mic press. */
-            onFocus={prewarmLiveToken}
-            onPaste={(event) => {
-              /* EVERY pasted file, not only images (#1224). `kind` separates a
-                 file from the plain text of an ordinary paste, which must keep
-                 its default behaviour. */
-              const picks = Array.from(event.clipboardData.items)
-                .filter((entry) => entry.kind !== "string")
-                .map((entry) => entry.getAsFile())
-                .filter((entry): entry is File => entry !== null);
-              if (!picks.length) return;
-              event.preventDefault();
-              (onAttachFiles ?? attachments.addFiles)(picks);
-            }}
-            onDragOver={(event) => {
-              /* A file drop only fires when its dragover was cancelled — without
-                 this the browser navigates to the dropped file instead of
-                 attaching it, which is what a dragged PDF used to do. ANY file
-                 drag is claimed, with no per-type exception: the tray is what
-                 decides what it can hold, and it decides identically for a paste,
-                 a drop and the picker (#1224). A drag waved away here would be a
-                 file lost with only a cursor to explain it. */
-              const items = Array.from(event.dataTransfer.items).filter((item) => item.kind === "file");
-              if (!items.length) return;
-              event.preventDefault();
-              event.dataTransfer.dropEffect = "copy";
-            }}
-            onDrop={(event) => {
-              const files = Array.from(event.dataTransfer.files);
-              if (!files.length) return;
-              event.preventDefault();
-              event.stopPropagation();
-              (onAttachFiles ?? attachments.addFiles)(files);
-            }}
-            onKeyDown={(event) => {
-              /* ArrowUp/ArrowDown recall previously queued and sent messages
-                 while the composer is empty (issue #561) — the shell convention.
-                 Once recall is active the arrows keep walking the list, so a
-                 recalled multi-line message can be stepped past; the first edit
-                 releases the arrows back to caret movement. */
-              if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !dictationRecording && !event.metaKey && !event.ctrlKey && !event.altKey) {
-                const recall = recallHistory(historyIndex, event.key, history, event.currentTarget.value.length === 0);
-                if (recall) {
-                  event.preventDefault();
-                  setHistoryIndex(recall.index);
-                  setText(recall.text);
-                  requestAnimationFrame(() => {
-                    const el = inputRef.current;
-                    if (!el) return;
-                    el.setSelectionRange(el.value.length, el.value.length);
-                  });
-                  return;
-                }
-              }
-              /* Enter sends like the old single-line input; Shift+Enter makes a
-                 new line. Composition guard keeps IME confirms from sending.
-                 Enter honors the exact admission gate of the Send button (PR
-                 #431): a blocked send — dead host, an attachment still decoding
-                 or failed, images disabled with images staged — must do nothing
-                 rather than submit and silently drop an attachment. During
-                 recording Enter means stop-and-send — a plain submit would fire
-                 off just the typed prefix and leave the recording running. */
-              /* Alt+Enter is the second submission where a surface has one — the
-                 native Codex queue (#1629). It runs through the SAME admission
-                 gate as Enter, so a blocked send is blocked both ways, and it is
-                 checked first because Enter's own branch ignores modifiers. */
-              if (event.key === "Enter" && event.shiftKey && (event.ctrlKey || event.metaKey) && onParallelSubmit && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                if (sendBlocked || !effectiveCanSend || imageSendBlocked) return;
-                setHistoryIndex(-1);
-                onParallelSubmit();
-                return;
-              }
-              if (event.key === "Enter" && event.altKey && onAlternateSubmit && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                if (sendBlocked || !effectiveCanSend || imageSendBlocked) return;
-                setHistoryIndex(-1);
-                onAlternateSubmit();
-                return;
-              }
-              if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.nativeEvent.isComposing) {
-                event.preventDefault();
-                if (sendBlocked || !effectiveCanSend || imageSendBlocked) return;
-                setHistoryIndex(-1);
-                if (dictation.phase === "rec") void stopAndSend();
-                else void submit();
-              }
-            }}
-            placeholder={placeholder}
-            aria-label={textareaAriaLabel}
-            disabled={fieldsDisabled}
-            data-mobile2-field={isMobile ? true : undefined}
-            className={
-              isMobile
-                /* 16 px so iOS never zooms the page to reach the field (§5).
-                   A scrolled draft draws the line above its window into the
-                   4 px top padding, a sliver of cut glyphs over the first whole
-                   line; the clip keeps the padding blank, so the field, whose
-                   height stops at whole lines, shows only whole lines at rest. */
-                ? "block w-full min-w-0 resize-none overflow-y-auto bg-transparent px-1 py-1 [clip-path:inset(4px_0)] text-[16px] leading-[22px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60"
-                : `min-w-0 resize-none overflow-y-auto bg-transparent py-1 text-ui leading-[18px] text-primary placeholder:text-muted focus-visible:outline-none disabled:opacity-60 ${
-                    dictationRecording ? "w-full" : "flex-1 self-center"
-                  }`
-            }
-          />
-          {isMobile ? unitTools : dictationRecording ? (
-            <div className="flex items-center justify-end gap-1">{controls}</div>
-          ) : (
-            controls
-          )}
-        </div>
-        {/* Secondary controls, desktop only: one quiet borderless row under the
-            input, holding the runtime pill and the attachment picker. The phone
-            has neither row any more — the chip and the picker are cells of the
-            box's tools row (mobile v2 §2 rule 8), which is what removes the
-            «pill row above the keyboard» the operator photographed. Part of the
-            unit: these are the composer's own controls, so they stay with the
-            field rather than scrolling away from it. */}
-        {!isMobile && hasSecondaryRow ? (
-          <div id={optionsRowId} data-testid="composer-options-row" className={`flex items-center justify-between gap-1.5 ${rowControls ? "@container" : ""}`}>
-            {rowControls ? (
-              <>
-                {/* The picker joins the runtime pill on the left, so the right
-                    end is the agent's and the conversation's own controls.
-                    The row is their container: below 36rem the undelivered
-                    chip, «mine» and the Context toggle drop their words and
-                    the pill truncates, so no control ever lies over another. */}
-                <div className="flex min-w-0 items-center gap-1.5">{leftSlot}{picker}</div>
-                <div data-composer-row-controls className="flex min-w-0 shrink-0 items-center gap-1">{rowControls}</div>
-              </>
-            ) : (
-              <>
-                <div className="flex min-w-0 items-center gap-1.5">{leftSlot}</div>
-                {picker}
-              </>
-            )}
+        {isMobile && over ? (
+          <div className="fld-top" data-over={phoneField.nav || undefined} data-grip={phoneField.grip || undefined} data-call={phoneField.call || undefined}>
+            <div className="fld-over" hidden={over.hidden} ref={measureOver}>
+              <span className="fld-voice">{over.voice}</span>
+              <span className="fld-over-side">{over.side}</span>
+            </div>
+            {phoneField.grip ? <FieldGrip field={phoneField} /> : null}
           </div>
         ) : null}
+        <div className="fld-box"><div className="fld-frame" data-mobile2-composer={isMobile ? slotKind : undefined} data-composer-mode={mode}>
+          {/* The task composer draws its own stored attachments. */}
+          {onAttachFiles ? null : (
+            <WaitingPictures
+              attachments={attachments.attachments}
+              phone={isMobile}
+              column={phoneField.column}
+              onRemove={attachments.remove}
+              onRetry={attachments.retry}
+              onClearAll={attachments.clearAll}
+              onBlock={measureWaiting}
+            />
+          )}
+          <div className="fld-text" onClick={(event) => { if (event.target === event.currentTarget) inputRef.current?.focus({ preventScroll: true }); }}>
+            <ComposerTextarea
+              composer={composer}
+              /* Native spelling can block Chromium's renderer on pasted transcripts. */
+              spellCheck={false}
+              rows={1}
+              onChange={(event) => {
+                const field = event.target;
+                /* While dictation overlays its unfinished words, an edit of the
+                   draft in front of them is kept and an edit of the words
+                   themselves is undone, with the caret back at the draft's end. */
+                if (!setFieldText(field.value)) {
+                  const shown = composeLiveField(composer.textRef.current, dictation.liveText);
+                  const end = shown.length - dictation.liveText.length;
+                  field.value = shown;
+                  field.setSelectionRange(end, end);
+                  return;
+                }
+                setHistoryIndex(-1);
+              }}
+              /* Focusing the composer often precedes a dictation; minting the live
+                 token here hides its round-trip from the eventual mic press. */
+              onFocus={() => { prewarmLiveToken(); phoneField.enter(); }}
+              /* A long draft rests on whole lines, so its first line is never cut. */
+              onScrollEnd={(event) => restOnALine(event.currentTarget)}
+              onPaste={(event) => {
+                /* EVERY pasted file, not only images (#1224). `kind` separates a
+                   file from the plain text of an ordinary paste, which must keep
+                   its default behaviour. */
+                const picks = Array.from(event.clipboardData.items)
+                  .filter((entry) => entry.kind !== "string")
+                  .map((entry) => entry.getAsFile())
+                  .filter((entry): entry is File => entry !== null);
+                if (!picks.length) return;
+                event.preventDefault();
+                (onAttachFiles ?? attachments.addFiles)(picks);
+              }}
+              onDragOver={(event) => {
+                /* A file drop only fires when its dragover was cancelled — without
+                   this the browser navigates to the dropped file instead of
+                   attaching it, which is what a dragged PDF used to do. ANY file
+                   drag is claimed, with no per-type exception: the tray is what
+                   decides what it can hold, and it decides identically for a paste,
+                   a drop and the picker (#1224). A drag waved away here would be a
+                   file lost with only a cursor to explain it. */
+                const items = Array.from(event.dataTransfer.items).filter((item) => item.kind === "file");
+                if (!items.length) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = "copy";
+              }}
+              onDrop={(event) => {
+                const files = Array.from(event.dataTransfer.files);
+                if (!files.length) return;
+                event.preventDefault();
+                event.stopPropagation();
+                (onAttachFiles ?? attachments.addFiles)(files);
+              }}
+              onKeyDown={(event) => {
+                /* ArrowUp/ArrowDown recall previously queued and sent messages
+                   while the composer is empty (issue #561) — the shell convention.
+                   Once recall is active the arrows keep walking the list, so a
+                   recalled multi-line message can be stepped past; the first edit
+                   releases the arrows back to caret movement. */
+                if ((event.key === "ArrowUp" || event.key === "ArrowDown") && !dictationRecording && !event.metaKey && !event.ctrlKey && !event.altKey) {
+                  const recall = recallHistory(historyIndex, event.key, history, event.currentTarget.value.length === 0);
+                  if (recall) {
+                    event.preventDefault();
+                    setHistoryIndex(recall.index);
+                    setText(recall.text);
+                    requestAnimationFrame(() => {
+                      const el = inputRef.current;
+                      if (!el) return;
+                      el.setSelectionRange(el.value.length, el.value.length);
+                    });
+                    return;
+                  }
+                }
+                /* Enter sends like the old single-line input; Shift+Enter makes a
+                   new line. Composition guard keeps IME confirms from sending.
+                   Enter honors the exact admission gate of the Send button (PR
+                   #431): a blocked send — dead host, an attachment still decoding
+                   or failed, images disabled with images staged — must do nothing
+                   rather than submit and silently drop an attachment. During
+                   recording Enter means stop-and-send — a plain submit would fire
+                   off just the typed prefix and leave the recording running. */
+                /* Alt+Enter is the second submission where a surface has one — the
+                   native Codex queue (#1629). It runs through the SAME admission
+                   gate as Enter, so a blocked send is blocked both ways, and it is
+                   checked first because Enter's own branch ignores modifiers. */
+                if (event.key === "Enter" && event.shiftKey && (event.ctrlKey || event.metaKey) && onParallelSubmit && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (sendBlocked || !effectiveCanSend || imageSendBlocked) return;
+                  setHistoryIndex(-1);
+                  onParallelSubmit();
+                  return;
+                }
+                if (event.key === "Enter" && event.altKey && onAlternateSubmit && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (sendBlocked || !effectiveCanSend || imageSendBlocked) return;
+                  setHistoryIndex(-1);
+                  onAlternateSubmit();
+                  return;
+                }
+                if (event.key === "Enter" && !event.shiftKey && !event.altKey && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  if (sendBlocked || !effectiveCanSend || imageSendBlocked) return;
+                  setHistoryIndex(-1);
+                  if (dictation.phase === "rec") void stopAndSend();
+                  else void submit();
+                }
+              }}
+              placeholder={placeholder}
+              aria-label={textareaAriaLabel}
+              disabled={fieldsDisabled}
+              data-mobile2-field={isMobile ? true : undefined}
+            />
+          </div>
+          {tools}
+        </div></div>
       </div>
-      {/* The task composer renders its own durable-ref strip; the in-memory one
-          stays for the pane/draft composers that still upload at send time. */}
-      {!isMobile && !onAttachFiles ? (
-        <ImagePreviewStrip
-          attachments={attachments.attachments}
-          onRemove={attachments.remove}
-          onRetry={attachments.retry}
-          onClearAll={attachments.clearAll}
-        />
-      ) : null}
-      {/* A blocked Send explains itself inline (issue #499): the tooltip is
-          unreachable on a phone, so the reason renders as visible status text
-          with the caller's recovery route beside it. */}
-      {sendBlocked ? (
-        <span
-          data-testid="composer-send-blocked"
-          role="status"
-          aria-live="polite"
-          className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 text-caption font-semibold text-warning"
-        >
-          <span className="min-w-0">{sendDisabledReason}</span>
-          {onSendBlockedRecover ? (
-            <button
-              type="button"
-              onClick={onSendBlockedRecover}
-              className={isMobile
-                ? "group inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-control text-caption font-semibold text-primary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
-                : "inline-flex min-h-8 shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 text-caption font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"}
-            >
-              {isMobile ? (
-                <span className="inline-flex h-8 items-center rounded-control border border-border bg-card px-2 group-hover:border-accent/45">
-                  {sendBlockedRecoverLabel ?? t("deadHost.recheck")}
-                </span>
-              ) : sendBlockedRecoverLabel ?? t("deadHost.recheck")}
-            </button>
-          ) : null}
-        </span>
-      ) : null}
-      {/* A decoding/failed attachment blocks Send — say why, and never silently
-          drop the image (issue #419). Suppressed while a host-death reason
-          already occupies the send tooltip. */}
-      {!onAttachFiles && !sendBlocked && attachmentBlockedReason ? (
-        <span role="status" aria-live="polite" className="text-caption font-semibold text-warning">{attachmentBlockedReason}</span>
-      ) : null}
-      {/* The status is the refusal surface (#1224), so it holds MORE than one
-          line: a refusal names every file it rejected, one reason per line, and
-          `truncate` on a single line hid all but the first few characters —
-          the mechanism that exists to stop a silent discard, silenced. Lines
-          break where the message puts them (`whitespace-pre-line`), long
-          filenames wrap instead of overflowing, and the whole thing is capped
-          and scrollable so a big batch can never grow the composer off the
-          screen. */}
-      {status ? (
-        <span
-          data-testid="composer-status"
-          role="status"
-          aria-live={status.kind === "err" ? "assertive" : "polite"}
-          className={`block max-h-24 shrink-0 overflow-y-auto whitespace-pre-line break-words text-caption font-semibold ${status.kind === "ok" ? "text-success" : status.kind === "info" ? "text-warning" : "text-danger"}`}
-        >
-          {status.text}
-        </span>
-      ) : null}
-      {imageDisabled && imageDisabledReason ? (
-        <span role="status" className="text-caption font-semibold text-muted">{imageDisabledReason}</span>
-      ) : null}
+      <div className="fld-lines" ref={measureExtra}>
+        {/* A blocked Send explains itself inline (issue #499): the tooltip is
+            unreachable on a phone, so the reason renders as visible status text
+            with the caller's recovery route beside it. */}
+        {sendBlocked && !sendBlockOnMessage ? (
+          <span
+            data-testid="composer-send-blocked"
+            role="status"
+            aria-live="polite"
+            className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 font-semibold text-warning"
+          >
+            <span className="min-w-0">{sendDisabledReason}</span>
+            {onSendBlockedRecover ? (
+              <button
+                type="button"
+                onClick={onSendBlockedRecover}
+                className={isMobile
+                  ? "group inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-control font-semibold text-primary hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+                  : "inline-flex min-h-8 shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"}
+              >
+                {isMobile ? (
+                  <span className="inline-flex h-8 items-center rounded-control border border-border bg-card px-2 group-hover:border-accent/45">
+                    {sendBlockedRecoverLabel ?? t("deadHost.recheck")}
+                  </span>
+                ) : sendBlockedRecoverLabel ?? t("deadHost.recheck")}
+              </button>
+            ) : null}
+          </span>
+        ) : null}
+        {/* A decoding/failed attachment blocks Send — say why, and never silently
+            drop the image (issue #419). Suppressed while a host-death reason
+            already occupies the send tooltip. */}
+        {!onAttachFiles && !sendBlocked && attachmentBlockedReason ? (
+          <span role="status" aria-live="polite" className="font-semibold text-warning">{attachmentBlockedReason}</span>
+        ) : null}
+        {/* The status is the refusal surface (#1224), so it holds MORE than one
+            line: a refusal names every file it rejected, one reason per line, and
+            `truncate` on a single line hid all but the first few characters —
+            the mechanism that exists to stop a silent discard, silenced. Lines
+            break where the message puts them (`whitespace-pre-line`), long
+            filenames wrap instead of overflowing, and the whole thing is capped
+            and scrollable so a big batch can never grow the composer off the
+            screen. */}
+        {status ? (
+          <span
+            data-testid="composer-status"
+            role="status"
+            aria-live={status.kind === "err" ? "assertive" : "polite"}
+            className={`block max-h-24 shrink-0 overflow-y-auto whitespace-pre-line break-words font-semibold ${status.kind === "ok" ? "text-success" : status.kind === "info" ? "text-warning" : "text-danger"}`}
+          >
+            {status.text}
+          </span>
+        ) : null}
+        {/* A recording no transcription accounted for: its audio is kept in this
+            browser, the notice says exactly what is kept, and the retry is here. */}
+        {dictation.stored ? (
+          <span
+            data-testid="dictation-stored"
+            role="status"
+            aria-live="assertive"
+            className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-2 gap-y-1 font-semibold text-danger"
+          >
+            <span className="min-w-0">{dictation.stored.message}</span>
+            <span className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                data-dictation-retry
+                disabled={dictation.retrying}
+                onClick={() => void dictation.retryStored()}
+                className={`inline-flex ${isMobile ? "min-h-11" : "min-h-8"} shrink-0 items-center gap-1 rounded-control border border-border bg-card px-2 font-semibold text-primary hover:border-accent/45 hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`}
+              >
+                {dictation.retrying ? <Loader2 className="h-3.5 w-3.5 animate-spin motion-reduce:animate-none" aria-hidden /> : null}
+                {dictation.retrying ? t("dictation.retrying") : t("dictation.retry")}
+              </button>
+              <button
+                type="button"
+                aria-label={t("dictation.discardStored")}
+                title={t("dictation.discardStored")}
+                disabled={dictation.retrying}
+                onClick={dictation.dismissStored}
+                className={`inline-flex ${isMobile ? "h-11 w-11" : "h-8 w-8"} shrink-0 items-center justify-center rounded-control text-muted hover:text-danger focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40 disabled:opacity-60`}
+              >
+                <X className="h-3.5 w-3.5" aria-hidden />
+              </button>
+            </span>
+          </span>
+        ) : null}
+        {imageDisabled && imageDisabledReason ? (
+          <span role="status" className="font-semibold text-muted">{imageDisabledReason}</span>
+        ) : null}
+        {footnote}
+      </div>
     </>
   );
 }

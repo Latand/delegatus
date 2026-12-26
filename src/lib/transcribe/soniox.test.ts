@@ -90,8 +90,27 @@ describe("Soniox async transcription", () => {
     await expect(sonioxTranscribe("bad-key", dictation(), "en")).rejects.toThrow("upload: HTTP 402 — upstream said no");
   });
 
+  test("rejects diagnostics even if the response includes text and tokens", async () => {
+    const calls = stubSoniox({ transcript: { error: "failure", text: "private diagnostic", tokens: [{ text: "detail" }] } });
+    await expect(sonioxTranscribe("fixture", dictation(), "uk")).rejects.toThrow("Invalid transcript");
+    expect(calls.filter(call => call.method === "DELETE")).toHaveLength(2);
+  });
+
+  test.each([
+    { status: "error", text: "private diagnostic" },
+    { error_code: 503, tokens: [{ text: "private diagnostic" }] },
+    { error_message: "private diagnostic", tokens: [{ text: "private diagnostic" }] },
+    { tokens: [{ text: "Send " }, { text: 42 }, { text: "now" }] },
+    { tokens: [{ text: "Send " }, null] },
+    { tokens: [{ text: "Send " }, { status: "failed", text: "private diagnostic" }] },
+  ])("rejects a failed or incomplete transcript %j and cleans up", async transcript => {
+    const calls = stubSoniox({ transcript });
+    await expect(sonioxTranscribe("fixture", dictation(), "uk")).rejects.toThrow("Invalid transcript");
+    expect(calls.filter(call => call.method === "DELETE")).toHaveLength(2);
+  });
+
   test("falls back to joining tokens when the transcript carries no text field", async () => {
-    stubSoniox({ transcript: { id: "tr-1", tokens: [{ text: "Hel" }, { text: "lo" }, { text: " there" }] } });
+    stubSoniox({ transcript: { id: "tr-1", error_code: null, error_message: "", tokens: [{ text: "Hel" }, { text: "lo" }, { text: " there" }] } });
     expect(await sonioxTranscribe("real-key", dictation(), "en")).toEqual({ text: "Hello there" });
   });
 });

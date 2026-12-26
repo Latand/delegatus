@@ -115,6 +115,10 @@ ports installed by `withStructuredSetupCustody`
 The early permit write marks every managed setup `executing` before its first
 process exists. Every later refusal therefore reads as a post-exec refusal.
 
+*Since #5115 each custody write has its own 5 s deadline from its first
+refusal, before and after exec alike. The limits quoted in this record describe
+the code at the time.*
+
 All five seats go through `writeSetupCustodyOffLoop`
 (`structuredSpawn.ts:3676-3716`). It replays a refused custody write with a
 bounded backoff (25 ms doubling to 250 ms; 5 s before exec, 2 s after). That

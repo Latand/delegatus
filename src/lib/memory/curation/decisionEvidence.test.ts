@@ -31,12 +31,13 @@ import { drainRoleHistory } from "../roleHistoryDrain";
 import { chooseSource } from "../fixtures/source";
 import { leaveLessonForOperator, leaveLessonForSeat } from "../roleStage";
 import { deleteRule, restoreRule, leaveLessons, recordLessonRequest, versionedRule, projectScope, projectView, roleMemoryCollection, roleScope } from "../roleStore";
-import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUND, type RoleMemoryRule } from "../roleTypes";
+import { CURATION_INTERVAL_MS, ROLE_MEMORY_BOUNDS, type RoleMemoryRule } from "../roleTypes";
 import { applyCuration, revertCuratorPass, type CurationApply } from "./apply";
 import { LEGATUS_SCOPE, decisionRuleSource, selectDecisionEvidence } from "./decisionEvidence";
 import { readCuration } from "./read";
 import { claimPass, curationStatus, patchPass } from "./store";
 import { emptyLaunchProfile } from "@/lib/accounts/migration/contracts";
+const ROLE_MEMORY_BOUND = ROLE_MEMORY_BOUNDS.project;
 
 const START = Date.parse("2026-10-11T08:00:00.000Z");
 const at = (delta = 0) => new Date(START + delta).toISOString();

@@ -7,7 +7,7 @@ import { setRuntimeBusForTests, type RuntimeBusState } from "@/hooks/runtimeBus"
 
 import { emptyStore } from "@/components/runtime/runtimeModel";
 import type { BranchGroup } from "@/components/projectModel";
-import { MOBILE_COMPOSER_CHROME_PX } from "@/lib/composerScroll";
+import { PHONE_LINE_PX } from "@/lib/composerScroll";
 import { installComposerStorageForTests, type ComposerStorageForTests } from "@/test-helpers/composerStorage";
 import type { FileEntry } from "@/lib/types";
 
@@ -192,13 +192,15 @@ test("no visualViewport: the root keeps today's exact layout (#983 fallback)", a
    the arithmetic that decides them: the textarea's ceiling plus the mandatory
    chrome fits the visible height, and the root's height is driven by the
    visual viewport, so the clipped shell has everything inside it. */
+/** The bar, the hairline, the row of tools and the text's own padding. */
+const BESIDE = 52 + 1 + 44 + 14;
 const LONG_DRAFT = "line\n".repeat(60);
 
 function composerTextarea(): HTMLTextAreaElement {
   return dom.document.querySelector("textarea") as unknown as HTMLTextAreaElement;
 }
 
-test("integrated, portrait keyboard: long draft caps at 160px and the chrome fits (#983 round 2)", async () => {
+test("integrated, portrait keyboard: a long draft stops at whole lines and the controls fit (#983 round 2)", async () => {
   dom.sessionStorage.setItem("llvDraft:/session", LONG_DRAFT);
   const vv = makeVisualViewport(400);
   (dom as unknown as Record<string, unknown>).visualViewport = vv;
@@ -214,8 +216,9 @@ test("integrated, portrait keyboard: long draft caps at 160px and the chrome fit
   expect(textarea.value).toBe(LONG_DRAFT);
   /* No storage-failure alert takes room from the field (see composerStorage). */
   expect(dom.document.querySelector('[role="alert"]')).toBeNull();
-  expect(textarea.style.height).toBe("160px");
-  expect(160 + MOBILE_COMPOSER_CHROME_PX).toBeLessThanOrEqual(400);
+  const field = Number.parseInt(textarea.style.height, 10);
+  expect(field % PHONE_LINE_PX).toBe(0);
+  expect(field + BESIDE).toBeLessThanOrEqual(400);
 });
 
 test("integrated, a 280px visible viewport: the whole composer unit still fits it (#983 round 2, #1483)", async () => {
@@ -231,16 +234,9 @@ test("integrated, a 280px visible viewport: the whole composer unit still fits i
   expect(textarea).not.toBeNull();
   expect(textarea.value).toBe(LONG_DRAFT);
   expect(dom.document.querySelector('[role="alert"]')).toBeNull();
-  /* #983 reserved 156px of chrome here — a docked focus strip, a separate
-     conversation header and a 44px picker row under the input — and shrank the
-     field to 124px to pay for it. Mobile v2 renders none of the three, so the
-     reserve is the bar plus the composer box's own chrome (#1483) and the
-     shared 160px cap fits inside 280 again. */
-  expect(textarea.style.height).toBe("160px");
-  expect(160 + MOBILE_COMPOSER_CHROME_PX).toBeLessThanOrEqual(280);
-  /* Past the ceiling the field scrolls internally (issue #177 item 3
-     preserved), never the window. */
-  expect(textarea.className).toContain("overflow-y-auto");
+  const field = Number.parseInt(textarea.style.height, 10);
+  expect(field % PHONE_LINE_PX).toBe(0);
+  expect(field + BESIDE).toBeLessThanOrEqual(280);
 });
 
 test("a layout-resizing keyboard (resizes-content honored) needs no inset (#983)", async () => {

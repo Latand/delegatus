@@ -797,6 +797,17 @@ processTest("between-test errors match across private roots without hiding a cha
   expect(compareTests(old, run("GHIJKL", "different")).introduced).toHaveLength(1);
 });
 
+test("controller restart and isolated launch cases share a nested runner reservation", () => {
+  const files = ["mechanicalRecovery", "mechanicalRecovery.launch", "mechanicalRecovery.authority",
+    "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3",
+    "claudeLimit", "recovery", "rolePrivacy", "routing", "spawnSilence", "terminalBudget"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(files, 4)).toBe(1);
+  const mixed = [...files, "src/lib/pipelines/engine.providerSignals.test.ts"];
+  expect(comparisonFileWorkers(mixed, 4)).toBe(2);
+  expect(comparisonFileWorkers(mixed, 4, true)).toBe(1);
+});
+
 test("gate harness selections limit nested workers while ordinary head and baseline files retain their parallelism", () => {
   const regular = Array.from({ length: 12 }, (_, n) => "src/example" + n + ".test.ts");
   const nested = ["scripts/local-gate-tests.baseline.test.ts", "scripts/local-gate.binding.test.ts", "scripts/privacy-commit-input.test.ts"];
@@ -809,6 +820,10 @@ test("gate harness selections limit nested workers while ordinary head and basel
   expect(comparisonFileWorkers(regular, 8)).toBe(8);
   expect(comparisonFileWorkers(regular, 3)).toBe(3);
   expect(comparisonFileWorkers(nested, 8)).toBe(2);
+  const launches = ["claudeLimit", "fencedMessage", "launchLease", "rolePrivacyEffects", "rolePrivacyEffects.part2", "rolePrivacyEffects.part3", "routing", "terminalBudget"]
+    .map(name => `src/lib/pipelines/engine.${name}.test.ts`);
+  expect(comparisonFileWorkers(launches, 4)).toBe(1);
+  expect(comparisonFileWorkers([...launches, "src/lib/pipelines/engine.ports.part2.test.ts"], 4)).toBe(2);
   expect(comparisonFileWorkers(publication, 8)).toBe(2);
   expect(comparisonFileWorkers([...publication, regular[0]!], 8)).toBe(3);
   expect(comparisonFileWorkers([...nested, regular[0]!], 8)).toBe(3);

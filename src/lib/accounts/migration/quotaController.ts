@@ -347,29 +347,33 @@ const productionProbe: QuotaProbePort = {
       const probe = await managedCodexRuntime().probeQuota(candidate);
       return await codexObservationFromProbe(candidate, probe, now);
     } catch (error) {
-      // The reader owns redacted server-local detail and returns a closed code
-      // suitable for the durable quota registry.
-      const { data, source, reason } = await readCodexLimits({ account: candidate, liveReader: async () => { throw error; }, now: () => now });
-      /* An empty transcript fallback after a failed live probe observed
-         nothing — rethrow so the controller keeps the last known reading. */
-      if (!data || data.capturedAt === null) throw error;
-      const capturedAt = Math.round(data.capturedAt * 1_000);
-      // A rejection can update one window while capturedAt still names the older one.
-      const windowTimes = [data.session, data.weekly].flatMap(window => window ? [quotaWindowTime(window, capturedAt)] : []);
-      // Future transcript evidence cannot supersede a current observation.
-      if (capturedAt > now || windowTimes.some(at => at > now)) throw error;
-      return {
-        engine,
-        accountId: candidate.id,
-        authenticated: null,
-        limits: data,
-        provenance: { source, reason, staleSince: null },
-        observedAt: Math.max(capturedAt, ...windowTimes),
-        envelope: null,
-      };
+      return codexTranscriptFallback(candidate, now, error);
     }
   },
 };
+
+async function codexTranscriptFallback(candidate: CodexAccount, now: number, error: unknown): Promise<QuotaObservation> {
+  // The reader owns redacted server-local detail and returns a closed code
+  // suitable for the durable quota registry.
+  const { data, source, reason } = await readCodexLimits({ account: candidate, liveReader: async () => { throw error; }, now: () => now });
+  /* An empty transcript fallback after a failed live probe observed
+     nothing — rethrow so the controller keeps the last known reading. */
+  if (!data || data.capturedAt === null) throw error;
+  const capturedAt = Math.round(data.capturedAt * 1_000);
+  // A rejection can update one window while capturedAt still names the older one.
+  const windowTimes = [data.session, data.weekly].flatMap(window => window ? [quotaWindowTime(window, capturedAt)] : []);
+  // Future transcript evidence cannot supersede a current observation.
+  if (capturedAt > now || windowTimes.some(at => at > now)) throw error;
+  return {
+    engine: "codex",
+    accountId: candidate.id,
+    authenticated: null,
+    limits: data,
+    provenance: { source, reason, staleSince: null },
+    observedAt: Math.max(capturedAt, ...windowTimes),
+    envelope: null,
+  };
+}
 
 function copilotProbeIdentity(account: CopilotAccount): string {
   try {
@@ -411,6 +415,8 @@ export class QuotaController {
   /** A timed-out provider retains only its own account's probe slot until
    * it settles, so a held account cannot starve the next readings for spares. */
   private readonly pendingProbes = new Set<string>();
+  /** When each engine read and account probe still under way began. */
+  private readonly unsettled = new Map<string | symbol, number>();
 
   constructor(
     private readonly registry: AgentRegistry = agentRegistry(),
@@ -447,7 +453,21 @@ export class QuotaController {
     };
   }
 
+  /** How long the oldest read that has not settled has been under way. A read
+   * that never settles keeps its engine or account from being read again. */
+  unsettledForMs(): number {
+    const now = performance.now();
+    return Math.max(0, ...[...this.unsettled.values()].map(startedAt => now - startedAt));
+  }
+
   async tick(engine: QuotaEngine, remainingMs = () => Infinity): Promise<"done" | "deferred"> {
+    const read = Symbol(engine);
+    this.unsettled.set(read, performance.now());
+    try { return await this.readEngine(engine, remainingMs); }
+    finally { this.unsettled.delete(read); }
+  }
+
+  private async readEngine(engine: QuotaEngine, remainingMs: () => number): Promise<"done" | "deferred"> {
     if (remainingMs() <= 0) return "deferred";
     // Catalog listing may run recovery or query Keychain. Read it before
     // the lease, then validate the revision it came from inside the lease.
@@ -468,6 +488,7 @@ export class QuotaController {
       const owner = JSON.stringify([engine, account.id]);
       if (this.pendingProbes.has(owner) || remainingMs() <= 0) return false;
       this.pendingProbes.add(owner);
+      this.unsettled.set(owner, performance.now());
       const credential = Promise.resolve().then(() => this.probe.credentialIdentity?.(engine, account));
       let timer: ReturnType<typeof setTimeout> | undefined;
       const probeMs = Math.min(this.probeTimeoutMs, remainingMs());
@@ -492,6 +513,11 @@ export class QuotaController {
           clearTimeout(timer);
         }
         if (remainingMs() <= 0) return false;
+        // A hung app-server never reaches the provider's error handler.
+        // Apply the same custody and timestamp checks before writer admission.
+        if (engine === "codex" && reason === "quota-probe-timeout") {
+          observation = await codexTranscriptFallback(account as CodexAccount, now, new Error(reason)).catch(() => null);
+        }
         const credentialIdentity = await credential;
         const currentRevision = accountsCollectionRevision();
         const [catalog, checkedIdentity] = await Promise.all([
@@ -514,7 +540,8 @@ export class QuotaController {
       try {
         return await commit();
       } finally {
-        void probing.then(() => this.pendingProbes.delete(owner), () => this.pendingProbes.delete(owner));
+        const release = () => { this.pendingProbes.delete(owner); this.unsettled.delete(owner); };
+        void probing.then(release, release);
       }
     }));
     const failure = results.find(result => result.status === "rejected");

@@ -21,6 +21,11 @@
 /* Turbo's «Форсаж» switch and its mark (docs/design/turbo-mode.md §6). */
 @import "../components/orchestrator/turbo.css";
 
+/* The conversation's feed on every surface (docs/design/conversation-rewrite). */
+@import "../components/feed/timeline/timeline.css";
+/* The message field, what waits in it and the full-screen viewer (the same record). */
+@import "../components/composer/field.css";
+
 /* The setup guide's two explainer shows (docs/design/onboarding-explainers). */
 @import "../components/onboarding/explainers/explainers.css";
 
@@ -275,19 +280,30 @@ body {
   }
 }
 
-/* Full autonomy: the selected snake, four seconds per lap. */
-.seat-tick-autonomy { --autonomy: var(--tick-3); --autonomy-lap: 4s; }
-.seat-tick-autonomy rect { fill: none; stroke: var(--autonomy); stroke-width: 2; stroke-linecap: round; }
+/* Full autonomy: the selected snake, four seconds per lap. Its pieces are
+   placed and timed by `seatTickSnake.ts` and moved by `transform` alone, which
+   the compositor runs off the main thread. Each box is whole pixels and
+   centred on its own origin, so the keyframes' translate puts its centre on
+   the outline and nothing about it is snapped; a bead's length is the
+   transform's `scaleX` of the 8 px box. With less motion asked for there are
+   no pieces, only the still ring. */
+.seat-tick-autonomy { --autonomy: var(--tick-3); }
 .seat-tick-autonomy-snake {
-  stroke-opacity: 0.08;
-  animation: seat-tick-autonomy-crawl var(--autonomy-lap) linear infinite;
+  position: absolute;
+  left: -4px;
+  top: -1px;
+  width: 8px;
+  height: 2px;
+  background: var(--autonomy);
 }
-@keyframes seat-tick-autonomy-crawl { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }
-.seat-tick-autonomy-solid { display: none; }
+.seat-tick-autonomy-snake[data-seat-tick-snake-piece="cap"] {
+  left: -1px;
+  width: 2px;
+  border-radius: 1px;
+}
+.seat-tick-autonomy rect { fill: none; stroke: var(--autonomy); stroke-width: 2; stroke-linecap: round; }
 @media (prefers-reduced-motion: reduce) {
   .seat-tick-autonomy-snakes { display: none; }
-  .seat-tick-autonomy .seat-tick-autonomy-snake { animation: none; }
-  .seat-tick-autonomy-solid { display: inline; }
 }
 
 /* Attention border: two soft comets orbiting the card edge in the state's
@@ -821,7 +837,7 @@ body {
 }
 
 /* The arrival pulse (#1836 item 4): where the view was just taken.
-   `request_attention` moves the operator's camera or opens a card, and on a
+   A followed request moves the operator's camera or opens a card, and on a
    busy board neither says WHICH thing was the point. So the landed target —
    a task band, a lane, a stage slot, a conversation card — blinks for a few
    seconds and then settles by itself.
@@ -926,10 +942,5 @@ body {
   .press-scale:active:not(:disabled) { scale: 0.96; position: relative; }
   .press-scale:active:not(:disabled)::after { content: ""; position: absolute; inset: calc(-2.5% - 2px); }
 }
-
-/* The phone's one row inside its composer box (2026-10-11): the undelivered
-   chip and the own-message navigator. Both are drawn into it from elsewhere
-   (the receipts, the feed), so the row takes no room while it holds neither. */
-[data-composer-status-line]:not(:has([data-receipts-chip], [data-own-steps])) { display: none; }
 
 textarea[data-composer-field] { field-sizing: content; }

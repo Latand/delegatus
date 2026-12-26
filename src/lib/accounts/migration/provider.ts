@@ -5,6 +5,7 @@ import { stageGitEnvironment } from "@/lib/runtime/stageGitEnvironment";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { launchedWorkerFromRecords } from "@/lib/agent/launchedWorker";
 import { sessionOriginFor } from "@/lib/agent/pluginAllowlist";
 import path from "node:path";
 import { yieldToRuntime } from "@/lib/cooperative";
@@ -34,7 +35,8 @@ import { StructuredHostAdoptionCleanupError } from "@/lib/runtime/engineHost";
 import { hasStructuredDeliveryHost, publishStructuredDeliveryHost, releaseStructuredDeliveryHost, requireStructuredDeliveryControllerPublication } from "@/lib/runtime/structuredDeliveryController";
 import { bindClaudeHostPersistence, bindCodexHostPersistence, structuredHostsEnabled } from "@/lib/runtime/registry";
 import { claudeHostLaunchPaths, materializeStructuredHostAccess, materializeOwnedStructuredHostAccess, tempOwnerForConversation, structuredHostAccessPolicy, structuredHostCell, prepareDiskCleanerHost } from "@/lib/runtime/structuredSpawn";
-import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH } from "@/lib/runtime/telegramConnectorEnv";
+import { TELEGRAM_GRANT_REVOKED_BEFORE_LAUNCH, TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH, type TelegramGrantCheck } from "@/lib/runtime/telegramConnectorEnv";
+import { telegramWithheld } from "@/lib/runtime/telegramAuthority";
 import { isCurrentOperatorSeat } from "@/lib/orchestrator/managerAuthoritySources";
 
 import { launchProfileCodexSandbox, launchProfileEngineReadOnly, type LaunchProfile, type ProviderReceipt, type SuccessorProviderPort, type ViewerConversationId } from "./contracts";
@@ -408,7 +410,7 @@ export async function successorCapability(input: StructuredHostPublicationInput,
  * the conversation's own record is the grant. A grant withdrawn since then
  * refuses the launch, and so does a seat child whose seat has moved on.
  */
-function successorTelegramGrantCheck(input: StructuredHostPublicationInput): (() => void) | undefined {
+function successorTelegramGrantCheck(input: StructuredHostPublicationInput): TelegramGrantCheck | undefined {
   if (!input.profile.mcpServers.includes("telegram")) return undefined;
   return () => {
     const profile = input.conversationId
@@ -418,6 +420,7 @@ function successorTelegramGrantCheck(input: StructuredHostPublicationInput): (()
     if (profile.parentConversationId && !isCurrentOperatorSeat(profile.parentConversationId, input.registry)) {
       throw new Error(TELEGRAM_SEAT_INACTIVE_BEFORE_LAUNCH);
     }
+    if (telegramWithheld(id => input.registry.conversation(id as ViewerConversationId), input.conversationId)) return "withheld";
   };
 }
 
@@ -535,15 +538,16 @@ async function publishCodexSuccessorHost(input: StructuredHostPublicationInput):
     if (input.ownsOperation && !await input.ownsOperation()
       || !input.registry.ownsStructuredHostClaim(key, claimed.claimOwner, claimed.claimEpoch)) throw Error("successor ownership changed during memory preparation");
     assertAdoptionCurrent();
+    const migrating = input.conversationId ? input.registry.conversation(input.conversationId as ViewerConversationId) : null;
     const options = {
       assertCurrent: assertAdoptionCurrent,
       cwd: input.profile.cwd,
       codexHome: input.target.home,
       cleanMemory: input.profile.cleanMemory === true,
       nativeMemoryEnabled,
-      omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(
-        input.conversationId ? input.registry.conversation(input.conversationId as ViewerConversationId) ?? {} : {},
-      ) === "delegated",
+      omitSkillsInstructions: input.profile.omitSkillsInstructions === true || sessionOriginFor(migrating ?? {}) === "delegated",
+      /* The source path: a seat stays designated under it until the move settles. */
+      launchedWorker: launchedWorkerFromRecords(migrating, null, migrating?.generations.at(-1)?.path ?? input.receipt.path),
       developerInstructions,
       fileAuthCredentials: input.target.kind === "managed",
       model: input.profile.model ?? undefined,

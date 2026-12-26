@@ -24,13 +24,14 @@ import type { AccountChoiceActor } from "@/lib/accounts/accountOverrides";
 import { callerConversationId, directOperatorActivityAuthority, operatorBrowserRequest } from "@/lib/agent/operatorAuthority";
 import { rejectCrossOrigin } from "@/lib/sameOrigin";
 import { recordOperatorMessageAdmission } from "@/lib/suggestions/store";
-import { API_CLIENT_ORIGIN, parseMessageOrigin } from "@/lib/runtime/messageOrigin";
+import { API_CLIENT_ORIGIN, parseMessageOrigin, type MessageOrigin } from "@/lib/runtime/messageOrigin";
+import { admitAgentInput } from "@/lib/runtime/telegramAuthority";
 import { claimMessageAuthor, recordConversationEvent, refuseAnonymous, settleMessageAuthor, teamActor, type MessageAuthorClaim } from "@/lib/team";
 import { teamMode } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
 import type { TeamActor } from "@/lib/team/contract";
 import { conversationAccountChoiceRefusal } from "@/lib/team/conversationAccountChoice";
-import { agentMessageOrigin } from "@/lib/runtime/agentMessageAuthor";
+import { agentMessageOrigin, urgentSeatRecipient } from "@/lib/runtime/agentMessageAuthor";
 import { agentRegistry } from "@/lib/agent/registry";
 import { internalServiceClaim } from "@/lib/agent/callerClaims";
 import { deputyDeliveryRefusal } from "@/lib/orchestrator/deputies";
@@ -47,8 +48,9 @@ import {
 } from "./dependencies";
 import { recordDeliveryIngress } from "@/lib/runtime/deliveryProgress";
 import { noteConversationImages } from "@/lib/runtime/imageProjects";
-import { admitConversationMember } from "@/lib/team/authorship";
+import { admitConversationMember, personMessageOrigin } from "@/lib/team/authorship";
 import { recordedLegatusDelivery, type PrototypeRoundRef } from "@/lib/prototypeReview/legatusDelivery";
+import { currentSeat } from "@/lib/orchestrator/seatChannel";
 import { DeliveryAdmissionRefusedError } from "@/lib/deliveryAdmission";
 
 interface SendResponse {
@@ -136,12 +138,12 @@ async function recordAuthorizedOperatorActivity(
   return { byOperator: true, conversationId: target.conversationId || fallbackEntry?.conversationId || "" };
 }
 
-export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>>;
+export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor; assertAuthority?: () => void }): Promise<NextResponse<ConversationHostPostBody>>;
 // HTTP mounts expose the one-argument signature; their framework context is
 // never an actor option. The explicit overload is for trusted in-process sends.
 export function conversationHostPOST(req: NextRequest): Promise<NextResponse<ConversationHostPostBody>>;
-export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor }): Promise<NextResponse<ConversationHostPostBody>> {
-  return handleConversationHostPOST(req, options?.actor);
+export function conversationHostPOST(req: NextRequest, options?: { actor: TeamActor; assertAuthority?: () => void }): Promise<NextResponse<ConversationHostPostBody>> {
+  return handleConversationHostPOST(req, options?.actor, undefined, options?.assertAuthority);
 }
 
 function legatusDeliveryRefusal() {
@@ -173,7 +175,7 @@ export async function sendRecordedLegatusDecision(round: PrototypeRoundRef, clie
 }
 
 async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamActor,
-  legatus?: { origin: ReturnType<typeof recordedLegatusDelivery>["origin"]; guard: () => void }): Promise<NextResponse<ConversationHostPostBody>> {
+  legatus?: { origin: ReturnType<typeof recordedLegatusDelivery>["origin"]; guard: () => void }, assertAuthority?: () => void): Promise<NextResponse<ConversationHostPostBody>> {
   const ingressAt = new Date().toISOString();
   const dependencies = conversationHostDependencies();
   const rejection = rejectCrossOrigin(req);
@@ -183,6 +185,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   const actorRejection = () => {
     if (!trustedActor) return null;
     try {
+      assertAuthority?.();
       if (trustedActor.kind === "member" && existingTeamStore()?.member(trustedActor.memberId)?.status === "active") return null;
       if (trustedActor.kind === "operator" && teamMode() === "solo") return null;
     } catch { /* Unreadable membership cannot authorize a send. */ }
@@ -194,7 +197,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   // the synthetic request it built carries no session cookie.
   const inProcessPerson = trustedActor?.kind === "operator" || trustedActor?.kind === "member";
 
-  let body: { orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown };
+  let body: { urgent?: unknown; orchestratorRelayProject?: unknown; requesterRequestId?: unknown; pid?: unknown; path?: unknown; conversationId?: unknown; clientMessageId?: unknown; operationId?: unknown; text?: unknown; policy?: unknown; image?: unknown; images?: unknown; files?: unknown; action?: unknown; key?: unknown; label?: unknown; question?: unknown; decision?: unknown; requestId?: unknown; answer?: unknown; target?: unknown; model?: unknown; effort?: unknown; fast?: unknown; serviceTier?: unknown; accountId?: unknown; turnId?: unknown };
   try {
     body = (await req.json()) as {
       pid?: unknown;
@@ -225,6 +228,10 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   if (body.orchestratorRelayProject === undefined && !acceptNativeRelayHandoff(req, body as Record<string, unknown>))
     return NextResponse.json({ error: "native caller handoff is unavailable" }, { status: 403 });
 
+  if (body.urgent !== undefined && (typeof body.urgent !== "boolean" || body.action !== undefined
+    || body.orchestratorRelayProject !== undefined || body.urgent && body.policy !== "steer-or-queue")) {
+    return NextResponse.json({ error: "urgent requires a direct message", admission: "refused" }, { status: 400 });
+  }
   const voiceBinding = (body as { voiceDelegatus?: { sessionId?: unknown; proposalId?: unknown } }).voiceDelegatus;
   if (voiceBinding !== undefined && (body.orchestratorRelayProject === undefined || !voiceBinding
     || typeof voiceBinding.sessionId !== "string" || typeof voiceBinding.proposalId !== "string")) {
@@ -247,7 +254,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     const anonymousRelay = refuseAnonymous(trustedActor ?? teamActor(req));
     if (anonymousRelay) return anonymousRelay;
     const admitted = admitOrchestratorRelay(req, body.orchestratorRelayProject,
-      typeof body.conversationId === "string" ? body.conversationId : "",
+      typeof body.conversationId === "string" ? body.conversationId : assertAuthority ? undefined : "",
       typeof body.text === "string" ? body.text : "",
       typeof body.clientMessageId === "string" ? body.clientMessageId : undefined,
       voiceBinding ? { sessionId: voiceBinding.sessionId as string, proposalId: voiceBinding.proposalId as string } : undefined,
@@ -256,6 +263,18 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       return NextResponse.json({ error: admitted.error, code: admitted.code, ...(admitted.reason ? { reason: admitted.reason } : {}), admission: "refused" }, { status: admitted.status });
     }
     relay = admitted;
+    if (assertAuthority) {
+      const check = assertAuthority;
+      const project = body.orchestratorRelayProject;
+      assertAuthority = () => {
+        check();
+        if (!admitted.operationId && currentSeat(project)?.conversationId !== admitted.recipient) {
+          throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused");
+        }
+      };
+      try { assertAuthority(); }
+      catch { return NextResponse.json({ error: "relay authority changed", admission: "refused" }, { status: 403 }); }
+    }
     if (body.conversationId !== admitted.recipient) {
       body.conversationId = admitted.recipient;
       delete body.path;
@@ -302,6 +321,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       const anonymous = refuseAnonymous(person);
       if (anonymous) return anonymous;
     }
+    let answerOrigin: MessageOrigin | undefined;
     if (answering) {
       const clientMessageId = typeof body.clientMessageId === "string" ? body.clientMessageId.trim().slice(0, 128) : "";
       const target = { pid, hasPid, filePath, conversationId };
@@ -315,6 +335,17 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
           inProcessPerson,
         );
         admitConversationMember(person!, activity.conversationId || conversationId, filePath);
+        /* An agent's answer carries its authority to the conversation it
+           answers, exactly as its message does. */
+        if (person!.kind === "agent") {
+          const registry = agentRegistry();
+          answerOrigin = admitAgentInput(id => registry.conversation(id as `conversation_${string}`),
+            { kind: "agent" as const, conversationId: person!.conversationId },
+            conversationId || (filePath ? registry.conversationForPath(filePath)?.id : null));
+        } else {
+          answerOrigin = person!.kind === "member" || inProcessPerson || operatorBrowserRequest(req)
+            ? personMessageOrigin(person!) : API_CLIENT_ORIGIN;
+        }
       } catch (error) {
         if (error instanceof OperatorActivityTargetConflictError) {
           return NextResponse.json({ error: error.message }, { status: 409 });
@@ -328,6 +359,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       ...(["interrupt", "kill"].includes(explicitAction) ? { controlOrigin: controlCaller
         ? { kind: "agent" as const, conversationId: controlCaller }
         : inProcessPerson || operatorBrowserRequest(req) ? { kind: "operator" as const } : API_CLIENT_ORIGIN } : {}),
+      ...(answerOrigin ? { controlOrigin: answerOrigin } : {}),
       conversationId,
       transcriptPath: filePath,
       action: explicitAction,
@@ -337,6 +369,8 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       ...(typeof body.operationId === "string" && body.operationId.trim()
         ? { operationId: body.operationId.trim() }
         : {}),
+      ...(explicitAction === "interrupt" && typeof body.turnId === "string" && body.turnId.trim()
+        ? { turnId: body.turnId.trim() } : {}),
       ...(explicitAction === "speed" ? { serviceTier: body.serviceTier } : {}),
       ...(typeof body.decision === "string" ? { decision: body.decision } : {}),
       ...(typeof body.requestId === "string" && body.requestId.trim() ? { requestId: body.requestId.trim() } : {}),
@@ -354,6 +388,15 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   let caller: string | null;
   try { caller = nativeRelayConversation(req) ?? callerConversationId(req); }
   catch { return NextResponse.json({ error: "native caller handoff is unavailable" }, { status: 403 }); }
+  const urgentRefusal = () => NextResponse.json({ error: "Urgent delivery requires the recipient project's active seat.",
+    code: "urgent_seat_required", admission: "refused" }, { status: 403 });
+  const urgentTarget = body.urgent ? urgentSeatRecipient(agentRegistry(), caller, conversationId, filePath) : null;
+  if (body.urgent && (!urgentTarget || hasPid || trustedActor)) return urgentRefusal();
+  const urgentGuard = urgentTarget ? () => {
+    const current = nativeRelayConversation(req) ?? callerConversationId(req);
+    if (caller !== current || urgentSeatRecipient(agentRegistry(), current, conversationId, filePath) !== urgentTarget)
+      throw new DeliveryAdmissionRefusedError("urgent_seat_required");
+  } : undefined;
   const actor: AccountChoiceActor = caller ? { kind: "agent", conversationId: caller } : { kind: "operator" };
   /* A member picks from their project's account list. Checked before the
      account is looked up, so an unlisted account is refused, not probed. */
@@ -447,6 +490,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
      bindings stamp their sends `agent` with the server-attributed sender role.
      Validated, never defaulted: a send without it stays unattributed. */
   const requestedOrigin = parseMessageOrigin((body as { origin?: unknown }).origin);
+  if (requestedOrigin) delete requestedOrigin.urgent;
 
   const clientMessageId = typeof body.clientMessageId === "string" ? body.clientMessageId.trim().slice(0, 128) : "";
   /* Who is sending (sign-in-and-team §7.1). In team mode a person's message
@@ -460,7 +504,9 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
   const service = internalServiceClaim(req);
   /* Only the server's caller capability can name an agent. An ordinary client
      cannot turn its own message into another seat's by supplying `origin`. */
-  const origin = legatus?.origin ?? relay?.origin ?? (sender.kind === "agent"
+  const origin = urgentTarget && caller
+    ? { ...agentMessageOrigin(agentRegistry().readOnlySnapshot(), caller, "orchestrator"), urgent: true as const }
+    : legatus?.origin ?? relay?.origin ?? (sender.kind === "agent"
     ? (() => {
       try { return agentMessageOrigin(agentRegistry().readOnlySnapshot(), sender.conversationId,
         service.claim === "valid" && service.service === "mcp" ? requestedOrigin?.role : null); }
@@ -469,7 +515,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     : sender.kind === "service" ? service.claim === "valid"
       ? requestedOrigin ?? { kind: "agent" as const, role: service.service }
       : API_CLIENT_ORIGIN
-    : { kind: "operator" as const });
+    : personMessageOrigin(sender));
   const operatorTarget = { pid, hasPid, filePath, conversationId };
   /* Stamped before the message is accepted, so the compare-and-clear below
      retires the set that was standing when the operator pressed send and
@@ -563,11 +609,17 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
     const reason = code === "orchestrator_relay_refused" ? relay?.refusalReason?.() : undefined;
     return reason ? { reason } : {};
   };
-  const admissionGuard = legatus?.guard ?? relay?.admissionGuard;
+  const deliveryGuard = urgentGuard ?? legatus?.guard ?? relay?.admissionGuard;
+  const admissionGuard = assertAuthority ? () => {
+    try { assertAuthority(); }
+    catch { throw new DeliveryAdmissionRefusedError("orchestrator_relay_refused"); }
+    deliveryGuard?.();
+  } : deliveryGuard;
   try { admissionGuard?.(); }
   catch {
     await releaseAttachments("refused");
     if (legatus) return legatusDeliveryRefusal();
+    if (urgentGuard) return urgentRefusal();
     return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
   }
   const selected = await dispatchConversationMessage({
@@ -601,6 +653,7 @@ async function handleConversationHostPOST(req: NextRequest, trustedActor?: TeamA
       try { admissionGuard?.(); }
       catch {
         if (legatus) return legatusDeliveryRefusal();
+        if (urgentGuard) return urgentRefusal();
         return NextResponse.json({ error: "relay authority changed before delivery", code: "orchestrator_relay_refused", ...relayRefusalReason("orchestrator_relay_refused"), admission: "refused" }, { status: 403 });
       }
       return revoked ?? dependencies.deliverConversationMessage(request);

@@ -1240,7 +1240,7 @@ O23: owned by lane 909814bf (PR #2430) / lane d713000d (PR #2474).
 | `src/lib/externalRelay/runner.test.ts` | P | P | — |
 | `src/lib/externalRelay/store.test.ts` | P | P | — |
 | `src/lib/filesDelta.test.ts` | P | P | — |
-| `src/lib/filesReadSummary.test.ts` | P | P | — |
+| `src/lib/boardSummary.test.ts` | P | P | — |
 | `src/lib/flows/commands.durable.test.ts` | P | P | — |
 | `src/lib/flows/commands.set-roles.test.ts` | P | P | — |
 | `src/lib/flows/commands.test.ts` | P | P | — |

@@ -369,7 +369,11 @@ test("startup refusal and backup failure both leave the old hold and migration r
   expect(backupNames()).toEqual([]);
   fs.mkdirSync(path.dirname(backupDir()), { recursive: true });
   fs.writeFileSync(backupDir(), "fixture blocks backup creation");
-  await expect(migrateWaitingFormRefsAtStartup(RUN_AT)).rejects.toThrow();
+  await expect(migrateWaitingFormRefsAtStartup(RUN_AT)).rejects.toThrow(/Waiting form reference migration backup refused: failed: E\w+:/);
+  const marker = statePath("tasks-row-preparation.json");
+  fs.unlinkSync(marker);
+  expect(() => prepareTaskRows()).toThrow(/task row preparation backup refused: failed: E\w+:/);
+  expect(fs.existsSync(marker)).toBe(false);
   expect(loadTasksFile()).toEqual(before);
 });
 

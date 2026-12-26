@@ -7,6 +7,7 @@ import { expect, test, spyOn } from "bun:test";
 import { normalizeRegistry } from "./agent/registry";
 import { loopProgressProbe } from "./agent/registryLockHolderFixture";
 import { activateViewerRuntimeWhenCurrent, checkStateDatabasesBeforeStores, completeViewerRuntimeActivation, createViewerStartupBarrier, createViewerWorktreeRecovery, prepareRegistryForNativeCallers, registerViewerRuntime, retryWorktreeRecoveryUntilCommitted, settleInterruptedTransfers, startCurrentReleaseControllers } from "./viewerInstrumentation";
+import { markViewerHttpReady, viewerReadinessResponse } from "./viewerReadiness";
 import { acknowledgeHotStateFence, publishHotStateAuthority, readHotStateAuthority, restoreHotStateAuthority } from "./state/hotStateAuthority";
 
 test("legacy worktree catalog refinement cannot delay controller activation or release readiness", async () => {
@@ -30,6 +31,30 @@ test("legacy worktree catalog refinement cannot delay controller activation or r
   expect(refinementStarted).toBeTrue();
   finishRefinement();
   await refinement;
+});
+
+test.each(["hung", "failed"])("a %s board warm-up leaves the deploy's readiness check answering", async (kind) => {
+  const revision = "a".repeat(40);
+  const ready = process as typeof process & { __llvReadyRevision?: string };
+  const previous = ready.__llvReadyRevision;
+  const error = spyOn(console, "error").mockImplementation(() => undefined);
+  const probe = () => viewerReadinessResponse(new Request(`http://127.0.0.1/api/ready?revision=${revision}`)).status;
+  try {
+    ready.__llvReadyRevision = undefined;
+    expect(probe()).toBe(503);
+    await completeViewerRuntimeActivation({
+      initializeOperatorCapability: async () => {},
+      publishHotStateActivation: () => {},
+      startStructuredHosts: null,
+      startControllers: async () => {},
+      publishViewerReleaseReady: () => { markViewerHttpReady(revision); },
+      refineBoard: () => kind === "hung" ? new Promise(() => {}) : Promise.reject(new Error("fixture board build failed")),
+    });
+    expect(probe()).toBe(200);
+  } finally {
+    ready.__llvReadyRevision = previous;
+    error.mockRestore();
+  }
 });
 
 test("seat tick actions wait for committed worktree recovery without blocking controller activation", async () => {

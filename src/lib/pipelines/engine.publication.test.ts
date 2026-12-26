@@ -9,6 +9,7 @@ import { lessonPublicationEnv } from "@/lib/memory/roleStore";
 import { projectIdentityFromRemote } from "@/lib/projects/identity";
 import { publicationFailurePhase, recoverablePublication } from "./publicationHistory";
 import type { CreatePipelineRequest, Pipeline } from "./types";
+import { seedForgeCommitAccount, seedForgeSignedOut } from "@/test-helpers/forgeCommitAccount";
 
 const stages = [
   { id: "build", kind: "run", role: { roleId: "builder" }, prompt: "Build", next: "review" },
@@ -134,6 +135,27 @@ for (const publication of [undefined, "internal"] as const) test(`remote-less ${
     expect(f.current()).toMatchObject({ state: "completed", lastPassedCommit: accepted });
     expect(f.current().runs[1]!.attempts[0]!.state).toBe("passed");
   } finally { f.cleanup(); }
+});
+
+test("a remote-less lane completes on an installation with no GitHub account", async () => {
+  const f = await repository();
+  const email = ["configured", "example.invalid"].join("@");
+  try {
+    seedForgeSignedOut();
+    await f.git(f.repo, "config", "user.name", "Configured Test");
+    await f.git(f.repo, "config", "user.email", email);
+    const lane = await f.start();
+    fs.writeFileSync(path.join(lane.worktreeDir, "result.txt"), "builder work\n");
+    await f.pass(1);
+    const accepted = f.current().lastPassedCommit;
+    expect(accepted).not.toBe(f.base);
+    expect(await f.git(lane.worktreeDir, "log", "-1", "--format=%an%n%ae%n%cn%n%ce", accepted))
+      .toBe(["Configured Test", email, "Configured Test", email].join("\n"));
+    await f.pass(2);
+    expect(f.current()).toMatchObject({ state: "completed", lastPassedCommit: accepted });
+    expect(JSON.stringify(f.current())).not.toContain(email);
+    expect(f.pushes()).toBe(0);
+  } finally { seedForgeCommitAccount(); f.cleanup(); }
 });
 
 test("a previously stuck default lane advances from its settled unavailable publication", async () => {

@@ -65,7 +65,7 @@ export function worktreeRegistration(worktree: string, accessible: Access = dire
     made earlier keeps the first record. Never throws; false when nothing
     could be recorded, which leaves the checkout to its owner. */
 export function recordWorktreeProvenance(worktree: string, owner: { creator: WorktreeCreator; id: string }, now: Date = new Date()): boolean {
-  const found = worktreeRegistration(path.resolve(worktree));
+  const found = worktreeRegistration(path.resolve(worktree), direct);
   if (!found) return false;
   const file = path.join(found.admin, WORKTREE_PROVENANCE_FILE);
   if (fs.existsSync(file)) return readWorktreeProvenance(worktree) !== null;

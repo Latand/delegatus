@@ -66,9 +66,9 @@
    own utilities, so none of these element rules reach into them; neither do
    they reach a `.kb-viewer` region, which a screen built from those components
    alone (the Legatus screen) marks. */
-.kb :where(button, input):not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *, .kb-viewer *)) { font: inherit; color: inherit; }
-.kb button:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *, .kb-viewer *)) { background: none; border: 0; padding: 0; }
-.kb :focus-visible:not(:where(.reader-host *, .seat *, .kb-lead *, .bar-slot *, .kb-viewer *)) { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 4px; }
+.kb :where(button, input):not(:where(.reader-host *, .seat *, .bar-slot *, .kb-viewer *)) { font: inherit; color: inherit; }
+.kb button:not(:where(.reader-host *, .seat *, .bar-slot *, .kb-viewer *)) { background: none; border: 0; padding: 0; }
+.kb :focus-visible:not(:where(.reader-host *, .seat *, .bar-slot *, .kb-viewer *)) { outline: 2px solid var(--color-accent); outline-offset: 2px; border-radius: 4px; }
 .kb :where(.seat-head, .conv-head) :where(.icon-btn), .kb :where(.rlatest) { font: inherit; color: inherit; background: none; border: 0; padding: 0; }
 .kb .num { font-variant-numeric: tabular-nums; }
 
@@ -87,9 +87,6 @@
 .kb .bar .search input:focus { background: var(--surface-card); border-color: var(--color-accent); outline: none; box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 25%, transparent); }
 .kb .bar .search svg { position: absolute; left: 9px; top: 8px; width: 15px; height: 15px; color: var(--color-muted); pointer-events: none; }
 .kb .bar-find { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
-.kb .reason-filters { display: flex; min-width: 0; max-width: 420px; gap: 4px; overflow-x: auto; scrollbar-width: thin; }
-.kb .reason-filter { flex: 0 0 auto; min-height: 18px; padding: 0 6px; border: 1px solid var(--border-default); border-radius: 999px; background: var(--surface-card); color: var(--color-secondary); font-size: 10px; line-height: 16px; white-space: nowrap; }
-.kb .reason-filter[aria-pressed="true"] { border-color: var(--color-accent); background: color-mix(in srgb, var(--color-accent) 12%, var(--surface-card)); color: var(--color-primary); }
 
 /* The project board's one header bar (#1801, docs/design/board-header.md): one
    48 px row at every desktop width, 32 px controls, 8 px inside a group and
@@ -196,33 +193,6 @@
 [data-project-bar][data-fit~="find"] [data-testid="dash-search"] { flex: 0 0 32px; min-width: 32px; padding: 0; justify-content: center; }
 [data-project-bar][data-fit~="find"] [data-testid="dash-search"] [data-fit-short] { display: none; }
 
-/* The Overview's bar, as it was before #1801 (that lane was the project board only). The
-   Viewer's attention island is fixed to the top-right corner just under the header row, over
-   this bar: the right edge stays clear for it, and on a tabbed board the controls start below it. */
-.kb .bar[data-bar="overview"] { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; padding: 10px 236px 10px 20px; }
-.kb .bar[data-bar="overview"] .summary .dot.warn { background: var(--color-warning); }
-.kb .bar[data-bar="overview"] .grow { flex: 1 1 auto; }
-.kb .bar[data-bar="overview"] .bar-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
-.kb .bar[data-bar="overview"] .bar-find { min-width: 0; max-width: 420px; }
-.kb .bar[data-bar="overview"] .search input { width: 240px; }
-/* Two rows: only the first, beside the island, needs the clearance. */
-.kb[data-mode="scroll"] .bar[data-bar="overview"] { padding: 10px 236px 10px 16px; }
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .bar-tools { margin-right: -220px; }
-.kb[data-mode="tabs"] .bar[data-bar="overview"] { padding: 44px 16px 10px; }
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .bar-tools, .kb[data-mode="tabs"] .bar[data-bar="overview"] .bar-tools { flex-basis: 100%; }
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .bar-find, .kb[data-mode="tabs"] .bar[data-bar="overview"] .bar-find { flex: 1 1 auto; }
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .bar-find .search, .kb[data-mode="tabs"] .bar[data-bar="overview"] .bar-find .search { flex: 1 1 auto; }
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .search input, .kb[data-mode="tabs"] .bar[data-bar="overview"] .search input { width: 100%; min-width: 120px; }
-.kb[data-mode="tabs"] .bar[data-bar="overview"] .summary { display: none; }
-/* On the two narrow faces the controls come first and the search field takes
-   what is left: the attention island's card, when it opens over the right end
-   of this row, covers part of the field instead of the Hidden pill. */
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .hidden-pill, .kb[data-mode="tabs"] .bar[data-bar="overview"] .hidden-pill { order: 2; }
-.kb[data-mode="scroll"] .bar[data-bar="overview"] .bar-find, .kb[data-mode="tabs"] .bar[data-bar="overview"] .bar-find { order: 3; min-width: 0; flex-basis: 160px; }
-/* Tabbed (narrowest) face: the island's card spans most of the first row
-   under the badge, so that row is the search field and the tabs follow. */
-.kb[data-mode="tabs"] .bar[data-bar="overview"] .bar-find { order: 0; flex-basis: 100%; }
-
 .kb .btn {
   display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
   border: 1px solid var(--border-default); border-radius: var(--radius-control); background: var(--surface-card);
@@ -232,11 +202,8 @@
 .kb .btn:hover { border-color: var(--border-strong); }
 .kb .btn svg { width: 15px; height: 15px; }
 .kb .btn .count { color: var(--color-muted); font-weight: 400; }
-.kb .btn.hidden-pill[data-count="0"] { display: none; }
 .kb .btn:disabled { opacity: 0.5; cursor: not-allowed; }
 .kb .btn .plus { color: var(--color-accent); font-size: 14px; line-height: 1; }
-/* The Overview's `+ Agent`, after its tools. */
-.kb .bar .bar-create { display: flex; align-items: center; gap: 8px; }
 
 .kb .scroll-wrap { flex: 1 1 auto; min-height: 0; display: flex; flex-direction: column; }
 .kb .scroll-wrap .board { flex: 1 1 auto; min-height: 0; }
@@ -246,8 +213,8 @@
 .kb .board {
   flex: 1 1 auto; min-height: 0; display: grid; gap: 16px; padding: var(--kb-stack) var(--kb-edge) 20px;
   /* The tracks come from `kanbanColumnTracks` in KanbanBoard.tsx, one per
-     column: balanced shelves wide, 220 px shelves narrow (1200–1399), the
-     Overview's capped shelves, reading widths and the wide share (#1841). */
+     column: balanced shelves wide, 220 px shelves narrow (1200–1399),
+     reading widths and the wide share (#1841). */
   grid-template-columns: var(--c-inbox) var(--c-assigned) var(--c-blocked) var(--c-done);
   grid-template-areas: "inbox assigned blocked done";
 }
@@ -601,18 +568,6 @@
 .kb .card .foot:has(> .origin-chip) { margin-top: 0; margin-bottom: -1px; row-gap: calc(var(--space-3) + 1px); }
 .kb .card .origin-chip { height: 20px; padding: 0 8px; display: inline-flex; align-items: center; border-radius: 999px; border: 1px dashed var(--border-strong); font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); }
 
-/* The project a card belongs to (#1820). Only the cross-project Overview
-   draws it: on a project's own board every card is that project's and the
-   chip would be noise on all of them. */
-.kb .card .project-chip {
-  align-self: flex-start; max-width: 100%; height: 18px; padding: 0 7px; margin-bottom: 2px;
-  display: inline-flex; align-items: center; border-radius: 999px;
-  border: 1px solid var(--border-default); background: var(--surface-well);
-  font-size: var(--text-caption); font-weight: 700; color: var(--color-secondary);
-}
-.kb .card .project-chip:hover { border-color: var(--color-accent); color: var(--color-accent); }
-.kb .card .project-chip .clamp { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-
 /* ── Members, references ──────────────────────────────────────────────────── */
 /* A conversation is a full-width row with a hairline above it (#2072, variant
    B), not a framed tile: the mark, its name and its state word; then what it
@@ -904,6 +859,8 @@
 .kb .popover .head .n { color: var(--color-muted); font-weight: 400; }
 .kb .popover .row { display: flex; align-items: center; gap: 10px; padding: 8px; border-radius: var(--radius-control); }
 .kb .popover .row:hover { background: var(--surface-well); }
+/* A line that only says something (a section's count, Loading, a failed read): no row to act on, so no hover fill. */
+.kb .popover .row.line:hover { background: none; }
 .kb .popover .row .t { flex: 1; min-width: 0; font-size: var(--text-ui); }
 .kb .popover .row .t .title { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .kb .popover .row .t .meta { display: block; font-size: var(--text-label); color: var(--color-muted); }
@@ -915,7 +872,6 @@
 /* ── Coarse pointer: 44 px targets ────────────────────────────────────────── */
 @media (pointer: coarse) {
   .kb { --target: 44px; }
-  .kb .bar[data-bar="overview"] .search input { height: 44px; }
   .kb .card .title { min-height: 44px; }
   .kb .tabs-nav button, .kb .btn, .kb .pill, .kb .receipt .act, .kb .popover .row .show, .kb .refs .ref, .kb .unstarted-row .dismiss, .kb .unstarted-row .open, .kb .unstarted-row .fold { min-height: 44px; }
   .kb .pill { height: 36px; padding: 0 12px; }
@@ -1036,6 +992,7 @@
 .kb .aw-list { display: flex; flex-direction: column; min-height: 0; border-right: 1px solid var(--border-default); background: var(--surface-card); }
 .kb .aw-head { flex-shrink: 0; display: flex; align-items: center; gap: 4px; min-height: 41px; padding: 6px 6px 6px var(--inset-card); border-bottom: 1px solid var(--border-default); font-size: var(--text-label); font-weight: 600; color: var(--color-primary); }
 .kb .aw-head > .num { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.kb .aw-return { flex-shrink: 0; }
 .kb .aw-steps { flex-shrink: 0; display: inline-flex; gap: 2px; }
 .kb .aw-steps .icon-btn { width: 28px; height: 28px; }
 .kb .aw-steps .icon-btn svg { width: 15px; height: 15px; }
@@ -1101,6 +1058,11 @@
 .kb .or-seg .or-x svg { width: 13px; height: 13px; }
 .kb .or-close-all { flex-shrink: 0; width: 100%; padding: 9px 10px 9px var(--inset-card); text-align: left; border-top: 1px solid var(--border-default); font-size: var(--text-label); font-weight: 600; color: var(--color-secondary); }
 .kb .or-close-all:hover { color: var(--color-primary); background: var(--dc-hover, var(--surface-well)); }
+/* The way back after a command moved the screen here (FocusReturnChip.tsx), under «Close all». */
+.kb .aw-back { display: flex; align-items: center; gap: 6px; }
+.kb .aw-back svg { flex-shrink: 0; width: 14px; height: 14px; }
+.kb .aw-arrival { margin: 0; padding: 8px 10px 0 var(--inset-card); border-top: 1px solid var(--border-default); font-size: var(--text-label); line-height: 16px; color: var(--color-secondary); overflow-wrap: anywhere; }
+.kb .aw-arrival + .aw-back { border-top: 0; padding-top: 6px; }
 @media (pointer: coarse) {
   .kb .or-seg .or-x { width: 36px; height: 36px; }
   .kb .or-seg .or-jump, .kb .or-close-all { min-height: 44px; }
@@ -1151,7 +1113,6 @@
 .kb .seat:not(.side):not(.folded) { min-height: calc(var(--seat-set-h) + var(--seat-grow)); max-height: var(--seat-grow-to, max(var(--seat-set-h), var(--seat-default-h))); }
 .kb .seat:not(.side) [data-orchestrator-conversation] > [data-composer-yields] { min-height: 72px; }
 .kb .seat:not(.side) [data-orchestrator-conversation] > form { max-height: none; flex-shrink: 1; min-height: 0; }
-.kb .seat [data-orchestrator-conversation] :is([data-turn-status], [data-live-tail-pill]) { display: none; }
 /* Each panel keeps its scroll to itself: at its top or end the wheel, a
    trackpad or a key stops there and the page stays between the seat and the
    board. The vertical axis only, since the sideways chain carries the board's
@@ -1159,12 +1120,10 @@
    from the heads (docs/design/independent-panel-scroll.md). */
 .kb .seat [data-orchestrator-conversation] [data-log-feed-scroller] { padding-top: 4px; padding-bottom: 0; overscroll-behavior-y: contain; }
 .kb .seat [data-orchestrator-conversation] [data-feed-state] { padding-bottom: 4px; }
-.kb .seat [data-orchestrator-conversation] [data-agent-control-strip] { padding-top: 2px; padding-bottom: 2px; }
-.kb .seat [data-orchestrator-conversation] > form { padding-top: 4px; padding-bottom: 4px; }
-/* The transcript, the control strip and the composer with its model row
-   start on the seat's inset, where the head's avatar does (#2185). */
-.kb .seat [data-orchestrator-conversation] :is([data-feed-state], [data-agent-control-strip]),
-.kb .seat [data-orchestrator-conversation] > form { padding-left: var(--inset-seat); padding-right: var(--inset-seat); }
+/* A seat with no composer keeps the control strip, on the seat's inset, where
+   the head's avatar starts (#2185). The feed's rows and the message field keep
+   the edges of the conversation's own line (timeline.css, field.css). */
+.kb .seat [data-orchestrator-conversation] [data-agent-control-strip]:not(form *) { padding: 2px var(--inset-seat); }
 .kb .seat-head [data-orchestrator-incumbent] { min-width: 0; }
 .kb .seat.folded [data-orchestrator-panel] > :not(.seat-head):not(.seat-rail):not([data-seat-recovery-alarm]) { display: none; }
 /* Two rows when the seat is open: the title, Previous seats and the seat's own
@@ -1384,17 +1343,14 @@
 .kb .reader.conv.folded { gap: 2px; padding-bottom: 6px; border-color: var(--border-default); max-height: none; }
 .kb .reader.conv.folded > :not(.conv-head):not(.rlatest) { display: none; }
 .kb .reader [data-feed-state] > .text-center { margin-top: 12px; margin-bottom: 8px; }
-/* One left edge inside an open conversation (#2185): the head, the avatars,
-   the «working…» row, the live-tail marker, the control strip, the composer
-   and its model row all start on the reader's inset. The transcript reaches
-   out to the reader's edges so its scrollbar sits there and its rows keep the
-   inset as their own padding; the rows below it are already inside it. A
-   conversation in the Stages sheet has no frame of its own and keeps its pane's. */
+/* One left edge around an open conversation (#2185): the head, the control
+   strip start on the reader's inset. The transcript and the message field
+   reach out to the reader's edges, so the scrollbar sits there and both keep
+   the edges of the conversation's own line (timeline.css, field.css). A conversation in
+   the Stages sheet has no frame of its own and keeps its pane's. */
 .kb .reader.conv:not(.in-sheet) [data-log-feed-scroller] { margin-left: calc(-1 * var(--inset-conversation)); margin-right: calc(-1 * var(--inset-conversation)); }
-.kb .reader.conv:not(.in-sheet) [data-feed-state] { padding-left: var(--inset-conversation); padding-right: var(--inset-conversation); }
-.kb .reader.conv:not(.in-sheet) :is([data-turn-status], [data-agent-control-strip], form) { padding-left: 0; padding-right: 0; }
-.kb .reader.conv:not(.in-sheet) [data-turn-status] { justify-content: flex-start; }
-.kb .reader.conv:not(.in-sheet) [data-live-tail-pill] { left: 0; translate: none; }
+.kb .reader.conv:not(.in-sheet) [data-agent-control-strip]:not(form *) { padding-left: 0; padding-right: 0; }
+.kb .reader.conv:not(.in-sheet) .fld-form { width: auto; margin: 0 calc(-1 * var(--inset-conversation)) -10px; }
 .kb .reader .conv-head { display: flex; flex-direction: column; gap: 4px; min-width: 0; flex-shrink: 0; }
 .kb .reader .ch-row { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; }
 .kb .reader .ch-row .spacer { flex: 1; }
@@ -1536,6 +1492,16 @@
 .kb .card .notice.info { background: var(--color-accent-soft); color: var(--color-accent); }
 .kb .card .notice button { font-size: var(--text-label); font-weight: 600; color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .kb .card .notice .msg { flex: 1 1 auto; min-width: 0; }
+/* A record still being read, or one whose read was refused (FullRecordReader):
+   one look for a task and a lane on every surface, the phone's screens outside
+   `.kb` included: a quiet centred line while it reads, the same line in the
+   danger colour with Retry when it failed. A card draws the failure as one of
+   its own notices through `.kb .card .notice` above. */
+.read-notice { margin: 0; padding: 8px 4px; text-align: center; font-size: var(--text-ui); color: var(--color-muted); }
+.read-notice.error { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; padding: 4px 8px; color: var(--color-danger); text-align: start; }
+.read-notice.error button { font-size: inherit; font-weight: 600; color: inherit; text-decoration: underline; }
+.read-notice.error:not(.kb .card *) > .msg { min-width: 0; font-size: inherit; line-height: inherit; }
+.read-notice.error:not(.kb .card *) > button { padding: 0 12px; }
 .kb .divider button { color: var(--color-muted); font-size: var(--text-label); font-weight: 600; height: 22px; padding: 0 6px; border-radius: 6px; }
 .kb .divider button:hover { color: var(--color-accent); background: var(--surface-card); }
 .kb .swatches { display: grid; grid-template-columns: repeat(9, 24px); gap: 6px; padding: 4px 10px 8px; }
@@ -1547,12 +1513,17 @@
 .kb .menu .swatch:hover, .kb .menu .swatch:focus-visible { background: var(--c, transparent); }
 .kb .menu .swatch:hover { filter: brightness(0.95); }
 .kb .popover.hidden-tray .sec-label { font-size: var(--text-caption); font-weight: 600; color: var(--color-muted); padding: 8px 8px 2px; }
+/* The row a link opened the tray for: its Show holds the keyboard, and the ring says so whatever opened the tray
+   (a pointer press on the link draws no keyboard ring by itself). */
+.kb .popover.hidden-tray .row[data-tray-target] .show:focus { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.kb .popover [data-older-failed] .t .meta { color: var(--color-danger); }
 .kb .popover .row .t .meta .working { color: var(--color-success); font-weight: 600; }
 .kb .popover .row .engine { flex-shrink: 0; margin: 0 6px; }
 @media (pointer: coarse) {
   .kb .card .desc, .kb .divider button, .kb .card .edit-hint button, .kb .card .notice button, .kb .card .title-trigger { min-height: 44px; }
   .kb .card .edit { min-height: 44px; }
   .kb .card .edit-hint button, .kb .card .notice button { min-width: 44px; padding: 0 12px; }
+  .read-notice.error button { min-width: 44px; min-height: 44px; }
   .kb .card .icon-btn.dismiss, .kb .card .undo { min-width: 44px; min-height: 44px; }
   .kb .card .tools .icon-btn.hide { opacity: 1; }
   .kb .swatches { grid-template-columns: repeat(5, 44px); gap: 4px; }
@@ -1810,9 +1781,12 @@
 /* In the sheet's head: a hairline before the Graph toggle. */
 .kb .gsheet header .lane-bar { padding: 0 10px 0 0; margin-right: 2px; border-right: 1px solid var(--border-default); }
 .kb .gs-body > .lane { padding-top: 12px; }
+/* A lane still being read: its notice keeps the inset the tabs and the pane have. */
+.kb .gs-read { padding: 12px; }
 /* The phone's screen holds the window in its own body: no dialog chrome, the whole width, and the pane takes what the tabs leave. */
 .kb .gsheet.screen { width: 100%; border: 0; border-radius: 0; box-shadow: none; background: transparent; flex: 1 0 auto; min-height: 100%; overflow: visible; }
 .kb .gsheet.screen .gs-body { overflow: visible; }
+.kb .gsheet.screen .gs-read { padding: 6px 12px 10px; }
 .kb .gsheet.screen .lane { min-height: 360px; padding: 6px 8px 10px; overflow: visible; }
 /* The pane's conversation has a height of its own: its feed scrolls inside it and the composer stays at its foot, one scroll of the screen from the tabs. */
 .kb .gsheet.screen .pane-conv { flex: none; height: max(360px, 70dvh); }
@@ -2287,28 +2261,13 @@
 .chronology.phone .chronology-result:has(.chronology-link):not(:last-child) { margin-bottom: 13px; }
 /* The last line's 44 px, «Details» or a stop's answers, reaches into the row's bottom room. */
 .chronology.phone .chronology-detail:last-child:not([open]), .chronology.phone .chronology-acts:last-child { margin-bottom: -13px; }
-/* ── Task limit spend (docs/design/task-limit-spend.md §7.2, variant 2) ─────
-   At the end of the state line, per provider: its engine mark and a scale of
-   four cells, filled in the engine's colour; a bar, so it never reads as the
-   round engine mark or the state dot. Without a share, the mark shows the
-   compact token count. The phone's card draws
-   the same line, and the popover is portalled to the document. */
+/* The state line pairs each engine mark with its compact token total. */
 .spend { position: relative; display: inline-flex; flex: none; align-items: center; gap: 8px; white-space: nowrap; font-size: var(--text-label); line-height: 16px; font-variant-numeric: tabular-nums; color: var(--color-secondary); border-radius: 4px; }
 .spend[role="button"] { cursor: help; }
 /* The marks are small; their target is not (as the state dot's). */
 .spend[role="button"]::after { content: ""; position: absolute; inset: -6px -4px; }
 .spend[role="button"]:focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 .spend-p { display: inline-flex; align-items: center; gap: 3px; }
-/* The compact token count uses muted ink. */
-.spend-p[data-kind="tokens"] .spend-n { color: var(--color-muted); }
-.spend-p .scale { display: block; width: 15px; height: 8px; flex: none; }
-.spend-p .scale rect { fill: var(--border-strong); }
-.spend-p .scale rect.on { fill: currentColor; }
-.spend-p[data-engine="claude"] .scale { color: var(--color-claude-mark); }
-.spend-p[data-engine="codex"] .scale { color: var(--color-codex-mark); }
-/* A lower bound is the one figure in amber: part of the work is uncounted. */
-.spend-p[data-kind="floor"] .scale { color: var(--color-warning); }
-.spend-p .scale-floor { font-weight: 600; color: var(--color-warning); margin-right: -1px; }
 /* At the end of the words while they leave room, otherwise on a row of its
    own under them, so the marks never clamp the state sentence. */
 .card-state:has(> .spend) { flex-wrap: wrap; row-gap: 2px; }
@@ -2320,16 +2279,16 @@
 /* The popover: the state dot's bubble, with a provider block per engine. */
 .spend-pop { width: max-content; max-width: min(320px, calc(100vw - 24px)); text-align: left; }
 :is(.spend-pop, .phone-spend) .pop-sub { overflow-wrap: anywhere; }
-/* A model id is one word: a line breaks between ids, not at a hyphen inside one. */
-:is(.spend-pop, .phone-spend) .model-id { white-space: nowrap; }
+:is(.spend-pop, .phone-spend) .model-id { display: inline-block; max-width: 100%; vertical-align: top; overflow-wrap: anywhere; }
+:is(.spend-pop, .phone-spend) .spend-unit { font-weight: 600; }
 .spend-pop .pop-title { display: block; font-weight: 600; margin-bottom: 4px; }
 /* The compact arrangement, chosen when the room under the seat is shorter than the bubble: the same rows, a provider block per column. */
 .spend-pop[data-spend-compact] [data-spend-pop] { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 14px; align-items: start; }
-.spend-pop[data-spend-compact] .pop-title { grid-column: 1 / -1; }
+.spend-pop[data-spend-compact] :is(.pop-title, .pop-note) { grid-column: 1 / -1; }
 .spend-pop[data-spend-compact] [data-spend-pop] > .pop-block { margin-top: 0; }
 /* Its rows sit on the line height alone: the band it is chosen for is short. */
-.spend-pop[data-spend-compact] .meter-note, .spend-pop[data-spend-compact] .meter-note[data-spend-account] { margin-top: 0; }
-.spend-pop .pop-total { font-weight: 400; color: var(--color-muted); }
+.spend-pop[data-spend-compact] .meter-note { margin-top: 0; }
+:is(.spend-pop, [data-phone-task-spend]) .pop-total { font-weight: 400; color: var(--color-muted); }
 .spend-pop .pop-row { display: flex; align-items: flex-start; gap: 5px; }
 .spend-pop .pop-block { display: block; }
 /* A provider's block (headline, account lines, note) stands apart from the next one. */
@@ -2342,30 +2301,6 @@
 .spend-pop .pop-note { display: block; margin-top: 6px; padding-top: 5px; border-top: 1px solid var(--border-default); color: var(--color-muted); }
 .spend-pop .pop-warn { color: var(--color-warning); }
 .spend-pop .meter-note { margin: 2px 0 0 17px; }
-/* An account's line stands apart from the one before it; the basis is the provider's muted line. */
-:is(.spend-pop, .phone-spend) .meter-note[data-spend-account] { margin-top: 4px; }
-:is(.spend-pop, .phone-spend) .pop-basis { color: var(--color-muted); }
-/* An account's line: the sidebar's limit line, with the task's part drawn
-   over the week the account has used so far. */
-.spend-pop .meter { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-height: 18px; margin-left: 17px; }
-/* Account labels are the operator's own, up to 80 characters: one too long for
-   the line takes a line of its own above its figure and bar, wrapping as it
-   needs, and the figure stays at the line's end, so the digits keep one x. */
-.spend-pop .meter-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: var(--color-secondary); }
-.spend-pop .meter-value { flex: none; color: var(--color-muted); font-variant-numeric: tabular-nums; }
-.spend-pop .meter-bar { width: 44px; }
-:is(.spend-pop, .phone-spend) .meter-figure { display: flex; flex: none; align-items: center; gap: 8px; margin-left: auto; }
-/* The task's figure in a fixed slot: its sign (<, ≥) right-aligned in a cell
-   of its own, so «task» and the digits start at one x on every line. */
-:is(.spend-pop, .phone-spend) .meter-value b { color: var(--color-primary); font-weight: 600; }
-:is(.spend-pop, .phone-spend) .meter-sign { display: inline-block; width: 0.7em; text-align: right; }
-:is(.spend-pop, .phone-spend) .meter-sign:empty::before { content: "\00a0"; }
-:is(.spend-pop, .phone-spend) .meter-num { display: inline-block; min-width: 2.6em; text-align: left; }
-:is(.spend-pop, .phone-spend) .meter-bar { position: relative; display: block; flex: none; height: 4px; overflow: hidden; border-radius: 999px; background: var(--surface-sunken); }
-:is(.spend-pop, .phone-spend) .meter-bar .week { position: absolute; inset: 0 auto 0 0; background: var(--border-strong); }
-:is(.spend-pop, .phone-spend) .meter-bar .task { position: absolute; top: 0; bottom: 0; min-width: 2px; }
-:is(.spend-pop, .phone-spend) .meter-bar .task[data-engine="claude"] { background: var(--color-claude-mark); }
-:is(.spend-pop, .phone-spend) .meter-bar .task[data-engine="codex"] { background: var(--color-codex-mark); }
 
 /* The phone's task screen: the popover's lines as one section, the album row's form. */
 .phone-spend { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: var(--surface-card); box-shadow: var(--shadow-1); font-size: var(--text-ui); line-height: 17px; color: var(--color-primary); }
@@ -2378,10 +2313,6 @@
 .phone-spend .pop-note { color: var(--color-muted); font-size: var(--text-label); line-height: 16px; padding-top: 6px; border-top: 1px solid var(--border-default); }
 .phone-spend .pop-warn { color: var(--color-warning); }
 .phone-spend .meter-note { margin: 2px 0 0 18px; font-size: var(--text-label); line-height: 16px; }
-.phone-spend .meter { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; min-height: 20px; margin-left: 18px; font-size: var(--text-label); }
-.phone-spend .meter-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; color: var(--color-secondary); }
-.phone-spend .meter-value { flex: none; color: var(--color-muted); font-variant-numeric: tabular-nums; }
-.phone-spend .meter-bar { width: clamp(40px, calc(100vw - 284px), 64px); }
 
 /* A closed card that has not started: its priority mark alone, at the line's end. */
 .card-state.prio-only { justify-content: flex-end; }

@@ -12,6 +12,7 @@ import { VIEWER_SPAWN_CAPABILITY_HEADER } from "@/lib/agent/spawnPolicy";
 import { runAsMcpHttpCaller } from "@/lib/mcp/callerContext";
 import { viewerMcpBindings } from "@/lib/mcp/bindings";
 import { createMcpToolService, MemoryMcpReceiptStore, type McpToolResult } from "@/lib/mcp/server";
+import { recordTurnInput } from "@/lib/runtime/telegramAuthority";
 import { appendTeamEvent, recordMessageAuthor } from "@/lib/team/events";
 import { MEMBER_COOKIE, mintSession } from "@/lib/team/sessions";
 import { resetTeamStoreForTests, teamStore, teamStoreFile } from "@/lib/team/store";
@@ -24,6 +25,7 @@ import { proposeRequesterOperation, requesterCodeMatch, redactRequesterCodes } f
 import { requesterBrowserAuthority } from "./requesterEnrolmentHttp";
 import { requesterProposalId, type RequesterMcpInput, type RequesterView } from "./requesterEnrolmentContract";
 import { requestSchema } from "./protocol";
+import { relayCloneConversationAllowed } from "./routeGuard";
 import { contextRequest } from "./request.fixture";
 import { runClaimedRequest } from "./runner";
 import { procBackend } from "@/lib/proc";
@@ -109,6 +111,7 @@ function matchRequesterCode(relay: PairedRelay, request: ReturnType<typeof claim
 }
 
 afterEach(() => {
+  delete process.env.LLV_ROOT_CONVERSATION_ID;
   setSystemTime();
   resetTeamStoreForTests();
   for (const file of [teamStoreFile(), teamStoreFile() + "-wal", teamStoreFile() + "-shm", trustedRequesterAuditFile(), externalRelayFile("runs")])
@@ -368,6 +371,22 @@ test("MCP checks the registry origin and proposes single-use browser approval wi
   recordMessageAuthor({ actor: { kind: "member", memberId: "member" }, conversationId: owner.conversation,
     clientMessageId: "member-turn", text: "Fixture member input" });
   expect(await call(owner.token, list)).toMatchObject({ ok: false });
+});
+
+test("neither owner relay grant answers a teammate's turn while the owner's next message waits", async () => {
+  const f = fixture("mixed-turn");
+  const root = rootCapability("mixed-turn");
+  appendTeamEvent(teamStore(), { actor: { kind: "member", memberId: "owner" },
+    action: "agent.started", subject: { kind: "conversation", id: root.conversation, title: null } });
+  process.env.LLV_ROOT_CONVERSATION_ID = root.conversation;
+  const granted = async () => [
+    (await proposal(req({ ...f.scope, action: "list" }, { ...internalServiceHeaders("mcp"), [VIEWER_SPAWN_CAPABILITY_HEADER]: root.token }))).status,
+    relayCloneConversationAllowed(root.conversation)];
+  expect(await granted()).toEqual([200, true]);
+  for (const member of ["member", "owner"]) teamStore().admitConversationMember(root.conversation, member);
+  expect(await granted()).toEqual([403, false]);
+  recordTurnInput(id => agentRegistry().conversation(id as `conversation_${string}`), root.conversation, { kind: "operator" }, true, false);
+  expect(await granted()).toEqual([200, true]);
 });
 
 test("an unreadable audit line never blocks removal, and the view keeps the readable history", async () => {

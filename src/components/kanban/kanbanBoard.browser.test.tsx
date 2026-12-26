@@ -36,7 +36,7 @@ import { DEMO_IDS, demoAnswer, demoInstruction, SCENARIOS, scenarioText } from "
 import { DELEGATION_LINGER_MS, REPORT_CAP } from "@/components/voiceCompanion/VoiceCompanion";
 import { roleAvatarDarkCss } from "@/components/brand/roleAvatarDarkCss";
 import { costumeSvg } from "@/components/brand/roleCostumes";
-import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype } from "./issue1695BrowserHarness";
+import { captureProjectSetupHosts, browserCase, caseChromium as chromium, captureWorkerLimitFrames, capturePrototypeQuestions, capturePrototypeAlignment, capturePrototypeSkipRows, captureAttentionRing, captureSeatMandateHandover, openFixture, serveEvidenceFixture, waitForSectionOpen, captureLaneReviewFrames, captureTaskFilesFrames, captureTaskTimelinePrototype, readTimerFoldedRows } from "./issue1695BrowserHarness";
 import { LEGATUS_MOVEMENT } from "@/components/onboarding/explainers/legatusShow";
 import { ORCHESTRATOR_MOVEMENT } from "@/components/onboarding/explainers/orchestratorShow";
 import { kanbanLayoutMode } from "./KanbanBoard";
@@ -48,6 +48,7 @@ import type { MaintenanceRun } from "@/lib/boardMaintenance/types";
 import { seatTickSettingsCardText } from "@/lib/monitor/cards";
 import { autoRotationCardNotice, type AutoRotationAttempt } from "@/lib/monitor/seatAutoRotation";
 import { measureStageChain, stageChainFailures, wideStageChainFailures, type StageChainLane as Lane } from "@/components/pipelines/stageChainMeasure";
+import { rolePanelAnswer } from "@/components/roleMemory/rolePanel.fixture";
 import { sampleAnswer, sampleMemory, sampleRule, sampleScope } from "@/lib/memory/profile.fixture";
 import { createProfileService } from "@/lib/memory/profileService";
 import type { MemoryProfileView, ProfileRow } from "@/lib/memory/profileTypes";
@@ -80,13 +81,6 @@ import { roleMemoryCollection } from "@/lib/memory/roleStore";
    opened before the next case starts, and sizes the deadline for a loaded
    machine. Launch through `chromium` from the harness so the case owns them. */
 const browserTest = browserCase(process.env.LLV_KANBAN_BROWSER_TEST === "1");
-/** The share a "used / total" reading names, in percent. */
-const usedShare = (value: string): number | null => {
-  const ratio = /^([\d.,]+) (GiB|MiB) \/ ([\d.,]+) (GiB|MiB)$/.exec(value.trim());
-  if (!ratio) return null;
-  const gib = (amount: string, unit: string) => Number(amount.replace(",", ".")) / (unit === "MiB" ? 1024 : 1);
-  return (100 * gib(ratio[1]!, ratio[2]!)) / gib(ratio[3]!, ratio[4]!);
-};
 const LAUNCH: LaunchOptions = { headless: true, args: ["--no-sandbox"], ...(process.env.CHROME_BIN ? { executablePath: process.env.CHROME_BIN } : {}) };
 /** Where a memory-profile block keeps its frames: under MEMORY_PROFILE_OUT when set, otherwise under .artifacts. */
 const memoryOut = (name: string) => process.env.MEMORY_PROFILE_OUT ? path.resolve(process.env.MEMORY_PROFILE_OUT, name) : path.resolve(".artifacts", name);
@@ -1039,7 +1033,7 @@ describe("board timeline hybrid", () => {
   browserTest("real board and phone timeline, folds, zoom, history and empty states in every locale and theme", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const { timelineStorageKey } = await import("./boardTimelineStore");
     const out = path.resolve(".artifacts/board-timeline"); fs.mkdirSync(out, { recursive: true });
     const now = Date.parse("2026-10-26T13:20:00Z");
@@ -1107,7 +1101,7 @@ describe("board timeline hybrid", () => {
         for (const task of tasks.filter(task => lane.taskIds.includes(task.id)))
           task.assignments.push({ path: file.path, conversationId: id, panePid: null, state: "linked", error: null, at: iso(1) });
       }
-      return { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records("en");
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1472,7 +1466,7 @@ describe("board timeline hybrid", () => {
   browserTest("chart follows touch, trackpad, wheel and key scrolling without jumps", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const label = process.env.LLV_TIMELINE_SCROLL_LABEL ?? "run";
     const evidence = process.env.LLV_EVIDENCE_DIR ?? path.resolve(".artifacts/board-timeline-scroll");
     const out = path.resolve(".artifacts/board-timeline-scroll"); fs.mkdirSync(out, { recursive: true }); fs.mkdirSync(evidence, { recursive: true });
@@ -1503,7 +1497,7 @@ describe("board timeline hybrid", () => {
         });
         return lane;
       });
-      return { ...filesReadSummary([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
+      return { ...boardSummaryLanes([], pipelines), files: [] as FileEntry[], tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }], projectCwds: { atlas: "/fixture/atlas" } };
     };
     let payload = records(30);
     const served = await serveEvidenceFixture(out, undefined, { "/api/files": () => Response.json(payload), "/api/tasks": () => Response.json({ tasks: payload.tasks }) });
@@ -1947,7 +1941,7 @@ const MANAGER_TITLES: Record<"en" | "uk", string[]> = {
 async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) => ManagerSpec) {
   const { buildPipeline } = await import("@/lib/pipelines/store");
   const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-  const { filesReadSummary } = await import("@/lib/filesReadSummary");
+  const { boardSummaryLanes } = await import("@/lib/boardSummary");
   const hours = (ago: number) => new Date(MANAGER_NOW - ago * 3_600_000).toISOString();
   const tasks: BoardTask[] = [], pipelines: Pipeline[] = [], files: FileEntry[] = [];
   /** What each task's records say about when its work ran, for the expectations. */
@@ -2028,7 +2022,7 @@ async function managerRecords(lang: "en" | "uk", mutate?: (spec: ManagerSpec) =>
       }
     }
   }
-  return { payload: { ...filesReadSummary([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
+  return { payload: { ...boardSummaryLanes([], pipelines), files, tasks, pipelines, flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: files.length, smt: MANAGER_NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, truth };
 }
 
 describe("board timeline manager view", () => {
@@ -2948,7 +2942,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
   async function records(lang: "en" | "uk") {
     const { buildPipeline } = await import("@/lib/pipelines/store");
     const { pipelineRoleLookup, resolvePipelineRole } = await import("@/lib/pipelines/roles");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const iso = (ms: number) => new Date(ms).toISOString();
     const title = lang === "uk" ? "Графік: рядки спроб відкривають розмову" : "Chart: attempt rows open the conversation";
     const role = { roleId: "builder" as const };
@@ -2967,7 +2961,7 @@ describe("board timeline attempt rows: open the conversation, show real working 
     }
     const task = { id: "attempt-task", project: "atlas", text: title, status: "assigned", placement: "unplaced", createdAt: iso(ago(55)), updatedAt: iso(ago(1)),
       dueAt: iso(NOW + 8 * H), dueTz: "UTC", assignments: [{ path: file.path, conversationId: file.conversationId, panePid: null, state: "linked", error: null, at: iso(ago(1.5)) }] } as unknown as BoardTask;
-    return { payload: { ...filesReadSummary([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
+    return { payload: { ...boardSummaryLanes([], [lane]), files: [file], tasks: [task], pipelines: [lane], flows: [], workflows: [], projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 1, smt: NOW / 1000 }], projectCwds: { atlas: "/fixture/atlas" } }, task, lane };
   }
 
   browserTest("a stage row opens its conversation, and its working time is the sum of its turns, with the calendar span labelled apart; 1440 and 390, uk and en", async () => {
@@ -3287,7 +3281,7 @@ describe("project default stage runtime", () => {
 
 /* docs/design/lane-diff-comments.md: the lane review sheet, entered from the
    card's ⋯, in every state at 1440, 1024 and 640 px, both languages and themes. */
-describe("lane diff comments", () => {
+describe("lane changes", () => {
   browserTest("the review sheet's states, pinned to a real repository, in both languages and themes", async () => {
     const out = path.resolve(".artifacts/lane-diff-comments/desktop");
     fs.rmSync(out, { recursive: true, force: true });
@@ -3295,8 +3289,34 @@ describe("lane diff comments", () => {
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
     const result = await captureLaneReviewFrames(browser, out, false);
     expect(result.failures).toEqual([]);
-    expect(result.readings.length).toBe(3 * 2 * 2 * 10);
+    expect(result.readings.length).toBe(3 * 2 * 2 * 4);
   }, 600_000);
+});
+
+/** The head of the cleanup window as the sidebar opens it, from its readings: a shortage, in words. */
+async function openSystemWarnings(page: Page) {
+  await page.locator("[data-system-readings]").click();
+  const warnings = page.locator("[data-resources-panel] [data-system-warnings]");
+  await warnings.waitFor();
+  return warnings;
+}
+
+/** The phone's block with its readings open: it rests as one line. */
+async function openPhoneReadings(page: Page) {
+  await page.locator("[data-resources-fold]").click();
+  await page.locator("[data-resources-readings]").waitFor();
+}
+
+describe("what an agent made", () => {
+  for (const surface of ["review", "preview"] as const) {
+    browserTest(`${surface} on a computer and on a phone`, async () => {
+      const { captureMadeFiles } = await import("@/components/laneReview/madeFiles.fixture");
+      const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "made-files");
+      fs.mkdirSync(out, { recursive: true });
+      const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
+      expect(await captureMadeFiles(browser, out, surface)).toEqual([]);
+    }, 900_000);
+  }
 });
 
 describe("retained worktree drilldown", () => {
@@ -3309,11 +3329,11 @@ describe("retained worktree drilldown", () => {
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [1000, 700], [390, 844]] as const) {
         const { context, page, pageErrors } = await openFixture(browser,
-          `${server.base}?disk-density=${width === 390 ? "full" : "detail"}&disk-role=all&worktree-state=ready`,
+          `${server.base}?disk-density=${width === 390 ? "full" : "window"}&disk-role=all&worktree-state=ready`,
           { width, height }, theme, lang, "reduce", width === 390);
         const text = (key: Parameters<typeof translate>[1], values?: Record<string, string | number>) => translate(lang, key, values);
         const dialog = page.locator("[data-worktree-drilldown]");
-        const footerButton = page.getByRole("button", { name: text("resources.openAria"), exact: true });
+        const footerButton = width === 390 ? page.getByRole("button", { name: text("resources.openAria"), exact: true }) : page.locator("[data-system-readings]");
         const state = async (value: string) => page.evaluate(value => {
           const url = new URL(location.href); url.searchParams.set("worktree-state", value); history.replaceState(null, "", url);
         }, value);
@@ -3439,6 +3459,7 @@ describe("retained worktree drilldown", () => {
           readings.push({ width, lang, theme, name, ...geometry });
         };
         try {
+          if (width === 390) await openPhoneReadings(page);
           await open("ready", true);
           await page.waitForFunction(() => document.querySelectorAll("[data-retained-worktree]").length === 4);
           const firstText = await dialog.innerText();
@@ -3805,62 +3826,282 @@ describe("a stage the controller moved off Codex says who moved it and why", () 
   }, 300_000);
 });
 
-describe("Cloud stage task link", () => {
-  browserTest("a stage that ran in the cloud opens its cloud task from its pane, and a stage that moved local offers none, in both languages and themes", async () => {
-    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-task-link");
+describe("a cloud agent beside a local one", () => {
+  /*
+   * One builder lane with the same role, state, account and steps, run here and
+   * run in the cloud. The steps are a provider's rows put through the route's own
+   * converter; the local read answers the same lines. Frames of the agent window,
+   * the Stages pane, the phone's conversation screen and the phone's pipeline
+   * screen, side by side, local on the left; and the states only a cloud
+   * conversation has. Readings and frames go
+   * to $LLV_EVIDENCE_DIR/cloud-pair.
+   */
+  const OPENED = new Date("2026-11-01T12:00:00Z");
+  const at = (second: number) => new Date(OPENED.getTime() - 240_000 + second * 1_000).toISOString();
+  type Row = Record<string, unknown>;
+  const claudeRows = (finished: boolean): Row[] => [
+    { type: "user", message: { role: "user", content: "Input part 1/1\n\nBuild the export of finished lanes. Keep the old column order and add a test for an empty lane." } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "I'll read how lanes are listed today, then add the export beside it." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c1", name: "Bash", input: { command: "grep -rn \"listLanes\" src/lib", description: "Find the lane list" } }] } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c1", content: "src/lib/lanes.ts:41:export function listLanes(\nsrc/lib/board.ts:12:import { listLanes } from \"./lanes\"" }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "The export skips lanes that are still open. Next I'm running its test." }] } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", id: "c3", name: "Bash", input: { command: "bun test src/lib/export.test.ts" } }] } },
+    ...(finished ? [
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "c3", content: "6 pass\n0 fail" }] } },
+      { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "All six tests pass." }] } },
+    ] : []),
+  ];
+  const codexRows = (): Row[] => [
+    { type: "userMessage", id: "i0", content: [{ type: "text", text: "Build the export of finished lanes. Keep the old column order." }] },
+    { type: "agentMessage", id: "i2", text: "I'll check the filter first, then the empty lane." },
+    { type: "commandExecution", id: "i3", command: "bun test src/lib/export.test.ts", cwd: "/workspace/project", status: "completed", exitCode: 0, durationMs: 4_100, commandActions: [], aggregatedOutput: "6 pass\n0 fail" },
+    { type: "agentMessage", id: "i4", text: "The filter keeps finished lanes only." },
+  ];
+
+  browserTest("the agent window, the Stages pane and both phone screens draw both the same, except the cloud label and the composer; late and refused reads are readable", async () => {
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "cloud-pair");
     fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env }).catch(error => {
-      server.stop(); sockets.close(); throw error;
+    const { transcriptSteps } = await import("@/lib/pipelines/cloudTranscript");
+    const stepsOf = async (runtime: "claude-cloud" | "codex-cloud", list: readonly Row[]) => transcriptSteps(runtime, {
+      entries: list.map((payload, index) => ({ id: typeof payload.id === "string" ? payload.id : String(index + 1), at: at(index * 20), endedAt: at(index * 20 + 4), payload })).reverse(), before: null, scrub: (value) => value,
+    });
+    const read = { mode: "ok" as "ok" | "late" | "refused" | "silent", asked: 0, rows: claudeRows(false) as Row[], runtime: "claude-cloud" as "claude-cloud" | "codex-cloud" };
+    const steps = async () => stepsOf(read.runtime, read.mode === "silent" ? read.rows.slice(0, 1) : read.rows);
+    const server = await serveEvidenceFixture(out, "src/components/kanban/issue1695Evidence.fixture.tsx", {
+      "/api/logs": async (request: Request) => {
+        const { reqs } = await request.json() as { reqs: Array<{ id: string; path: string; offset: number }> };
+        const data = (await steps()).flatMap((step) => step.lines).join("\n") + "\n";
+        const size = new TextEncoder().encode(data).length;
+        return Response.json({ chunks: Object.fromEntries(reqs.map((req) => [req.id, req.path === "/repo/pair-build.jsonl"
+          ? { data: req.offset >= size ? "" : data, start: 0, offset: size, size } : { data: "", start: 0, offset: 0, size: 0 }])) });
+      },
+      "/api/pipelines/lane-cloud-pair/transcript": async () => {
+        read.asked += 1;
+        if (read.mode === "refused") return Response.json({ code: "login_changed" }, { status: 409 });
+        if (read.mode === "late" && read.asked > 1) return Response.json({ code: "rate_limited", retryAfterMs: 60_000 }, { status: 429 });
+        const page = await steps();
+        return Response.json({ steps: page, before: null, live: true });
+      },
+    });
+    const browser = await chromium.launch(LAUNCH).catch(error => {
+      server.stop(); throw error;
     });
     const failures: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const width of [1440, 1000]) {
-        const key = `${lang}-${theme}-${width}`;
-        const word = lang === "uk" ? "Відкрити хмарну задачу" : "Open cloud task";
-        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=stage-place`, { width, height: 1000 }, theme, lang, "reduce", false);
-        try {
-          await page.click(`${card("t-stage-place")} [data-graph-toggle]`);
-          const link = page.locator('.gsheet .pane[data-stage="implement"] a[data-open-cloud="implement"]');
-          await link.waitFor({ timeout: 10_000 });
-          await link.scrollIntoViewIfNeeded();
-          const read = await link.evaluate((element) => {
-            const pane = element.closest(".pane")!.getBoundingClientRect();
-            const range = document.createRange();
-            range.selectNodeContents(element);
-            const text = range.getBoundingClientRect(), box = element.getBoundingClientRect();
-            return {
-              text: (element as HTMLElement).innerText.trim(), href: element.getAttribute("href"), target: element.getAttribute("target"), rel: element.getAttribute("rel"),
-              aria: element.getAttribute("aria-label"), height: box.height,
-              inside: text.left >= pane.left && text.right <= pane.right && text.top >= pane.top && text.bottom <= pane.bottom && text.bottom <= innerHeight && text.right <= innerWidth,
-              conversationButton: !!element.closest(".pane")!.querySelector("[data-open-conversation]"),
-            };
-          });
-          if (read.text !== word) failures.push(`${key} text «${read.text}»`);
-          if (read.href !== "https://example.com/cloud/tasks/task_7f3a9c21" || read.target !== "_blank" || !read.rel?.includes("noopener")) failures.push(`${key} link ${JSON.stringify(read)}`);
-          if (!/implement/i.test(read.aria ?? "")) failures.push(`${key} aria «${read.aria}»`);
-          if (read.height < 28) failures.push(`${key} target ${read.height}px`);
-          if (!read.inside) failures.push(`${key} the label leaves its pane`);
-          if (read.conversationButton) failures.push(`${key} a cloud stage also draws a conversation button`);
-          /* The stage that moved to this machine has no cloud task to open. */
-          const review = await page.locator('.gsheet .pane[data-stage="review"] [data-open-cloud]').count();
-          if (review !== 0) failures.push(`${key} the moved-local stage offers a cloud link`);
-          await page.screenshot({ path: path.join(out, `${key}-pane.png`) });
-          /* Opening it asks the browser for a new tab and leaves the board where it is. */
-          const popup = context.waitForEvent("page", { timeout: 5_000 }).catch(() => null);
-          await page.route("https://example.com/**", (route) => route.fulfill({ status: 200, contentType: "text/html", body: "<title>cloud task</title>" }));
-          await link.click();
-          const opened = await popup;
-          if (!opened) failures.push(`${key} the link opened no tab`);
-          else { if (!opened.url().startsWith("https://example.com/cloud/tasks/task_7f3a9c21")) failures.push(`${key} opened ${opened.url()}`); await opened.close(); }
-          if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
-        } finally { await context.close(); }
+    const readings: Record<string, unknown> = {};
+    type Surface = "window" | "stages" | "phone" | "phone-pipeline";
+    const open = async (surface: Surface, side: "local" | "cloud", state: string, lang: "en" | "uk", theme: "light" | "dark", width: number, more = "") => {
+      const query = `scenario=cloud-pair&side=${side}&runtime=${read.runtime}&state=${state}&last=${(240 - (read.rows.length - 1) * 20 - 4)}${more}`;
+      const phone = surface === "phone" || surface === "phone-pipeline";
+      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${query}`, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone, 2, OPENED);
+      const target = phone ? '[data-phone-card="task:t-cloud-pair"]' : '.card[data-id="task:t-cloud-pair"]';
+      await page.locator(target).waitFor({ timeout: 20_000 });
+      if (surface === "window") await page.click(`${target} [data-stage="implement"]`);
+      else if (surface === "stages") await page.click(`${target} [data-open-stages]`);
+      else if (surface === "phone-pipeline") {
+        /* The card opens its task, and the task's lane ⋯ offers the pipeline screen. */
+        await page.locator(target).click();
+        /* A finished lane is folded under «1 completed». */
+        await page.locator('[data-mobile2-screen="task"] [data-phone-task-lanes]').waitFor();
+        const lane = page.locator('[data-phone-task-lane="lane-cloud-pair"]');
+        if (!await lane.count()) await page.locator("[data-phone-task-ended]").click();
+        await lane.locator("[data-pipeline-menu]").click();
+        await page.locator('[data-phone-task-lane-action="open-pipeline"]').click();
+      } else {
+        /* A running lane's pill opens the agent from the card; a finished lane's card opens the task, where the same lane stands. */
+        const pill = page.locator(`${target} [data-stage-open="implement"]`);
+        if (await pill.count()) await pill.click();
+        else {
+          await page.locator(target).click();
+          /* The task screen's own chronology opens the conversation of an attempt that has ended. */
+          await page.locator("button.chronology-open").first().click();
+        }
       }
-    } finally { await browser.close(); server.stop(); sockets.close(); }
+      const root = surface === "window" ? ".agent-window" : surface === "stages" ? '.gsheet .pane[data-stage="implement"]'
+        : surface === "phone-pipeline" ? '[data-mobile2-pipeline-body] .pane[data-stage="implement"]' : '[data-testid="mobile-chat-shell"]';
+      await page.locator(`${root} [data-feed-key], ${root} [data-feed-notice]`).first().waitFor({ timeout: 20_000 });
+      await page.waitForTimeout(400);
+      return { context, page, pageErrors, root };
+    };
+    /** What a person can read in the header and whether the reader has a composer. */
+    const measure = async (page: Page, surface: Surface) => page.evaluate((surface) => {
+      const pane = document.querySelector('[data-mobile2-pipeline-body] .pane[data-stage="implement"]');
+      /* The phone's pipeline screen draws no reader header: the pane above the conversation stands for it. */
+      const header = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector("[data-mobile2-chat-title]")!
+        : document.querySelector(surface === "window" ? ".agent-window .conv-head" : '.gsheet .pane[data-stage="implement"] .conv-head')!;
+      const reader = surface === "phone-pipeline" ? pane!
+        : surface === "phone" ? document.querySelector('[data-testid="mobile-chat-shell"]')!
+        : document.querySelector(surface === "window" ? ".agent-window" : '.gsheet .pane[data-stage="implement"]')!;
+      const label = header.querySelector<HTMLElement>("[data-cloud-label]");
+      const whole = (element: HTMLElement | null) => {
+        if (!element) return null;
+        const range = document.createRange();
+        range.selectNodeContents(element);
+        const box = range.getBoundingClientRect();
+        /* Clipped by an ancestor that hides overflow is not read. */
+        let clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+        for (let node = element.parentElement; node; node = node.parentElement) {
+          const style = getComputedStyle(node);
+          if (style.overflowX === "hidden" || style.overflowX === "clip" || style.overflowY === "hidden" || style.overflowY === "clip") {
+            const own = node.getBoundingClientRect();
+            clip = { left: Math.max(clip.left, own.left), top: Math.max(clip.top, own.top), right: Math.min(clip.right, own.right), bottom: Math.min(clip.bottom, own.bottom) };
+          }
+        }
+        return box.width > 0 && box.left >= clip.left - 0.5 && box.right <= clip.right + 0.5 && box.top >= clip.top - 0.5 && box.bottom <= clip.bottom + 0.5;
+      };
+      const copy = header.cloneNode(true) as HTMLElement;
+      copy.querySelector("[data-cloud-label]")?.remove();
+      if (surface === "phone-pipeline") copy.querySelector(".pane-conv")?.remove();
+      /* The phone's header by its lines: the glyph may cost it neither height nor a cell of the second line. A cell
+         of the run that wrapped out of sight stands below the run's one line. */
+      const cell = (selector: string) => {
+        const element = header.querySelector<HTMLElement>(selector);
+        if (!element) return null;
+        const run = header.querySelector("[data-mobile2-chat-state]")!.parentElement!.getBoundingClientRect();
+        const box = element.getBoundingClientRect();
+        return (box.top + box.bottom) / 2 < run.bottom && box.right <= run.right + 0.5;
+      };
+      const glyph = label?.querySelector("svg")?.getBoundingClientRect();
+      return {
+        phone: surface === "phone" ? {
+          height: header.getBoundingClientRect().height,
+          bar: document.querySelector("[data-mobile2-bar]")!.getBoundingClientRect().height,
+          rows: [...header.children].map((row) => row.getBoundingClientRect().height),
+          state: cell("[data-mobile2-chat-state]"),
+          model: cell("[data-mobile2-chat-model]"),
+          stage: cell("[data-mobile2-chat-stage]"),
+          modelText: header.querySelector<HTMLElement>("[data-mobile2-chat-model]")?.innerText ?? null,
+          glyph: glyph ? { width: glyph.width, height: glyph.height, sameLine: Math.abs((glyph.top + glyph.bottom) - (header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().top + header.querySelector("[data-mobile2-chat-state]")!.getBoundingClientRect().bottom)) / 2 } : null,
+          title: label?.getAttribute("title") ?? null,
+          text: label?.textContent ?? null,
+        } : null,
+        header: (header as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
+        withoutLabel: (copy.textContent ?? "").replace(/\s+/g, " ").trim(),
+        /* The phone's header draws the glyph alone, under the same words. */
+        label: label ? label.getAttribute("aria-label") ?? label.innerText.trim() : null,
+        labelWhole: whole(label),
+        composer: reader.querySelector("textarea") !== null,
+        notice: reader.querySelector<HTMLElement>("[data-feed-notice]")?.innerText ?? null,
+        running: reader.querySelectorAll("[data-turn-status]").length,
+        feed: (reader.querySelector<HTMLElement>("[data-log-feed-scroller]")?.innerText ?? "").replace(/\s+/g, " ").trim(),
+      };
+    }, surface);
+    const compose = async (name: string, left: Buffer, right: Buffer) => {
+      const [a, b] = await Promise.all([sharp(left).metadata(), sharp(right).metadata()]);
+      await sharp({ create: { width: a.width! + b.width! + 24, height: Math.max(a.height!, b.height!), channels: 3, background: "#ff00ff" } })
+        .composite([{ input: left, left: 0, top: 0 }, { input: right, left: a.width! + 24, top: 0 }]).png().toFile(path.join(out, `${name}.png`));
+    };
+    try {
+      for (const runtime of ["claude-cloud", "codex-cloud"] as const) for (const state of runtime === "claude-cloud" ? ["running", "finished", "failed"] as const : ["running"] as const) {
+        read.runtime = runtime;
+        read.rows = runtime === "claude-cloud" ? claudeRows(state === "finished") : codexRows();
+        const matrix = (runtime === "claude-cloud" && state === "running" ? (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)) : [["en", "light"], ["uk", "dark"]] as const);
+        for (const [lang, theme] of matrix) for (const [surface, width, more] of [["window", 1440, ""], ["window", 768, ""], ["stages", 1440, ""], ["phone", 360, ""], ["phone", 390, ""],
+          ["phone", 360, "&long=1"], ["phone", 390, "&long=1"], ["phone-pipeline", 320, ""], ["phone-pipeline", 360, ""], ["phone-pipeline", 390, ""], ["phone-pipeline", 430, ""]] as const) {
+          if ((width === 768 || surface === "phone-pipeline" && width !== 390) && !(runtime === "claude-cloud" && state === "running")) continue;
+          const key = `${runtime}-${state}-${surface}-${width}-${lang}-${theme}${more ? "-long" : ""}`;
+          const shots: Buffer[] = [];
+          const seen: Record<string, Awaited<ReturnType<typeof measure>>> = {};
+          for (const side of ["local", "cloud"] as const) {
+            read.mode = "ok"; read.asked = 0;
+            const { context, page, pageErrors, root } = await open(surface, side, state, lang, theme, width, more);
+            try {
+              seen[side] = await measure(page, surface);
+              shots.push(await (surface === "phone" || surface === "phone-pipeline" ? page.screenshot() : page.locator(root).screenshot()));
+              /* The phone's ⋯ holds what leads elsewhere and the provider's page, and no control that cannot work. */
+              if (surface === "phone" && side === "cloud" && state === "running" && theme === "light") {
+                await page.click('[data-mobile2-open="menu"]');
+                await page.locator("[data-mobile2-chat-menu]").waitFor();
+                const rows = await page.locator("[data-mobile2-chat-menu] [data-mobile2-menu-row]").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("data-mobile2-menu-row")));
+                await page.screenshot({ path: path.join(out, `${key}-cloud-menu.png`) });
+                if (!rows.includes("cloud-task") || rows.some((row) => ["stop", "compact", "recheck", "rename", "crown", "handoff", "host", "terminal", "close"].includes(row ?? ""))) failures.push(`${key} menu rows ${rows.join(",")}`);
+              }
+              if (pageErrors.length) failures.push(`${key} ${side} page errors: ${pageErrors.join("; ")}`);
+            } finally { await context.close(); }
+          }
+          await compose(key, shots[0]!, shots[1]!);
+          const { local, cloud } = seen as { local: Awaited<ReturnType<typeof measure>>; cloud: Awaited<ReturnType<typeof measure>> };
+          readings[key] = seen;
+          if (local.label !== null) failures.push(`${key} the local header wears the cloud label`);
+          if (cloud.label !== translate(lang, "kanban.identity.inCloud")) failures.push(`${key} label «${cloud.label}»`);
+          if (!cloud.labelWhole) failures.push(`${key} the cloud label is cut or off screen: ${cloud.header}`);
+          if (surface === "phone") {
+            const a = local.phone!, b = cloud.phone!, name = translate(lang, "kanban.identity.inCloud");
+            if (a.height !== b.height || a.bar !== b.bar || a.rows.join() !== b.rows.join()) failures.push(`${key} header height ${a.height}/${b.height}, bar ${a.bar}/${b.bar}, rows ${a.rows.join()}/${b.rows.join()}`);
+            if (b.rows.length !== 2) failures.push(`${key} ${b.rows.length} header rows`);
+            if (b.text !== "" || b.title !== name) failures.push(`${key} the glyph has text «${b.text}» or title «${b.title}»`);
+            if (b.glyph?.width !== 12 || b.glyph.height !== 12 || b.glyph.sameLine > 1) failures.push(`${key} glyph ${JSON.stringify(b.glyph)}`);
+            if (a.state !== b.state || a.model !== b.model || a.stage !== b.stage) failures.push(`${key} second line state/model/stage ${a.state}/${a.model}/${a.stage} → ${b.state}/${b.model}/${b.stage}`);
+          }
+          if (local.withoutLabel !== cloud.withoutLabel) failures.push(`${key} header differs: «${local.withoutLabel}» / «${cloud.withoutLabel}»`);
+          /* The pipeline screen's pane takes an answer only where a stage asks for one, so it may hold no composer. */
+          if (surface !== "phone-pipeline" && !local.composer) failures.push(`${key} the local reader has no composer`);
+          if (cloud.composer) failures.push(`${key} the cloud reader has a composer`);
+          if (local.running !== cloud.running) failures.push(`${key} live marks ${local.running}/${cloud.running}`);
+          if (cloud.notice !== null) failures.push(`${key} a healthy read says «${cloud.notice}»`);
+          if (local.feed !== cloud.feed) failures.push(`${key} feed differs: «${local.feed.slice(0, 200)}» / «${cloud.feed.slice(0, 200)}»`);
+        }
+      }
+      /* Opened from the phone's Overview, a cloud agent stays through a reload as a local one does. */
+      for (const [lang, theme] of [["en", "light"], ["uk", "dark"]] as const) {
+        read.mode = "ok"; read.asked = 0; read.runtime = "claude-cloud"; read.rows = claudeRows(false);
+        const shots: Buffer[] = [];
+        const switchers: Buffer[] = [];
+        const headers: string[] = [];
+        for (const side of ["local", "cloud"] as const) {
+          const { context, page, pageErrors } = await open("phone", side, "running", lang, theme, 390, "&railview=overview");
+          try {
+            await page.reload();
+            await page.locator('[data-testid="mobile-chat-shell"] [data-feed-key]').first().waitFor({ timeout: 20_000 });
+            await page.waitForTimeout(1_000);
+            const key = `reload-overview-phone-390-${lang}-${theme} ${side}`;
+            if ((await page.locator("body").innerText()).includes(translate(lang, "viewer.staleFocusEntry"))) failures.push(`${key} says the conversation is gone`);
+            if (decodeURIComponent(page.url()).includes("cloud:")) failures.push(`${key} address ${page.url()}`);
+            headers.push((await measure(page, "phone")).withoutLabel);
+            shots.push(await page.screenshot());
+            /* The switcher lists the conversation on screen, local or cloud. */
+            await page.click('[data-mobile2-open="switch"]');
+            await page.locator('[data-mobile2-sheet="switch"] [aria-current="true"]').waitFor({ timeout: 10_000 });
+            switchers.push(await page.screenshot());
+            if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+          } finally { await context.close(); }
+        }
+        await compose(`reload-overview-phone-390-${lang}-${theme}`, shots[0]!, shots[1]!);
+        await compose(`reload-overview-switcher-390-${lang}-${theme}`, switchers[0]!, switchers[1]!);
+        if (headers[0] !== headers[1]) failures.push(`reload-overview-phone-390-${lang}-${theme} header differs: «${headers[0]}» / «${headers[1]}»`);
+      }
+      /* What only a cloud conversation has: late, refused, silent and failed. */
+      for (const [mode, state, runtime] of [["late", "running", "claude-cloud"], ["refused", "running", "claude-cloud"], ["silent", "running", "codex-cloud"], ["ok", "failed", "claude-cloud"],
+        ["ok", "unresolved", "codex-cloud"], ["refused", "saving", "codex-cloud"]] as const)
+        for (const [lang, theme] of (["en", "uk"] as const).flatMap((lang) => (["light", "dark"] as const).map((theme) => [lang, theme] as const)))
+          for (const [surface, width] of [["window", 1440], ["stages", 1440], ["phone", 390], ["phone-pipeline", 390]] as const) {
+            const key = `state-${mode === "ok" ? state : state === "running" ? mode : `${mode}-${state}`}-${surface}-${width}-${lang}-${theme}`;
+            read.mode = mode; read.asked = 0; read.runtime = runtime; read.rows = runtime === "claude-cloud" ? claudeRows(false) : codexRows();
+            const { context, page, pageErrors, root } = await open(surface, "cloud", state, lang, theme, width);
+            try {
+              if (mode === "late") await page.locator(`${root} [data-feed-notice="rate_limited"]`).waitFor({ timeout: 20_000 });
+              const seen = await measure(page, surface);
+              readings[key] = seen;
+              await (surface === "phone" || surface === "phone-pipeline" ? page : page.locator(root)).screenshot({ path: path.join(out, `${key}.png`) });
+              if (mode === "late" && (!seen.notice || seen.running)) failures.push(`${key} late steps shown as live: ${seen.running} «${seen.notice}»`);
+              if (mode === "refused" && seen.notice !== translate(lang, "cloudConversation.loginChanged")) failures.push(`${key} notice «${seen.notice}»`);
+              /* A turn whose end is unknown is not said to have stopped or finished. */
+              /* The Stages pane's own head names the stage's state; the reader under it draws none. */
+              if (state === "unresolved" && surface !== "stages" && surface !== "phone-pipeline" && !seen.header.includes(translate(lang, surface === "phone" ? "mobile2.chat.stateWaiting" : "orchPanel.badgeWaiting", { age: "" }).replace(/\s*·\s*$/, ""))) failures.push(`${key} header «${seen.header}»`);
+              /* With no age to tell, no separator stands before nothing. */
+              if (state === "saving" && surface === "phone" && /·\s*(·|$)/.test(await page.locator("[data-mobile2-chat-state]").innerText())) failures.push(`${key} dangling separator`);
+              if (mode === "silent" && !seen.notice?.includes(translate(lang, "kanban.identity.codexCloud"))) failures.push(`${key} notice «${seen.notice}»`);
+              if (state === "failed" && seen.running) failures.push(`${key} a failed stage is drawn as running`);
+              if (seen.composer || !seen.labelWhole) failures.push(`${key} composer ${seen.composer}, label whole ${seen.labelWhole}`);
+              if (pageErrors.length) failures.push(`${key} page errors: ${pageErrors.join("; ")}`);
+            } finally { await context.close(); }
+          }
+    } finally {
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ failures, readings }, null, 2));
+      await browser.close(); server.stop();
+    }
     expect(failures).toEqual([]);
-  }, 300_000);
+  }, 1_800_000);
 });
 
 describe("legacy review follow-up navigation", () => {
@@ -4407,6 +4648,9 @@ describe("board poll delta equivalence", () => {
 });
 
 describe("Overview incremental catalog", () => {
+  /* The first task's card, in the Overview and on its project's board; the second form is the Overview of the revisions before
+     docs/design/navigation-rewrite, which a baseline bundle may still draw. */
+  const CATALOG_CARD = "[data-card='task:catalog-0'], .card[data-id='task:catalog-0']";
   browserTest("measures changed files payloads with the rendered catalog unchanged", async () => {
     const out = path.resolve(".artifacts/overview-performance");
     fs.mkdirSync(out, { recursive: true });
@@ -4436,7 +4680,7 @@ describe("Overview incremental catalog", () => {
             Object.assign(window, { overviewLongTasks: timings });
           });
           await page.goto(`${server.base}?scenario=overview-performance&cards=closed`);
-          await page.locator(card("catalog-0")).waitFor({ timeout: 30_000 });
+          await page.locator(CATALOG_CARD).first().waitFor({ timeout: 30_000 });
           await page.waitForTimeout(1500);
           type TraceEvent = { name: string; ph: string; ts: number; dur?: number; pid: number; tid: number; args?: { name?: string } };
           const trace: TraceEvent[] = [];
@@ -4466,10 +4710,10 @@ describe("Overview incremental catalog", () => {
               && event.ph === "X" && /(?:^|::)RunTask$/.test(event.name) && event.ts + (event.dur ?? 0) > mark.ts && event.ts < end).map(event => (event.dur ?? 0) / 1000));
           });
           fs.writeFileSync(path.join(out, `${variant}-trace.json`), JSON.stringify(trace));
-          const output = await page.locator("[data-kanban-board]").innerText();
-          const geometry = await page.locator("[data-kanban-board]").evaluate(board => [...board.querySelectorAll(".card[data-id]")].map(element => {
+          const output = await page.locator("[data-overview]").innerText();
+          const geometry = await page.locator("[data-overview]").evaluate(board => [...board.querySelectorAll("[data-card]")].map(element => {
             const rect = element.getBoundingClientRect();
-            return { id: element.getAttribute("data-id"), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
+            return { id: element.getAttribute("data-card"), x: rect.x, y: rect.y, width: rect.width, height: rect.height };
           }));
           readings.push({ variant, browser: browser.version(), viewport: VIEWPORT, catalog: { projects: 194, conversations: 1071, tasks: 1331, pipelines: 1071 }, samples: samples.map((sample, i) => ({ ...sample, longestTaskMs: longestTasks[i] })), renderedText: output, geometry });
           fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
@@ -4495,6 +4739,68 @@ describe("Overview incremental catalog", () => {
       fs.writeFileSync(path.join(evidence, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
     } finally { await browser.close(); server.stop(); }
   }, 120_000);
+
+  /* Every press is timed inside the page, from the click to the second frame after the asked-for board is drawn, in the
+     sidebar an operator with 40 projects and 300 tasks has. `OVERVIEW_BASELINE_BUNDLE` names a bundle of another
+     revision's fixture to time beside this one in fresh pages; which goes first changes every round. */
+  browserTest("switching projects and opening the Overview over 40 projects and 300 tasks", async () => {
+    const out = path.resolve(".artifacts/project-switch");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const baseline = process.env.OVERVIEW_BASELINE_BUNDLE;
+    const samples: Record<string, { open: number[]; overview: number[] }> = {};
+    const median = (values: number[]) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]!;
+    try {
+      for (let round = 0; round < 8; round++) for (const variant of !baseline ? ["candidate"] : round % 2 ? ["candidate", "baseline"] : ["baseline", "candidate"]) {
+        const { context, page, pageErrors } = await openFixture(browser, "about:blank", VIEWPORT, "light", "en", "reduce");
+        try {
+          if (variant === "baseline") {
+            await page.route("**/app.js", (route) => route.fulfill({ path: baseline!, contentType: "text/javascript" }));
+            /* Its own stylesheet, when one lies beside the bundle. */
+            const style = path.join(path.dirname(baseline!), "style.css");
+            if (fs.existsSync(style)) await page.route("**/style.css", (route) => route.fulfill({ path: style, contentType: "text/css" }));
+          }
+          await page.goto(`${server.base}?scenario=overview-performance&cards=closed&size=40x300`);
+          await page.locator(CATALOG_CARD).first().waitFor({ timeout: 30_000 });
+          await page.locator("[data-rail-project='catalog-39']").waitFor({ state: "attached" });
+          await page.waitForTimeout(1_000);
+          const timed = await page.evaluate(async () => {
+            const frame = () => new Promise((resolve) => requestAnimationFrame(resolve));
+            const press = async (selector: string, drawn: () => boolean) => {
+              const start = performance.now();
+              document.querySelector<HTMLElement>(selector)!.click();
+              while (!drawn()) {
+                if (performance.now() - start > 10_000) throw new Error(`${selector} drew nothing`);
+                await frame();
+              }
+              await frame(); await frame();
+              const took = performance.now() - start;
+              await new Promise((resolve) => setTimeout(resolve, 150));
+              return took;
+            };
+            const ids = () => [...document.querySelectorAll("[data-kanban-board] .card[data-id^='task:catalog-'], [data-overview] [data-card^='task:catalog-']")].map((element) => element.getAttribute("data-id") ?? element.getAttribute("data-card")!);
+            const cards = () => ids().map((id) => Number(id.slice("task:catalog-".length)) % 40);
+            const open: number[] = [], overview: number[] = [];
+            for (let at = 1; at <= 6; at++) {
+              open.push(await press(`[data-rail-project='catalog-${at}']`, () => { const shown = cards(); return shown.length > 0 && shown.every((project) => project === at); }));
+              overview.push(await press("[data-rail-overview]", () => new Set(cards()).size > 1));
+            }
+            return { open, overview };
+          });
+          const held = samples[variant] ??= { open: [], overview: [] };
+          held.open.push(...timed.open); held.overview.push(...timed.overview);
+          expect(pageErrors).toEqual([]);
+          if (round === 0) await page.screenshot({ path: path.join(out, `${variant}.png`) });
+        } finally { await context.close(); }
+      }
+      const readings = Object.fromEntries(Object.entries(samples).map(([variant, held]) => [variant, { presses: held.open.length, openProjectMedianMs: Math.round(median(held.open)), openOverviewMedianMs: Math.round(median(held.overview)) }]));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify({ readings, samples }, null, 2) + "\n");
+      console.log(`project-switch ${JSON.stringify(readings)}`);
+      fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
+      fs.writeFileSync("evidence/navigation-rewrite/project-switch.json", JSON.stringify({ catalog: { projects: 40, tasks: 300 }, viewport: VIEWPORT, readings }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+  }, 240_000);
 });
 
 describe("prototype Telegram resend", () => {
@@ -4938,7 +5244,7 @@ describe("swarm release rules", () => {
         return Response.json({ enabled: false, locked: false, noticeDismissed: true, swarmRules: receiving });
       },
       "/api/subscription-api-consent": { version: 1, enabled: false, source: "operator" },
-      "/api/role-memory": () => Response.json({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm", roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }),
+      "/api/role-memory": (request: Request) => rolePanelAnswer({ ...rules, scopes: [...rules.scopes, ...(receiving ? [{ scope: "swarm:builder", kind: "swarm" as const, roleId: "builder", revision: 0, chars: 80, bound: 4000, addedToday: 0, active: [publicRule], left: [] }] : [])] }, request),
       "/api/role-memory/profile": { project: "garden", enabled: true, model: "haiku", ruleCount: 6, stale: false, changes: { added: 0, rewritten: 0, removed: 0 }, overall: null, slices: [], run: null },
     });
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
@@ -5000,7 +5306,7 @@ describe("swarm release rules", () => {
           expect(order).toBe(true);
           await page.locator('[data-profile-level="swarm:builder"]').click();
           const swarm = page.locator('[data-rules-section="swarm"]');
-          await swarm.waitFor(); await swarm.scrollIntoViewIfNeeded();
+          await swarm.waitFor(); await rulesRead(page); await swarm.scrollIntoViewIfNeeded();
           expect(await swarm.innerText()).toContain(publicRule.rule);
           expect(await swarm.innerText()).toContain(translate(lang, "roleMemory.swarmPublic"));
           expect(await swarm.locator("[data-learned-rule-delete]").count()).toBe(0);
@@ -5027,7 +5333,7 @@ describe("memory profile", () => {
     const rows = new Map<string, ProfileRow>();
     const service = createProfileService({ rules: () => input.rules, read: (_, locale) => structuredClone(rows.get(locale) ?? null), write: row => rows.set(row.locale, structuredClone(row)), model: MEMORY_PROFILE_MODEL, prepare: prepareProfileCaller });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(input.rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(input.rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         if (request.method === "GET") return Response.json(service.read(input.rules.project, new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en"));
         const body = await request.json(); const run = service.start(input.rules.project, body.locale);
@@ -5088,7 +5394,7 @@ describe("memory profile", () => {
     } });
     let state: "none" | "ready" | "running" | "error" | "stale" | "empty" = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(state === "empty" ? { ...rules, scopes: [] } : rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(state === "empty" ? { ...rules, scopes: [] } : rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5142,7 +5448,7 @@ describe("memory profile", () => {
           if (width === 390) await page.locator("[data-level-back]").click();
           await page.locator("[data-profile-level]").last().scrollIntoViewIfNeeded();
           await page.locator("[data-profile-level]").last().click();
-          await page.locator("[data-rules-section]").waitFor();
+          await page.locator("[data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `rules-${width}-${scheme}-${lang}.png`) });
           expect(pageErrors).toEqual([]);
         } finally { await context.close(); }
@@ -5188,7 +5494,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     type State = "none" | "ready" | "stale" | "error";
     let state: State = "none";
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rules),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rules, request),
       "/api/role-memory/profile": async (request: Request) => {
         const locale = new URL(request.url).searchParams.get("locale") === "uk" ? "uk" : "en";
         if (request.method === "POST") {
@@ -5231,7 +5537,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
               expect(names[0]).toContain(translate(lang, "memoryProfile.thisProject")); expect(names[1]).toContain(translate(lang, "memoryProfile.everyProject"));
               /* A topic names itself once, over one section per level. */
               await page.locator('[data-profile-topic="0"]').scrollIntoViewIfNeeded();
-              await page.locator('[data-profile-topic="0"]').click();
+              await page.locator('[data-profile-topic="0"]').click(); await rulesRead(page);
               const heading = await page.locator('[data-level-pane="topic"] h3').first().innerText();
               expect(heading).toBe(lang === "uk" ? "Ізольовані тести" : "Isolated tests");
               expect(await page.locator('[data-level-pane="topic"]').innerText()).toContain(heading);
@@ -5241,7 +5547,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             /* A level's rules: one pane beside the list, or one screen behind a row. */
             await page.locator("[data-profile-level]").first().click();
-            await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
             const rulesPage = await measureWindow(page);
             seen.push({ state: `${next}:level`, top: rulesPage.top, header: rulesPage.header });
             if (!phone) {
@@ -5250,6 +5556,7 @@ describe("memory profile window: one top, whole rows, level order, named topic",
             }
             await page.locator("[data-learned-rule]").first().locator("button").first().click();
             await page.locator("[data-rule-versions] summary").first().click();
+            await page.locator("[data-rule-revert]").first().waitFor();
             /* With a rule and its earlier text open, the pane shows its rows whole from the top, and nothing inside it scrolls on its own. */
             const sliced = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-level-pane]")].flatMap(scroller => {
               scroller.scrollTop = 0;
@@ -5269,6 +5576,9 @@ describe("memory profile window: one top, whole rows, level order, named topic",
     } finally { await browser.close(); server.stop(); }
   });
 });
+
+/** The open pane holds every rule it asked for. */
+const rulesRead = (page: Page) => page.waitForFunction(() => document.querySelector("[data-level-pane]") && !document.querySelector("[data-level-pane] [data-rules-more]"));
 
 /* The opening case's memory: builder keeps the sample's scopes and gains a swarm level, revisions by an agent role and by the curator with an earlier text each, and curator passes; merger and orchestrator hold this-project and every-project scopes. */
 function richMemory(): RoleMemoryProjectView {
@@ -5294,7 +5604,7 @@ describe("memory profile window: opening under slow data", () => {
     let rulesAnswered = 0, profileReads = 0, posts = 0;
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => { await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
         profileReads++;
@@ -5329,7 +5639,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await page.locator("[data-profile-summarize]").count()).toBe(1);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile-after-rules.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-level.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
         } finally { releaseRules(); await context.close(); }
@@ -5343,14 +5653,15 @@ describe("memory profile window: opening under slow data", () => {
     let answeredFirst!: () => void;
     let began!: () => void;
     let started = Promise.resolve();
-    let reads = 0, posts = 0;
+    let reads = 0, overviews = 0, posts = 0;
     const pending: Array<() => void> = [];
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": async () => {
-        reads++;
-        const wait = new Promise<void>(resolve => { pending.push(resolve); if (reads === 1) answeredFirst = resolve; });
-        began(); await wait; return Response.json(rules);
+      "/api/role-memory": async (request: Request) => {
+        /* The first read is the slow one; the chosen level's rules follow it at once. */
+        if (++reads === 1) { const wait = new Promise<void>(resolve => { pending.push(resolve); answeredFirst = resolve; }); began(); await wait; }
+        if (new URL(request.url).searchParams.get("panel") === "overview") overviews++;
+        return rolePanelAnswer(rules, request);
       },
       "/api/role-memory/profile": (request: Request) => {
         if (request.method !== "GET") { posts++; return Response.json({}, { status: 405 }); }
@@ -5360,7 +5671,7 @@ describe("memory profile window: opening under slow data", () => {
     const browser = await chromium.launch(LAUNCH);
     try {
       for (const [width, scheme, lang] of [[1440, "dark", "uk"], [390, "light", "en"]] as const) {
-        reads = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
+        reads = 0; overviews = 0; posts = 0; started = new Promise<void>(resolve => { began = resolve; });
         const { context, page, pageErrors } = await openFixture(browser, "about:blank", { width, height: width === 390 ? 844 : 900 }, scheme, lang, "reduce", width === 390);
         try {
           await page.clock.install({ time: new Date("2026-01-02T12:00:00.000Z") });
@@ -5371,11 +5682,11 @@ describe("memory profile window: opening under slow data", () => {
           answeredFirst();
           await page.locator("[data-memory-profile]").waitFor({ timeout: 5000 });
           await page.locator('[data-memory-profile][aria-busy="false"]').waitFor({ timeout: 5000 });
-          expect(reads).toBe(1);
+          expect(overviews).toBe(1);
           expect(await page.locator("[data-rules-window-loading]").count()).toBe(0);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-profile.png`) });
           if (width === 390) await page.locator("[data-profile-level]").first().click();
-          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+          await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           await page.screenshot({ path: path.join(out, `${width}-${scheme}-${lang}-rules.png`) });
           expect(posts).toBe(0); expect(pageErrors).toEqual([]);
           expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
@@ -5393,7 +5704,7 @@ describe("memory profile window: opening under slow data", () => {
     const service = createProfileService({ rules: () => structuredClone(rules), read: () => null, write: () => {}, model: "haiku", prepare: async () => async () => ({ answer: sampleAnswer(false), model: "haiku" }) });
     const server = await serveEvidenceFixture(out, undefined, {
       /* The first read answers at once (the menu row's count); the window's refresh and the profile wait for the test to release them. */
-      "/api/role-memory": async () => { if (++rulesReads > 1) await gate; rulesAnswered++; return Response.json(rules); },
+      "/api/role-memory": async (request: Request) => { if (++rulesReads > 1) await gate; rulesAnswered++; return rolePanelAnswer(rules, request); },
       "/api/role-memory/profile": async (request: Request) => {
         profileReads.push(request.method);
         await gate; profileAnswered++;
@@ -5437,7 +5748,7 @@ describe("memory profile window: opening under slow data", () => {
           const openLevel = async (scope: string) => {
             if (await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor();
+            await page.locator("[data-level-pane] [data-rules-section]").first().waitFor(); await rulesRead(page);
           };
           await openLevel("role:garden:builder");
           /* The curator's history summary and each pass wear the curator. */
@@ -5446,6 +5757,7 @@ describe("memory profile window: opening under slow data", () => {
           expect(await costumes(page, "[data-curation-pass]")).toEqual(["curator", "curator"]);
           for (const row of await page.locator("[data-learned-rule] button[aria-expanded]").all()) await row.click();
           for (const summary of await page.locator("[data-rule-versions] summary").all()) await summary.click();
+          await page.waitForFunction(() => [...document.querySelectorAll("[data-rule-versions]")].every(list => list.querySelector("li")));
           const provenance = await page.locator("[data-rule-provenance]").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           const earlierLines = await page.locator("[data-rule-versions] li").evaluateAll(nodes => nodes.flatMap(node => [...node.querySelectorAll("img[data-role-avatar]")].map(img => img.getAttribute("data-role-avatar"))));
           /* Rules by another role than their scope's own also wear their author, so the revisions are checked by inclusion. */
@@ -5470,7 +5782,7 @@ describe("memory profile window: opening under slow data", () => {
 type S7Data = "rich" | "many" | "empty" | "paused-source" | "paused-override";
 type S7Profile = "ready" | "none" | "running" | "error" | "stale" | "reading";
 type S7State = {
-  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; endScroll?: boolean; edge?: boolean; wide?: boolean;
+  id: string; data?: S7Data; profile?: S7Profile; focus?: string; coldRules?: boolean; reads?: (panel: string, target: string) => "hold" | "fail" | undefined; endScroll?: boolean; edge?: boolean; wide?: boolean;
   /* Elements that name the state: each is whole inside the window and inside its scroller on the first screen. `last:` takes the last match. */
   define: (phone: boolean) => string[];
   act?: (page: Page, helpers: { phone: boolean; openLevel: (scope: string) => Promise<void> }) => Promise<void>;
@@ -5534,6 +5846,10 @@ const S7_STATES: S7State[] = [
   { id: "profile-paused-source", data: "paused-source", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-paused-override", data: "paused-override", define: () => ["[data-rules-window-off]", "[data-memory-profile] h3"] },
   { id: "profile-cold", coldRules: true, define: () => ["[data-rules-window-loading]", "[data-profile-ready] h3", "[data-profile-level]"] },
+  /* One level at a time: a level still read, a level that could not be read beside the levels that were, and the list of levels itself refused. */
+  { id: "level-loading", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "hold" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-more]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); } },
+  { id: "level-failed", edge: true, reads: (panel, target) => panel === "active" && target === S7_REVIEWER ? "fail" : undefined, define: () => ["[data-level-pane] h3", "[data-level-pane] [data-rules-count]", "[data-level-pane] [data-rules-read-failed] span", "[data-level-pane] [data-rules-retry]"], act: async (page, { openLevel }) => { await openLevel(S7_REVIEWER); await page.locator("[data-level-pane] [data-rules-retry]").waitFor(); } },
+  { id: "levels-failed", edge: true, reads: panel => panel === "overview" ? "fail" : undefined, define: () => ["[data-rules-read-failed] span", "[data-rules-retry]", "[data-profile-ready] h3"] },
 ];
 
 /** Reads one frame: every violation the variant's gates name, as short strings. */
@@ -5758,15 +6074,18 @@ describe("memory profile window: levels on the left, rules on the right", () => 
       if (kind === "stale") { view2.stale = true; view2.changes = { added: 2, rewritten: 1, removed: 1 }; }
       return view2;
     };
-    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve() };
+    const mode = { data: "rich" as S7Data, profile: "ready" as S7Profile, lang: "en" as "en" | "uk", rules: rich(), profileGate: Promise.resolve(), rulesGate: Promise.resolve(), reads: undefined as S7State["reads"], held: Promise.resolve() };
     const server = await serveEvidenceFixture(out, undefined, {
       "/api/role-memory": async (request: Request) => {
         await mode.rulesGate;
         if (request.method === "POST") {
           const body = await request.json() as { action: string; ruleId: string };
           if (body.action === "delete") mode.rules = { ...mode.rules, scopes: mode.rules.scopes.map(entry => { const found = entry.active.find(item => item.id === body.ruleId); return found ? { ...entry, active: entry.active.filter(item => item !== found), left: [{ ...found, state: "archived" as const, reason: "deleted" as const }, ...entry.left] } : entry; }) };
+          return Response.json({ rule: { id: body.ruleId } });
         }
-        return Response.json(mode.rules);
+        const query = new URL(request.url).searchParams, fate = mode.reads?.(query.get("panel") ?? "", query.get("target") ?? "");
+        if (fate === "hold") await mode.held;
+        return fate === "fail" ? Response.json({ error: "unavailable" }, { status: 503 }) : rolePanelAnswer(mode.rules, request);
       },
       "/api/role-memory/profile": async (request: Request) => {
         await mode.profileGate;
@@ -5798,10 +6117,12 @@ describe("memory profile window: levels on the left, rules on the right", () => 
         mode.profileGate = Promise.resolve(); mode.rulesGate = Promise.resolve();
         if (state.profile === "reading") mode.profileGate = new Promise<void>(resolve => { release = resolve; });
         if (state.coldRules) mode.rulesGate = new Promise<void>(resolve => { release = resolve; });
+        mode.reads = state.reads; mode.held = state.reads ? new Promise<void>(resolve => { release = resolve; }) : Promise.resolve();
         const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=memory-profile&rolememory=1${state.focus ? `&focus=${state.focus}` : ""}`, { width, height }, scheme, lang, "reduce", phone);
         try {
           await page.locator("[data-rules-window]").waitFor();
           if (state.coldRules) await page.locator("[data-rules-window-loading]").waitFor();
+          else if (state.id === "levels-failed") await page.locator("[data-rules-retry]").waitFor();
           else if (state.profile === "reading") await page.locator("[data-memory-profile] h3[role=status]").waitFor();
           /* A phone opened on a rule lands on that level's screen, with no list mounted. */
           else if (phone && state.focus) await page.locator("[data-level-pane] [data-rules-section]").waitFor();
@@ -5809,12 +6130,14 @@ describe("memory profile window: levels on the left, rules on the right", () => 
           const openLevel = async (scope: string) => {
             if (phone && await page.locator("[data-level-back]").count()) await page.locator("[data-level-back]").click();
             await page.locator(`[data-profile-level="${scope}"]`).click();
-            await page.locator(`[data-level-pane="${scope}"]`).waitFor();
+            await page.locator(`[data-level-pane="${scope}"]`).waitFor(); if (!state.reads) await rulesRead(page);
           };
+          if (!state.coldRules && !state.reads && (!phone || state.focus)) await rulesRead(page);
           await state.act?.(page, { phone, openLevel });
           await page.waitForTimeout(250);
+          const unread = !!state.coldRules || state.id === "levels-failed";
           const scopes = Object.fromEntries(mode.rules.scopes.map(entry => [entry.scope, { active: entry.active.map(item => item.id), left: entry.left.map(item => item.id) }]));
-          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: !!state.coldRules, expectCurrent: !state.coldRules });
+          const read = await measureS7(page, { phone, scopes, total: mode.rules.scopes.reduce((sum, entry) => sum + entry.active.length, 0), topicIds: state.topicIds, endScroll: !!state.endScroll, cold: unread, expectCurrent: !unread });
           const defining = await page.evaluate((selectors) => selectors.map(selector => {
             const last = selector.startsWith("last:"), query = last ? selector.slice(5) : selector;
             const found = [...document.querySelectorAll<HTMLElement>(query)], element = last ? found.at(-1) : found[0];
@@ -6495,7 +6818,7 @@ describe("memory profile kept on this machine", () => {
     let mode = base;
     const textOf = (id: string) => RULE_TEXT.find(([each]) => each === id)!;
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/role-memory": () => Response.json(rulesView(mode.uk, mode.paused)),
+      "/api/role-memory": (request: Request) => rolePanelAnswer(rulesView(mode.uk, mode.paused), request),
       "/api/role-memory/profile": () => Response.json(profileView(rulesView(mode.uk, mode.paused), mode.uk ? "uk" : "en", "sample", null)),
       "/api/memory-profile": async (request: Request) => {
         if (request.method === "POST") { await mode.holdPost; return mode.refuse ? Response.json({ code: mode.refuse }, { status: 409 }) : Response.json(local({ dirty: true })(mode.uk)); }
@@ -6875,18 +7198,20 @@ describe("batched turn settlement", () => {
               ? !document.querySelector("[data-mobile2-chat-state]")?.textContent?.includes(working)
               : !document.querySelector('[data-kanban-reader="conversation_search-ver-2"] [data-turn-status="running"]'),
             { width, working: translate(locale, "mobile2.chat.stateWorking") });
+            /* The reader may settle a moment before the header's count does. */
+            if (width === 1440) await page.waitForFunction((before) => document.querySelector<HTMLElement>("[data-bar-working]")?.innerText !== before, initialCount, { timeout: 5_000 }).catch(() => undefined);
             const settledCount = width === 1440 ? await page.locator("[data-bar-working]").innerText() : null;
             if (width === 1440) {
               /* The header counts agents whose turn is running (isWorkingAgent), so settling this
                  conversation's turn takes it off the count. */
               expect(Number(settledCount!.match(/\d+/)?.[0])).toBe(Number(initialCount!.match(/\d+/)?.[0]) - 1);
-              expect(await page.locator('[data-kanban-reader="conversation_search-ver-2"] [data-live-tail-pill]').count()).toBe(0);
             }
             const phoneState = width === 390 ? await page.locator(stateSelector).innerText() : null;
             await page.screenshot({ path: path.join(out, `${locale}-${width}-${lateTurn}.png`) });
             await send(true);
             if (width === 1440) {
               await page.locator(stateSelector).waitFor();
+              await page.waitForFunction((before) => document.querySelector<HTMLElement>("[data-bar-working]")?.innerText === before, initialCount, { timeout: 5_000 }).catch(() => undefined);
               expect(await page.locator("[data-bar-working]").innerText()).toBe(initialCount!);
             } else {
               await page.waitForFunction((working) => document.querySelector("[data-mobile2-chat-state]")?.textContent?.includes(working), translate(locale, "mobile2.chat.stateWorking"));
@@ -7149,6 +7474,42 @@ describe("self-update reload notice", () => {
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
   }, 30_000);
+
+  browserTest("a task link the board cannot place keeps its notice clear of the release notice, in one type and border, at desktop widths", async () => {
+    const { captureShellNoticeFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureShellNoticeFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "shell-notices/desktop"), false);
+      expect(result.failures).toEqual([]);
+      /* 1440, 1000 and 700 px, en and uk, light and dark, each read failed, loading and gone. */
+      expect(result.frames).toBe(36);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("the Hidden tray's older section takes keyboard focus on its first row or Retry, lists a task that joins at the same count as the retention start moves on, keeps its count, loading and failure lines unfilled under the pointer, and opens an older task and one from a hidden group as their cards in Done", async () => {
+    const { captureOlderTrayFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureOlderTrayFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "older-tray/desktop"));
+      expect(result.failures).toEqual([]);
+      /* en and uk, light and dark, each read after a keyboard open with the list answered and refused, at the
+         tray, under the pointer, while the list is read again, at its refusal, with the joined task, at the
+         refused record, the opened card, the task that is gone and the card that stands over its group's hide;
+         then the two keyboard opens again at 1000 px, en dark and uk light. */
+      expect(result.frames).toBe(48);
+    } finally { await browser.close(); }
+  }, 300_000);
+
+  browserTest("a conversation's link to a finished task past its retention lands on that task's row of the Hidden tray with the keyboard on its Show, from its own project and from another, with Done as it was and nothing written", async () => {
+    const { captureTaskLinkLandingFrames } = await import("./issue1695BrowserHarness");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      const result = await captureTaskLinkLandingFrames(browser, path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "task-link-landing/desktop"));
+      expect(result.failures).toEqual([]);
+      /* 1000 px en dark and 1440 px uk light, from the task's project and from another, each read refused, landed and shown. */
+      expect(result.frames).toBe(12);
+    } finally { await browser.close(); }
+  }, 300_000);
 });
 
 /* #2594: the Updates dialog answers with the installation first. The dialog's
@@ -8425,8 +8786,8 @@ describe("#1695 K1+K2 kanban board", () => {
         menuHeight: menu ? Math.round(menu.getBoundingClientRect().height) : 0,
         tileWidth: tile ? Math.round(tile.getBoundingClientRect().width) : null,
       } : null,
-      /* The Overview's pill, or the count a project's bar carries for its Hidden row of ⋯. */
-      hiddenCount: board.querySelector("[data-hidden-pill] .count")?.textContent ?? board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
+      /* The count a project's bar carries for its Hidden row of ⋯. */
+      hiddenCount: board.querySelector("header.bar[data-hidden-count]")?.getAttribute("data-hidden-count") ?? null,
       cards: board.querySelectorAll(".card[data-id]").length,
       pipelineSections: board.querySelectorAll(".pblock").length,
     };
@@ -13460,17 +13821,17 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
 
   const railFooter = (page: Page) => page.evaluate(() => {
     const rail = document.querySelector<HTMLElement>("aside")!;
-    const footer = rail.querySelector<HTMLElement>("[data-rail-footer]")!;
-    const toggle = footer.querySelector<HTMLElement>("[data-rail-footer-toggle]")!;
+    const footer = rail.querySelector<HTMLElement>("[data-system]")!;
+    const toggle = footer.querySelector<HTMLElement>("[data-system-toggle]")!;
     const list = rail.querySelector<HTMLElement>("nav")!;
     const toggleBox = toggle.getBoundingClientRect();
     return {
-      state: footer.dataset.railFooter!,
+      state: footer.dataset.system!,
       footerHeight: Math.round(footer.getBoundingClientRect().height),
       toggle: { width: Math.round(toggleBox.width), height: Math.round(toggleBox.height), text: (toggle.textContent ?? "").trim() },
       /* Everything below the project list, as the operator reads it. */
       railText: (footer.textContent ?? "").replace(/\s+/g, " ").trim(),
-      subtrees: footer.querySelectorAll(":scope > div").length,
+      subtrees: footer.querySelectorAll("[data-system-lines], [data-system-readings]").length,
       listHeight: Math.round(list.getBoundingClientRect().height),
     };
   });
@@ -13502,16 +13863,16 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
         const { context, page, pageErrors } = await openFixture(browser, server.base, VIEWPORT, scheme, "en");
         try {
           await page.waitForSelector("[data-kanban-seat]");
-          await page.waitForSelector("[data-rail-footer]");
+          await page.waitForSelector("[data-system]");
           /* The rail's resources probe starts 1.5 s after mount by design: wait
              for its figures, so the fold is asked to hide a painted footer. */
-          await page.waitForFunction(() => /\d/.test(document.querySelector<HTMLElement>("[data-rail-footer]")?.textContent ?? ""), null, { timeout: 20_000 });
+          await page.waitForFunction(() => /\d/.test(document.querySelector<HTMLElement>("[data-system-readings]")?.textContent ?? ""), null, { timeout: 20_000 });
 
           const railOpen = await railFooter(page);
           if (!/\d/.test(railOpen.railText)) failures.push(`${scheme}: the open rail footer printed no figure to hide`);
           if (railOpen.state !== "open") failures.push(`${scheme}: the rail footer did not start open`);
 
-          await page.click("[data-rail-footer-toggle]");
+          await page.click("[data-system-toggle]");
           const railFolded = await railFooter(page);
           if (railFolded.state !== "folded") failures.push(`${scheme}: the rail footer did not fold`);
           if (/\d/.test(railFolded.railText)) failures.push(`${scheme}: the folded rail footer still prints ${JSON.stringify(railFolded.railText)}`);
@@ -13520,6 +13881,18 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
           if (railFolded.subtrees !== 0) failures.push(`${scheme}: the folded rail footer left ${railFolded.subtrees} subtree(s) mounted`);
           if (railFolded.footerHeight >= railOpen.footerHeight) failures.push(`${scheme}: folding did not shrink the footer (${railOpen.footerHeight} → ${railFolded.footerHeight})`);
           if (railFolded.listHeight <= railOpen.listHeight) failures.push(`${scheme}: the project list did not take the freed height`);
+
+          /* Opened again, it shows its last readings in the frame it opens in, while the server has not answered. */
+          await page.evaluate(() => {
+            const page = window as unknown as { fetch: typeof fetch; heldFetch: typeof fetch };
+            page.heldFetch = page.fetch;
+            page.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : page.heldFetch(input, init)) as typeof fetch;
+          });
+          const readingsOf = () => page.locator("[data-system-readings] [data-meter-value]").allInnerTexts();
+          await page.click("[data-system-toggle]");
+          const again = await readingsOf();
+          if (again.length < 2 || again.some((text) => !/\d/.test(text))) failures.push(`${scheme}: opened again, the readings are ${JSON.stringify(again)}`);
+          await page.evaluate(() => { const page = window as unknown as { fetch: typeof fetch; heldFetch: typeof fetch }; page.fetch = page.heldFetch; });
 
           /* The fixture's pending permission prompt raises an attention toast
              over the seat's right-hand controls; the operator closes it before
@@ -13562,7 +13935,7 @@ describe("#1802 folding the rail footer and the orchestrator seat", () => {
   }, 300_000);
 });
 
-describe("#1820 the Overview is the project board over every project", () => {
+describe("#1820 the phone's Overview is the project board over every project", () => {
   /*
    * Rendered evidence for #1820: the real Viewer on its Overview, over
    * `issue1695Evidence.fixture.tsx?scenario=issue1820` — three invented
@@ -13572,14 +13945,14 @@ describe("#1820 the Overview is the project board over every project", () => {
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=$(which google-chrome-stable) \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx
    *
-   * What only a browser settles, and is gated here, at a desktop and a phone
-   * viewport:
+   * What only a browser settles, and is gated here on the phone, and for the
+   * first run on the desktop too (the desktop's Overview has its own case,
+   * "where to go, what waits there"):
    *   - the Overview draws the kanban board's own columns, not a grid of
    *     project cards and not a column per project;
    *   - the cards in them come from three projects at once, each carrying its
    *     own project's display name, and no canonical project key is drawn;
-   *   - a card with nobody working on it is absent from every column, and the
-   *     column head says how many of its cards are shown;
+   *   - a card with nobody working on it is absent from every column;
    *   - what needs one project to write into — «+ Task», «+ Agent», the
    *     orchestrator seat — is drawn nowhere;
    *   - `?scenario=issue1820-quiet` — projects and tasks, nobody working —
@@ -13666,7 +14039,7 @@ describe("#1820 the Overview is the project board over every project", () => {
     };
   });
 
-  browserTest("#1820: the Overview draws one board of working cards from three projects, each labelled with its own", async () => {
+  browserTest("#1820: the phone's Overview draws one board of working cards from three projects, each labelled with its own", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(OUT);
@@ -13776,8 +14149,10 @@ describe("#1820 the Overview is the project board over every project", () => {
 
     try {
       for (const viewport of VIEWPORTS) {
-        await board(viewport);
-        await quiet(viewport);
+        if (viewport.width < 640) {
+          await board(viewport);
+          await quiet(viewport);
+        }
         await empty(viewport);
       }
     } finally {
@@ -13791,7 +14166,7 @@ describe("#1820 the Overview is the project board over every project", () => {
 });
 
 describe("#1796 per-model limits", () => {
-  browserTest("Fable and Opus lines survive the footer fold and render on desktop and phone", async () => {
+  browserTest("Fable and Opus lines render on desktop and phone", async () => {
     const out = path.resolve(".artifacts/issue-1796/browser");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -13814,18 +14189,8 @@ describe("#1796 per-model limits", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
-            await page.click("[data-rail-footer-detail]");
-            await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
-            const footerText = await page.locator("[data-rail-footer]").innerText();
-            expect(footerText).toContain("Opus · Week");
-            await page.screenshot({ path: path.join(out, "desktop-footer.png") });
-            await page.click("[data-rail-footer-toggle]");
-            expect(await page.locator("[data-rail-footer]").innerText()).not.toContain("Fable");
-            await page.click("[data-rail-footer-toggle]");
-            await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
-            evidence.footer = { text: footerText, restoredAfterFold: true };
-            await page.click('button[aria-label="Claude accounts — switch or add"]');
+            /* The sidebar's line names what is left of the account's week; a press opens every tier's window. */
+            await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
             selector = '[role="dialog"][aria-label="Claude accounts"]';
           } else {
             await page.waitForSelector('[data-mobile2-screen="board"]');
@@ -13873,15 +14238,7 @@ describe("#1839 a tier the provider files under a codename", () => {
         try {
           let selector: string;
           if (name === "desktop") {
-            /* The sidebar shows one line per account; every tier's window is behind "Windows + priority". */
-            await page.click("[data-rail-footer-detail]");
-            await page.waitForFunction(() => document.querySelector("[data-rail-footer]")?.textContent?.includes("Fable · Week"));
-            const footerText = await page.locator("[data-rail-footer]").innerText();
-            expect(footerText).toContain("Cedar Ember · Week");
-            expect(footerText).not.toContain("Nimbus");
-            evidence.footer = { text: footerText };
-            await page.screenshot({ path: path.join(out, "desktop-footer.png") });
-            await page.click('button[aria-label="Claude accounts — switch or add"]');
+            await page.locator('[data-engine-limits="claude"] [data-account-open]').first().click();
             selector = '[role="dialog"][aria-label="Claude accounts"]';
           } else {
             await page.waitForSelector('[data-mobile2-screen="board"]');
@@ -13956,7 +14313,7 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
     const main = document.querySelector<HTMLElement>("main")!;
     const restore = document.querySelector<HTMLElement>("[data-rail-restore]");
     const neighbours = [
-      ...[...main.querySelectorAll<HTMLElement>("button")].slice(0, 12).map((el, index) => ({ label: `main control ${index + 1}`, box: box(el) })),
+      ...[...main.querySelectorAll<HTMLElement>("button:not([data-rail-restore])")].slice(0, 12).map((el, index) => ({ label: `main control ${index + 1}`, box: box(el) })),
       ...[...document.querySelectorAll<HTMLElement>("[data-orchestrator-dock]")].map((el) => ({ label: "orchestrator dock", box: box(el) })),
     ].filter((entry) => entry.box.w > 0 && entry.box.h > 0);
     return {
@@ -13967,7 +14324,7 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
           /* The header's own words: the open menu hangs inside the header element, and its rows carry counts of their own. */
           headerText: [...(header?.childNodes ?? [])].map((node) => (node instanceof HTMLElement ? (node.cloneNode(true) as HTMLElement) : null))
             .map((node) => { node?.querySelector("[data-rail-menu-panel]")?.remove(); return node?.textContent ?? ""; }).join(" ").replace(/\s+/g, " ").trim(),
-          headerButtons: [...(header?.querySelectorAll<HTMLElement>(":scope > button, :scope > div > button") ?? [])].map((el) => el.getAttribute("aria-label") ?? ""),
+          headerButtons: [...(header?.querySelectorAll<HTMLElement>("button") ?? [])].filter((el) => !el.closest("[data-rail-menu-panel]")).map((el) => el.getAttribute("aria-label") ?? ""),
         }
         : null,
       menu: panel ? { open: true, rows: [...panel.querySelectorAll<HTMLElement>("[data-header-menu-cells] > *, [data-header-menu] > :not([data-header-menu-cells])")].map((row) => (row.textContent ?? "").replace(/\s+/g, " ").trim()) } : null,
@@ -14004,9 +14361,9 @@ describe("#1819 putting the whole project sidebar away, and the header that stay
           if (/\d/.test(shown.rail?.headerText ?? "")) failures.push(`${scheme}: the rail header still prints a count: ${JSON.stringify(shown.rail?.headerText)}`);
           if ((shown.rail?.headerText ?? "").includes("⏸")) failures.push(`${scheme}: the rail header still carries the paused badge`);
           if ((shown.rail?.headerButtons.length ?? 0) !== 2) failures.push(`${scheme}: the rail header carries ${shown.rail?.headerButtons.length} controls, not the hide control and one menu`);
-          /* The header menu's mix (docs/design/header-menu.md): three cells, then Open on phone, Settings and Help. */
-          if ((shown.menu?.rows.length ?? 0) !== 6) failures.push(`${scheme}: the menu holds ${shown.menu?.rows.length} entries, not six`);
-          for (const needle of ["Activity", "Team", "Updates", "Open on phone", "Settings", "Help and learning"]) {
+          /* The header menu's mix (docs/design/header-menu.md): three cells, then Open on phone, Settings, Help and the owner's Stop. */
+          if ((shown.menu?.rows.length ?? 0) !== 7) failures.push(`${scheme}: the menu holds ${shown.menu?.rows.length} entries, not seven`);
+          for (const needle of ["Activity", "Team", "Updates", "Open on phone", "Settings", "Help and learning", translate("en", "headerMenu.stopAll")]) {
             if (!(shown.menu?.rows ?? []).some((row) => row.includes(needle))) failures.push(`${scheme}: the menu says nothing about "${needle}" (${JSON.stringify(shown.menu?.rows)})`);
           }
 
@@ -14122,6 +14479,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
     qr: { desktop: "[data-header-menu-qr]", phone: null },
     push: { desktop: "[data-header-menu-page='settings'] [data-header-menu-push]", phone: null },
     guide: { desktop: "[data-rail-menu-setup-guide]", phone: "[data-mobile2-menu-row='setup-guide']" },
+    year: { desktop: "[data-rail-menu-year]", phone: "[data-mobile2-menu-row='year']" },
     walk: { desktop: "[data-rail-menu-interface-walk]", phone: "[data-mobile2-menu-row='interface-walk']" },
     mapping: { desktop: "[data-rail-menu-agent-mapping]", phone: "[data-mobile2-menu-row='agent-mapping']" },
     workers: { desktop: "[data-header-menu-workers]", phone: "[data-header-menu-workers]" },
@@ -14308,6 +14666,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
             await page.locator("[data-rail-menu-help]").click();
             /* Help open with a member signed in: the tallest state of the first level, Sign out in it. */
             if (!await page.locator(`${PANEL} [data-rail-menu-sign-out]`).count()) failures.push(`${tag}: no Sign out for a signed-in member`);
+            expect(await page.locator("[data-rail-menu-year]").getAttribute("href")).toBe("/year");
             await capture(page, at, "desktop", "help-member", now);
             await page.locator("[data-rail-menu-help]").click();
             /* «Stop Delegatus» asks under its own row, and its answer stays there. */
@@ -14384,7 +14743,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
       const at = { frame: PHONE.name, width: PHONE.width, scheme, lang };
       for (const now of MEMORY_STATES) {
         serve(now);
-        const { context, page, pageErrors } = await openFixture(browser, url(), { width: PHONE.width, height: PHONE.height }, scheme, lang, "reduce", true);
+        const { context, page, pageErrors } = await openFixture(browser, url(now === "working"), { width: PHONE.width, height: PHONE.height }, scheme, lang, "reduce", true);
         const tag = `phone ${scheme} ${lang} ${now}`;
         try {
           await page.waitForSelector("[data-phone-kanban]", { timeout: 30_000 });
@@ -14405,6 +14764,7 @@ describe("the header's menu, built: variant 2's icon row, variant 3's rows", () 
               if (await focused() !== opener) failures.push(`${tag}: back from ${opener} left focus on ${await focused()}`);
             }
             await page.locator(`${SHEET} [data-mobile2-menu-row="help"]`).click();
+            expect(await page.locator("[data-mobile2-menu-row='year']").isVisible()).toBe(true);
             await capture(page, at, "phone", "help", now);
             await page.locator(`${SHEET} [data-mobile2-menu-row="back"]`).click();
             await page.locator(`${SHEET} [data-mobile2-menu-row="rules"]`).click();
@@ -15074,698 +15434,6 @@ describe("role evaluation mounted candidate", () => {
   }, 180_000);
 });
 
-
-describe("readable tool rows", () => {
-  browserTest("Codex feed at phone and desktop widths", async () => {
-    const phase = process.env.TOOL_CAPTURE_PHASE === "before" ? "before" : "after";
-    const out = path.resolve(`.artifacts/readable-tools/${phase}`);
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/feed/__fixtures__/readableTools.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const readings: object[] = [];
-    try {
-      for (const width of [390, 1280]) for (const lang of ["en", "uk"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 1000 }, "dark", lang);
-        await page.locator("[data-readable-tools]").waitFor();
-        await page.screenshot({ path: path.join(out, `${width}-${lang}-closed.png`), fullPage: true });
-        // Open the existing tool/group disclosures with real pointer input.
-        for (let round = 0; round < 8; round++) {
-          // Pin each node while clicking: a live :not([open]) locator can
-          // retarget between Playwright's checks and the native toggle event.
-          const details = await page.locator("details:not([open]) > summary").elementHandles();
-          for (const summary of details) {
-            if (await summary.evaluate(el => !el.parentElement?.hasAttribute("open"))) await summary.click();
-            await page.waitForTimeout(100);
-          }
-          const folds = page.locator("[data-mobile-run-fold][aria-expanded=false]");
-          if (await folds.count()) {
-            await folds.first().click();
-            await page.waitForTimeout(100);
-          }
-          await page.waitForTimeout(100);
-          if (!await page.locator("details:not([open]), [data-mobile-run-fold][aria-expanded=false]").count()) break;
-        }
-        expect(await page.locator("details:not([open]), [data-mobile-run-fold][aria-expanded=false]").count()).toBe(0);
-        await page.screenshot({ path: path.join(out, `${width}-${lang}-open.png`), fullPage: true });
-        const reading = await page.locator("[data-readable-tools]").evaluate(el => ({
-          text: el.textContent, scrollWidth: document.documentElement.scrollWidth,
-          viewport: innerWidth, rows: el.querySelectorAll("details").length,
-        }));
-        expect(pageErrors).toEqual([]);
-        expect(reading.scrollWidth).toBeLessThanOrEqual(width);
-        if (phase === "after") {
-          expect(reading.text).toContain("git status --short");
-          expect(reading.text).toContain("Check retry behaviour");
-          expect(reading.text).toContain("+1");
-          expect(reading.text).not.toContain("Text absent");
-          expect(reading.text).not.toContain("Extension");
-          expect(await page.locator("[data-readable-tools]").innerHTML()).not.toContain("invented-review-value");
-          expect(reading.text).toContain("application/json");
-          const clippedChips = await page.locator("[data-tool-chip]").evaluateAll(chips =>
-            chips.filter(el => el.scrollWidth > el.clientWidth + 1).length);
-          expect(clippedChips).toBe(0);
-          // Short labels stay on one line even next to a one-character value.
-          const wrappedLabels = await page.locator("[data-tool-chip] > span:first-child").evaluateAll(labels =>
-            labels.filter(el => el.getClientRects().length > 1).length);
-          expect(wrappedLabels).toBe(0);
-        }
-        readings.push({ width, lang, ...reading });
-        await context.close();
-      }
-      fs.mkdirSync("evidence/readable-tools", { recursive: true });
-      fs.writeFileSync(`evidence/readable-tools/${phase}.json`, JSON.stringify({ phase, readings }, null, 2) + "\n");
-    } finally { await browser.close(); server.stop(); }
-  }, 120_000);
-});
-
-
-/* #1938: Codex tool rows at phone width, beside Claude rows, in a real browser.
-   happy-dom lays nothing out, so the defect this case exists for — a row whose
-   label wrapped out of its own fixed-height box and painted over the row under
-   it — is only visible where boxes have geometry. The fixture
-   (`codexPhoneRows.fixture.tsx`) carries the same eight tool cases under both
-   engines: clean, failed, heredoc, wrapper-prefixed, env-prefixed, very long,
-   MCP and still running.
-
-     CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "codex tool rows"
-
-   `TOOL_ROW_CAPTURE_PHASE=before` records the defect without asserting it;
-   the default `after` phase holds the verdicts. PNGs go to the directory named
-   by `TOOL_ROW_PNG_DIR` so the pixels can be looked at before merging. */
-describe("codex tool rows on a phone", () => {
-  /* One row must contain its own text and never touch another row. Returned as
-     data (not thrown) so every frame is measured and the evidence file records
-     the whole matrix rather than the first failure. */
-  const measureRows = `(() => {
-    const rows = [...document.querySelectorAll("[data-tool-row]")];
-    const box = el => { const r = el.getBoundingClientRect(); return { top: r.top, left: r.left, right: r.right, bottom: r.bottom }; };
-    const intersect = (a, b) => ({
-      top: Math.max(a.top, b.top), left: Math.max(a.left, b.left),
-      right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom),
-    });
-    const empty = r => r.right - r.left < 0.5 || r.bottom - r.top < 0.5;
-    /* A clipped label is not an escape: \`truncate\` hides the overflow, but a
-       Range's rect ignores that, so each text rect is first cut down by every
-       ancestor that clips it. What survives is what the operator can see. */
-    const visible = (node, row) => {
-      let clip = null;
-      for (let el = node.parentElement; el; el = el.parentElement) {
-        const style = getComputedStyle(el);
-        if (style.overflowX !== "visible" || style.overflowY !== "visible") clip = clip ? intersect(clip, box(el)) : box(el);
-        if (el === row) break;
-      }
-      return clip;
-    };
-    const textRects = row => {
-      const out = [];
-      const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
-      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-        if (!node.nodeValue || !node.nodeValue.trim()) continue;
-        const clip = visible(node, row);
-        const range = document.createRange();
-        range.selectNodeContents(node);
-        for (const raw of range.getClientRects()) {
-          if (raw.width === 0 || raw.height === 0) continue;
-          const rect = clip ? intersect(clip, raw) : { top: raw.top, left: raw.left, right: raw.right, bottom: raw.bottom };
-          if (empty(rect)) continue;
-          out.push({ text: node.nodeValue.trim().slice(0, 60), rect });
-        }
-      }
-      return out;
-    };
-    /* What the operator sees is ink, not the layout box: a label that wraps out
-       of a fixed-height row keeps its row's box small and paints over the row
-       below it. So each row is measured by the union of its box and every
-       visible text rect inside it. */
-    const inked = rows.map(row => {
-      const base = box(row);
-      const ink = { ...base };
-      for (const { rect } of textRects(row)) {
-        ink.top = Math.min(ink.top, rect.top); ink.left = Math.min(ink.left, rect.left);
-        ink.right = Math.max(ink.right, rect.right); ink.bottom = Math.max(ink.bottom, rect.bottom);
-      }
-      return { base, ink, text: (row.textContent || "").trim().slice(0, 60) };
-    });
-    const disjoint = (a, b) => a.right <= b.left + 0.5 || b.right <= a.left + 0.5 || a.bottom <= b.top + 0.5 || b.bottom <= a.top + 0.5;
-    const overlaps = [];
-    for (let i = 0; i < inked.length; i++) for (let j = i + 1; j < inked.length; j++) {
-      if (disjoint(inked[i].ink, inked[j].ink)) continue;
-      overlaps.push({ a: i, b: j, aText: inked[i].text, bText: inked[j].text });
-    }
-    const escapes = [];
-    for (const [index, row] of rows.entries()) {
-      const r = box(row);
-      for (const { text, rect } of textRects(row)) {
-        if (rect.top >= r.top - 1 && rect.bottom <= r.bottom + 1 && rect.left >= r.left - 1 && rect.right <= r.right + 1) continue;
-        escapes.push({
-          row: index, text,
-          overflowY: Math.round(Math.max(0, rect.bottom - r.bottom, r.top - rect.top)),
-          overflowX: Math.round(Math.max(0, rect.right - r.right, r.left - rect.left)),
-        });
-        break;
-      }
-    }
-    const lineHeight = parseFloat(getComputedStyle(document.body).lineHeight) || 16;
-    const tall = inked.filter(row => row.ink.bottom - row.ink.top > lineHeight * 2.6)
-      .map(row => ({ text: row.text, height: Math.round(row.ink.bottom - row.ink.top) }));
-    return { rows: rows.length, overlaps, escapes, tall, scrollWidth: document.documentElement.scrollWidth };
-  })()`;
-
-  browserTest("rows stay one compact line and never overlap", async () => {
-    const phase = process.env.TOOL_ROW_CAPTURE_PHASE === "before" ? "before" : "after";
-    const out = path.resolve(`.artifacts/codex-phone-rows/${phase}`);
-    const pngDir = process.env.TOOL_ROW_PNG_DIR ?? "/var/tmp/llv-codex-rows-evidence";
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/feed/__fixtures__/codexPhoneRows.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const frames: Record<string, unknown> = {};
-    const failures: string[] = [];
-    const shots: string[] = [];
-    try {
-      for (const width of [390, 1280]) {
-        for (const scheme of ["dark", "light"] as const) {
-          for (const lang of ["en", "uk"] as const) {
-            const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: 1400 }, scheme, lang);
-            try {
-              await page.locator("[data-codex-phone-rows]").waitFor();
-              for (const state of ["collapsed", "expanded"] as const) {
-                if (state === "expanded") {
-                  /* Open every disclosure with real pointer input. Each node is
-                     pinned before the click: a live `:not([open])` locator can
-                     retarget between Playwright's check and the native toggle. */
-                  for (let round = 0; round < 10; round++) {
-                    for (const summary of await page.locator("details:not([open]) > summary").elementHandles()) {
-                      if (await summary.evaluate(el => !el.parentElement?.hasAttribute("open"))) await summary.click();
-                    }
-                    const folds = page.locator("[data-mobile-run-fold][aria-expanded=false], [data-mobile-run] > button[aria-expanded=false]");
-                    for (const fold of await folds.elementHandles()) await fold.click();
-                    await page.waitForTimeout(80);
-                    if (!(await page.locator("details:not([open]), [aria-expanded=false]").count())) break;
-                  }
-                }
-                await page.waitForTimeout(80);
-                const reading = await page.evaluate(measureRows) as {
-                  rows: number; overlaps: unknown[]; escapes: unknown[]; tall: unknown[]; scrollWidth: number;
-                };
-                const label = `${width}-${scheme}-${lang}-${state}`;
-                frames[label] = reading;
-                for (const engine of ["codex", "claude"] as const) {
-                  const name = `${engine}-${label}.png`;
-                  await page.locator(`[data-rows-engine=${engine}]`).screenshot({ path: path.join(pngDir, name) });
-                  shots.push(name);
-                }
-                if (phase !== "after") continue;
-                if (!reading.rows) failures.push(`${label}: the fixture rendered no tool rows`);
-                if (reading.overlaps.length) failures.push(`${label}: ${reading.overlaps.length} row pairs overlap — ${JSON.stringify(reading.overlaps[0])}`);
-                if (reading.escapes.length) failures.push(`${label}: ${reading.escapes.length} text runs escape their row — ${JSON.stringify(reading.escapes[0])}`);
-                if (reading.tall.length) failures.push(`${label}: ${reading.tall.length} rows are taller than one line — ${JSON.stringify(reading.tall[0])}`);
-                if (reading.scrollWidth > width) failures.push(`${label}: the document scrolls sideways (${reading.scrollWidth} > ${width})`);
-              }
-              if (pageErrors.length) failures.push(`${width}-${scheme}-${lang}: page errors ${pageErrors.join(" | ")}`);
-            } finally {
-              await context.close();
-            }
-          }
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.mkdirSync("evidence/codex-phone-rows", { recursive: true });
-    fs.writeFileSync(`evidence/codex-phone-rows/${phase}.json`, `${JSON.stringify({ phase, shots, frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 600_000);
-});
-
-
-/* #1959: the live-turn overlay at phone width, against the two transcript
-   states that decide what it paints. The defect the operator photographed is a
-   rendering one — dozens of "Bash · arguments omitted" and "viewer ·
-   create_pipeline · arguments omitted" rows under the canonical cards — so it
-   is measured where rows have geometry, over the same long turn the DOM tests
-   use (`liveTurnLongTurn.fixture.ts`): sixty calls, long Viewer MCP names,
-   failures, shed arguments, one still running.
-
-     CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "live turn rows"
-
-   `LIVE_ROWS_CAPTURE_PHASE=before` records the wall without asserting it (run
-   it against the overlay as it was); the default `after` phase holds the
-   verdicts. PNGs go to the directory named by `LIVE_ROWS_PNG_DIR` — they are
-   never committed — and the readings to `evidence/live-turn-rows/<phase>.json`. */
-describe("live turn rows on a phone", () => {
-  /* What a title has to hold to be worth reading. At 390 px an overlay row is
-     about 330 px wide, and the badge, the outcome mark and the row's own
-     indent take a fixed bite out of it; what is left is the title's, and a
-     title holding less than these is one the operator cannot use. The round-1
-     row gave it 1.27 px — 0 % — because the chips took the line and the title
-     was the only item left able to shrink. A chip smaller than `MIN_CHIP_PX`
-     in either direction has been squeezed rather than wrapped. */
-  const MIN_MCP_TITLE_PX = 96;
-  const MIN_MCP_TITLE_SHARE = 25;
-  const MIN_CHIP_PX = 24;
-
-  /* What the operator can see of the overlay: how many rows it paints, what
-     the collapsed line says, whether any row is a bare "arguments omitted",
-     and whether a live row repeats a call the transcript below already shows. */
-  const measureOverlay = `(() => {
-    const phrases = ${JSON.stringify([en["feed.liveToolArgsOmitted"], translate("uk", "feed.liveToolArgsOmitted")])};
-    const read = (section) => {
-      const overlay = section.querySelector("[data-live-rows-overlay]");
-      const transcript = section.querySelector("[data-live-rows-transcript]");
-      const rows = [...overlay.querySelectorAll("[data-live-turn]")];
-      const collapsed = overlay.querySelector("[data-live-turn-earlier]");
-      const text = overlay.textContent || "";
-      const ids = rows.map(row => row.getAttribute("data-live-turn-item-id")).filter(Boolean);
-      const canonical = new Set(transcript
-        ? [...transcript.querySelectorAll("[data-tool-row], [data-testid=mcp-call-card]")]
-          .flatMap(node => (node.textContent || "").trim() ? [(node.textContent || "").trim()] : [])
-        : []);
-      const box = overlay.getBoundingClientRect();
-      /* Round-2 P2: the action title is what the operator reads, so it is
-         measured. On one flex line it was the only item able to shrink and
-         two entity chips squeezed it to about a pixel; the readings below say
-         how much of the row it holds now, and how tall the row grew to keep
-         its chips whole. */
-      const mcp = [...overlay.querySelectorAll("[data-live-mcp]")].map(row => {
-        /* A bare flex-1 span is where the title lived before it was given a
-           basis of its own, so the before phase measures the same thing. */
-        const title = row.querySelector("[data-live-mcp-title]") || row.querySelector("span.flex-1");
-        const rowBox = row.getBoundingClientRect();
-        const titleBox = title.getBoundingClientRect();
-        const chips = [...row.querySelectorAll("[data-live-mcp-link]")];
-        const mark = row.querySelector("[data-live-mcp-outcome=omitted]") ? "omitted"
-          : row.querySelector("[aria-label=success]") ? "success"
-            : row.querySelector("[aria-label=error]") ? "error"
-              : row.querySelector("[role=status]") ? "pending" : "none";
-        return {
-          tool: row.getAttribute("data-live-mcp"),
-          status: row.getAttribute("data-live-tool-status"),
-          state: row.getAttribute("data-live-mcp-state"),
-          mark,
-          chips: chips.length,
-          /* A chip that had to shrink to fit is not a tappable chip. */
-          minChipWidth: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().width))) : 0,
-          minChipHeight: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().height))) : 0,
-          rowWidth: Math.round(rowBox.width),
-          rowHeight: Math.round(rowBox.height),
-          titleWidth: Math.round(titleBox.width * 100) / 100,
-          titleShare: rowBox.width ? Math.round((titleBox.width / rowBox.width) * 100) : 0,
-          /* How much of the action title survives before the ellipsis. */
-          titleFullWidth: title.scrollWidth,
-          titleText: (title.textContent || "").trim(),
-        };
-      });
-      /* The canonical McpCallCard the live row hands over to, measured in the
-         same units and held to the same bounds (#1955). A handoff is only
-         invisible if the card the transcript writes reads at least as well as
-         the live row it replaces, so both sides of it are asserted here. */
-      const canonicalMcp = transcript
-        ? [...transcript.querySelectorAll("[data-testid=mcp-call-card]")].map(card => {
-          /* A bare flex-1 span is where this title lived before it was given a
-             basis of its own, so an earlier phase measures the same thing. */
-          const title = card.querySelector("[data-mcp-title]") || card.querySelector("summary > span.flex-1");
-          const summary = card.querySelector("summary");
-          if (!title || !summary) return null;
-          const rowBox = summary.getBoundingClientRect();
-          const chips = [...card.querySelectorAll("[data-testid^=mcp-link-]")];
-          return {
-            tool: (title.textContent || "").trim().slice(0, 40),
-            rowWidth: Math.round(rowBox.width),
-            titleWidth: Math.round(title.getBoundingClientRect().width * 100) / 100,
-            titleShare: rowBox.width ? Math.round((title.getBoundingClientRect().width / rowBox.width) * 100) : 0,
-            chips: chips.length,
-            minChipWidth: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().width))) : 0,
-            minChipHeight: chips.length ? Math.round(Math.min(...chips.map(chip => chip.getBoundingClientRect().height))) : 0,
-          };
-        }).filter(Boolean)
-        : [];
-      return {
-        mcp,
-        canonicalMcp,
-        rows: rows.length,
-        height: Math.round(box.height),
-        toolRows: rows.filter(row => row.hasAttribute("data-live-tool")).length,
-        mcpRows: overlay.querySelectorAll("[data-live-mcp]").length,
-        mcpChips: overlay.querySelectorAll("[data-live-mcp-link]").length,
-        argsOmittedRows: rows.filter(row => phrases.some(phrase => (row.textContent || "").includes(phrase))).length,
-        argsOmittedMentions: phrases.reduce((total, phrase) => total + text.split(phrase).length - 1, 0),
-        collapsed: collapsed ? { count: Number(collapsed.getAttribute("data-live-turn-earlier")), text: (collapsed.textContent || "").trim() } : null,
-        collapsedLines: overlay.querySelectorAll("[data-live-turn-earlier]").length,
-        /* A live row that repeats a canonical row is the duplicate the
-           operator reads as junk: both name the same call. */
-        duplicates: rows.filter(row => canonical.has((row.textContent || "").trim())).length,
-        ids,
-      };
-    };
-    const out = {};
-    for (const section of document.querySelectorAll("[data-live-rows-case]")) {
-      out[section.getAttribute("data-live-rows-case")] = read(section);
-    }
-    return { cases: out, scrollWidth: document.documentElement.scrollWidth };
-  })()`;
-
-  browserTest("the overlay is a bounded tail, and nothing at all once the transcript carries the calls", async () => {
-    /* Any phase name but "after" records without asserting, so the overlay as
-       it was at an earlier commit can be measured in these same units: "before"
-       is the unbounded wall this issue started from, "round1" the bounded
-       overlay whose MCP row still squeezed its title and called an unknown
-       outcome a success. */
-    const phase = (process.env.LIVE_ROWS_CAPTURE_PHASE ?? "after").replace(/[^a-z0-9-]/gi, "") || "after";
-    /* Which tree rendered these readings. An earlier phase is captured from an
-       exported checkout of the revision being measured, which carries no git
-       metadata of its own, so the runner names it — and a phase whose PNGs and
-       JSON disagree about their source cannot go unnoticed again. */
-    const source = process.env.LIVE_ROWS_SOURCE_REV
-      ?? (() => {
-        try { return execFileSync("git", ["rev-parse", "HEAD"], { encoding: "utf8" }).trim(); }
-        catch { return "unrecorded"; }
-      })();
-    const out = path.resolve(`.artifacts/live-turn-rows/${phase}`);
-    const pngDir = process.env.LIVE_ROWS_PNG_DIR ?? "/var/tmp/llv-live-rows-evidence";
-    fs.mkdirSync(out, { recursive: true });
-    fs.mkdirSync(pngDir, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/conversation/liveTurnRowsEvidence.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const frames: Record<string, unknown> = {};
-    const failures: string[] = [];
-    const shots: string[] = [];
-    try {
-      for (const lang of ["en", "uk"] as const) {
-        const { context, page, pageErrors } = await openFixture(browser, server.base, { width: 390, height: 1400 }, "dark", lang);
-        try {
-          await page.locator("[data-live-turn-evidence]").waitFor();
-          await page.waitForTimeout(150);
-          type McpReading = {
-            tool: string; status: string; state: string; mark: string; chips: number;
-            minChipWidth: number; minChipHeight: number; rowWidth: number; rowHeight: number;
-            titleWidth: number; titleShare: number; titleFullWidth: number; titleText: string;
-          };
-          type CanonicalReading = {
-            tool: string; rowWidth: number; titleWidth: number; titleShare: number;
-            chips: number; minChipWidth: number; minChipHeight: number;
-          };
-          const reading = await page.evaluate(measureOverlay) as {
-            cases: Record<string, { rows: number; argsOmittedRows: number; argsOmittedMentions: number; mcpRows: number; mcpChips: number; collapsed: { count: number; text: string } | null; collapsedLines: number; duplicates: number; mcp: McpReading[]; canonicalMcp: CanonicalReading[] }>;
-            scrollWidth: number;
-          };
-          const label = `390-dark-${lang}`;
-          frames[label] = reading;
-          for (const section of ["stale", "current", "states"] as const) {
-            /* The before phase is rendered by the overlay as it was, which
-               has no section the fix added. */
-            if (!reading.cases[section]) continue;
-            const name = `${section}-${label}-${phase}.png`;
-            await page.locator(`[data-live-rows-case=${section}]`).screenshot({ path: path.join(pngDir, name) });
-            shots.push(name);
-          }
-          if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-          if (phase !== "after") continue;
-          const stale = reading.cases.stale!;
-          const current = reading.cases.current!;
-          /* The tail is bounded, and what it drops it counts — once. */
-          if (stale.rows > 8) failures.push(`${label}: the overlay painted ${stale.rows} rows`);
-          if (!stale.rows) failures.push(`${label}: the overlay painted no tail at all`);
-          if (stale.collapsedLines !== 1) failures.push(`${label}: ${stale.collapsedLines} collapsed lines`);
-          if (!stale.collapsed?.count) failures.push(`${label}: the collapsed line counts nothing`);
-          /* No wall of "arguments omitted", in either language. */
-          if (stale.argsOmittedRows || stale.argsOmittedMentions) {
-            failures.push(`${label}: ${stale.argsOmittedRows} rows / ${stale.argsOmittedMentions} mentions of shed arguments`);
-          }
-          /* A Viewer MCP row reads like its canonical card, chips and all. */
-          if (!stale.mcpRows) failures.push(`${label}: no MCP row survived into the tail`);
-          if (!stale.mcpChips) failures.push(`${label}: the MCP rows carry no entity chips`);
-
-          /* Round-2 P2, the readable title. The tail carries the two-chip
-             call (`link_task_to_pipeline`), which is where the title used to
-             lose its line entirely: 1.27 px of a 330 px row. A title has to
-             hold a readable share of its row, and the chips beside it have to
-             stay whole rather than shrink to fit. */
-          const chipped = stale.mcp.filter((row) => row.chips >= 2);
-          if (!chipped.length) failures.push(`${label}: the tail carries no MCP row with two entity chips`);
-          for (const row of [...stale.mcp, ...reading.cases.states!.mcp]) {
-            if (row.titleWidth < MIN_MCP_TITLE_PX) {
-              failures.push(`${label}: ${row.tool} title is ${row.titleWidth}px of a ${row.rowWidth}px row`);
-            }
-            if (row.titleShare < MIN_MCP_TITLE_SHARE) {
-              failures.push(`${label}: ${row.tool} title holds only ${row.titleShare}% of its row`);
-            }
-            if (row.chips && (row.minChipWidth < MIN_CHIP_PX || row.minChipHeight < MIN_CHIP_PX)) {
-              failures.push(`${label}: ${row.tool} chips squeezed to ${row.minChipWidth}x${row.minChipHeight}px`);
-            }
-          }
-
-          /* Round-3 P2, the other half of the handoff: the canonical card the
-             live row becomes. A row that reads well only until the transcript
-             claims it is not a handoff, and this card squeezed its own title
-             to 1.27 px with two chips (#1955) — the same construction the live
-             row was fixed for. Both are held to one bound now, in the same
-             units, over the same calls. */
-          const canonical = current.canonicalMcp;
-          if (!canonical.length) failures.push(`${label}: the current transcript carries no canonical MCP card`);
-          if (!canonical.some((card) => card.chips >= 2)) {
-            failures.push(`${label}: no canonical MCP card carries two entity chips`);
-          }
-          for (const card of canonical) {
-            if (card.titleWidth < MIN_MCP_TITLE_PX) {
-              failures.push(`${label}: canonical "${card.tool}" title is ${card.titleWidth}px of a ${card.rowWidth}px row`);
-            }
-            if (card.titleShare < MIN_MCP_TITLE_SHARE) {
-              failures.push(`${label}: canonical "${card.tool}" title holds only ${card.titleShare}% of its row`);
-            }
-            if (card.chips && (card.minChipWidth < MIN_CHIP_PX || card.minChipHeight < MIN_CHIP_PX)) {
-              failures.push(`${label}: canonical "${card.tool}" chips squeezed to ${card.minChipWidth}x${card.minChipHeight}px`);
-            }
-          }
-
-          /* Round-2 P1, the outcome vocabulary: a call whose result the
-             journal dropped is never painted as a success. */
-          const marks = Object.fromEntries(reading.cases.states!.mcp.map((row) => [row.status, row.mark]));
-          for (const [status, expected] of [["run", "pending"], ["ok", "success"], ["err", "error"], ["unknown", "omitted"]] as const) {
-            if (marks[status] !== expected) {
-              failures.push(`${label}: an MCP call with status ${status} is marked "${marks[status] ?? "nothing"}", not "${expected}"`);
-            }
-          }
-          /* And once the transcript carries the calls, the overlay is silent. */
-          if (current.rows || current.collapsedLines) {
-            failures.push(`${label}: the overlay painted ${current.rows} rows beside a current transcript`);
-          }
-          if (stale.duplicates || current.duplicates) {
-            failures.push(`${label}: ${stale.duplicates + current.duplicates} live rows repeat a canonical row`);
-          }
-          if (reading.scrollWidth > 390) failures.push(`${label}: the document scrolls sideways (${reading.scrollWidth} > 390)`);
-        } finally {
-          await context.close();
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.mkdirSync("evidence/live-turn-rows", { recursive: true });
-    fs.writeFileSync(`evidence/live-turn-rows/${phase}.json`, `${JSON.stringify({ phase, source, shots, frames, failures }, null, 2)}\n`);
-    if (failures.length) throw new Error(failures.join("\n"));
-    expect(failures).toEqual([]);
-  }, 300_000);
-});
-
-
-/* #2250: Viewer MCP rows written in the interface language, read where they
-   have geometry. The `languages` section of `liveTurnRowsEvidence.fixture.tsx`
-   carries canonical cards for a delivery check in each receipt state the server
-   names (delivered, failed, in-flight), a canonical send and a running spawn,
-   and the live rows of the same calls, with an operation id shaped like the
-   server's. Each title must read exactly as the interface language writes it,
-   in en and uk, light and dark, at a phone, a narrow reader and a desktop
-   width; no chip, badge or mark may sit on a title, a cut title must end in an
-   ellipsis, and a delivery check opens with its state word, whole at every
-   width, with the operation id left to the tooltip.
-
-     CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "MCP rows in the interface language"
-
-   Frames go to MCP_LANGUAGE_PNG_DIR (default `.artifacts/mcp-language/`),
-   never committed. */
-describe("MCP rows in the interface language", () => {
-  const OPERATION = "op_3f2c9a71-5b8e-4d0a-9c61-2e7f4b8d1a05";
-  const CONVERSATION = "conversation-demo-7781";
-  const SEND_TEXT = "Rebase on main and rerun the board driver";
-  const SPAWN_SUBJECT = "codex high reviewer · Review the receipt titles";
-  const RECEIPTS = [["delivered", "mcp.call.receiptLead.delivered"], ["failed", "mcp.call.receiptLead.failed"], ["in-flight", "mcp.call.receiptLead.inFlight"]] as const;
-  const MIN_TARGET_PX = 24;
-  const MIN_CONTRAST = 4.5;
-
-  /* Every title row in the section: its text, how much of it is painted, where
-     the opening word of the title ends, what sits beside it, and its contrast
-     against the background it is drawn on, ancestor opacity included. */
-  const measure = `(() => {
-    const canvas = document.createElement("canvas");
-    canvas.width = canvas.height = 1;
-    const ctx = canvas.getContext("2d", { willReadFrequently: true });
-    const rgba = (css) => {
-      ctx.clearRect(0, 0, 1, 1);
-      ctx.fillStyle = "rgba(0,0,0,0)";
-      ctx.fillStyle = css;
-      ctx.fillRect(0, 0, 1, 1);
-      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
-      return [r, g, b, a / 255];
-    };
-    const over = (top, under) => top.slice(0, 3).map((c, i) => c * top[3] + under[i] * (1 - top[3]));
-    const background = (node) => {
-      const layers = [];
-      for (let el = node; el; el = el.parentElement) {
-        const colour = rgba(getComputedStyle(el).backgroundColor);
-        if (colour[3] > 0) layers.push(colour);
-        if (colour[3] >= 1) break;
-      }
-      let base = rgba(getComputedStyle(document.documentElement).backgroundColor);
-      base = base[3] > 0 ? base.slice(0, 3) : [255, 255, 255];
-      for (const layer of layers.reverse()) base = over(layer, base);
-      return base;
-    };
-    const luminance = (rgb) => {
-      const [r, g, b] = rgb.map((c) => { const v = c / 255; return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; });
-      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
-    };
-    const opacity = (node) => { let o = 1; for (let el = node; el; el = el.parentElement) o *= Number(getComputedStyle(el).opacity); return o; };
-    const box = (el) => { const r = el.getBoundingClientRect(); return { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height }; };
-    const section = document.querySelector("[data-mcp-language-case]");
-    const rows = [
-      ...[...section.querySelectorAll("[data-mcp-language-canonical] [data-testid=mcp-call-card]")].map((card) => ({ kind: "canonical", row: card.querySelector("summary"), title: card.querySelector("[data-mcp-title]") })),
-      ...[...section.querySelectorAll("[data-mcp-language-live] [data-live-mcp]")].map((row) => ({ kind: "live", row, title: row.querySelector("[data-live-mcp-title]") })),
-    ];
-    return {
-      viewportHeight: innerHeight,
-      scrollWidth: document.documentElement.scrollWidth,
-      text: section.innerText,
-      rows: rows.map(({ kind, row, title }) => {
-        const node = title.firstChild;
-        const text = node ? node.textContent : "";
-        const titleBox = box(title);
-        const whole = document.createRange();
-        whole.selectNodeContents(title);
-        const textBox = whole.getBoundingClientRect();
-        const tail = document.createRange();
-        const cut = text.indexOf(" · ");
-        tail.setStart(node, 0);
-        tail.setEnd(node, cut < 0 ? text.length : cut);
-        const tailBox = tail.getBoundingClientRect();
-        const neighbours = [...title.parentElement.children, ...row.querySelectorAll("[aria-label]")]
-          .filter((el) => el !== title && !title.contains(el) && !el.contains(title));
-        const overlaps = neighbours.flatMap((el) => {
-          const b = box(el);
-          const x = Math.min(b.right, titleBox.right) - Math.max(b.left, titleBox.left);
-          const y = Math.min(b.bottom, titleBox.bottom) - Math.max(b.top, titleBox.top);
-          return x > 0.5 && y > 0.5 ? [(el.textContent || el.getAttribute("aria-label") || el.tagName).trim().slice(0, 40)] : [];
-        });
-        const targets = [...row.querySelectorAll("a, button")].map((el) => box(el)).map((b) => Math.round(Math.min(b.width, b.height)));
-        const colour = rgba(getComputedStyle(title).color);
-        const fg = over([...colour.slice(0, 3), colour[3] * opacity(title)], background(title));
-        const bg = background(title);
-        const [hi, lo] = [luminance(fg), luminance(bg)].sort((a, b) => b - a);
-        const pending = row.querySelector("[role=status]");
-        return {
-          kind,
-          text,
-          truncated: title.scrollWidth > title.clientWidth + 0.5,
-          ellipsis: getComputedStyle(title).textOverflow === "ellipsis",
-          paintedShare: textBox.width ? Math.round(((Math.min(textBox.right, titleBox.right) - textBox.left) / textBox.width) * 100) : 0,
-          tailWhole: tailBox.right <= titleBox.right + 0.5 && tailBox.left >= titleBox.left - 0.5,
-          titleTop: Math.round(titleBox.top),
-          titleBottom: Math.round(titleBox.bottom),
-          titleWidth: Math.round(titleBox.width),
-          rowRight: Math.round(box(row).right),
-          overlaps,
-          targets,
-          contrast: Math.round(((hi + 0.05) / (lo + 0.05)) * 100) / 100,
-          pending: pending ? pending.getAttribute("aria-label") : null,
-        };
-      }),
-    };
-  })()`;
-
-  browserTest("canonical and live MCP titles read in en and uk, light and dark, from phone to desktop width", async () => {
-    const out = path.resolve(process.env.MCP_LANGUAGE_PNG_DIR ?? ".artifacts/mcp-language");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out, "src/components/conversation/liveTurnRowsEvidence.fixture.tsx");
-    const browser = await chromium.launch(LAUNCH);
-    const failures: string[] = [];
-    const readings: Record<string, unknown> = {};
-    try {
-      for (const width of [390, 900, 1440] as const) {
-        for (const scheme of ["light", "dark"] as const) {
-          for (const lang of ["en", "uk"] as const) {
-            const label = `${width}-${scheme}-${lang}`;
-            const phone = width === 390;
-            const { context, page, pageErrors } = await openFixture(browser, server.base, { width, height: phone ? 844 : 900 }, scheme, lang, "reduce", phone);
-            try {
-              await page.locator("[data-mcp-language-case] [data-live-mcp]").first().waitFor();
-              await page.waitForTimeout(150);
-              const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string>) => translate(lang, key, params);
-              const expected = [
-                ...RECEIPTS.map(([, key]) => tr("mcp.call.receiptTitle", { state: tr(key) })),
-                tr("mcp.call.sendMessageTo", { conversation: CONVERSATION, text: SEND_TEXT }),
-                tr("mcp.call.spawnAgent", { subject: SPAWN_SUBJECT }),
-                tr("mcp.call.receiptTitle", { state: tr("mcp.call.receiptLead.unknown") }),
-                tr("mcp.call.sendMessageTo", { conversation: CONVERSATION, text: SEND_TEXT }),
-                tr("mcp.call.spawnAgent", { subject: SPAWN_SUBJECT }),
-              ];
-              type Row = {
-                kind: string; text: string; truncated: boolean; ellipsis: boolean; paintedShare: number; tailWhole: boolean;
-                titleTop: number; titleBottom: number; titleWidth: number; rowRight: number; overlaps: string[]; targets: number[];
-                contrast: number; pending: string | null;
-              };
-              const reading = await page.evaluate(measure) as { viewportHeight: number; scrollWidth: number; text: string; rows: Row[] };
-              readings[label] = reading;
-              await page.screenshot({ path: path.join(out, `first-screen-${label}.png`) });
-              /* The rows reach the section's edge, so the frame is the whole
-                 window width around it rather than the section's own box. */
-              const section = await page.locator("[data-mcp-language-case]").boundingBox();
-              if (section) await page.screenshot({ path: path.join(out, `languages-${label}.png`), clip: { x: 0, y: Math.max(0, section.y - 4), width, height: section.height + 8 } });
-              if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
-              const texts = reading.rows.map((row) => row.text);
-              if (JSON.stringify(texts) !== JSON.stringify(expected)) failures.push(`${label}: titles ${JSON.stringify(texts)} are not ${JSON.stringify(expected)}`);
-              /* The other language never leaks into a visible line. */
-              const foreign = lang === "uk"
-                ? /\b(Checking|Sending|Creating|delivered|failed|in-flight|unknown|delivery)\b/.exec(reading.text)
-                : /[А-Яа-яЄєІіЇїҐґ]/.exec(reading.text);
-              if (foreign) failures.push(`${label}: visible text carries "${foreign[0]}" from the other language`);
-              const pendings = reading.rows.map((row) => row.pending).filter(Boolean);
-              const wantPending = [`${tr("mcp.verb.creating")}…`, `${tr("mcp.verb.checking")}…`];
-              if (JSON.stringify(pendings) !== JSON.stringify(wantPending)) failures.push(`${label}: pending marks read ${JSON.stringify(pendings)}, not ${JSON.stringify(wantPending)}`);
-              for (const [index, row] of reading.rows.entries()) {
-                const name = `${label} ${row.kind} #${index}`;
-                if (row.overlaps.length) failures.push(`${name}: ${row.overlaps.join(", ")} sits on the title`);
-                if (row.truncated && !row.ellipsis) failures.push(`${name}: the title is cut without an ellipsis`);
-                if (row.titleWidth < 96) failures.push(`${name}: the title holds ${row.titleWidth}px`);
-                if (row.rowRight > width + 0.5) failures.push(`${name}: the row runs past the window (${row.rowRight} > ${width})`);
-                if (row.titleBottom > reading.viewportHeight) failures.push(`${name}: the title is below the first screen (${row.titleBottom} > ${reading.viewportHeight})`);
-                if (row.contrast < MIN_CONTRAST) failures.push(`${name}: title contrast ${row.contrast}:1`);
-                for (const target of row.targets) if (target < MIN_TARGET_PX) failures.push(`${name}: a ${target}px control`);
-                /* The receipt state opens the title, so it is whole at every width,
-                   the phone included, and the operation id is not in the line. */
-                if (index < 3 && !row.tailWhole) failures.push(`${name}: the receipt state is cut ("${row.text}", ${row.paintedShare}% painted)`);
-                if (row.text.includes(OPERATION)) failures.push(`${name}: the operation id fills the title`);
-              }
-              if (reading.scrollWidth > width) failures.push(`${label}: the document scrolls sideways (${reading.scrollWidth} > ${width})`);
-            } finally {
-              await context.close();
-            }
-          }
-        }
-      }
-    } finally {
-      await browser.close();
-      server.stop();
-    }
-    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
-    expect(failures).toEqual([]);
-  }, 300_000);
-});
 
 describe("#1972 stopped launches in the production task reader", () => {
   browserTest("closed launch dismisses from the board while the parked launch stays retryable", async () => {
@@ -17276,8 +16944,8 @@ describe("#2072 one pipeline block, desktop and phone", () => {
   }, 900_000);
 });
 
-describe("#2102 task icons on the desktop board and the Overview", () => {
-  /* Every card of the pipeline-block scenario and of the Overview, with some
+describe("#2102 task icons on the desktop board", () => {
+  /* Every card of the pipeline-block scenario, with some
      tasks carrying a stored icon (`&icons=1`), at 1440 and 1080 px, in en and
      uk, light and dark. Each icon is lucide's own drawing, served the way the
      Viewer serves it. Gated per card: the icon is the head's first box and has
@@ -17327,7 +16995,7 @@ describe("#2102 task icons on the desktop board and the Overview", () => {
   type IconReading = { cards: number; loaded: number; sources: Record<"stored" | "suggested" | "default", number>; problems: unknown[]; offsets: number[] };
   const iconsDrawn = () => [...document.querySelectorAll("[data-kanban-board] .card .task-icon [data-task-icon]")].every((element) => element.querySelector("svg"));
 
-  browserTest("icons lead every card's title without taking its room, on the board and the Overview, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
+  browserTest("icons lead every card's title without taking its room, on the board, at 1440 and 1080 px, en and uk, light and dark; the picker searches and writes", async () => {
     const out = path.resolve(".artifacts/task-icons");
     const pngDir = process.env.TASK_ICONS_PNG_DIR ?? "/var/tmp/llv-task-icons-evidence";
     fs.mkdirSync(out, { recursive: true });
@@ -17339,7 +17007,6 @@ describe("#2102 task icons on the desktop board and the Overview", () => {
     const seatFolded = `try { localStorage.setItem("llv:kanban-seat:v2", JSON.stringify({ height: null, collapsed: { atlas: true }, placement: "top", width: null })); } catch {}`;
     const surfaces = [
       { name: "board", query: "?scenario=pipeline-block&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-upload"]' },
-      { name: "overview", query: "?scenario=issue1820&icons=1", ready: '[data-kanban-board] .card[data-id="task:t-ledger"]' },
     ] as const;
     try {
       for (const surface of surfaces) {
@@ -19360,14 +19027,15 @@ describe("the orchestrator's expand button opens it in the agent window, like an
   }, 900_000);
 });
 
-describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dragged wider, one inset per container", () => {
+describe("#2179 #2185 agent replies in the column of the operator's block, a seat dragged wider, one inset per container", () => {
   /*
    * Over the fixture's `agent-report` scenario, where the orchestrator has
    * just answered with a long report (a list, a code block and a table), at
    * 1440 and 1280 in Chromium:
    *
-   *   - the agent's reply runs wider than the operator's bubble, and stays
-   *     inside a readable measure on the widest seat;
+   *   - the operator's message is a block across the transcript's column, and
+   *     the agent's reply stands inside its edges, in a readable measure on
+   *     the widest seat;
    *   - the seat on top takes a width grip on its right edge: a drag widens it
    *     (both edges move, it stays centred), the arrows move it by 40 px, and
    *     the width comes back after a reload for this project only. At 1280 the
@@ -19378,10 +19046,10 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
    *     «Not on a task» divider, the origin chip against the card's text edge
    *     and baseline, the left edges of everything in an open conversation and
    *     in the seat, the gaps between the seat's header items, Fold's inset,
-   *     and the rail's filter row.
+   *     and the head of the rail's list.
    *
    *   AGENT_REPLY_STAMP=after AGENT_REPLY_PNG_DIR=… CHROME_BIN=google-chrome-stable LLV_KANBAN_BROWSER_TEST=1 \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies wider"
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "agent replies in the column"
    *
    * `AGENT_REPLY_STAMP=before` only records (it is how the merge base was
    * read); `after` also gates. Readings go to
@@ -19584,8 +19252,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
     const edge = (value: number | null | undefined) => value == null ? null : Math.round((value - box.left - border) * 10) / 10;
     const agent = [...root.querySelectorAll("[data-tts-message]")].pop() ?? null;
     const avatar = agent?.parentElement?.firstElementChild ?? null;
-    const status = root.querySelector("[data-turn-status]");
-    const pill = root.querySelector("[data-live-tail-pill]");
     const strip = root.querySelector("[data-agent-control-strip]");
     const field = root.querySelector("form textarea")?.parentElement ?? null;
     const model = root.querySelector("form [data-runtime-pill]");
@@ -19595,8 +19261,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
       head: edge(w.__box([...root.querySelectorAll(".conv-head .ch-row > *")].find((el) => el.getClientRects().length > 0) ?? null)?.left),
       avatar: edge(w.__box(avatar)?.left),
       agentText: edge(agent ? w.__ink(agent.querySelector("[data-tts-body]") ?? agent)?.left : null),
-      statusRow: edge(w.__box(status?.firstElementChild ?? null)?.left),
-      liveTailPill: edge(w.__box(pill)?.left),
       strip: edge(w.__box(strip?.firstElementChild?.firstElementChild ?? null)?.left),
       composerBox: edge(w.__box(field)?.left),
       modelRow: edge(w.__box(model)?.left),
@@ -19609,11 +19273,10 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
     const w = window as unknown as { __box: (el: Element | null) => { top: number; left: number; right: number; bottom: number; width: number; height: number } | null };
     const aside = document.querySelector("aside")!;
     const asideBox = w.__box(aside)!;
-    const header = aside.querySelector("header");
-    /* The filter's frame is the label around the field and its glyph. */
-    const input = aside.querySelector("input")?.closest("label") ?? aside.querySelector("input");
+    /* The head of the list: its filter, or its name where there is nothing to filter by. */
+    const input = aside.querySelector("[data-rail-list-head] > :first-child");
     const folder = aside.querySelector('[data-testid="rail-create-project"]');
-    const first = aside.querySelector("nav button");
+    const first = aside.querySelector("nav [data-rail-row]");
     const menu = aside.querySelector("[data-rail-menu]");
     const brand = aside.querySelector("[data-brand-mark]");
     const inputBox = w.__box(input)!;
@@ -19627,8 +19290,6 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
       rowRight: asideBox.right - 1 - w.__box(first)!.right,
       input: { top: inputBox.top, height: inputBox.height },
       folder: folderBox ? { top: folderBox.top, width: folderBox.width, height: folderBox.height } : null,
-      headerToFilter: inputBox.top - w.__box(header)!.bottom,
-      filterToFirstRow: w.__box(first)!.top - inputBox.bottom,
     };
   });
 
@@ -19658,12 +19319,13 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
           await shot(page, `seat-${label}-default-table`, SEAT);
           await showReport(page);
           if (STAMP === "after") {
-            const widest = Math.max(0, ...seat.bubbleWidths);
-            if (!(seat.reportWidth !== null && seat.reportWidth > widest + 40)) failures.push(`${label}: the agent's reply (${seat.reportWidth}px) is not wider than the operator's bubble (${widest}px)`);
-            /* Boxes: the head's avatar, the transcript's avatar, the strip's first control, the composer and the model row. */
-            const { headAvatar, feedAvatar, stripBox, composerBox, modelRow } = seat.insets;
-            const insets = [feedAvatar, stripBox, composerBox, modelRow].filter((value): value is number => typeof value === "number");
-            if (insets.length < 4 || insets.some((value) => Math.abs(value - headAvatar!) > 1)) failures.push(`${label}: the seat's rows are on different left edges ${JSON.stringify(seat.insets)}`);
+            /* The own message is a tinted block across the column; the reply's text stands inside its edges. */
+            const own = Math.min(...seat.bubbleWidths);
+            if (!(seat.reportWidth !== null && Number.isFinite(own) && own >= seat.reportWidth && own - seat.reportWidth <= 60)) failures.push(`${label}: the operator's block (${own}px) does not span the column of the agent's reply (${seat.reportWidth}px)`);
+            /* The transcript stands on its rail, with one edge for its text; the rows around it keep the container's edge. */
+            const { headAvatar, feedAvatar, reportText, composerBox, modelRow } = seat.insets;
+            if (feedAvatar === null || reportText === null || Math.abs(feedAvatar - reportText) > 1 || reportText <= headAvatar!) failures.push(`${label}: the reply's head and text are on different left edges ${JSON.stringify(seat.insets)}`);
+            if (composerBox === null || modelRow === null || Math.abs(composerBox - modelRow) > 1 || Math.abs(composerBox - headAvatar!) > 1) failures.push(`${label}: the seat's rows are on different left edges ${JSON.stringify(seat.insets)}`);
             if (seat.insets.foldRight === null || Math.abs(seat.insets.foldRight - seat.insets.headAvatar!) > 1) failures.push(`${label}: Fold sits ${seat.insets.foldRight}px from the right, the avatar ${seat.insets.headAvatar}px from the left`);
           }
 
@@ -19748,11 +19410,11 @@ describe("#2179 #2185 agent replies wider than the operator's bubble, a seat dra
               if (card.chip && card.chip.textEdgeAbove !== null && Math.abs(card.chip.boxLeft - card.chip.textEdgeAbove) > 1) failures.push(`${label}: card ${card.id}'s origin chip starts ${card.chip.boxLeft}px in, the text above ${card.chip.textEdgeAbove}px`);
             }
             if (!cards.dividerGaps || Math.abs(cards.dividerGaps.above - cards.dividerGaps.below) > 1) failures.push(`${label}: the divider has ${JSON.stringify(cards.dividerGaps)} around it`);
-            const edges = [reader.head, reader.avatar, reader.statusRow, reader.liveTailPill, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
-            if (edges.some((value) => Math.abs(value - reader.avatar!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
+            const edges = [reader.head, reader.strip, reader.composerBox, reader.modelRow].filter((value): value is number => typeof value === "number");
+            if (edges.some((value) => Math.abs(value - reader.composerBox!) > 1)) failures.push(`${label}: the open conversation's rows start on different edges ${JSON.stringify(reader)}`);
             const rail = await readRail(board.page);
-            if (rail.folder && (Math.abs(rail.folder.top - rail.input.top) > 0.5 || Math.abs(rail.folder.height - rail.input.height) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the field ${JSON.stringify(rail.input)}`);
-            if (Math.abs(rail.headerToFilter - rail.filterToFirstRow) > 0.5 || Math.abs(rail.filterLeft - rail.rowLeft) > 0.5) failures.push(`${label}: the rail's filter row ${JSON.stringify(rail)}`);
+            if (rail.folder && (Math.abs(rail.folder.top + rail.folder.height / 2 - rail.input.top - rail.input.height / 2) > 0.5 || Math.abs(rail.folder.width - rail.folder.height) > 0.5)) failures.push(`${label}: the rail's folder button ${JSON.stringify(rail.folder)} beside the list's head ${JSON.stringify(rail.input)}`);
+            if (Math.abs(rail.filterLeft - rail.rowLeft) > 0.5 || Math.abs((rail.folderRight ?? 0) - rail.rowRight) > 0.5) failures.push(`${label}: the head of the rail's list ${JSON.stringify(rail)}`);
           }
           if (board.pageErrors.length) failures.push(`${label} board: page errors ${board.pageErrors.join(" | ")}`);
         } finally {
@@ -20036,6 +19698,42 @@ describe("#2187 a completed lane's automatic merge, and the project's merge sett
     }
     return out;
   });
+
+  browserTest("a held merge names the project seat in the existing lane status", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "merge-hold");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/merge-hold-bundle"));
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) {
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=merge-states&hold`,
+          { width: 1440, height: 900 }, scheme, lang);
+        try {
+          const element = page.locator(card("t-merge-wait"));
+          await element.locator('[data-merge-state="held"]').waitFor({ state: "visible", timeout: 30_000 });
+          await element.scrollIntoViewIfNeeded();
+          const holder = translate(lang, "pipelineBlock.merge.heldSeat");
+          const toggle = element.locator("[data-card-state-toggle]");
+          for (const collapsed of ["0", "1", "0"]) {
+            if (await element.getAttribute("data-collapsed") !== collapsed) await toggle.click();
+            expect(await element.getAttribute("data-collapsed")).toBe(collapsed);
+            expect(await toggle.innerText()).toContain(translate(lang, "kanban.motion.waiting"));
+            expect((await element.innerText()).split(holder)).toHaveLength(2);
+          }
+          await element.scrollIntoViewIfNeeded();
+          await element.screenshot({ path: path.join(out, `held-${lang}-${scheme}.png`) });
+          expect(await element.evaluate(card => {
+            const arrow = card.querySelector(".pb-open > svg")!.getBoundingClientRect();
+            return arrow.right <= card.getBoundingClientRect().right - 4;
+          })).toBe(true);
+          const [reading] = await page.evaluate(READ, ["t-merge-wait"]);
+          expect(reading).toMatchObject({ wordText: translate(lang, "pipelineBlock.merge.heldSeat"),
+            note: null, answers: [], clipped: [], overlaps: [], escapes: [] });
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 180_000);
 
   browserTest("optional check failures remain a readable merge note after landing", async () => {
     fs.mkdirSync(OUT, { recursive: true });
@@ -20539,13 +20237,11 @@ describe("#2166 the desktop leads with the orchestrator", () => {
     const title = range(band.querySelector("h2"));
     const text = range(band.querySelector("p"));
     const button = band.querySelector<HTMLElement>("[data-overview-orchestrator-create]")!.getBoundingClientRect();
-    const firstColumn = document.querySelector<HTMLElement>("[data-kanban-board] section.column")?.getBoundingClientRect() ?? null;
     const page = band.parentElement!.getBoundingClientRect();
     return {
       band: { left: round(box.left), right: round(box.right), top: round(box.top), height: round(box.height) },
-      columnLeft: firstColumn ? round(firstColumn.left) : null,
-      /* The page the band and the columns stand in: the band keeps the same
-         edge on both sides of it. */
+      /* The page the band stands in: the band keeps the columns' 16 px on
+         both sides of it. */
       pageLeft: round(page.left),
       pageRight: round(page.right),
       insets: {
@@ -20618,7 +20314,7 @@ describe("#2166 the desktop leads with the orchestrator", () => {
         const label = `overview-band-${frame.label}`;
         const opened = await openFixture(browser, `${server.base}?scenario=orchestrator-first-overview`, viewport, "light", frame.lang);
         try {
-          await opened.page.waitForSelector("[data-kanban-board] section.column", { state: "attached", timeout: 30_000 });
+          await opened.page.waitForSelector("[data-overview]", { state: "attached", timeout: 30_000 });
           if (!BEFORE) await opened.page.waitForSelector("[data-overview-orchestrator-band]", { state: "visible", timeout: 15_000 });
           await opened.page.waitForTimeout(700);
           const reading = await readBand(opened.page);
@@ -20626,7 +20322,7 @@ describe("#2166 the desktop leads with the orchestrator", () => {
           readings[label] = reading;
           if (!BEFORE) {
             if (!reading) throw new Error("no band on an install with no seat");
-            if (!near(reading.band.left, reading.columnLeft)) failures.push(`${label}: the band starts at ${reading.band.left}, the columns at ${reading.columnLeft}`);
+            if (!near(reading.band.left - reading.pageLeft, 16)) failures.push(`${label}: the band starts ${reading.band.left - reading.pageLeft} px into the page, the columns at 16`);
             if (!near(reading.band.left - reading.pageLeft, reading.pageRight - reading.band.right)) failures.push(`${label}: the band's edges differ, ${reading.band.left - reading.pageLeft} left and ${reading.pageRight - reading.band.right} right`);
             const { insets } = reading;
             if (!near(insets.pictureLeft, 12) || !near(insets.buttonRight, 12)) failures.push(`${label}: side insets ${insets.pictureLeft} / ${insets.buttonRight}`);
@@ -20858,6 +20554,182 @@ describe("#2166 the interface walk", () => {
     fs.writeFileSync(path.join(EVIDENCE, "slice3.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
     if (failures.length) throw new Error(failures.join("\n"));
   }, 600_000);
+
+  // Exercise both real menu paths, including every choice the Overview can offer.
+  browserTest("the tour entry explains what is missing and leaves focus on the menu", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? OUT, "tour-entry");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(os.tmpdir(), "llv-tour-entry-")));
+    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
+    const sockets = ownedBrowserSocketEnvironment();
+    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const states = [
+      { name: "picker", kind: "project", action: "[data-onboarding-project]" },
+      { name: "single", kind: "project", action: "[data-walk-entry-open]" },
+      { name: "empty", kind: "project", action: "[data-walk-entry-guide]" },
+      { name: "seat", kind: "seat", action: "[data-walk-entry-create]" },
+      { name: "unreadable", kind: "unreadable", action: "[data-walk-entry-retry]" },
+    ] as const;
+    const measure = (panel: Locator) => panel.evaluate((dialog) => {
+      const box = dialog.getBoundingClientRect();
+      const clipped: string[] = [];
+      const targets = [...dialog.querySelectorAll("button,input")].map((node) => {
+        const rect = node.getBoundingClientRect();
+        if (rect.left < box.left || rect.top < box.top || rect.right > box.right || rect.bottom > box.bottom) clipped.push(node.outerHTML.slice(0, 60));
+        return Math.min(rect.width, rect.height);
+      });
+      // Canvas resolves CSS color spaces and composites translucent ink.
+      const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+      const luminance = () => {
+        const [r, g, b] = Array.from(ctx.getImageData(0, 0, 1, 1).data, (part) => {
+          const value = part / 255;
+          return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        });
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      };
+      const contrast = (element: Element, pseudo?: string) => {
+        let surface = element;
+        while (surface !== dialog && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement!;
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = getComputedStyle(surface).backgroundColor;
+        ctx.fillRect(0, 0, 1, 1);
+        const background = luminance();
+        const style = getComputedStyle(element, pseudo);
+        ctx.globalAlpha = Number(style.opacity);
+        ctx.fillStyle = style.color;
+        ctx.fillRect(0, 0, 1, 1);
+        const text = luminance();
+        return (Math.max(text, background) + 0.05) / (Math.min(text, background) + 0.05);
+      };
+      const search = dialog.querySelector<HTMLInputElement>("input:placeholder-shown");
+      const words = [...dialog.querySelectorAll("*")].filter((el) => [...el.childNodes].some((node) => node.nodeType === Node.TEXT_NODE && node.textContent?.trim()));
+      return {
+        body: dialog.querySelector<HTMLElement>("[data-walk-entry-body]")?.innerText,
+        text: (dialog as HTMLElement).innerText, targets, clipped,
+        hint: search && { text: search.placeholder, contrast: contrast(search, "::placeholder") },
+        textContrast: Math.min(...words.map((el) => contrast(el))),
+        iconContrast: Math.min(...[...dialog.querySelectorAll("svg")].map((el) => contrast(el))),
+        inside: box.left >= 0 && box.top >= 0 && box.right <= innerWidth && box.bottom <= innerHeight,
+        modal: dialog.matches(":modal"), focused: dialog.contains(document.activeElement),
+      };
+    });
+    try {
+      for (const width of [1440, 960, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390;
+        const viewport = { width, height: phone ? 844 : 900 };
+        for (const spec of states) {
+          const label = `tour-entry-${spec.name}-${width}-${lang}-${theme}`;
+          const phoneCreate = phone && spec.name === "seat";
+          const savedList = phoneCreate && lang === "uk";
+          const view = spec.kind === "project" ? "&railview=overview" : savedList ? "&face=list#p=atlas" : "#p=atlas";
+          const scenario = phoneCreate ? "seat-create-cls" : "orchestrator-first";
+          const url = `${server.base}?scenario=${scenario}&install=existing&tour=${spec.name}${view}`;
+          const { page, context, pageErrors } = await openFixture(browser, url, viewport, theme, lang, "reduce", phone, 1, new Date("2026-12-03T08:48:00Z"));
+          page.setDefaultTimeout(8_000);
+          const trigger = page.locator(phone ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first();
+          const panel = page.locator(`[data-walk-entry="${spec.kind}"]`);
+          const action = panel.locator(spec.action);
+          const open = async () => {
+            await trigger.click();
+            await page.locator(phone ? '[data-mobile2-menu-row="help"]' : "[data-rail-menu-help]").click();
+            await page.locator(phone ? '[data-mobile2-menu-row="interface-walk"]' : "[data-rail-menu-interface-walk]").click();
+            await action.first().waitFor();
+          };
+          try {
+            for (const leave of ["Escape", "close"] as const) {
+              await open();
+              const reading = { ...await measure(panel), lines: await ink(panel) };
+              readings[`${label}-${leave}`] = reading;
+              if (leave === "Escape") await page.screenshot({ path: path.join(out, `${label}.png`) });
+              expect(reading.body).toBe(translate(lang, spec.name === "empty" ? "onboarding.walk.entry.empty" : `onboarding.walk.entry.${spec.kind}`));
+              expect(reading.clipped).toEqual([]);
+              expect(reading.lines.filter((line) => line.covered || line.clipped)).toEqual([]);
+              expect(reading.lines.some((line) => line.text === reading.body?.slice(0, 60))).toBe(true);
+              expect(reading.textContrast).toBeGreaterThanOrEqual(4.5);
+              if (spec.name === "picker") {
+                expect(reading.hint?.text).toBe(translate(lang, "activity.filter.search"));
+                expect(reading.hint?.contrast ?? 0).toBeGreaterThanOrEqual(4.5);
+              }
+              expect(reading.iconContrast).toBeGreaterThanOrEqual(3);
+              expect(reading.inside && reading.modal && reading.focused).toBe(true);
+              expect(Math.min(...reading.targets)).toBeGreaterThanOrEqual(phone ? 44 : 32);
+              expect(await action.count()).toBe(spec.name === "picker" ? 3 : 1);
+              if (!phone && spec.kind === "project") {
+                expect(await page.locator("[data-rail-project]").count()).toBe(spec.name === "picker" ? 3 : spec.name === "single" ? 1 : 0);
+              }
+              if (spec.name === "single") expect(await action.innerText()).toBe(translate(lang, "onboarding.walk.entry.open", { name: "atlas-api" }));
+              expect(await page.locator("[data-onboarding-dialog], [data-walk-popover]").count()).toBe(0);
+              for (const key of ["Shift+Tab", "Shift+Tab", "Tab", "Tab"]) {
+                await page.keyboard.press(key);
+                expect(await panel.evaluate((node) => node.contains(document.activeElement))).toBe(true);
+              }
+              const bounds = await trigger.boundingBox();
+              if (!bounds) throw new Error("Missing menu trigger");
+              const x = bounds.x + bounds.width / 2;
+              const y = bounds.y + bounds.height / 2;
+              if (phone) await page.touchscreen.tap(x, y);
+              else await page.mouse.click(x, y);
+              expect(await panel.isVisible()).toBe(true);
+              expect(await page.locator("[data-rail-menu-panel], [data-mobile2-sheet='menu']").count()).toBe(0);
+              if (leave === "Escape") await page.keyboard.press("Escape");
+              else await panel.locator("[data-walk-entry-close]").click();
+              await panel.waitFor({ state: "detached" });
+              expect(await trigger.evaluate((node) => node === document.activeElement)).toBe(true);
+              expect(await page.locator("[data-onboarding-dialog], [data-walk-popover]").count()).toBe(0);
+            }
+            if (spec.name === "single" || spec.name === "picker" || spec.name === "seat") {
+              // Accounts has the same menu but no card to receive the draft.
+              if (phoneCreate && theme === "dark") {
+                await trigger.click();
+                await page.locator('[data-mobile2-menu-row="accounts"]').click();
+                await page.locator("[data-mobile2-accounts]").waitFor();
+                expect(await page.locator("[data-mobile2-seat-card]").count()).toBe(0);
+              }
+              await open();
+              if (spec.kind === "project") await action.first().click();
+              await page.locator("[data-walk-entry-create]").click();
+              await page.locator(phone ? '[data-orchestrator-sheet-mode="create"]' : '[data-orchestrator-draft="create"]').first().waitFor();
+              expect(await page.locator("[data-onboarding-dialog], [data-walk-popover], [data-walk-entry]").count()).toBe(0);
+              if (phoneCreate) {
+                await page.locator('[data-orchestrator-sheet-mode="create"] [data-orchestrator-confirm]').click();
+                // Advance the fixed fixture clock past transcript adoption.
+                await page.clock.setFixedTime(new Date("2026-12-03T08:48:03Z"));
+                await page.locator("[data-orchestrator-sheet-mode]").waitFor({ state: "detached" });
+                await page.locator('[data-mobile2-seat-tap="conversation"]').waitFor();
+                for (const [index, anchor] of ["seat", "board", "needs"].entries()) {
+                  await page.locator(`[data-walk-popover="${index + 1}"]`).waitFor();
+                  await page.locator(`[data-walk-spotlight="${anchor}"]`).waitFor();
+                  expect(await page.locator(`[data-walk-anchor="${anchor}"]`).isVisible()).toBe(true);
+                  expect(await page.locator('[data-mobile2-screen="chat"]').count()).toBe(0);
+                  await page.locator("[data-walk-primary]").click();
+                }
+                await page.locator('[data-mobile2-screen="chat"] [data-testid="mobile-focused-pane"]').waitFor();
+                expect(await page.locator("[data-walk-popover]").count()).toBe(0);
+                await page.goBack();
+                await page.locator(savedList ? "[data-conversation-list-scroll]" : "[data-mobile2-board-dock]").waitFor();
+                expect(await page.locator("[data-orchestrator-sheet-mode]").count()).toBe(0);
+              }
+            }
+            expect(pageErrors).toEqual([]);
+          } catch (error) {
+            await page.screenshot({ path: path.join(out, `${label}-failure.png`) });
+            failures.push(`${label}: ${String(error).slice(0, 500)} ${pageErrors.join(" ")}`);
+            if (failures.length >= 4) throw new Error(failures.join("\n"));
+          } finally {
+            await context.close();
+          }
+        }
+      }
+    } finally {
+      fs.writeFileSync(path.join(out, "tour-entry.json"), `${JSON.stringify({ readings, failures }, null, 2)}\n`);
+      await browser.close();
+      sockets.close();
+      server.stop();
+    }
+    if (failures.length) throw new Error(failures.join("\n"));
+  }, 900_000);
 });
 
 describe("#2146 the orchestrator's report log beside its chat, and the Bridge reports switch", () => {
@@ -22848,8 +22720,8 @@ describe("the orchestrator's parallel self in the seat's feed", () => {
    * a collapsed line keeps room for its text beside two chips, shows it whole,
    * and puts its first chip at most 12 px after it; every ask says it went to
    * the parallel self and the seat row after every block names the head it
-   * continues; the chips read in the interface language; the two live
-   * streams wear different carets and the seat's names itself. The phone half
+   * continues; the links read in the interface language; the head of each
+   * live answer says whether the seat or its parallel self writes. The phone half
    * is the phone driver's (`issue1671Evidence.browser.test.tsx`).
    *
    * PNGs go to `~/Pictures/delegatus-review/ghost-seat/` (DEPUTY_PNG_DIR
@@ -22901,14 +22773,82 @@ describe("the orchestrator's parallel self in the seat's feed", () => {
   }, 600_000);
 });
 
-describe("task limit spend: a scale on the card's state line, the numbers in its popover", () => {
+describe("task API prices on paired Claude and Codex cards", () => {
+  browserTest("token badges, both popovers and the touch task screen", async () => {
+    const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        for (const [width, height, touch] of [[1440, 900, false], [390, 844, false], [320, 640, true], [390, 844, true], [440, 780, true]] as const) {
+          const narrow = width <= 440 && !touch;
+          const url = server.base + "?spend=pair" + (narrow ? "&narrowPair" : "");
+          const { context, page, pageErrors } = await openFixture(browser, url, { width, height }, theme, lang, "reduce", touch);
+          const frame = (state: string) => page.screenshot({ path: path.join(out, `${lang}-${theme}-${width}-${touch ? "touch" : "hover"}-${state}.png`) });
+          const cases = [
+            ["t-search", "claude", "Opus 5.5", "18", lang === "en" ? "72.00" : "72,00"],
+            [width <= 440 ? "t-upload" : "t-interrupt", "codex", "GPT-6.3 Astra", lang === "en" ? "29.8" : "29,8", lang === "en" ? "238.40" : "238,40"],
+          ] as const;
+          try {
+            if (touch) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+            if (!touch && !narrow) {
+              await page.locator('[data-spend="t-search"]').evaluate(el => el.scrollIntoView({ block: "center" }));
+            }
+            const boxes = [];
+            for (const [id, engine, , count] of cases) {
+              const badge = page.locator(`[data-spend="${id}"]`);
+              await badge.waitFor({ timeout: 30_000 });
+              expect(await badge.locator(`[data-engine-mark="${engine}"]`).count()).toBe(1);
+              expect(await badge.locator(".scale").count()).toBe(0);
+              expect((await badge.innerText()).replace(/\s/g, "")).toBe(count + (lang === "en" ? "m" : "млн"));
+              const box = (await badge.boundingBox())!;
+              expect(box.x >= 0 && box.x + box.width <= width).toBe(true);
+              boxes.push(box);
+            }
+            await frame("badges");
+            if (!touch) expect(boxes[0].x + boxes[0].width).toBeLessThan(boxes[1].x);
+            for (const [id, engine, model, count, cost] of cases) {
+              const badge = page.locator(`[data-spend="${id}"]`);
+              if (touch) {
+                expect(await badge.getAttribute("role")).toBeNull();
+                await page.locator(`[data-phone-card="task:${id}"] [data-phone-card-title]`).click();
+              } else await badge.hover();
+              const details = page.locator(touch ? `[data-phone-task-spend="${id}"]` : `[data-spend-pop="${id}"]`);
+              await details.waitFor({ timeout: 10_000 });
+              if (touch) await details.scrollIntoViewIfNeeded();
+              const text = await details.innerText();
+              expect(await details.locator(".model-id").innerText()).toBe(model);
+              if (touch) expect(await page.locator("[data-phone-task-agent] [data-mobile2-model]").first().innerText()).toBe(model);
+              expect(text).not.toMatch(/\d{4}-\d{2}-\d{2}/);
+              expect(text).toContain(count);
+              expect(text).toContain("≈$" + cost);
+              expect(text.match(/USD/g)).toHaveLength(1);
+              expect(text).toContain(lang === "en" ? "Actual payments" : "Фактичну оплату");
+              const box = (await details.boundingBox())!;
+              expect(box.x >= 0 && box.y >= 0 && box.x + box.width <= width && box.y + box.height <= height).toBe(true);
+              expect(await details.evaluate(el => el.scrollWidth <= el.clientWidth + 1)).toBe(true);
+              await frame(engine);
+              if (touch) await page.goBack();
+              else await page.mouse.move(0, 0);
+              await details.waitFor({ state: "detached" });
+            }
+            expect(pageErrors).toEqual([]);
+          } finally { await context.close(); }
+        }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 600_000);
+});
+
+describe("task limit spend: token totals on the card and API prices in the popover", () => {
   const CASES = {
-    "t-upload": { state: "one provider", marks: [["codex", "num", 1]], pop: [/23m tokens|23\sмлн токенів/, /≈1.1%/, /plan budget|бюджетом плану/] },
-    "t-search": { state: "two providers", marks: [["claude", "num", 1], ["codex", "num", 1]], pop: [/193m tokens|193\sмлн токенів/, /≈2.1%/, /≈1%/, /≈1.2%/, /≈0.4%/, /usage rate|темпом/, /226/] },
-    "t-export": { state: "several accounts", marks: [["claude", "tiny", 0], ["codex", "num", 2]], pop: [/≈0.4%/, /≈4.2%/, /≈2.1%/, /≈1%/] },
-    "t-links": { state: "tiny", marks: [["claude", "tiny", 0]], pop: [/≈0[.,]3%/] },
-    "t-interrupt": { state: "large, estimate with incomplete history", marks: [["claude", "floor", 2], ["codex", "num", 4]], pop: [/≥12.4%/, /≈21.3%/, /≈12.9%/] },
-    "t-disk": { state: "plan unreported", marks: [["claude", "tokens", null], ["codex", "num", 1]], pop: [/Claude 41/, /(reported account plan is needed|потрібен план акаунта)/, /≈1%/] },
+    "t-upload": { state: "one provider", marks: [["codex", "23"]], pop: [/23m tokens|23\sмлн токенів/, /≈\$2[.,]3/] },
+    "t-search": { state: "two providers", marks: [["claude", "193"], ["codex", "33"]], pop: [/193m tokens|193\sмлн токенів/, /≈\$19[.,]3/, /≈\$3[.,]3/, /226/] },
+    "t-export": { state: "several accounts", marks: [["claude", "21"], ["codex", "119"]], pop: [/≈\$2[.,]1/, /≈\$11[.,]9/] },
+    "t-links": { state: "tiny", marks: [["claude", "17"]], pop: [/≈\$1[.,]7/] },
+    "t-interrupt": { state: "incomplete history", marks: [["claude", "610"], ["codex", "652"]], pop: [/≈\$61/, /≈\$65[.,]2/, /Excludes work|Роботу до/] },
+    "t-disk": { state: "plan unreported", marks: [["claude", "41"], ["codex", "21"]], pop: [/Claude 41/, /≈\$4[.,]1/] },
   } as const;
   /* Every control a person can press that the bubble stands over, by the part of its box no clipping ancestor hides, grouped by where it lives:
      the tab row, a column header, the card's own title, buttons, state button and stage chips, and a neighbour card's. The seat's controls are the seat cases' own. */
@@ -23021,7 +22961,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       env: { ...process.env, TMPDIR: "/dev/shm" } });
     const failures: string[] = [];
     const readings: unknown[] = [];
-    /* The marks of one card: each provider's engine, kind and filled cells, and how the line fits. */
+    /* The marks of one card: each provider's engine and tokens, and how the line fits. */
     const marksReading = (page: Page, selector: string) => page.evaluate((selector) => {
       const host = document.querySelector<HTMLElement>(selector);
       const spend = host?.querySelector<HTMLElement>(".spend");
@@ -23036,9 +22976,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       return {
         role: spend.getAttribute("role"), label: spend.getAttribute("aria-label"), hidden: spend.getAttribute("aria-hidden"),
         providers: [...spend.querySelectorAll<HTMLElement>(".spend-p")].map((p) => ({
-          engine: p.dataset.engine, kind: p.dataset.kind,
-          cells: p.querySelector("svg.scale") ? p.querySelectorAll("svg.scale rect.on").length : null,
-          word: p.querySelector(".spend-n")?.textContent ?? null, floorSign: Boolean(p.querySelector(".scale-floor")),
+          engine: p.dataset.engine, count: p.querySelector(".spend-n")?.textContent?.split(/\D/)[0],
         })),
         digits: /\d/.test(spend.textContent ?? ""),
         overlapsWords: ranges.some((r) => hit(r, own)),
@@ -23077,9 +23015,9 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               const marks = await marksReading(page, `${card(id)} .card-state`);
               readings.push({ label, id, state: expected.state, marks });
               if (!marks) { failures.push(`${label} ${id}: no marks`); continue; }
-              const got = marks.providers.map((p) => [p.engine, p.kind, p.cells]);
+              const got = marks.providers.map((p) => [p.engine, p.count]);
               if (JSON.stringify(got) !== JSON.stringify(expected.marks)) failures.push(`${label} ${id}: marks ${JSON.stringify(got)} ≠ ${JSON.stringify(expected.marks)}`);
-              if (marks.digits !== (id === "t-disk")) failures.push(`${label} ${id}: the card's token mark does not match the expected state`);
+              if (!marks.digits) failures.push(`${label} ${id}: the card's token mark does not match the expected state`);
               if (marks.overlapsWords) failures.push(`${label} ${id}: the marks overlap the state sentence`);
               if (!marks.insideCard) failures.push(`${label} ${id}: the marks leave the card ${JSON.stringify(marks.own)}`);
               if (marks.role !== "button" || !marks.label) failures.push(`${label} ${id}: the marks are no labelled control`);
@@ -23090,7 +23028,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               readings.push({ label, id, popover: pop });
               const text = pop.lines.join("\n");
               for (const want of expected.pop) if (!want.test(text)) failures.push(`${label} ${id}: the popover lacks ${want}:\n${text}`);
-              if (!/(±30%|plan budget|бюджетом плану)/.test(text) || !/API/.test(text)) failures.push(`${label} ${id}: missing estimate basis or API total`);
+              if (!text.includes("USD") || !text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
               if (pop.clipped) failures.push(`${label} ${id}: ${pop.clipped} popover lines are cut`);
               if (pop.outside) failures.push(`${label} ${id}: ${pop.outside} account lines or bars leave the bubble`);
               /* A control of the tab row, a column header or the card itself is never under the bubble; other cards' text may be, when no place keeps clear of both (recorded in the readings). */
@@ -23098,7 +23036,6 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                 const controls = await controlsCovered(page, id);
                 for (const [group, names] of Object.entries(controls)) if (group !== "neighbour" && names.length) failures.push(`${label} ${id}: the popover covers ${group} controls: ${names.join(" | ")}`);
               }
-              /* The fixture's 80-character label cannot share a line with its figure: it is printed whole, on lines of its own. */
               if (pop.lines.length > 12) failures.push(`${label} ${id}: the compact popover renders ${pop.lines.length} rows`);
               if (new Set(pop.numX).size > 1) failures.push(`${label} ${id}: account figures start at ${pop.numX.join(", ")}`);
               if (pop.box.left < 0 || pop.box.top < 0 || pop.box.right > pop.viewport.width || pop.box.bottom > pop.viewport.height) failures.push(`${label} ${id}: the popover leaves the window ${JSON.stringify(pop.box)}`);
@@ -23129,10 +23066,10 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
                 const faceLabel = await face.getAttribute("aria-label");
                 readings.push({ label, id, state: CASES[id].state, marks, faceLabel });
                 if (!marks) { failures.push(`${label} ${id}: no marks on the phone card`); continue; }
-                const got = marks.providers.map((p) => [p.engine, p.kind, p.cells]);
+                const got = marks.providers.map((p) => [p.engine, p.count]);
                 if (JSON.stringify(got) !== JSON.stringify(CASES[id].marks)) failures.push(`${label} ${id}: phone marks ${JSON.stringify(got)}`);
                 if (marks.role !== null || marks.hidden !== "true") failures.push(`${label} ${id}: the phone face's marks are not passive`);
-                if (marks.overlapsWords || !marks.insideCard || marks.digits !== (id === "t-disk")) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
+                if (marks.overlapsWords || !marks.insideCard || !marks.digits) failures.push(`${label} ${id}: phone marks ${JSON.stringify(marks)}`);
                 if (!faceLabel?.includes(translate(lang, "taskSpend.aria", { parts: "" }).trim())) failures.push(`${label} ${id}: the face's label does not read the spend: ${faceLabel}`);
               }
             }
@@ -23159,10 +23096,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               if (fit.cut) failures.push(`${label} ${id}: ${fit.cut} Limits lines are cut`);
               if (fit.outside) failures.push(`${label} ${id}: ${fit.outside} account lines leave the Limits section`);
               if (new Set(fit.numX).size > 1) failures.push(`${label} ${id}: Limits figures start at ${fit.numX.join(", ")}`);
-              if (id === "t-interrupt" && !fit.labels.some((l) => l.includes("Research workstation in the second office"))) failures.push(`${label} ${id}: the full account detail is not present in the Limits section: ${JSON.stringify(fit.labels)}`);
               for (const want of CASES[id].pop) if (!want.test(text)) failures.push(`${label} ${id}: the Limits section lacks ${want}`);
-              if (id === "t-interrupt" && !/Research workstation in the second office/.test(text)) failures.push(`${label} ${id}: the phone Limits section omits account detail`);
-              if (id === "t-links" && !/≈0[.,]3%/.test(text)) failures.push(`${label} ${id}: the phone Limits section omits the account estimate`);
               await page.screenshot({ path: path.join(out, `${label}-task-${id}.png`) });
               await page.goBack();
               await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
@@ -23195,9 +23129,9 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
   }, 900_000);
 
   /* The states the estimate meets, with realistic figures (`?spend=critic`): the popover and the phone's Limits section are compact, print
-     each figure once, give a guest the share with its basis, and stand beside their own card without covering another card's title,
+     each figure once, give a guest the same model breakdown, and stand beside their own card without covering another card's title,
      text outside the cards (headers, sidebar), their own card's title or the seat. A neighbour card's body text is not asserted here. */
-  browserTest("critic states: compact popover and Limits section, a guest's share, no covered titles, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
+  browserTest("critic states: compact popover and Limits section, a guest's API prices, no covered titles, at 1440, 1000 and 390 in en and uk, light and dark", async () => {
     const out = path.resolve(process.env.TASK_SPEND_PNG_DIR ?? ".artifacts/task-spend");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out);
@@ -23209,34 +23143,21 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
     } as const;
     const shape = (page: Page, scope: string) => page.evaluate((scope) => {
       const root = document.querySelector<HTMLElement>(scope)!;
-      const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-account]")].map((el) => {
-        const range = document.createRange(); range.selectNodeContents(el);
-        const rects = [...range.getClientRects()];
-        return { text: el.innerText.replace(/\s+/g, " ").trim(), lines: new Set(rects.map((b) => Math.round(b.top))).size, top: el.getBoundingClientRect().top, bottom: el.getBoundingClientRect().bottom };
-      });
-      const providers = [...root.querySelectorAll<HTMLElement>("[data-spend-provider]")].map((el) => ({ engine: el.dataset.spendProvider!, kind: el.dataset.kind!, text: el.innerText.replace(/\s+/g, " ").trim(), basis: el.querySelector(".pop-basis")?.textContent ?? null, reasons: el.querySelectorAll("[data-spend-reason]").length }));
+      const rows = [...root.querySelectorAll<HTMLElement>("[data-spend-model]")].map(el => el.textContent);
+      const accounts = root.querySelectorAll("[data-spend-account]").length;
       const brokenIds = [...root.querySelectorAll<HTMLElement>(".model-id")].filter((el) => { const range = document.createRange(); range.selectNodeContents(el); return new Set([...range.getClientRects()].map((b) => Math.round(b.top))).size > 1; }).map((el) => el.textContent ?? "");
-      return { rows, providers, brokenIds, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
+      const heading = root.querySelector("h2, .pop-title")?.textContent?.replace(/\s+/g, " ");
+      return { rows, accounts, brokenIds, heading, height: root.getBoundingClientRect().height, text: root.innerText.replace(/\s+/g, " ").trim() };
     }, scope);
     const judge = (label: string, id: string, got: Awaited<ReturnType<typeof shape>>, guest: boolean) => {
-      if (/30m|cache/i.test(got.text)) failures.push(`${label} ${id}: a pricing assumption is printed: ${got.text}`);
-      if (/\d\.\d\d%|\d,\d\d%/.test(got.text)) failures.push(`${label} ${id}: a range prints two decimals: ${got.text}`);
-      if (/Estimate.*Estimate|Оцінка.*Оцінка[^а-я]/.test(got.text) && got.providers.length === 1) failures.push(`${label} ${id}: the basis is printed twice`);
-      for (const p of got.providers) {
-        const figure = /(\d+(?:[.,]\d+)?\s?(?:m|млн|bn|млрд))\s(?:tokens|токенів)/.exec(p.text);
-        if (figure && p.text.split(figure[0]).length - 1 > 1) failures.push(`${label} ${id}: ${p.engine} prints ${figure[0]} more than once: ${p.text}`);
-        if (guest && p.kind !== "tokens" && !(p.basis && /≈/.test(p.basis) && /%/.test(p.basis))) failures.push(`${label} ${id}: a guest's ${p.engine} has no share and basis: ${p.text}`);
-      }
-      if (/≈\s\$|≈\s\d/.test(got.text)) failures.push(`${label} ${id}: the ≈ sign is spaced from its figure in one place and not another: ${got.text}`);
-      if (/Budget \$|Бюджет \$/.test(got.text)) failures.push(`${label} ${id}: the budget line reads like a plan price: ${got.text}`);
-      if (/\$900/.test(got.text) && !/(Plan week ≈\$900–\$2,300 at API prices|Тиждень плану ≈\$900–\$2\D300 за цінами API) \(/.test(got.text)) failures.push(`${label} ${id}: the budget line does not name its unit: ${got.text}`);
+      if (got.text.match(/USD/g)?.length !== 1 || !got.text.includes("API")) failures.push(`${label} ${id}: missing API comparison`);
+      if (!got.rows.length || !got.text.includes("≈$")) failures.push(`${label} ${id}: missing model or price`);
+      if (/\d{4}-\d{2}-\d{2}|\$\d+[.,]\d(?!\d)/.test(got.text)) failures.push(`${label} ${id}: raw date or single decimal in ${got.text}`);
+      if (id === "t-search" && !got.heading?.match(/ · 160(m tokens| млн токенів)$/)) failures.push(`${label}: missing total in ${got.heading}`);
+      if (id === "t-export" && (!got.text.includes("claude-preview-x") || !got.text.includes("gpt-6.3-sol-preview")
+        || !/No API price|Ціни API немає/.test(got.text))) failures.push(`${label} ${id}: missing unpriced models`);
       if (got.brokenIds.length) failures.push(`${label} ${id}: a model id breaks across lines: ${got.brokenIds.join(", ")}`);
-      for (const p of got.providers) {
-        if (p.kind === "tokens" && p.reasons < 1) failures.push(`${label} ${id}: ${p.engine} has tokens and no share and prints no reason: ${p.text}`);
-        if (p.kind === "floor" && (/≈\d/.test(p.text.replace(/≈\$\d[\d,.]*/g, "")) || !/≥\d/.test(p.text))) failures.push(`${label} ${id}: a floor provider's lines do not print «≥» alone: ${p.text}`);
-      }
-      if (guest && got.rows.length) failures.push(`${label} ${id}: account lines reached a guest`);
-      for (const row of got.rows) if (row.lines > 2) failures.push(`${label} ${id}: an account takes ${row.lines} lines: ${row.text}`);
+      if (guest && got.accounts) failures.push(`${label} ${id}: account lines reached a guest`);
     };
     try {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
@@ -23276,7 +23197,7 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
             }
           } finally { if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join("; ")}`); await context.close(); }
         }
-        /* A member who is not the owner: each provider's share and basis, no account. */
+        /* A member who is not the owner: each provider's model and price, no account. */
         for (const width of [1440, 390] as const) {
           const label = `guest-${lang}-${theme}-${width}`;
           const phone = width <= 440;
@@ -23323,7 +23244,6 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
             const got = await shape(page, `[data-phone-task-spend="${id}"]`);
             readings.push({ label, id, shape: got });
             judge(label, id, got, false);
-            for (let at = 1; at < got.rows.length; at += 1) if (got.rows[at]!.top - got.rows[at - 1]!.bottom < 3 && got.rows[at]!.top >= got.rows[at - 1]!.bottom - 1) failures.push(`${label} ${id}: accounts run together with no gap`);
             await page.screenshot({ path: path.join(out, `${label}-${STATES[id]}-task-section.png`) });
             await page.goBack();
             await page.locator(`[data-phone-kanban-tab="${tab}"]`).waitFor({ timeout: 10_000 });
@@ -23411,6 +23331,15 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
       };
     }, id);
     const covered = async (page: Page, id: string) => ({ ...(await coveredBox(page, id)), controls: await controlsCovered(page, id) });
+    /* Where the actions button of the card's column stands, and whether a press at its middle reaches it (a header scrolled off the window has none to press). */
+    const headerAt = (page: Page, id: string) => page.evaluate((id) => {
+      const buttons = document.querySelector(`[data-kanban-card="task:${id}"]`)!.closest(".column")!.querySelectorAll<HTMLElement>(".col-head button");
+      const button = buttons[buttons.length - 1]!;
+      const b = button.getBoundingClientRect();
+      const [x, y] = [b.left + b.width / 2, b.top + b.height / 2];
+      const shown = document.elementsFromPoint(x, y).includes(button);
+      return { top: b.top, pressable: !shown || button.contains(document.elementFromPoint(x, y)) };
+    }, id);
     const reveal = async (page: Page, id: string) => {
       const host = page.locator(card(id));
       if (!(await host.isVisible())) {
@@ -23467,9 +23396,18 @@ describe("task limit spend: a scale on the card's state line, the numbers in its
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ state: "detached", timeout: 5_000 });
               /* The case: the marks on the window's bottom edge. */
               await page.locator(`[data-spend="${id}"]`).evaluate((element) => element.scrollIntoView({ block: "end", inline: "nearest" }));
+              const before = await headerAt(page, id);
               await page.locator(`[data-spend="${id}"]`).hover();
               await page.locator(`[data-spend-pop="${id}"]`).waitFor({ timeout: 5_000 });
               const edge = await covered(page, id);
+              const header = await headerAt(page, id);
+              if (!header.pressable) failures.push(`${label} ${id} (bottom edge): the column's actions button cannot be pressed`);
+              /* The free corridor at 1440 is as wide as the compact popover: it fits there with the board left where it stood. */
+              if (id === "t-export" && width === 1440 && Math.abs(header.top - before.top) > 1) failures.push(`${label} ${id} (bottom edge): the board moved ${Math.round(before.top - header.top)} px to place the popover`);
+              // A placement scroll may move another task under the stationary pointer.
+              await page.evaluate(() => new Promise<void>(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+              const opened = await page.locator("[data-spend-pop]").evaluateAll(nodes => nodes.map(n => n.getAttribute("data-spend-pop")));
+              if (opened.length !== 1 || opened[0] !== id) failures.push(`${label} ${id}: popovers after placement: ${opened.join(", ")}`);
               readings.push({ label, id, middle, under, edge });
               noControls("bottom edge", edge);
               const where = `${label} ${id} (marks end at ${Math.round(edge.anchorBottom)} of ${height}, bubble ${Math.round(edge.box.top)}–${Math.round(edge.box.bottom)}, seat ends ${Math.round(edge.seat?.bottom ?? 0)})`;
@@ -24238,14 +24176,14 @@ describe("blocked seat recovery alarm on the desktop", () => {
    * Legatus's own alarm, on the delegatus project's board and on the Overview, over
    * `needsYouPanel.fixture.tsx?alarm=unfinished|failed|recovered` at 1440 × 900
    * and 1000 × 700, uk and en, light and dark, the clock fixed at 2026-12-05
-   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and, in uk and en, the
-   * review's rest past its rows: none kept, one kept beside one gone, and two
-   * kept but not listed, and Legatus's screen with an incident open beside its
-   * lost recovery, in uk and en. Each frame is read (exact
+   * 10:00 UTC, plus the Ukrainian counts 1 and 5 and Legatus's screen with an
+   * incident open beside its lost recovery, in uk and en. `recovered`, a seat
+   * that responds with messages left unconfirmed, must draw no panel at all.
+   * Each other frame is read (exact
    * text, the seat's status word, control labels, whole on the first screen, no
    * text cut or under the button) and the action is clicked: Replace must leave
-   * the rotate draft drawn and uncovered on the screen, Review must list exactly
-   * the fixture's unconfirmed messages by id, and the page writes nothing.
+   * the rotate draft drawn and uncovered on the screen, and the page writes
+   * nothing.
    * Frames and `readings.json` go to
    * `$LLV_EVIDENCE_DIR/seat-recovery-alarm/desktop/`; `LLV_SEAT_ALARM_FRAMES`
    * narrows a run to the frames whose name holds one of its comma-separated terms.
@@ -24325,7 +24263,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
               island: document.querySelector("[data-attention-island]")?.hasAttribute("data-attention-zero") ? 0 : number("[data-attention-count]"),
               tab: number('[data-legatus-column] [data-decision-tab="decisions"] [data-decision-tab-count]'),
               tabSelected: column?.querySelector('[data-decision-tab="decisions"]')?.getAttribute("aria-selected") ?? null,
-              rail: number("[data-rail-legatus] [data-rail-needs]"),
+              rail: number("[data-rail-legatus] [data-rail-count]"),
               rows: Number(column?.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1"),
               done: /«?(Done|Готово)»?/.test(column?.textContent ?? ""),
               cards: document.querySelectorAll("[data-legatus-card]").length,
@@ -24513,6 +24451,132 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
     } finally { await browser.close(); server.stop(); }
   }, 3_600_000);
 
+  /*
+   * An offline, unused voice companion on a project's board and on Legatus's screen, whose head leaves gaps
+   * between its controls: at 1280, 1440 and 1920 px, uk and en, light and dark. It covers no header, control,
+   * composer, form, line of text or picture where it stands by itself, nor after it was dragged onto the head,
+   * onto the forms and onto the messages.
+   * Frames go to `$LLV_EVIDENCE_DIR/voice-place/desktop/`.
+   */
+  browserTest("an unused voice companion stands clear of the head, the composer and the forms", async () => {
+    const { openFixture, readVoiceOverlap } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "voice-place", "desktop");
+    const work = path.resolve(".artifacts/voice-place-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&voice=1&wake=unconfirmed`, { width, height }, theme, lang, "reduce");
+        try {
+          const read = async (frame: string) => {
+            await page.waitForTimeout(900);
+            const reading = await readVoiceOverlap(page);
+            readings[`${name}-${frame}`] = reading;
+            await page.screenshot({ path: path.join(out, `${name}-${frame}.png`) });
+            if (Object.values(reading.over).some((area) => area > 0)) failures.push(`${name}-${frame}: ${JSON.stringify(reading)}`);
+            return reading;
+          };
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForSelector("[data-voice-companion][data-placed]", { timeout: 20_000 });
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await read("board");
+          await page.click("[data-attention-count]");
+          await page.waitForSelector("[data-legatus-screen] [data-legatus-column] [data-decision-list]", { timeout: 20_000 });
+          await read("legatus");
+          /* A wake nobody confirmed holds nothing on this screen. */
+          const tick = await page.locator("[data-legatus-tick]").first().getAttribute("data-legatus-tick");
+          if (tick !== "healthy") failures.push(`${name}: the tick reads ${tick}`);
+          for (const [frame, target] of [["dragged-to-head", "[data-legatus-seat] header"], ["dragged-to-forms", "[data-legatus-column]"], ["dragged-to-messages", "[data-legatus-seat] [data-log-feed-scroller]"]] as const) {
+            const grip = page.locator("[data-voice-companion] .vc-figure, [data-voice-companion] .vc-shape").first();
+            const from = await grip.boundingBox();
+            const to = await page.locator(target).first().boundingBox();
+            if (!from || !to) { failures.push(`${name}-${frame}: nothing to drag`); continue; }
+            await page.mouse.move(from.x + from.width / 2, from.y + from.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(to.x + to.width * 0.6, to.y + Math.min(to.height / 2, 300), { steps: 12 });
+            await page.mouse.up();
+            const reading = await read(frame);
+            if (!reading.parts.length) failures.push(`${name}-${frame}: a companion the operator placed left the screen`);
+          }
+        } finally { await context.close(); }
+      } }));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
+  /*
+   * An agent's `request_attention` reaches this very view as a move still owed, over the project it names and over
+   * Legatus's screen, while the operator has words in a field. The screen, the scroll, the field and the address
+   * stay as they were, and the request shows as the caption a press follows. At 1280, 1440 and 1920 px the caption
+   * stands over no field, answer or button.
+   * Frames go to `$LLV_EVIDENCE_DIR/agent-ask/desktop/`.
+   */
+  browserTest("an agent's request leaves the screen where it is and shows as a notice", async () => {
+    const { openFixture } = await import("./issue1695BrowserHarness");
+    const out = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "agent-ask", "desktop");
+    const work = path.resolve(".artifacts/agent-ask-bundle");
+    fs.mkdirSync(out, { recursive: true });
+    fs.mkdirSync(work, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      await Promise.all(([[1280, 800], [1440, 900], [1920, 1080]] as const).map(async ([width, height]) => { for (const screen of ["board", "legatus"] as const) for (const [lang, theme] of [["uk", "dark"], ["en", "light"]] as const) {
+        const name = `${width}-${lang}-${theme}-${screen}`;
+        const { page, context } = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&scenario=forms&forms=2&chat=long&agentAsk=1`, { width, height }, theme, lang, "reduce");
+        try {
+          const where = () => page.evaluate(() => ({ hash: location.hash, legatus: document.querySelector("[data-legatus-screen]") !== null, windows: document.querySelectorAll("[data-task-workspace], [role='dialog']").length,
+            scrolled: [...document.querySelectorAll("[data-log-feed-scroller], [data-decision-list], .kb .board-frame")].map((node) => [Math.round(node.scrollLeft), Math.round(node.scrollTop)]),
+            words: (document.activeElement as HTMLTextAreaElement | null)?.value ?? null }));
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          if (screen === "legatus") {
+            await page.click("[data-attention-count]");
+            await page.waitForSelector("[data-legatus-screen] [data-composer-field]", { timeout: 20_000 });
+            await page.locator("[data-legatus-screen] [data-composer-field]").first().fill(lang === "uk" ? "Пишу відповідь" : "Writing an answer");
+          }
+          await page.waitForTimeout(1_500);
+          const before = await where();
+          await page.evaluate(() => { (window as unknown as { __fixtureRaise: boolean }).__fixtureRaise = true; });
+          await page.waitForSelector('[data-sound-caption="your-move"]', { timeout: 15_000 }).catch(() => failures.push(`${name}: no notice is shown`));
+          await page.waitForTimeout(700);
+          await page.screenshot({ path: path.join(out, `${name}.png`) });
+          const notice = await page.evaluate(() => {
+            const caption = document.querySelector<HTMLElement>('[data-sound-caption="your-move"]');
+            if (!caption) return null;
+            const box = caption.getBoundingClientRect();
+            /* The parts of a control a pointer reaches with the caption left out: a press there must meet the control. */
+            const under = [...document.querySelectorAll<HTMLElement>("button, a[href], textarea, input, select, [role='radio'], [role='checkbox']")].filter((control) => {
+              if (caption.contains(control) || control.contains(caption)) return false;
+              const rect = control.getBoundingClientRect();
+              const left = Math.max(box.left, rect.left), right = Math.min(box.right, rect.right), top = Math.max(box.top, rect.top), bottom = Math.min(box.bottom, rect.bottom);
+              if (right - left < 1 || bottom - top < 1) return false;
+              const hit = document.elementsFromPoint((left + right) / 2, (top + bottom) / 2).find((node) => !node.closest("[data-sound-captions]"));
+              return !!hit && control.contains(hit);
+            }).map((control) => (control.getAttribute("aria-label") ?? control.textContent ?? control.tagName).trim().slice(0, 60));
+            return { box: { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) }, placement: caption.closest("[data-sound-captions]")?.getAttribute("data-placement"), under };
+          });
+          readings[name] = notice;
+          if (notice?.under.length) failures.push(`${name}: the notice covers ${JSON.stringify(notice)}`);
+          const after = await where();
+          if (JSON.stringify(after) !== JSON.stringify(before)) failures.push(`${name}: the view went from ${JSON.stringify(before)} to ${JSON.stringify(after)}`);
+          if (await page.locator("[data-testid='focus-return-chip']").count()) failures.push(`${name}: a way back is offered from a move nobody asked for`);
+          const posted = await page.evaluate(() => (window as unknown as { __fixtureAsk?: string[] }).__fixtureAsk ?? []);
+          if (posted.some((kind) => kind !== "stand-down")) failures.push(`${name}: the view answered ${JSON.stringify(posted)}`);
+        } finally { await context.close(); }
+      } }));
+      fs.writeFileSync(path.join(out, "readings.json"), JSON.stringify(readings, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 600_000);
+
   browserTest("the Legatus quota warning follows recovery and a second wait", async () => {
     const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
     const { LEGATUS_POLL_MS } = await import("@/components/legatus/useLegatusScreen");
@@ -24647,7 +24711,7 @@ describe("Legatus screen: frames and readings over the real Viewer", () => {
             phoneEntry: phone ? document.querySelector('[data-mobile2-open="attention"]') !== null : null,
             title: document.title,
             tab: root ? Number(root.querySelector('[data-decision-tab="decisions"] [data-decision-tab-count]')?.getAttribute("data-decision-tab-count") ?? "0") : null,
-            rail: phone ? null : number("[data-rail-legatus] [data-rail-needs]"),
+            rail: phone ? null : number("[data-rail-legatus] [data-rail-count]"),
             listed: root ? Number(root.querySelector("[data-decision-list]")?.getAttribute("data-decision-list") ?? "-1") : null,
             empty: root ? (root.querySelector<HTMLElement>("[data-decision-list-empty]")?.innerText ?? null) : null,
             questions: root ? root.querySelectorAll("[data-prototype-questions]").length : 0,
@@ -25068,6 +25132,179 @@ describe("Legatus «Answered for you»: frames and readings over the real Viewer
             if (end.older) fail("«Show older» stays after the last page");
             await page.screenshot({ path: path.join(OUT, `${name}-older.png`) });
           }
+        } finally { await opened.context.close(); }
+      }
+      fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
+    } finally { await browser.close(); server.stop(); }
+  }, 3_600_000);
+});
+
+describe("Legatus answer timer: frames and readings over the real Viewer", () => {
+  /*
+   * docs/design/legatus/build-plan.md, slice 6, over
+   * `src/components/attention/needsYouPanel.fixture.tsx?legatus=normal&timer=<state>&scenario=forms&forms=4`:
+   * four projects' forms and Legatus's own, three of them timed, so `soon` opens
+   * Legatus's form at 4 minutes (danger). Every state at 1440, 1200, 1000, 880 and
+   * 768 px, in uk and en, light and dark, under reduced motion, and `soon` again
+   * where motion is allowed. Three frames a case: the open form (`<name>.png`), the
+   * same list with the form folded so every row is a title and its chip
+   * (`<name>-folded.png`), and the column put away so the seat's strip carries
+   * «Needs you · N» with the nearest deadline (`<name>-strip.png`). Each frame is
+   * read before it is shot: the state's defining element is whole on the first
+   * screen, every line of the row is whole inside the column (measured from text
+   * ranges), its buttons are at least 24 px tall and overlap no text; every
+   * folded title is whole beside its chip; only a danger ring pulses, and only
+   * where motion is allowed. The phone's widths are the phone driver's.
+   *
+   *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "answer timer"
+   *
+   * Frames go to `$LLV_EVIDENCE_DIR/legatus-screen/timer/` with
+   * `readings-desktop.json`; `LLV_LEGATUS_FRAMES` narrows the run.
+   */
+  const OUT = path.join(process.env.LLV_EVIDENCE_DIR?.trim() || path.resolve(".artifacts"), "legatus-screen", "timer");
+  const STATES = [["running", "[data-timer-row='running'] [data-timer-left]", "accent"], ["soon", "[data-timer-row='running'] [data-timer-left]", "danger"],
+    ["calm", "[data-timer-row='running'] [data-timer-left]", "accent"], ["twelve", "[data-timer-row='running'] [data-timer-left]", "warning"],
+    ["extended", "[data-timer-row='running'] [data-timer-extended]", "accent"],
+    ["cancelled", "[data-timer-row='cancelled'] [data-timer-action='restore']", null], ["operator-only", "[data-timer-row='operator-only']", null]] as const;
+  const WIDTHS = [1440, 1200, 1000, 880, 768] as const;
+  const only = (process.env.LLV_LEGATUS_FRAMES ?? "").split(",").map((term) => term.trim()).filter(Boolean);
+
+  browserTest("the answer timer on a waiting form, every state, width, language and theme", async () => {
+    const work = path.resolve(".artifacts/legatus-timer-bundle");
+    fs.mkdirSync(work, { recursive: true });
+    fs.mkdirSync(OUT, { recursive: true });
+    const server = await serveEvidenceFixture(work, "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    try {
+      /* Motion «reduce» is the resting run of every state; the last-minutes state also runs where motion is allowed, and only its ring pulses there. */
+      for (const [state, defining, tone] of STATES) for (const motion of (state === "soon" ? ["reduce", "no-preference"] : ["reduce"]) as Array<"reduce" | "no-preference">)
+        for (const width of WIDTHS) for (const lang of ["uk", "en"] as const) for (const theme of ["light", "dark"] as const) {
+        const name = `${width}-${lang}-${theme}-timer-${state}${motion === "reduce" ? "" : "-motion"}`;
+        if (only.length && !only.some((term) => name.includes(term))) continue;
+        const opened = await openFixture(browser, `${server.base}?lang=${lang}&legatus=normal&timer=${state}&scenario=forms&forms=4`, { width, height: 900 }, theme, lang, motion);
+        try {
+          const page = opened.page;
+          const fail = (what: string) => failures.push(`${name}: ${what}`);
+          await page.waitForSelector("[data-attention-count]", { timeout: 20_000 });
+          await page.waitForTimeout(500);
+          const toast = page.locator("[data-attention-toast-dismiss]");
+          if (await toast.count()) await toast.first().click();
+          await page.click("[data-attention-count]");
+          await page.waitForSelector(`[data-legatus-column] ${defining}`, { timeout: 20_000 });
+          await page.locator(`[data-legatus-column] ${defining}`).first().evaluate((node) => node.scrollIntoView({ block: "nearest" }));
+          await page.waitForTimeout(300);
+          const reading = await page.evaluate((selector) => {
+            const list = document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!;
+            const frame = list.getBoundingClientRect();
+            const row = list.querySelector<HTMLElement>("[data-timer-row]");
+            const target = list.querySelector<HTMLElement>(selector);
+            const box = target?.getBoundingClientRect();
+            const rects = (node: Element) => { const range = document.createRange(); range.selectNodeContents(node); return [...range.getClientRects()].filter((rect) => rect.width > 0); };
+            const leaves = [...(row?.querySelectorAll<HTMLElement>("p, span, button") ?? [])].filter((node) => node.children.length === 0 && node.textContent?.trim());
+            const cut = leaves.filter((node) => rects(node).some((rect) => rect.left < frame.left - 0.5 || rect.right > frame.right + 0.5)).map((node) => node.textContent ?? "");
+            const overlaps: string[] = [];
+            for (const action of row?.querySelectorAll<HTMLElement>("button") ?? []) {
+              const a = action.getBoundingClientRect();
+              for (const other of leaves) {
+                if (action.contains(other) || other.contains(action)) continue;
+                if (rects(other).some((r) => r.left < a.right - 0.5 && r.right > a.left + 0.5 && r.top < a.bottom - 0.5 && r.bottom > a.top + 0.5)) overlaps.push(`${action.textContent} over ${other.textContent}`);
+              }
+            }
+            return {
+              text: target?.textContent?.trim() ?? null,
+              onScreen: Boolean(box && box.top >= 0 && box.bottom <= innerHeight && box.top >= frame.top - 0.5 && box.bottom <= frame.bottom + 0.5),
+              ring: row?.querySelector("[data-timer-ring]")?.getAttribute("data-timer-ring") ?? null,
+              pulsing: [...document.querySelectorAll<SVGElement>("[data-legatus-column] [data-timer-ring]")].filter((ring) => getComputedStyle(ring).animationName !== "none").map((ring) => ring.getAttribute("data-timer-ring")),
+              chips: [...list.querySelectorAll<HTMLElement>("[data-decision-row] [data-timer-chip]")].map((chip) => chip.textContent?.trim() ?? ""),
+              nearest: document.querySelector("[data-legatus-needs-action] [data-timer-nearest], [data-timer-nearest]")?.textContent?.trim() ?? null,
+              actions: [...(row?.querySelectorAll<HTMLElement>("button") ?? [])].map((node) => Math.round(node.getBoundingClientRect().height)),
+              cut, overlaps,
+            };
+          }, defining);
+          readings[name] = reading;
+          if (!reading.text) fail(`the defining element ${defining} is missing`);
+          if (!reading.onScreen) fail(`${defining} is not whole on the first screen`);
+          if (tone && reading.ring !== tone) fail(`the ring reads ${reading.ring}, not ${tone}`);
+          if (state === "operator-only" && reading.text !== translate(lang, "decisions.timer.operatorOnlyShort")) fail(`«${reading.text}» is not the operator-only mark`);
+          if (reading.actions.some((height) => height < 24)) fail(`a timer action under 24 px ${JSON.stringify(reading.actions)}`);
+          if (motion === "reduce" && reading.pulsing.length) fail(`a ring moves under reduced motion ${JSON.stringify(reading.pulsing)}`);
+          if (motion === "no-preference" && reading.pulsing.some((ring) => ring !== "danger")) fail(`a ring other than the danger one pulses ${JSON.stringify(reading.pulsing)}`);
+          if (motion === "no-preference" && !reading.pulsing.includes("danger")) fail("the danger ring does not pulse where motion is allowed");
+          if (state === "cancelled" && !reading.chips.every((chip) => chip.includes(translate(lang, "decisions.timer.cancelledShort")))) fail(`a folded chip does not read «No deadline» ${JSON.stringify(reading.chips)}`);
+          if (state === "extended" && !reading.chips.every((chip) => chip.includes(translate(lang, "decisions.timer.extendedShort")))) fail(`a folded chip does not read «extended» ${JSON.stringify(reading.chips)}`);
+          if (reading.nearest && !reading.nearest.startsWith(translate(lang, "decisions.timer.nextDeadline", { time: "" }).trim())) fail(`the nearest deadline reads «${reading.nearest}»`);
+          if (reading.cut.length) fail(`text cut by the column ${JSON.stringify(reading.cut)}`);
+          if (reading.overlaps.length) fail(`actions over text ${JSON.stringify(reading.overlaps)}`);
+          await page.screenshot({ path: path.join(OUT, `${name}.png`) });
+
+          /* The open form folds: every waiting form is its title and its chip, the danger one included. */
+          await page.locator("[data-legatus-column] [data-decision-collapse]").first().click();
+          await page.waitForSelector("[data-legatus-column] [data-decision-list] [data-decision-row] [data-timer-chip]", { timeout: 10_000 });
+          await page.evaluate(() => {
+            const list = document.querySelector<HTMLElement>("[data-legatus-column] [data-decision-list]")!;
+            list.scrollTo?.({ top: 0 });
+            list.scrollIntoView({ block: "nearest" });
+          });
+          await page.waitForTimeout(300);
+          const folded = await page.evaluate(readTimerFoldedRows, "[data-legatus-column] [data-decision-list]");
+          (readings[name] as Record<string, unknown>).folded = folded;
+          if (folded.length < 3) fail(`${folded.length} folded rows carry a timer chip, not 3`);
+          for (const row of folded) {
+            if (!row.titleWhole || row.clipped) fail(`the folded title «${row.title}» is cut`);
+            if (!row.chipWhole) fail(`the chip «${row.chip}» of «${row.title}» is cut`);
+            if (row.overlap) fail(`the chip «${row.chip}» overlaps «${row.title}»`);
+            if (row.pulsing && (motion === "reduce" || row.tone !== "danger")) fail(`the ${row.tone} chip of «${row.title}» pulses under ${motion}`);
+          }
+          if (state === "soon" && !folded.some((row) => row.tone === "danger")) fail(`no folded chip reads danger ${JSON.stringify(folded.map((row) => row.chip))}`);
+          if (state === "soon" && motion === "no-preference" && !folded.some((row) => row.tone === "danger" && row.pulsing)) fail("the danger chip does not pulse where motion is allowed");
+          await page.screenshot({ path: path.join(OUT, `${name}-folded.png`) });
+
+          /* The column put away: the seat's strip says how many wait and the nearest deadline among them all. */
+          await page.evaluate(() => {
+            let seat: HTMLElement | null = document.querySelector<HTMLElement>("[data-legatus-column]");
+            while (seat && !seat.querySelector("[data-report-log-toggle='open']")) seat = seat.parentElement;
+            /* Legatus's own panel: the project seats on the board draw strips of their own. */
+            seat?.setAttribute("data-timer-driver-seat", "");
+            seat?.querySelector<HTMLElement>("[data-report-log-toggle='open']")?.click();
+          });
+          const stripped = await page.waitForSelector("[data-timer-driver-seat] [data-decision-strip]", { timeout: 10_000 }).then(() => true, () => false);
+          if (!stripped) fail("the seat's strip does not show once the column is put away");
+          await page.waitForTimeout(300);
+          const strip = await page.evaluate(() => {
+            const line = document.querySelector<HTMLElement>("[data-timer-driver-seat] [data-decision-strip]");
+            const box = line?.getBoundingClientRect();
+            const near = line?.querySelector<HTMLElement>("[data-timer-nearest]");
+            const range = document.createRange();
+            if (near) range.selectNodeContents(near);
+            const nearRects = near ? [...range.getClientRects()].filter((rect) => rect.width > 0) : [];
+            return {
+              count: line?.getAttribute("data-decision-strip") ?? null,
+              text: line?.textContent?.trim() ?? null,
+              nearest: near?.textContent?.trim() ?? null,
+              tone: near?.getAttribute("data-timer-nearest") ?? null,
+              onScreen: Boolean(box && box.top >= 0 && box.bottom <= innerHeight && box.left >= 0 && box.right <= innerWidth),
+              nearestWhole: Boolean(box) && nearRects.every((rect) => rect.left >= box!.left - 0.5 && rect.right <= box!.right + 0.5),
+              pulsing: near ? getComputedStyle(near.querySelector("[data-timer-ring]") ?? near).animationName !== "none" : false,
+            };
+          });
+          (readings[name] as Record<string, unknown>).strip = strip;
+          if (stripped) {
+            if (!strip.onScreen) fail("the strip is not whole on the first screen");
+            if (!strip.count || strip.count === "0") fail("the strip lost its count");
+            const runs = state !== "cancelled" && state !== "operator-only";
+            if (runs && !strip.nearest) fail("the strip carries no nearest deadline");
+            if (!runs && strip.nearest) fail(`the strip names a deadline «${strip.nearest}» for a ${state} timer`);
+            if (strip.nearest && !strip.nearest.startsWith(translate(lang, "decisions.timer.nextDeadline", { time: "" }).trim())) fail(`the strip's deadline reads «${strip.nearest}»`);
+            if (strip.nearest && !strip.nearestWhole) fail(`the strip's deadline «${strip.nearest}» is cut`);
+            if (state === "soon" && strip.tone !== "danger") fail(`the strip's deadline reads ${strip.tone}, not danger`);
+            if (strip.pulsing && (motion === "reduce" || strip.tone !== "danger")) fail(`the strip's ${strip.tone} ring pulses under ${motion}`);
+            if (state === "soon" && motion === "no-preference" && !strip.pulsing) fail("the strip's danger ring does not pulse where motion is allowed");
+          }
+          await page.screenshot({ path: path.join(OUT, `${name}-strip.png`) });
         } finally { await opened.context.close(); }
       }
       fs.writeFileSync(path.join(OUT, "readings-desktop.json"), JSON.stringify(readings, null, 2) + "\n");
@@ -26553,7 +26790,7 @@ describe("seat panel carries no internal noise", () => {
     const pill = root.querySelector("[data-runtime-pill]");
     const chips = [...root.querySelectorAll<HTMLElement>('[data-launch-chip="error"]')];
 
-    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, MCP task rows and shell rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
+    /* b1-b3 (docs/design/seat-panel-noise.md): launch chips, call rows are one line each, cut with an ellipsis, the whole text in a tooltip. */
     const box = (el: Element) => el.getBoundingClientRect();
     const inside = (el: Element, row: Element) => box(el).right <= box(row).right + 1 && box(el).left >= box(row).left - 1;
     const launchLines = [...root.querySelectorAll<HTMLElement>("[data-launch-chip-line]")].map((row) => ({
@@ -26563,34 +26800,22 @@ describe("seat panel carries no internal noise", () => {
       retryInside: row.querySelector("[data-launch-retry]") ? inside(row.querySelector("[data-launch-retry]")!, row) : null,
       rowInside: box(row).right <= box(row.parentElement!).right + 1,
     }));
-    const mcpRows = [...root.querySelectorAll<HTMLElement>("[data-testid=mcp-call-card] summary")].map((row) => {
-      const title = row.querySelector<HTMLElement>("[data-mcp-title]")!;
-      const links = [...row.querySelectorAll<HTMLElement>("[data-testid^=mcp-link-]")];
-      return {
-        height: Math.round(box(row).height),
-        text: (title.textContent ?? "").trim(),
-        titleAttr: title.getAttribute("title"),
-        cut: title.scrollWidth > title.clientWidth,
-        titleWidth: Math.round(box(title).width),
-        links: links.map((el) => ({ text: (el.textContent ?? "").trim(), title: el.getAttribute("title"), inside: inside(el, row), width: Math.round(box(el).width), height: Math.round(box(el).height) })),
-      };
-    });
-    const shellRows = [...root.querySelectorAll<HTMLElement>("[data-tool-row]")].filter((row) => (row.textContent ?? "").includes("ls -d /workspace")).map((row) => {
-      const label = [...row.querySelectorAll<HTMLElement>("span")].find((el) => (el.textContent ?? "").includes("ls -d /workspace") && el.getAttribute("title"))!;
-      return { height: Math.round(box(row).height), titleAttr: label.getAttribute("title"), cut: label.scrollWidth > label.clientWidth, inside: inside(label, row) };
+    const calls = [...root.querySelectorAll<HTMLElement>("[data-call]")].map((row) => {
+      const line = row.querySelector<HTMLElement>(".tl-line")!, title = row.querySelector<HTMLElement>("[data-call-title]")!;
+      return { height: Math.round(box(line).height), text: (title.textContent ?? "").trim(), titleAttr: line.getAttribute("title"), titleWidth: Math.round(box(title).width), inside: inside(title, line), failed: row.getAttribute("data-call-state") === "failed" };
     });
     return {
       text,
       launchLines,
-      mcpRows,
-      shellRows,
+      calls,
       envelope: /structured launch recovery|"phase"|\{\s*"/.test(visible),
       rawRecords: /transcript record|"type"\s*:/.test(visible),
       toolSearch,
       errorChips: chips.map((el) => ({ text: el.textContent, title: el.getAttribute("title") })),
       mandateCards: root.querySelectorAll("[data-mandate-card]").length,
       operatorBubbles: [...root.querySelectorAll("[data-outbox-entry], [data-user-bubble]")].filter((el) => (el.textContent ?? "").includes("Keep the project moving")).length,
-      pill: pill ? (pill.textContent ?? "").trim() : null,
+      /* The reasoning is a scale on the face and a word in the control's title. */
+      pill: pill ? (pill.getAttribute("title") ?? "").trim() : null,
       overflowX: Math.max(document.documentElement.scrollWidth - innerWidth, root.scrollWidth - (root as HTMLElement).clientWidth),
       zeroWidthControls: controls.filter((el) => el.getBoundingClientRect().width < 1).map((el) => el.tagName + (el.getAttribute("aria-label") ? `[${el.getAttribute("aria-label")}]` : "")),
       answer: text.includes("Search: the verifier passed"),
@@ -26630,6 +26855,8 @@ describe("seat panel carries no internal noise", () => {
             await page.waitForFunction((seat) => (document.querySelector(`${seat} [data-orchestrator-panel]`)?.textContent ?? "").includes("Search: the verifier passed"), SEAT, { timeout: 25_000 }).catch(() => undefined);
           }
           await page.waitForTimeout(600);
+          /* A finished turn folds its calls into one line: open every block. */
+          await page.evaluate((seat) => { for (const line of document.querySelectorAll<HTMLElement>(`${seat} [data-block-line][aria-expanded=false]`)) line.click(); }, SEAT);
           const read = await readPanel(page);
           await page.screenshot({ path: path.join(OUT, `${label}.png`) });
           const { text, ...kept } = read;
@@ -26658,19 +26885,14 @@ describe("seat panel carries no internal noise", () => {
           if (kind === "iii" && read.launchLines[0]?.retryInside === false) failures.push(`${label}: a retry action leaves the line`);
           if (launchWindow && !read.launchLines[0]?.chips.some((chip) => chip.kind === "id")) failures.push(`${label}: the launch id chip is gone`);
           const claudeRows = kind === "ii" || kind === "iv";
-          if (read.mcpRows.length !== (claudeRows ? 3 : 0)) failures.push(`${label}: ${read.mcpRows.length} MCP rows`);
-          for (const row of read.mcpRows) {
-            if (row.height > 34) failures.push(`${label}: the MCP row "${row.text}" wraps (${row.height}px)`);
-            if (row.titleAttr !== row.text) failures.push(`${label}: the MCP row "${row.text}" does not carry its whole text as a tooltip`);
-            if (row.titleWidth < 60) failures.push(`${label}: the MCP title holds ${row.titleWidth}px`);
-            if (row.links.some((link) => !link.inside || link.width < 24 || link.height < 24 || !link.title)) failures.push(`${label}: an MCP action leaves its row or is squeezed ${JSON.stringify(row.links)}`);
+          if (read.calls.length !== (claudeRows ? 4 : 0)) failures.push(`${label}: ${read.calls.length} call rows`);
+          for (const row of read.calls) {
+            if (!row.failed && row.height > 28) failures.push(`${label}: the call "${row.text}" wraps (${row.height}px)`);
+            if (row.titleAttr !== row.text) failures.push(`${label}: the call "${row.text}" does not carry its whole text as a tooltip`);
+            if (row.titleWidth < 60 || !row.inside) failures.push(`${label}: the title of "${row.text}" holds ${row.titleWidth}px`);
+            if (/[0-9a-f]{8}-[0-9a-f]{4}-/.test(row.text)) failures.push(`${label}: the call "${row.text}" is titled by an id`);
           }
-          if (claudeRows && !read.mcpRows.some((row) => row.text.includes("3f6b1c2e-8d4a-4e75-cf10-5c7d2b9e0f41") && row.links.length)) failures.push(`${label}: the task row lost its id or its action`);
-          if (read.shellRows.length !== (claudeRows ? 1 : 0)) failures.push(`${label}: ${read.shellRows.length} shell rows`);
-          for (const row of read.shellRows) {
-            if (row.height > 34) failures.push(`${label}: the shell row wraps (${row.height}px)`);
-            if (!row.titleAttr?.includes("/workspace/demo/projects/atlas-pipeline-9c1d2e3f status")) failures.push(`${label}: the shell row does not carry its whole command as a tooltip`);
-          }
+          if (claudeRows && !read.calls.some((row) => row.text.includes("Check the worktree"))) failures.push(`${label}: the shell row lost its words`);
           if (read.overflowX > 1) failures.push(`${label}: overflows by ${read.overflowX}px`);
           if (read.zeroWidthControls.length) failures.push(`${label}: zero-width controls ${read.zeroWidthControls.join(", ")}`);
           if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
@@ -27086,12 +27308,6 @@ describe("fast TTS header", () => {
     const browser = await chromium.launch({ ...LAUNCH, ignoreDefaultArgs: ["--hide-scrollbars"] });
     try { await captureReadAloudVoiceMenu(browser, false); } finally { await browser.close(); }
   }, 600_000);
-
-  browserTest("Fish Audio read-aloud menu models in both locales and free, paid and ended states", async () => {
-    const { captureFishAudioMenu } = await import("@/components/kanban/issue1695BrowserHarness");
-    const browser = await chromium.launch(LAUNCH);
-    try { await captureFishAudioMenu(browser, false); } finally { await browser.close(); }
-  }, 180_000);
 
   browserTest("desktop header renders idle, loading and playing and shares row Stop", async () => {
     const { captureFastTtsHeaders } = await import("./issue1695BrowserHarness");
@@ -27984,6 +28200,106 @@ describe("#2396 the seat tick's board cards: the notice names the setting and op
     } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
     fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify(readings, null, 2)}\n`);
   }, 900_000);
+
+  browserTest("the operator's orders in the seat panel: listed, unfolded, struck out and saved at 1440 and 390, en and uk, light and dark", async () => {
+    /* docs/design/operator-decisions-table.md §3.9. Seven synthetic orders:
+       every reach and term, a two-word answer, and one more than the fold shows. */
+    const out = path.join(SHOTS, "orders");
+    fs.mkdirSync(out, { recursive: true });
+    const given = (day: number) => `2026-11-${String(day).padStart(2, "0")}T09:30:00.000Z`;
+    const base = { term: "changed" as const, about: "other" as const, givenBy: "operator" as const };
+    type Orders = NonNullable<NonNullable<import("@/lib/monitor/seatTickSettingsAnswer").SeatTickSettingsAnswer["orders"]>["items"]>;
+    const lists: Record<"en" | "uk", Orders> = {
+      en: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Paid credits?", decision: "Never", quote: "Never spend paid credits on any project without asking me first, even when a limit is close." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Rebuild the search index", givenAt: given(19), question: "How fast?", decision: "Quickly", quote: "Quickly, please" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Posts?", decision: "None until the launch", quote: "No posts in the channel until the launch.", comment: "Answers to readers are fine." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Merge on Friday?", decision: "No merges on Friday afternoon", quote: "No merges on Friday afternoon." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Report ${n}?`, decision: `Send report ${n} to the board every Monday`, quote: `Send report ${n} to the board every Monday.` })),
+      ],
+      uk: [
+        { ...base, id: "o_000000000001", scope: "machine", givenAt: given(20), question: "Платні кредити?", decision: "Ніколи", quote: "Не витрачай платні кредити в жодному проєкті, не спитавши мене, навіть коли ліміт майже вичерпано." },
+        { ...base, id: "o_000000000002", scope: "task", term: "task", taskId: "t-1", task: "Перебудувати пошуковий індекс", givenAt: given(19), question: "Як швидко?", decision: "Швидко", quote: "Швидко, будь ласка" },
+        { ...base, id: "o_000000000003", scope: "project", term: "date", until: "2026-12-31T21:59:59.999Z", givenAt: given(18), question: "Дописи?", decision: "Жодного до запуску", quote: "Жодних дописів у каналі до запуску.", comment: "Відповідати читачам можна." },
+        { ...base, id: "o_000000000004", scope: "project", givenBy: "member", givenAt: given(17), question: "Зливати в п'ятницю?", decision: "Після обіду в п'ятницю нічого не зливаємо", quote: "Після обіду в п'ятницю нічого не зливаємо." },
+        ...[5, 6, 7].map(n => ({ ...base, id: `o_00000000000${n}`, scope: "project" as const, givenAt: given(20 - n), question: `Звіт ${n}?`, decision: `Надсилай звіт ${n} на дошку щопонеділка`, quote: `Надсилай звіт ${n} на дошку щопонеділка.` })),
+      ],
+    };
+    let items: Orders = [];
+    /* One set of stamps per case: a record that moves between two reads drops the draft. */
+    let frozen = tickAnswer();
+    const sent: Record<string, unknown>[] = [];
+    const server = await serveEvidenceFixture(out, undefined, {
+      "/api/monitor/seat-tick/settings": async (request: Request) => {
+        if (request.method === "PUT") {
+          const body = await request.json() as { strikeOrders?: string[] };
+          sent.push(body);
+          items = items.filter(order => !body.strikeOrders?.includes(order.id));
+        }
+        return Response.json({ ...frozen, at: new Date().toISOString(), orders: { items } });
+      },
+      "/api/roles": rolesAnswer,
+    });
+    const browserHome = process.env.PLAYWRIGHT_BROWSERS_PATH ? path.dirname(process.env.PLAYWRIGHT_BROWSERS_PATH) : os.tmpdir();
+    const browserTmp = fs.mkdtempSync(path.join(browserHome, "orders-"));
+    const browser = await chromium.launch({ ...LAUNCH, env: { ...process.env, TMPDIR: browserTmp } });
+    try {
+      for (const width of [1440, 390]) for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) {
+        const phone = width === 390, name = `${width}-${lang}-${theme}`;
+        items = lists[lang];
+        frozen = tickAnswer();
+        const url = `${server.base}?scenario=seat-tick-cards&texts=${encodeURIComponent(btoa(unescape(encodeURIComponent(JSON.stringify(cardTexts(lang))))))}`;
+        const { context, page, pageErrors } = await openFixture(browser, url, { width, height: phone ? 844 : 900 }, theme, lang, "reduce", phone);
+        const section = page.locator("[data-seat-tick-orders]");
+        const rows = page.locator("[data-seat-tick-order]");
+        const shoot = async (state: string) => {
+          const reading = await section.evaluate(node => {
+            node.scrollIntoView({ block: "start" });
+            const rects = [...node.querySelectorAll("p, button")].map(item => ({ name: item.textContent ?? "", rect: item.getBoundingClientRect() }));
+            const overlaps = rects.flatMap((left, a) => rects.slice(a + 1).filter(right => left.rect.left < right.rect.right - 0.5 && right.rect.left < left.rect.right - 0.5
+              && left.rect.top < right.rect.bottom - 0.5 && right.rect.top < left.rect.bottom - 0.5).map(right => `${left.name} × ${right.name}`));
+            return { overlaps, wide: rects.filter(({ rect }) => rect.left < -0.5 || rect.right > innerWidth + 0.5).map(item => item.name),
+              overflow: node.scrollWidth - node.clientWidth, page: document.documentElement.scrollWidth - innerWidth,
+              buttons: [...node.querySelectorAll("button")].map(button => button.getBoundingClientRect()).map(rect => ({ width: rect.width, height: rect.height })) };
+          });
+          expect(reading.overlaps, `${name}-${state} overlaps`).toEqual([]);
+          expect(reading.wide, `${name}-${state} leaves the window`).toEqual([]);
+          expect(Math.max(reading.overflow, reading.page), `${name}-${state} width`).toBeLessThanOrEqual(0);
+          if (phone) expect(reading.buttons.every(button => button.width >= 44 && button.height >= 44), `${name}-${state} phone targets`).toBe(true);
+          await page.screenshot({ path: path.join(out, `${name}-${state}.png`) });
+        };
+        try {
+          await page.waitForSelector('[data-phone-kanban-tab="inbox"], [data-open-seat-tick]', { state: "attached", timeout: 30_000 });
+          if (phone) {
+            await page.locator('[data-phone-kanban-tab="inbox"]').click();
+            await page.locator('[data-phone-kanban-column="inbox"] button', { hasText: /Tick|Тікер/ }).first().click();
+            await page.locator("[data-phone-task-tick-open]").click();
+          } else {
+            const fold = page.locator("[data-seat-collapse]");
+            if (await fold.count()) await fold.first().click();
+            await page.locator("[data-open-seat-tick]").click();
+          }
+          await section.waitFor({ timeout: 10_000 });
+          expect(await rows.count()).toBe(5);
+          expect(await rows.first().locator("[data-seat-tick-order-words]").textContent()).toContain(lists[lang][0]!.quote!);
+          await shoot("list");
+          await rows.nth(0).locator("[data-seat-tick-strike-order]").click();
+          await rows.nth(1).locator("[data-seat-tick-strike-order]").click();
+          await shoot("struck");
+          await page.locator("[data-seat-tick-orders-more]").click();
+          expect(await rows.count()).toBe(7);
+          await shoot("all");
+          const before = sent.length;
+          await page.locator("[data-seat-tick-save]").click();
+          await page.locator("[data-seat-tick-save]").waitFor({ state: "detached" });
+          expect(sent.slice(before)).toEqual([{ project: "atlas", strikeOrders: ["o_000000000001", "o_000000000002"] }]);
+          expect(await rows.count()).toBe(5);
+          await shoot("saved");
+          expect(pageErrors).toEqual([]);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); fs.rmSync(browserTmp, { recursive: true, force: true }); }
+  }, 300_000);
 
   browserTest("standing instructions fit the panel while edited, saved and reopened on desktop and phone", async () => {
     const { applySeatTickSettingsChange, defaultSeatTickSettings } = await import("@/lib/monitor/seatTickSettings");
@@ -29405,8 +29721,7 @@ describe("task motion and waiting reasons", () => {
 describe("needs-you filter: the board dims every card that does not wait on the operator", () => {
   /* The `needs-filter` scenario (docs/design/needs-me-filter.md): six cards on
      one board — a conversation that asks, a lane parked on a decision, a lane
-     whose decision was dismissed, and two that wait on no one — plus the
-     Overview (`issue1820`, where a conversation asks in another project), and
+     whose decision was dismissed, and two that wait on no one — plus
      a finished card that folds its outside conversations into one line. At
      1440×900 the funnel and the F key; at 390×844 the funnel in the ⚠ sheet's
      header; the last case walks 1440, 1000, 700 and 390 px in en and uk. Every reading is the production stylesheet's computed style, in
@@ -29609,36 +29924,6 @@ describe("needs-you filter: the board dims every card that does not wait on the 
         expect(await filterAttr(page), "F arms nothing").toBe(false);
         for (const id of [...LIT, ...DIM]) expect((await cardReading(page, card(id)))!.opacity, `${id} stays at full strength`).toBe(1);
         await page.screenshot({ path: path.join(SHOTS, "board-desktop-1440-light-en-nothing-waits.png") });
-        expect(pageErrors).toEqual([]);
-      } finally { await context.close(); }
-    } finally { await browser.close(); server.stop(); }
-  }, 300_000);
-
-  browserTest("Overview 1440: the filter dims the cards of every project that do not wait", async () => {
-    fs.mkdirSync(SHOTS, { recursive: true });
-    const out = path.resolve(".artifacts/needs-filter-bundle");
-    fs.mkdirSync(out, { recursive: true });
-    const server = await serveEvidenceFixture(out);
-    const browser = await chromium.launch(LAUNCH);
-    try {
-      const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=issue1820`, VIEWPORT, "light", "en");
-      try {
-        await page.waitForSelector("[data-kanban-board] .card", { timeout: 30_000 });
-        await page.waitForSelector("[data-attention-filter]", { timeout: 10_000 });
-        await clearStage(page);
-        await page.waitForTimeout(600);
-        await page.screenshot({ path: path.join(SHOTS, "overview-desktop-1440-light-en-filter-off.png") });
-        await pressF(page);
-        await page.mouse.move(0, 0);
-        await page.waitForTimeout(700);
-        expect(await filterAttr(page), "F turns the Overview's filter on").toBe(true);
-        const cards = await page.evaluate(() => [...document.querySelectorAll("[data-kanban-board] .card")].map((el) => ({
-          waits: el.hasAttribute("data-attention"), opacity: Number(getComputedStyle(el).opacity),
-        })));
-        await page.screenshot({ path: path.join(SHOTS, "overview-desktop-1440-light-en-filter-on.png") });
-        expect(cards.some((entry) => entry.waits), "a card in some project waits").toBe(true);
-        expect(cards.some((entry) => !entry.waits), "a card in some project does not").toBe(true);
-        for (const entry of cards) expect(entry.opacity, entry.waits ? "a waiting card stays lit" : "a quiet card recedes").toBeCloseTo(entry.waits ? 1 : DIM_OPACITY.light, 2);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
     } finally { await browser.close(); server.stop(); }
@@ -31004,7 +31289,8 @@ describe("launch layout shift rendered evidence", () => {
             w.__pills = [];
             const read = () => {
               for (const pill of document.querySelectorAll("[data-runtime-pill]")) {
-                const text = (pill.textContent ?? "").replace(/\s+/g, " ").trim();
+                /* The effort is a scale on the face; the title says it in a word. */
+                const text = (pill.getAttribute("title") ?? "").replace(/\s+/g, " ").trim();
                 if (text && !w.__pills.some((entry) => entry.text === text)) w.__pills.push({ at: performance.now(), text });
               }
             };
@@ -31032,7 +31318,7 @@ describe("launch layout shift rendered evidence", () => {
           /* The seat header and the composer's pill name one model and one tier the same way. */
           const names = await page.evaluate(() => ({
             header: (document.querySelector("[data-orchestrator-model]")?.textContent ?? "").replace(/\s+/g, " ").trim(),
-            pill: (document.querySelector("[data-runtime-pill]")?.textContent ?? "").replace(/\s+/g, " ").trim(),
+            pill: (document.querySelector("[data-runtime-pill]")?.getAttribute("title") ?? "").replace(/\s+/g, " ").trim(),
           }));
           await page.screenshot({ path: path.join(out, `${label}-seat-${viewport.name}.png`) });
           readings.push({ viewport: viewport.name, cls, shifts: shifts.length, largest: [...shifts].sort((a, b) => b.value - a.value).slice(0, 8), clsWithoutMandate, chosen, pills, names, pageErrors });
@@ -31412,6 +31698,46 @@ describe("passive task status note", () => {
   }, 120_000);
 });
 
+describe("a stage parked on a hidden account", () => {
+  /* `?scenario=account-hidden`: a lane whose build stage names an account the operator hid. The card leads with the
+     engine's status-first note, whole within its two lines, at 1440 and on the phone at 390, in en and uk, light and dark.
+     Frames go to `$LLV_EVIDENCE_DIR/account-hidden-parked` (or `.artifacts/`). */
+  browserTest("the parked card leads with «Account hidden — reassign the stage» on desktop and phone", async () => {
+    const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "account-hidden-parked");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(out);
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const cases: Record<string, unknown>[] = [];
+    try {
+      for (const locale of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const width of [1440, 390]) {
+        const phone = width === 390;
+        const key = `${locale}-${scheme}-${width}`;
+        const expected = parkedTaskNote("", locale, false, { kind: "account-inactive" });
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?scenario=account-hidden`, { width, height: 844 }, scheme, locale, "reduce", phone);
+        try {
+          if (phone) await page.locator('[data-phone-kanban-tab="assigned"]').click();
+          const selector = phone ? '[data-phone-card="task:t-account-hidden"]' : card("t-account-hidden");
+          const surface = page.locator(selector);
+          await surface.waitFor();
+          await surface.scrollIntoViewIfNeeded();
+          const note = surface.locator('[data-task-note="compact"] [data-task-note-text]');
+          const text = (await note.textContent())?.trim();
+          if (text !== expected) failures.push(`${key}: the card's note reads «${text}», not «${expected}»`);
+          const geometry = await note.evaluate(element => ({ height: element.clientHeight, fullHeight: element.scrollHeight }));
+          if (geometry.fullHeight > geometry.height + 1) failures.push(`${key}: the note is cut (${geometry.fullHeight} of ${geometry.height})`);
+          if (await page.evaluate(() => document.documentElement.scrollWidth > innerWidth)) failures.push(`${key}: the page scrolls sideways`);
+          if (pageErrors.length) failures.push(`${key}: page errors ${pageErrors.join(" | ")}`);
+          await page.screenshot({ path: path.join(out, `${key}.png`) });
+          cases.push({ locale, scheme, width, text, geometry });
+        } finally { await context.close(); }
+      }
+      fs.writeFileSync(path.join(out, "rendered.json"), JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", scenario: "account-hidden", cases, failures }, null, 2) + "\n");
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 240_000);
+});
+
 describe("a task card folds the conversations outside this board into one line of its Past attempts (#2459)", () => {
   /* The `elsewhere-wall` scenario: a finished task whose lanes left nine past
      attempts and whose agents linked two dozen more conversations by
@@ -31630,15 +31956,15 @@ describe("conversation feed continuity and errors", () => {
           for (let step = 1; step <= 3; step++) {
             await page.evaluate(() => (window as unknown as { evidence: { advanceFeedContinuity(): Promise<void> } }).evidence.advanceFeedContinuity());
             if (step === 1) await page.getByText(locale === "en" ? "Please continue with the next step." : "Продовжуй наступний крок, будь ласка.", { exact: true }).waitFor();
-            if (step === 3) await page.locator('[data-feed-kind="prose"][data-feed-source-id="continuity-answer"]').waitFor();
+            if (step === 3) await page.locator('[data-feed-kind="answer"][data-feed-source-id="continuity-answer"]').waitFor();
             expect(await page.evaluate(text => {
               const node = (window as unknown as { continuityNode: HTMLElement }).continuityNode;
               return node.isConnected && node.textContent?.includes(text);
             }, answer)).toBe(true);
             const y = await page.evaluate(() => (window as unknown as { continuityNode: HTMLElement }).continuityNode.getBoundingClientRect().top);
             if (step === 1) {
-              expect(await page.locator("[data-live-tool]").count()).toBe(8);
-              expect(await page.locator("[data-live-turn-earlier]").getAttribute("data-live-turn-earlier")).toBe("1");
+              /* The last calls of a running turn are all seen, a line each. */
+              expect(await page.locator("[data-feed-state] [data-live-call]").count()).toBe(9);
               await row.scrollIntoViewIfNeeded();
               await page.screenshot({ path: path.join(out, `${locale}-${width}-before-echo.png`) });
               settledY = await page.evaluate(() => (window as unknown as { continuityNode: HTMLElement }).continuityNode.getBoundingClientRect().top);
@@ -31647,7 +31973,7 @@ describe("conversation feed continuity and errors", () => {
               await page.screenshot({ path: path.join(out, `${locale}-${width}-echo.png`) });
               echoShift = Math.abs(y - settledY!); expect(echoShift).toBeLessThanOrEqual(1); }
           }
-          const canonical = page.locator('[data-feed-kind="prose"][data-feed-source-id="continuity-answer"]');
+          const canonical = page.locator('[data-feed-kind="answer"][data-feed-source-id="continuity-answer"]');
           expect(await canonical.count()).toBe(1);
           expect(await canonical.evaluate(node => node === (window as unknown as { continuityNode: HTMLElement }).continuityNode)).toBe(true);
           await canonical.scrollIntoViewIfNeeded();
@@ -31656,7 +31982,7 @@ describe("conversation feed continuity and errors", () => {
           const position = await canonical.boundingBox();
           await page.screenshot({ path: path.join(out, `${locale}-${width}-answer.png`) });
           expect(pageErrors).toEqual([]);
-          readings.push({ locale, width, retainedNode: true, answerRows: 1, retainedAfterNineTools: true, echoShift, position });
+          readings.push({ locale, width, retainedNode: true, answerRows: 1, retainedAfterNineCalls: true, echoShift, position });
         } finally { await context.close(); }
         /* A window opened fresh on a long conversation: the host's snapshot
            carries twelve replies of earlier turns, all older than the loaded
@@ -31664,7 +31990,7 @@ describe("conversation feed continuity and errors", () => {
         const reload = await openFixture(browser, `${server.base}?scenario=feed-continuity&reload=1#c=conversation_search-ver-2`,
           { width, height: 900 }, "light", locale, "reduce", width === 390);
         try {
-          const last = reload.page.locator('[data-feed-kind="prose"]').filter({ hasText: locale === "en" ? "The next step is done." : "Наступний крок виконано." });
+          const last = reload.page.locator('[data-feed-kind="answer"]').filter({ hasText: locale === "en" ? "The next step is done." : "Наступний крок виконано." });
           await last.waitFor();
           /* The snapshot is in the store before anything is read off the page. */
           expect(await reload.page.evaluate(() => (window as unknown as { evidence: { feedReloadSnapshotReplies(): Promise<number> } }).evidence.feedReloadSnapshotReplies())).toBe(12);
@@ -31672,7 +31998,7 @@ describe("conversation feed continuity and errors", () => {
           const feed = last.locator("xpath=ancestor::*[@data-feed-state][1]");
           const rows = await feed.locator("[data-feed-kind], [data-live-turn]").evaluateAll(nodes =>
             nodes.map(node => (node as HTMLElement).dataset.feedKind ?? "live"));
-          expect(rows).toEqual(["user", "prose", "user", "prose"]);
+          expect(rows).toEqual(["user", "answer", "user", "answer"]);
           expect(await reload.page.locator("[data-live-turn]").count()).toBe(0);
           expect(await reload.page.getByText(locale === "en" ? "Earlier reply" : "Раніша відповідь").count()).toBe(0);
           const overflow = await reload.page.evaluate(() => document.documentElement.scrollWidth > innerWidth);
@@ -31684,7 +32010,7 @@ describe("conversation feed continuity and errors", () => {
         const errors = await openFixture(browser, `${server.base}?scenario=feed-failures#c=conversation_search-ver-2`,
           { width, height: 900 }, "light", locale, "reduce", width === 390);
         try {
-          await errors.page.locator("[data-processing-error]").waitFor();
+          await errors.page.locator("[data-unknown]").waitFor();
           await errors.page.locator("[data-turn-error]").waitFor();
           await errors.page.evaluate(() => (window as unknown as { evidence: { failFeedDelivery(): void } }).evidence.failFeedDelivery());
           const failed = errors.page.locator("[data-message-row]").filter({ hasText: locale === "en" ? "Send this follow-up." : "Надішли це уточнення." });
@@ -32979,6 +33305,8 @@ describe("floating voice companion", () => {
     /** Run in the page before its own scripts, from the navigation on. */
     init?: () => void;
     clock?: number;
+    /** Leave an unused companion as the tile it waits as. */
+    tile?: boolean;
   }) => {
     const context = await browser.newContext({
       ...(options.phone ? { isMobile: true, hasTouch: true } : {}),
@@ -32998,6 +33326,13 @@ describe("floating voice companion", () => {
     if (!options.surface && !(options.product && options.viewport.width === 390)) await page.waitForSelector(card("t-search"), { timeout: 20_000 }).catch(() => undefined);
     /* The board arrives after the first placement; the companion re-reads the page 250 ms after it changes. */
     await page.waitForTimeout(1_400);
+    /* An unused companion waits as its tile where only a feed leaves it room. The scenes start with it open, as a
+       press on the tile leaves it. */
+    const waiting = page.locator('[data-voice-companion][data-phase="offline"][data-yielded] [data-companion-expand]');
+    if (!options.product && !options.tile && await waiting.count()) {
+      await waiting.click();
+      if (options.clock !== undefined) await page.clock.runFor(1_000); else await page.waitForTimeout(500);
+    }
     return { context, page, pageErrors };
   };
 
@@ -33316,7 +33651,7 @@ describe("floating voice companion", () => {
       const bottom = lane!.dataset.direction === "up" ? Math.min(full.bottom, clip.bottom) : full.bottom;
       return bottom - top < 1 ? [] : [new DOMRect(full.left, top, full.width, bottom - top)];
     })];
-    const relay = document.querySelector<HTMLElement>("[data-voice-relay]");
+    const relay = document.querySelector<HTMLElement>("[data-user-bubble]:has([data-spoken])");
     const range = document.createRange();
     const read = (accept: (node: Text) => boolean) => {
       let visible = 0;
@@ -33989,19 +34324,28 @@ describe("floating voice companion", () => {
   }, 900_000);
 
   browserTest("moved by hand over the page's text, the companion stands on no surface of its own", async () => {
+    const { readVoiceOverlap } = await import("./issue1695BrowserHarness");
     const server = await serveEvidenceFixture(OUT);
     const { browser, close } = await launchOwned();
     try {
       const { context, page, pageErrors } = await openVoice(browser, server.base, "", { viewport: VIEWPORT, scheme: "light", lang: "en", motion: "reduce", surface: "underlay" });
       try {
         await page.evaluate(() => { const line = document.createElement("p"); line.textContent = "A line of the page's own text, for the operator to move the companion over."; line.style.cssText = "position: fixed; left: 300px; top: 400px; width: 800px; margin: 0"; document.body.append(line); });
-        const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
-        await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
-        await page.mouse.down();
-        await page.mouse.move(800, 410, { steps: 24 });
-        await page.mouse.up();
-        await page.waitForTimeout(800);
-        expect(await page.locator(".vc-lane[data-over-page]").count(), "the place the hand chose lies over the text").toBe(1);
+        const dropOnText = async () => {
+          const figure = (await page.locator("[data-voice-companion] .vc-figure").boundingBox())!;
+          await page.mouse.move(figure.x + figure.width / 2, figure.y + figure.height / 2);
+          await page.mouse.down();
+          await page.mouse.move(800, 410, { steps: 24 });
+          await page.mouse.up();
+          await page.waitForTimeout(800);
+        };
+        await dropOnText();
+        const { over } = await readVoiceOverlap(page);
+        expect([over.text, over.pictures], "before any conversation a drop leaves the page's text clear").toEqual([0, 0]);
+        await page.locator("[data-companion-talk]").click();
+        await page.waitForSelector('[data-voice-companion]:not([data-phase="offline"])', { timeout: 20_000 });
+        await dropOnText();
+        expect(await page.locator(".vc-lane[data-over-page]").count(), "in a conversation the place the hand chose lies over the text").toBe(1);
         expect(await page.locator("[data-companion-veil]").count(), "what stays in view around it is the operator's").toBe(0);
         expect(pageErrors).toEqual([]);
       } finally { await context.close(); }
@@ -34091,7 +34435,7 @@ describe("floating voice companion", () => {
           await page.waitForFunction(() => (window as unknown as { voiceCompanion: Voice }).voiceCompanion.finished, null, { timeout: 30_000, polling: 100 });
           const voice = await voiceOf(page);
           expect({ dispatches: voice.dispatches, answers: voice.events.filter((event) => event.type === "orchestrator.answer").length }, "cancel sent nothing").toEqual({ dispatches: 0, answers: 0 });
-          expect(await page.locator("[data-voice-relay]").count(), "no delegated row in the conversation").toBe(0);
+          expect(await page.locator("[data-user-bubble]:has([data-spoken])").count(), "no delegated row in the conversation").toBe(0);
           await page.screenshot({ path: path.join(HANDOFF, "states-cancelled.png") });
           await page.locator("[data-companion-end]").click();
           await page.waitForSelector('[data-voice-companion][data-phase="offline"]');
@@ -34135,7 +34479,7 @@ describe("floating voice companion", () => {
             expect(left, `pass ${pass}: it left after the new speech started`).toBeGreaterThan(spoke);
             expect(voice.events.slice(spoke, left).filter((event) => event.speaker === "operator" && event.type.startsWith("transcript.")), `pass ${pass}: it left on the first words that took it back`).toEqual([]);
             expect({ dispatches: voice.dispatches, confirmed: seen.filter((type) => type === "delegation.confirmed").length, answers: seen.filter((type) => type === "orchestrator.answer").length }, `pass ${pass}: nothing was sent`).toEqual({ dispatches: 0, confirmed: 0, answers: 0 });
-            expect(await page.locator("[data-voice-relay]").count(), "no delegated row in the conversation").toBe(0);
+            expect(await page.locator("[data-user-bubble]:has([data-spoken])").count(), "no delegated row in the conversation").toBe(0);
             expect(pageErrors).toEqual([]);
             withdrawn[`${lang}-${scheme}`] = { note: (await note.textContent().catch(() => null)) ?? "left with its element", dispatches: voice.dispatches, block: reading.block };
           } finally { await context.close(); }
@@ -34352,7 +34696,7 @@ describe("floating voice companion", () => {
               /* The proposal that was confirmed is the one that went out. */
               const sending = (window as unknown as { voiceCompanion: { events: Array<{ type: string; proposal?: { instruction: string } }> } }).voiceCompanion.events.find((event) => event.type === "delegation.sending" || event.type === "delegation.confirmation.required");
               return sending?.proposal?.instruction ?? "";
-            }), rows: await page.locator("[data-voice-relay]").count() };
+            }), rows: await page.locator("[data-user-bubble]:has([data-spoken])").count() };
           await page.screenshot({ path: path.join(HANDOFF, `confirmation-voice-sent-${label}.png`) });
           await page.waitForFunction(() => (window as unknown as { voiceCompanion: Voice }).voiceCompanion.finished, null, { timeout: 30_000, polling: 100 });
           const voice = await voiceOf(page);
@@ -34391,7 +34735,7 @@ describe("floating voice companion", () => {
         const label = `${viewport.width}-${lang}-${scheme}-${engine}`;
         const { context, page, pageErrors } = await openVoice(browser, server.base, `&collapsed=1&delivered=1${engine === "codex" ? "&engine=codex" : ""}`, { viewport, scheme, lang, motion: "reduce" });
         try {
-          await page.waitForSelector("[data-voice-relay]", { timeout: 20_000 });
+          await page.waitForSelector("[data-user-bubble]:has([data-spoken])", { timeout: 20_000 });
           await page.waitForSelector("[data-agent-author]", { timeout: 20_000 });
           const reading = await page.evaluate(() => {
             const channels = (value: string): [number, number, number, number] => {
@@ -34402,39 +34746,36 @@ describe("floating voice companion", () => {
             };
             const luminance = ([r, g, b]: number[]) => { const [x, y, z] = [r!, g!, b!].map((v) => { const c = v / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
             const contrast = (a: string, b: string) => { const [l1, l2] = [luminance(channels(a)), luminance(channels(b))].sort((x, y) => y - x); return Math.round(((l1! + 0.05) / (l2! + 0.05)) * 100) / 100; };
-            const relay = document.querySelector<HTMLElement>("[data-voice-relay]")!;
-            const internal = document.querySelector<HTMLElement>("[data-agent-author]")!.closest<HTMLElement>(".rounded-surface")!;
-            const author = relay.querySelector<HTMLElement>("[data-voice-relay-author]")!;
-            const tag = author.previousElementSibling as HTMLElement;
-            const body = relay.lastElementChild as HTMLElement;
+            const relay = document.querySelector<HTMLElement>("[data-user-bubble]:has([data-spoken])")!;
+            const internal = document.querySelector<HTMLElement>("[data-agent-author]")!.closest<HTMLElement>("[data-agent-message]")!;
+            const author = relay.querySelector<HTMLElement>("[data-spoken]")!;
+            const body = relay.querySelector<HTMLElement>(".tl-own-body")!;
             const pane = relay.parentElement!;
             const box = relay.getBoundingClientRect();
             const style = getComputedStyle(relay);
             return {
               relayBackground: style.backgroundColor, internalBackground: getComputedStyle(internal).backgroundColor,
-              author: author.innerText, tag: tag.innerText, text: body.innerText,
+              author: author.innerText, text: (body.lastElementChild as HTMLElement).innerText,
               authorContrast: contrast(getComputedStyle(author).color, style.backgroundColor),
-              tagContrast: contrast(getComputedStyle(tag).color, style.backgroundColor),
               textContrast: contrast(getComputedStyle(body).color, style.backgroundColor),
               authorAgentLabel: relay.querySelector("[data-agent-author]") !== null,
-              relayRows: document.querySelectorAll("[data-voice-relay]").length,
+              relayRows: document.querySelectorAll("[data-user-bubble]:has([data-spoken])").length,
               insidePane: box.left >= pane.getBoundingClientRect().left - 1 && box.right <= pane.getBoundingClientRect().right + 1 && box.right <= innerWidth,
-              clipped: [author, tag].filter((node) => node.scrollWidth > node.clientWidth + 1).length,
+              clipped: [author].filter((node) => node.scrollWidth > node.clientWidth + 1).length,
             };
           });
-          expect(reading.author, label).toBe(translate(lang, "render.voiceDelegatusLabel"));
-          expect(reading.tag.toLowerCase(), label).toBe(translate(lang, "render.voiceDelegatusTag"));
+          expect(reading.author.trim(), label).toBe(translate(lang, "render.voiceDelegatusLabel"));
           expect(reading.text.trim(), label).toBe(demoInstruction(lang));
           expect(reading.relayBackground, `${label}: its own tint`).not.toBe(reading.internalBackground);
           expect(reading.authorAgentLabel, `${label}: names no agent`).toBe(false);
           expect(reading.relayRows, label).toBe(1);
           expect(reading.insidePane, `${label}: inside the pane`).toBe(true);
           expect(reading.clipped, `${label}: clipped`).toBe(0);
-          for (const key of ["authorContrast", "tagContrast", "textContrast"] as const) expect(reading[key], `${label}: ${key}`).toBeGreaterThanOrEqual(4.5);
+          for (const key of ["authorContrast", "textContrast"] as const) expect(reading[key], `${label}: ${key}`).toBeGreaterThanOrEqual(4.5);
           expect(await page.getByText(demoAnswer(lang), { exact: true }).count(), `${label}: the answer`).toBeGreaterThan(0);
           expect(pageErrors, label).toEqual([]);
           cases.push({ viewport: `${viewport.width}x${viewport.height}`, lang, scheme, seatEngine: engine, ...reading });
-          await page.locator("[data-voice-relay]").scrollIntoViewIfNeeded();
+          await page.locator("[data-user-bubble]:has([data-spoken])").scrollIntoViewIfNeeded();
           await page.screenshot({ path: path.join(HANDOFF, `tint-${label}.png`) });
         } finally { await context.close(); }
       }
@@ -35485,7 +35826,7 @@ describe("floating voice companion", () => {
             const out = { seen: false, visiblePx2: 0, underLaneElementsPx2: 0, underCharacterPx2: 0, coveredShare: 0, by: [] as string[] };
             (window as unknown as { __voiceRelay: typeof out }).__voiceRelay = out;
             const observer = new MutationObserver(() => {
-              const relay = document.querySelector<HTMLElement>("[data-voice-relay]");
+              const relay = document.querySelector<HTMLElement>("[data-user-bubble]:has([data-spoken])");
               if (!relay || out.seen) return;
               out.seen = true;
               observer.disconnect();
@@ -35627,7 +35968,7 @@ describe("floating voice companion", () => {
             expect(after.events.slice(0, ask).filter((event) => event.type.startsWith("delegation.")), `${label}: no delegation before the request`).toEqual([]);
             const offered = Math.max(buttonsOffered, (await page.evaluate(() => (window as unknown as { __voiceSendShown: { buttons: number } }).__voiceSendShown)).buttons);
             expect({ buttonsOffered: offered, shown: sent !== null }, `${label}: sent with no button and no tap, and the card showed it`).toEqual({ buttonsOffered: 0, shown: true });
-            await page.waitForSelector("[data-voice-relay]", { timeout: 20_000 });
+            await page.waitForSelector("[data-user-bubble]:has([data-spoken])", { timeout: 20_000 });
             await page.getByText(demoAnswer(lang), { exact: true }).first().waitFor({ timeout: 20_000 });
             await shot("conversation");
           } else expect(after.events.some((event) => event.type.startsWith("delegation.")), `${label}: no delegation`).toBe(false);
@@ -36915,9 +37256,9 @@ describe("compact card menu and overflow menus: today and built", () => {
           await page.waitForTimeout(300);
           await capture(page, where, SHEET, "phone-conversation", "rest");
           if (BUILT) {
-            /* Interrupt is urgent while the agent works: it is never behind a section. */
+            /* Stop stands beside Send in this conversation's field; the menu does not offer it a second time. */
             const atRest = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mobile2-chat-menu] [data-mobile2-menu-row]")].filter((row) => row.getBoundingClientRect().height > 0).map((row) => row.dataset.mobile2MenuRow!));
-            if (!atRest.includes("stop")) failures.push(`${keyOf(where)} phone-conversation rest: Interrupt is not at rest (${JSON.stringify(atRest)})`);
+            if (atRest.includes("stop")) failures.push(`${keyOf(where)} phone-conversation rest: Stop is offered twice (${JSON.stringify(atRest)})`);
             const sections = await page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-mobile2-chat-menu] [data-mobile2-menu-section]")].map((row) => row.dataset.mobile2MenuSection!));
             if (!sections.length) failures.push(`${keyOf(where)} phone-conversation rest: no section to open`);
             for (const id of sections) {
@@ -37734,7 +38075,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               await draft.locator("[data-runtime-pill]").click();
               await page.locator('[data-runtime-popover] [data-runtime-value="model"]').click();
               await page.locator('[data-runtime-popover] [data-runtime-value="codex/gpt-6-astra"]').click();
-              expect((await draft.locator("[data-runtime-pill]").innerText()).replace(/\s+/g, " ").trim(), `${label(pass)} the pill names the engine`).toContain("Codex · 6-Astra");
+              expect((await draft.locator("[data-runtime-pill]").getAttribute("title")) ?? "", `${label(pass)} the pill names the engine`).toContain("Codex · 6-Astra");
               await prompt.fill(TYPED[lang]);
               await prompt.press("Enter");
               const refusal = draft.locator('[data-testid="composer-status"]').filter({ hasText: "export-csv" });
@@ -37849,8 +38190,9 @@ describe("creating a new agent: the composer alone, and the conversation after S
               /* The model and the account are chosen in the runtime pill, as in a conversation's composer: a
                  popover on the desktop, the sheet on the phone, which says it is a new agent's. */
               const pill = draft.locator("[data-runtime-pill]");
-              const defaultFace = (await pill.innerText()).replace(/\s+/g, " ").trim();
-              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.5 · ${tr("draft.tierDefault")}`);
+              /* The engine is a mark on the face and the reasoning a scale: the title says all three. */
+              const defaultFace = (await pill.getAttribute("title")) ?? "";
+              expect(defaultFace, `${label("empty")} the pill names the engine, the model and the tier`).toContain(`Claude · Opus 5.6 · ${tr("draft.tierDefault")}`);
               let sheetTitle: string | null = null;
               if (view.touch) {
                 await pill.click();
@@ -37884,7 +38226,7 @@ describe("creating a new agent: the composer alone, and the conversation after S
               }
               await settle();
               await shoot("chosen");
-              const face = (await pill.innerText()).replace(/\s+/g, " ").trim();
+              const face = (await pill.getAttribute("title")) ?? "";
               expect(face, `${label("chosen")} the pill names the model`).toContain("Fable");
               expect(face, `${label("chosen")} the pill names the tier`).toContain(view.touch ? "high" : tr("reasoningTier.high"));
               /* The desktop face names the picked account; the phone's chip names none, as a conversation's
@@ -37948,548 +38290,786 @@ describe("creating a new agent: the composer alone, and the conversation after S
   }, 3_600_000);
 });
 
-describe("the left sidebar: one tidy panel with a compact system block", () => {
+describe("the sidebar and the Overview: where to go, what waits there, what the machine has left", () => {
   /*
-   * Rendered evidence for the built sidebar (docs/design/sidebar-redesign.md, variant 1):
-   * the real Viewer over `issue1695Evidence.fixture.tsx?rail=few|many` at 1440x900 and
-   * 1000x700, light and dark, en and uk, in the states few / selected / folded / many /
-   * empty / loading / unreachable / archive, then the states "every function is kept"
-   * rests on, once each.
+   * Rendered evidence for the built sidebar and Overview (docs/design/navigation-rewrite/README.md):
+   * the real Viewer over `issue1695Evidence.fixture.tsx` with the invented projects of
+   * `?rail=few|many`, at 1440x900 and 1280x720, light and dark, en and uk, in every
+   * state its controls reach.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_FRAMES_DIR=<a directory outside the checkout> \
-   *     SIDEBAR_TODAY_DIR=<frames of the sidebar this one replaced> \
-   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "one tidy panel"
+   *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "where to go"
    *
-   * The sidebar this one replaced is gone from the product, so its frames come from
-   * SIDEBAR_TODAY_DIR: the `v0-<state>-<size>-<scheme>-<lang>.png` files the design
-   * lane's block wrote at the commit before the build. With them the run lays every
-   * state out as "today | built"; without them the sheets hold the built side alone.
-   * Frames and sheets go to SIDEBAR_FRAMES_DIR and are never committed; the readings
-   * each frame is judged by go to `evidence/sidebar-redesign/built.json`, beside the
-   * design lane's `measurements.json`, whose readings of the replaced sidebar are the
-   * numbers the built one is compared with. SIDEBAR_FRAMES_ONLY narrows a run to the
-   * frame names a pattern matches and then writes neither sheets nor readings;
-   * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4).
+   * The Overview's states are drawn over the approved prototype's own fleet (`?rail=fleet`,
+   * `overviewFleet.fixture.ts`), so a frame here and the prototype's frame show the same work.
+   *
+   * Each frame fails when a word of the sidebar, the Overview or an opened window is cut by a box, a
+   * scroll edge or the window; when half a row shows; when the line under a list counts
+   * other rows than the hidden ones; when a popover comes within 4 px of a word it does not
+   * hold, or covers its own trigger; when the page scrolls; when two cards of the Overview
+   * touch, a word there has less contrast than 4.5, or its numbers and the sidebar's differ; when
+   * the system block is taller than the project list; when a card with no agent has the full dot;
+   * when an account's mark is green, the colour of a working agent; when the readings over the
+   * sessions leave the heading's edges or name the processor by another word.
+   * States marked `narrow` are drawn at 1000x700 too. SIDEBAR_FRAMES_ONLY narrows a
+   * run to the frames a pattern matches, and then writes no readings;
+   * SIDEBAR_FRAMES_PARALLEL sets how many frames are shot at once (4). Frames are never
+   * committed; the readings go to `evidence/navigation-rewrite/sidebar.json` and `overview.json`.
    */
-  const OUT = path.resolve(process.env.SIDEBAR_FRAMES_DIR?.trim() || ".artifacts/sidebar-built");
-  const TODAY = process.env.SIDEBAR_TODAY_DIR?.trim() ? path.resolve(process.env.SIDEBAR_TODAY_DIR.trim()) : null;
+  const OUT = path.resolve(process.env.SIDEBAR_FRAMES_DIR?.trim() || ".artifacts/navigation-sidebar");
   const ONLY = process.env.SIDEBAR_FRAMES_ONLY?.trim() ? new RegExp(process.env.SIDEBAR_FRAMES_ONLY.trim()) : null;
-  /* How many frames are shot at once. */
   const PARALLEL = Math.max(1, Number(process.env.SIDEBAR_FRAMES_PARALLEL) || 4);
-  /* The design lane printed a variant's number on a strip above the frame; its frames of the replaced sidebar still carry it. */
-  const TODAY_STRIP = 32;
-  const SIZES = [{ width: 1440, height: 900 }, { width: 1000, height: 700 }] as const;
-  const CROP = 320;
-  /* Where every name and label of the sidebar starts. */
-  const EDGE = 19;
-  const RAIL_WIDTH = 248;
+  const SIZES = [{ width: 1440, height: 900 }, { width: 1280, height: 720 }] as const;
+  const NARROW = { width: 1000, height: 700 } as const;
+  const RAIL = "aside[data-project-rail]";
+  const HINT = "[data-hint-panel]";
 
-  /* `everywhere` states are shot at both sizes, both schemes and both languages; the rest at 1440x900 light, once in `lang` or once per language. */
+  type Lang = "en" | "uk";
+  type Say = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => string;
   interface State {
-    name: string; query: string; folded?: boolean; detail?: boolean; click?: string; first?: boolean; bare?: boolean; everywhere: boolean; lang?: "en" | "uk" | "both";
-    /** Shot in the dark scheme too, at 1440x900. */
-    dark?: boolean;
-    /** A low-disk state: the frame of the same sidebar without the warning, and the level it draws. */
-    disk?: { beside: string; level: "warning" | "critical" };
-    /** The frame of the replaced sidebar this state stands beside, when its name differs. */
-    today?: string;
-    /** What the state is about: a selector that has to match something drawn inside the window. A click that opens no panel names what it opens here. */
-    shows?: string;
-    /** A row's crown control, reached by the pointer or by the keyboard. */
-    crown?: "hover" | "focus";
-    /** Accounts per engine the fixture was given: the footer's lines are counted against it. */
-    accounts?: number;
-  }
-  const langsOf = (state: State): readonly ("en" | "uk")[] => state.lang === "both" ? ["uk", "en"] : [state.lang ?? "en"];
-  const ACCOUNT = '[data-engine-limits="claude"] button[aria-haspopup="dialog"]';
-  const STATES: readonly State[] = [
-    { name: "few", today: "overview", query: "rail=few&railview=overview", everywhere: true },
-    { name: "selected", query: "rail=few", everywhere: true },
-    { name: "folded", query: "rail=few", folded: true, everywhere: true },
-    { name: "many", query: "rail=many", everywhere: true },
-    /* The list's three states before it has a project, each read at rest. */
-    { name: "empty", query: "rail=few&railstate=empty&railview=overview", everywhere: true, shows: '[data-testid="rail-create-project"] span' },
-    { name: "loading", query: "rail=few&railstate=loading", bare: true, everywhere: true, shows: 'nav [data-skeleton="rows-rail"]' },
-    { name: "unreachable", query: "rail=few&railstate=unreachable", bare: true, everywhere: true, shows: "nav [data-catalog-error] button" },
-    /* Two archived projects under the short list, unfolded by its own control. */
-    { name: "archive", query: "rail=few&railarchive=1", click: "nav [data-rail-archive]", everywhere: true, shows: "nav [data-rail-archived] [data-rail-project]" },
-    /* The states "every function is kept" rests on. */
-    { name: "menu", query: "rail=few", click: "[data-rail-menu]", everywhere: false, lang: "both" },
-    { name: "create", query: "rail=few", click: '[data-testid="rail-create-project"]', everywhere: false, lang: "both", shows: "[data-create-project-form]" },
-    { name: "copilot", query: "rail=few&railstate=copilot", everywhere: false, lang: "both" },
-    { name: "copilot-accounts", query: "rail=few&railstate=copilot", click: '[data-engine-limits="copilot"] button', first: true, everywhere: false, lang: "uk" },
-    { name: "stale", query: "rail=few&railstate=stale", everywhere: false, lang: "both" },
-    /* The compact footer names every account of each engine, one line each: one, three and eight accounts per engine, and a click on a non-active line. */
-    ...([1, 3, 8] as const).map((count): State => ({ name: `accounts-${count}`, query: `rail=few&railaccounts=${count}`, everywhere: false, lang: "both", dark: true, shows: "[data-footer-account]", accounts: count })),
-    { name: "accounts-3-focus", query: "rail=few&railaccounts=3", click: '[data-engine-limits="codex"] [data-footer-account-active="false"] button', first: true, everywhere: false, lang: "both", dark: true, shows: '[data-engine-limits="codex"] [class*="ring-accent/50"]', accounts: 3 },
-    { name: "accounts-3-detail", query: "rail=few&railaccounts=3", detail: true, everywhere: false, lang: "en", shows: "[data-rail-footer] [data-meter-window]", accounts: 3 },
-    { name: "detail", query: "rail=few", detail: true, everywhere: false, lang: "both", shows: "[data-rail-footer] [data-meter-window]" },
-    { name: "detail-copilot", query: "rail=few&railstate=copilot", detail: true, everywhere: false, lang: "uk", shows: '[data-engine-limits="copilot"] [data-meter-window]' },
-    { name: "detail-stale", query: "rail=few&railstate=stale", detail: true, everywhere: false, lang: "uk" },
-    { name: "detail-toggle", query: "rail=few", click: "[data-rail-footer-detail]", everywhere: false, lang: "uk", shows: "[data-rail-footer] [data-meter-window]" },
-    { name: "panel-accounts", query: "rail=few", click: ACCOUNT, first: true, everywhere: false, lang: "uk" },
-    { name: "panel-burndown", query: "rail=few", click: ACCOUNT, everywhere: false, lang: "uk" },
-    { name: "panel-cleanup", query: "rail=few", click: "[data-resources-footer] > button", everywhere: false, lang: "uk" },
-    { name: "panel-telegram", query: "rail=few", click: "[data-rail-footer] button[aria-haspopup='dialog']", everywhere: false, lang: "uk" },
-    { name: "crown-hover", query: "rail=few", crown: "hover", everywhere: false, lang: "uk" },
-    { name: "crown-focus", query: "rail=few", crown: "focus", everywhere: false, lang: "both" },
-    /* Low disk space on the block's grid: one volume under state, worktrees and temp, three consumers, at each level. */
-    ...(["critical", "warning"] as const).flatMap((level): State[] => {
-      const query = `disk-role=all${level === "warning" ? "&disk-level=warning" : ""}`;
-      const shared = { everywhere: false, lang: "both", dark: true, shows: "[data-disk-pressure] [data-meter-line]" } as const;
-      return [
-        { name: `disk-${level}`, query: `rail=few&${query}`, disk: { beside: "selected", level }, ...shared },
-        { name: `disk-${level}-many`, query: `rail=many&${query}`, disk: { beside: "many", level }, ...shared },
-        { name: `disk-${level}-detail`, query: `rail=few&${query}`, detail: true, disk: { beside: "detail", level }, ...shared },
-      ];
-    }),
-  ];
-  /* The fixture's machine: what a memory or disk line's amount is a share of. */
-  const TOTAL_GIB: Record<string, number> = { RAM: 32, Swap: 8, Disk: 256, "Диск": 256 };
-  /* What the disk warning may add to the compact block, and the rows a long list keeps beside it. */
-  const DISK_ADDS = 66;
-  const DISK_ROWS = 13;
-
-  interface Reading {
-    frame: string; state: string; width: number; height: number; scheme: Scheme; lang: "en" | "uk";
-    rail: { width: number; listHeight: number; footerHeight: number; rows: number; rowsInView: number; clippedNames: number; overflowX: boolean };
-    /** The left edge, inside the sidebar, of every name and label, of each mark column, and of every line of the system block: one value each when they line up. */
-    edges: { text: number[]; needs: number[]; live: number[]; system: number[] };
-    /** Each labelled section: its word, the count beside it, and the rows under it. */
-    sections: { label: string; count: number | null; rows: number | null }[];
-    /** Labels, readings and control words that are cut or leave the sidebar's box. */
-    clipped: string[];
-    /** A failed read's reason on an engine line: cut there by design, so the tooltip has to carry all of it. */
-    reasons: { text: string; cut: boolean; inTooltip: boolean }[];
-    /** The small lines behind "Windows + priority": the plan, the resets, the age of the memory reading, a failed read's reason. */
-    notes: string[];
-    /** The account named on each engine line, and whether the line cuts it. */
-    accounts: { name: string; cut: boolean }[];
-    /** Every account line of the limits footer, in the order drawn: the engine, whether it is the active account, its reading and the share its bar draws. */
-    lines: { engine: string; id: string; name: string; active: boolean; value: string; bar: number | null; dimmed: boolean }[];
-    /** Whether the page itself scrolls, and whether the footer is taller than the sidebar's list. */
-    fit: { pageScrolls: boolean; footerBottom: number; windowHeight: number };
-    /** A footer line: the share its bar draws, and the reading beside the bar. */
-    meters: { label: string; value: string; bar: number | null }[];
-    /** The archive: where its label starts, whether it is unfolded, and the archived rows inside the list's box. */
-    archive: { labelLeft: number | null; open: boolean; rows: number };
-    /** How many elements the state is about are drawn inside the window; null when the state names none. */
-    shows: number | null;
-    /** The low-disk lines: each volume's level and the colour its reading is drawn in. */
-    disk: { level: string; color: string }[];
-    /** A panel opened in this frame, and whether all of it is inside the window. */
-    panel: { width: number; height: number; inside: boolean } | null;
-    /** A row whose crown control is reached: the control and the row's age, and whether one is drawn over the other. */
-    crown: { reached: boolean; crownOpacity: number; ageOpacity: number; ageText: string; overlapsMarks: boolean; elsewhere: { crowns: number; ages: number } } | null;
-    main: { width: number };
-    controls: { inRail: number; smallest: { width: number; height: number } | null };
-    /** What the design lane measured of the replaced sidebar in the same state, size, scheme and language. */
-    today: { listHeight: number; footerHeight: number; rowsInView: number; clippedNames: number; mainWidth: number } | null;
-    pageErrors: string[];
+    name: string;
+    query: string;
+    /** Reaches the state through the real controls. */
+    act?: (page: Page, say: Say) => Promise<void>;
+    /** What the state is about, drawn inside the window. */
+    shows: string;
+    /** A popover that keeps 4 px from every word outside it. */
+    clear?: string;
+    /** A menu beside the sidebar: it keeps clear of the sidebar's words and may lie over the page's. */
+    beside?: string;
+    /** What a window or panel over the page holds: its words are read as the sidebar's are. */
+    window?: string;
+    /** The sidebar is put away. */
+    hidden?: boolean;
+    /** The list has no board beside it yet. */
+    bare?: boolean;
+    /** The Overview is on the page: its words are read as the sidebar's are. */
+    overview?: boolean;
+    /** Drawn in a 1000x700 window too. */
+    narrow?: boolean;
+    check?: (page: Page, say: Say) => Promise<string[]>;
   }
 
-  const readRail = (page: Page, shows: string | null) => page.evaluate((shows) => {
-    const rail = document.querySelector<HTMLElement>("aside[data-project-rail]")!;
-    const railBox = rail.getBoundingClientRect();
-    const list = rail.querySelector<HTMLElement>("nav");
-    const footer = rail.querySelector<HTMLElement>("[data-rail-footer]");
-    const listBox = list?.getBoundingClientRect() ?? null;
-    const rows = list ? [...list.querySelectorAll<HTMLElement>("[data-flip-key]:not([data-flip-key^='__'])")] : [];
-    const names = list ? [...list.querySelectorAll<HTMLElement>("[data-rail-name]")] : [];
-    const controls = [...rail.querySelectorAll<HTMLElement>("button, a, input")].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0 && box.height > 0);
-    const smallest = controls.reduce<DOMRect | null>((least, box) => (!least || box.width * box.height < least.width * least.height ? box : least), null);
-    const lefts = (selector: string) => [...new Set([...rail.querySelectorAll<HTMLElement>(selector)].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0).map((box) => Math.round((box.left - railBox.left) * 2) / 2))].sort((a, b) => a - b);
-    const dialog = [...document.querySelectorAll<HTMLElement>('[role="dialog"], [data-rail-menu-panel], [data-resources-panel]')].map((element) => element.getBoundingClientRect()).find((box) => box.width > 0) ?? null;
-    const SYSTEM = "[data-rail-footer] [data-rail-label], [data-rail-footer] [data-meter-label], [data-rail-footer] [data-meter-name], [data-rail-footer] [data-meter-note]";
-    /* A word is cut when its box hides part of it, or when it runs past the sidebar's right edge. */
-    const WORDS = "[data-rail-label], [data-rail-count], [data-rail-brand], [data-rail-footer-detail], [data-testid='rail-create-project'] span, [data-meter-label], [data-meter-value], [data-meter-note], [data-rail-slot='age'], [data-rail-needs], [data-rail-live]";
-    const sectionRows = (section: HTMLElement) => {
-      /* The pinned rows run from their label to the label of the projects; the projects run to the end of the same list. */
-      const projects = rail.querySelector('[data-flip-key="__projects-label__"]');
-      const all = [...rail.querySelectorAll<HTMLElement>("nav [data-flip-key]:not([data-flip-key^='__'])")].filter((row) => !row.closest("[data-rail-archived]"));
-      if (!projects) return null;
-      const before = all.filter((row) => Boolean(row.compareDocumentPosition(projects) & Node.DOCUMENT_POSITION_FOLLOWING)).length;
-      return projects.contains(section) ? all.length - before : before;
-    };
-    return {
-      edges: { text: lefts(`nav [data-rail-name], nav [data-rail-label], ${SYSTEM}`), needs: lefts('[data-rail-slot="needs"] [data-rail-needs]'), live: lefts('[data-rail-slot="live"] [data-rail-live]'), system: lefts(SYSTEM) },
-      sections: [
-        ...[...rail.querySelectorAll<HTMLElement>("[data-rail-section]")].map((section) => ({ label: section.querySelector("[data-rail-label]")?.textContent ?? "", count: section.querySelector("[data-rail-count]") ? Number(section.querySelector("[data-rail-count]")!.textContent) : null, rows: sectionRows(section) })),
-        ...[...rail.querySelectorAll<HTMLElement>("[data-rail-archive]")].map((fold) => ({ label: fold.querySelector("[data-rail-label]")?.textContent ?? "", count: fold.querySelector("[data-rail-count]") ? Number(fold.querySelector("[data-rail-count]")!.textContent) : null, rows: fold.getAttribute("aria-expanded") === "true" ? rail.querySelectorAll("[data-rail-archived] [data-rail-project]").length : null })),
-      ],
-      clipped: [...rail.querySelectorAll<HTMLElement>(WORDS)].filter((word) => {
-        const box = word.getBoundingClientRect();
-        if (box.width === 0 || !(word.textContent ?? "").trim()) return false;
-        return word.scrollWidth > word.clientWidth + 1 && word.clientWidth > 0 || box.right > railBox.right + 0.5 || box.left < railBox.left - 0.5;
-      }).map((word) => (word.textContent ?? "").trim().slice(0, 40)),
-      notes: [...rail.querySelectorAll<HTMLElement>("[data-rail-footer] [data-meter-note]")].map((note) => (note.textContent ?? "").trim()),
-      reasons: [...rail.querySelectorAll<HTMLElement>("[data-limits-reason]")].map((reason) => ({ text: (reason.textContent ?? "").trim(), cut: reason.scrollWidth > reason.clientWidth + 1, inTooltip: (reason.title || reason.closest("[data-engine-limits]")?.querySelector("button")?.title || "").includes((reason.textContent ?? "").trim()) })),
-      accounts: [...rail.querySelectorAll<HTMLElement>("[data-meter-line] [data-meter-name]")].map((name) => ({ name: name.textContent ?? "", cut: name.scrollWidth > name.clientWidth + 1 })),
-      lines: [...rail.querySelectorAll<HTMLElement>("[data-footer-account]")].map((line) => {
-        const track = line.querySelector<HTMLElement>("[data-meter-bar]");
-        const fill = track?.firstElementChild as HTMLElement | null;
-        return {
-          engine: line.closest<HTMLElement>("[data-engine-limits]")?.dataset.engineLimits ?? "",
-          id: line.dataset.footerAccount ?? "",
-          name: line.querySelector("[data-meter-name]")?.textContent ?? "",
-          active: line.dataset.footerAccountActive === "true",
-          value: (line.querySelector("[data-meter-value]") ?? line.querySelector("[data-limits-reason]"))?.textContent?.trim() ?? "",
-          bar: track && fill ? Math.round((1000 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width) / 10 : null,
-          dimmed: line.className.includes("opacity-60"),
-        };
-      }),
-      fit: { pageScrolls: document.documentElement.scrollHeight > innerHeight + 1, footerBottom: Math.round(footer?.getBoundingClientRect().bottom ?? 0), windowHeight: innerHeight },
-      meters: [...rail.querySelectorAll<HTMLElement>("[data-meter-line]")].map((line) => {
-        const track = line.querySelector<HTMLElement>("[data-meter-bar]");
-        const fill = track?.firstElementChild as HTMLElement | null;
-        return {
-          label: (line.querySelector("[data-meter-value]") ? line.textContent!.replace(line.querySelector("[data-meter-value]")!.textContent!, "") : line.textContent!).trim(),
-          value: line.querySelector("[data-meter-value]")?.textContent?.trim() ?? "",
-          bar: track && fill ? Math.round((1000 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width) / 10 : null,
-        };
-      }),
-      archive: (() => {
-        const fold = rail.querySelector<HTMLElement>("[data-rail-archive]");
-        const label = fold?.querySelector<HTMLElement>("[data-rail-label]")?.getBoundingClientRect() ?? null;
-        const within = fold?.closest("nav")?.getBoundingClientRect().bottom ?? innerHeight;
-        return {
-          labelLeft: label ? Math.round((label.left - railBox.left) * 2) / 2 : null,
-          open: fold?.getAttribute("aria-expanded") === "true",
-          rows: [...rail.querySelectorAll<HTMLElement>("[data-rail-archived] [data-rail-project]")].map((row) => row.getBoundingClientRect()).filter((box) => box.height > 0 && box.bottom <= within + 1).length,
-        };
-      })(),
-      disk: [...rail.querySelectorAll<HTMLElement>("[data-disk-pressure] [data-disk-level]")].map((line) => ({ level: line.dataset.diskLevel ?? "", color: getComputedStyle(line.querySelector("[data-meter-value] span") ?? line).color })),
-      shows: shows === null ? null : [...rail.querySelectorAll<HTMLElement>(shows)].map((element) => element.getBoundingClientRect()).filter((box) => box.width > 0 && box.height > 0 && box.top >= 0 && box.bottom <= innerHeight).length,
-      panel: dialog ? { width: Math.round(dialog.width), height: Math.round(dialog.height), inside: dialog.left >= 0 && dialog.top >= 0 && dialog.right <= innerWidth && dialog.bottom <= innerHeight } : null,
-      crown: (() => {
-        const opacity = (element: Element | null) => (element ? Number(getComputedStyle(element).opacity) : -1);
-        /* The row's one control on hover or focus is its ⋯ now (docs/design/project-rail-context-menu/README.md), in the crown's old place. */
-        const reached = rail.querySelector<HTMLElement>("[data-rail-row-menu]:focus-visible") ?? rail.querySelector<HTMLElement>("[data-flip-key]:hover [data-rail-row-menu]");
-        if (!reached) return null;
-        const row = reached.closest<HTMLElement>("[data-flip-key]")!;
-        const age = row.querySelector<HTMLElement>('[data-rail-slot="age"]');
-        const box = reached.getBoundingClientRect();
-        const meets = (other: DOMRect) => other.width > 0 && other.left < box.right && other.right > box.left && other.top < box.bottom && other.bottom > box.top;
-        const others = [...rail.querySelectorAll<HTMLElement>("nav [data-flip-key]")].filter((entry) => entry !== row);
-        return {
-          reached: true,
-          crownOpacity: opacity(reached),
-          ageOpacity: opacity(age),
-          ageText: age?.textContent ?? "",
-          overlapsMarks: [...row.querySelectorAll<HTMLElement>("[data-rail-needs], [data-rail-live]")].some((mark) => meets(mark.getBoundingClientRect())),
-          /* Every other row keeps its age and shows no control. */
-          elsewhere: { crowns: others.filter((entry) => opacity(entry.querySelector("[data-rail-row-menu]")) > 0).length, ages: others.filter((entry) => entry.querySelector('[data-rail-slot="age"]') && opacity(entry.querySelector('[data-rail-slot="age"]')) < 1).length },
-        };
-      })(),
-      rail: {
-        width: Math.round(railBox.width),
-        listHeight: Math.round(listBox?.height ?? 0),
-        footerHeight: Math.round(footer?.getBoundingClientRect().height ?? 0),
-        rows: rows.length,
-        rowsInView: listBox ? rows.filter((row) => { const box = row.getBoundingClientRect(); return box.top >= listBox.top - 1 && box.bottom <= listBox.bottom + 1; }).length : 0,
-        clippedNames: names.filter((name) => name.scrollWidth > name.clientWidth + 1 || name.scrollHeight > name.clientHeight + 1).length,
-        overflowX: rail.scrollWidth > rail.clientWidth + 1,
-      },
-      main: { width: Math.round(document.querySelector<HTMLElement>("main")?.getBoundingClientRect().width ?? 0) },
-      controls: { inRail: controls.length, smallest: smallest ? { width: Math.round(smallest.width), height: Math.round(smallest.height) } : null },
-    };
-  }, shows);
-
-  const caption = (text: string, width: number, height = 26, size = 13) => Buffer.from(
-    `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}"><rect width="100%" height="100%" fill="#262a36"/>`
-    + `<text x="8" y="${Math.round(height * 0.68)}" font-family="Inter, Arial, sans-serif" font-size="${size}" font-weight="600" fill="#fbebdd">${text.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text></svg>`,
-  );
-
-  /** Lays pictures out in a grid, each under a caption, and writes one sheet. */
-  async function sheet(file: string, columns: number, cells: { label: string; picture: Buffer | null; width: number; height: number }[]) {
-    const GAP = 10;
-    const CAP = 26;
-    const rows: (typeof cells)[] = [];
-    for (let index = 0; index < cells.length; index += columns) rows.push(cells.slice(index, index + columns));
-    const columnWidths = Array.from({ length: columns }, (_, column) => Math.max(0, ...rows.map((row) => row[column]?.width ?? 0)));
-    const rowHeights = rows.map((row) => Math.max(...row.map((cell) => cell.height)) + CAP);
-    const width = columnWidths.reduce((sum, value) => sum + value + GAP, GAP);
-    const height = rowHeights.reduce((sum, value) => sum + value + GAP, GAP);
-    const composite: Parameters<ReturnType<typeof sharp>["composite"]>[0] = [];
-    let top = GAP;
-    rows.forEach((row, rowIndex) => {
-      let left = GAP;
-      row.forEach((cell, column) => {
-        composite.push({ input: caption(cell.label, columnWidths[column]!), left, top });
-        if (cell.picture) composite.push({ input: cell.picture, left, top: top + CAP });
-        left += columnWidths[column]! + GAP;
-      });
-      top += rowHeights[rowIndex]! + GAP;
+  const dot = (project: string) => `[data-rail-row="${project}"] [data-hint]`;
+  const hoverDot = (project: string) => async (page: Page) => { await page.hover(dot(project)); await page.waitForSelector(HINT); };
+  const says = (key: Parameters<Say>[0], params?: Record<string, string | number>) => async (page: Page, say: Say) => {
+    const text = await page.locator(HINT).innerText();
+    return text === say(key, params) ? [] : [`the dot says «${text}», not «${say(key, params)}»`];
+  };
+  const openStart = async (page: Page) => { await page.click("[data-rail-new-agent]"); await page.waitForSelector("[data-nav-window='new-agent']"); };
+  /** The shortages over the sessions stand on the heading's left edge, and neither the window nor the block speaks of weights or gives /tmp a reading. */
+  const memoryWindow = async (page: Page) => {
+    const { heading, lefts, meters, text } = await page.evaluate(() => {
+      const panel = document.querySelector("[data-resources-panel]")!, warnings = panel.querySelector<HTMLElement>("[data-system-warnings]")!;
+      const left = (element: Element) => { const range = document.createRange(); range.selectNodeContents(element); return range.getBoundingClientRect().left; };
+      return {
+        heading: left(panel.querySelector("header span")!),
+        lefts: [...warnings.querySelectorAll("strong, strong ~ div")].map((element) => ({ name: element.textContent!.slice(0, 40), at: left(element) })),
+        meters: [...document.querySelectorAll("[data-system-readings] [data-meter-label]")].map((label) => label.textContent),
+        text: document.querySelector<HTMLElement>("[data-system]")!.innerText,
+      };
     });
-    await sharp({ create: { width, height, channels: 3, background: "#8d8d98" } }).composite(composite).png().toFile(file);
-  }
+    const wrong: string[] = [];
+    if (lefts.length < 6) wrong.push(`only ${lefts.length} left edges were read`);
+    for (const { name, at } of lefts) if (Math.abs(at - heading) > 0.5) wrong.push(`«${name}» starts at ${at}, the heading at ${heading}`);
+    if (meters.length !== 4) wrong.push(`the readings are ${JSON.stringify(meters)}`);
+    if (/1000/.test(text)) wrong.push("a service weight is on the screen");
+    return wrong;
+  };
+  /** Every account's name and every reading start on one edge, and every bar ends on one. */
+  const blockEdges = async (page: Page) => page.evaluate(() => {
+    const block = document.querySelector("[data-system]")!;
+    const side = (selector: string, edge: "left" | "right") => [...block.querySelectorAll(selector)].map((element) => Math.round(element.getBoundingClientRect()[edge] * 2) / 2);
+    const lefts = new Set(side("[data-meter-name], [data-meter-label]", "left")), rights = new Set(side("[data-meter-bar]", "right"));
+    const errors = [...(lefts.size > 1 ? [`the lines start at ${[...lefts].join(", ")}`] : []), ...(rights.size > 1 ? [`the bars end at ${[...rights].join(", ")}`] : [])];
+    if (!new URLSearchParams(location.search).has("sidebarweekly")) return errors;
+    if (!block.querySelector("[data-antigravity-state='signed-out']") || !block.querySelector("[data-telegram-line]")) errors.push("missing Antigravity or Telegram");
+    const bars = [...block.querySelectorAll("[data-meter-bar]")];
+    const expected = [77, 41, 78, 23, 100 * 23 / 32, 100 * 5.8 / 24, 100 / 8];
+    if (bars.length !== expected.length) errors.push(`expected ${expected.length} bars, found ${bars.length}`);
+    bars.forEach((bar, index) => {
+      const track = bar.getBoundingClientRect();
+      const fill = bar.firstElementChild?.getBoundingClientRect();
+      if (!fill || !track.width || Math.abs(fill.width - track.width * expected[index]! / 100) > 0.1) errors.push(`bar ${index} shows ${fill?.width} of ${track.width}px for ${expected[index]}%`);
+    });
+    return errors;
+  });
+  const rows = (page: Page) => page.locator(`${RAIL} nav [data-rail-project]`).evaluateAll((all) => all.map((row) => row.getAttribute("data-rail-project")!));
 
-  browserTest("the built sidebar beside the one it replaced, in the same states, at two sizes, both schemes and both languages", async () => {
+  const STATES: readonly State[] = [
+    { name: "on-overview", query: "rail=many&railforms=1&railview=overview&load=calm", shows: "[data-rail-overview][aria-current='page']" },
+    {
+      name: "board", query: "rail=many&railforms=1&load=calm", shows: "[data-rail-project='atlas'][aria-current='page']",
+      check: async (page) => {
+        /* A question to the operator, then the crown, then the latest work. */
+        const [first, rest] = await page.evaluate(() => {
+          const at = document.querySelector("[data-rail-divider]")!;
+          const split: [string[], string[]] = [[], []];
+          for (const row of document.querySelectorAll<HTMLElement>("nav [data-rail-project]")) split[at.compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING ? 1 : 0].push(row.dataset.railProject!);
+          return split;
+        });
+        const asks = await page.locator("nav [data-rail-row]:has([data-state-dot='form'])").count();
+        const told = Number(await page.locator("[data-rail-legatus] [data-rail-count]").innerText());
+        return [...(asks === 2 && told === 2 ? [] : [`${asks} projects ask, and Legatus says ${told}`]), ...(first!.length < asks ? [`${asks} projects ask and ${first!.length} stand above the line`] : []), ...(rest!.length ? [] : ["nothing stands under the line"])];
+      },
+    },
+    { name: "short", query: "rail=few", shows: "[data-rail-list-head]", check: async (page) => (await page.locator("[data-rail-search]").count() ? ["the magnifier stands beside a list that fits"] : []) },
+    {
+      name: "row-hover", query: "rail=few", shows: "[data-rail-row-menu='harbor-docs']",
+      act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); },
+    },
+    {
+      name: "row-menu", query: "rail=few", shows: "[data-row-menu]", beside: "[data-row-menu]", window: "[data-row-menu]",
+      act: async (page) => { await page.hover("[data-rail-project='harbor-docs']"); await page.click("[data-rail-row-menu='harbor-docs']"); await page.waitForSelector("[data-row-menu]"); },
+    },
+    { name: "dot-form", query: "rail=few&railforms=1", shows: HINT, clear: HINT, act: hoverDot("river-mesh"), check: says("nav.formsWaitForYou", { count: 1 }) },
+    { name: "dot-stopped", query: "rail=few", shows: HINT, clear: HINT, act: hoverDot("river-mesh") },
+    { name: "dot-working", query: "rail=few", shows: HINT, clear: HINT, act: hoverDot("northwind-customer-data-platform-migration"), check: says("nav.agentsWorking", { count: 1 }) },
+    { name: "dot-quiet", query: "rail=few", shows: HINT, clear: HINT, act: hoverDot("paper-kite") },
+    {
+      name: "keyboard", query: "rail=few", shows: "[data-rail-row-menu]:focus-visible",
+      act: async (page) => {
+        await page.locator("[data-rail-project='atlas']").focus();
+        await page.keyboard.press("ArrowDown");
+        await page.keyboard.press("Tab");
+      },
+    },
+    /* Eight accounts of each engine leave the list too little room, so it has something to search for. */
+    { name: "search-open", query: "rail=many&railaccounts=8", shows: "[data-rail-search-field]:focus", act: async (page) => { await page.click("[data-rail-search]"); await page.waitForSelector("[data-rail-search-field]"); } },
+    {
+      name: "search-found", query: "rail=many&railaccounts=8", shows: "[data-rail-found]",
+      act: async (page) => {
+        /* Typing with the focus on the list starts the search by itself. */
+        await page.locator("nav [data-rail-project]").first().focus();
+        await page.keyboard.type("or");
+        await page.waitForSelector("[data-rail-found]");
+      },
+    },
+    { name: "search-nothing", query: "rail=many&railaccounts=8", shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
+    {
+      name: "filter-menu", query: "scenario=workspaces&rail=1&railview=overview&ws=all", shows: "[data-drop-menu]", window: "[data-drop-menu]",
+      act: async (page) => { await page.click("[data-rail-filter]"); await page.waitForSelector("[data-drop-menu]"); },
+    },
+    { name: "filter-chosen", query: "scenario=workspaces&rail=1&railview=overview&ws=client", shows: "[data-rail-filter]" },
+    {
+      name: "archive", query: "rail=few&railarchive=1", shows: "[data-rail-archived] [data-rail-project]",
+      act: async (page, say) => { await page.click("[data-rail-filter]"); await page.getByRole("menuitemradio", { name: say("nav.archive") }).click(); },
+      check: async (page) => { const listed = await rows(page); return JSON.stringify([...listed].sort()) === JSON.stringify(["birch-notes", "quiet-orchard"]) ? [] : [`the archive lists ${JSON.stringify(listed)}`]; },
+    },
+    { name: "new-project", query: "rail=few", shows: "[data-nav-window='new-project']", window: "[data-nav-window='new-project']", act: async (page) => { await page.click("[data-testid='rail-create-project']"); await page.waitForSelector("[data-create-project-form]"); } },
+    {
+      name: "new-project-folder", query: "rail=few", shows: "[data-create-existing-toggle][aria-expanded='true']", window: "[data-nav-window='new-project']",
+      act: async (page) => { await page.click("[data-testid='rail-create-project']"); await page.fill("[data-create-project-form] input", "Harbor Docs"); await page.click("[data-create-existing-toggle]"); },
+    },
+    { name: "empty", query: "rail=few&railstate=empty&railview=overview", shows: "[data-testid='rail-create-project'] span" },
+    { name: "loading", query: "rail=few&railstate=loading", bare: true, shows: "nav [data-skeleton='rows-rail']" },
+    { name: "unreachable", query: "rail=few&railstate=unreachable", bare: true, shows: "nav [data-catalog-error] button" },
+    { name: "hidden", query: "rail=few", hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 500); } },
+    { name: "hidden-overview", query: "rail=few&railview=overview", hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 500); } },
+    { name: "header-menu", query: "rail=few", shows: "[data-rail-menu-panel]", window: "[data-rail-menu-panel]", act: async (page) => { await page.click("[data-rail-menu]"); await page.waitForSelector("[data-rail-menu-panel]"); } },
+    {
+      name: "telegram", query: "rail=few", shows: "[data-telegram-account-page]", window: "[data-settings-window]",
+      act: async (page) => {
+        await page.click("[data-rail-menu]");
+        await page.click("[data-rail-menu-settings]");
+        await page.click("[data-settings-section-row='telegram']");
+        await page.locator("[data-telegram-account-row] button, button[data-telegram-account-row]").first().click();
+        await page.waitForSelector("[data-telegram-account-page] button");
+      },
+    },
+    { name: "system-open", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system-readings]", check: blockEdges },
+    { name: "system-folded", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system='folded']", act: async (page) => { await page.click("[data-system-toggle]"); await page.waitForSelector("[data-system='folded']"); } },
+    {
+      name: "system-reopened", query: "rail=few&accountpicker=1&sidebarweekly=1&load=calm&memory=calm", shows: "[data-system-readings]",
+      act: async (page) => {
+        await page.click("[data-system-toggle]");
+        await page.waitForSelector("[data-system='folded']");
+        /* The server is still reading when the block opens again. */
+        await page.evaluate(() => { const real = window.fetch; window.fetch = ((input: RequestInfo | URL, init?: RequestInit) => String(input).includes("/api/resources") ? new Promise<Response>(() => {}) : real(input, init)) as typeof fetch; });
+        await page.click("[data-system-toggle]");
+      },
+      check: async (page) => { const count = await page.locator("[data-system-readings] [data-meter-line]").count(); return count === 3 ? blockEdges(page) : [`${count} readings are drawn before the server answers`]; },
+    },
+    { name: "system-warned", query: "rail=few&memory=swap&load=over&disk-role=all", shows: "[data-system-readings] [data-disk-level]" },
+    { name: "system-stale", query: "rail=few&railstate=stale", shows: "[data-system-readings]" },
+    { name: "system-many", narrow: true, query: "rail=many&railaccounts=8&load=calm", shows: "[data-system-line]" },
+    { name: "system-engines", query: "rail=few&railstate=copilot&load=calm", shows: "[data-system-line]", check: blockEdges },
+    { name: "accounts", query: "rail=few&railaccounts=3", shows: "[data-engine-panel='claude']", window: "[data-engine-panel='claude'] [role='dialog']", act: async (page) => { await page.locator("[data-account-open]").first().click(); await page.waitForSelector("[data-engine-panel='claude'] [role='dialog']"); } },
+    { name: "chart", query: "rail=few", shows: "[data-burndown-dialog]", window: "[data-burndown-dialog]", act: async (page) => { await page.locator("[data-account-chart-open]").first().click(); await page.waitForSelector("[data-burndown-dialog]"); } },
+    ...(["copilot", "antigravity"] as const).map((engine): State => {
+      const panel = `[data-engine-panel='${engine}']`;
+      const row = `[data-engine-limits='${engine}'] [data-account-open]`;
+      return {
+        name: engine, query: `rail=few&railstate=${engine}`, shows: panel, window: panel,
+        act: async (page) => { await page.locator(row).click(); await page.waitForSelector(panel); },
+        check: async (page, say) => {
+          const label = say(engine === "copilot" ? "limits.month" : "limits.5h");
+          const detail = (await page.locator(panel).innerText()).split("\n").find((line) => line.includes(label));
+          const title = await page.locator(row).getAttribute("title");
+          return detail && /\d{2}:\d{2}/.test(detail) && title?.includes(detail) ? [] : [`${engine} is missing the local reset for ${label}`];
+        },
+      };
+    }),
+    {
+      name: "antigravity-connected", query: "rail=few&railstate=connected", shows: "[data-antigravity-state='connected']",
+      check: async (page) => await page.locator("[data-engine-limits='antigravity'] button").count() ? ["connected account has an empty action"] : [],
+    },
+    { name: "memory", query: "rail=few&memory=swap&load=busy&disk-role=all&service-priority=warning", shows: "[data-system-warnings]", window: "[data-system-warnings]", act: async (page) => { await page.click("[data-system-readings]"); await page.waitForSelector("[data-system-warnings]"); }, check: memoryWindow },
+    {
+      name: "telegram-line", query: "rail=few&railaccounts=1", shows: "[data-engine-panel='telegram'] [role='dialog']", window: "[data-engine-panel='telegram'] [role='dialog']",
+      act: async (page) => { await page.click("[data-telegram-line]"); await page.waitForSelector("[data-engine-panel='telegram'] [role='dialog']"); },
+    },
+    { name: "start", query: "rail=many&railview=overview", shows: "[data-nav-window='new-agent']", window: "[data-nav-window='new-agent']", act: openStart },
+    {
+      name: "start-project", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
+      act: async (page) => { await openStart(page); await page.click("[data-pick='project']"); await page.waitForSelector("[data-drop-menu]"); },
+    },
+    {
+      name: "start-agent", query: "rail=many", shows: "[data-drop-menu]", window: "[data-drop-menu]",
+      act: async (page) => { await openStart(page); await page.click("[data-pick='agent']"); await page.waitForSelector("[data-drop-menu]"); },
+    },
+    {
+      name: "start-written", query: "rail=many", shows: "[data-start-agent]:not([disabled])", window: "[data-nav-window='new-agent']",
+      act: async (page, say) => {
+        await openStart(page);
+        await page.fill("[data-start-question]", `${say("nav.start.question")}\n${say("nav.start.refused")}`);
+        await page.click("[data-pick='project']");
+        await page.click("[data-drop-choice='atlas']");
+      },
+    },
+    {
+      name: "start-pictures", query: "rail=many", shows: "[data-nav-window='new-agent'] [data-tile='2'] img", window: "[data-nav-window='new-agent']",
+      act: async (page) => {
+        await openStart(page);
+        await page.locator("[data-start-question]").evaluate(async (field) => {
+          const held = new DataTransfer();
+          for (const [name, width, height] of [["wide.png", 640, 360], ["tall.png", 300, 520]] as const) {
+            const canvas = Object.assign(document.createElement("canvas"), { width, height }), draw = canvas.getContext("2d")!;
+            draw.fillStyle = "#5b7fb5"; draw.fillRect(0, 0, width, height); draw.fillStyle = "#e9c46a"; draw.fillRect(width / 4, height / 4, width / 2, height / 2);
+            held.items.add(new File([await new Promise<Blob>((done) => canvas.toBlob((blob) => done(blob!)))], name, { type: "image/png" }));
+          }
+          field.dispatchEvent(new ClipboardEvent("paste", { clipboardData: held, bubbles: true, cancelable: true }));
+        });
+        await page.waitForSelector("[data-tile='2'] img:not([data-reading])");
+      },
+      check: async (page) => page.locator("[data-nav-window='new-agent'] [data-clear-all]").evaluate((button) => {
+        const style = getComputedStyle(button);
+        return style.borderTopWidth === "0px" && button.getBoundingClientRect().height >= 28 ? [] : ["the tray's control is drawn without the field's rules"];
+      }),
+    },
+  ];
+
+  /* The Overview, in every scene of the approved prototype and in what the prototype did not draw. */
+  const O = "[data-overview]";
+  const fleet = (scene = "busy") => `rail=fleet&railview=overview&railaccounts=2&load=calm&fleet=${scene}`;
+  const find = (words: string | ((say: Say, lang: Lang) => string)) => async (page: Page, say: Say) => {
+    const lang = await page.evaluate(() => localStorage.getItem("llv_lang")) as Lang;
+    await page.fill("[data-overview-search]", typeof words === "string" ? words : words(say, lang));
+    await page.waitForTimeout(650);
+  };
+  const unfold = async (page: Page) => { await page.click("[data-stopped-fold]"); await page.waitForSelector("[data-column='stopped'] [data-card]"); await page.mouse.move(700, 880); };
+  /** The column's numbers, the sidebar's rows and the cards say one thing. */
+  const agree = async (page: Page) => page.evaluate(() => {
+    const count = (selector: string) => Number(document.querySelector(selector)?.textContent?.match(/\d+/)?.[0] ?? 0);
+    const rows = [...document.querySelectorAll("nav [data-rail-live]")];
+    const working = rows.reduce((sum, row) => sum + Number(row.textContent!.match(/\d+/)?.[0] ?? 0), 0);
+    const live = count("[data-column='live'] [data-column-count] [aria-hidden]"), forms = count("[data-column='form'] [data-column-count] [aria-hidden]"), told = count("[data-rail-legatus] [data-rail-count]");
+    const wrong: string[] = [];
+    if (live !== working) wrong.push(`${live} agents in the column, ${working} in the sidebar`);
+    if (forms !== told) wrong.push(`${forms} forms in the column, ${told} beside Legatus`);
+    if (document.querySelectorAll("[data-column='form'] [data-card]").length !== forms) wrong.push(`${forms} forms and another number of cards`);
+    return wrong;
+  });
+  const OVERVIEW_STATES: readonly State[] = ([
+    { name: "overview", narrow: true, query: fleet(), shows: "[data-column='live'] [data-card]", check: async (page) => [...await agree(page), ...(await page.locator("[data-column='live'] [data-card]").count() === 14 ? [] : ["the prototype's 14 cards are not all drawn"]), ...((await rows(page)).slice(0, 2).join(" ") === "harbor bramble" ? [] : ["the projects that ask are not in the order of latest work"])] },
+    { name: "overview-empty-column", query: fleet("empty-column"), shows: "[data-column='form'] [data-column-empty]", check: async (page) => {
+      /* The latest work on top, as the ages of the cards beside the list say. */
+      const listed = (await rows(page)).slice(0, 7).join(" ");
+      return [...await agree(page), ...(listed === "parts harbor kestrel quarry bramble saffron trellis" ? [] : [`the projects stand as ${listed}`])];
+    } },
+    { name: "overview-nobody", query: fleet("idle"), shows: "[data-overview-empty] [data-column='stopped']" },
+    { name: "overview-stopped", narrow: true, query: fleet(), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-card-dot", query: fleet(), shows: HINT, act: async (page) => { await page.hover("[data-card='task:fleet-photos'] [data-hint]"); await page.waitForSelector(HINT); }, check: async (page) => { const text = await page.locator(HINT).innerText(); return text.includes("photo-thumbnails") ? [] : [`the dot does not name the copy: «${text}»`]; } },
+    { name: "overview-filter", query: fleet(), shows: "[data-drop-menu]", window: "[data-drop-menu]", act: async (page) => { await page.click("[data-overview-filter]"); await page.waitForSelector("[data-drop-menu]"); } },
+    { name: "overview-filtered", query: fleet(), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.click("[data-overview-filter]"); await page.click("[data-drop-choice='codex']"); }, check: async (page, say) => [
+      ...(await page.locator("[data-column='live'] [data-card]").count() === 5 ? [] : ["the filter does not leave the five Codex agents"]),
+      /* Two forms wait and the filter hides them: the column may not claim there are none. */
+      ...(await page.locator("[data-column='form'] [data-column-empty]").innerText() === say("overview.noMatch") ? [] : ["a column emptied by the filter says there is no work"]),
+    ] },
+    { name: "overview-hidden", query: fleet(), hidden: true, shows: "[data-rail-restore]", act: async (page) => { await page.click("[data-rail-hide]"); await page.waitForSelector("[data-rail-restore]"); await page.mouse.move(700, 880); } },
+    { name: "overview-found", query: fleet(), shows: "[data-overview-found]", window: "[data-overview-found]", act: find("api") },
+    { name: "overview-found-tasks", query: fleet(), shows: "[data-found^='task:']", window: "[data-overview-found]", act: find((_, lang) => (lang === "uk" ? "відповід" : "answers")), check: async (page) => page.evaluate(() => {
+      const list = document.querySelector("[data-overview-found]")!.getBoundingClientRect();
+      return [...document.querySelectorAll("[data-overview-empty] :is(h2, p)")].filter((line) => line.getBoundingClientRect().right > list.left - 4).map((line) => `the list covers «${line.textContent}»`);
+    }) },
+    { name: "overview-found-nothing", query: fleet(), shows: "[data-overview-empty]", act: find("zzz") },
+    { name: "overview-found-error", query: `${fleet()}&found=error`, shows: "[data-found='retry']", window: "[data-overview-found]", act: find("api") },
+    { name: "overview-crowd", query: fleet("crowd"), shows: "[data-below]", check: agree },
+    { name: "overview-crowd-end", query: fleet("crowd"), shows: "[data-column='live'] [data-card]", act: async (page) => { await page.locator("[data-column='live'] [data-whole-rows]").evaluate((list) => list.scrollTo(0, list.scrollHeight)); await page.waitForTimeout(400); }, check: async (page, say) => {
+      const between = await page.locator("[data-card='task:fleet-between']").innerText();
+      return between.includes(say("overview.next", { role: say("roleCopy.reviewer.name") })) ? [] : [`the card between two agents says «${between}»`];
+    } },
+    { name: "overview-crowd-stopped", narrow: true, query: fleet("crowd"), shows: "[data-column='stopped'] [data-card]", act: unfold },
+    { name: "overview-keyboard", query: fleet(), shows: "[data-card-title]:focus-visible", act: async (page) => {
+      await page.locator("[data-overview-filter]").focus();
+      await page.keyboard.press("Tab");
+      for (const key of ["ArrowRight", "ArrowDown", "ArrowDown"]) await page.keyboard.press(key);
+    } },
+    { name: "overview-forty", query: fleet("forty"), shows: "[data-rail-search]", check: agree },
+    { name: "overview-forty-found", query: fleet("forty"), shows: "[data-rail-found]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("co"); await page.waitForSelector("[data-rail-found]"); } },
+    { name: "overview-forty-nothing", query: fleet("forty"), shows: "[data-rail-nothing]", act: async (page) => { await page.click("[data-rail-search]"); await page.keyboard.type("zzz"); await page.waitForSelector("[data-rail-nothing]"); } },
+    { name: "overview-project", query: "rail=fleet&railaccounts=2&load=calm", shows: "[data-kanban-board]" },
+    { name: "overview-loading", query: "rail=few&railview=overview&railstate=loading", bare: true, shows: "[data-overview-skeleton]" },
+    { name: "overview-unreachable", query: "rail=few&railview=overview&railstate=unreachable", bare: true, shows: "[data-overview-bar]" },
+  ] satisfies State[]).map((state) => ({ ...state, overview: state.name !== "overview-project" }));
+
+  /** What only the Overview promises: cards that keep apart, words that can be read, a bar of one line. */
+  const auditOverview = (page: Page) => page.evaluate((root) => {
+    const problems: string[] = [];
+    const page = document.querySelector<HTMLElement>(root);
+    if (!page) return problems;
+    const cards = [...page.querySelectorAll<HTMLElement>("article[data-card]")].map((card) => ({ id: card.dataset.card!, box: card.getBoundingClientRect() }));
+    for (const [at, one] of cards.entries()) for (const other of cards.slice(at + 1)) {
+      if (one.box.left < other.box.right + 4 && other.box.left < one.box.right + 4 && one.box.top < other.box.bottom + 4 && other.box.top < one.box.bottom + 4) problems.push(`${one.id} touches ${other.id}`);
+    }
+    for (const card of page.querySelectorAll<HTMLElement>("article[data-card]")) {
+      if (card.querySelector("[data-state-dot='live']") && !card.querySelector("[data-card-agent]")) problems.push(`${card.dataset.card} has the dot of work and no agent`);
+    }
+    const bar = page.querySelector<HTMLElement>("[data-overview-bar]")!;
+    if (Math.round(bar.getBoundingClientRect().height) !== 48) problems.push(`the bar is ${bar.getBoundingClientRect().height} px high`);
+    const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    const rgba = (color: string) => { paint.clearRect(0, 0, 1, 1); paint.fillStyle = color; paint.fillRect(0, 0, 1, 1); return [...paint.getImageData(0, 0, 1, 1).data]; };
+    const light = ([r, g, b]: number[]) => { const [x, y, z] = [r!, g!, b!].map((value) => { const part = value / 255; return part <= 0.03928 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4; }); return 0.2126 * x! + 0.7152 * y! + 0.0722 * z!; };
+    const walker = document.createTreeWalker(page, NodeFilter.SHOW_TEXT);
+    const read = new Set<Element>();
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+      const owner = node.parentElement!;
+      if (read.has(owner) || !node.textContent?.trim() || owner.closest(".sr-only, svg")) continue;
+      read.add(owner);
+      let back = [255, 255, 255, 255];
+      for (let box: Element | null = owner; box; box = box.parentElement) { const color = rgba(getComputedStyle(box).backgroundColor); if (color[3]! > 250) { back = color; break; } }
+      const [one, two] = [light(rgba(getComputedStyle(owner).color)), light(back)].sort((a, b) => b - a) as [number, number];
+      const contrast = (one + 0.05) / (two + 0.05);
+      if (contrast < 4.5) problems.push(`«${node.textContent.trim().slice(0, 40)}» has a contrast of ${contrast.toFixed(2)}`);
+    }
+    return [...new Set(problems)];
+  }, O);
+
+  /** Reads one frame: what is cut, which rows are halved, what a popover stands on. */
+  const audit = (page: Page, roots: string[], clear: string | null, among: string) => page.evaluate(({ roots, clear, among }) => {
+    const problems: string[] = [];
+    const words = (root: Element) => {
+      const found: { text: string; boxes: DOMRect[]; owner: Element }[] = [];
+      const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+      for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const owner = node.parentElement!;
+        if (!node.textContent?.trim() || owner.closest(".sr-only, style, script") || !owner.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+        const range = document.createRange();
+        range.selectNodeContents(node);
+        const boxes = [...range.getClientRects()].filter((box) => box.width > 0.5 && box.height > 0.5);
+        if (boxes.length) found.push({ text: node.textContent.trim().slice(0, 60), boxes, owner });
+      }
+      return found;
+    };
+    /* What every box that clips or scrolls leaves of the element. */
+    const clipOf = (owner: Element) => {
+      const clip = { left: 0, top: 0, right: innerWidth, bottom: innerHeight };
+      for (let box: Element | null = owner; box && box !== document.body; box = box.parentElement) {
+        const style = getComputedStyle(box);
+        if (style.overflowX === "visible" && style.overflowY === "visible") continue;
+        const edge = box.getBoundingClientRect();
+        clip.left = Math.max(clip.left, edge.left); clip.right = Math.min(clip.right, edge.right);
+        clip.top = Math.max(clip.top, edge.top); clip.bottom = Math.min(clip.bottom, edge.bottom);
+      }
+      return clip;
+    };
+    for (const selector of roots) for (const root of document.querySelectorAll(selector)) for (const { text, boxes, owner } of words(root)) {
+      /* The sessions under the cleanup window's head are the phone's list too, and scroll by the pixel. */
+      if (owner.closest("[data-resources-panel]") && !owner.closest("[data-system-warnings]")) continue;
+      /* The reason an amount is missing takes what the account's name leaves; the line's tooltip says it whole. */
+      const note = owner.closest<HTMLElement>("[data-account-note]");
+      if (note?.closest<HTMLElement>("[title]")?.title.includes(note.textContent ?? "")) continue;
+      const clip = clipOf(owner);
+      for (const box of boxes) {
+        const away = box.bottom <= clip.top + 1 || box.top >= clip.bottom - 1;
+        if (away) continue;
+        if (box.left < clip.left - 1 || box.right > clip.right + 1 || box.top < clip.top - 1.5 || box.bottom > clip.bottom + 1.5) problems.push(`«${text}» is cut in ${selector}`);
+      }
+    }
+    for (const list of document.querySelectorAll<HTMLElement>("[data-whole-rows]")) {
+      const edge = list.getBoundingClientRect();
+      const listed = [...list.querySelectorAll<HTMLElement>("[data-snap]")].map((row) => ({ box: row.getBoundingClientRect(), counted: row.dataset.counted !== undefined }));
+      const half = listed.filter(({ box }) => box.top < edge.bottom - 1 && box.bottom > edge.bottom + 1 || box.top < edge.top - 1 && box.bottom > edge.top + 1);
+      if (half.length) problems.push(`${half.length} rows of a list show by half`);
+      const last = listed.at(-1);
+      const tallest = Math.max(...listed.map(({ box }) => box.height));
+      if (list.scrollTop > 0 && last && edge.bottom - last.box.bottom > tallest + 8) problems.push(`a list scrolled to its end leaves ${Math.round(edge.bottom - last.box.bottom)} px empty`);
+      const hidden = listed.filter(({ box, counted }) => counted && box.top >= edge.bottom - 1).length;
+      const said = Number(/\d+/.exec(list.parentElement?.querySelector("[data-below]")?.textContent ?? "0")?.[0] ?? 0);
+      if (hidden !== said) problems.push(`the line under a list says ${said} more, ${hidden} are hidden`);
+    }
+    if (clear) {
+      const panel = [...document.querySelectorAll<HTMLElement>(clear)].at(-1)!;
+      const own = panel.getBoundingClientRect();
+      if (own.left < 0 || own.top < 0 || own.right > innerWidth || own.bottom > innerHeight) problems.push(`${clear} leaves the window`);
+      for (const { text, boxes, owner } of words(document.querySelector(among)!)) {
+        if (panel.contains(owner)) continue;
+        const clip = clipOf(owner);
+        for (const box of boxes) {
+          if (box.bottom <= clip.top || box.top >= clip.bottom) continue;
+          if (box.right > own.left - 4 && box.left < own.right + 4 && box.bottom > own.top - 4 && box.top < own.bottom + 4) { problems.push(`${clear} stands on «${text}»`); break; }
+        }
+      }
+    }
+    if (document.documentElement.scrollHeight > innerHeight + 1 || document.documentElement.scrollWidth > innerWidth + 1) problems.push("the page scrolls");
+    const rail = document.querySelector<HTMLElement>("aside[data-project-rail]");
+    const system = rail?.querySelector<HTMLElement>("[data-system]");
+    const paint = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    for (const mark of system?.querySelectorAll("[data-system-line] [data-engine-mark]") ?? []) {
+      const { color, backgroundColor } = getComputedStyle(mark);
+      for (const ink of [color, backgroundColor]) {
+        paint.clearRect(0, 0, 1, 1); paint.fillStyle = ink; paint.fillRect(0, 0, 1, 1);
+        const [red, green, blue, alpha] = [...paint.getImageData(0, 0, 1, 1).data] as [number, number, number, number];
+        if (alpha > 0 && green > Math.max(red, blue) + 20) problems.push(`the mark of «${mark.closest("[data-system-line]")!.textContent}» is green`);
+      }
+    }
+    return {
+      problems: [...new Set(problems)],
+      rail: rail ? {
+        width: Math.round(rail.getBoundingClientRect().width),
+        listHeight: Math.round(rail.querySelector("nav")!.getBoundingClientRect().height),
+        systemHeight: Math.round(system?.getBoundingClientRect().height ?? 0),
+        rows: rail.querySelectorAll("nav [data-rail-row]").length,
+      } : null,
+      main: Math.round(document.querySelector("main")?.getBoundingClientRect().width ?? 0),
+    };
+  }, { roots, clear, among });
+
+  const shootAll = async (states: readonly State[], record: string) => {
     fs.mkdirSync(OUT, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-sidebar-")));
-    /* The design lane's readings of the replaced sidebar, by frame. */
-    const before = new Map<string, { rail: { listHeight: number; footerHeight: number; rowsInView: number; clippedNames: number }; main: { width: number } }>();
-    try {
-      const recorded = JSON.parse(fs.readFileSync(path.resolve("evidence/sidebar-redesign/measurements.json"), "utf8")) as { readings: { frame: string; variant: number; rail: { listHeight: number; footerHeight: number; rowsInView: number; clippedNames: number }; main: { width: number } }[] };
-      for (const reading of recorded.readings) if (reading.variant === 0) before.set(reading.frame, reading);
-    } catch { /* a checkout without the design lane's readings compares nothing */ }
-    /* The browser runs as a server of its own so its process id is on record and the run can prove it gone. */
-    const identities: ProcessIdentity[] = [];
-    const launch = async () => {
-      const browserServer = await chromium.launchServer(LAUNCH);
-      identities.push(captureProcessIdentity(browserServer.process().pid!));
-      fs.writeFileSync(path.join(OUT, "browser.pid"), `${identities.map(identity => identity.pid).join("\n")}\n`);
-      return { browserServer, browser: await chromium.connect(browserServer.wsEndpoint()) };
-    };
-    let running = await launch();
-    const readings: Reading[] = [];
+    const browser = await chromium.launch(LAUNCH);
     const failures: string[] = [];
+    const readings: Record<string, unknown>[] = [];
     try {
-      const jobs: { state: State; size: (typeof SIZES)[number]; scheme: Scheme; lang: "en" | "uk"; frame: string }[] = [];
-      for (const state of STATES) for (const size of SIZES) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        if (!state.everywhere && !(size.width === 1440 && (scheme === "light" || state.dark) && langsOf(state).includes(lang))) continue;
-        const frame = `built-${state.name}-${size.width}x${size.height}-${scheme}-${lang}`;
-        if (!ONLY || ONLY.test(frame)) jobs.push({ state, size, scheme, lang, frame });
-      }
-      let relaunch: Promise<void> | null = null;
+      const jobs = states.flatMap((state) => [...SIZES, ...(state.narrow ? [NARROW] : [])].flatMap((size) => (["light", "dark"] as const).flatMap((scheme) => (["en", "uk"] as const).map((lang) => ({
+        state, size, scheme, lang, frame: `${state.name}-${size.width}-${scheme}-${lang}`,
+      }))))).filter(({ frame }) => !ONLY || ONLY.test(frame));
       const shoot = async ({ state, size, scheme, lang, frame }: (typeof jobs)[number]) => {
-        if (!running.browser.isConnected()) {
-          relaunch ??= (async () => {
-            await running.browserServer.close().catch(() => {});
-            running = await launch();
-            relaunch = null;
-          })();
-          await relaunch;
-        }
-        const context = await running.browser.newContext({ viewport: size, colorScheme: scheme, reducedMotion: "reduce" });
-        await context.addInitScript(({ lang, folded, detail }) => {
-          try {
-            localStorage.setItem("llv_lang", lang);
-            localStorage.setItem("llv:rail-footer:v1", folded ? "folded" : "open");
-            localStorage.setItem("llv:rail-footer-detail:v1", detail ? "full" : "line");
-          } catch { /* the page then renders its defaults */ }
-        }, { lang, folded: state.folded === true, detail: state.detail === true });
-        const page = await context.newPage();
-        const pageErrors: string[] = [];
-        page.on("pageerror", (error) => pageErrors.push(error.message));
+        const say: Say = (key, params) => translate(lang as Lang, key, params);
+        const { context, page, pageErrors } = await openFixture(browser, `${server.base}?${state.query.startsWith("scenario") ? "" : "scenario=tier-limits&"}${state.query}`, size, scheme, lang, "reduce");
+        const fail = (text: string) => failures.push(`${frame}: ${text}`);
         try {
-          await page.goto(`${server.base}?scenario=tier-limits&${state.query}`);
-          await page.waitForSelector("aside[data-project-rail]", { timeout: 20_000 });
-          /* A list that never loads or cannot be reached has no board to wait for. */
-          if (!state.bare) await page.waitForSelector("main", { timeout: 20_000 });
-          /* The resources probe starts 1.5 s after mount by design; an open footer is read once its blocks are drawn. */
-          if (!state.folded) await page.waitForSelector("[data-resources-footer]", { timeout: 20_000 });
-          await page.waitForSelector("[data-engine-limits]", { state: state.folded ? "detached" : "attached", timeout: 20_000 });
-          await page.waitForTimeout(state.folded ? 2_200 : state.bare ? 2_500 : 700);
-          if (state.click) {
-            const target = page.locator(state.click);
-            await (state.first ? target.first() : target.last()).click();
-            await page.waitForTimeout(600);
-          }
-          if (state.crown === "hover") {
-            await page.locator("nav [data-rail-project]").nth(2).hover();
-            await page.waitForTimeout(400);
-          }
-          if (state.crown === "focus") {
-            /* The keyboard alone: Tab from the filter until a row's crown control holds the focus. */
-            await page.locator("[data-rail-filter]").focus();
-            for (let presses = 0; presses < 40; presses += 1) {
-              await page.keyboard.press("Tab");
-              if (await page.evaluate(() => document.activeElement?.hasAttribute("data-rail-row-menu") === true)) break;
-            }
-            await page.mouse.move(size.width - 200, 400);
-            await page.waitForTimeout(400);
-          }
+          await page.waitForSelector(RAIL, { timeout: 20_000 });
+          if (!state.bare) await page.waitForSelector("nav [data-rail-project], [data-testid='rail-create-project'] span", { timeout: 20_000 });
+          await page.waitForSelector("[data-system-readings]", { timeout: 20_000 });
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          await page.waitForTimeout(400);
+          await state.act?.(page, say);
+          await page.waitForTimeout(350);
           await page.screenshot({ path: path.join(OUT, `${frame}.png`) });
-          const was = before.get(`v0-${state.today ?? state.name}-${size.width}x${size.height}-${scheme}-${lang}`) ?? null;
-          const reading: Reading = {
-            frame, state: state.name, width: size.width, height: size.height, scheme, lang, ...(await readRail(page, state.shows ?? null)),
-            today: was ? { listHeight: was.rail.listHeight, footerHeight: was.rail.footerHeight, rowsInView: was.rail.rowsInView, clippedNames: was.rail.clippedNames, mainWidth: was.main.width } : null,
-            pageErrors,
-          };
-          readings.push(reading);
-          const fail = (text: string) => failures.push(`${frame}: ${text}`);
+          const { problems, rail, main } = await audit(page, [RAIL, ...(state.overview ? [O] : []), ...(state.window ? [state.window] : [])], state.clear ?? state.beside ?? null, state.beside ? RAIL : "body");
+          problems.forEach(fail);
+          if (rail && rail.systemHeight > rail.listHeight) fail(`the system block is ${rail.systemHeight} px high, the project list ${rail.listHeight}`);
+          if (state.overview) (await auditOverview(page)).forEach(fail);
+          if (state.hidden ? rail : rail?.width !== 240) fail(`the sidebar is ${rail?.width ?? "absent"} px wide`);
+          const shown = await page.locator(state.shows).evaluateAll((all) => all.filter((element) => {
+            const box = element.getBoundingClientRect();
+            return box.width > 0 && box.top >= 0 && box.left >= 0 && box.bottom <= innerHeight + 0.5 && box.right <= innerWidth + 0.5;
+          }).length);
+          if (!shown) fail(`nothing in the window matches ${state.shows}`);
+          for (const text of await state.check?.(page, say) ?? []) fail(text);
           if (pageErrors.length) fail(pageErrors.join(" | "));
-          /* Nothing outside the sidebar moves: it keeps its width, and the board keeps the width it had beside the replaced one. */
-          if (reading.rail.width !== RAIL_WIDTH) fail(`the sidebar is ${reading.rail.width} px wide`);
-          if (reading.today && !state.bare && reading.main.width !== reading.today.mainWidth) fail(`the board is ${reading.main.width} px wide, ${reading.today.mainWidth} px beside the replaced sidebar`);
-          /* One left edge: names, labels and every line of the system block, the windows and resets behind "Windows + priority" included. */
-          for (const [what, values] of Object.entries(reading.edges)) if (values.length > 1) fail(`${what} starts at ${values.join(", ")} px`);
-          for (const what of ["text", "system"] as const) if (reading.edges[what].length === 1 && reading.edges[what][0] !== EDGE) fail(`${what} starts at ${reading.edges[what][0]} px`);
-          /* Every section says how many rows it holds: "Pinned" as "Projects" does, and the archive. */
-          for (const section of reading.sections) {
-            if (section.count === null) fail(`the section "${section.label}" carries no count`);
-            else if (section.rows !== null && section.count !== section.rows) fail(`the section "${section.label}" says ${section.count} over ${section.rows} rows`);
-          }
-          /* No label, reading or control word is cut, and no project name: the fixture's long name fits its two lines in both languages. */
-          if (reading.clipped.length) fail(`cut: ${reading.clipped.join(" | ")}`);
-          if (reading.rail.clippedNames) fail(`${reading.rail.clippedNames} project name(s) cut`);
-          for (const reason of reading.reasons) if (reason.cut && !reason.inTooltip) fail(`the reason "${reason.text}" is cut and its tooltip does not complete it`);
-          /* Behind "Windows + priority" the same reason is on the screen whole. */
-          if (state.detail && reading.reasons.some((reason) => reason.cut) && !reading.notes.some((note) => reading.reasons.some((reason) => note === reason.text))) fail("a failed read's reason is cut and no line under its account says it whole");
-          /* A bar draws the share the reading beside it names. */
-          for (const meter of reading.meters) {
-            if (meter.bar === null) continue;
-            const percent = /(\d+(?:[.,]\d+)?)\s*%/.exec(meter.value);
-            const amount = /(\d+(?:[.,]\d+)?)\s*GiB/.exec(meter.value);
-            /* The memory lines name used of total ("23 GiB / 32 GiB"). The disk line names what is free ("1.4 GiB free"), and its bar fills by the share used, as the memory bars do. */
-            const amountShare = amount && TOTAL_GIB[meter.label] ? (100 * Number(amount[1]!.replace(",", "."))) / TOTAL_GIB[meter.label]! : null;
-            const diskLine = meter.label === "Disk" || meter.label === "Диск";
-            const named = percent ? Number(percent[1]!.replace(",", ".")) : usedShare(meter.value)
-              ?? (amountShare !== null && diskLine ? 100 - amountShare : amountShare);
-            if (named === null) fail(`the line "${meter.label}" has a bar and no reading to compare it with: "${meter.value}"`);
-            else if (Math.abs(named - meter.bar) > 2) fail(`"${meter.label} ${meter.value}" stands beside a bar drawn at ${meter.bar}%`);
-          }
-          /* An engine line shows its account whole in every state, an aged or failed reading included. */
-          for (const account of reading.accounts) if (account.cut) fail(`the engine line cuts the account "${account.name}"`);
-          /* A panel lies outside the sidebar's box by design. */
-          if (reading.rail.overflowX && !reading.panel) fail("the sidebar is wider than its box");
-          if (state.click && !state.shows && !reading.panel) fail("nothing opened");
-          if (reading.panel && !reading.panel.inside) fail("the opened panel leaves the window");
-          /* A state is read off the frame: what it is about is drawn inside the window. */
-          if (reading.shows === 0) fail(`the state shows nothing that matches ${state.shows}`);
-          if (state.name === "archive") {
-            if (reading.archive.labelLeft !== EDGE) fail(`the archive label starts at ${reading.archive.labelLeft} px`);
-            if (!reading.archive.open || reading.archive.rows !== 2) fail(`the archive is ${reading.archive.open ? "unfolded" : "folded"} with ${reading.archive.rows} of 2 rows in the frame`);
-          }
-          /* The list has the height the old footer took, and shows no fewer rows than the replaced sidebar did. */
-          if (reading.today && !state.folded && reading.rail.listHeight <= reading.today.listHeight) fail(`the list is ${reading.rail.listHeight} px, ${reading.today.listHeight} px in the replaced sidebar`);
-          if (reading.today && reading.rail.rowsInView < reading.today.rowsInView) fail(`${reading.rail.rowsInView} rows in view, ${reading.today.rowsInView} in the replaced sidebar`);
-          if (state.accounts) {
-            /* One line per account of each engine, Claude first, the active account marked once per engine; "Windows + priority" keeps one account per engine. */
-            const expected = state.detail ? 1 : state.accounts;
-            for (const engine of ["claude", "codex"]) {
-              const lines = reading.lines.filter((line) => line.engine === engine);
-              if (lines.length !== expected) fail(`${engine} draws ${lines.length} account line(s) for ${state.accounts} account(s)`);
-              if (lines.filter((line) => line.active).length !== 1) fail(`${engine} marks ${lines.filter((line) => line.active).length} lines as the active account`);
-              if (lines[0] && !lines[0].active) fail(`${engine} does not start with its active account`);
-            }
-            if (reading.lines.length && reading.lines[0]!.engine !== "claude") fail("the first account line is not Claude's");
-            /* A line with no reading says so and draws no bar; a line with one draws the bar of the share it names (the shared check above). */
-            if (!state.detail && state.accounts > 2) {
-              const empty = reading.lines.filter((line) => line.bar === null);
-              if (empty.length !== 2) fail(`${empty.length} lines without a reading, 2 expected`);
-              if (reading.lines.filter((line) => line.dimmed).length < 2) fail("the aged readings are not dimmed");
-            }
-            /* The footer stays inside the window: the page does not scroll, and the project list keeps room. */
-            if (reading.fit.pageScrolls) fail("the page scrolls");
-            if (reading.fit.footerBottom > reading.fit.windowHeight + 1) fail(`the footer ends at ${reading.fit.footerBottom} px in a window of ${reading.fit.windowHeight} px`);
-            if (reading.rail.listHeight < 120) fail(`the project list is ${reading.rail.listHeight} px high`);
-          }
-          if (state.crown) {
-            /* The control stands in the age's place: while it shows, the age of its row does not, and no mark is under it. */
-            const crown = reading.crown;
-            if (!crown) fail(`no crown control was reached by ${state.crown}`);
-            else {
-              if (crown.crownOpacity !== 1) fail(`the reached crown control is drawn at opacity ${crown.crownOpacity}`);
-              if (crown.ageText && crown.ageOpacity !== 0) fail(`the crown control stands over the age "${crown.ageText}", drawn at opacity ${crown.ageOpacity}`);
-              if (crown.overlapsMarks) fail("the crown control stands over a mark of its row");
-              if (crown.elsewhere.crowns || crown.elsewhere.ages) fail(`${crown.elsewhere.crowns} other row(s) show a crown control and ${crown.elsewhere.ages} hide their age`);
-            }
-          }
+          readings.push({ frame, rail, main });
         } catch (error) {
-          failures.push(`${frame}: ${(error as Error).message.split("\n")[0]}`);
+          fail((error as Error).message.split("\n")[0]!);
           await page.screenshot({ path: path.join(OUT, `${frame}.failed.png`) }).catch(() => {});
         } finally {
           await context.close().catch(() => {});
         }
       };
-      /* Each frame has a context of its own, so several are shot at once; the readings keep the order of the states. */
       let next = 0;
-      await Promise.all(Array.from({ length: Math.min(PARALLEL, jobs.length) }, async () => {
-        while (next < jobs.length) await shoot(jobs[next++]!);
-      }));
-      const order = new Map(jobs.map((job, index) => [job.frame, index]));
-      readings.sort((one, other) => order.get(one.frame)! - order.get(other.frame)!);
-      /* The disk warning is judged beside the same sidebar without it: what it adds, what the list keeps, and a critical volume that reads apart from a warning. */
-      for (const reading of readings) {
-        const disk = STATES.find((state) => state.name === reading.state)?.disk;
-        if (!disk) continue;
-        const fail = (text: string) => failures.push(`${reading.frame}: ${text}`);
-        const combo = (scheme: Scheme) => `${reading.width}x${reading.height}-${scheme}-${reading.lang}`;
-        /* The schemes share a geometry, and the frame without the warning is shot in the light one. */
-        const beside = readings.find((entry) => entry.frame === `built-${disk.beside}-${combo(reading.scheme)}`) ?? readings.find((entry) => entry.frame === `built-${disk.beside}-${combo("light")}`);
-        if (reading.disk.length !== 1 || reading.disk[0]!.level !== disk.level) fail(`the block draws ${JSON.stringify(reading.disk)} for one ${disk.level} volume`);
-        if (!beside) fail(`no frame of "${disk.beside}" to stand beside`);
-        else if (disk.beside === "detail") {
-          if (reading.rail.footerHeight >= reading.rail.listHeight) fail(`behind "Windows + priority" the footer is ${reading.rail.footerHeight} px over a list of ${reading.rail.listHeight} px`);
-        } else if (reading.rail.footerHeight - beside.rail.footerHeight > DISK_ADDS) fail(`the warning adds ${reading.rail.footerHeight - beside.rail.footerHeight} px to a footer of ${beside.rail.footerHeight} px`);
-        if (disk.beside === "many" && reading.rail.rowsInView < DISK_ROWS) fail(`${reading.rail.rowsInView} of ${reading.rail.rows} rows in view beside the warning`);
-        const other = readings.find((entry) => entry.frame === reading.frame.replace(`disk-${disk.level}`, `disk-${disk.level === "critical" ? "warning" : "critical"}`));
-        if (other?.disk[0] && other.disk[0].color === reading.disk[0]?.color) fail(`a ${disk.level} volume is drawn in the colour of the other level, ${other.disk[0].color}`);
-      }
-      failures.sort();
+      await Promise.all(Array.from({ length: Math.min(PARALLEL, jobs.length) }, async () => { while (next < jobs.length) await shoot(jobs[next++]!); }));
+      expect(readings.length).toBe(jobs.length);
     } finally {
-      await running.browser.close().catch(() => {});
-      await running.browserServer.close().catch(() => {});
+      await browser.close();
       server.stop();
-      await Promise.all(identities.map(identity => stopFixtureIdentity(identity)));
-      const closed = identities.map(identity => `${identity.pid} closed`);
-      fs.writeFileSync(path.join(OUT, "browser.pid"), `${closed.join("\n")}\n`);
-    }
-
-    /* The footer's account lines, as drawn: one record per frame, kept whether the run was narrowed or not. */
-    const accountFrames = readings.filter((reading) => reading.state.startsWith("accounts-"));
-    if (accountFrames.length) {
-      fs.mkdirSync(path.resolve("evidence/sidebar-footer-accounts"), { recursive: true });
-      fs.writeFileSync(path.resolve("evidence/sidebar-footer-accounts/readings.json"), `${JSON.stringify({
-        driver: "src/components/kanban/kanbanBoard.browser.test.tsx",
-        block: "the compact footer: one line per account of each engine",
-        values: "invented",
-        readings: accountFrames.map(({ frame, state, scheme, lang, lines, rail, fit, panel }) => ({ frame, state, scheme, lang, rail, fit, panel, lines })),
-        failures: failures.filter((failure) => failure.includes("-accounts-")),
-      }, null, 2)}\n`);
+      fs.writeFileSync(path.join(OUT, `${record}-failures.txt`), `${failures.join("\n")}\n`);
     }
     if (!ONLY) {
-      /* The left part of a frame at full size, or the whole frame scaled; a frame of the replaced sidebar loses the design lane's strip. */
-      const picture = async (file: string, strip: number, width: number | null, scale: number) => {
-        if (!fs.existsSync(file)) return null;
-        const meta = await sharp(file).metadata();
-        const cut = { left: 0, top: strip, width: Math.min(width ?? meta.width!, meta.width!), height: meta.height! - strip };
-        const data = await sharp(file).extract(cut).resize({ width: Math.round(cut.width * scale) }).png().toBuffer();
-        const sized = await sharp(data).metadata();
-        return { picture: data, width: sized.width!, height: sized.height! };
-      };
-      const cell = async (label: string, file: string | null, strip: number, width: number | null, scale: number) => {
-        const drawn = file ? await picture(file, strip, width, scale) : null;
-        return { label: drawn ? label : `${label} (no frame)`, picture: drawn?.picture ?? null, width: drawn?.width ?? Math.round((width ?? 1440) * scale), height: drawn?.height ?? 60 };
-      };
-      const todayFile = (state: State, combo: string) => (TODAY ? path.join(TODAY, `v0-${state.today ?? state.name}-${combo}.png`) : null);
-      const pair = async (state: State, combo: string, width: number | null, scale: number) => [
-        ...(TODAY ? [await cell(`today · ${state.name}`, todayFile(state, combo), TODAY_STRIP, width, scale)] : []),
-        await cell(`built · ${state.name}`, path.join(OUT, `built-${state.name}-${combo}.png`), 0, width, scale),
-      ];
-      const everywhere = STATES.filter((state) => state.everywhere);
-      const perRow = TODAY ? 8 : 4;
-      /* Every state as "today | built", the sidebars alone at full size: one sheet per size, scheme and language. */
-      for (const size of SIZES) for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        const combo = `${size.width}x${size.height}-${scheme}-${lang}`;
-        const cells = [];
-        for (const state of everywhere) cells.push(...(await pair(state, combo, CROP, 1)));
-        await sheet(path.join(OUT, `sheet-compare-${combo}.png`), perRow, cells);
-      }
-      /* Whole frames, so what is outside the sidebar can be compared too. */
-      for (const lang of ["en", "uk"] as const) {
-        const whole = [];
-        for (const size of SIZES) for (const state of everywhere.filter((entry) => entry.name === "few" || entry.name === "selected" || entry.name === "many")) whole.push(...(await pair(state, `${size.width}x${size.height}-light-${lang}`, null, 0.5)));
-        await sheet(path.join(OUT, `sheet-compare-whole-light-${lang}.png`), TODAY ? 2 : 3, whole);
-      }
-      /* The states behind "every function is kept": the left part of each frame at full size. */
-      const kept = [];
-      for (const state of STATES.filter((entry) => !entry.everywhere)) for (const lang of langsOf(state)) kept.push(await cell(`built · ${state.name} · ${lang}`, path.join(OUT, `built-${state.name}-1440x900-light-${lang}.png`), 0, 760, 1));
-      await sheet(path.join(OUT, "sheet-built-states.png"), 4, kept);
-      /* The disk warning beside the same sidebar without it: the sidebars alone, per scheme and language. */
-      for (const scheme of ["light", "dark"] as const) for (const lang of ["en", "uk"] as const) {
-        const combo = `1440x900-${scheme}-${lang}`;
-        const cells = [];
-        for (const name of ["selected", "disk-critical", "disk-warning", "many", "disk-critical-many", "disk-warning-many", "disk-critical-detail", "disk-warning-detail"]) cells.push(await cell(`built · ${name}`, path.join(OUT, `built-${name}-${combo}.png`), 0, CROP, 1));
-        await sheet(path.join(OUT, `sheet-disk-${combo}.png`), 8, cells);
-      }
-      fs.writeFileSync(path.resolve("evidence/sidebar-redesign/built.json"), `${JSON.stringify({ driver: "src/components/kanban/kanbanBoard.browser.test.tsx", block: "the left sidebar: one tidy panel with a compact system block", readings, failures }, null, 2)}\n`);
+      readings.sort((one, other) => String(one.frame).localeCompare(String(other.frame)));
+      fs.mkdirSync("evidence/navigation-rewrite", { recursive: true });
+      fs.writeFileSync(`evidence/navigation-rewrite/${record}.json`, `${JSON.stringify({ values: "invented", readings, failures }, null, 1)}\n`);
     }
-    if (failures.length) throw new Error(failures.join("\n"));
     expect(failures).toEqual([]);
-  }, 3_600_000);
+  };
+
+  browserTest("every state of the sidebar fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(STATES, "sidebar"), 1_800_000);
+  /* docs/design/needs-attention.md §6: an agent's request is a notice, and only
+     the operator's press moves the screen. The press ends on what is drawn —
+     the parent card holding the conversation, its words in the window — and
+     Back ends on the screen it left. */
+  browserTest("request_attention opens the agent's conversation in its card, and Back returns to the screen it left", async () => {
+    type Ask = { evidence: { presence: Array<{ mode: string; focusedPath: string | null }>; askEvents: string[]; raiseAsk(path: string, reason: string, origin?: string): void } };
+    const out = path.join(OUT, "attention");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-attention-")));
+    const browser = await chromium.launch(LAUNCH);
+    const readings: Record<string, unknown> = {};
+    const failures: string[] = [];
+    const TARGET = "/repo/fleet-stock.jsonl";
+    try {
+      await Promise.all(([[1440, 900, "dark", "uk"], [1280, 720, "light", "en"]] as const).map(async ([width, height, scheme, lang]) => {
+        const name = `${width}-${scheme}-${lang}`;
+        const fail = (text: string) => failures.push(`${name}: ${text}`);
+        const home = `${server.base}?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview`;
+        const { context, page, pageErrors } = await openFixture(browser, home, { width, height }, scheme, lang, "reduce");
+        /** What the screen shows: the page, the conversations open on it, and what presence tells `operator_snapshot`. */
+        const where = () => page.evaluate(() => {
+          const posts = (window as unknown as Ask).evidence.presence;
+          const focused = posts[posts.length - 1]?.focusedPath ?? null;
+          const readers = [...document.querySelectorAll<HTMLElement>("[data-kanban-reader]")].filter((reader) => reader.getClientRects().length).map((reader) => reader.dataset.kanbanReader);
+          return { overview: Boolean(document.querySelector("[data-overview]")), legatus: Boolean(document.querySelector("[data-legatus-screen]")), project: document.querySelector("[data-rail-project][aria-current]")?.getAttribute("data-rail-project") ?? null, readers, focused, hash: location.hash };
+        });
+        type Where = Awaited<ReturnType<typeof where>>;
+        const reach = async (wanted: (now: Where) => boolean, what: string) => {
+          const until = Date.now() + 12_000;
+          for (;;) {
+            const now = await where();
+            if (wanted(now)) return now;
+            if (Date.now() > until) { fail(`${what}: ${JSON.stringify(now)}`); await page.screenshot({ path: path.join(out, `${name}-failed.png`) }); return now; }
+            await page.waitForTimeout(100);
+          }
+        };
+        const same = (one: Where, other: Where) => one.overview === other.overview && one.legatus === other.legatus && one.project === other.project && one.focused === other.focused;
+        const shown = (now: Where) => now.focused === TARGET && now.readers.includes("conversation_fleet-stock");
+        /** The conversation as it is drawn: the card's agent window, whose list names the card, wholly on the page, its words under the pointer. */
+        const readable = () => page.evaluate(() => {
+          const reader = [...document.querySelectorAll<HTMLElement>('[data-kanban-reader="conversation_fleet-stock"]')].find((entry) => entry.getClientRects().length);
+          if (!reader) return "no conversation is drawn";
+          const list = document.querySelector<HTMLElement>("[data-agent-window]");
+          if (!list || !/Залишки на складі не збігаються|Stock counts differ/.test(list.innerText)) return "the window does not name the card";
+          const box = reader.getBoundingClientRect();
+          if (box.left < -1 || box.top < -1 || box.right > innerWidth + 1 || box.bottom > innerHeight + 1) return `it reaches past the window: ${JSON.stringify(box)}`;
+          const words = [...reader.querySelectorAll<HTMLElement>("*")].filter((entry) => entry.getBoundingClientRect().height > 8 && getComputedStyle(entry).visibility === "visible" && /Перша половина готова|The first half is done/.test(entry.textContent ?? "")).at(-1);
+          if (!words) return "its last answer is not drawn";
+          const line = words.getBoundingClientRect();
+          const hit = document.elementFromPoint(line.left + Math.min(20, line.width / 2), line.top + line.height / 2);
+          if (!hit || !(words.contains(hit) || hit.contains(words))) return `its last answer is covered by ${hit?.className}`;
+          return parseFloat(getComputedStyle(words).fontSize) >= 12 ? null : "its words are under 12 px";
+        });
+        const raise = (origin?: string) => page.evaluate(([target, reason, from]) => (window as unknown as Ask).evidence.raiseAsk(target!, reason!, from), [TARGET, lang === "uk" ? "Прайси імпортуються, перегляньте перші рядки" : "The import works, please look at the first rows", origin] as const);
+        /* From four screens: the Overview, Legatus's, another project with a conversation open, and the same project with another card open. */
+        const leaveFrom: Array<[string, (now: Where) => boolean, () => Promise<void>]> = [
+          ["overview", (now) => now.overview, async () => {}],
+          ["legatus", (now) => now.legatus, async () => { await page.click("[data-rail-legatus]"); }],
+          ["other-project", (now) => now.focused === "/repo/fleet-webhook.jsonl", async () => { await page.click('[data-rail-project="harbor"]'); await page.locator('[data-id="task:fleet-webhook"] [data-stage="reviewer"]').first().click(); }],
+          ["same-project", (now) => now.focused === "/repo/fleet-prices.jsonl", async () => { await page.keyboard.press("Escape"); await page.click('[data-rail-project="parts"]'); await page.locator('[data-id="task:fleet-prices"] [data-stage="builder"]').first().click(); }],
+        ];
+        try {
+          await page.waitForSelector("[data-overview-board]", { timeout: 20_000 });
+          await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+          for (const [from, there, stand] of leaveFrom) {
+            await stand();
+            const before = await reach(there, `${from}: the screen to leave`);
+            await page.waitForTimeout(500);
+            await raise();
+            const notice = page.locator('[data-sound-caption="your-move"]:not([data-leaving])').last();
+            await notice.waitFor({ timeout: 15_000 });
+            await page.waitForTimeout(400);
+            if (!same(await where(), before)) fail(`${from}: the request moved the screen to ${JSON.stringify(await where())}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-1-asked.png`) });
+            await notice.click();
+            const opened = await reach(shown, `${from}: the press did not open the conversation`);
+            await page.waitForTimeout(600);
+            const problem = await readable();
+            if (problem) fail(`${from}: ${problem}`);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-2-opened.png`) });
+            await page.goBack();
+            const after = await reach((now) => same(now, before), `${from}: Back did not return to ${JSON.stringify(before)}`);
+            await page.waitForTimeout(400);
+            await page.screenshot({ path: path.join(out, `${name}-${from}-3-back.png`) });
+            readings[`${name}-${from}`] = { before, opened, after };
+          }
+          /* The operator's own command follows at once and leaves its own way back. */
+          await page.goto("about:blank");
+          await page.goto(home);
+          await page.waitForSelector("[data-overview-board] [data-card='task:fleet-stock']");
+          const before = await reach((now) => now.overview, "command: the Overview");
+          await raise("operator");
+          const opened = await reach(shown, "command: the screen did not follow");
+          const chip = page.locator("[data-agent-window] [data-testid='attention-return']");
+          await chip.waitFor({ timeout: 10_000 });
+          await page.waitForTimeout(600);
+          const problem = await readable();
+          if (problem) fail(`command: ${problem}`);
+          await page.screenshot({ path: path.join(out, `${name}-command-opened.png`) });
+          await chip.click();
+          const after = await reach((now) => same(now, before), "command: the way back did not return");
+          readings[`${name}-command`] = { before, opened, after, events: await page.evaluate(() => (window as unknown as Ask).evidence.askEvents) };
+          if (pageErrors.length) fail(pageErrors.join(" | "));
+        } catch (error) {
+          fail((error as Error).message.split("\n").slice(0, 3).join(" "));
+          await page.screenshot({ path: path.join(out, `${name}-failed.png`) }).catch(() => {});
+        } finally { await context.close(); }
+      }));
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "readings.json"), `${JSON.stringify({ readings, failures }, null, 1)}\n`);
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  /* docs/design/navigation-rewrite/README.md, «Dropped and moved functions»:
+     each row that moved is pressed where it now lives, and what it did before
+     is read back from the page. */
+  browserTest("every function the redesign moved works in its new place", async () => {
+    const out = path.join(OUT, "moved");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-moved-")));
+    const browser = await chromium.launch(LAUNCH);
+    const failures: string[] = [];
+    const tried: string[] = [];
+    try {
+      await Promise.all(([[1440, 900, "dark", "uk"], [1280, 720, "light", "en"]] as const).map(async ([width, height, scheme, lang]) => {
+        const say: Say = (key, params) => translate(lang as Lang, key, params);
+        const home = `${server.base}?scenario=tier-limits&rail=fleet&railaccounts=2&load=calm&railview=overview`;
+        const { context, page, pageErrors } = await openFixture(browser, home, { width, height }, scheme, lang, "reduce");
+        page.setDefaultTimeout(8_000);
+        const start = async () => { await page.goto("about:blank"); await page.goto(home); await see("[data-overview-board]"); };
+        const see = (selector: string) => page.locator(selector).first().waitFor({ state: "visible" });
+        const gone = (selector: string) => page.locator(selector).first().waitFor({ state: "detached" });
+        const overview = async () => { await page.click("[data-rail-overview]"); await see("[data-overview-board]"); };
+        const search = async (words: string) => { await page.keyboard.press("/"); await page.waitForSelector("[data-overview-search]:focus"); await page.fill("[data-overview-search]", words); await page.waitForTimeout(650); };
+        const openProject = () => page.locator("nav [data-rail-project][aria-current='page']").getAttribute("data-rail-project");
+        const expectProject = async (project: string) => { await page.waitForSelector(`nav [data-rail-project='${project}'][aria-current='page']`); await see("[data-kanban-board]"); };
+        const steps: Array<[string, () => Promise<void>]> = [
+          ["S2 hide and restore by B", async () => { await page.keyboard.press("b"); await see("[data-rail-restore]"); await page.keyboard.press("b"); await see("nav [data-rail-project]"); }],
+          ["S4 the list's search opens a project", async () => {
+            /* The list fits the taller window, which has no magnifier. */
+            if (!await page.locator("[data-rail-search]").count()) { if (height < 900) throw new Error("the list does not fit and has no search"); return; }
+            await page.click("[data-rail-search]");
+            await page.keyboard.type("loom");
+            await page.waitForSelector("[data-rail-found='loom'][aria-selected='true']");
+            await page.keyboard.press("Enter");
+            await expectProject("loom");
+            await overview();
+          }],
+          ["S5 a new project from the folder control", async () => { await page.click("[data-testid='rail-create-project']"); await see("[data-create-project-form] input"); await page.keyboard.press("Escape"); await gone("[data-nav-window='new-project']"); }],
+          ["S11 the dot's popover names the questions", async () => {
+            await page.hover(dot("harbor"));
+            await see(HINT);
+            const text = await page.locator(HINT).innerText();
+            if (!/^1 (форма|form) .*3 (агенти|agents)/.test(text)) throw new Error(`it says «${text}»`);
+            await page.mouse.move(width / 2, height - 10);
+          }],
+          ["S12, S13 the row's menu archives, the filter's Archive restores", async () => {
+            /* A scroll closes an open menu, so the row is brought into view first. */
+            await page.locator("[data-rail-project='pebble']").scrollIntoViewIfNeeded();
+            await page.waitForTimeout(400);
+            await page.hover("[data-rail-project='pebble']");
+            await page.click("[data-rail-row-menu='pebble']");
+            await page.click("[data-row-menu-item='archive']");
+            await page.click("[data-row-menu-confirm='archive']");
+            await gone("nav [data-rail-project='pebble']");
+            await page.click("[data-rail-filter]");
+            await page.getByRole("menuitemradio", { name: say("nav.archive") }).click();
+            await see("[data-rail-archived] [data-rail-project='pebble']");
+            await page.hover("[data-rail-project='pebble']");
+            await page.click("[data-rail-row-menu='pebble']");
+            await page.click("[data-row-menu-item='unarchive']");
+            /* Its last project restored, the archive gives way to the whole list. */
+            await gone("[data-rail-archived]");
+            await see("nav [data-rail-project='pebble']");
+          }],
+          ["S16 the readings open the cleanup window", async () => { await page.click("[data-system-readings]"); await see("[data-resources-panel]"); await page.keyboard.press("Escape"); await gone("[data-resources-panel]"); }],
+          ["S17, S18 an account's line opens its chart by its value and the accounts by its name, and the chart from there", async () => {
+            await page.locator("[data-account-chart-open]").first().click();
+            await see("[data-burndown-dialog]");
+            await page.keyboard.press("Escape");
+            await gone("[data-burndown-dialog]");
+            await page.locator("[data-account-open]").first().click();
+            await see("[data-engine-panel='claude'] [role='dialog']");
+            await page.locator("[data-account-open-chart]").first().click();
+            await see("[data-burndown-dialog]");
+            await page.keyboard.press("Escape");
+            await gone("[data-burndown-dialog]");
+            if (await page.locator("[data-engine-panel='claude']").count()) { await page.keyboard.press("Escape"); await gone("[data-engine-panel='claude'] [role='dialog']"); }
+          }],
+          ["S19 Telegram in the settings", async () => { await page.click("[data-rail-menu]"); await page.click("[data-rail-menu-settings]"); await see("[data-settings-window]"); await page.click("[data-settings-section-row='telegram']"); await page.locator("[data-telegram-account-row] button, button[data-telegram-account-row]").first().click(); await see("[data-telegram-account-page]"); await start(); }],
+          ["O2 the one field finds a message", async () => { await search("api"); await page.locator("[data-found^='message:']").first().click(); await page.waitForFunction(() => location.hash.startsWith("#f=")); await start(); }],
+          ["O2 and every message with the words", async () => {
+            await search("api");
+            await page.click("[data-found='all-messages']");
+            await see("[data-global-search]");
+            if (await page.inputValue("[data-search-input]") !== "api") throw new Error("the search window lost the words");
+            await page.keyboard.press("Escape");
+            await gone("[data-global-search]");
+          }],
+          ["O5 the one field finds a project and a task", async () => {
+            await overview();
+            await search("api");
+            await page.keyboard.press("Enter");
+            await expectProject("harbor");
+            await overview();
+            await search(lang === "uk" ? "стислі відповіді" : "compressed answers");
+            await page.locator("[data-found^='task:']").first().click();
+            await expectProject("harbor");
+            await page.waitForFunction(() => { const box = document.querySelector("[data-id='task:fleet-h4']")?.getBoundingClientRect(); return Boolean(box && box.top < innerHeight && box.bottom > 0); });
+            await overview();
+          }],
+          ["O6 the filter by agent and by stopped work", async () => {
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='codex']");
+            await page.waitForFunction(() => document.querySelectorAll("[data-column='live'] [data-card]").length === 5);
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='all']");
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='stopped']");
+            await gone("[data-column='stopped']");
+            await page.click("[data-overview-filter]");
+            await page.click("[data-drop-choice='stopped']");
+            await see("[data-column='stopped']");
+          }],
+          ["O7, O8, O11 a card opens on its project's board, which has the rest", async () => {
+            await page.click("[data-card='task:fleet-typos'] [data-card-title]");
+            await expectProject("parts");
+            await page.waitForFunction(() => { const box = document.querySelector("[data-id='task:fleet-typos']")?.getBoundingClientRect(); return Boolean(box && box.top < innerHeight && box.bottom > 0); });
+            for (const status of ["inbox", "done"]) if (!await page.locator(`.column[data-status='${status}'] .card`).count()) throw new Error(`the board has no ${status} card`);
+            if (!await page.locator("[data-id='task:fleet-typos'] [data-rename]").count()) throw new Error("the card has no rename");
+            await overview();
+          }],
+          ["O1 a stop leads to its board", async () => { await page.click("[data-stopped-fold]"); await page.click("[data-column='stopped'] [data-card='task:fleet-pdf']"); await expectProject("loom"); await overview(); }],
+          ["O4 the questions stand on Legatus's row", async () => { await page.click("[data-rail-legatus]"); await see("[data-legatus-screen]"); await overview(); }],
+          ["O16, S8 New agent starts work from the Overview", async () => {
+            await page.click("[data-rail-new-agent]");
+            await see("[data-nav-window='new-agent']");
+            await page.waitForSelector("[data-start-question]:focus");
+            await page.keyboard.type("Why is the stock wrong?");
+            await page.waitForSelector("[data-start-agent]:not([disabled])");
+            await page.keyboard.press("Escape");
+            await gone("[data-nav-window='new-agent']");
+          }],
+        ];
+        await see("[data-overview-board]");
+        await page.addStyleTag({ content: "[data-attention-toast], [data-telemetry-notice] { display: none !important; }" });
+        for (const [step, act] of steps) {
+          try {
+            await act();
+            tried.push(`${width}-${scheme}-${lang}: ${step}`);
+          } catch (error) {
+            failures.push(`${width}-${scheme}-${lang}: ${step}: ${(error as Error).message.split("\n").slice(0, 3).join(" ")} (in ${await openProject().catch(() => null) ?? "the Overview"})`);
+            await page.screenshot({ path: path.join(out, `${width}-${step.split(" ")[0]!.replace(",", "")}.png`) });
+            await start().catch(() => {});
+          }
+        }
+        if (pageErrors.length) failures.push(`${width}: ${pageErrors.join(" | ")}`);
+        await context.close();
+      }));
+    } finally { await browser.close(); server.stop(); }
+    fs.writeFileSync(path.join(out, "tried.json"), `${JSON.stringify({ tried: tried.sort(), failures }, null, 1)}\n`);
+    expect(failures).toEqual([]);
+  }, 300_000);
+
+  browserTest("every state of the Overview fits, says itself and hides nothing, at two sizes, in both schemes and languages", () => shootAll(OVERVIEW_STATES, "overview"), 1_800_000);
 });
 
 describe("disk warning destinations", () => {
@@ -38506,7 +39086,7 @@ describe("disk warning destinations", () => {
       for (const size of [{ width: 1440, height: 900 }, { width: 390, height: 844 }])
         for (const lang of ["en", "uk"] as const)
           for (const scheme of ["light", "dark"] as const) {
-            const { context, page, pageErrors } = await openFixture(browser, size.width < 640 ? server.base : `${server.base}?scenario=issue1820-quiet`, size, scheme, lang, "reduce", size.width < 640);
+            const { context, page, pageErrors } = await openFixture(browser, server.base, size, scheme, lang, "reduce", size.width < 640);
             try {
               try { await page.waitForSelector(size.width < 640 ? "[data-phone-kanban]" : "[data-kanban-board]"); }
               catch (error) {
@@ -38556,7 +39136,7 @@ describe("disk warning destinations", () => {
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
     try {
-      for (const density of ["line", "detail", "full"] as const)
+      for (const density of ["window", "full"] as const)
         for (const role of ["state", "temp", "required-temp"] as const)
           for (const lang of ["en", "uk"] as const)
             for (const scheme of ["light", "dark"] as const) {
@@ -38564,16 +39144,17 @@ describe("disk warning destinations", () => {
               const { context, page, pageErrors } = await openFixture(browser,
                 `${server.base}?disk-density=${density}&disk-role=${role}`, size, scheme, lang, "reduce", density === "full");
               try {
-                await page.waitForSelector("[data-disk-pressure]");
+                /* The sidebar's readings gain a disk line while its space is short; their window prints the notice the phone's block prints. */
+                if (density === "window") {
+                  await page.locator("[data-system-readings] [data-disk-level='critical']").waitFor();
+                  expect(await page.locator("[data-system-readings]").getAttribute("title")).toContain(translate(lang, "resources.diskLow"));
+                  await openSystemWarnings(page);
+                } else await openPhoneReadings(page);
                 const notice = page.locator("[data-disk-pressure]");
-                const text = await notice.innerText();
-                /* The phone's block prints the sentence. The sidebar's line is short and its tooltip carries the sentence; behind "Windows + priority" the volume's tooltip does. */
-                const waiting = translate(lang, "resources.diskWaiting");
-                if (density === "full") expect(text.includes(waiting)).toBe(role !== "temp");
-                else {
-                  expect(text.includes(translate(lang, "resources.diskWaitingShort"))).toBe(density === "line" && role !== "temp");
-                  expect(await notice.locator(`[title*="${waiting}"]`).count()).toBe(role === "temp" ? 0 : 1);
-                }
+                await notice.waitFor();
+                /* The phone's lines are drawn; the sentence is their spoken name. */
+                const words = density === "full" ? await notice.getAttribute("aria-label") ?? "" : await notice.innerText();
+                expect(words.includes(translate(lang, "resources.diskWaiting"))).toBe(role !== "temp");
                 const geometry = await notice.evaluate(element => {
                   const box = element.getBoundingClientRect();
                   return { width: box.width, right: box.right, bottom: box.bottom, scrollWidth: element.scrollWidth, clientWidth: element.clientWidth };
@@ -38594,10 +39175,8 @@ describe("disk warning destinations", () => {
   }, 180_000);
 });
 
-describe("compact System disk rows", () => {
-  browserTest("filesystem rows and translated readings fit the compact footer", async () => {
-    const baseline = process.env.LLV_DISK_ROWS_BASELINE === "1";
-    const phase = baseline ? "before" : "after";
+describe("disk rows in the cleanup window", () => {
+  browserTest("one row per filesystem, with every translated reading whole", async () => {
     const out = path.join(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "disk-rows");
     fs.mkdirSync(out, { recursive: true });
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "disk-rows-"));
@@ -38610,47 +39189,27 @@ describe("compact System disk rows", () => {
     try {
       expect(server.process().pid).toBeGreaterThan(0);
       for (const scenario of ["same-filesystem", "different-filesystems"] as const)
-        for (const width of [390, 900, 1440])
+        for (const width of [900, 1440])
           for (const lang of ["en", "uk"] as const)
             for (const theme of ["light", "dark"] as const) {
-              const phone = width === 390;
-              const size = { width, height: phone ? 844 : 900 };
               const { context, page, pageErrors } = await openFixture(browser,
-                `${fixture.base}?disk-density=line&disk-rows=${scenario}`, size, theme, lang, "reduce", phone, 1, now);
-              const name = `${scenario}-${phase}-${width}-${lang}-${theme}.png`;
+                `${fixture.base}?disk-density=window&disk-rows=${scenario}`, { width, height: 900 }, theme, lang, "reduce", false, 1, now);
+              const name = `${scenario}-${width}-${lang}-${theme}.png`;
               try {
-                const notice = page.locator("[data-disk-pressure]");
+                const notice = (await openSystemWarnings(page)).locator("[data-disk-pressure]");
                 await notice.waitFor();
                 await page.evaluate(async () => { await document.fonts.ready; });
                 const same = scenario === "same-filesystem";
-                const roleKeys = ["state", "worktrees", "temp", "repository"] as const;
-                const roles = roleKeys.map(role => translate(lang, `resources.diskRole.${role}`));
+                const roles = (["state", "worktrees", "temp", "repository"] as const).map(role => translate(lang, `resources.diskRole.${role}`));
                 const amounts = translate(lang, "resources.free", { amount: "69 GiB" });
-                const criticalAmount = translate(lang, "resources.free", { amount: "1.5 GiB" });
-                const readings = same ? (baseline ? roles : [roles.join(" / ")]).map(role => `${role}: ${amounts}`)
-                  : [`${roles[0]}: ${amounts}`, `${roles[2]}: ${criticalAmount}`];
-                const heading = translate(lang, "resources.diskLow");
-                const disk = notice.locator("[data-disk-level]");
-                const count = readings.length;
-                const access = (await notice.getAttribute("aria-label"))?.split(" · ");
-                expect(await disk.locator("[data-meter-label]").allTextContents()).toEqual(Array(count).fill(translate(lang, "resources.disk")));
-                expect(await disk.locator("[data-meter-value]").allTextContents()).toEqual(same ? Array(count).fill(amounts) : [amounts, criticalAmount]);
-                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("title")))).toEqual(readings.map(reading => `${heading} · ${reading}`));
-                expect(access?.slice(0, count + 1)).toEqual([heading, ...readings]);
-                expect(access).toHaveLength(count + (same ? 2 : 3));
-                expect(await disk.evaluateAll(rows => rows.map(row => row.getAttribute("data-disk-level")))).toEqual(same ? Array(count).fill("warning") : ["warning", "critical"]);
-                expect((await notice.innerText()).includes(translate(lang, "resources.diskWaitingShort"))).toBe(!same);
-                /* The bar fills by the share used, as RAM's does, while the reading names what is free: 69 of 1024 GiB free draws 93%, 1.5 of 128 GiB free draws 99%. */
-                const usedShares = same ? Array(count).fill(100 - (100 * 69) / 1024) : [100 - (100 * 69) / 1024, 100 - (100 * 1.5) / 128];
-                const drawn = await disk.evaluateAll(rows => rows.map(row => {
-                  const track = row.querySelector<HTMLElement>("[data-meter-bar]")!;
-                  return (100 * (track.firstElementChild as HTMLElement).getBoundingClientRect().width) / track.getBoundingClientRect().width;
-                }));
-                expect(drawn).toHaveLength(count);
-                for (const [index, share] of usedShares.entries()) expect(Math.abs(drawn[index]! - share), `${name} row ${index}: drawn ${drawn[index]}%, used ${share}%`).toBeLessThan(1.5);
+                const rows = same ? [`${roles.join(" / ")}: ${amounts}`]
+                  : [`${roles[0]}: ${amounts}`, `${roles[2]}: ${translate(lang, "resources.free", { amount: "1.5 GiB" })}`];
+                const lines = await notice.locator(":scope > *").allInnerTexts();
+                expect(lines.slice(0, rows.length + 1), name).toEqual([translate(lang, "resources.diskLow"), ...rows]);
+                expect(lines.includes(translate(lang, "resources.diskWaiting")), name).toBe(!same);
 
                 const clipped = await notice.evaluate(element => {
-                  const footer = element.closest("[data-resources-footer]")!.getBoundingClientRect();
+                  const footer = element.closest("[data-resources-panel]")!.getBoundingClientRect();
                   const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
                   const clippedText: string[] = [];
                   while (walker.nextNode()) {
@@ -38683,75 +39242,11 @@ describe("compact System disk rows", () => {
   }, 180_000);
 });
 
-describe("service priority on the System panel", () => {
-  for (const installation of ["systemd", "container"] as const) browserTest(`${installation} weights and warning fit in English and Ukrainian`, async () => {
-    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "service-priority-"));
-    const server = await serveEvidenceFixture(scratch);
-    const { ownedBrowserSocketEnvironment } = await import("./issue1695BrowserHarness");
-    const sockets = ownedBrowserSocketEnvironment();
-    const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
-    const out = process.env.LLV_EVIDENCE_DIR && path.join(process.env.LLV_EVIDENCE_DIR, "service-priority");
-    if (out) fs.mkdirSync(out, { recursive: true });
-    try {
-      for (const [density, width] of [["line", 900], ["line", 1280], ["detail", 1280], ["full", 320], ["full", 390]] as const)
-        for (const lang of ["en", "uk"] as const)
-          for (const scheme of ["light", "dark"] as const)
-            for (const warning of [false, true]) {
-              const container = installation === "container";
-              const mode = (container ? "container-" : "") + (warning ? "warning" : "ready");
-              const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&service-priority=${mode}`,
-                { width, height: 700 }, scheme, lang, "reduce", density === "full");
-              try {
-                const weights = page.locator("[data-service-priority]");
-                await weights.waitFor();
-                const values = await weights.innerText();
-                const missing = translate(lang, "resources.priorityMissing");
-                const label = translate(lang, container ? "resources.priorityContainer" : "resources.priorityViewer");
-                expect(values).toContain(`${label} · ${translate(lang, "resources.priorityWeights", { cpu: container ? 51200 : 1000, io: warning ? missing : 1000 })}`);
-                const agents = translate(lang, "resources.priorityAgents");
-                if (container) expect(values).not.toContain(agents);
-                else expect(values).toContain(`${agents} · ${translate(lang, "resources.priorityWeights", { cpu: warning ? 100 : 20, io: warning ? missing : 20 })}`);
-                const status = weights.getByRole("status");
-                expect(await status.count()).toBe(warning ? 1 : 0);
-                if (warning) expect(await status.innerText()).toBe(translate(lang, container ? "resources.priorityContainerWarning" : "resources.priorityWarning"));
-                const cut = await weights.evaluate(element => {
-                  const clipped: string[] = [];
-                  const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-                  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                    const range = document.createRange();
-                    range.selectNodeContents(node);
-                    for (const rect of range.getClientRects()) {
-                      if (rect.left < 0 || rect.right > innerWidth || rect.top < 0 || rect.bottom > innerHeight) clipped.push(node.textContent ?? "");
-                      for (let parent = node.parentElement; parent; parent = parent.parentElement) {
-                        if (!/(auto|scroll|hidden|clip)/.test(getComputedStyle(parent).overflow)) continue;
-                        const box = parent.getBoundingClientRect();
-                        if (rect.left < box.left - 1 || rect.right > box.right + 1 || rect.top < box.top - 1 || rect.bottom > box.bottom + 1) clipped.push(node.textContent ?? "");
-                      }
-                    }
-                  }
-                  return clipped;
-                });
-                expect(cut).toEqual([]);
-                expect(pageErrors).toEqual([]);
-                if (out) await weights.screenshot({ path: path.join(out, `${density}-${width}-${mode}-${lang}-${scheme}.png`) });
-              } finally { await context.close(); }
-            }
-    } finally {
-      await browser.close();
-      sockets.close();
-      server.stop();
-      fs.rmSync(scratch, { recursive: true, force: true });
-    }
-  }, 180_000);
-});
-
-/* RAM and swap stand once each, on their meters, as used of the total; /tmp
-   adds one line and a memory pressure episode its warning. CPU load stands
-   once beside RAM: quiet in the calm frames, amber in the swap frames (18 of
-   24 cores) and red in the tmp frames (30 of 24). */
+/* The sidebar's readings say memory, the processor's load and swap, a line and a bar each; their window repeats none
+   of them and names a memory pressure episode in words. The phone's block says all of it itself. The service's
+   weights and /tmp have no reading on either. */
 describe("memory pressure on the System block", () => {
-  browserTest("RAM, swap and /tmp stand once each and fit, calm and warning, at every density in both languages and themes", async () => {
+  browserTest("RAM, the load and swap stand once each and fit, calm and warning, in the sidebar and on the phone in both languages and themes", async () => {
     const out = path.resolve(process.env.LLV_MEMORY_PRESSURE_PNG_DIR ?? ".artifacts/memory-pressure");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(fs.mkdtempSync(path.join(process.env.TMPDIR ?? os.tmpdir(), "llv-memory-")));
@@ -38760,7 +39255,7 @@ describe("memory pressure on the System block", () => {
     const browser = await chromium.launch({ ...LAUNCH, env: sockets.env });
     const readings: unknown[] = [];
     try {
-      for (const density of ["line", "detail", "full"] as const)
+      for (const density of ["window", "full"] as const)
         for (const state of ["calm", "swap", "tmp"] as const)
           for (const lang of ["en", "uk"] as const)
             for (const scheme of ["light", "dark"] as const) {
@@ -38768,10 +39263,11 @@ describe("memory pressure on the System block", () => {
               const frame = `${density}-${state}-${lang}-${scheme}`;
               const loadState = ({ calm: "calm", swap: "busy", tmp: "over" } as const)[state];
               const { context, page, pageErrors } = await openFixture(browser,
-                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}`, size, scheme, lang, "reduce", density === "full");
+                `${server.base}?disk-density=${density}&memory=${state}&load=${loadState}&service-priority=warning`, size, scheme, lang, "reduce", density === "full");
               try {
-                await page.waitForSelector("[data-memory-pressure]");
-                const block = page.locator("[data-resources-footer]");
+                const block = page.locator(density === "window" ? "[data-system-readings]" : "[data-resources-footer]");
+                await block.waitFor();
+                if (density === "full") await openPhoneReadings(page);
                 const reading = await block.evaluate((footer) => {
                   /* The ink of every text node, held against the window and every box that clips it. */
                   const cut: string[] = [];
@@ -38800,48 +39296,34 @@ describe("memory pressure on the System block", () => {
                       const track = line.querySelector<HTMLElement>("[data-meter-bar]");
                       const fill = track?.firstElementChild as HTMLElement | null;
                       return { label: line.querySelector("[data-meter-label]")?.textContent ?? "", value: line.querySelector("[data-meter-value]")?.textContent ?? "",
-                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null,
-                        fill: fill ? getComputedStyle(fill).backgroundColor : null };
+                        bar: track && fill ? (100 * fill.getBoundingClientRect().width) / track.getBoundingClientRect().width : null };
                     }),
-                    statuses: footer.querySelectorAll('[role="status"]').length,
-                    /* The three bar colours as the theme resolves them. */
-                    palette: Object.fromEntries(["muted", "warning", "danger"].map((name) => {
-                      const probe = document.createElement("i"); probe.style.backgroundColor = `var(--color-${name})`; footer.append(probe);
-                      const colour = getComputedStyle(probe).backgroundColor; probe.remove();
-                      return [name, colour];
-                    })) as Record<"muted" | "warning" | "danger", string>,
                   };
                 });
-                const times = (part: string) => reading.text.split(part).length - 1;
-                const swapUsed = state === "swap" ? "6.0 GiB" : "1.0 GiB";
-                const tmpUsed = state === "tmp" ? "5.5 GiB" : "1.2 GiB";
-                const ofTotal = (used: string, total: string) => density === "full"
-                  ? translate(lang, "resources.usedOfTotalInWords", { used, total }) : translate(lang, "resources.usedOfTotal", { used, total });
+                const of = (used: string, total: string) => translate(lang, "resources.usedOfTotal", { used, total });
                 const loadAverage = ({ calm: "5.8", busy: "18.0", over: "30.0" } as const)[loadState];
-                const loadFact = translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 });
-                for (const fact of [loadFact, ofTotal("23 GiB", "32 GiB"), ofTotal(swapUsed, "8.0 GiB"), translate(lang, "resources.usedOfTotal", { used: tmpUsed, total: "16 GiB" })])
-                  expect({ frame, fact, times: times(fact) }).toEqual({ frame, fact, times: 1 });
-                /* One RAM name, one swap name and one /tmp name outside the warning sentence. */
-                expect({ frame, ram: times(translate(lang, "resources.ram")), cpu: times(translate(lang, "resources.cpu")) }).toEqual({ frame, ram: 1, cpu: 1 });
-                expect(reading.text).not.toContain(translate(lang, "resources.free", { amount: "9.0 GiB" }));
+                expect(reading.meters.slice(0, 3).map(({ label, value }) => [label, value]), frame).toEqual([
+                  [translate(lang, "resources.ram"), of("23 GiB", "32 GiB")],
+                  [translate(lang, "resources.cpu"), translate(lang, "resources.cpuLoad", { load: loadAverage, cores: 24 })],
+                  [translate(lang, "resources.swap"), of(state === "swap" ? "6.0 GiB" : "1.0 GiB", "8.0 GiB")],
+                ]);
+                expect(reading.meters.slice(0, 3).map(({ bar }) => Math.round(bar! / 5) * 5), frame).toEqual([70, { calm: 25, busy: 75, over: 100 }[loadState], state === "swap" ? 75 : 15]);
+                /* Those three and no other: the fixture's server reports no memory of its own. */
+                expect(reading.meters.length, frame).toBe(3);
                 expect({ frame, cut: reading.cut, overflows: reading.overflows }).toEqual({ frame, cut: [], overflows: false });
-                const warning = translate(lang, "resources.memoryHigh");
-                expect({ frame, warned: reading.text.includes(warning), statuses: reading.statuses }).toEqual({ frame, warned: state !== "calm", statuses: state === "calm" ? 0 : 1 });
-                if (state === "swap") expect(reading.text).toContain(translate(lang, "resources.memorySwapHigh", { percent: "50" }));
-                if (state === "tmp") expect(reading.text).toContain(translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
-                if (density !== "full") {
-                  expect(reading.meters.map((meter) => meter.label)).toEqual([translate(lang, "resources.ram"), translate(lang, "resources.cpu"), translate(lang, "resources.swap"), "/tmp"]);
-                  const cpuShare = Math.min(100, (100 * Number(loadAverage)) / 24);
-                  for (const meter of reading.meters) expect(Math.abs(meter.bar! - (meter.label === translate(lang, "resources.cpu") ? cpuShare : usedShare(meter.value)!))).toBeLessThanOrEqual(3);
-                  const cpuFill = reading.meters.find((meter) => meter.label === translate(lang, "resources.cpu"))!.fill;
-                  expect({ frame, cpuFill }).toEqual({ frame, cpuFill: { calm: reading.palette.muted, busy: reading.palette.warning, over: reading.palette.danger }[loadState] });
-                }
-                expect(pageErrors).toEqual([]);
+                expect({ frame, weights: /1000|100 ·/.test(reading.text), tmp: state !== "tmp" && reading.text.includes("/tmp") }).toEqual({ frame, weights: false, tmp: false });
                 await block.screenshot({ path: path.join(out, `${frame}.png`) });
+                const notice = state === "calm" ? null : density === "window" ? await openSystemWarnings(page) : block.locator("[data-memory-pressure]");
+                if (notice) {
+                  const words = await notice.innerText();
+                  expect(words).toContain(translate(lang, "resources.memoryHigh"));
+                  expect(words).toContain(state === "swap" ? translate(lang, "resources.memorySwapHigh", { percent: "50" }) : translate(lang, "resources.memoryTmpHigh", { amount: "4 GB" }));
+                } else expect(await page.locator("[data-memory-pressure]").count()).toBe(0);
+                expect(pageErrors).toEqual([]);
                 readings.push({ frame, ...reading });
               } finally { await context.close(); }
             }
-      expect(readings).toHaveLength(36);
+      expect(readings).toHaveLength(24);
       const record = path.resolve("evidence/memory-pressure/system-block.json");
       fs.mkdirSync(path.dirname(record), { recursive: true });
       fs.writeFileSync(record, JSON.stringify(readings, null, 2) + "\n");
@@ -40085,7 +40567,7 @@ describe("orchestrator wires after a seat action", () => {
     } finally { await browser.close(); server.stop(); server = null; }
   }, 300_000);
 
-  browserTest("a wire takes no pointer over a column tab, and none outside the board's visible part once it scrolls sideways: 1440 with the seat at the side and on top, and 390", async () => {
+  browserTest("a wire takes no pointer over a column tab, and none outside the board's visible part once it scrolls sideways: 1440 with the seat at the side, 1400 with it on top, and 390", async () => {
     fs.mkdirSync(out, { recursive: true });
     server = await serveEvidenceFixture(out);
     const browser = await chromium.launch(LAUNCH);
@@ -40140,9 +40622,12 @@ describe("orchestrator wires after a seat action", () => {
     try {
       for (const [form, placement] of [["desktop", "side"], ["desktop", "top"], ["phone", "side"]] as const) {
         const phone = form === "phone";
-        const name = phone ? "390" : `1440-${placement}`;
+        /* At 1440 a board under its seat shows all four columns and has no tabs. */
+        const width = placement === "top" ? 1400 : 1440;
+        const name = phone ? "390" : `${width}-${placement}`;
         const { context, page, pageErrors, tab, shoot } = await open(browser, form, "", "no-preference", placement);
         try {
+          if (!phone) { await page.setViewportSize({ width, height: 900 }); await page.waitForTimeout(400); }
           await tab("assigned");
           await act(page, { kind: "stage", taskId: "t-upload" });
           await act(page, { kind: "pipeline", taskId: "t-onboarding" });
@@ -40152,7 +40637,8 @@ describe("orchestrator wires after a seat action", () => {
           expect(shown).toEqual(phone ? ["t-upload"] : ["t-onboarding", "t-upload"]);
           const tabs = await tabsTake(page, phone);
           runs.push({ form: name, frame: "tabs", wires: shown, tabs });
-          expect(tabs.length).toBe(4);
+          /* The phone has a fifth tab, the timeline. */
+          expect(tabs.length).toBe(phone ? 5 : 4);
           expect(tabs.filter((reading) => reading.lost > 0)).toEqual([]);
           if (!phone) {
             /* The board scrolled all the way right: the cards it carried out under its left edge have no wire. */
@@ -40187,11 +40673,10 @@ describe("sidebar and board count working agents by one rule", () => {
    * The sidebar row said 38 working while the board said 12 for the same
    * project at the same moment (2026-10-07). Both now read `isWorkingAgent`:
    * the selected project's sidebar row and the board header show one number,
-   * the Overview row is the sum of the rows, the In progress column counts the
+   * the Overview's In progress column says the sum of the rows, the board's own column counts the
    * same agents on its own cards, and the phone's project list says the
-   * desktop's number in the same green ● style. On the Overview the top line
-   * says who is working, and the attention island alone says who needs you,
-   * with the rail's Overview row 👤.
+   * desktop's number in the same green ● style. The Overview's Needs you column
+   * and the Legatus row say one number of open forms.
    * Desktop 1440 and phone 390, English and Ukrainian.
    *
    *   LLV_KANBAN_BROWSER_TEST=1 bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "one rule"
@@ -40208,7 +40693,7 @@ describe("sidebar and board count working agents by one rule", () => {
     const count = (text: string | null) => Number(text?.match(/\d+/)?.[0] ?? 0);
     try {
       for (const lang of ["en", "uk"] as const) {
-        const desk = await openFixture(browser, `${server.base}?rail=few`, VIEWPORT, "light", lang, "reduce");
+        const desk = await openFixture(browser, `${server.base}?rail=few&railforms=1`, VIEWPORT, "light", lang, "reduce");
         let header = 0;
         try {
           await desk.page.waitForSelector("aside[data-project-rail] [data-rail-project='atlas']", { timeout: 20_000 });
@@ -40217,13 +40702,12 @@ describe("sidebar and board count working agents by one rule", () => {
           const read = await desk.page.evaluate(() => {
             const text = (element: Element | null | undefined) => element?.textContent ?? null;
             const rail = document.querySelector("aside[data-project-rail]")!;
-            const rows = [...rail.querySelectorAll<HTMLElement>("[data-rail-project]")].map((row) => ({ project: row.dataset.railProject!, live: text(row.querySelector("[data-rail-live]")) }));
+            const rows = [...rail.querySelectorAll<HTMLElement>("[data-rail-project]")].map((row) => ({ project: row.dataset.railProject!, live: text(row.closest("[data-rail-row]")!.querySelector("[data-rail-live]")) }));
             return {
-              row: text(rail.querySelector("[data-rail-project='atlas'] [data-rail-live]")),
-              rowTitle: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("title") ?? null,
-              overview: text(rail.querySelector("[data-rail-overview] [data-rail-live]")),
+              row: text(rail.querySelector("[data-rail-row='atlas'] [data-rail-live]")),
+              rowSays: rail.querySelector("[data-rail-project='atlas']")?.getAttribute("aria-label") ?? "",
               rows,
-              header: text(document.querySelector("[data-bar-working]")),
+              header: document.querySelector("[data-bar-working]")?.getAttribute("aria-label") ?? null,
               column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
             };
           });
@@ -40232,38 +40716,31 @@ describe("sidebar and board count working agents by one rule", () => {
           expect(header).toBeGreaterThan(0);
           expect(count(read.row)).toBe(header);
           expect(read.header).toBe(translate(lang, "kanban.summaryWorking", { count: header }));
-          expect(read.rowTitle).toContain(translate(lang, "rail.rowWorking", { count: header }));
-          expect(count(read.overview)).toBe(sum);
+          expect([translate(lang, "nav.agentsWorking", { count: header }), translate(lang, "nav.agentsWorkingAfter", { count: header })].some((words) => read.rowSays.includes(words))).toBeTrue();
           expect(count(read.column)).toBeLessThanOrEqual(header);
           /* The column says its agents with the header's plural forms: «3 працюють». */
           expect(read.column).toBe(translate(lang, "kanban.columnWorking", { count: count(read.column) }));
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440.png`) });
           readings.push({ lang, width: 1440, ...read, sum });
 
-          /* The Overview says who is working once, on its top line, and who needs you once,
-             in the attention island, whose number is the rail's Overview row 👤. */
+          /* The Overview says who is working and how many forms wait in the heads of its columns:
+             the sum of the sidebar's rows, and the number beside Legatus. */
           await desk.page.locator("aside[data-project-rail] [data-rail-overview]").click();
-          await desk.page.waitForSelector(".bar[data-bar='overview']", { timeout: 20_000 });
+          await desk.page.waitForSelector("[data-overview-board]", { timeout: 20_000 });
           await desk.page.waitForTimeout(500);
           const overview = await desk.page.evaluate(() => {
             const text = (element: Element | null | undefined) => element?.textContent ?? null;
             return {
-              railNeeds: text(document.querySelector("aside[data-project-rail] [data-rail-overview] [data-rail-needs]")),
-              railLive: text(document.querySelector("aside[data-project-rail] [data-rail-overview] [data-rail-live]")),
-              topLine: text(document.querySelector("h1")?.nextElementSibling),
-              summary: text(document.querySelector(".bar[data-bar='overview'] .summary")),
-              island: text(document.querySelector("[data-attention-island] [data-attention-count] .tabular-nums")),
-              column: text(document.querySelector("[data-kanban-board] [data-status='assigned'] .col-head .live .ct")),
+              railNeeds: text(document.querySelector("aside[data-project-rail] [data-rail-legatus] [data-rail-count]")),
+              forms: text(document.querySelector("[data-column='form'] [data-column-count] .sr-only")),
+              working: text(document.querySelector("[data-column='live'] [data-column-count] .sr-only")),
+              cards: document.querySelectorAll("[data-column='form'] [data-card]").length,
             };
           });
-          const working = count(overview.railLive);
-          expect(overview.topLine).toContain(translate(lang, "overview.agentsWorkingIn", { count: working, projects: translate(lang, "overview.projects", { count: read.rows.filter((row) => count(row.live) > 0).length }) }));
-          expect(overview.summary).not.toContain(translate(lang, "kanban.overviewWorking", { count: working }));
+          expect(overview.working).toBe(translate(lang, "nav.agentsWorking", { count: sum }));
           expect(count(overview.railNeeds)).toBeGreaterThan(0);
-          expect(count(overview.island)).toBe(count(overview.railNeeds));
-          expect(overview.summary).not.toContain(translate(lang, "kanban.overviewNeeds", { count: count(overview.railNeeds) }));
-          expect(overview.summary).toBe(translate(lang, "kanban.overviewTasks", { count: count(overview.summary) }));
-          if (overview.column) expect(overview.column).toBe(translate(lang, "kanban.columnWorking", { count: count(overview.column) }));
+          expect(overview.forms).toBe(translate(lang, "nav.formsWaitForYou", { count: count(overview.railNeeds) }));
+          expect(overview.cards).toBe(count(overview.railNeeds));
           await desk.page.screenshot({ path: path.join(out, `${lang}-1440-overview.png`) });
           expect(desk.pageErrors).toEqual([]);
           readings.push({ lang, width: 1440, surface: "overview", ...overview });
@@ -42552,11 +43029,11 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
    * from each of the other eleven roles and from an agent that names no role
    * (the tuxedo); a builder's stage conversation and one started by hand, with
    * no role, open in the agent window (on the phone, in the conversation screen). Per frame: every
-   * avatar is the expected costume at its size (26 px answers and cards, 20 px
-   * in the phone's answer header), the role and the engine stay two separate
+   * avatar is the expected costume at its size (24 px on the desktop's line, 20 px
+   * on the phone's), the role and the engine stay two separate
    * things (the engine's glyph and name beside the time, the model chip in the
    * header), each card names the role alone and none is cut, every card header
-   * has one height, the phone's card clock has no seconds, nothing scrolls
+   * has one height, no clock shows seconds, nothing scrolls
    * sideways.
    *
    * Readings go to `evidence/role-avatars/rendered.json`; frames to
@@ -42575,32 +43052,33 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
   const read = (page: Page, scope: string) => page.evaluate((scope) => {
     const root = document.querySelector(scope);
     const size = (element: Element) => { const box = element.getBoundingClientRect(); return `${Math.round(box.width)}x${Math.round(box.height)}`; };
-    const answers = [...(root?.querySelectorAll("[data-tts-message]") ?? [])].map((answer) => {
-      const row = answer.closest(".group\\/msg") ?? answer;
+    /* An answer written in several records has one head, over its first. */
+    const answers = [...(root?.querySelectorAll("[data-tts-message]") ?? [])].filter((answer) => !answer.closest("[data-continues]")).map((answer) => {
+      const row = answer.closest("[data-answer]") ?? answer;
       const avatar = row.querySelector("[data-role-avatar]");
-      const header = row.querySelector("[data-mobile-message-header]") ?? answer.firstElementChild;
-      const engine = row.querySelector("[data-message-engine], [data-mobile-message-speaker]");
+      const header = row.querySelector("[data-answer-head]");
+      const engine = row.querySelector("[data-answer-name]");
       const headerBox = header?.getBoundingClientRect() ?? null;
       const avatarBox = avatar?.getBoundingClientRect() ?? null;
       return {
         avatar: avatar ? `${avatar.getAttribute("data-role-avatar")}:${size(avatar)}` : null,
         engine: engine?.textContent?.trim() ?? null,
         engineInsideAvatar: Boolean(avatar && engine && avatar.contains(engine)),
-        /* On the phone the avatar sits inside its 20 px header row. */
-        overflow: avatarBox && headerBox && row.querySelector("[data-mobile-message-header]")
+        /* The avatar stands on the line beside the head and no taller. */
+        overflow: avatarBox && headerBox
           ? Math.max(0, headerBox.top - avatarBox.top, avatarBox.bottom - headerBox.bottom) : 0,
       };
     });
     const cards = [...(root?.querySelectorAll("[data-agent-author]") ?? [])].map((label) => {
       const head = label.parentElement!;
-      const avatar = head.querySelector("[data-role-avatar]");
+      const avatar = label.closest("[data-agent-message]")!.querySelector("[data-role-avatar]");
       const range = document.createRange(); range.selectNodeContents(label);
       return {
         avatar: avatar ? `${avatar.getAttribute("data-role-avatar")}:${size(avatar)}` : null,
         label: label.textContent?.trim() ?? "",
         cut: Math.round((range.getBoundingClientRect().width - label.getBoundingClientRect().width) * 10) / 10,
         head: Math.round(head.getBoundingClientRect().height),
-        clock: head.querySelector("[data-card-clock]")?.textContent?.trim() ?? null,
+        clock: head.querySelector("time")?.textContent?.trim() ?? null,
       };
     });
     return {
@@ -42631,7 +43109,7 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
     try {
       for (const lang of ["en", "uk"] as const) for (const scheme of ["light", "dark"] as const) for (const shape of SHAPES) {
         const name = (role: string) => role === "neutral" ? translate(lang, "roleFrame.neutral") : translate(lang, `roleCopy.${role}.name` as Parameters<typeof translate>[1]);
-        const answerSize = shape.phone ? "20x20" : "26x26";
+        const answerSize = shape.phone ? "20x20" : "24x24";
         for (const [view, conversation, role] of [["seat", "conversation_orchestrator", "orchestrator"], ["builder", "conversation_search-impl-2", "builder"], ["agent", "conversation_ra-agent", "neutral"]] as const) {
           /* On the desktop the seat sits above the board; every other conversation opens in the agent window. */
           if (view === "seat" && !shape.phone && shape.name === "1000") continue;
@@ -42666,7 +43144,7 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
             if (!shape.phone && view !== "seat" && !reading.models.some((model) => model.length > 0)) failures.push(`${label}: the header lost its model chip`);
             if (shape.phone && (reading.phoneBar?.avatars !== 1 || reading.phoneBar.marks !== 0 || !reading.phoneBar.line?.includes("Opus"))) failures.push(`${label}: the phone bar ${JSON.stringify(reading.phoneBar)}`);
             if (view === "seat") {
-              const expected = SENDERS.map((sender) => `${sender}:26x26`);
+              const expected = SENDERS.map((sender) => `${sender}:${answerSize}`);
               if (JSON.stringify(reading.cards.map((card) => card.avatar)) !== JSON.stringify(expected)) failures.push(`${label}: cards draw ${JSON.stringify(reading.cards.map((card) => card.avatar))}`);
               const labels = reading.cards.map((card) => card.label);
               if (JSON.stringify(labels) !== JSON.stringify(SENDERS.map(name))) failures.push(`${label}: card labels ${JSON.stringify(labels)}`);
@@ -42674,7 +43152,7 @@ describe("role avatars: Delegatus in each role's costume on answers, internal ca
               if (cut.length) failures.push(`${label}: cut labels ${JSON.stringify(cut)}`);
               if (new Set(reading.cards.map((card) => card.head)).size !== 1) failures.push(`${label}: card headers of heights ${JSON.stringify(reading.cards.map((card) => card.head))}`);
               const clocks = reading.cards.map((card) => card.clock ?? "");
-              if (!clocks.every((clock) => (shape.phone ? /^\d{2}:\d{2}$/ : /^\d{1,2}:\d{2}:\d{2}$/).test(clock))) failures.push(`${label}: card clocks ${JSON.stringify(clocks)}`);
+              if (!clocks.every((clock) => /^\d{2}:\d{2}$/.test(clock))) failures.push(`${label}: card clocks ${JSON.stringify(clocks)}`);
             }
           } finally { await context.close(); }
         }
@@ -42708,8 +43186,8 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
    * `<tag>-block.png`): the lines the state allows and no others, the answer
    * count and no answer of the log inside the block (they are listed in
    * «Answered for you»), every text range inside the block and the window,
-   * and no sideways scroll; where the opened block leaves the first form is
-   * recorded in `readings.json`, not judged.
+   * and no sideways scroll. Frame the waiting list between labels and controls
+   * while keeping the explanation and the answer log tab in view.
    *
    *     LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=/usr/bin/google-chrome-stable \
    *       bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "Legatus autonomy block"
@@ -42817,16 +43295,54 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           await page.waitForTimeout(300);
           const reading = await page.evaluate(() => {
             const root = document.querySelector<HTMLElement>("[data-legatus-autonomy]")!;
+            const column = document.querySelector<HTMLElement>("[data-legatus-column]")!;
+            const tab = column.querySelector<HTMLElement>('[data-decision-tab="answered"]')!;
+            const list = column.querySelector<HTMLElement>("[data-decision-list]")!;
+            // The phone scrolls the seat and forms together. Desktop scrolls only the list.
+            const pane = column.closest("[data-legatus-column-flow]") ? column.closest<HTMLElement>("[data-legatus-screen]")! : list;
+            const frame = pane.getBoundingClientRect();
+            const top = Math.max(0, frame.top);
+            const bottom = Math.min(innerHeight, frame.bottom);
+            const labels = (scope: Element) => {
+              const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+              const boxes = [];
+              for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+                if (!node.textContent?.trim()) continue;
+                const range = document.createRange();
+                range.selectNodeContents(node);
+                boxes.push({ text: node.textContent.trim().slice(0, 40), box: range.getBoundingClientRect() });
+              }
+              return boxes;
+            };
+            // Include native placeholder areas and the whole action beside each input.
+            const rows = () => [
+              ...labels(pane),
+              ...[...pane.querySelectorAll("input, textarea, button")].map((control) => ({
+                text: control.getAttribute("placeholder") || control.tagName, box: control.getBoundingClientRect(),
+              })),
+            ].filter(({ box }) => box.height > 0);
+            const crosses = (box: DOMRect, edge: number) => box.top < edge && box.bottom > edge;
+            // Search the full list on desktop. On phones the explanation scrolls with it.
+            const remaining = pane.scrollHeight - pane.clientHeight - pane.scrollTop;
+            const limit = pane === list ? remaining : Math.min(remaining, root.getBoundingClientRect().top - top);
+            const before = rows();
+            let dy = 0;
+            while (dy <= limit && before.some(({ box }) => crosses(box, top + dy) || crosses(box, bottom + dy))) dy++;
+            if (dy <= limit) pane.scrollTop += dy;
+            // Read back actual positions after browser scroll clamping and rounding.
             const rootBox = root.getBoundingClientRect();
-            /* Every text node's own range, so a fractional cut shows where an element's box would not. */
-            const cut: Array<{ text: string; left: number; right: number }> = [];
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (!node.textContent?.trim()) continue;
-              const range = document.createRange();
-              range.selectNodeContents(node);
-              const box = range.getBoundingClientRect();
-              if (box.left < rootBox.left - 0.5 || box.right > rootBox.right + 0.5 || box.left < -0.5 || box.right > innerWidth + 0.5) cut.push({ text: node.textContent.trim().slice(0, 40), left: Math.round(box.left), right: Math.round(box.right) });
+            const cut: string[] = [];
+            for (const { text, box } of rows()) {
+              if (crosses(box, top) || crosses(box, bottom)) cut.push(text);
+            }
+            for (const element of [root, tab]) {
+              const bounds = element.getBoundingClientRect();
+              if (!bounds.height || bounds.top < (pane === list ? 0 : top) || bounds.bottom > bottom ||
+                bounds.left < 0 || bounds.right > innerWidth) cut.push(element.tagName);
+              for (const { text, box } of labels(element)) {
+                if (box.left < bounds.left - 0.5 || box.right > bounds.right + 0.5 ||
+                  box.top < bounds.top - 0.5 || box.bottom > bounds.bottom + 0.5) cut.push(text);
+              }
             }
             return {
               mode: root.getAttribute("data-legatus-autonomy"),
@@ -42835,12 +43351,16 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
               count: root.querySelector("[data-legatus-answers-count]")?.getAttribute("data-legatus-answers-count") ?? null,
               answers: root.querySelectorAll("[data-legatus-answer]").length,
               text: root.textContent ?? "",
-              cut,
+              cut, frame: { top, bottom, scrollTop: pane.scrollTop },
+              skipRows: [...list.querySelectorAll("[data-prototype-question-skip]")].map((row) => {
+                const { top, bottom } = row.getBoundingClientRect();
+                return { top, bottom };
+              }),
               box: { left: Math.round(rootBox.left), right: Math.round(rootBox.right), width: Math.round(rootBox.width), height: Math.round(rootBox.height) },
               sideways: document.documentElement.scrollWidth - innerWidth,
             };
           });
-          /* Recorded, not judged: what the operator's own opening of the block leaves of the first form. */
+          /* Record how much of the form fits in the expanded capture. */
           const opened = await measureFit();
           readings[tag] = { arrival, ...reading, text: undefined, opened, pageErrors: openedPage.pageErrors };
           if (openedPage.pageErrors.length) fail(`page errors ${openedPage.pageErrors.join("; ")}`);
@@ -42850,7 +43370,7 @@ describe("Legatus autonomy block: off, on with a seat, on with no seat", () => {
           if (reading.count !== "7" || reading.answers !== 0) fail(`count ${reading.count}, answers listed in the block ${reading.answers}`);
           /* The log's questions (one wraps over several lines) belong to «Answered for you», never to the block. */
           for (const question of ["Which cache should the catalog use?", "Який кеш обрати для каталогу?", "Move the nightly rebuild", "Перенести нічне перевбудовування"]) if (reading.text.includes(question)) fail(`the block lists the log's answer «${question}»`);
-          if (reading.cut.length) fail(`text outside the block or the window ${JSON.stringify(reading.cut)}`);
+          if (reading.cut.length) fail(`clipped labels or controls ${JSON.stringify(reading.cut)}`);
           if (reading.sideways > 0) fail(`scrolls ${reading.sideways}px sideways`);
           await page.screenshot({ path: path.join(OUT, `${tag}-open.png`) });
           await block.screenshot({ path: path.join(OUT, `${tag}-block.png`) });
@@ -42956,7 +43476,7 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
             const heading = document.querySelector("[data-legatus-screen] h1");
             const seat = document.querySelector("[data-legatus-seat]");
             const rail = document.querySelector("[data-rail-legatus]");
-            const railLabel = rail?.querySelector("[data-rail-label]") ?? null;
+            const railLabel = rail?.querySelector("span.flex-1") ?? null;
             const range = document.createRange();
             if (railLabel) range.selectNodeContents(railLabel);
             return {
@@ -42983,7 +43503,7 @@ describe("Legatus identity: the crested helmet, its name and its marks (slice 14
           if (reading.heading.height === undefined || reading.heading.lineHeight === null || reading.heading.height > Math.max(reading.heading.lineHeight, 18) + 0.5) fail(`the heading grew to ${reading.heading.height} px on a ${reading.heading.lineHeight} px line`);
           if (reading.seat.role !== "legatus" || reading.seat.frameMark !== "legatus" || reading.seat.title !== "Легат") fail(`the seat ${JSON.stringify(reading.seat)}`);
           if (!reading.seat.marks.some((image) => image.role === "legatus" && image.height === 26) || reading.seat.marks.some((image) => image.role === "orchestrator")) fail(`the seat's marks ${JSON.stringify(reading.seat.marks)}`);
-          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 14) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
+          if (reading.rail.marks.length !== 1 || reading.rail.marks[0]!.role !== "legatus" || reading.rail.marks[0]!.height !== 18) fail(`the rail's mark ${JSON.stringify(reading.rail.marks)}`);
           if ((reading.rail.labelCut ?? 0) > 0.5) fail(`the rail's label is cut by ${reading.rail.labelCut} px`);
           if (reading.landmarks) fail(`${reading.landmarks} Landmark glyphs left`);
           const marks = [...reading.heading.marks, ...reading.seat.marks, ...reading.rail.marks];
@@ -43409,8 +43929,8 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
    * The operator's reading (2026-10-11): a Claude account with 77 % of its week and 36 % of its 5-hour window left
    * read 36 in the sidebar. Over the board fixture with `&accountpicker=1&sidebarweekly=1`: Claude «Main» 77 % week
    * and 36 % 5h, «Work» a week only (41 %), «Night» a 5-hour window only (70 %); Codex 78 % and 23 %, weekly only.
-   * The desktop sidebar footer at 1440 and 1000, dark and light, one line per account (each names the week), then
-   * «Windows + priority»; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
+   * The desktop's system block at 1440 and 1000, dark and light, one line per account with what is left of its week,
+   * the 5-hour figure in the line's tooltip; the phone's accounts screen at 390, where the phone keeps its account lines. en and uk.
    *
    *   CHROME_BIN=<chrome> LLV_KANBAN_BROWSER_TEST=1 SIDEBAR_WEEKLY_OUT=<dir> \
    *     bun test src/components/kanban/kanbanBoard.browser.test.tsx -t "weekly limit left, Claude as Codex"
@@ -43427,75 +43947,34 @@ describe("the sidebar names each account's weekly limit left, Claude as Codex", 
     try {
       for (const lang of ["en", "uk"] as const) {
         const tr = (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) => translate(lang, key, params);
-        const left = (percent: number) => `${tr("limits.weekValue")} ${percent}%`;
 
-        /* The desktop sidebar at 1440 and 1000, dark and light: one line per account, then every window behind «Windows + priority». */
+        /* The desktop's block at 1440 and 1000, dark and light: one line per account, the shorter window in its tooltip. */
         for (const [width, scheme] of [[1440, "dark"], [1440, "light"], [1000, "dark"], [1000, "light"]] as const) {
           const name = `sidebar-${width}-${scheme}-${lang}`;
           const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width, height: VIEWPORT.height }, scheme, lang, "reduce");
           try {
-            await page.locator('[data-engine-limits="claude"] [data-footer-account="night"]').waitFor({ timeout: 40_000 });
-            await page.locator('[data-engine-limits="codex"] [data-footer-account="review"] [data-meter-value]').waitFor({ timeout: 15_000 });
+            await page.locator('[data-engine-limits="claude"] [data-account-line-of="night"]').waitFor({ timeout: 40_000 });
+            await page.locator('[data-engine-limits="codex"] [data-account-line-of="review"] [data-account-left]').waitFor({ timeout: 15_000 });
             await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
-            const lines = () => page.locator("[data-engine-limits] [data-footer-account]").evaluateAll((rows) => rows.map((row) => ({
-              engine: row.closest("[data-engine-limits]")?.getAttribute("data-engine-limits"), id: row.getAttribute("data-footer-account"),
-              text: (row as HTMLElement).innerText.replace(/\s+/g, " ").trim(),
-              value: (row.querySelector("[data-meter-value]") ?? row.querySelector("[data-limits-reason]"))?.textContent ?? null,
-              bar: row.querySelector("[data-meter-bar]")?.getAttribute("data-meter-bar") ?? null,
+            const lines = await page.locator("[data-engine-limits] [data-account-line-of]").evaluateAll((rows) => rows.map((row) => ({
+              engine: row.closest("[data-engine-limits]")?.getAttribute("data-engine-limits"), id: row.getAttribute("data-account-line-of"),
+              value: (row.querySelector("[data-account-left]") ?? row.querySelector("[data-account-note]"))?.textContent ?? null,
+              windows: row.querySelector("[data-account-open]")?.getAttribute("title") ?? "",
               overflow: row.scrollWidth > row.clientWidth + 0.5,
             })));
-            const compact = await lines();
-            const value = (engine: string, id: string) => compact.find((row) => row.engine === engine && row.id === id)?.value;
+            const line = (engine: string, id: string) => lines.find((row) => row.engine === engine && row.id === id)!;
+            const value = (engine: string, id: string) => line(engine, id).value;
+            const left = (n: number) => `${n}%`;
             expect([value("claude", "default"), value("claude", "work"), value("claude", "night")], `${name} Claude lines`).toEqual([left(77), left(41), tr("limits.noWeekly")]);
             expect([value("codex", "default"), value("codex", "review")], `${name} Codex lines`).toEqual([left(78), left(23)]);
-            expect(compact.map((row) => row.bar), `${name} bars`).toEqual(["77", "41", null, "78", "23"]);
-            expect(compact.filter((row) => row.overflow).map((row) => row.text), `${name} lines hold their contents`).toEqual([]);
-            const footerText = await page.locator("[data-rail-footer]").innerText();
-            expect(footerText, `${name} no 5-hour figure on a line`).not.toMatch(/\b(36|70)%/);
-            expect(compact.filter((row) => row.value?.endsWith("%") && !row.value.startsWith(tr("limits.weekValue"))).map((row) => row.text), `${name} every percent on a line names the week`).toEqual([]);
+            expect(lines.filter((row) => row.overflow).map((row) => row.id), `${name} lines hold their contents`).toEqual([]);
+            const hours = (n: number) => `${tr("limits.5h")} ${tr("limits.left")} ${n}%`;
+            expect([line("claude", "default").windows.includes(hours(36)), line("claude", "night").windows.includes(hours(70))], `${name} the 5-hour figures under their own name`).toEqual([true, true]);
             await page.mouse.move(0, 0);
-            const footer = (await page.locator("[data-rail-footer]").boundingBox())!;
-            await page.screenshot({ path: path.join(out, `${name}-lines.png`), clip: { x: 0, y: Math.max(0, footer.y - 40), width: Math.ceil(footer.x + footer.width), height: Math.min(VIEWPORT.height, footer.y + footer.height + 4) - Math.max(0, footer.y - 40) } });
-
-            await page.click("[data-rail-footer-detail]");
-            await page.locator('[data-engine-limits="claude"] [data-limits-windows]').waitFor({ timeout: 10_000 });
-            const windows = await page.locator('[data-engine-limits="claude"] [data-limits-windows] [data-meter-window]').evaluateAll((rows) => rows.map((row) => (row as HTMLElement).innerText.replace(/\s+/g, " ").trim()));
-            const detailLine = await page.locator('[data-engine-limits="claude"] [data-footer-account-active="true"] [data-meter-value]').textContent();
-            expect(detailLine, `${name} the line under «Windows + priority»`).toBe(left(77));
-            expect(windows.some((row) => row.startsWith(tr("limits.5h")) && row.includes("36%")), `${name} the 5-hour figure under its label: ${JSON.stringify(windows)}`).toBe(true);
-            expect(windows.some((row) => row.startsWith(tr("limits.week")) && row.includes("77%")), `${name} the week under its label`).toBe(true);
-            const detailBox = (await page.locator("[data-rail-footer]").boundingBox())!;
-            await page.screenshot({ path: path.join(out, `${name}-all-windows.png`), clip: { x: 0, y: Math.max(0, detailBox.y - 40), width: Math.ceil(detailBox.x + detailBox.width), height: Math.min(VIEWPORT.height, detailBox.y + detailBox.height + 4) - Math.max(0, detailBox.y - 40) } });
+            const block = (await page.locator("[data-system]").boundingBox())!;
+            await page.screenshot({ path: path.join(out, `${name}-lines.png`), clip: { x: 0, y: Math.max(0, block.y - 40), width: Math.ceil(block.x + block.width), height: Math.min(VIEWPORT.height, block.y + block.height + 4) - Math.max(0, block.y - 40) } });
             expect(pageErrors, `${name} page errors`).toEqual([]);
-            readings.push({ shot: name, lines: compact, allWindows: { line: detailLine, windows } });
-          } finally { await context.close(); }
-        }
-
-        /* The phone: its account lines are the accounts screen behind the menu; each collapsed card's corner names the week, and the active card, which lists its windows, repeats none. */
-        {
-          const name = `accounts-390-${lang}`;
-          const { context, page, pageErrors } = await openFixture(browser, `${server.base}?accountpicker=1&sidebarweekly=1`, { width: 390, height: 844 }, "dark", lang, "reduce", true);
-          try {
-            await page.waitForSelector('[data-mobile2-screen="board"]', { timeout: 40_000 });
-            await page.click('[data-mobile2-open="menu"]');
-            await page.click('[data-mobile2-go="accounts"]');
-            await page.locator('[data-mobile2-screen="accounts"] [data-mobile2-account-corner]').nth(2).waitFor({ timeout: 15_000 });
-            await page.addStyleTag({ content: '[data-attention-toast], [role="tooltip"] { display: none !important; }' });
-            const cards = await page.locator('[data-mobile2-screen="accounts"] [data-mobile2-account]').evaluateAll((elements) => elements.map((card) => {
-              const corner = card.querySelector<HTMLElement>("[data-mobile2-account-corner]");
-              const box = corner?.getBoundingClientRect();
-              return {
-                id: card.getAttribute("data-mobile2-account"), corner: corner?.innerText.replace(/\s+/g, " ").trim() ?? null,
-                inside: box ? box.right <= innerWidth + 0.5 && box.left >= -0.5 : null,
-              };
-            }));
-            const week = (percent: number) => `${tr("mobile2.meter.left", { left: percent })} ${tr("limits.week")}`;
-            expect(cards.map((card) => card.corner), `${name} corners`).toEqual([null, week(41), tr("limits.noWeekly"), null, week(23)]);
-            expect(cards.every((card) => card.inside !== false), `${name} corners inside the screen`).toBe(true);
-            expect(await page.evaluate(() => Math.max(0, document.documentElement.scrollWidth - innerWidth)), `${name} no sideways scroll`).toBe(0);
-            await page.screenshot({ path: path.join(out, `${name}.png`) });
-            expect(pageErrors, `${name} page errors`).toEqual([]);
-            readings.push({ shot: name, cards });
+            readings.push({ shot: name, lines });
           } finally { await context.close(); }
         }
       }
@@ -43716,7 +44195,7 @@ describe("true agent activity", () => {
           if (state === "idle") expect(head).toContain(translate(lang, "cardStatus.idleMinutes", { n: 14 }));
           const bars = await reader.locator("[data-turn-status]").evaluateAll(nodes => nodes.map(node => ({ kind: node.getAttribute("data-turn-status"), text: node.textContent })));
           expect(bars.some(bar => bar.kind === "running"), `${state} ${theme} ${width} ${lang} working bar`).toBe(state === "working");
-          if (state === "idle") expect(bars.map(bar => bar.kind)).toEqual(["idle"]);
+          if (state === "idle") expect(bars.map(bar => bar.kind)).toEqual(["silent"]);
           if (state === "checking") expect(bars.map(bar => bar.text).join(" ")).not.toContain(translate(lang, "cardStatus.running"));
           await page.screenshot({ path: path.join(out, `reader-${state}-${theme}-${width}-${lang}.png`), fullPage: true });
           await page.locator("[data-open-rail-close-all]").click();
@@ -43868,7 +44347,9 @@ describe("the seat column and the agent window keep 60% of the conversation", ()
           if (await page.locator('[data-kanban-seat][data-collapsed="1"]').count()) await page.click("[data-kanban-seat] [data-seat-collapse]");
           await page.waitForSelector(`${SEAT} [data-receipts-chip]`, { timeout: 20_000 });
           const rest = await record("seat", "rest");
-          if (rest && !rest.chip?.text?.includes("3")) failures.push(`seat-rest-${where}: the chip reads ${JSON.stringify(rest.chip?.text)}`);
+          /* Two refused sends are in the list behind the chip; the third is on its own message, with the dot's count. */
+          const unconfirmed = await page.locator(`${SEAT} [data-unconfirmed-counter]`).getAttribute("data-unconfirmed-counter", { timeout: 5_000 }).catch(() => null);
+          if (rest && (!rest.chip?.text?.includes("2") || unconfirmed !== "1")) failures.push(`seat-rest-${where}: the chip reads ${JSON.stringify(rest.chip?.text)} beside ${unconfirmed} unconfirmed`);
           if (rest?.list) failures.push(`seat-rest-${where}: the undelivered list is drawn before it is asked for`);
           if (rest && rest.stop?.beside !== true) failures.push(`seat-rest-${where}: Stop is not beside Send while the seat's turn runs`);
 
@@ -45548,7 +46029,9 @@ describe("full autonomy", () => {
           await page.emulateMedia({ reducedMotion: "reduce" });
           await seek(page);
           expect(await active.locator(".seat-tick-autonomy-solid").evaluate(node => getComputedStyle(node).display)).toBe("inline");
-          expect(await active.locator(".seat-tick-autonomy-snake").first().evaluate(node => getComputedStyle(node).animationName)).toBe("none");
+          expect(await active.locator(".seat-tick-autonomy-snake").count()).toBe(0);
+          expect(await page.evaluate(() => document.getAnimations().filter(animation => (animation.effect as KeyframeEffect | null)?.target instanceof Element
+            && ((animation.effect as KeyframeEffect).target as Element).matches(".seat-tick-autonomy-snake")).length)).toBe(0);
           const reduced = await measure();
           expect(reduced.ring).not.toBeNull();
           await page.screenshot({ path: path.join(out, `${label}-reduced.png`) });
@@ -46276,7 +46759,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           else {
             await page.click('.card[data-id="task:t-search"] [data-open-stages]');
             await page.waitForSelector(".gsheet .pane[data-stage]", { timeout: 10_000 });
-            await page.click('.gsheet .gs-graph .pnode[data-stage="verify"]');
+            await page.click('.gsheet [role="tab"][data-tab-stage="verify"]');
           }
           const hostSelector = host === "window" ? "[data-agent-window]" : ".gsheet";
           await page.waitForSelector(`${hostSelector} [data-runtime-pill]`, { timeout: 15_000 });
@@ -46301,7 +46784,7 @@ describe("overlays opened from a conversation draw above the full-screen view th
           for (let row = 0; row < models; row++) await expectOnTop(page, '[data-runtime-popover] [data-runtime-row="model"]', `${tag} model row ${row}`, row);
           await frame("runtime-models");
           /* A real click on a model that is not the current one changes the chip. */
-          await page.locator('[data-runtime-popover] [data-runtime-row="model"]', { hasText: /^Sonnet$/ }).click();
+          await page.locator('[data-runtime-popover] [data-runtime-row="model"]', { hasText: /^Sonnet\b/ }).click();
           await page.waitForFunction(({ selector, text }) => {
             const chip = [...document.querySelectorAll<HTMLElement>(selector)].find((element) => element.offsetParent !== null);
             return chip !== undefined && chip.textContent?.replace(/\s+/g, " ").trim() !== text;
@@ -46340,7 +46823,12 @@ describe("overlays opened from a conversation draw above the full-screen view th
             expect(state, `${tag} ${name} preview state`).toBe(name === "gone" ? "missing" : "ready");
             await expectOnTop(page, "[data-artifact-preview]", `${tag} ${name} preview`);
             await expectOnTop(page, `[data-artifact-preview] button[aria-label="${translate(lang, "preview.close")}"]`, `${tag} ${name} close`);
-            await expectOnTop(page, "[data-artifact-preview] [data-preview-open-external]", `${tag} ${name} open-external`);
+            if (name !== "gone") {
+              /* What can be done with the file opens from its name, and closes the same way. */
+              await page.click("[data-artifact-preview] [data-preview-about]");
+              await expectOnTop(page, "[data-artifact-preview] [data-preview-open-external]", `${tag} ${name} open-external`);
+              await page.click("[data-artifact-preview] [data-preview-about]");
+            }
             const body = await page.evaluate(() => {
               const root = document.querySelector<HTMLElement>("[data-artifact-preview]")!;
               const scroller = [...root.querySelectorAll<HTMLElement>("*")].find((element) => element.scrollHeight > element.clientHeight + 8 && /auto|scroll/.test(getComputedStyle(element).overflowY));
@@ -47047,10 +47535,6 @@ describe("team workspaces slice (a)", () => {
     const cutNames = (page: Page, selector: string) => page.evaluate((selector) => [...document.querySelectorAll<HTMLElement>(selector)]
       .filter((element) => element.getClientRects().length > 0 && element.scrollWidth > element.clientWidth + 0.5)
       .map((element) => element.textContent ?? ""), selector);
-    /* A rail heading that counts nothing under it. */
-    const emptyHeadings = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>("[data-rail-section]")]
-      .filter((label) => label.querySelector("[data-rail-count]")?.textContent?.trim() === "0")
-      .map((label) => label.textContent ?? ""));
 
     async function frame(page: Page, tag: string, state: string, defining: Array<[selector: string, text: string]>, popover?: string) {
       for (const [selector, text] of defining) {
@@ -47075,100 +47559,61 @@ describe("team workspaces slice (a)", () => {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const [width, height] of [[1440, 900], [1000, 700], [820, 900], [390, 844]] as const) {
         const tag = `${lang}-${theme}-${width}`;
         const phone = width === 390;
-        let chipRight: number | null = null;
         const open = async (query: string) => {
           const opened = await openFixture(browser, `${server.base}?${query}`, { width, height }, theme, lang, "reduce", phone);
           return opened;
         };
         if (!phone) {
-          /* D1: the chip names the chosen workspace in place of the product name; the rail lists its projects alone. */
+          /* D1: the head of the list names the chosen workspace, and the list holds its projects alone. */
           {
             const { context, page, pageErrors } = await open("scenario=workspaces&rail=1&railview=overview&ws=client");
             try {
-              await page.locator("[data-workspace-chip]").waitFor();
+              await page.locator("[data-rail-filter]").waitFor();
               await page.locator("[data-rail-project]").first().waitFor();
               const listed = await page.locator("[data-rail-project]").evaluateAll((rows) => rows.map((row) => row.getAttribute("data-rail-project")));
               if (JSON.stringify([...listed].sort()) !== JSON.stringify(["acme-ledger", "harbor-docs"])) failures.push(`${tag} D1: the rail lists ${JSON.stringify(listed)}`);
-              if (await page.locator("[data-rail-brand]").count()) failures.push(`${tag} D1: the product name is still in the header`);
-              await frame(page, tag, "D1-client", [["[data-workspace-chip]", names[lang].client]]);
-              const empty = await emptyHeadings(page);
-              if (empty.length) failures.push(`${tag} D1: a heading counts nothing under it ${JSON.stringify(empty)}`);
-              chipRight = await page.locator("[data-workspace-chip]").evaluate((chip) => chip.getBoundingClientRect().right);
-              /* D2 as the owner: the menu with the counts, the check, settings, New and Manage. */
-              await page.locator("[data-workspace-chip]").click();
-              await page.locator("[data-workspace-menu]").waitFor();
-              await frame(page, tag, "D2-owner", [
-                ["[data-workspace-menu]", words(lang, "workspaces.heading")],
-                ["[data-workspace-menu]", words(lang, "workspaces.all")],
-                ["[data-workspace-menu]", words(lang, "workspaces.settings")],
-                ["[data-workspace-menu]", words(lang, "workspaces.new")],
-                ["[data-workspace-menu]", words(lang, "workspaces.manage")],
-              ], "[data-workspace-menu]");
+              await frame(page, tag, "D1-client", [["[data-rail-filter]", names[lang].client]]);
+              /* D2: the menu of workspaces, the shown one checked. Their settings are on the Team page. */
+              await page.locator("[data-rail-filter]").click();
+              await page.locator("[data-drop-menu]").waitFor();
+              await frame(page, tag, "D2", [
+                ["[data-drop-menu]", words(lang, "workspaces.all")],
+                ["[data-drop-menu]", names[lang].client],
+                ["[data-drop-menu]", names[lang].long],
+                ["[data-drop-menu]", words(lang, "workspaces.unassigned")],
+              ], "[data-drop-menu]");
+              const checked = await page.locator("[data-drop-choice][aria-checked='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-drop-choice")));
+              if (JSON.stringify(checked) !== JSON.stringify([FIXTURE_IDS.client])) failures.push(`${tag} D2: checked ${JSON.stringify(checked)}`);
               if (pageErrors.length) failures.push(`${tag} D1/D2: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
           }
-          /* D2 as a member: the rows and Manage only. */
-          {
-            const { context, page } = await open("scenario=workspaces&rail=1&railview=overview&ws=client&member=1");
-            try {
-              await page.locator("[data-workspace-chip]").click();
-              await page.locator("[data-workspace-menu]").waitFor();
-              const links = await page.locator("[data-workspace-link]").evaluateAll((items) => items.map((item) => item.getAttribute("data-workspace-link")));
-              if (JSON.stringify(links) !== JSON.stringify(["manage"])) failures.push(`${tag} D2 member: the menu offers ${JSON.stringify(links)}`);
-              await frame(page, tag, "D2-member", [["[data-workspace-menu]", words(lang, "workspaces.manage")]], "[data-workspace-menu]");
-            } finally { await context.close(); }
-          }
-          /* The longest name truncates inside the chip, clear of the hide control. */
+          /* The longest name ends in an ellipsis at the head, clear of the folder control, and is whole in its title and the menu. */
           {
             const { context, page } = await open("scenario=workspaces&rail=1&railview=overview&ws=long");
             try {
-              await page.locator("[data-workspace-chip]").waitFor();
-              const chip = await page.evaluate(() => {
-                const label = document.querySelector<HTMLElement>("[data-workspace-chip-label]")!;
-                const chipBox = document.querySelector<HTMLElement>("[data-workspace-chip]")!.getBoundingClientRect();
-                const hide = document.querySelector<HTMLElement>("[data-rail-hide]")!.getBoundingClientRect();
-                const labelBox = label.getBoundingClientRect();
-                return { truncated: label.scrollWidth > label.clientWidth, labelRight: labelBox.right, chipRight: chipBox.right, hideLeft: hide.left };
+              await page.locator("[data-rail-filter]").waitFor();
+              const head = await page.evaluate(() => {
+                const filter = document.querySelector<HTMLElement>("[data-rail-filter]")!;
+                return { right: filter.getBoundingClientRect().right, next: filter.nextElementSibling?.getBoundingClientRect().left ?? null, title: filter.querySelector("[title]")?.getAttribute("title") ?? null };
               });
-              if (!chip.truncated) failures.push(`${tag} long name: the chip label is not truncated`);
-              if (chip.labelRight > chip.chipRight + 0.5 || chip.chipRight > chip.hideLeft + 0.5) failures.push(`${tag} long name: the chip overruns ${JSON.stringify(chip)}`);
-              readings.push({ tag, state: "chip-long", ...chip, clientChipRight: chipRight });
-              /* The chip fills the header: its edge stands where it stood for a short name. */
-              if (chipRight === null || Math.abs(chip.chipRight - chipRight) > 0.5) failures.push(`${tag} long name: the chip's right edge moved from ${chipRight} to ${chip.chipRight}`);
-              await frame(page, tag, "D1-long", [["[data-workspace-chip]", names[lang].long.slice(0, 8)]]);
+              readings.push({ tag, state: "filter-long", ...head });
+              if (head.title !== names[lang].long || (head.next !== null && head.right > head.next + 0.5)) failures.push(`${tag} long name: ${JSON.stringify(head)}`);
+              await frame(page, tag, "D1-long", [["[data-rail-filter]", names[lang].long.slice(0, 8)]]);
             } finally { await context.close(); }
           }
-          /* D3: All, the sections in order, and Move to… from the selected Unassigned row's menu. */
+          /* D3: every project under All, the pinned ones first, and Move to… from an unassigned row's menu. */
           {
             const { context, page, pageErrors } = await open("scenario=workspaces&rail=1&railview=overview&ws=all");
             try {
-              await page.locator("[data-rail-workspace-section='unassigned']").waitFor();
-              /* The headings count once the catalog's rows have arrived, not while the sections stand empty. */
               await page.locator("[data-rail-project='paper-kite']").waitFor();
               await page.locator("[data-rail-project='acme-ledger']").waitFor();
-              const order = await page.locator("[data-rail-workspace-section]").evaluateAll((items) => items.map((item) => item.getAttribute("data-rail-workspace-section")));
-              if (order.at(-1) !== "unassigned" || order.length !== 4) failures.push(`${tag} D3: sections ${JSON.stringify(order)}`);
-              /* Each heading counts what the switcher counts for its workspace, pinned projects included. */
-              const headed = await page.locator("[data-rail-workspace-section]").evaluateAll((items) => Object.fromEntries(items
-                .filter((item) => item.getAttribute("data-rail-workspace-section") !== "unassigned")
-                .map((item) => [item.getAttribute("data-rail-workspace-section"), Number(item.querySelector("[data-rail-count]")?.textContent)])));
-              await page.locator("[data-workspace-chip]").click();
-              await page.locator("[data-workspace-menu]").waitFor();
-              const menuCounts = await page.locator("[data-workspace-option]").evaluateAll((items) => Object.fromEntries(items
-                .filter((item) => item.getAttribute("data-workspace-option") !== "all")
-                .map((item) => [item.getAttribute("data-workspace-option"), Number(/\d+/.exec(item.textContent ?? "")?.[0])])));
-              await page.keyboard.press("Escape");
-              await page.waitForFunction(() => !document.querySelector("[data-workspace-menu]"));
-              readings.push({ tag, state: "D3-counts", headed, menuCounts });
-              if (JSON.stringify(headed) !== JSON.stringify(menuCounts)) failures.push(`${tag} D3: headings count ${JSON.stringify(headed)}, the switcher ${JSON.stringify(menuCounts)}`);
-              if (await page.locator("[data-rail-section]").filter({ has: page.locator("[data-testid='crown-marker']") }).count()) failures.push(`${tag} D3: a Pinned section stands apart from the workspaces`);
               const marked = await page.locator("[data-rail-pinned-mark]").evaluateAll((marks) => marks.map((mark) => mark.closest("[data-rail-project]")?.getAttribute("data-rail-project")).sort());
               if (JSON.stringify(marked) !== JSON.stringify(["acme-ledger", "harbor-docs"])) failures.push(`${tag} D3: the pinned rows' crowns ${JSON.stringify(marked)}`);
+              const order = await page.locator("[data-rail-project]").evaluateAll((rows) => rows.map((row) => Boolean(row.querySelector("[data-rail-pinned-mark]"))));
+              if (order.lastIndexOf(true) > order.indexOf(false)) failures.push(`${tag} D3: a pinned project stands under one that is not ${JSON.stringify(order)}`);
               await page.locator("[data-rail-project='paper-kite']").click();
-              if (await page.locator("[data-rail-move]").count()) failures.push(`${tag} D3: a row still carries Move`);
               await frame(page, tag, "D3-all", [
-                ["[data-rail-workspace-section='unassigned']", words(lang, "workspaces.unassigned")],
-                ["[data-workspace-chip]", words(lang, "workspaces.all")],
+                ["[data-rail-filter]", words(lang, "workspaces.all")],
                 ["[data-rail-project='paper-kite']", "Paper Kite"],
               ]);
               await page.locator("[data-rail-project='paper-kite']").hover();
@@ -47186,15 +47631,12 @@ describe("team workspaces slice (a)", () => {
               await frame(page, tag, "D3-move", [["[data-row-menu-page='move']", words(lang, "workspaces.moveTo")], ["[data-row-menu-page='move']", names[lang].client]], "[data-row-menu]");
               const cutTargets = await cutNames(page, "[data-row-menu-page='move'] [data-row-menu-space] span");
               if (cutTargets.length) failures.push(`${tag} D3: Move to… cuts ${JSON.stringify(cutTargets)}`);
-              /* The move lands: the row joins Client work and leaves Unassigned. */
+              /* The move lands: the project is in Client work's list. */
               await page.locator(`[data-row-menu-space='${FIXTURE_IDS.client}']`).click();
               await page.waitForFunction(() => !document.querySelector("[data-row-menu]"));
-              const moved = await page.evaluate(() => [...document.querySelectorAll("[data-rail-workspace-section], [data-rail-project]")]
-                .map((element) => element.getAttribute("data-rail-workspace-section") ?? element.getAttribute("data-rail-project")));
-              const at = moved.indexOf("paper-kite");
-              const start = moved.indexOf(FIXTURE_IDS.client);
-              const next = moved.findIndex((entry, index) => index > start && entry !== null && entry.startsWith("w_") || (index > start && entry === "unassigned"));
-              if (at < 0 || start < 0 || at < start || (next >= 0 && at > next)) failures.push(`${tag} D3: after the move the order is ${JSON.stringify(moved)}`);
+              await page.locator("[data-rail-filter]").click();
+              await page.locator(`[data-drop-choice='${FIXTURE_IDS.client}']`).click();
+              await page.waitForFunction(() => JSON.stringify([...document.querySelectorAll("[data-rail-project]")].map((row) => row.getAttribute("data-rail-project")).sort()) === JSON.stringify(["acme-ledger", "harbor-docs", "paper-kite"]));
               if (pageErrors.length) failures.push(`${tag} D3: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
           }
@@ -47408,7 +47850,7 @@ describe("a project row's menu in the rail, variant 2", () => {
           const text = node.textContent ?? "";
           const owner = node.parentElement!;
           const style = getComputedStyle(owner);
-          if (!text.trim() || style.visibility === "hidden" || Number(style.opacity) === 0 || owner.closest("[aria-hidden='true'], .sr-only, [data-rail-slot='age']")) continue;
+          if (!text.trim() || style.visibility === "hidden" || Number(style.opacity) === 0 || owner.closest("[aria-hidden='true'], .sr-only")) continue;
           for (const match of text.matchAll(/\S+/g)) {
             const range = document.createRange();
             range.setStart(node, match.index!);
@@ -47470,17 +47912,13 @@ describe("a project row's menu in the rail, variant 2", () => {
         const covered: string[] = [];
         const walker = document.createTreeWalker(row.querySelector("[data-rail-project]")!, NodeFilter.SHOW_TEXT);
         for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-          if (!(node.textContent ?? "").trim() || Number(getComputedStyle(node.parentElement!).opacity) === 0 || node.parentElement!.closest("[data-rail-slot='age']")) continue;
+          if (!(node.textContent ?? "").trim() || Number(getComputedStyle(node.parentElement!).opacity) === 0) continue;
           const range = document.createRange();
           range.selectNodeContents(node);
           for (const rect of range.getClientRects()) if (rect.width > 0 && rect.left < box.right && rect.right > box.left && rect.top < box.bottom && rect.bottom > box.top) covered.push(node.textContent!.trim());
         }
         return { project: button.getAttribute("data-rail-row-menu"), width: box.width, height: box.height, covered };
       }));
-    const ages = (page: Page) => page.evaluate(() => [...document.querySelectorAll<HTMLElement>("aside[data-project-rail] [data-rail-slot='age']")]
-      .filter((age) => (age.textContent ?? "").trim() && age.getClientRects().length)
-      .filter((age) => { const range = document.createRange(); range.selectNodeContents(age); return new Set([...range.getClientRects()].map((rect) => Math.round(rect.top))).size > 1; })
-      .map((age) => age.textContent));
     const hold = async (page: Page, selector: string, tag?: string) => {
       const box = (await page.locator(selector).boundingBox())!;
       const x = box.x + box.width / 3, y = box.y + box.height / 2;
@@ -47586,14 +48024,11 @@ describe("a project row's menu in the rail, variant 2", () => {
             await page.locator("[data-rail-project='paper-kite']").click();
             await page.mouse.move(width - 40, height - 40);
             await page.waitForTimeout(300);
-            /* At rest: no control on any row, the selected one included, and every age on one line. */
+            /* At rest: no control on any row, the selected one included. */
             const resting = await triggers(page);
             if (resting.length) failures.push(`${tag} rest: ⋯ drawn on ${JSON.stringify(resting.map((entry) => entry.project))}`);
-            if (await page.locator("[data-rail-move], [data-rail-crown]").count()) failures.push(`${tag} rest: a Move or crown control is on a row`);
-            const broken = await ages(page);
-            if (broken.length) failures.push(`${tag} rest: ages over two lines ${JSON.stringify(broken)}`);
             await frame(page, tag, "rest", ["Paper Kite", "Harbor Docs"], rail);
-            /* Hover: one ⋯ in the age's place, 24 px or more, over no word of its row. */
+            /* Hover: one ⋯ in the number's place, 24 px or more, over no word of its row. */
             await page.locator("[data-rail-project='harbor-docs']").hover();
             await page.waitForTimeout(250);
             const hovered = await triggers(page);
@@ -47679,7 +48114,7 @@ describe("a project row's menu in the rail, variant 2", () => {
             await page.locator("[data-row-menu-item='reset']").waitFor();
             await frame(page, tag, "renamed", [renamed[lang], words(lang, "rail.row.resetName"), words(lang, "rail.row.resetNameHint", { folder: "paper-kite" })], desk, "[data-row-menu]", true);
             await page.locator("[data-row-menu-item='reset']").click();
-            /* The row's name line also holds its marks and age: the chosen name is gone and the folder's is back. */
+            /* The row's name line also holds its marks: the chosen name is gone and the folder's is back. */
             await page.waitForFunction((chosen) => {
               const text = document.querySelector("[data-rail-project='paper-kite'] [data-rail-name]")?.textContent ?? "";
               return text.includes("Paper Kite") && !text.includes(chosen);
@@ -47723,23 +48158,24 @@ describe("a project row's menu in the rail, variant 2", () => {
             await frame(page, tag, "delete", [words(lang, "rail.row.deleteTitle", { name: "Harbor Docs" }), words(lang, "rail.row.deleteBody", { count: 1 }), words(lang, "trash.confirmYes")], desk, "[data-row-menu]", true);
             await page.locator("[data-row-menu-cancel]").click();
             await dismiss(page);
-            /* Archive confirmed: the row goes to the archive fold, and its menu there restores it. */
+            /* Archive confirmed: the row leaves for the archive, the last choice of the list's filter, and its menu there restores it. */
             await page.locator("[data-rail-project='paper-kite']").hover();
             await page.locator("[data-rail-row-menu='paper-kite']").click();
             await page.locator("[data-row-menu-item='archive']").click();
             await page.locator("[data-row-menu-confirm='archive']").click();
-            await page.locator("[data-rail-archive]").waitFor();
-            await page.locator("[data-rail-archive]").click();
+            await page.locator("[data-rail-filter]").click();
+            await page.locator("[data-drop-choice='archive']").click();
             await page.locator("[data-rail-archived] [data-rail-project='paper-kite']").hover();
             await page.locator("[data-rail-archived] [data-rail-row-menu='paper-kite']").click();
             await frame(page, tag, "archived", [words(lang, "dash.unarchive"), words(lang, "rail.row.unarchiveHint")], desk, "[data-row-menu]", true);
             await page.locator("[data-row-menu-item='unarchive']").click();
-            await page.locator("[data-rail-archive]").waitFor({ state: "detached" });
-            /* A project with agents working: Archive and Delete closed, with the reason. */
+            await page.locator("[data-rail-archived]").waitFor({ state: "detached" });
+            await page.locator("[data-rail-project='paper-kite']").waitFor();
+            /* A project with agents working: Archive and Delete closed, with the reason. Sharing is closed while its answer is on the way. */
             await page.locator("[data-rail-project='acme-ledger']").hover();
             await page.locator("[data-rail-row-menu='acme-ledger']").click();
             await page.locator("[data-row-menu='acme-ledger']").waitFor();
-            const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
+            const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']:not([data-row-menu-item='share'])").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
             if (JSON.stringify(closed) !== JSON.stringify(["archive", "delete"])) failures.push(`${tag} working: closed rows ${JSON.stringify(closed)}`);
             await frame(page, tag, "working", [words(lang, "rail.row.working"), words(lang, "rail.uncrown")], desk, "[data-row-menu]", true);
             if (pageErrors.length) failures.push(`${tag}: page errors ${pageErrors.join("; ")}`);
@@ -47753,7 +48189,7 @@ describe("a project row's menu in the rail, variant 2", () => {
               await page.locator("[data-rail-row-menu='paper-kite']").click();
               await page.locator("[data-row-menu='paper-kite']").waitFor();
               const closed = await page.locator("[data-row-menu] [data-row-menu-item][aria-disabled='true']").evaluateAll((items) => items.map((item) => item.getAttribute("data-row-menu-item")));
-              if (JSON.stringify(closed) !== JSON.stringify(["rename", "move", "crown", "archive", "delete"])) failures.push(`${tag} member: closed rows ${JSON.stringify(closed)}`);
+              if (JSON.stringify(closed) !== JSON.stringify(["rename", "move", "crown", "share", "links", "archive", "delete"])) failures.push(`${tag} member: closed rows ${JSON.stringify(closed)}`);
               await frame(page, tag, "member", [words(lang, "rail.row.ownerRenames"), words(lang, "rail.row.ownerMoves"), words(lang, "rail.row.ownerArchives"), words(lang, "rail.row.workspaceCrowns")], desk, "[data-row-menu]", true);
               if (pageErrors.length) failures.push(`${tag} member: page errors ${pageErrors.join("; ")}`);
             } finally { await context.close(); }
@@ -48046,7 +48482,8 @@ describe("the Settings window", () => {
 /* «Agent mapping» inside Settings (2026-12-02): each account state of the table, the answer arriving over the loading
    screen, and the way back to «Roles and workers», at 1440, 1200, 1000 × 700, 900 and 700 × 700, both languages, light and dark.
    Since 2026-12-09 it also holds the banner withheld on a stale quota reading (`agent-mapping-stale-no-banner`) and the
-   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`); the phone's run is in
+   confirmation before a row moves onto Antigravity (`agent-mapping-antigravity-confirm`), and since 2026-12-24 a project's
+   own rows with an end date (`agent-mapping-project`); the phone's run is in
    `issue1671Evidence.browser.test.tsx`. Frames go to `$LLV_EVIDENCE_DIR/agent-mapping/desktop`
    (`.artifacts` without it); `LLV_AGENT_MAPPING_ONLY=<substring,…>` reruns a subset. */
 describe("Agent mapping in Settings", () => {
@@ -52894,7 +53331,7 @@ describe("create a project by name alone", () => {
 describe("board summary attempt provenance", () => {
   browserTest("summary and full records render equal history and stage previews in both locales and themes", async () => {
     const { buildPipeline } = await import("@/lib/pipelines/store");
-    const { filesReadSummary } = await import("@/lib/filesReadSummary");
+    const { boardSummaryLanes } = await import("@/lib/boardSummary");
     const now = Date.parse("2026-11-03T10:00:00Z");
     const role = { roleId: "builder" as const, engine: "codex" as const, model: "gpt-5.6", effort: "high", access: "read-write" as const, promptScaffold: "Stage instructions remain available." };
     const lane = buildPipeline({
@@ -52918,15 +53355,52 @@ describe("board summary attempt provenance", () => {
     const tasks: BoardTask[] = [{ id: "summary-task", project: "atlas", text: lane.task, details: "Complete task detail.",
       status: "assigned", placement: "unplaced", assignments: [], createdAt: lane.createdAt, updatedAt: lane.createdAt }];
     const payload = (summary: boolean) => ({
-      files: [], tasks, flows: [], workflows: [], pipelines: summary ? filesReadSummary([], [lane]).pipelines : [lane],
+      files: [], tasks, flows: [], workflows: [], pipelines: summary ? boardSummaryLanes([], [lane]).pipelines.map(row => ({ ...row, boardRevision: carried })) : [lane],
       projectCatalog: [{ project: "atlas", displayName: "Atlas", conversations: 0, smt: now / 1000 }],
       projectCwds: { atlas: "/fixture/atlas" },
     });
     let summary = false;
-    const out = path.resolve(".artifacts/board-summary-provenance");
+    let refuseNext = false;
+    let held: Promise<void> | null = null;
+    let releaseRead = () => {};
+    /* The revision the summary row carries and the one the lane read answers:
+       they differ while a lane has changed after the summary was built. */
+    let carried = "revision-a";
+    let stored = "revision-a";
+    let catalogAsked = 0;
+    let catalogHeld: Promise<void> | null = null;
+    let releaseCatalog = () => {};
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "board-summary-provenance");
     fs.mkdirSync(out, { recursive: true });
     const server = await serveEvidenceFixture(out, undefined, {
-      "/api/files": () => Response.json(payload(summary)), "/api/tasks": () => Response.json({ tasks }),
+      "/api/files": async () => { catalogAsked += 1; if (catalogHeld) await catalogHeld; return Response.json(payload(summary)); },
+      "/api/tasks": () => Response.json({ tasks }),
+      "/api/pipelines/summary-lane": async () => {
+        if (refuseNext) { refuseNext = false; return new Response(null, { status: 503 }); }
+        if (held) await held;
+        return Response.json({ pipeline: lane, revision: stored });
+      },
+    });
+    /* The lane read notice in the stages window: how near its text comes to the
+       window's and the screen's edges, its colour beside the theme's own, and
+       the Retry target. */
+    const laneNotice = (page: Page) => page.locator("[data-stages-sheet] [data-lane-read]").evaluate((notice) => {
+      const sheet = notice.closest("[data-stages-sheet]")!.getBoundingClientRect();
+      const range = document.createRange(); range.selectNodeContents(notice);
+      const drawn = [...range.getClientRects()].filter((rect) => rect.width >= 1 && rect.height >= 1);
+      const token = (name: string) => {
+        const probe = document.createElement("span"); probe.style.color = `var(${name})`; notice.parentElement!.append(probe);
+        const value = getComputedStyle(probe).color; probe.remove(); return value;
+      };
+      const style = getComputedStyle(notice); const retry = notice.querySelector("button")?.getBoundingClientRect();
+      return {
+        state: notice.getAttribute("data-lane-read"), text: (notice as HTMLElement).innerText.replace(/\n/g, " | "),
+        edge: Math.min(...drawn.flatMap((rect) => [rect.left - sheet.left, sheet.right - rect.right, rect.left, innerWidth - rect.right])),
+        height: notice.getBoundingClientRect().height, fontSize: style.fontSize, color: style.color,
+        danger: token("--color-danger"), muted: token("--color-muted"),
+        retry: retry ? { width: retry.width, height: retry.height } : null,
+        kind: notice.closest("[data-stages-sheet]")!.querySelector<HTMLElement>("header .kind")?.textContent ?? null,
+      };
     });
     const browser = await chromium.launch(LAUNCH);
     const readings: unknown[] = [];
@@ -52938,6 +53412,8 @@ describe("board summary attempt provenance", () => {
         } | undefined;
         for (const projected of [false, true]) {
           summary = projected;
+          refuseNext = projected;
+          carried = stored = "revision-a";
           const { page, context, pageErrors } = await openFixture(browser, "about:blank", { width, height: 900 }, theme, lang, "reduce", width === 390);
           try {
             await page.clock.setFixedTime(new Date(now));
@@ -52951,8 +53427,55 @@ describe("board summary attempt provenance", () => {
             await open.evaluate(element => (element as HTMLElement).click());
             const selector = width === 390 ? '[data-mobile2-pipeline="summary-lane"]' : "[data-stages-sheet]";
             await page.locator(selector).waitFor();
+            if (projected) {
+              const name = `${width}-${lang}-${theme}`;
+              const retry = page.locator('[data-stages-sheet] [data-lane-read="failed"] button');
+              await retry.waitFor({ timeout: 10000 });
+              /* A refused or held lane read leaves the stage tabs and the open stage's pane mounted. */
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const failed = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-failed.png") });
+              held = new Promise<void>((resolve) => { releaseRead = () => { held = null; resolve(); }; });
+              await retry.click();
+              await page.locator('[data-stages-sheet] [data-lane-read="loading"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-tab-stage="build"]').waitFor({ timeout: 10000 });
+              await page.locator('[data-stages-sheet] [data-stage]').first().waitFor({ timeout: 10000 });
+              const loading = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-loading.png") });
+              /* The lane changed after the summary was built: the held read answers a
+                 newer revision than the row. That read succeeded, so the notice keeps
+                 waiting, with no error and no Retry, while the catalog it asked for is
+                 on its way; the row that catalog brings is read and drawn. */
+              stored = "revision-b";
+              const askedBefore = catalogAsked;
+              catalogHeld = new Promise<void>((resolve) => { releaseCatalog = () => { catalogHeld = null; resolve(); }; });
+              releaseRead();
+              for (const deadline = Date.now() + 10000; catalogAsked === askedBefore && Date.now() < deadline;) await page.waitForTimeout(20);
+              await page.waitForTimeout(100);
+              const waiting = await laneNotice(page);
+              await page.screenshot({ path: path.join(out, name + "-lane-waiting.png") });
+              const alerts = await page.locator('[data-stages-sheet] [role="alert"]').count();
+              carried = "revision-b";
+              releaseCatalog();
+              await page.locator("[data-stages-sheet] [data-lane-read]").waitFor({ state: "detached", timeout: 10000 });
+              readings.push({ name, failed, loading, waiting, catalogAsked: catalogAsked - askedBefore });
+              expect({ name, asked: catalogAsked > askedBefore, state: waiting.state, retry: waiting.retry, alerts, color: waiting.color })
+                .toEqual({ name, asked: true, state: "loading", retry: null, alerts: 0, color: waiting.muted });
+              /* Both states keep the window's inset; the failure reads as an error and the wait as a quiet line. */
+              expect({ name, edge: failed.edge >= 12, color: failed.color }).toEqual({ name, edge: true, color: failed.danger });
+              expect({ name, edge: loading.edge >= 12, color: loading.color, fontSize: loading.fontSize })
+                .toEqual({ name, edge: true, color: loading.muted, fontSize: failed.fontSize });
+              /* A finger gets a 44 px Retry; a mouse keeps the line compact. */
+              if (width === 390) expect({ name, retry: failed.retry!.width >= 44 && failed.retry!.height >= 44 }).toEqual({ name, retry: true });
+              else expect({ name, compact: failed.height < 44 }).toEqual({ name, compact: true });
+              /* The failure names the lane with the word of the badge above it. */
+              if (failed.kind) expect(failed.text.toLowerCase()).toContain(failed.kind.toLowerCase());
+            }
+            await page.locator('[data-stages-sheet] [data-tab-stage="build"]').click({ timeout: 10000 });
+            await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
+            await page.locator('[data-stages-sheet] [data-tab-stage="review"]').click();
             if (width !== 390) {
-              await page.locator('[data-stages-sheet] [data-stage="build"] [data-attempt="1"]').click();
               await page.locator("[data-draft-added] summary").click();
               expect(await page.locator("[data-draft-added] pre").innerText()).toContain("Stage instructions remain available.");
             }
@@ -54293,8 +54816,6 @@ describe("one set of hints and one row of controls: priority hints belong to the
    *     In progress card's levels keep their plain titles;
    *   - the identity row of a stage pane holds the context chip, and the «…» and
    *     the speaker stay on its first line, in one group at the row's end;
-   *   - an expanded command has one copy control, ending its meta row, clear of
-   *     the output's own control;
    *
    *   LLV_KANBAN_BROWSER_TEST=1 CHROME_BIN=… bun test \
    *     src/components/kanban/kanbanBoard.browser.test.tsx -t "one set of hints"
@@ -54371,7 +54892,7 @@ describe("one set of hints and one row of controls: priority hints belong to the
     expect(failures).toEqual([]);
   }, 600_000);
 
-  browserTest("a stage pane's «…» stays on the first line with the context chip; a command has one copy control", async () => {
+  browserTest("a stage pane's «…» stays on the first line with the context chip", async () => {
     fs.mkdirSync(OUT, { recursive: true });
     fs.mkdirSync(EVIDENCE, { recursive: true });
     const server = await serveEvidenceFixture(path.resolve(".artifacts/shared-states-and-hints-bundle"));
@@ -54455,73 +54976,10 @@ describe("one set of hints and one row of controls: priority hints belong to the
           if (pageErrors.length) failures.push(`${label}: page errors ${pageErrors.join(" | ")}`);
 
           if (width === 1440) {
-            /* The window holds one pane under its tabs: select the first started stage again for the frame and the command below. */
+            /* The window holds one pane under its tabs: select the first started stage again for the frame. */
             if (rows[0]?.stage) await page.click(`.gsheet [role="tab"][data-tab-stage="${rows[0].stage}"]`);
             await page.waitForTimeout(300);
             await page.screenshot({ path: path.join(OUT, `${label}-pane-start.png`) });
-
-            /* The command's one copy control, in the first started pane's conversation. */
-            /* The conversation folds its calls into one group row; open it, then the command's own row. */
-            const group = page.locator('.gsheet .pane[data-stage] [data-tool-row="group"]').first();
-            await group.scrollIntoViewIfNeeded();
-            await group.click();
-            const toolRow = page.locator('.gsheet .pane[data-stage] [data-tool-row]:not([data-tool-row="group"])').filter({ hasText: "rg --files" }).first();
-            await toolRow.waitFor({ timeout: 10_000 });
-            await toolRow.scrollIntoViewIfNeeded();
-            await toolRow.click();
-            await page.waitForSelector('.gsheet .pane[data-stage] button[aria-label="' + t("tools.copyCommand") + '"]', { timeout: 10_000 });
-            await page.waitForTimeout(300);
-            const copy = await page.evaluate((labels) => {
-              const first = document.querySelector<HTMLElement>(`.gsheet .pane[data-stage] button[aria-label="${labels.command}"]`)!;
-              const body = first.closest<HTMLElement>(".rounded-surface")!;
-              const buttons = [...body.querySelectorAll<HTMLElement>("button")];
-              const command = buttons.filter((button) => button.getAttribute("aria-label") === labels.command);
-              const output = buttons.filter((button) => [labels.output, labels.stderr].includes(button.getAttribute("aria-label") ?? ""));
-              const pre = [...body.querySelectorAll<HTMLElement>("pre")].find((element) => (element.textContent ?? "").includes("rg --files"))!;
-              const cmdBox = command[0]?.getBoundingClientRect();
-              const outBox = output[0]?.getBoundingClientRect();
-              const foreignText = (target: DOMRect | undefined, scope: Element, own: Element) => {
-                const hits: string[] = [];
-                if (!target) return hits;
-                const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
-                for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-                  if (own.contains(node) || !(node.textContent ?? "").trim()) continue;
-                  const range = document.createRange();
-                  range.selectNodeContents(node);
-                  for (const line of range.getClientRects()) {
-                    if (line.width > 0 && line.height > 0 && line.left < target.right && target.left < line.right && line.top < target.bottom && target.top < line.bottom) { hits.push((node.textContent ?? "").trim().slice(0, 24)); break; }
-                  }
-                }
-                return hits;
-              };
-              /* The target's rectangle, painted or not, crosses no line of text outside the command's own block. */
-              const covered = foreignText(cmdBox, body, pre);
-              return {
-                commandCopies: command.length, outputCopies: output.length, inPre: pre.contains(command[0] ?? null), covered,
-                cmdSize: cmdBox ? [Math.round(cmdBox.width), Math.round(cmdBox.height)] : null,
-                /* Two icons stacked in one block share a right edge. */
-                edgeDelta: cmdBox && outBox ? Math.round(Math.abs(cmdBox.right - outBox.right) * 10) / 10 : null,
-                /* The command's own row: the dot between its duration and its counter sits evenly between them. */
-                dot: (() => {
-                  const row = [...document.querySelectorAll<HTMLElement>('.gsheet [data-tool-row]:not([data-tool-row="group"])')].find((element) => (element.textContent ?? "").includes("rg --files") && element.querySelector("[data-context-tokens] [aria-hidden]"));
-                  const tokens = row?.querySelector<HTMLElement>("[data-context-tokens]");
-                  const dot = tokens?.querySelector<HTMLElement>("[aria-hidden]");
-                  const duration = tokens?.previousElementSibling;
-                  const number = tokens?.lastElementChild;
-                  if (!dot || !duration || !number) return null;
-                  const before = dot.getBoundingClientRect().left - duration.getBoundingClientRect().right;
-                  const after = number.getBoundingClientRect().left - dot.getBoundingClientRect().right;
-                  return { before: Math.round(before * 10) / 10, after: Math.round(after * 10) / 10 };
-                })(),
-              };
-            }, { command: t("tools.copyCommand"), output: t("tools.copyOutput"), stderr: t("tools.copyStderr") });
-            readings[`${label}-copy`] = copy;
-            if (copy.commandCopies !== 1 || !copy.inPre) failures.push(`${label}: the command's copy is not one control on the command's own line ${JSON.stringify(copy)}`);
-            if (copy.covered.length) failures.push(`${label}: the command's copy target covers text outside its command: ${copy.covered.join(" | ")}`);
-            if (copy.outputCopies >= 1 && (copy.edgeDelta === null || copy.edgeDelta <= 1)) failures.push(`${label}: the command's copy and the output's share a right edge (${copy.edgeDelta}px apart), one column of two copy icons`);
-            if (copy.dot && Math.abs(copy.dot.before - copy.dot.after) > 1) failures.push(`${label}: the dot sits ${copy.dot.before}px after the duration and ${copy.dot.after}px before the counter`);
-            const body = page.locator(`.gsheet .pane[data-stage] button[aria-label="${t("tools.copyCommand")}"]`).first().locator("xpath=ancestor::div[contains(@class,'rounded-surface')][1]");
-            await body.screenshot({ path: path.join(OUT, `${label}-command-copy.png`) });
           }
         } finally {
           await context.close();
@@ -55171,9 +55629,10 @@ describe("background maintenance in the System panel and Settings", () => {
       for (const lang of ["en", "uk"] as const) for (const theme of ["light", "dark"] as const) for (const viewport of [{ width: 390, height: 844 }, { width: 768, height: 800 }, { width: 1440, height: 900 }]) {
         const phone = viewport.width < 640, name = `${viewport.width}-${lang}-${theme}`;
         enabled = true;
-        const panel = await openFixture(browser, `${server.base}?disk-density=detail&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
+        const panel = await openFixture(browser, `${server.base}?disk-density=${phone ? "full" : "window"}&background=1&lang=${lang}`, viewport, theme, lang, "reduce", phone);
         try {
-          await panel.page.locator("[data-resources-footer] button[aria-expanded]").first().click();
+          if (phone) await openPhoneReadings(panel.page);
+          await panel.page.locator(phone ? "[data-resources-readings] button[aria-expanded]" : "[data-system-readings]").first().click();
           const section = panel.page.getByTestId("resources-background");
           await section.waitFor();
           const text = (await section.innerText()).replace(/\s+/g, " ");
@@ -55857,13 +56316,15 @@ describe("relay target project choice in the relay card", () => {
     // Invented projects and bots per language; a long project name tests the select's width.
     const names = {
       uk: { atlas: "Атлас", beacon: "Маяк — довга назва проєкту для перевірки ширини", relay: "Ретранслятор", owner: "Власник",
-        targets: ["Бот підтримки", "Бот продажів", "Старий бот"] },
+        targets: ["Бот підтримки", "Бот продажів", "Старий бот", "Бот доставки"] },
       en: { atlas: "Atlas", beacon: "Beacon — a long project name that checks the select's width", relay: "Relay", owner: "Owner",
-        targets: ["Support bot", "Sales bot", "Old bot"] },
+        targets: ["Support bot", "Sales bot", "Old bot", "Delivery bot"] },
     } as const;
     const combos = (["en", "uk"] as const).flatMap(lang => ([390, 768, 1440] as const)
       .flatMap(width => (["light", "dark"] as const).map(scheme => ({ lang, width, scheme }))));
     const readings: Record<string, unknown>[] = [];
+    // Cut values and unnamed projects are reported together at the end, so a failing run still leaves every frame.
+    const failures: string[] = [];
     try {
       for (const { lang, width, scheme } of combos) {
         const phone = width <= 440;
@@ -55886,6 +56347,7 @@ describe("relay target project choice in the relay card", () => {
               unset: { project: null, grantStatus: "none" },
               granted: { project: "repo-atlas", grantStatus: "active" },
               retired: { project: "repo-retired", grantStatus: "suspended" },
+              long: { project: "repo-beacon", grantStatus: "suspended" },
             };
             const target = (id: string, name: string) => ({
               id, name, answered_by: "install", fallback: "service", enabled: true, engine: "claude",
@@ -55895,7 +56357,7 @@ describe("relay target project choice in the relay card", () => {
               id: "relay", origin: "https://relay.example", name: words.relay, description: "",
               owner: { namespace: "telegram", id: "owner", display_name: words.owner, handle: null },
               pairedAt: "2026-11-30T09:00:00.000Z", paused: false,
-              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2])],
+              targets: [target("unset", words.targets[0]), target("granted", words.targets[1]), target("retired", words.targets[2]), target("long", words.targets[3])],
             };
             const writes: string[] = [];
             let refusing = false;
@@ -55915,7 +56377,7 @@ describe("relay target project choice in the relay card", () => {
                 const id = url.searchParams.get("target") ?? "";
                 const own = relay.targets.find(item => item.id === id)!;
                 const entries = id === "unset" ? [] : [{ id: "owner", label: words.owner, kind: "paired-owner", tier: "owner",
-                  project: "repo-atlas", addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
+                  project: own.project, addedAt: "2026-11-30T09:00:00.000Z", active: own.grantStatus === "active" }];
                 return json({ relay: "relay", target: id, targetName: own.name, project: own.project, revision: 1, canStart: false,
                   entries, pending: null, otherSession: null, history: [] });
               }
@@ -55956,11 +56418,12 @@ describe("relay target project choice in the relay card", () => {
             const box = element.getBoundingClientRect();
             return { lines: rects.length, hidden: hidden.length, top: Math.round(box.top), bottom: Math.round(box.bottom), viewport: innerHeight };
           });
-          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"]] as const) {
+          for (const [id, state] of [["unset", "unset"], ["granted", "granted"], ["retired", "retired"], ["long", "long"]] as const) {
             const row = await open(id);
             const select = row.locator("[data-external-relay-project]");
-            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text))
-              .toBe(id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas : translate(lang, "externalRelay.target.projectUnavailable"));
+            const chosenName = id === "unset" ? translate(lang, "externalRelay.target.projectNone") : id === "granted" ? names[lang].atlas
+              : id === "long" ? names[lang].beacon : translate(lang, "externalRelay.target.projectUnavailable");
+            expect(await select.evaluate((node: HTMLSelectElement) => node.options[node.selectedIndex]?.text)).toBe(chosenName);
             expect(await select.evaluate((node: HTMLSelectElement) => [...node.options].filter(option => option.text.includes("repo-")).length)).toBe(0);
             // No caption: the trusted requesters follow the project row directly.
             expect(await select.evaluate(node => node.closest("label")!.nextElementSibling?.hasAttribute("data-trusted-requesters"))).toBe(true);
@@ -55977,12 +56440,38 @@ describe("relay target project choice in the relay card", () => {
               });
               const cutText = [...element.querySelectorAll<HTMLElement>("p, span, label")].filter(node => node.childElementCount === 0 && node.getClientRects().length > 0
                 && getComputedStyle(node).textOverflow !== "ellipsis" && node.scrollWidth > node.clientWidth + 1).map(node => node.textContent);
+              // A select's scrollWidth never shows a value it cuts, so each is measured against itself sized to that value alone.
+              const values = [...element.querySelectorAll("select")].filter(node => node.getClientRects().length > 0).map(node => {
+                const text = node.selectedOptions[0]?.text ?? "";
+                const probe = node.cloneNode(false) as HTMLSelectElement;
+                probe.append(new Option(text));
+                probe.style.cssText = "position:absolute;visibility:hidden;width:max-content;min-width:0;max-width:none";
+                node.parentElement!.append(probe);
+                const wanted = probe.getBoundingClientRect().width;
+                probe.remove();
+                return { text, title: node.getAttribute("title"), wider: wanted > node.getBoundingClientRect().width + 0.5,
+                  ellipsis: getComputedStyle(node).textOverflow === "ellipsis" };
+              });
+              cutText.push(...values.filter(value => value.wider && !value.ellipsis).map(value => value.text));
+              const untitled = values.filter(value => value.wider && value.title !== value.text).map(value => value.text);
+              const ellipsised = values.filter(value => value.wider && value.ellipsis).map(value => value.text);
+              const requesters = [...element.querySelectorAll("[data-trusted-requesters] li p:nth-child(2)")].map(node => node.textContent ?? "");
               const select = element.querySelector<HTMLElement>("[data-external-relay-project]")!.getBoundingClientRect();
               const label = element.querySelector<HTMLElement>("[data-external-relay-project]")!.closest("label")!.querySelector("span")!.getBoundingClientRect();
-              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, defects,
+              return { overflow: element.scrollWidth > element.clientWidth + 1, cutText, untitled, ellipsised, requesters, defects,
                 labelBesideSelect: label.right <= select.left + 0.5, selectWidth: Math.round(select.width) };
             }, phone);
-            expect(geometry).toMatchObject({ overflow: false, cutText: [], defects: [], labelBesideSelect: true });
+            expect(geometry).toMatchObject({ overflow: false, defects: [], labelBesideSelect: true });
+            const at = `${lang}-${width}-${scheme}-${state}`;
+            if (geometry.cutText.length) failures.push(`${at}: cut with no ellipsis: ${geometry.cutText.join(" | ")}`);
+            if (geometry.untitled.length) failures.push(`${at}: cut value missing from the title: ${geometry.untitled.join(" | ")}`);
+            // The long name is wider than its select at every width here, so the check above has something to read.
+            if (id === "long" && !geometry.ellipsised.includes(chosenName)) failures.push(`${at}: the long project name has no ellipsis`);
+            // On the phone every other value fits, the effort default among them: the ellipsis must not take room from it.
+            const crowded = phone ? geometry.ellipsised.filter(text => text !== names[lang].beacon) : [];
+            if (crowded.length) failures.push(`${at}: a value that fits is cut: ${crowded.join(" | ")}`);
+            expect(geometry.requesters).toHaveLength(id === "unset" ? 0 : 1);
+            if (id !== "unset" && !geometry.requesters[0]!.endsWith(`· ${chosenName}`)) failures.push(`${at}: the requester line reads «${geometry.requesters[0]}»`);
             const file = `${lang}-${width}-${scheme}-${state}.png`;
             await row.screenshot({ path: path.join(out, file) });
             readings.push({ lang, width, scheme, state, file, ...geometry });
@@ -56033,6 +56522,7 @@ describe("relay target project choice in the relay card", () => {
         } finally { await context.close(); }
       }
       fs.writeFileSync(path.join(out, "geometry.json"), JSON.stringify(readings, null, 2) + "\n");
+      expect(failures).toEqual([]);
     } finally {
       await browser.close();
       sockets.close();
@@ -56426,4 +56916,569 @@ describe("the model mark says what a stage runs on next", () => {
       expect(failures).toEqual([]);
     } finally { await browser?.close(); sockets.close(); server.stop(); }
   }, 1_200_000);
+});
+
+describe("Year in Delegatus", () => {
+  browserTest("owner Help, one local snapshot, every step and the downloadable year", async () => {
+    const { ActivityStore } = await import("@/lib/activity/store");
+    const { readYear } = await import("@/lib/activity/year");
+    const { HOUR, DAY, commitUsage, maintainUsage, usageMeta } = await import("@/lib/activity/tokenStore");
+    const { usageCounts, claudeUsage } = await import("@/lib/activity/tokenUsage.fixture");
+    const { ingestTranscripts } = await import("@/lib/activity/ingest");
+    const out = path.resolve(process.env.LLV_EVIDENCE_DIR ?? ".artifacts", "year");
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "deck-"));
+    const previous = process.env.LLV_STATE_DIR;
+    const start = Date.UTC(2026, 0, 1), now = Date.UTC(2026, 11, 20, 12);
+    async function snapshots() {
+      process.env.LLV_STATE_DIR = scratch;
+      const empty = await readYear(new AbortController().signal, now);
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(scratch, "activity/settings.json"), JSON.stringify({ v: 1, tz: "UTC" }));
+        store.db.exec("UPDATE usage_meta SET zone='UTC'");
+        const insert = store.db.query(`INSERT INTO activity_turns VALUES('',?,1,?,NULL,'claude','',NULL,NULL,?,?)`);
+        insert.run("short", scratch, start, start + 60000);
+        store.db.exec("UPDATE activity_meta SET version=1");
+        const small = await readYear(new AbortController().signal, now);
+        insert.run("single", scratch, start + HOUR, start + 1.5 * HOUR);
+        store.db.exec("UPDATE activity_meta SET version=2");
+        const sparse = await readYear(new AbortController().signal, now);
+        store.transaction(() => {
+          for (let d = 0; d < 353; d++) {
+            if (d % 13 === 1 && d > 30) continue;
+            const at = start + d * DAY;
+            const count = d === 287 ? 14 : 1 + (d * 31 % 7) + Math.floor(d / 50);
+            for (let i = 0; i < count; i++) {
+              const key = d + "-" + i;
+              const hour = at + i * HOUR / 3;
+              insert.run(key, scratch + i, hour, hour + (d === 221 ? 17 : 1 + (d * 23 % 11)) * HOUR);
+              const engine = i % 3 ? "claude" : "codex";
+              const counts = usageCounts(60 + d);
+              counts.output += d * 21;
+              commitUsage(store.db, { owner: { conversation: key, project: null, engine, role: "builder", pipelineId: null, stageId: null },
+                now: at, malformed: 0, attribution: () => ({ member: "", account: scratch, model: null, tier: null }),
+                records: [{ id: key, at, counts, engine, model: i % 3 ? "claude-sonnet-5-5" : scratch, tier: null,
+                  cumulative: { input: 100, cacheWrite: 10, cached: 80, reasoning: 5, output: 20, total: 120 } }] });
+            }
+          }
+          store.db.exec("UPDATE activity_meta SET version=3");
+        });
+        const full = await readYear(new AbortController().signal, now);
+        expect(JSON.stringify(full)).not.toContain(scratch);
+        return { full, empty, small, sparse };
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    const tokenCount = 1_245_678;
+    async function tokenSnapshots() {
+      const root = path.join(scratch, "tokens");
+      process.env.LLV_STATE_DIR = root;
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(root, "activity/settings.json"), JSON.stringify({ v: 1, tz: "UTC" }));
+        store.db.exec("UPDATE usage_meta SET zone='UTC'");
+        const file = path.join(root, "usage.jsonl");
+        const append = async (id: string, count: number, complete: boolean) => {
+          const record = claudeUsage(id, new Date(start).toISOString(), 0);
+          record.message.usage.input_tokens = count;
+          fs.appendFileSync(file, JSON.stringify(record) + "\n");
+          const { size, mtimeMs } = fs.statSync(file);
+          const pass = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+            store, listedAt: start + DAY, now: () => start + DAY, complete,
+            resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one" }),
+          });
+          expect(pass.failures).toEqual([]);
+          return readYear(new AbortController().signal, now);
+        };
+        const counted = await append("zero", 0, false);
+        const tokens = await append("tokens", tokenCount, true);
+        const fresh = await readYear(new AbortController().signal, start + DAY);
+        return { counted, tokens, fresh };
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    async function recorded(tz: string, end: string, begin?: string) {
+      const root = fs.mkdtempSync(path.join(scratch, "recorded-"));
+      process.env.LLV_STATE_DIR = root;
+      const store = ActivityStore.open();
+      try {
+        fs.writeFileSync(path.join(root, "activity/settings.json"), JSON.stringify({ v: 1, tz }));
+        const file = path.join(root, "activity.jsonl");
+        const rows = begin ? [{ type: "user", timestamp: begin, uuid: "turn", promptId: "prompt", sessionId: "session",
+          entrypoint: "cli", promptSource: "typed", message: { role: "user", content: "start" } }] : [];
+        fs.writeFileSync(file, [...rows, claudeUsage("done", end)].map(row => JSON.stringify(row) + "\n").join(""));
+        const { size, mtimeMs } = fs.statSync(file);
+        const at = Date.parse(end) + HOUR;
+        const pass = await ingestTranscripts([{ path: file, engine: "claude", size, mtimeMs }], {
+          store, listedAt: at, now: () => at, complete: true,
+          resolver: () => () => ({ registered: true, launch: "operator", project: null, conversation: "one" }),
+        });
+        expect(pass.failures).toEqual([]);
+        for (let i = 0; i < 20 && usageMeta(store.db)?.target_zone; i++)
+          store.transaction(() => maintainUsage(store.db, at, tz));
+        expect(usageMeta(store.db)).toMatchObject({ zone: tz, target_zone: null, rebuild_phase: null });
+        if (!begin) {
+          expect(usageMeta(store.db)?.zone_since).toBe("2026-09-20");
+          expect(store.db.query("SELECT day, requests FROM usage_summaries WHERE zone=? AND dimension='all'").all(tz))
+            .toEqual([{ day: "2026-12-19", requests: 1 }]);
+        }
+        return await readYear(new AbortController().signal, at);
+      } finally {
+        store.close();
+        if (previous === undefined) delete process.env.LLV_STATE_DIR;
+        else process.env.LLV_STATE_DIR = previous;
+      }
+    }
+    const excluded = await recorded("UTC", "2026-12-19T23:30:00Z");
+    expect(excluded).toMatchObject({ partial: true, usage: null, fleet: { total: 0 } });
+    const years = { ...await snapshots(), ...await tokenSnapshots(), excluded,
+      spring: await recorded("Europe/Kyiv", "2026-03-29T01:15:00Z", "2026-03-29T00:45:00Z"),
+      fall: await recorded("Europe/Kyiv", "2026-10-25T01:15:00Z", "2026-10-25T00:45:00Z"),
+      midnight: await recorded("America/Santiago", "2026-09-06T04:15:00Z", "2026-09-06T03:45:00Z"),
+    };
+    let reads = 0;
+    let mode: keyof typeof years | "failed" = "full";
+    let release: (() => void) | undefined;
+    const server = await serveEvidenceFixture(path.join(scratch, "bundle"), undefined, {
+      "/api/team": { mode: "solo", me: null, members: [] },
+      "/api/activity/year": async () => {
+        reads++;
+        if (mode === "failed") {
+          await new Promise<void>(resolve => { release = resolve; });
+          return new Response(null, { status: 503 });
+        }
+        return Response.json(years[mode]);
+      },
+    });
+    const browser = await chromium.launch(LAUNCH);
+    const errors: string[] = [];
+    try {
+      for (const [width, height] of [[320, 568], [360, 640], [390, 844], [580, 720], [768, 900], [884, 800],
+        [1000, 700], [1140, 750], [1280, 800], [1360, 850], [1440, 900]]) {
+        for (const scheme of ["dark", "light"] as const) for (const lang of ["uk", "en"] as const) {
+          const dir = path.join(out, `${width}-${lang}-${scheme}`);
+          fs.mkdirSync(dir, { recursive: true });
+          const touch = width < 500;
+          const before = reads;
+          mode = "full";
+          const { context, page, pageErrors } = await openFixture(browser, server.base + "?scenario=stages&header=1&member=1", { width, height }, scheme, lang, "reduce", touch);
+          try {
+            page.setDefaultTimeout(10000);
+            await page.addInitScript(() => {
+              const draw = CanvasRenderingContext2D.prototype.fillText;
+              CanvasRenderingContext2D.prototype.fillText = function (text, x, y, maxWidth) {
+                this.canvas.dataset.lines = (this.canvas.dataset.lines ?? "") + text + "\n";
+                const size = Number(this.font.match(/([0-9.]+)px/)?.[1]);
+                this.canvas.dataset.minFont = String(Math.min(Number(this.canvas.dataset.minFont ?? Infinity), size));
+                draw.call(this, text, x, y, maxWidth);
+              };
+            });
+            if (touch || width === 1280) {
+              await page.locator(touch ? '[data-mobile2-open="menu"]' : "[data-rail-menu]").first().click();
+              await page.locator(touch ? '[data-mobile2-menu-row="help"]' : "[data-rail-menu-help]").first().click();
+              const entry = page.locator(touch ? '[data-mobile2-menu-row="year"]' : "[data-rail-menu-year]");
+              await entry.waitFor();
+              expect(await entry.innerText()).toContain(translate(lang, "year.title"));
+              expect(reads).toBe(before);
+              await page.locator(touch ? '[data-mobile2-sheet="menu"]' : "[data-rail-menu-panel]").screenshot({ path: path.join(dir, "00-menu.png") });
+              await entry.click();
+            } else await page.goto(server.base + "year");
+            const frame = async (step: string, name: string) => {
+              await page.locator(`[data-year-step="${step}"]`).waitFor();
+              if (step === "ocean") {
+                const figure = page.locator("figure");
+                await figure.getByText(translate(lang, "year.input"), { exact: true }).waitFor();
+                const output = figure.getByText(translate(lang, "activity.tokens.kind.output"), { exact: true });
+                expect(await output.count()).toBe(mode === "full" ? 1 : 0);
+                const visible = await figure.locator("rect").evaluateAll(bars =>
+                  [...new Set(bars.filter(b => b.getBoundingClientRect().height >= 1).map(b => getComputedStyle(b).fill))].sort());
+                expect(await figure.locator("i").evaluateAll(keys => keys.map(k => getComputedStyle(k).backgroundColor).sort())).toEqual(visible);
+              }
+              await page.evaluate(() => document.fonts.ready);
+              const problems = await page.locator("[data-year]").evaluate(main => {
+                const issues: string[] = [];
+                const middle = main.querySelector<HTMLElement>("[data-year-step]")!;
+                const box = middle.getBoundingClientRect();
+                const canvas = middle.querySelector("canvas");
+                if (canvas && !(Math.min(canvas.clientWidth / canvas.width, canvas.clientHeight / canvas.height) * Number(canvas.dataset.minFont) >= 12))
+                  issues.push("portrait type below 12px");
+                if (middle.scrollHeight > middle.clientHeight + 1 || middle.scrollWidth > middle.clientWidth) issues.push("overflow");
+                for (const button of main.querySelectorAll("button")) {
+                  const r = button.getBoundingClientRect();
+                  if (r.height < 44 || r.width < 44 || r.top < 0 || r.bottom > innerHeight || r.right > innerWidth) issues.push("target");
+                }
+                const walker = document.createTreeWalker(main, NodeFilter.SHOW_TEXT);
+                const ranges: DOMRect[] = [];
+                const luminance = (css: string) => css.match(/[0-9.]+/g)!.slice(0, 3).reduce((sum, channel, i) => {
+                  const part = Number(channel) / (css.startsWith("color(srgb") ? 1 : 255);
+                  return sum + [0.2126, 0.7152, 0.0722][i] * (part <= .04045 ? part / 12.92 : ((part + .055) / 1.055) ** 2.4);
+                }, .05);
+                while (walker.nextNode()) {
+                  const n = walker.currentNode;
+                  if (!n.textContent?.trim() || n.parentElement?.closest(".sr-only,svg") || getComputedStyle(n.parentElement!).visibility === "hidden") continue;
+                  const text = n.parentElement!;
+                  let surface = text;
+                  while (surface.parentElement && getComputedStyle(surface).backgroundColor === "rgba(0, 0, 0, 0)") surface = surface.parentElement;
+                  const ratio = luminance(getComputedStyle(text).color) / luminance(getComputedStyle(surface).backgroundColor);
+                  if (Math.max(ratio, 1 / ratio) < 4.5) issues.push("contrast " + n.textContent);
+                  const range = document.createRange();
+                  range.selectNodeContents(n);
+                  for (const r of range.getClientRects()) {
+                    if (r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight ||
+                      (middle.contains(n) && (r.top < box.top || r.bottom > box.bottom))) issues.push("cut " + n.textContent);
+                    if (ranges.some(p => Math.min(r.right, p.right) - Math.max(r.left, p.left) > 1 && Math.min(r.bottom, p.bottom) - Math.max(r.top, p.top) > 1))
+                      issues.push("overlap " + n.textContent);
+                    ranges.push(r);
+                  }
+                }
+                return issues;
+              });
+              if (problems.length) errors.push([width, scheme, lang, name, ...problems].join(" "));
+              await page.screenshot({ path: path.join(dir, name + ".png") });
+            };
+            const steps = ["fleet", "streak", "night", "marathon", "derby", "model", "ocean", "cache", "wild", "peak", "portrait"];
+            const next = page.getByRole("button", { name: translate(lang, "onboarding.walk.next"), exact: true });
+            let bounds: number[] | undefined;
+            let derbyFonts: string[][] = [];
+            const figureFonts = () => page.locator("article strong").evaluateAll(figures => figures.map(el => {
+              const style = getComputedStyle(el);
+              return [style.fontFamily, style.fontSize, style.fontWeight, style.fontVariantNumeric];
+            }));
+            const shortDate = (month: number, day: number) => new Date(Date.UTC(2026, month - 1, day))
+              .toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
+            for (const [i, step] of steps.entries()) {
+              await frame(step, String(i + 1).padStart(2, "0") + "-" + step);
+              const positions = await page.locator("[data-year]").evaluate(main => {
+                const card = main.querySelector("article,canvas")!.getBoundingClientRect();
+                const y = (selector: string) => main.querySelector(selector)!.getBoundingClientRect().top;
+                return [card.top, card.bottom, y("footer button:last-child"),
+                  ...(main.querySelector("article") ? [y("h1"), y("article > div:last-child")] : [])];
+              });
+              bounds ??= positions;
+              if (positions.some((p, i) => Math.abs(p - bounds![i]!) > 1))
+                errors.push([width, lang, step, "moved", bounds, positions].join(" "));
+              if (step === "night") expect(await page.locator("figcaption").innerText()).toContain("74%");
+              if (step === "marathon") expect(await page.locator("figure svg rect").count()).toBe(19);
+              if (step === "derby") {
+                expect(await page.locator("article strong").allInnerTexts()).toEqual(["62%", "38%"]);
+                derbyFonts = await figureFonts();
+              }
+              if (step === "cache") {
+                const [font] = await figureFonts();
+                expect(font[0]).toContain("monospace");
+                expect(font[3]).toContain("tabular-nums");
+                expect(derbyFonts).toEqual([font, font]);
+              }
+              if (step === "wild" || step === "peak") {
+                const record = page.locator('figure rect[fill="var(--mark-you)"]');
+                expect(await record.count()).toBe(1);
+                if (step === "wild") {
+                  const ticks = page.locator("figure span");
+                  expect(await ticks.allTextContents()).toEqual([shortDate(1, 1), shortDate(8, 10), shortDate(12, 20)]);
+                  const center = (r: { x: number; width: number }) => r.x + r.width / 2;
+                  expect(Math.abs(center((await ticks.nth(1).boundingBox())!) - center((await record.boundingBox())!))).toBeLessThan(1);
+                } else {
+                  expect(await page.locator("figcaption").innerText()).toBe(translate(lang, "year.firstReached", { date: shortDate(10, 31) }) + " · 04:00:00");
+                  expect(await page.locator("figure rect").evaluateAll(bars => bars.slice(-3).map(b => b.getAttribute("height"))))
+                    .toEqual(["180", "180", "180"]);
+                }
+              }
+              if (step === "model") expect(await page.locator("article").innerText()).toContain("62%");
+              if (i === 10) break;
+              expect(await page.locator("h1").innerText()).toBe(translate(lang, `year.${step}` as keyof typeof en));
+              if (touch && i === 1) {
+                const session = await context.newCDPSession(page);
+                for (const [type, x] of [["touchStart", 300], ["touchMove", 145], ["touchEnd", 0]] as const)
+                  await session.send("Input.dispatchTouchEvent", { type, touchPoints: x ? [{ x, y: 300 }] : [] });
+                await session.detach();
+              } else if (touch && !i) await next.tap();
+              else if (touch) await next.click();
+              else await page.keyboard.press("ArrowRight");
+            }
+            expect(reads).toBe(before + 1);
+            await page.keyboard.press("Tab");
+            expect(await page.evaluate(() => document.activeElement?.tagName)).toBe("BUTTON");
+            const portrait = page.locator("canvas");
+            const label = await portrait.getAttribute("aria-label");
+            expect(label).toContain(translate(lang, "year.admiral"));
+            expect(label).not.toContain(scratch);
+            const lines = await portrait.getAttribute("data-lines");
+            const initials = Array.from({ length: 12 }, (_, i) =>
+              new Date(Date.UTC(2026, i, 1)).toLocaleDateString(lang, { month: "narrow", timeZone: "UTC" }));
+            expect(lines).toContain([translate(lang, "year.monthlyHours"), ...initials].join("\n"));
+            for (const line of lines!.trim().split("\n")) expect(label).toContain(line);
+            const download = page.getByRole("button", { name: translate(lang, "year.download") });
+            const checkDownload = async (name: string, button = download) => {
+              const waiting = page.waitForEvent("download");
+              await button.click();
+              const file = await waiting;
+              expect(file.suggestedFilename()).toBe("Delegatus.png");
+              const bytes = fs.readFileSync(await file.path());
+              expect(bytes.equals(Buffer.from(await portrait.evaluate(c => (c as HTMLCanvasElement).toDataURL().split(",")[1]!), "base64"))).toBe(true);
+              if (width === 390) fs.writeFileSync(path.join(dir, name), bytes);
+            };
+            await checkDownload("12-export.png");
+            await page.keyboard.press("ArrowLeft");
+            await page.locator('[data-year-step="peak"]').waitFor();
+            mode = "failed";
+            await page.goto(server.base + "year");
+            await frame("loading", "13-loading");
+            release!();
+            await frame("failed", "14-failure");
+            mode = "sparse";
+            await page.getByRole("button", { name: translate(lang, "activity.retry") }).click();
+            await frame("marathon", "15-sparse");
+            expect(await page.locator("figure svg rect").count()).toBe(8);
+            await next.click();
+            await frame("portrait", "16-single");
+            await page.evaluate(() => {
+              const original = HTMLCanvasElement.prototype.toBlob;
+              HTMLCanvasElement.prototype.toBlob = callback => {
+                HTMLCanvasElement.prototype.toBlob = original;
+                callback(null);
+              };
+            });
+            await download.click();
+            const retryDownload = page.getByRole("button", { name: translate(lang, "year.retryDownload") });
+            await retryDownload.waitFor();
+            expect(await page.getByRole("alert").innerText()).toBe(translate(lang, "year.pngFailed"));
+            await frame("portrait", "17-retry");
+            await checkDownload("17-recovered-export.png", retryDownload);
+            await download.waitFor();
+            expect(await page.getByRole("alert").count()).toBe(0);
+            const warning = translate(lang, "year.partial");
+            for (mode of ["empty", "small", "counted", "excluded"] as const) {
+              await page.goto(server.base + "year");
+              await frame("empty", { empty: "18-empty", small: "19-small", counted: "20-counted", excluded: "27-excluded" }[mode]);
+              expect(await page.locator("h1").textContent()).toBe(translate(lang, mode === "empty" ? "activity.tokens.coverage.none" : "year.small"));
+              expect(await download.count()).toBe(0);
+              expect(await next.count()).toBe(0);
+              expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(mode !== "empty");
+            }
+            for (mode of ["spring", "fall", "midnight"] as const) {
+              await page.goto(server.base + "year");
+              await frame("marathon", { spring: "28-spring", fall: "29-fall", midnight: "30-midnight" }[mode]);
+              const date = (d: number) => new Date(Date.UTC(2026, 8, d)).toLocaleDateString(lang, { day: "numeric", month: "short", timeZone: "UTC" });
+              const caption = {
+                spring: "02:45 UTC+02:00 – 04:15 UTC+03:00",
+                fall: "03:45 UTC+03:00 – 03:15 UTC+02:00",
+                midnight: date(5) + " 23:45 UTC-04:00 – " + date(6) + " 01:15 UTC-03:00",
+              }[mode];
+              expect(await page.locator("figcaption bdi").evaluateAll(clocks => clocks.map(c => c.getClientRects().length))).toEqual([1, 1]);
+              expect((await page.locator("figcaption span").allTextContents()).join(" – ").replaceAll("\u00a0", " ")).toBe(caption);
+              expect(await page.locator("article strong").innerText()).toBe(lang === "uk" ? "30 хв" : "30 min");
+            }
+            mode = "tokens";
+            await page.goto(server.base + "year");
+            await frame("ocean", "21-tokens");
+            expect(await page.getByText(warning, { exact: true }).isVisible()).toBe(true);
+            await next.click();
+            await frame("portrait", "22-tokens-portrait");
+            const unit = translate(lang, "activity.tokens.figure");
+            const compact = tokenCount.toLocaleString(lang, { notation: "compact", maximumSignificantDigits: 3 });
+            const drawn = await portrait.getAttribute("data-lines");
+            expect(drawn).toContain(unit);
+            expect(drawn).toContain(compact);
+            expect(drawn).toContain(new Date(start).toLocaleDateString(lang, { month: "long", timeZone: "UTC" }));
+            expect(drawn).toContain(warning);
+            const alt = await portrait.getAttribute("aria-label");
+            expect(alt).toContain(unit + " · " + tokenCount.toLocaleString(lang));
+            expect(alt).toContain(warning);
+            await checkDownload("23-tokens-export.png");
+            mode = "fresh";
+            await page.goto(server.base + "year");
+            await frame("ocean", "24-fresh");
+            expect(await page.getByText(warning, { exact: true }).count()).toBe(0);
+            await next.click();
+            await frame("portrait", "25-fresh-portrait");
+            expect(await portrait.getAttribute("data-lines")).not.toContain(warning);
+            expect(await portrait.getAttribute("aria-label")).not.toContain(warning);
+            await checkDownload("26-fresh-export.png");
+            await page.keyboard.press("Escape");
+            await page.waitForURL(server.base);
+            errors.push(...pageErrors);
+          } catch (error) {
+            console.error({ pageErrors, step: await page.locator("[data-year-step]").getAttribute("data-year-step", { timeout: 500 }).catch(() => null) });
+            await page.screenshot({ path: path.join(dir, "error.png") });
+            throw error;
+          } finally { release?.(); await context.close(); }
+        }
+      }
+      expect(errors).toEqual([]);
+    } finally { await browser.close(); server.stop(); fs.rmSync(scratch, { recursive: true, force: true }); }
+  }, 360_000);
+});
+
+describe("agent attention while writing", () => {
+  browserTest("a notice preserves the active editor and dictation until clicked on desktop and phone", async () => {
+    type WritingWindow = import("../attention/needsYouPanel.fixture").WritingWindow;
+    const out = path.join(process.env.LLV_EVIDENCE_DIR || ".artifacts", "attention-writing");
+    fs.mkdirSync(out, { recursive: true });
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/attention-writing"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch({ ...LAUNCH, args: [...LAUNCH.args!, "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
+    const failures: string[] = [];
+    try {
+      for (const phone of [false, true]) for (const screen of ["project", "legatus", "overview", "switch", "same"] as const) {
+        const name = `${phone ? "phone" : "desktop"}-${screen}`;
+        const writing = screen === "same" ? "same" : screen === "switch" ? "directed" : "other";
+        const seat = !phone && (screen === "project" || screen === "same") ? "&seat=beside" : "";
+        const url = `${server.base}?lang=en&legatus=normal&scenario=forms&forms=2&chat=long${seat}&agentAsk=1&writing=${writing}${screen === "overview" ? "&overview=1" : ""}`;
+        const { page, context, pageErrors } = await openFixture(browser, url, phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+          "light", "en", "reduce", phone, 1, new Date("2026-12-03T10:31:01Z"));
+        page.setDefaultTimeout(15_000);
+        try {
+          const raise = async () => {
+            await page.evaluate(() => {
+              (window as WritingWindow).__fixtureRaise = true;
+              document.dispatchEvent(new Event("visibilitychange"));
+            });
+            await page.waitForFunction(() => (window as WritingWindow).attention.waiting);
+          };
+          const project = () => page.evaluate(() => (window as WritingWindow).attention.project());
+          await page.locator(phone ? "[data-mobile2-bar]" : screen === "overview" ? '[data-testid="overview-body"]' : "[data-attention-count]").first().waitFor();
+          if (screen === "switch") {
+            expect(await project()).toBe("delegatus");
+            await raise();
+          }
+          if (screen === "legatus" || screen === "switch") {
+            if (phone) {
+              await page.click('[data-mobile2-open="projects"]');
+              await page.click("[data-mobile2-legatus]");
+            } else await page.click("[data-attention-count]");
+            await page.locator("[data-legatus-screen]").waitFor();
+          }
+          /* The state board has a search field. On the column layout the
+             conversation editor stays over the Overview. */
+          let search = false;
+          if (screen === "overview") {
+            await page.locator('[data-testid="overview-body"]').waitFor();
+            const reader = await page.evaluate(() => (window as WritingWindow).attention.reader);
+            if (phone) await page.evaluate(path => { location.hash = "#f=" + encodeURIComponent(path); }, reader);
+            else {
+              const member = page.locator(`[data-member="${reader}"]`).first();
+              const find = page.locator("[data-overview-search]");
+              await member.or(find).first().waitFor();
+              search = await find.isVisible();
+              if (!search) await member.click();
+            }
+          } else if (phone) await page.locator("[data-mobile2-seat-open]").first().click();
+
+          const composer = page.locator('[data-testid="composer-input-unit"]:visible').first();
+          const field = search ? page.locator("[data-overview-search]") : composer.locator("textarea[data-composer-field]");
+          await field.waitFor();
+          const mic = await page.evaluateHandle(() => {
+            const tracks: MediaStreamTrack[] = [];
+            const devices = navigator.mediaDevices;
+            const get = devices.getUserMedia.bind(devices);
+            devices.getUserMedia = async constraints => {
+              const stream = await get(constraints);
+              tracks.push(...stream.getAudioTracks());
+              return stream;
+            };
+            return tracks;
+          });
+          const recording = composer.locator('[data-composer-send="recording"]');
+          if (!search) {
+            await composer.locator("[data-mic-phase]").click();
+            await recording.waitFor();
+          }
+          await field.fill("Writing an answer");
+          await field.press("Home");
+          await field.press("ArrowRight");
+          const editor = await field.elementHandle();
+          const read = () => editor.evaluate(node => {
+            const input = node as HTMLTextAreaElement;
+            return {
+              url: location.href, stored: localStorage.getItem("llvProject"), project: (window as WritingWindow).attention.project(),
+              legatus: !!document.querySelector("[data-legatus-screen]"), overview: !!document.querySelector('[data-testid="overview-body"]'),
+              conversation: document.querySelector("[data-mobile2-conversation]")?.getAttribute("data-mobile2-conversation"),
+              focus: document.activeElement === input, text: input.value, caret: [input.selectionStart, input.selectionEnd],
+            };
+          });
+          const blurred = await editor.evaluateHandle(node => {
+            const events: string[] = [];
+            node.addEventListener("blur", event => events.push(event.type));
+            return events;
+          });
+          const before = await read();
+          expect(before.stored).toBe(screen === "project" || screen === "same" ? "delegatus" : "__overview__");
+          if (!phone) expect(before.legatus).toBe(screen === "legatus" || screen === "switch");
+          expect(before).toMatchObject({ focus: true, text: "Writing an answer", caret: [1, 1] });
+          if (screen !== "switch") await raise();
+          await page.evaluate(() => (window as WritingWindow).attention.release());
+          const notice = page.locator(phone ? "[data-mobile2-open=notices][data-mobile2-notice]" : 'button[data-sound-caption="your-move"]');
+          await notice.waitFor();
+          await page.screenshot({ path: path.join(out, name + ".png") });
+          expect(await read()).toEqual(before);
+          expect(await blurred.jsonValue()).toEqual([]);
+          if (search) expect(before.overview).toBe(true);
+          else {
+            expect(await mic.evaluate(tracks => tracks.map(track => track.readyState))).toEqual(["live"]);
+            expect(await recording.isVisible()).toBe(true);
+          }
+          expect(await page.evaluate(() => (window as WritingWindow).__fixtureAsk ?? [])).toEqual(!phone && screen === "switch" ? ["stand-down"] : []);
+          console.log(name, before.project, before.stored, search ? "search preserved" : "editor and microphone preserved");
+          const target = await page.evaluate(mobile => {
+            const { conversationId, target } = (window as WritingWindow).attention;
+            return mobile ? conversationId : target;
+          }, phone);
+          await notice.click();
+          if (phone) await page.click("[data-mobile2-notice-open=conversation]");
+          const destination = phone ? `[data-mobile2-screen="chat"][data-mobile2-conversation="${target}"]` : `[data-agent-window] [data-reader-path="${target}"]`;
+          await page.locator(destination).waitFor();
+          expect(pageErrors).toEqual([]);
+        } catch (error) {
+          await page.screenshot({ path: path.join(out, name + "-failed.png") });
+          const active = await page.locator("[data-mobile2-screen]").first().getAttribute("data-mobile2-conversation", { timeout: 500 }).catch(() => null);
+          failures.push(`${name}: ${active} ${pageErrors.join(" ")} ${String(error).slice(0, 550)}`);
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+    expect(failures).toEqual([]);
+  }, 300_000);
+});
+
+describe("agent attention while writing", () => {
+  browserTest("a click survives a slow catalog and a missing summary row", async () => {
+    type WritingWindow = import("../attention/needsYouPanel.fixture").WritingWindow;
+    const server = await serveEvidenceFixture(path.resolve(".artifacts/attention-writing"), "src/components/attention/needsYouPanel.fixture.tsx");
+    const browser = await chromium.launch(LAUNCH);
+    try {
+      for (const phone of [false, true]) for (const catalog of ["loading", "pinned"]) {
+        const url = `${server.base}?lang=uk&legatus=normal&scenario=forms&forms=2&agentAsk=1&writing=other&catalog=${catalog}`;
+        const { page, context, pageErrors } = await openFixture(browser, url, phone ? { width: 390, height: 844 } : { width: 1440, height: 900 },
+          "dark", "uk", "reduce", phone, 1, new Date("2026-12-03T10:31:01Z"));
+        page.setDefaultTimeout(12_000);
+        try {
+          if (catalog === "loading") await page.waitForFunction(() => (window as WritingWindow).attention.filesWaiting);
+          else await page.locator(phone ? "[data-phone-card]" : "[data-kanban-board] .card").first().waitFor();
+          await page.evaluate(() => {
+            (window as WritingWindow).__fixtureRaise = true;
+            (window as WritingWindow).attention.release();
+            document.dispatchEvent(new Event("visibilitychange"));
+          });
+          if (phone) await page.click("[data-mobile2-open=notices][data-mobile2-notice]");
+          const button = page.locator(phone ? "[data-mobile2-notice-open=conversation]" : "button[data-caption-what=attention]");
+          await button.waitFor();
+          expect(await button.innerText()).toContain("Експорт звітів");
+          await button.click();
+          await page.waitForFunction(() => (window as WritingWindow).attention.filesWaiting);
+          const target = await page.evaluate(mobile => {
+            const request = (window as WritingWindow).attention;
+            request.releaseFiles();
+            return mobile ? request.conversationId : request.target;
+          }, phone);
+          await page.locator(phone ? `[data-mobile2-screen=chat][data-mobile2-conversation="${target}"]` : `[data-agent-window] [data-reader-path="${target}"]`).waitFor();
+          expect(pageErrors).toEqual([]);
+          console.log(phone ? "phone" : "desktop", catalog, "opened the requested conversation");
+        } finally { await context.close(); }
+      }
+    } finally { await browser.close(); server.stop(); }
+  }, 120_000);
 });

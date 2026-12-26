@@ -160,6 +160,7 @@ function SoundCaptionStack({ right, hidden, suppressPath, titleOf, onOpen }: Omi
   const { t } = useLocale();
   const items = useSyncExternalStore(subscribeSoundCaptions, soundCaptionsSnapshot, () => EMPTY);
   const shown = hidden ? EMPTY : items.filter((item) => {
+    if (item.captions[0]?.what === "attention") return true;
     const path = captionTargetConversation(item.captions[0]?.target ?? null)?.path;
     return !(suppressPath && path === suppressPath);
   });

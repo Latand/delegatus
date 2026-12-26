@@ -11,6 +11,7 @@ import { pathAllowed } from "@/lib/scanner/roots";
 import { transcriptLiveOwnership, type TranscriptLiveOwnership } from "@/lib/scanner/transcripts";
 import { recoverDeadStructuredConversation, StructuredResumeUnpublishedError } from "@/lib/runtime/structuredRecovery";
 import { structuredDeliveryHostForConversation } from "@/lib/runtime/structuredDeliveryController";
+import { admitAgentInput } from "@/lib/runtime/telegramAuthority";
 import { StageAttemptSettledError } from "@/lib/runtime/stageGitEnvironment";
 import type { MessageOrigin } from "@/lib/runtime/messageOrigin";
 import type { ActuationLease } from "@/lib/deliveryActuation";
@@ -329,6 +330,9 @@ export async function deliverConversationMessage(message: ConversationMessage, o
   };
   const rejected = supersededRejection(registry, conversation);
   if (rejected) return rejected;
+  // Recovery below may raise the host before the message is enqueued.
+  try { message = { ...message, origin: admitAgentInput(id => registry.conversation(id as `conversation_${string}`), message.origin, conversation?.id) }; }
+  catch { return { ...failure("conversation authority could not be recorded", 503), admission: "refused" }; }
   if (conversation) {
     try {
       admissionGuard();

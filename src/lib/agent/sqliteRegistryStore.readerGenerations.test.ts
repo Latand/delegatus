@@ -18,10 +18,13 @@ afterEach(() => {
   for (const directory of directories.splice(0)) fs.rmSync(directory, { recursive: true, force: true });
 });
 
-function fixture() {
+function fixture(extraOpen = 0) {
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), "registry-generations-"));
   directories.push(directory);
-  const dataset = buildRegistryPerformanceDataset(directory, scaledRegistryPerformanceShape(0.05));
+  const shape = scaledRegistryPerformanceShape(0.05);
+  shape.pendingDeliveries += extraOpen;
+  shape.heldDeliveries += extraOpen;
+  const dataset = buildRegistryPerformanceDataset(directory, shape);
   let completeLoads = 0;
   const counts = { reads: 0, parses: 0 };
   const open = (counted: boolean) => {
@@ -223,10 +226,40 @@ test("preparing a snapshot after a peer write seeks the journal bounds without s
   } finally { db.close(); }
 });
 
+test("a short journal yields between pages and a cancelled waiter leaves its peer a complete view", async () => {
+  const { reader, writer, receipt, completeLoads } = fixture();
+  const initial = await reader.prepareReadOnlySnapshot();
+  const loaded = completeLoads();
+  const template = initial.file.receipts[receipt]!;
+  const keys = Array.from({ length: 192 }, (_, index) => `short-replay-${index}`);
+  writer.mutate(file => {
+    for (const launchId of keys) file.receipts[launchId] = { ...template, launchId };
+  }, false);
+
+  const controller = new AbortController();
+  const cancelled = reader.prepareReadOnlySnapshot(controller.signal, { recoveryIndexes: false });
+  let pages = 0;
+  let between = false;
+  const peer = reader.prepareReadOnlySnapshot(undefined, { recoveryIndexes: false, onSlice: () => {
+    if (++pages === 1) {
+      controller.abort(new Error("reader withdrew"));
+      setImmediate(() => { between = true; });
+    }
+  } });
+  await expect(cancelled).rejects.toThrow("reader withdrew");
+  const current = await peer;
+  expect(pages).toBeGreaterThan(1);
+  expect(between).toBe(true);
+  expect(completeLoads()).toBe(loaded);
+  expect(current.revision).toBe(writer.revision());
+  expect(Object.keys(current.file.receipts)).toEqual([...Object.keys(initial.file.receipts), ...keys]);
+  expect(initial.file.receipts[keys[0]!]).toBeUndefined();
+  expect(current.file.receipts[keys.at(-1)!]).toEqual(writer.snapshot().file.receipts[keys.at(-1)!]);
+});
+
 /* Agents rewrite the same few rows (agent state, metrics, the revision) about
    ten times a second, so the half minute between two preparations journals
-   some 300 entries on a few dozen rows. The replay folds them; only many
-   distinct rows take the cooperative path. */
+   some 300 entries on a few dozen rows. The replay folds them into one change per row. */
 test("a preparation after many commits to a few rows replays them without a whole load", async () => {
   const { reader, writer, judge, receipt, completeLoads } = fixture();
   await reader.prepareReadOnlySnapshot();
@@ -342,7 +375,9 @@ test("closing the store during a sliced replay refuses the preparation and leave
    preparation, and that preparation parses only what changed: the writer
    and every reader share one parse per stored row. */
 test("a trimmed journal takes the whole preparation, which reuses the shared parse of every unchanged row", async () => {
-  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture();
+  // Settled grant checks now parse only authority fields. Keep the
+  // original minimum workload of 500 full payload parses.
+  const { reader, writer, receipt, counts, completeLoads, dataset } = fixture(100);
   const first = await reader.prepareReadOnlySnapshot();
   const hotRows = counts.reads;
   const firstParses = counts.parses;
@@ -397,10 +432,10 @@ test("a conversation change is replayed, re-deriving the receipts it materialize
   const writer = open(false);
   const wholeLoad = async (key: string) => {
     const judge = open(false);
-    const file = (await judge.prepareReadOnlySnapshot()).file;
+    const receipt = (await judge.prepareReadOnlySnapshot()).file.receipts[key];
     judge.close();
     stores.splice(stores.indexOf(judge), 1);
-    return file.receipts[key];
+    return receipt;
   };
   const first = (await reader.prepareReadOnlySnapshot()).file;
   /* Hot rows only: writing an archived row moves its archive version, which
@@ -491,3 +526,171 @@ test("a store that retains no row parses keeps none across preparations and repl
   expect(synchronous.file.receipts[receipt]).toEqual(wholeFile.receipts[receipt]!);
   expect(replayed.file.receipts["lean-399"]?.launchId).toBe("lean-399");
 }, 60_000);
+
+/* A reader that falls behind the trimmed change journal reloads every hot row.
+   Its parse cache is shared with the writer and every prepared reader, and it
+   must leave that reload holding the rows that exist, not every row it ever
+   parsed: another store replacing 64 journal rows a pass grew it to 64, 128,
+   192, 256 while 64 existed. */
+type JournalCacheHolder = { rowCache: Map<string, Map<string, unknown>> };
+const journalCacheKeys = (store: SqliteAgentRegistryStore) =>
+  new Set((store as unknown as JournalCacheHolder).rowCache.get("agentStateJournal")?.keys() ?? []);
+const journalRow = (id: string, at: number) => ({ version: 1 as const, id, subject: "generations", at, from: null, to: null,
+  reason: `generation ${id}`, divergence: null, writer: { pid: 42, startIdentity: "fixture", bootEpoch: "fixture" },
+  release: "fixture", evidence: [] });
+
+/** Replace every journal row with `rows` new ones under generation `generation`. */
+function replaceJournal(writer: SqliteAgentRegistryStore, generation: number, rows: number): string[] {
+  const keys = Array.from({ length: rows }, (_, index) => `generation-${generation}-${index}`);
+  writer.mutate(file => {
+    for (const key of Object.keys(file.agentStateJournal)) delete file.agentStateJournal[key];
+    for (const [index, key] of keys.entries()) file.agentStateJournal[key] = journalRow(key, generation * 1_000 + index);
+  }, false);
+  return keys;
+}
+
+/** Push the journal 100010 metadata events ahead, so the next commit's normal
+    trim to 100000 entries leaves every earlier reader behind its window. */
+function outrunJournal(filename: string): void {
+  const db = new Database(filename);
+  try {
+    db.run("BEGIN IMMEDIATE");
+    const insert = db.prepare("INSERT INTO registry_changes(collection,row_key) VALUES ('meta','revision')");
+    for (let index = 0; index < 100_010; index++) insert.run();
+    insert.finalize();
+    db.run("COMMIT");
+  } finally { db.close(); }
+}
+
+const journalFirst = (filename: string) => {
+  const db = new Database(filename, { readonly: true });
+  try { return db.query<{ seq: number }, []>("SELECT MIN(seq) AS seq FROM registry_changes").get()!.seq; }
+  finally { db.close(); }
+};
+
+for (const { label, rows, gap, sameStore } of [
+  { label: "a separate writer with the journal trimmed between generations", rows: 64, gap: true, sameStore: false },
+  { label: "a separate writer with no gap at 64 rows", rows: 64, gap: false, sameStore: false },
+  { label: "a separate writer with no gap at 65 rows", rows: 65, gap: false, sameStore: false },
+  { label: "the same store writing with the journal trimmed between generations", rows: 64, gap: true, sameStore: true },
+]) {
+  test(`after a full reload the journal parse cache holds exactly the live rows: ${label}`, () => {
+    const { dataset, reader, writer, completeLoads } = fixture();
+    const author = sameStore ? reader : writer;
+    reader.readOnlySnapshot();
+    const loads = completeLoads();
+    const held: { keys: string[]; snapshot: ReturnType<SqliteAgentRegistryStore["readOnlySnapshot"]> }[] = [];
+    for (let generation = 0; generation < 4; generation++) {
+      if (gap && generation > 0) outrunJournal(dataset.filename);
+      const keys = replaceJournal(author, generation, rows);
+      const snapshot = reader.readOnlySnapshot();
+      expect(Object.keys(snapshot.file.agentStateJournal).sort()).toEqual([...keys].sort());
+      const cached = journalCacheKeys(reader);
+      expect([...cached].sort()).toEqual([...keys].sort());
+      expect([...cached].filter(key => !keys.includes(key))).toEqual([]);
+      held.push({ keys, snapshot });
+    }
+    /* The gap is real: the reader reloaded, and the journal no longer reaches its view. */
+    if (gap && !sameStore) {
+      expect(completeLoads()).toBe(loads + 3);
+      expect(journalFirst(dataset.filename)).toBeGreaterThan(1);
+    }
+    if (!gap) expect(completeLoads()).toBe(loads);
+    /* Snapshots handed out before each reload keep their rows. */
+    for (const [generation, { keys, snapshot }] of held.entries()) {
+      expect(Object.keys(snapshot.file.agentStateJournal).sort()).toEqual([...keys].sort());
+      expect(snapshot.file.agentStateJournal[keys[0]!]!.at).toBe(generation * 1_000);
+    }
+  }, 120_000);
+}
+
+test("an interrupted synchronous reload after a gap removes nothing and the next read holds exactly the live rows", () => {
+  const { dataset, writer } = fixture();
+  let interrupt = false;
+  let journalReads = 0;
+  const reader = new SqliteAgentRegistryStore(dataset.filename, {
+    normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("the dataset must already exist"); },
+    onRowPayloadRead: (collection, count) => {
+      if (collection !== "agentStateJournal" || !interrupt) return;
+      journalReads += count;
+      if (journalReads >= 16) { interrupt = false; throw new Error("interrupted reload"); }
+    },
+  });
+  stores.push(reader);
+  const first = replaceJournal(writer, 0, 64);
+  const before = reader.readOnlySnapshot();
+  expect([...journalCacheKeys(reader)].sort()).toEqual([...first].sort());
+  outrunJournal(dataset.filename);
+  const second = replaceJournal(writer, 1, 64);
+  interrupt = true;
+  expect(() => reader.readOnlySnapshot()).toThrow("interrupted reload");
+  expect(journalReads).toBe(16);
+  /* Nothing the interrupted pass saw is taken out; it published no view. */
+  const afterInterrupt = journalCacheKeys(reader);
+  for (const key of first) expect(afterInterrupt.has(key)).toBe(true);
+  const next = reader.readOnlySnapshot();
+  expect(Object.keys(next.file.agentStateJournal).sort()).toEqual([...second].sort());
+  expect([...journalCacheKeys(reader)].sort()).toEqual([...second].sort());
+  expect(Object.keys(before.file.agentStateJournal).sort()).toEqual([...first].sort());
+}, 120_000);
+
+test("an aborted cooperative reload after a gap removes nothing and the next preparation holds exactly the live rows", async () => {
+  const { dataset, writer } = fixture();
+  const abort = new AbortController();
+  let armed = false;
+  const reader = new SqliteAgentRegistryStore(dataset.filename, {
+    normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("the dataset must already exist"); },
+    onRowPayloadRead: (collection) => {
+      if (armed && collection === "agentStateJournal") { armed = false; abort.abort(new Error("interrupted preparation")); }
+    },
+  });
+  stores.push(reader);
+  const first = replaceJournal(writer, 0, 64);
+  const before = await reader.prepareReadOnlySnapshot();
+  expect([...journalCacheKeys(reader)].sort()).toEqual([...first].sort());
+  outrunJournal(dataset.filename);
+  const second = replaceJournal(writer, 1, 64);
+  armed = true;
+  await expect(reader.prepareReadOnlySnapshot(abort.signal)).rejects.toThrow("interrupted preparation");
+  expect(armed).toBe(false);
+  const afterInterrupt = journalCacheKeys(reader);
+  for (const key of first) expect(afterInterrupt.has(key)).toBe(true);
+  const next = await reader.prepareReadOnlySnapshot();
+  expect(Object.keys(next.file.agentStateJournal).sort()).toEqual([...second].sort());
+  expect([...journalCacheKeys(reader)].sort()).toEqual([...second].sort());
+  expect(Object.keys(before.file.agentStateJournal).sort()).toEqual([...first].sort());
+  /* The same holds for the cooperative reload of a published reader. */
+  outrunJournal(dataset.filename);
+  const third = replaceJournal(writer, 2, 64);
+  const last = await reader.prepareReadOnlySnapshot();
+  expect(Object.keys(last.file.agentStateJournal).sort()).toEqual([...third].sort());
+  expect([...journalCacheKeys(reader)].sort()).toEqual([...third].sort());
+}, 120_000);
+
+test("an incremental read after a pruning reload reads only the journalled row", () => {
+  const { dataset, writer } = fixture();
+  let loads = 0;
+  const reads = new Map<string, number>();
+  const reader = new SqliteAgentRegistryStore(dataset.filename, {
+    normalize: normalizeRegistry,
+    initialSnapshot: () => { throw new Error("the dataset must already exist"); },
+    onSnapshotLoad: () => { loads += 1; },
+    onRowPayloadRead: (collection, count) => { if (count) reads.set(collection, (reads.get(collection) ?? 0) + count); },
+  });
+  stores.push(reader);
+  replaceJournal(writer, 0, 64);
+  reader.readOnlySnapshot();
+  outrunJournal(dataset.filename);
+  const keys = replaceJournal(writer, 1, 64);
+  reader.readOnlySnapshot();
+  expect(loads).toBe(2);
+  writer.mutate(file => { file.agentStateJournal[keys[3]!]!.reason = "changed"; }, false);
+  reads.clear();
+  const next = reader.readOnlySnapshot();
+  expect(loads).toBe(2);
+  expect(next.file.agentStateJournal[keys[3]!]!.reason).toBe("changed");
+  expect([...reads]).toEqual([["agentStateJournal", 1]]);
+  expect([...journalCacheKeys(reader)].sort()).toEqual([...keys].sort());
+}, 120_000);

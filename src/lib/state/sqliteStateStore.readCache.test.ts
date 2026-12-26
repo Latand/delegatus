@@ -270,3 +270,247 @@ test("a patch reads only the rows it names and appends after the last stored row
   store.patchSync(() => ({ records: [], deleteKeys: ["a", "missing"] }));
   expect(store.snapshot()).toEqual([row("b", "edited"), row("c")]);
 }));
+
+function execute(filename: string, sql: string) {
+  const db = new Database(filename);
+  try { db.exec(sql); } finally { db.close(); }
+}
+
+for (const state of ["cold", "warm", "evicted", "stale", "added", "removed", "changed", "journal gap", "rollback", "schema"] as const) {
+  test(`async collection read with ${state} cache state never enters the synchronous reader`, () => fixture(async filename => {
+    const decoded: string[] = [];
+    const reader = new SqliteStateCollection(filename, { ...options(value => {
+      const record = value as Row;
+      decoded.push(record.id);
+      return record;
+    }), compatibleSchemaVersions: [2] });
+    const writer = new SqliteStateCollection(filename, options(value => value as Row));
+    const refuse = () => { throw new Error("synchronous collection load"); };
+    reader.loadReadonly = refuse;
+    Object.assign(reader, { loadFull: refuse });
+    const before = state === "cold" ? undefined : await reader.loadReadonlyAsync();
+    decoded.length = 0;
+    let expected = [row("a"), row("b")];
+    let reads = ["a", "b"];
+    switch (state) {
+      case "cold": break;
+      case "warm": reads = []; break;
+      case "evicted":
+        for (let i = 0; i < READ_CACHE_MAX_SLOTS; i++) {
+          const opts = { ...options(value => value as Row), readCacheKey: `evict-${i}` };
+          await new SqliteStateCollection(filename, opts).loadReadonlyAsync();
+        }
+        break;
+      case "added":
+        writer.boundedPatch(1, tx => tx.put(row("c")));
+        expected.push(row("c"));
+        reads = ["c"];
+        break;
+      case "removed":
+        writer.boundedPatch(1, tx => tx.delete("b"));
+        expected.pop();
+        reads = [];
+        break;
+      case "schema":
+        execute(filename, "UPDATE state_collections SET schema_version=2 WHERE collection='fixture'");
+        break;
+      default:
+        writer.boundedPatch(1, tx => tx.put(row("b", "new")));
+        expected = [row("a"), row("b", "new")];
+        if (state === "changed") reads = ["b"];
+        if (state === "stale") execute(filename, "UPDATE state_collections SET change_floor=revision WHERE collection='fixture'");
+        if (state === "rollback") execute(filename, "UPDATE state_collections SET revision=0 WHERE collection='fixture'");
+        if (state === "journal gap") execute(filename, "DELETE FROM state_changes WHERE collection='fixture'");
+    }
+    const after = await reader.loadReadonlyAsync();
+    expect(after).toEqual(expected);
+    expect(decoded.sort()).toEqual(reads);
+    if (state === "warm") expect(after).toBe(before!);
+    expect(await reader.loadReadonlyAsync()).toBe(after);
+  }));
+}
+
+test.each(["alone", "with sync peer"])("a missing intermediate change revision rebuilds even with later changes (%s)", mode => fixture(async filename => {
+  const store = new SqliteStateCollection(filename, options(value => value as Row));
+  await store.loadReadonlyAsync();
+  store.boundedPatch(1, tx => tx.put(row("a", "first")));
+  execute(filename, "DELETE FROM state_changes WHERE collection='fixture'");
+  store.boundedPatch(1, tx => tx.delete("b"));
+  if (mode === "with sync peer") {
+    const peer = new SqliteStateCollection(filename, options(value => value as Row));
+    expect(peer.loadReadonly()).toEqual([row("a", "first")]);
+  }
+  Object.assign(store, { loadFull: () => { throw Error("synchronous fallback"); } });
+  expect(await store.loadReadonlyAsync()).toEqual([row("a", "first")]);
+}));
+
+test("a warm asynchronous read refuses an incompatible schema", () => fixture(async filename => {
+  const store = new SqliteStateCollection(filename, options(value => value as Row));
+  await store.loadReadonlyAsync();
+  execute(filename, "UPDATE state_collections SET schema_version=3 WHERE collection='fixture'");
+  await expect(store.loadReadonlyAsync()).rejects.toThrow("unsupported fixture SQLite schema");
+}));
+
+test("a large warm delta yields between payloads and reads each final key once", () => fixture(async filename => {
+  let decoded = 0, atYield = 0;
+  let beat: ReturnType<typeof setImmediate> | undefined;
+  const store = new SqliteStateCollection(filename, options(value => {
+    if (++decoded === 1) beat = setImmediate(() => { atYield = decoded; });
+    return value as Row;
+  }));
+  const writer = new SqliteStateCollection(filename, options(value => value as Row));
+  const held = await store.loadReadonlyAsync();
+  const added = Array.from({ length: 270 }, (_, i) => row(`entry-${i}`));
+  writer.patchSync(() => ({ records: added }));
+  writer.boundedPatch(1, tx => tx.put(row("entry-0", "latest")));
+  if (beat) clearImmediate(beat);
+  decoded = 0;
+  const result = await store.loadReadonlyAsync().finally(() => { if (beat) clearImmediate(beat); });
+  expect(atYield).toBeGreaterThan(0);
+  expect(atYield).toBeLessThan(added.length);
+  expect(decoded).toBe(added.length);
+  expect(result[0]).toBe(held[0]);
+  expect(result[2]).toEqual(row("entry-0", "latest"));
+  expect(result).toHaveLength(272);
+}));
+
+test.each(["write", "authority", "schema"])("a %s racing a warm delta cannot publish a mixed snapshot", cause => fixture(async filename => {
+  let authority = "first", race = false;
+  const peer = new SqliteStateCollection(filename, options(value => value as Row));
+  const reader = new SqliteStateCollection(filename, { ...options(value => {
+    if (race) {
+      race = false;
+      queueMicrotask(() => {
+        if (cause === "write") peer.boundedPatch(1, tx => tx.delete("a"));
+        if (cause === "authority") authority = "second";
+        if (cause === "schema") execute(filename, "UPDATE state_collections SET schema_version=2 WHERE collection='fixture'");
+      });
+    }
+    return value as Row;
+  }, () => authority), compatibleSchemaVersions: [2] });
+  const before = await reader.loadReadonlyAsync();
+  peer.boundedPatch(1, tx => tx.put(row("b", "new")));
+  race = true;
+  await expect(reader.loadReadonlyAsync()).rejects.toThrow("snapshot changed");
+  expect(before).toEqual([row("a"), row("b")]);
+  expect(await reader.loadReadonlyAsync()).toEqual([...(cause === "write" ? [] : [row("a")]), row("b", "new")]);
+}));
+
+test("a separate process edits and deletes archived rows without a collection journal", () => fixture(async filename => {
+  const collection = "pipelines_archive";
+  initializeStateCollections(filename, [{ collection, schemaVersion: 1, migrationId: "archive-fixture",
+    key: (r: Row) => r.id, loadRecords: () => [row("a", "original"), row("b"), row("c")] }]);
+  const decoded: string[] = [];
+  const reader = new SqliteStateCollection(filename, { ...options(value => {
+    decoded.push((value as Row).id);
+    return value as Row;
+  }), collection, deferTextLongerThan: 4 });
+  const before = await reader.loadReadonlyAsync();
+  expect(before[0]!.nested.text).toBe("original");
+  decoded.length = 0;
+  const child = Bun.spawn([process.execPath, "-e", `
+    import { Database } from "bun:sqlite";
+    const db = new Database(process.argv[1]);
+    db.exec("BEGIN IMMEDIATE");
+    db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive' AND row_key='a'")
+      .run(JSON.stringify({ id: "a", nested: { text: "replacement" } }));
+    db.exec("DELETE FROM state_rows WHERE collection='pipelines_archive' AND row_key='b'; COMMIT");
+    db.close();
+  `, filename], { stderr: "pipe" });
+  const [code, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+  expect(code, error).toBe(0);
+  const after = await reader.loadReadonlyAsync();
+  expect(decoded).toEqual(["a"]);
+  expect(after.map(r => r.id)).toEqual(["a", "c"]);
+  expect(after[1]).toBe(before[2]);
+  expect(after[0]!.nested.text).toBe("replacement");
+}));
+
+test("an archive edit during a delta refuses publication even with the same collection revision", () => fixture(async filename => {
+  const collection = "pipelines_archive";
+  initializeStateCollections(filename, [{ collection, schemaVersion: 1, migrationId: "archive-fixture",
+    key: (r: Row) => r.id, loadRecords: () => [row("a")] }]);
+  let race = false;
+  const store = new SqliteStateCollection(filename, { ...options(value => {
+    if (race) {
+      race = false;
+      queueMicrotask(() => execute(filename, "DELETE FROM state_rows WHERE collection='pipelines_archive' AND row_key='a'"));
+    }
+    return value as Row;
+  }), collection });
+  const held = await store.loadReadonlyAsync();
+  store.boundedPatch(1, tx => tx.put(row("b")));
+  race = true;
+  await expect(store.loadReadonlyAsync()).rejects.toThrow("snapshot changed");
+  expect(held).toEqual([row("a")]);
+  expect(await store.loadReadonlyAsync()).toEqual([row("b")]);
+}));
+
+test.each(["archive", "live"])("validation sees a coherent clock when %s keys advance twice", source => fixture(async filename => {
+  const collection = "pipelines_archive";
+  initializeStateCollections(filename, [collection, "pipelines"].map(name => ({
+    collection: name, schemaVersion: 1, migrationId: name, key: (r: Row) => r.id,
+    loadRecords: () => [row("a"), row("b")],
+  })));
+  const peer = new Database(filename);
+  const write = peer.query("UPDATE state_rows SET value_json=? WHERE collection=? AND row_key=?");
+  const advance = (tag: string) => {
+    for (const id of ["a", "b"]) write.run(JSON.stringify(row(id, tag)), source === "archive" ? collection : "pipelines", id);
+  };
+  let validating = false, armed = true;
+  const store = new SqliteStateCollection(filename, { ...options(value => value as Row), collection,
+    onIncrementalReadSnapshot: () => {
+      if (!armed) return;
+      armed = false;
+      advance("first");
+      validating = true;
+    } });
+  const query = Database.prototype.query;
+  try {
+    await store.loadReadonlyAsync();
+    write.run(JSON.stringify(row("b", "start")), collection, "b");
+    // Move both keys beyond the clock just read, before the final index lookup.
+    Database.prototype.query = function (this: Database, sql: string) {
+      if (validating && sql.includes("pipeline_evidence_changed")) {
+        validating = false;
+        advance("second");
+      }
+      return query.call(this, sql);
+    } as typeof query;
+    const pending = store.loadReadonlyAsync();
+    if (source === "archive") await expect(pending).rejects.toThrow("snapshot changed");
+    else expect(await pending).toEqual([row("a"), row("b", "start")]);
+    expect(validating).toBe(false);
+  } finally { Database.prototype.query = query; peer.close(); }
+  if (source === "archive") expect(await store.loadReadonlyAsync()).toEqual([row("a", "second"), row("b", "second")]);
+}));
+
+test.each(["rewrite", "reinsert"])("deferred archive text follows its generation after %s at the same row revision", mode => fixture(async filename => {
+  const collection = "pipelines_archive";
+  const record = (tag: string) => ({ ...row("a", tag.repeat(700)), tag });
+  initializeStateCollections(filename, [{ collection, schemaVersion: 1, migrationId: collection,
+    key: (r: Row) => r.id, loadRecords: () => [record("old")] }]);
+  const opts = { ...options(value => value as Row), collection, deferTextLongerThan: 512 };
+  const reader = new SqliteStateCollection(filename, opts);
+  const other = new SqliteStateCollection(filename, opts);
+  const [held] = await reader.loadReadonlyAsync();
+  expect(held!.nested.text).toBe(record("old").nested.text);
+  const db = new Database(filename);
+  try {
+    if (mode === "reinsert") {
+      db.exec("DELETE FROM state_rows WHERE collection='pipelines_archive'");
+      expect(await other.loadReadonlyAsync()).toEqual([]);
+      expect(() => JSON.stringify(held)).toThrow("snapshot changed");
+      db.query("INSERT INTO state_rows(collection,row_key,row_order,row_revision,value_json,controller_active) VALUES('pipelines_archive','a',0,1,?,0)")
+        .run(JSON.stringify(record("new")));
+    } else {
+      db.query("UPDATE state_rows SET value_json=? WHERE collection='pipelines_archive'").run(JSON.stringify(record("new")));
+    }
+    expect(() => held!.nested.text).toThrow("snapshot changed");
+    const [fresh] = await reader.loadReadonlyAsync();
+    expect(fresh).toEqual(record("new"));
+    expect(() => held!.nested.text).toThrow("snapshot changed");
+    expect(JSON.parse(JSON.stringify(held))).toEqual(record("new"));
+    expect(() => held!.nested.text).toThrow("snapshot changed");
+  } finally { db.close(); }
+}));

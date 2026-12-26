@@ -4,8 +4,8 @@ import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { afterEach, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { checkSource } from "./check-source";
-import { isolatedEnvironment } from "./local-gate";
+import { checkSource, isViewerBuild } from "./check-source";
+import { ISOLATED_DIRECTORY_KEYS, isolatedEnvironment } from "./local-gate";
 import { fixtureGitEnv } from "./local-gate.fixture";
 import { captureProcessIdentity, processIdentityStatus, type ProcessIdentity } from "../src/lib/processIdentity";
 import { signalFixtureIdentity, stopFixtureIdentity } from "../src/lib/testing/fixtureProcess";
@@ -82,6 +82,34 @@ test.each([0, 1])("a source check removes its export immediately after command e
   expect(result.env.LLV_STATE_OWNER).toBeUndefined(); expect(result.env.NODE_ENV).toBe("test");
   expect(result.env.LLV_OWNED_RUN_COMPLETION_RECEIPT).toBeUndefined(); expect(result.env.LLV_OWNED_RUN_COMPLETION_TOKEN).toBeUndefined();
   expect(result.env.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
+}, 30_000);
+
+test("only a Viewer build is recognised as one", () => {
+  for (const line of ["next build --webpack", "node_modules/.bin/next build", "bun --bun node_modules/.bin/next build --webpack", "bunx next build",
+    "bun run build", "/opt/bun/bin/bun run --silent build", "npm run build", "env NEXT_DIST_DIR=out bun run build"])
+    expect(isViewerBuild(line.split(" ")), line).toBeTrue();
+  for (const line of ["bun test ./scripts/next build", "bun run test", "bun run build:mcp", "bun build ./entry.ts", "next dev", "bun scripts/build-mcp.ts", "bun"])
+    expect(isViewerBuild(line.split(" ")), line).toBeFalse();
+  expect(isViewerBuild(["bash", "-c", "bun run build"])).toBeFalse();
+});
+
+test.each(["build", "test"])("a source check runs the %s script in its own environment and isolates both", async script => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "source-check-mode-")); roots.push(root);
+  const source = path.join(root, "source"), observed = path.join(root, "observed.json");
+  fs.mkdirSync(source); execFileSync("git", ["init", "-q"], { cwd: source, env: fixtureGitEnv() });
+  const keys = [...ISOLATED_DIRECTORY_KEYS, "NODE_ENV", "NEXT_PUBLIC_RUNTIME_UI", "LLV_STATE_OWNER", "LLV_VIEWER_CONTROL_URL"];
+  fs.writeFileSync(path.join(source, "record.cjs"), `require("node:fs").writeFileSync(${JSON.stringify(observed)}, JSON.stringify({ cwd: process.cwd(), env: Object.fromEntries(${JSON.stringify(keys)}.map(key => [key, process.env[key]])) }));`);
+  fs.writeFileSync(path.join(source, "package.json"), JSON.stringify({ scripts: { build: "bun record.cjs", test: "bun record.cjs" } }));
+  const inherited = process.env.NEXT_PUBLIC_RUNTIME_UI;
+  delete process.env.NEXT_PUBLIC_RUNTIME_UI;
+  try { await checkSource(source, [process.execPath, "run", script]); }
+  finally { if (inherited !== undefined) process.env.NEXT_PUBLIC_RUNTIME_UI = inherited; }
+  const { cwd, env } = JSON.parse(fs.readFileSync(observed, "utf8"));
+  expect(env.NODE_ENV).toBe(script === "build" ? "production" : "test");
+  expect(env.NEXT_PUBLIC_RUNTIME_UI).toBe(script === "build" ? "1" : undefined);
+  for (const key of ISOLATED_DIRECTORY_KEYS) expect(env[key], key).toStartWith(path.dirname(cwd) + path.sep);
+  expect(env.LLV_STATE_OWNER).toBeUndefined();
+  expect(env.LLV_VIEWER_CONTROL_URL).toBe("http://127.0.0.1:1");
 }, 30_000);
 
 test.each([0, 7])("the documented source-check CLI passes arguments and cleans up after exit %s", async code => {

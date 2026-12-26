@@ -7,6 +7,7 @@ import { agentRegistry, readOnlyConversationLookupFromSnapshot } from "@/lib/age
 import { registryRowsMatching } from "@/lib/agent/sqliteRegistryStore";
 import { OPERATOR_COOKIE, verifySoloBrowserSession } from "@/lib/agent/operatorSession";
 import { storedOperatorRoot } from "@/lib/memory/operatorMemory";
+import { turnWorkspacePrincipal } from "@/lib/runtime/telegramAuthority";
 import { authenticatedOwner, teamActor } from "@/lib/team/actor";
 import { requestSession } from "@/lib/team/sessions";
 import { existingTeamStore } from "@/lib/team/store";
@@ -55,7 +56,8 @@ export function requesterMcpAuthority(req: NextRequest) {
       const launch = started[0]?.actor;
       const lastAuthor = team.latestConversationMember(entry.id);
       if (owner.status !== "active" || started.length !== 1 || launch?.kind !== "member"
-        || launch.memberId !== owner.id || (lastAuthor && lastAuthor !== owner.id)) throw ownerRequired();
+        || launch.memberId !== owner.id || (lastAuthor && lastAuthor !== owner.id)
+        || turnWorkspacePrincipal(id => readOnlyConversationLookupFromSnapshot(snapshot).conversation(id as `conversation_${string}`), entry.id, team)) throw ownerRequired();
     } else {
       // The root stamp also covers local API launches. The solo request
       // ledger records the authenticated operator admission for its birth.

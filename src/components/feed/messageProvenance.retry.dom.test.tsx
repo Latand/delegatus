@@ -46,7 +46,7 @@ const deliveredEntry: FeedEntry = {
 };
 
 /* The probe renders the resolution itself, so assertions read the DOM the way
-   FeedItem would instead of capturing render-time state. */
+   a feed row would instead of capturing render-time state. */
 function Probe({ path, items, probe }: { path: string | null; items: readonly FeedEntry[]; probe: Item }) {
   const lookup: ProvenanceLookup = useDeliveredMessageProvenance(path, items);
   const resolved = lookup.forItem(probe);

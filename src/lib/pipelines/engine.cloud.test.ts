@@ -5,11 +5,13 @@ import crypto from "node:crypto";
 import { roleMemoryCollection } from "@/lib/memory/roleStore";
 import { runPrivacyWork, shutdownTaskPageWorker, taskPageWorkerDiagnostics } from "@/lib/links/taskPageWorker";
 import { withPrivacyWorkerOwner } from "@/lib/memory/privacyDiagnostics";
+import * as cloudInput from "./cloudStageInput";
 import { normalizeStages } from "./engine";
-import { settlePipelineControllerJobs } from "./controllerJobs";
+import { PIPELINE_CONTROLLER_MAX_JOBS, settlePipelineControllerJobs, startPipelineControllerJob, waitForPipelineControllerJob } from "./controllerJobs";
+import { cloudStageRunning } from "@/components/kanban/stageIdentity";
 import { tickPipelinesController } from "./controllerPass";
 import { codexCloudEnvironmentId, setCodexCloudEnvironmentId, resetProjectSettingsForTests } from "@/lib/projects/settings";
-import { stageExecution, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
+import { stageExecution, CLOUD_CODEX_TURN_LIMIT_MS, CLOUD_STAGE_TIMEOUT_MS } from "./cloudStage";
 
 import { createHostedCloudStageClient } from "./cloudHostedClient";
 import { EventEmitter } from "node:events";
@@ -61,6 +63,48 @@ function privacyCloudStage(runtime: "codex-cloud" | "claude-cloud"): PipelineSta
 }
 
 const privacyOwner = () => ({ pipeline: privacyDigest(lane().id), stage: privacyDigest("review"), attempt: attempt().n });
+
+for (const runtime of ["codex-cloud", "claude-cloud"] as const) {
+  test.each(["once", "continuous"] as const)(`${runtime} rechecks privacy before dispatch (%s)`, async change => {
+    const restore = privacyTestContext(`${runtime}:${change}`);
+    const compose = cloudInput.composeCloudStageInput;
+    let preparations = 0;
+    const spy = spyOn(cloudInput, "composeCloudStageInput").mockImplementation(async (...args) => {
+      const parts = await compose(...args);
+      preparations++;
+      if (preparations === 1 || change === "continuous") putPrivacyRule(privacyRule, `revision ${preparations}`);
+      return [...parts, `prepared ${preparations}`];
+    });
+    try {
+      const { h, submits, client } = await fixture({ stages: [privacyCloudStage(runtime)] });
+      const submit = client.submit;
+      let calls = 0;
+      client.submit = async input => {
+        calls++;
+        expect(input.prompt).toContain("prepared 2");
+        // Setup can outlive another revision. Only the session prompt is sent.
+        putPrivacyRule(privacyRule, "during provisioning");
+        input.assertCurrent();
+        const text = await input.preparePrompt!("thread_fixture");
+        expect(text).toContain("prepared 3");
+        expect(text).not.toContain(privacyRule);
+        input.assertCurrent();
+        return submit(input);
+      };
+      if (change === "once") {
+        await submitted(h);
+        expect(calls).toBe(1);
+        expect(submits).toHaveLength(1);
+      } else {
+        for (let i = 0; i < 4 && attempt()?.cloud?.phase !== "failed"; i++) await step(h);
+        expect(attempt().cloud).toMatchObject({ phase: "failed", submissionUnresolved: false });
+        expect(attempt().cloud?.error).toContain("input privacy kept changing during preparation");
+        expect(calls).toBe(0);
+      }
+      expect(preparations).toBe(3);
+    } finally { spy.mockRestore(); await restore(); }
+  });
+}
 
 test.each(["codex-cloud", "claude-cloud"] as const)("Cloud privacy ownership survives repeated and nested callbacks (%s)", async runtime => {
   const restore = privacyTestContext(`${runtime}:success`);
@@ -424,23 +468,19 @@ test.each([
   if (!confirmed) {
     expect(lane().state).toBe("needs_decision");
     expect(attempt().cloud?.fallback).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: stage.id, runtime: "local" }, h.ports)).error).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
-    await step(h); await step(h);
-    expect(attempt().n).toBe(1);
-    expect(attempt().definition?.runtime).toBe("codex-cloud");
-    expect(attempt().cloud?.taskId).toBe(threadId);
     expect(h.spawnInputs).toHaveLength(0);
-    expect(submits).toHaveLength(1);
-  } else {
-    expect((await patchPipeline(lane().id, { action: "override-stage", stageId: stage.id, runtime: "local" }, h.ports)).error).toBeUndefined();
-    expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
-    await step(h); await step(h);
-    expect(attempt().n).toBe(2);
-    expect(attempt().definition?.runtime).toBe("local");
-    expect(h.spawnInputs).toHaveLength(1);
-    expect(lane().runs[0]!.attempts[0]!.cloud?.taskId).toBe(threadId);
   }
+  // An explicit move to the local runtime gives the task up (#4797).
+  expect((await patchPipeline(lane().id, { action: "override-stage", stageId: stage.id, runtime: "local" }, h.ports)).error).toBeUndefined();
+  expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
+  await step(h); await step(h);
+  expect(attempt().n).toBe(2);
+  expect(attempt().definition?.runtime).toBe("local");
+  expect(h.spawnInputs).toHaveLength(1);
+  const first = lane().runs[0]!.attempts[0]!;
+  expect(first.cloud?.taskId).toBe(threadId);
+  if (!confirmed) expect(first.cloud?.submissionAbandoned?.reason).toContain("abandoned");
+  expect(submits).toHaveLength(1);
 });
 
 test("cloud verifier findings use the same normalization, severity ranking and failure routing", async () => {
@@ -515,14 +555,15 @@ test("polling has durable bounded backoff and expiry retains remote custody", as
   const child = spawnSync(process.execPath, [script, lane().id], { env: { ...process.env, LLV_CLOUD_RESTART_PROBE: "1" }, encoding: "utf8" });
   expect(child.status).toBe(0);
   expect(JSON.parse(child.stdout)).toMatchObject({ polls: 6, deadlineAt: attempt().cloud!.deadlineAt, taskId });
-  h.advanceWallClock(CLOUD_STAGE_TIMEOUT_MS);
-  await step(h);
+  h.advanceWallClock(CLOUD_CODEX_TURN_LIMIT_MS);
+  // One read past the limit: still pending, so the lane parks.
+  await step(h); await step(h);
   expect(lane().state).toBe("needs_decision");
-  expect(attempt().error).toContain("remote execution is unresolved");
+  expect(attempt().error).toContain("may still be running");
   expect(attempt().cloud?.fallback).toBeUndefined();
   await step(h); await step(h);
   expect(h.spawnInputs).toHaveLength(0);
-  expect(reads).toHaveLength(6);
+  expect(reads).toHaveLength(7);
   h.ports.cloudClient!.poll = async input => { reads.push(input); return { state: "completed", model: "gpt-6.1-sol" }; };
   const n = attempt().n;
   expect((await patchPipeline(lane().id, { action: "retry-stage" }, h.ports)).error).toBeUndefined();
@@ -875,4 +916,63 @@ test.each(["delivery", "disabled-environment", "changed-environment"].flatMap(ki
   expect(attempt().error).toContain(kind === "delivery" ? "active published lane branch" : "environment changed");
   expect(submits).toHaveLength(seam === "before-submit" ? 0 : 1);
   if (seam === "submit") expect(attempt().cloud).toMatchObject({ taskId, taskUrl, phase: "failed" });
+});
+
+// The board reads the persisted lane, so a turn's end has to be there while its diff waits to be collected.
+const writer: PipelineStageInput = { ...stage, id: "build", role: { roleId: "builder" }, access: "read-write", prompt: "Implement {{task}}" };
+
+test.each(["completed", "failed", "pending"] as const)("terminal Codex poll stops cloud work before export admission and while readDiff is blocked (%s)", async outcome => {
+  const { h, client } = await fixture({ stages: [writer] });
+  await submitted(h);
+  const reading = Promise.withResolvers<void>(), diff = Promise.withResolvers<void>(), slots = Promise.withResolvers<void>();
+  client.poll = async () => outcome === "failed" ? { state: "failed", model: "gpt-6.1-sol", error: "fixture failure" } : { state: outcome, model: "gpt-6.1-sol" };
+  client.readDiff = async () => { reading.resolve(); await diff.promise; return ""; };
+  const held = Array.from({ length: PIPELINE_CONTROLLER_MAX_JOBS }, (_, index) => `export-slot-${index}`);
+  for (const id of held) expect(startPipelineControllerJob(id, () => slots.promise, async () => "held", "cloud-export")).toBe(true);
+  const poll = async () => {
+    h.advanceWallClock(30_000);
+    await tickPipelines([], h.ports);
+    await waitForPipelineControllerJob(lane().id, "settlement");
+  };
+  try {
+    expect(cloudStageRunning(lane())).toBe(true);
+    // Every export slot is taken, so the finished turn is not collected yet.
+    await poll();
+    expect(cloudStageRunning(lane())).toBe(outcome === "pending");
+    expect(attempt().cloud).toMatchObject({ phase: "polling", observed: { state: outcome } });
+    // Waiting on for a slot writes nothing more: the end is recorded once.
+    if (outcome !== "pending") {
+      const recorded = attempt().cloud!.observed!.at;
+      await poll();
+      expect(attempt().cloud!.observed!.at).toBe(recorded);
+    }
+    slots.resolve();
+    await Promise.all(held.map(id => waitForPipelineControllerJob(id, "cloud-export")));
+    if (outcome === "pending") await poll();
+    else {
+      h.advanceWallClock(30_000);
+      await tickPipelines([], h.ports);
+      await reading.promise;
+    }
+    expect(cloudStageRunning(lane())).toBe(outcome === "pending");
+    expect(attempt().cloud?.observed?.state).toBe(outcome);
+  } finally { slots.resolve(); diff.resolve(); await settlePipelineControllerJobs(); }
+});
+
+test("a paused lane's export records the turn's end first, so a resume during it counts no cloud work", async () => {
+  const { h, client } = await fixture({ stages: [writer] });
+  await submitted(h);
+  const reading = Promise.withResolvers<void>(), diff = Promise.withResolvers<void>();
+  client.poll = async () => ({ state: "completed", model: "gpt-6.1-sol" });
+  client.readDiff = async () => { reading.resolve(); await diff.promise; return ""; };
+  expect((await patchPipeline(lane().id, { action: "pause" }, h.ports)).error).toBeUndefined();
+  try {
+    h.advanceWallClock(30_000);
+    await tickPipelines([], h.ports);
+    await reading.promise;
+    expect((await patchPipeline(lane().id, { action: "resume" }, h.ports)).error).toBeUndefined();
+    expect(lane().state).toBe("running");
+    expect(attempt().cloud?.observed?.state).toBe("completed");
+    expect(cloudStageRunning(lane())).toBe(false);
+  } finally { diff.resolve(); await settlePipelineControllerJobs(); }
 });

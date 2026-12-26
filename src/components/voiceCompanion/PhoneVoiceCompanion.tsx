@@ -1,11 +1,14 @@
 "use client";
 
-import { AudioLines, EyeOff, MessageSquare, Mic, MicOff, PhoneOff, RotateCcw } from "lucide-react";
+import { AudioLines, EyeOff, MessageSquare, Mic, MicOff, PhoneOff, RotateCcw, type LucideIcon } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
 
 import { LAYER } from "@/components/layers";
 import { useModalLayer } from "@/components/modalLayer";
+import { MobileSheet, MobileSheetRow } from "@/components/mobile/MobileSheet";
 import { useMobileNavStore } from "@/components/mobile/mobileNav";
+import { SpeakButton } from "@/components/feed/SpeakButton";
 import { createCompanionStore } from "@/hooks/useVoiceCompanion";
 import { useActiveVoiceInput, useVoiceOutputFellBack } from "@/lib/audio/voiceDevices";
 import { useLocale } from "@/lib/i18n";
@@ -17,18 +20,20 @@ import type { SessionTranscriptRecord } from "@/lib/voiceCompanion/transcriptRec
 import { CompanionCharacter, type CharacterHandle } from "./CompanionCharacter";
 import { awaitsReport, CompanionTranscript, transcriptLabels, TRANSCRIPT_CSS } from "./CompanionTranscript";
 import { useRetainedCalls } from "./useRetainedCalls";
-import { hidePhoneVoice, setPhoneVoiceSide, usePhoneVoice, type PhoneVoiceSide } from "./phoneVoiceStore";
+import { hidePhoneVoice, setPhoneVoiceLive, setPhoneVoiceSide, usePhoneVoice, type PhoneVoiceSide } from "./phoneVoiceStore";
 import { bubblesOf, bubblesOut, NOTICE_LINGER_MS, SETTINGS_FAILURES } from "./VoiceCompanion";
 import { PHONE_VOICE_CSS, VOICE_COMPANION_CSS } from "./voiceCompanionStyles";
 
 /**
- * The voice companion on the phone (docs/design/phone-voice-head-build.md, the operator's variant 1 of
- * 2026-10-12): a round head that rests in a bottom corner above the composer or the dock, with its words
- * in one bubble of two lines beside it. The page keeps a band at the end of the conversation and of the
+ * The voice companion on the phone. In an open conversation the head stands in the row over the message
+ * field with its last words beside it (docs/design/conversation-rewrite, "The field"): it covers nothing,
+ * keeps no band, and a press opens a sheet. Where there is no such row (the board, a sheet or a viewer
+ * over a live call) it is the round head of docs/design/phone-voice-head-build.md, which rests in a bottom
+ * corner above the dock with its words in one bubble of two lines beside it. The page keeps a band at the end of the conversation and of the
  * board's column, so the last row ends above the head; where the words lie over the page, the head and
  * its words stand on cleared page whose edges fall between whole messages or whole cards.
  *
- * Its state is a dot on the head and, on a tap, a short popover: Talk or the call's own controls, and
+ * Its state is a dot on the head and, on a tap of the round head, a short popover: Talk or the call's own controls, and
  * «Сховати», which hides the head; the host then unmounts it, and unmounting ends a call it holds. A
  * drag moves it to the other corner. It reads the same adapter and the same store as the desktop window
  * and starts nothing by being mounted: only Talk starts a call.
@@ -47,11 +52,14 @@ const SETTLE_MS = 600;
 export const PHONE_BUBBLE_CHARS = Math.round((bubbleChars(BUBBLE_MAX_WIDTH) * 2) / BUBBLE_MAX_LINES);
 
 const TOPS = "[data-mobile2-bar], [data-mobile2-seat-card], [data-mobile2-seat-invitation], [data-phone-kanban-tabs]";
-const BOTTOMS = "[data-mobile2-composer], [data-mobile2-dock], [data-mobile2-receipt]";
+/* The composer is its whole form: the row that steps through the own messages stands above the field. */
+const BOTTOMS = "[data-composer-box], [data-mobile2-composer], [data-mobile2-dock], [data-mobile2-receipt]";
 const SHEET = "[data-mobile2-sheet]";
+/* The column of forms and decisions, on a page or in a sheet. */
+const FORMS = "[data-decision-column]";
 const PANES = "[data-log-feed-scroller], [data-phone-kanban-column]";
 /* What a change to the page must touch to move the head: the chrome, a sheet, a pane. */
-const SHELL_PARTS = `${TOPS}, ${BOTTOMS}, ${SHEET}, ${PANES}`;
+const SHELL_PARTS = `${TOPS}, ${BOTTOMS}, ${SHEET}, ${PANES}, ${FORMS}`;
 /* A message and a card are hidden whole or left whole by the cleared page. */
 const ATOMIC = "[data-mobile-message], [data-phone-card-shell], [data-phone-kanban-more], [data-phone-kanban-unlinked]";
 
@@ -67,6 +75,8 @@ interface Shell {
   /** With a sheet that leaves no room above it: the line its footer starts at. */
   footer: number | null;
   pane: Pane | null;
+  /** Forms or decisions are on screen. */
+  forms: boolean;
   insetLeft: number;
   insetRight: number;
 }
@@ -128,6 +138,7 @@ function readShell(probe: HTMLElement | null): Shell {
     bottom: bottoms.length ? Math.min(...bottoms) : height,
     footer: full ? (body ? body.y + body.height : sheet!.y + sheet!.height) : null,
     pane: pane ? { x: pane.frame.x + pane.node.clientLeft, width: pane.node.clientWidth, top: pane.frame.y, bottom: pane.frame.y + pane.frame.height, background: backgroundOf(pane.node) } : null,
+    forms: [...document.querySelectorAll(FORMS)].some((node) => box(node) !== null),
     insetLeft: edges ? edges.width : 0,
     insetRight: edges ? edges.height : 0,
   };
@@ -205,6 +216,32 @@ function useShell(probe: React.RefObject<HTMLElement | null>, own: React.RefObje
     };
   }, [nav, probe, own]);
   return shell;
+}
+
+/* How often the page under an unused head is read while it changes. */
+const COVER_CHECK_MS = 150;
+/** Whether a head standing at `at` would lie on a message or a card, read at nine points of it. */
+function liesOnRow(at: { x: number; y: number }, own: Element | null): boolean {
+  if (typeof document.elementsFromPoint !== "function") return false;
+  const steps = [1, HEAD / 2, HEAD - 1];
+  return steps.some((dx) => steps.some((dy) => document.elementsFromPoint(at.x + dx, at.y + dy).some((node) => !own?.contains(node) && node.closest(ATOMIC) !== null)));
+}
+/** The same, kept as the page scrolls and changes. `at` null: nothing asks, and nothing is read. */
+function useLiesOnRow(at: { x: number; y: number } | null, own: React.RefObject<HTMLElement | null>): boolean {
+  const [covers, setCovers] = useState(false);
+  const x = at?.x, y = at?.y;
+  useLayoutEffect(() => {
+    if (x === undefined || y === undefined) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const read = () => { timer = null; setCovers(liesOnRow({ x, y }, own.current)); };
+    const schedule = () => { timer ??= setTimeout(read, COVER_CHECK_MS); };
+    read();
+    const mutations = new MutationObserver((records) => { if (records.some((record) => !own.current?.contains(record.target))) schedule(); });
+    mutations.observe(document.body, { childList: true, subtree: true });
+    document.addEventListener("scroll", schedule, { capture: true, passive: true });
+    return () => { if (timer) clearTimeout(timer); mutations.disconnect(); document.removeEventListener("scroll", schedule, true); };
+  }, [x, y, own]);
+  return at !== null && covers;
 }
 
 interface Row { top: number; bottom: number }
@@ -286,8 +323,52 @@ function ClearedPage({ pane, held }: { pane: Pane | null; held: Box[] }) {
   return <div className="pvc-plate" data-phone-voice-plate style={{ ...across, top: span?.top ?? held[0]!.y, height: span?.height ?? 0, background: pane?.background, visibility: span ? undefined : "hidden" }} />;
 }
 
+/** Whether something modal lies over the row that holds the head, the head's own sheet and transcript aside: a live call
+    then keeps its sign in sight as the round head. Watched only while a call runs. */
+function useCovered(slot: HTMLElement | null, watch: boolean): boolean {
+  const [covered, setCovered] = useState(false);
+  useLayoutEffect(() => {
+    if (!slot || !watch) return;
+    const read = () => setCovered([...document.querySelectorAll("[aria-modal='true']")]
+      .some((node) => !node.contains(slot) && !node.closest("[data-phone-voice-sheet], [data-phone-voice-conversation]") && box(node) !== null));
+    read();
+    const mutations = new MutationObserver(read);
+    mutations.observe(document.body, { childList: true, subtree: true });
+    return () => { mutations.disconnect(); setCovered(false); };
+  }, [slot, watch]);
+  return covered && watch;
+}
+
 /** A bubble's text with its last two words kept on one line, so the wrap never leaves one word alone at the end. */
 const tied = (text: string) => (text.trim().split(/\s+/u).length > 2 ? text.replace(/\s+(\S+)$/u, " $1") : text);
+
+/** What a press of the head offers: rows of the round head's popover, or of the sheet in a conversation. */
+function VoiceActions({ inSheet, live, connected, muted, resumable, readable, onMute, onEnd, onResume, onTalk, onSettings, onRead, onHide }: {
+  inSheet: boolean; live: boolean; connected: boolean; muted: boolean; resumable: boolean; readable: boolean;
+  onMute: () => void; onEnd: () => void; onResume: () => void; onTalk: () => void; onSettings?: () => void; onRead: () => void; onHide: () => void;
+}) {
+  const { t, locale } = useLocale();
+  const row = (hook: string, Icon: LucideIcon, label: string, onSelect: () => void, { tone, disabled }: { tone?: "primary" | "danger"; disabled?: boolean } = {}) => {
+    const mark = { [`data-phone-voice-${hook}`]: "" };
+    return inSheet
+      ? <MobileSheetRow key={hook} icon={<Icon className="h-[18px] w-[18px]" aria-hidden />} label={label} danger={tone === "danger"} disabled={disabled} onSelect={onSelect} attrs={mark} />
+      : <button key={hook} type="button" role="menuitem" className="pvc-row" data-tone={tone} disabled={disabled} onClick={onSelect} {...mark}><Icon size={18} aria-hidden />{label}</button>;
+  };
+  return (
+    <>
+      {live ? <>
+        {row("mute", muted ? MicOff : Mic, t(muted ? "voiceCompanion.unmute" : "voiceCompanion.mute"), onMute, { disabled: !connected })}
+        {row("end", PhoneOff, t("voiceCompanion.end"), onEnd, { tone: "danger" })}
+      </> : <>
+        {resumable ? row("resume", RotateCcw, t("voiceCompanion.reconnect"), onResume, { tone: "primary" }) : null}
+        {row("talk", Mic, t("voiceCompanion.talk"), onTalk, { tone: resumable ? undefined : "primary" })}
+      </>}
+      {onSettings ? row("settings", AudioLines, t("voiceCompanion.settings.label"), onSettings) : null}
+      {readable ? row("transcript", MessageSquare, transcriptLabels(locale).title, onRead) : null}
+      {row("hide", EyeOff, t("voiceCompanion.hide"), onHide)}
+    </>
+  );
+}
 
 /** The existing conversation panel, fitted to the phone and owned by the modal stack. */
 function PhoneConversation({ children, onClose }: { children: React.ReactNode; onClose: () => void }) {
@@ -321,7 +402,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const [store] = useState(() => createCompanionStore(adapter));
   useEffect(() => store.connect(), [store]);
   const state = useSyncExternalStore(store.subscribe, store.get, store.get);
-  const { side } = usePhoneVoice();
+  const { side, slot } = usePhoneVoice();
   const root = useRef<HTMLElement>(null);
   const probe = useRef<HTMLSpanElement>(null);
   const character = useRef<CharacterHandle>(null);
@@ -345,6 +426,10 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const connected = state.phase !== "offline";
   const live = connected || starting;
   if (live && !sessionSeen) setSessionSeen(true);
+  const covered = useCovered(slot, live);
+  const docked = slot !== null && !covered;
+  useEffect(() => { setPhoneVoiceLive(live); }, [live]);
+  useEffect(() => () => setPhoneVoiceLive(false), []);
   /* After a reload the page has no conversation of its own, and the retained calls are what it opens; a call the
      Viewer still offers after a reload is its own, read before any call starts here. */
   const history = useRetainedCalls(adapter, reading, sessionSeen || state.resumable !== null);
@@ -422,21 +507,21 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
     return () => clearTimeout(timer);
   }, [notice, state.phase, state.resumable]);
 
-  /* The popover closes on a tap outside it and on Escape. */
+  /* The popover closes on a tap outside it and on Escape; the sheet has its own ways out. */
   useEffect(() => {
-    if (!menu) return;
+    if (!menu || docked) return;
     const outside = (event: Event) => { if (!(event.target instanceof Node) || !root.current?.contains(event.target)) setMenu(false); };
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape") setMenu(false); };
     document.addEventListener("pointerdown", outside, true);
     window.addEventListener("keydown", escape);
     root.current?.querySelector<HTMLElement>("[data-phone-voice-pop] [role='menuitem']")?.focus();
     return () => { document.removeEventListener("pointerdown", outside, true); window.removeEventListener("keydown", escape); };
-  }, [menu]);
+  }, [menu, docked]);
 
   const rest = shell ? restingPlace(shell, side) : null;
   const sheetOpen = shell?.sheet !== null && shell?.sheet !== undefined;
   /* The band at the end of the feed and of the column, while no sheet lies over them. */
-  const band = shell && rest && !sheetOpen ? Math.max(BAND, Math.ceil((shell.pane?.bottom ?? rest.y) - rest.y)) + EDGE * 2 : null;
+  const band = shell && rest && !sheetOpen && !docked ? Math.max(BAND, Math.ceil((shell.pane?.bottom ?? rest.y) - rest.y)) + EDGE * 2 : null;
   /* A list that stood at its end when the band came stays at its end; later rows are kept there by the feed's own pin. */
   const bandOn = band !== null;
   useLayoutEffect(() => {
@@ -474,7 +559,18 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   /* Hiding unmounts the head through the host, and the store's release ends a call it holds. */
   const hide = useCallback(() => { setMenu(false); hidePhoneVoice(); }, []);
 
-  if (!shell || !rest) return <section ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}><span ref={probe} className="pvc-probe" /></section>;
+  /* With no call on or offered the head covers no form: it comes back as the column of forms leaves the screen. */
+  const idle = !live && state.resumable === null && notice === null && !reading;
+  /* In the conversation the head stands in the row over the field, a place of its own: it covers nothing there. */
+  const overForms = !!shell?.forms && idle && !docked;
+  /* Before the first conversation it covers no message and no card either: it comes back at the end of the list, whose
+     band is kept for it. Its own popover and a drag hold it where it is. */
+  const onRow = useLiesOnRow(idle && !docked && !sessionSeen && !menu && !drag && !sheetOpen && !overForms ? rest : null, root);
+  /* The conversation's feed ends above the band: its tail is aligned on the blank space under its last row, which a
+     padding would add to. The board's column keeps the band as room at its end. */
+  const bandStyle = band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } html [data-phone-kanban-column] { padding-bottom: ${band}px; }`}</style> : null;
+  /* Keyed as the drawn head below, so going away and coming back is one element. */
+  if (!shell || !rest || overForms || onRow) return <><section key="voice" ref={root} className="vc pvc" data-phone-voice data-phase={state.phase} aria-hidden style={{ visibility: "hidden" }}>{onRow ? bandStyle : null}<span ref={probe} className="pvc-probe" /></section></>;
 
   const at = drag ?? rest;
   const nearSide: PhoneVoiceSide = at.x + HEAD / 2 > shell.width / 2 ? "right" : "left";
@@ -515,7 +611,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   const noticeCode = activeNotice === "RECONNECTING" || activeNotice === "RECONNECT_GAVE_UP" ? `${activeNotice}_PHONE` : activeNotice;
   const said = noticeCode ? companionErrorMessage(noticeCode, speechLocale, { resetsAt: notice?.resetsAt }) : speech;
   /* Over a sheet as tall as the screen the head says nothing: the call goes on and is heard. */
-  const showWords = said !== null && !drag && !menu && shell.footer === null;
+  const showWords = said !== null && !docked && !drag && !menu && shell.footer === null;
   const laneWidth = shell.width - HEAD - EDGE * 3 - shell.insetLeft - shell.insetRight;
   const lane = { left: side === "right" ? EDGE + shell.insetLeft : rest.x + HEAD + EDGE, top: rest.y + HEAD / 2 - BAND / 2, width: laneWidth, height: BAND, side: side === "right" ? "left" : "right" };
   const plate = showWords ? <ClearedPage pane={shell.pane} held={[{ ...rest, width: HEAD, height: HEAD }]} /> : null;
@@ -524,21 +620,54 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
   /* A live or starting call holds the microphone, so its sign stays above every layer a phone surface paints (the image
      preview, search, full-screen dialogs) and below only the toasts; with no call the head keeps the dock's place. */
   const sheetState = shell.footer !== null ? "full" : sheetOpen ? "open" : undefined;
-  const closeConversation = () => { setReading(false); frameOf(() => root.current?.querySelector<HTMLElement>("[data-phone-voice-head]")?.focus()); };
+  const closeConversation = () => { setReading(false); frameOf(() => document.querySelector<HTMLElement>("[data-phone-voice-head]")?.focus()); };
+  const status = <p className="pvc-status" data-phone-voice-status><span className="vc-dot" aria-hidden /><b>{phaseLabel}</b>{connected ? <span data-phone-voice-clock>· {clock}</span> : null}</p>;
+  const mic = connected && micInUse?.label ? <p className="pvc-mic" data-phone-voice-mic><Mic size={12} aria-hidden /><span className="pvc-mic-name">{t("voiceCompanion.micInUse", { name: micInUse.label })}</span></p> : null;
+  const readAloud = docked ? slot.dataset.speechScope : undefined;
+  const actions = (
+    <VoiceActions inSheet={docked} live={live} connected={connected} muted={muted} resumable={state.resumable !== null} readable={readable}
+      onMute={toggleMute} onEnd={end} onResume={resume} onTalk={talk} onHide={hide}
+      onSettings={settingsFailure ? () => { setMenu(false); onOpenSettings(); } : undefined}
+      onRead={() => { setMenu(false); setReading(true); }} />
+  );
+  const marks = {
+    "data-mode": adapter.mode,
+    "data-phase": state.connectionUnsteady ? "reconnecting" : state.phase,
+    "data-starting": starting ? "" : undefined,
+    "data-muted": muted && connected ? "" : undefined,
+  };
+  /* In the conversation's row: the head and one line of its words, or a failure in two. */
+  const inRow = docked ? createPortal(
+    <span className="vc pvc pvc-docked" {...marks} data-voice-said={activeNotice ? "notice" : undefined}>
+      <button type="button" data-phone-voice-head aria-label={`Delegatus · ${phaseLabel}`} aria-haspopup="dialog" aria-expanded={menu}
+        onPointerDown={(event) => event.preventDefault()} onMouseDown={(event) => event.preventDefault()}
+        onClick={() => { setNow(Date.now()); setMenu(true); }}>
+        <span className="pvc-face"><CompanionCharacter ref={character} size={28} /><span className="pvc-dot" data-phone-voice-dot aria-hidden /></span>
+        <span className="pvc-said" data-phone-voice-said aria-live="polite" role={activeNotice ? "alert" : undefined} data-code={activeNotice}>{said ?? (live ? phaseLabel : t("voiceCompanion.word"))}</span>
+      </button>
+    </span>, slot) : null;
+  const sheetRows = docked && menu ? createPortal(
+    <div data-phone-voice-sheet="">
+      <MobileSheet name="menu" title={t("voiceCompanion.word")} onClose={() => setMenu(false)}>
+        <div className="vc pvc pvc-sheet" {...marks}>{status}{mic}</div>
+        {actions}
+        {readAloud ? <label className="flex min-h-11 items-center pl-[3px] pr-4 text-body font-semibold text-primary" data-phone-voice-read-aloud=""><SpeakButton scope={readAloud} header /><span>{t("legatus.settings.readAloud")}</span></label> : null}
+      </MobileSheet>
+    </div>, document.body) : null;
 
   return (
     <>
+      {inRow}
+      {sheetRows}
       {sheetOpen && plate ? <div data-phone-voice-under style={{ position: "fixed", left: 0, top: 0, width: 0, height: 0, zIndex: LAYER.sheet - 1 }}>{plate}</div> : null}
       <section
+        key="voice"
         ref={root}
         className="vc pvc"
         role="complementary"
         aria-label="Delegatus"
         data-phone-voice
-        data-mode={adapter.mode}
-        data-phase={state.connectionUnsteady ? "reconnecting" : state.phase}
-        data-starting={starting ? "" : undefined}
-        data-muted={muted && connected ? "" : undefined}
+        {...marks}
         data-dragging={drag ? "" : undefined}
         data-side={side}
         data-sheet={sheetState}
@@ -556,9 +685,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
           .pvc-conversation .vc-tr-pick { height: 44px; }
           .pvc-conversation .vc-tr-link { min-height: 44px; }
         `}</style>
-        {/* The conversation's feed ends above the band: its tail is aligned on the blank space under its last row, which
-            a padding would add to. The board's column keeps the band as room at its end. */}
-        {band !== null ? <style>{`html [data-log-feed-scroller] { margin-bottom: ${band}px; } html [data-phone-kanban-column] { padding-bottom: ${band}px; }`}</style> : null}
+        {bandStyle}
         {/* A sheet as tall as the screen has the head standing over the end of its body: the body keeps the head's room (and
             the 8 px under it) at its end, so the last line scrolls clear of the head. */}
         {shell.footer !== null ? <style>{`html [data-mobile2-sheet] [data-mobile2-sheet-body] { padding-bottom: ${HEAD + EDGE}px; }`}</style> : null}
@@ -575,7 +702,7 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
             </p>
           </div>
         ) : null}
-        <button
+        {docked ? null : <button
           type="button"
           className="vc-shape pvc-head"
           data-phone-voice-head
@@ -591,40 +718,11 @@ export function PhoneVoiceCompanion({ adapter, project, locale: sessionLocale, s
         >
           <CompanionCharacter ref={character} size={CHARACTER} />
           <span className="pvc-dot" data-phone-voice-dot aria-hidden />
-        </button>
-        {menu ? (
+        </button>}
+        {menu && !docked ? (
           <div className="pvc-pop" role="menu" aria-label="Delegatus" data-phone-voice-pop style={pop}>
-            <p className="pvc-status" data-phone-voice-status><span className="vc-dot" aria-hidden /><b>{phaseLabel}</b>{connected ? <span data-phone-voice-clock>· {clock}</span> : null}</p>
-            {connected && micInUse?.label ? <p className="pvc-mic" data-phone-voice-mic><Mic size={12} aria-hidden /><span className="pvc-mic-name">{t("voiceCompanion.micInUse", { name: micInUse.label })}</span></p> : null}
-            {live ? (
-              <>
-                <button type="button" role="menuitem" className="pvc-row" data-phone-voice-mute disabled={!connected} onClick={toggleMute}>
-                  {muted ? <MicOff size={18} aria-hidden /> : <Mic size={18} aria-hidden />}{t(muted ? "voiceCompanion.unmute" : "voiceCompanion.mute")}
-                </button>
-                <button type="button" role="menuitem" className="pvc-row" data-tone="danger" data-phone-voice-end onClick={end}>
-                  <PhoneOff size={18} aria-hidden />{t("voiceCompanion.end")}
-                </button>
-              </>
-            ) : (
-              <>
-                {state.resumable ? (
-                  <button type="button" role="menuitem" className="pvc-row" data-tone="primary" data-phone-voice-resume onClick={resume}>
-                    <RotateCcw size={17} aria-hidden />{t("voiceCompanion.reconnect")}
-                  </button>
-                ) : null}
-                <button type="button" role="menuitem" className="pvc-row" data-tone={state.resumable ? undefined : "primary"} data-phone-voice-talk onClick={talk}>
-                  <Mic size={17} aria-hidden />{t("voiceCompanion.talk")}
-                </button>
-              </>
-            )}
-            {settingsFailure ? (
-              <button type="button" role="menuitem" className="pvc-row" data-phone-voice-settings onClick={() => { setMenu(false); onOpenSettings(); }}>
-                <AudioLines size={18} aria-hidden />{t("voiceCompanion.settings.label")}
-              </button>
-            ) : null}
-            {readable ? <button type="button" role="menuitem" className="pvc-row" data-phone-voice-transcript
-              onClick={() => { setMenu(false); setReading(true); }}><MessageSquare size={18} aria-hidden />{transcriptLabels(locale).title}</button> : null}
-            <button type="button" role="menuitem" className="pvc-row" data-phone-voice-hide onClick={hide}><EyeOff size={18} aria-hidden />{t("voiceCompanion.hide")}</button>
+            {status}{mic}
+            {actions}
           </div>
         ) : null}
         {reading ? <PhoneConversation onClose={closeConversation}>

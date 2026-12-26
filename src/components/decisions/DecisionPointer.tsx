@@ -109,13 +109,13 @@ export function DecisionPointer({ target }: { target: DecisionPointerTarget }) {
   }, [waiting, target.project, target.reviewId, reads]);
   if (!waiting && record?.decision) {
     return (
-      <div data-decision-pointer={target.reviewId} className="my-1 ml-9 max-w-[640px] max-[480px]:ml-0">
+      <div data-decision-pointer={target.reviewId} className="max-w-[640px]">
         <DecisionRecord decision={record} onRetry={() => void retry()} retryError={retryError} />
       </div>
     );
   }
   return (
-    <div data-decision-pointer={target.reviewId} className="my-1 ml-9 flex max-[480px]:ml-0">
+    <div data-decision-pointer={target.reviewId} className="flex">
       <button
         type="button"
         data-decision-pointer-open=""

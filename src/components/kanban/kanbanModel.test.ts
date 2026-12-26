@@ -162,6 +162,21 @@ test("unlinked card reuse follows working and cleared-attention deadlines, repla
   expect(projected.unlinked).toHaveLength(3);
 });
 
+function simpleHeldInput(title: string): KanbanModelInput {
+  const tasks = [{ ...task("held", "assigned", []), text: title }], projection = projectTaskWorkflows(tasks, [], [], []);
+  return { tasks, files: [], pipelines: [], projection, now: NOW, bands: buildTaskBands(layout([]), { tasks, projection, untitled: "Untitled", deferDoneVisibility: true }) };
+}
+
+test("a held model stays as it was whatever changed, and catches up when it is let go", () => {
+  const before = { ...simpleHeldInput("Before"), now: NOW }, after = { ...simpleHeldInput("After"), now: NOW + 3600 };
+  const build = createKanbanModel();
+  /* Nothing was built yet: a hold has nothing to keep. */
+  const first = build(before, true);
+  expect(first).toEqual(buildKanbanModel(before));
+  expect(build(after, true)).toBe(first);
+  expect(build(after)).toEqual(buildKanbanModel(after));
+});
+
 test("member clock reuse preserves attention and activity boundaries in both time directions", () => {
   const files = [file(730),
     file(731, { bridgeAsk: { id: "legacy-ask", at: iso(NOW) } }),
@@ -1643,6 +1658,68 @@ test("done expiry uses the board clock and preserves the seat, fresh decisions a
   expect(reopened.columns.assigned.cards.map((card) => card.task!.id)).toEqual(["expired"]);
 });
 
+test("an older finished task the operator opened stands in Done past its retention and through the board's narrowing, as stored", () => {
+  const doneAt = new Date((NOW - 30 * 24 * 60 * 60) * 1000).toISOString();
+  const rows = [
+    task("opened", "done", [], { doneAt, board: "shown", details: "Stored details" }),
+    task("quiet", "done", [], { doneAt, board: "shown" }),
+  ];
+  const projection = projectTaskWorkflows(rows, [], [], []);
+  const bands = buildTaskBands(layout([]), { tasks: rows, projection, untitled: "Task", deferDoneVisibility: true });
+  const input = { bands, tasks: rows, projection, files: [], pipelines: [], now: NOW };
+  // The stored preference alone brings neither back: both are past the window.
+  const closed = buildKanbanModel(input);
+  expect(closed.columns.done.cards).toEqual([]);
+  expect(closed.offBoard.map((entry) => entry.id).sort()).toEqual(["opened", "quiet"]);
+  const opened = buildKanbanModel({ ...input, opened: new Set(["opened"]) });
+  expect(opened.columns.done.shown.map((card) => card.task!.id)).toEqual(["opened"]);
+  expect(opened.offBoard.map((entry) => entry.id)).toEqual(["quiet"]);
+  // The card is the stored record: its completion date and details are untouched.
+  expect(opened.columns.done.shown[0]!.task).toMatchObject({ doneAt, details: "Stored details", status: "done" });
+  // The Overview's permanent filter and a reason filter keep the card the operator asked for; a search still decides.
+  const narrowed = buildKanbanModel({ ...input, opened: new Set(["opened"]), cardFilter: () => false, reasonFilter: "needs-you" });
+  expect(narrowed.columns.done.shown.map((card) => card.task!.id)).toEqual(["opened"]);
+  const searched = buildKanbanModel({ ...input, opened: new Set(["opened"]), query: "no such text" });
+  expect(searched.columns.done.shown).toEqual([]);
+  expect(searched.columns.done.cards.map((card) => card.task!.id)).toEqual(["opened"]);
+  // One builder follows the set as it changes.
+  const build = createKanbanModel();
+  expect(build(input).columns.done.cards).toEqual([]);
+  expect(build({ ...input, opened: new Set(["opened"]) }).columns.done.cards.map((card) => card.task!.id)).toEqual(["opened"]);
+  expect(build(input).columns.done.cards).toEqual([]);
+});
+
+test("an opened older task stands over the group hide its Show found, and a hide recorded after it hides the group again", () => {
+  const doneAt = new Date((NOW - 30 * 24 * 60 * 60) * 1000).toISOString();
+  const found = "2026-11-03T00:00:00.000Z";
+  const hiddenTask = (at: string) => task("grouped", "done", [], { doneAt, groupHidden: { at, by: "operator", admitted: [] } });
+  const place = (rows: BoardTask[], opened?: ReadonlySet<string> | ReadonlyMap<string, string | null>, build = buildKanbanModel) => {
+    const projection = projectTaskWorkflows(rows, [], [], []);
+    const bands = buildTaskBands(layout([]), { tasks: rows, projection, untitled: "Task", deferDoneVisibility: true });
+    const built = build({ bands, tasks: rows, projection, files: [], pipelines: [], now: NOW, opened });
+    return { done: built.columns.done.shown.map((card) => card.task!.id), hidden: built.hiddenGroups.map((card) => card.task!.id), count: built.columns.done.cards.length };
+  };
+  const rows = [hiddenTask(found)];
+  // Past its retention and hidden: on the board in no form.
+  expect(place(rows)).toEqual({ done: [], hidden: [], count: 0 });
+  // Opened with no word about a hide, or over another hide: the group stays hidden.
+  expect(place(rows, new Set(["grouped"]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place(rows, new Map([["grouped", null]]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place(rows, new Map([["grouped", "2026-11-02T00:00:00.000Z"]]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  // Opened over the hide the Show found: one card in Done, and the stored hide is as it was.
+  expect(place(rows, new Map([["grouped", found]]))).toEqual({ done: ["grouped"], hidden: [], count: 1 });
+  expect(rows[0]!.groupHidden).toEqual({ at: found, by: "operator", admitted: [] });
+  // A hide recorded after the Show hides the group again; taking it off shows the card as any other.
+  const later = [hiddenTask("2026-12-01T12:00:00.000Z")];
+  expect(place(later, new Map([["grouped", found]]))).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place([task("grouped", "done", [], { doneAt })], new Map([["grouped", found]]))).toEqual({ done: ["grouped"], hidden: [], count: 1 });
+  // One builder follows the Show and the later hide.
+  const build = createKanbanModel();
+  expect(place(rows, new Map([["grouped", null]]), build)).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+  expect(place(rows, new Map([["grouped", found]]), build)).toEqual({ done: ["grouped"], hidden: [], count: 1 });
+  expect(place(later, new Map([["grouped", found]]), build)).toEqual({ done: [], hidden: ["grouped"], count: 0 });
+});
+
 // A finished conversation must not hide a task that has stopped.
 test("motion identifies stopped assigned work even with finished conversations", () => {
   const ended = file(990, { activity: "idle" });
@@ -1948,6 +2025,8 @@ test("the chart's group is the kanban's own working count, then the operator's q
   expect(timelineGroup(card(2, "working", nowMs - 1000, nowMs - 1000), nowMs)).toBe("working");
   // A live agent keeps the card on top even while it also waits for the operator.
   expect(timelineGroup(card(1, "needs-you", nowMs - 1000, nowMs), nowMs)).toBe("working");
+  // A stage in the cloud works without an agent on this machine.
+  expect(timelineGroup({ ...card(0, "stopped", null, 0), cloud: true }, nowMs)).toBe("working");
   // The operator's queue stays his however long it has stood.
   expect(timelineGroup(card(0, "needs-you", null, nowMs - 30 * span), nowMs)).toBe("needs-you");
   // Work in flight without a live agent (a lane between turns) stands, recently.

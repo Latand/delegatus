@@ -26,17 +26,17 @@ function equalWalk(lines: string[], page: number, showSvc: boolean, offset = 0, 
     from = Math.max(0, from - page);
     const window = lines.slice(from);
     const before = codexHistoryStats(session)!;
-    const paged = session.feed(window, from + offset, true);
-    expect(historyShape(paged, window)).toEqual(historyShape(createFeedSession(cfg).feed(window, from + offset, true), window));
+    const paged = session.feed(window, from + offset);
+    expect(historyShape(paged, window)).toEqual(historyShape(createFeedSession(cfg).feed(window, from + offset), window));
     const after = codexHistoryStats(session)!;
     expect(after.rawLines - before.rawLines).toBe(previousFrom - from);
-    expect(session.feed(window, from + offset, true)).toBe(paged);
+    expect(session.feed(window, from + offset)).toBe(paged);
   }
   expect(feedJoinStats(session).rebuilt).toBe(0);
   expect(codexHistoryStats(session)!.resets).toEqual({});
   const live = [...lines, historyOutput("early", 20, "late continuation"), historyUsage(21, 3000, 1700),
     historyRecord("event_msg", { type: "user_message", message: "Inspect the fixture" }), historyRecord("event_msg", { type: "task_complete" }, 22)];
-  expect(historyShape(session.feed(live, offset, false))).toEqual(historyShape(createFeedSession(cfg).feed(live, offset, false)));
+  expect(historyShape(session.feed(live, offset))).toEqual(historyShape(createFeedSession(cfg).feed(live, offset)));
   return session;
 }
 
@@ -63,8 +63,8 @@ describe("Codex history hand-over", () => {
       for (let split = 1; split < lines.length; split += 1) {
         const cfg = { ...config, showSvc };
         const session = createFeedSession(cfg);
-        session.feed(lines.slice(split), split + offset, true);
-        expect(historyShape(session.feed(lines, offset, true))).toEqual(historyShape(createFeedSession(cfg).feed(lines, offset, true)));
+        session.feed(lines.slice(split), split + offset);
+        expect(historyShape(session.feed(lines, offset))).toEqual(historyShape(createFeedSession(cfg).feed(lines, offset)));
         expect(feedJoinStats(session).joined).toBe(1);
       }
     });
@@ -82,11 +82,11 @@ describe("Codex history hand-over", () => {
       const lines = [historyCall("early"), historyOutput("early"), historyUsage(2), historyUsage(3),
         ...codexHistoryCorpus(padding), historyRecord("event_msg", { type: "task_complete" }, 50)];
       const session = createFeedSession(config);
-      session.feed(lines.slice(1), 1, true);
+      session.feed(lines.slice(1), 1);
       const before = codexHistoryStats(session)!;
-      const snapshot = session.feed(lines, 0, true);
+      const snapshot = session.feed(lines, 0);
       const after = codexHistoryStats(session)!;
-      expect(historyShape(snapshot)).toEqual(historyShape(createFeedSession(config).feed(lines, 0, true)));
+      expect(historyShape(snapshot)).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
       expect(after.rawLines - before.rawLines).toBe(1);
       expect(feedJoinStats(session)).toMatchObject({ joined: 1, rebuilt: 0, joinedLines: 1 });
       return after.effectVisits - before.effectVisits;
@@ -99,10 +99,10 @@ describe("Codex history hand-over", () => {
       const lines = [historyRecord("response_item", { type: "custom_tool_call", name: "exec", call_id: "held-wrapper", input: 'text(await tools.exec_command({cmd:"echo held"}));' })];
       for (let i = 0; i < rounds; i += 1) lines.push(historyCall(`independent-${i}`, i), historyOutput(`independent-${i}`, i), historyUsage(i, i * 100 + 1, i * 1000 + 1));
       const session = createFeedSession(config);
-      session.feed(lines.slice(1), 1, false);
+      session.feed(lines.slice(1), 1);
       const before = codexHistoryStats(session)!;
-      const result = session.feed(lines, 0, false);
-      expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0, false)));
+      const result = session.feed(lines, 0);
+      expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
       const after = codexHistoryStats(session)!;
       expect(after.rawLines - before.rawLines).toBe(1);
       return after.effectVisits - before.effectVisits;
@@ -119,14 +119,14 @@ describe("Codex history hand-over", () => {
       }));
       const session = createFeedSession(config);
       let start = count - 1;
-      session.feed(lines.slice(start), start, false);
+      session.feed(lines.slice(start), start);
       let steps = 0, affected = 0;
       while (start > 0) {
         const previous = start;
         start = Math.max(0, start - page);
         const window = lines.slice(start);
         const before = codexHistoryStats(session)!;
-        const snapshot = session.feed(window, start, false);
+        const snapshot = session.feed(window, start);
         const after = codexHistoryStats(session)!;
         const visits = after.effectVisits - before.effectVisits;
         const comparisons = after.comparisonSteps - before.comparisonSteps;
@@ -137,7 +137,7 @@ describe("Codex history hand-over", () => {
         expect(comparisons).toBeLessThanOrEqual(100 * (previous - start + visits));
         // These records have explicit IDs and no interactive-session owners;
         // compare the complete snapshots without the helper's all-pairs matrix.
-        expect(snapshot).toEqual(createFeedSession(config).feed(window, start, false));
+        expect(snapshot).toEqual(createFeedSession(config).feed(window, start));
         steps += comparisons;
         affected += previous - start + visits;
       }
@@ -155,11 +155,11 @@ describe("Codex history hand-over", () => {
       const message = (n: number) => historyRecord("response_item", { type: "message", role: "user", content: [{ type: "input_text", text: "<!-- llv:structured-user -->\nRepeated request" }] }, n);
       const lines = [message(0), ...Array.from({ length: count }, (_, n) => message(100 + n * 10))];
       const session = createFeedSession(config);
-      session.feed(lines.slice(1), 1, true);
+      session.feed(lines.slice(1), 1);
       const before = codexHistoryStats(session)!;
-      const result = session.feed(lines, 0, true);
+      const result = session.feed(lines, 0);
       const after = codexHistoryStats(session)!;
-      expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0, true)));
+      expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
       expect(after.rawLines - before.rawLines).toBe(1);
       return [after.effectChecks - before.effectChecks, after.effectVisits - before.effectVisits];
     };
@@ -169,9 +169,9 @@ describe("Codex history hand-over", () => {
   test("old snapshots stay immutable and independent item/group identities survive", () => {
     const lines = codexHistoryCorpus(140);
     const session = createFeedSession(config);
-    const old = session.feed(lines.slice(20), 20, true);
+    const old = session.feed(lines.slice(20), 20);
     const oldShape = historyShape(old);
-    const next = session.feed(lines, 0, true);
+    const next = session.feed(lines, 0);
     const held = old.items.filter(entry => Number(entry.key.split(":")[1]) > 40);
     expect(held.length).toBeGreaterThan(10);
     for (const entry of held) expect(next.items.find(value => value.key === entry.key)?.item).toBe(entry.item);
@@ -183,26 +183,26 @@ describe("Codex history hand-over", () => {
       type: "function_call", call_id: id, name: "write_stdin", arguments: JSON.stringify({ session_id: 71, chars: "" }),
     }, n);
     const lines = [call("older-poll", 0), historyOutput("older-poll", 1), call("retained-poll", 2), historyOutput("retained-poll", 3)];
-    const calls = (snapshot: FeedSnapshot) => snapshot.items.flatMap(({ item }) => item.kind === "cmd-group" ? item.calls : item.kind === "tool" ? [item] : []);
+    const calls = (snapshot: FeedSnapshot) => snapshot.items.flatMap(({ item }) => item.kind === "tool" ? [item] : []);
     const session = createFeedSession(config);
-    const old = session.feed(lines.slice(2), 2, true);
+    const old = session.feed(lines.slice(2), 2);
     const held = calls(old).find(call => call.id === "retained-poll")!;
     expect(held).toBeDefined();
-    const next = session.feed(lines, 0, true);
+    const next = session.feed(lines, 0);
     expect(calls(next).find(call => call.id === held.id)).toBe(held);
     expect(hasSameSessionOwner(calls(next)[0], held)).toBe(true);
-    expect(historyShape(next)).toEqual(historyShape(createFeedSession(config).feed(lines, 0, true)));
+    expect(historyShape(next)).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
   });
 
   test("interior rewrite, truncation, gaps and eviction refuse reuse and release the old journal", () => {
     const lines = codexHistoryCorpus(60);
     const session = createFeedSession(config);
-    session.feed(lines.slice(20), 20, false);
+    session.feed(lines.slice(20), 20);
     const rewritten = lines.slice(); rewritten[30] = historyCall("changed", 1);
-    expect(historyShape(session.feed(rewritten, 0, false))).toEqual(historyShape(createFeedSession(config).feed(rewritten, 0, false)));
+    expect(historyShape(session.feed(rewritten, 0))).toEqual(historyShape(createFeedSession(config).feed(rewritten, 0)));
     expect(codexHistoryStats(session)!.resets).toEqual({ rewritten: 1 });
     for (const [window, start] of [[lines.slice(10), 10], [lines.slice(0, 10), 0], [lines.slice(0, 2), 100]] as const) {
-      expect(historyShape(session.feed([...window], start, false))).toEqual(historyShape(createFeedSession(config).feed([...window], start, false)));
+      expect(historyShape(session.feed([...window], start))).toEqual(historyShape(createFeedSession(config).feed([...window], start)));
       expect(codexHistoryStats(session)!.effects).toBe(window.length);
     }
   });
@@ -211,8 +211,8 @@ describe("Codex history hand-over", () => {
     equalWalk(["{broken", "null", "[]", ...codexHistorySeams()], 2, true);
     for (const filter of ["fixture", "no-match"]) equalWalk(codexHistorySeams(), 3, false, 0, filter);
     const lines = codexHistorySeams(); const session = createFeedSession(config);
-    session.feed(lines.slice(5, 12), 5, true);
-    expect(historyShape(session.feed(lines, 0, false))).toEqual(historyShape(createFeedSession(config).feed(lines, 0, false)));
+    session.feed(lines.slice(5, 12), 5);
+    expect(historyShape(session.feed(lines, 0))).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
     expect(codexHistoryStats(session)!.rawLines).toBe(lines.length);
   });
 
@@ -222,9 +222,9 @@ describe("Codex history hand-over", () => {
       setLocale("en");
       const lines = codexHistorySeams();
       const session = createFeedSession(config);
-      session.feed(lines, 0, false);
+      session.feed(lines, 0);
       setLocale("uk");
-      expect(historyShape(session.feed(lines, 0, false))).toEqual(historyShape(createFeedSession(config).feed(lines, 0, false)));
+      expect(historyShape(session.feed(lines, 0))).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
       expect(codexHistoryStats(session)!.resets.configuration).toBe(1);
     } finally { setLocale(locale); }
   });
@@ -232,9 +232,9 @@ describe("Codex history hand-over", () => {
   test("reaching coordinate zero changes the ledger's initial partialness", () => {
     const lines = [historyCall("first"), historyOutput("first"), historyUsage(2, 100, 100), historyUsage(3, 200, 900)];
     const session = createFeedSession(config);
-    session.feed(lines.slice(1), 1, false);
-    const result = session.feed(lines, 0, false);
-    expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0, false)));
+    session.feed(lines.slice(1), 1);
+    const result = session.feed(lines, 0);
+    expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
     const item = result.items.find(({ item }) => item.kind === "tool")!.item;
     expect(item.kind === "tool" && item.contextTokens?.basis).toBe("measured");
   });
@@ -258,7 +258,7 @@ describe("Codex history hand-over", () => {
     const lines = [user("a", "agent", true), user("b"), ...Array.from({ length: 90 }, (_, n) => historyRecord("event_msg", { type: "thread_settings_applied" }, n)),
       historyRecord("event_msg", { type: "user_message", message: "Same request" }), user("b"), historyCall("next", 100)];
     const session = equalWalk(lines, 7, true);
-    const result = session.feed(lines, 0, false);
+    const result = session.feed(lines, 0);
     expect(result.items.filter(({ item }) => (item.kind === "tmsg" || item.kind === "user") && item.text === "Same request")).toHaveLength(2);
     expect(result.items.filter(({ item }) => item.kind === "image")).toHaveLength(1);
   });
@@ -267,9 +267,9 @@ describe("Codex history hand-over", () => {
     const id = "plain-1-2026-09-01T10:00:01.000Z";
     const lines = [historyCall(id), historyRecord("response_item", { type: "custom_tool_call", name: "exec", input: 'text(await tools.exec_command({cmd:"echo fallback"}));' }, 1), historyOutput(id, 2)];
     const session = createFeedSession(config);
-    session.feed(lines.slice(1), 1, false);
-    const result = session.feed(lines, 0, false);
-    const full = createFeedSession(config).feed(lines, 0, false);
+    session.feed(lines.slice(1), 1);
+    const result = session.feed(lines, 0);
+    const full = createFeedSession(config).feed(lines, 0);
     expect(result).toEqual(full);
     expect(codexHistoryStats(session)!.resets["reserved-id"]).toBeGreaterThan(0);
   });
@@ -279,10 +279,10 @@ describe("Codex history hand-over", () => {
     const output = "fixture output\n".repeat(Math.ceil(chars / 15)).slice(0, chars);
     const lines = [historyCall("oversized"), historyOutput("oversized", 1, output)];
     const session = createFeedSession(config);
-    session.feed(lines.slice(1), 1, false);
+    session.feed(lines.slice(1), 1);
     const before = codexHistoryStats(session)!;
-    const result = session.feed(lines, 0, false);
-    expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0, false)));
+    const result = session.feed(lines, 0);
+    expect(historyShape(result)).toEqual(historyShape(createFeedSession(config).feed(lines, 0)));
     const item = result.items[0].item;
     expect(item.kind === "tool" && item.contextTokens?.n).toBe(Math.round(chars / 3.6));
     expect(item.kind === "tool" && item.outputTruncated).toBe(true);
@@ -310,10 +310,10 @@ describe("Codex history hand-over", () => {
         if (step % 3 === 1) end = Math.min(all.length, end + 1 + next() % 5);
         else start = Math.max(0, start - 1 - next() % 24);
         const lines = all.slice(start, end), live = Boolean(step % 2);
-        expect(historyShape(session.feed(lines, start - 300, live), lines)).toEqual(historyShape(createFeedSession(config).feed(lines, start - 300, live), lines));
+        expect(historyShape(session.feed(lines, start - 300), lines)).toEqual(historyShape(createFeedSession(config).feed(lines, start - 300), lines));
       }
       const shortened = all.slice(25);
-      expect(historyShape(session.feed(shortened, -275, false))).toEqual(historyShape(createFeedSession(config).feed(shortened, -275, false)));
+      expect(historyShape(session.feed(shortened, -275))).toEqual(historyShape(createFeedSession(config).feed(shortened, -275)));
       expect(codexHistoryStats(session)!.resets.evicted).toBe(1);
     }
   });
@@ -322,11 +322,11 @@ describe("Codex history hand-over", () => {
     const lines = codexHistorySeams(), prefix = lines.slice(0, 5);
     for (const offset of [0, -20]) {
       const session = createFeedSession(config);
-      session.feed(prefix.slice(4), 4 + offset, true);
-      session.feed(prefix, offset, true);
+      session.feed(prefix.slice(4), 4 + offset);
+      session.feed(prefix, offset);
       for (const end of [6, 7, 10, lines.length]) {
         const window = lines.slice(0, end);
-        expect(historyShape(session.feed(window, offset, true))).toEqual(historyShape(createFeedSession(config).feed(window, offset, true)));
+        expect(historyShape(session.feed(window, offset))).toEqual(historyShape(createFeedSession(config).feed(window, offset)));
       }
       expect(codexHistoryStats(session)!.resets).toEqual({});
     }

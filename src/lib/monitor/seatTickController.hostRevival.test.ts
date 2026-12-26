@@ -624,7 +624,7 @@ test.each(["recorded", "reboot-only", "provable", "live-root"] as const)("a seat
       expect(cards.at(-1)).toBe(reasoned[0]);
     };
     if (fencedUntilReboot) {
-      expect(errors).toEqual(["structured resume host claim is unavailable"]);
+      expect(errors).toEqual([expect.stringMatching(/^structured resume host claim is unavailable: [a-z-]+/)]);
       expect(hostCards).toHaveLength(1);
       expectRotated(row, hostCards);
       expect(record?.detail).toContain("seat host recovery: rotated");
@@ -636,7 +636,7 @@ test.each(["recorded", "reboot-only", "provable", "live-root"] as const)("a seat
       expect(record?.detail).toContain("seat host revival: revived");
     } else {
       expect(processIdentityStatus(waiterIdentity)).toBe("alive");
-      expect(errors).toEqual(["structured resume host claim is unavailable"]);
+      expect(errors).toEqual([expect.stringMatching(/^structured resume host claim is unavailable: [a-z-]+/)]);
       expect(rotations).toEqual([]);
       expect(row.hostRecovery).toMatchObject({ state: "unrevived", attempts: 1 });
       const retryAt = Date.parse(row.hostRecovery!.at) + seatHostRevivalBackoffMs(1, DEFAULT_SEAT_TICK_POLICY.checkIntervalMs);

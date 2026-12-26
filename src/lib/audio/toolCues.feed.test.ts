@@ -27,9 +27,9 @@ const codexLine = (payload: Record<string, unknown>) =>
 function feedThenAppend(engine: "claude" | "codex", baseline: string[], appended: string[]) {
   const session = createFeedSession({ engine, fmt: engine, showSvc: false, lineFilter: "" });
   const scanner = createToolCueScanner("conv-1");
-  const first = scanner.scan(session.feed(baseline, 0, true).items, baseline.length);
+  const first = scanner.scan(session.feed(baseline, 0).items, baseline.length);
   const all = [...baseline, ...appended];
-  const second = scanner.scan(session.feed(all, 0, true).items, all.length);
+  const second = scanner.scan(session.feed(all, 0).items, all.length);
   return { session, scanner, all, first, second };
 }
 
@@ -42,7 +42,7 @@ test("claude: a tool_use whose tool_result arrived in the same update ticks once
   expect(first).toEqual([]);
   expect(second).toEqual([{ cue: "typing", eventId: "tool:conv-1:b1", pan: 0 }]);
   /* The next tick re-parses the same window: nothing new, nothing rings. */
-  expect(scanner.scan(session.feed(all, 0, true).items, all.length)).toEqual([]);
+  expect(scanner.scan(session.feed(all, 0).items, all.length)).toEqual([]);
 });
 
 test("codex: a function_call settled by its function_call_output in the same update ticks once", () => {
@@ -77,15 +77,15 @@ test("paging older history in resets the parser but never replays a sound", () =
   /* The pane opens on a window that starts at absolute line 2 — two older
      lines exist on disk but are not loaded. */
   const window = [userLine, claudeToolUse("b7", "bun test"), claudeToolResult("b7", "5 pass")];
-  expect(scanner.scan(session.feed(window, 2, true).items, 5)).toEqual([]);
+  expect(scanner.scan(session.feed(window, 2).items, 5)).toEqual([]);
   /* A fast call lands (call + output in one tick) and rings. */
   const grown = [...window, claudeToolUse("b8", "bun run build"), claudeToolResult("b8", "done")];
-  expect(scanner.scan(session.feed(grown, 2, true).items, 7)).toEqual([
+  expect(scanner.scan(session.feed(grown, 2).items, 7)).toEqual([
     { cue: "typing", eventId: "tool:conv-1:b8", pan: 0 },
   ]);
   /* «Show earlier»: the window now starts at 0, which resets the session and
      re-parses everything — fresh item objects, same transcript. The revealed
      old call and the already-heard calls all stay silent. */
   const paged = [claudeToolUse("b0", "ls"), claudeToolResult("b0", "README.md"), ...grown];
-  expect(scanner.scan(session.feed(paged, 0, true).items, 7)).toEqual([]);
+  expect(scanner.scan(session.feed(paged, 0).items, 7)).toEqual([]);
 });

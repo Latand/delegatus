@@ -33,6 +33,15 @@ const UNCHANGED_RETRY_MS = 60 * 60_000;
 const PASS_BUDGET_MS = 20 * 60_000;
 const EVIDENCE_SLICES = 16;
 const DEFERRED_RETRY_MS = 30_000;
+/** Scratch pages in a row that removed nothing before the walk pauses. Most
+ * roots on a busy machine are held, and proving that costs the same as proving
+ * a removal: a pass used to walk its whole time cap to remove nothing. */
+export const SCRATCH_IDLE_PAGES = 4;
+/** How long a paused walk rests before the same pass goes on at its cursor. */
+export const SCRATCH_YIELD_MS = DISK_CLEANER_COOLDOWN_MS;
+/** How long one pass may stay open across its pauses. Then it reports and hands
+ * its cursor to the next pass, which asks releases and evidence again. */
+const SCRATCH_WALK_OPEN_MS = 60 * 60_000;
 
 export function diskCleanerThreshold(env: Readonly<Record<string, string | undefined>> = process.env) {
   const raw = env.LLV_CLEANER_FREE_GB?.trim();
@@ -72,6 +81,9 @@ function pressureWorsened(pressure: DiskPressure, levels: Record<string, "ok" | 
     volume: row.volume, critical: levels?.[row.volume] === "critical", freeBytes: row.freeBytes,
   })) }, diskBaseline(pressure), elapsedMs);
 }
+
+/** A critical volume needs every page now, whatever the walk costs. */
+const critical = (pressure: DiskPressure, space: readonly CleanerSpace[]) => diskBaseline(pressure, space).volumes.some(row => row.critical);
 
 /** A bounded hint for scheduling only. Descendant-only changes that cannot
  * reach these timestamps still get a full audit on the next retry. */
@@ -205,7 +217,15 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
           pass = await finish(pass, pass.kept ?? [], true);
         } else if (pass.deferredAt !== undefined && now() < pass.deferredAt + DEFERRED_RETRY_MS
           && !pressureWorsened(pressure, pass.pressureLevels, pass.before, now() - pass.deferredAt)) return;
-        else if (pass.deferredAt === undefined) pass = await finish(pass, pass.kept ?? [], true);
+        else if (pass.yieldedAt !== undefined) {
+          const current = readSpace();
+          // Enough free space came back while the walk rested: report what the
+          // pass did. The next one takes its cursor over.
+          if (!needsCleaning(pressure, threshold, current, share)) pass = await finish({ ...pass, yieldedAt: undefined }, pass.kept ?? [], true);
+          // Ordinary writes move free space all the time and give the held
+          // roots no reason to be proven again; only a critical disk does.
+          else if (now() < pass.yieldedAt + SCRATCH_YIELD_MS && !critical(pressure, current)) return;
+        } else if (pass.deferredAt === undefined) pass = await finish(pass, pass.kept ?? [], true);
       }
       if (pass?.finished && !pass.card && active()) {
         pass = await recordDiskCleanerReport(pass);
@@ -219,7 +239,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
       if (!needsCleaning(pressure, threshold, before, share)) return;
       const project = currentProject;
       const run: DiskCleanerPass = pass && !pass.finished
-        ? { ...pass, deferredAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
+        ? { ...pass, deferredAt: undefined, yieldedAt: undefined, before, pressureLevels: Object.fromEntries(pressure.volumes.map(row => [row.volume ?? `unknown:${row.roles.join("/")}`, row.level])) }
         : { id: randomUUID(), project, mode: mode!, episode: pressure.episode, startedAt: now(), before,
           scratchScope: "installation",
           // A pass that ended before the last scratch page hands its place on,
@@ -333,6 +353,7 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         run.phase = "scratch";
         writeJsonDurably(file, run);
       }
+      let yielded = false;
       while (run.phase === "scratch" && mayContinue()) {
         const cursor = run.scratchCursor!;
         const slice = await attempt("attempt-temp retirement", () => ports.sweep({ id: run.id, class: "attempt-temp", after: cursor }));
@@ -340,6 +361,9 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         if (slice.more && (!slice.next || slice.next <= cursor)) { incomplete = true; break; }
         run.scratchCursor = slice.next ?? "";
         if (!slice.more) break;
+        run.scratchIdlePages = slice.removed ? 0 : (run.scratchIdlePages ?? 0) + 1;
+        yielded = run.scratchIdlePages >= SCRATCH_IDLE_PAGES && !critical(pressure, before) && mayContinue();
+        if (yielded) break;
         writeJsonDurably(file, run);
       }
       run.activeMs = walkedMs;
@@ -348,6 +372,14 @@ export async function reconcileAutomaticDiskCleaner(pressure: DiskPressure, port
         run.deferredAt = now();
         writeJsonDurably(file, run);
         recordWaiting("disk-cleaner", deferred, new Date(now()).toISOString());
+        return;
+      }
+      if (yielded && now() < run.startedAt + SCRATCH_WALK_OPEN_MS) {
+        // The pass stays open, so its owners, releases and evidence are not
+        // walked again at every pause and the seat gets one report for them all.
+        run.scratchIdlePages = 0;
+        run.yieldedAt = now();
+        writeJsonDurably(file, run);
         return;
       }
       pass = await finish(run, kept, incomplete || !!failure || ownersUnreadable || evidenceMore || !mayContinue() || !!run.scratchCursor,
